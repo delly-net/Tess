@@ -1,0 +1,6 @@
+fn main() -> Unit {
+    if true {
+        return;
+    }
+    return;
+}

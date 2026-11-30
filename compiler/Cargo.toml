@@ -1,0 +1,17 @@
+[package]
+name = "tessc"
+version = "0.1.0"
+edition = "2021"
+description = "Tess compiler frontend (M0: lexer, parser, AST, structured diagnostics)"
+license = "MIT"
+
+[lib]
+name = "tessc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tessc"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3

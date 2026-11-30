@@ -1,0 +1,13 @@
+fn total_length(texts: &[String]) -> Int {
+    var total = 0;
+    for (text in texts) {
+        total += text.len();
+    }
+    return total;
+}
+
+fn main() -> Unit {
+    let texts = ["ab", "cde"];
+    print(format("{}", total_length(&texts)));
+    return;
+}

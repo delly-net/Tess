@@ -1,3 +1,4 @@
 .mcp.json
 .claude\settings.*.json
 .vs/
+compiler/target/

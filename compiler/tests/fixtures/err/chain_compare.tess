@@ -1,0 +1,4 @@
+fn main() -> Unit {
+    let ok = 1 < 2 < 3;
+    return;
+}

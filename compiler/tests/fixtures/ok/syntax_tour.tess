@@ -1,0 +1,140 @@
+/*
+    Syntax tour: exercises every declaration and statement form in §4.
+   /* nested block comments are allowed */
+*/
+
+/// Tess syntax tour.
+import std::fs;
+
+pub const MAX_RETRY: Int = 3;
+const HEX: Int = 0xFFu64;
+const BIN: Int = 0b1010;
+const OCT: Int = 0o755;
+const BIG: Int = 1_000_000;
+const PI: Float64 = 3.14;
+const SMALL: Float32 = 2.5f32;
+
+type Paths = [String];
+type MaybeInt = Int?;
+type Nested = Result<Result<Int, Error>, Error>;
+
+pub struct Point {
+    pub x: Int,
+    pub y: Int,
+}
+
+pub struct Config {
+    pub var verbose: Bool = false,
+    pub name: String,
+    pub tags: [String],
+    pub fixed: [Int; 3],
+}
+
+pub enum Token {
+    Ident(String),
+    Number(Int),
+    Plus,
+    Minus,
+}
+
+pub trait Show {
+    fn show(self: &Self) -> String;
+}
+
+impl Show for Point {
+    fn show(self: &Self) -> String {
+        return format("({}, {})", self.x, self.y);
+    }
+}
+
+impl Point {
+    pub fn origin() -> Point {
+        return Point { x: 0, y: 0 };
+    }
+
+    fn shift(self: &var Self, dx: Int, dy: Int) -> Unit {
+        self.x += dx;
+        self.y += dy;
+        return;
+    }
+}
+
+fn add(a: Int, b: Int) -> Int {
+    return a + b;
+}
+
+fn max<T: Ord>(a: T, b: T) -> T {
+    if (a > b) {
+        return a;
+    } else if (a == b) {
+        return a;
+    } else {
+        return b;
+    }
+}
+
+fn sum_all<T>(items: [T]) -> T where T: Add + Zero + Show + Eq {
+    var total = T::zero();
+    for (item in items) {
+        total = total + item;
+    }
+    return total;
+}
+
+fn classify(value: Int) -> String {
+    match (value) {
+        case 0 => {
+            return "zero";
+        }
+        case some(v) => {
+            return format("{}", v);
+        }
+        case none => {
+            return "none";
+        }
+        case Ident(name) => {
+            return name;
+        }
+        case _ => {
+            return "other";
+        }
+    }
+}
+
+fn loops() -> Unit {
+    var i = 0;
+    while (i < 10) {
+        i += 1;
+    }
+    for (j in 0..10) {
+        print(format("{}", j));
+    }
+    let items = [1, 2, 3];
+    for (item in items) {
+        print(format("{}", item));
+    }
+    let empty: [Int] = [];
+    let zeros = [0; 5];
+    let unit = ();
+    let opt: Int? = some(7);
+    let res: Result<Int, Error> = ok(1);
+    let bad = err(Error::new("bad"));
+    let grouped = (1 + 2) * 3;
+    let bits = (1 << 2) | (8 >> 1);
+    let cmp = !(1 == 2) && (3 >= 2) || false;
+    let cast = 42u8 as Int;
+    let raw = r"C:\temp\no_escape";
+    let ch = '\n';
+    let hex = 0x1F;
+    let double = fn(a: Int) -> Int {
+        return a + 1;
+    };
+    let borrowed = &items;
+    let len = borrowed.len();
+    let copied: [Int] = items;
+    return;
+}
+
+test "add works" {
+    assert(add(1, 2) == 3, "1 + 2");
+}
