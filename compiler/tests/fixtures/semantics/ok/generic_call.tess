@@ -1,0 +1,9 @@
+fn identity<T>(value: T) -> T {
+    return value;
+}
+
+fn main() -> Unit {
+    let x = identity(1);
+    print(format("{}", x));
+    return;
+}

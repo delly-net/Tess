@@ -1,0 +1,9 @@
+struct S {
+    a: Int,
+}
+
+fn main() -> Unit {
+    let s = S { a: 1 };
+    let x = s.missing();
+    return;
+}

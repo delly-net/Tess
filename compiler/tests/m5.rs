@@ -100,11 +100,7 @@ fn build_bootstrap() -> Option<(PathBuf, PathBuf)> {
     let dir = temp_dir("bootstrap");
     let combined_path = dir.join("tessc_tess.tess");
     fs::write(&combined_path, bootstrap_sources()).expect("write combined source");
-    let executable = dir.join(if cfg!(windows) {
-        "tess.exe"
-    } else {
-        "tess"
-    });
+    let executable = dir.join(if cfg!(windows) { "tess.exe" } else { "tess" });
     let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
         .arg("build")
         .arg("-o")
@@ -140,8 +136,12 @@ fn reference_digest(path: &Path) -> Vec<Digest> {
         .collect()
 }
 
-fn bootstrap_digest(executable: &Path, path: &Path) -> Vec<Digest> {
-    let output = Command::new(executable)
+fn bootstrap_digest(executable: &Path, path: &Path, syntax_only: bool) -> Vec<Digest> {
+    let mut command = Command::new(executable);
+    if syntax_only {
+        command.arg("--syntax-only");
+    }
+    let output = command
         .arg("--diag-digest")
         .arg(path)
         .output()
@@ -194,7 +194,7 @@ fn bootstrap_matches_reference_on_fixture_corpus() {
 
     for file in &files {
         let expected = reference_digest(file);
-        let actual = bootstrap_digest(&executable, file);
+        let actual = bootstrap_digest(&executable, file, true);
         assert_eq!(
             actual,
             expected,
@@ -210,7 +210,7 @@ fn bootstrap_matches_reference_on_fixture_corpus() {
         "reference found syntax errors in bootstrap sources"
     );
     assert!(
-        bootstrap_digest(&executable, &combined_path).is_empty(),
+        bootstrap_digest(&executable, &combined_path, true).is_empty(),
         "bootstrap frontend found syntax errors in its own source"
     );
 }

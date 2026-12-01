@@ -1,0 +1,11 @@
+enum E {
+    A,
+    B,
+}
+
+fn main() -> Unit {
+    match (E::A) {
+        case A => {}
+    }
+    return;
+}

@@ -1,0 +1,24 @@
+fn sum(items: [Int]) -> Int {
+    var total = 0;
+    for (item in items) {
+        total = total + item;
+    }
+    return total;
+}
+
+fn classify(value: Int) -> String {
+    if (value > 0) {
+        return "positive";
+    } else if (value < 0) {
+        return "negative";
+    } else {
+        return "zero";
+    }
+}
+
+fn main() -> Unit {
+    let values = [1, 2, 3];
+    print(format("{}", sum(values)));
+    print(classify(0));
+    return;
+}

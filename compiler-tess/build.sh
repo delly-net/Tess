@@ -21,10 +21,14 @@ mkdir -p "$here/build"
 cat \
     "$here/src/00_prelude.tess" \
     "$here/src/10_token.tess" \
+    "$here/src/15_ast.tess" \
     "$here/src/20_diag.tess" \
     "$here/src/30_lexer.tess" \
     "$here/src/40_parser.tess" \
+    "$here/src/45_ast_parser.tess" \
     "$here/src/50_json.tess" \
+    "$here/src/60_ty.tess" \
+    "$here/src/70_sema.tess" \
     "$here/src/90_main.tess" \
     > "$here/build/tessc_tess.tess"
 

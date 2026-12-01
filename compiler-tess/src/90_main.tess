@@ -1,12 +1,25 @@
-fn check_text(path: String, source: String, json: Bool, digest: Bool) -> Bool {
+fn check_text(path: String, source: String, json: Bool, digest: Bool, syntax_only: Bool) -> Bool {
     var lexer = Lexer::new(source);
     lexer.run();
     var parser = Parser::new(lexer.tokens, lexer.diagnostics);
     parser.parse_program();
-    let diags = sort_diagnostics(parser.diagnostics);
+    var diags = parser.diagnostics;
+    if (diags.len() == 0 && !syntax_only) {
+        var ast_parser = AstParser::new(lexer.tokens);
+        let program = ast_parser.parse_program();
+        if (!ast_parser.failed) {
+            let semantic = check_program_semantics(program);
+            var k = 0;
+            while (k < semantic.len()) {
+                diags.push(semantic[k]);
+                k = k + 1;
+            }
+        }
+    }
+    let sorted = sort_diagnostics(diags);
     var i = 0;
-    while (i < diags.len()) {
-        let diag = diags[i];
+    while (i < sorted.len()) {
+        let diag = sorted[i];
         if (digest) {
             print_diagnostic_digest(diag);
         } else if (json) {
@@ -16,7 +29,7 @@ fn check_text(path: String, source: String, json: Bool, digest: Bool) -> Bool {
         }
         i = i + 1;
     }
-    return diags.len() > 0;
+    return sorted.len() > 0;
 }
 
 fn usage() -> Unit {
@@ -28,6 +41,7 @@ fn main() -> Unit {
     let args = cli::args();
     var json = false;
     var digest = false;
+    var syntax_only = false;
     var files: [String] = [];
     var i = 1;
     while (i < args.len()) {
@@ -44,11 +58,12 @@ fn main() -> Unit {
         } else if (arg == "--diag-digest") {
             digest = true;
         } else if (arg == "--syntax-only") {
+            syntax_only = true;
         } else if (arg == "-h" || arg == "--help") {
             usage();
             return;
         } else if (arg == "-V" || arg == "--version") {
-            print("tess 0.1.0 (M5 bootstrap frontend)\n");
+            print("tess 0.1.0 (M6 bootstrap frontend with semantic checks)\n");
             return;
         } else if (arg == "check") {
         } else if (arg.starts_with("-")) {
@@ -75,7 +90,7 @@ fn main() -> Unit {
         let path = files[i];
         match (fs::read_text(path)) {
             case ok(text) => {
-                let failed = check_text(path, text, json, digest);
+                let failed = check_text(path, text, json, digest, syntax_only);
                 if (failed) {
                     had_error = true;
                 }

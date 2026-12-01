@@ -1,0 +1,21 @@
+struct Counter {
+    var value: Int,
+}
+
+impl Counter {
+    fn get(self: &Self) -> Int {
+        return self.value;
+    }
+
+    fn bump(self: &var Self) -> Unit {
+        self.value = self.value + 1;
+        return;
+    }
+}
+
+fn main() -> Unit {
+    var counter = Counter { value: 1 };
+    counter.bump();
+    print(format("{}", counter.get()));
+    return;
+}

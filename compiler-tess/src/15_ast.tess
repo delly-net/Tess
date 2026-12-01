@@ -1,0 +1,286 @@
+/// Abstract syntax tree shared by the bootstrap AST parser and the semantic
+/// checker. Shapes mirror `compiler/src/ast.rs`; spans follow the reference
+/// parser's `start.merge(prev)` convention so diagnostics line up.
+
+struct Span {
+    var line: Int,
+    var col: Int,
+    var end_line: Int,
+    var end_col: Int,
+}
+
+fn span_new(line: Int, col: Int, end_line: Int, end_col: Int) -> Span {
+    return Span {
+        line: line,
+        col: col,
+        end_line: end_line,
+        end_col: end_col,
+    };
+}
+
+fn span_merge(a: Span, b: Span) -> Span {
+    return Span {
+        line: a.line,
+        col: a.col,
+        end_line: b.end_line,
+        end_col: b.end_col,
+    };
+}
+
+fn token_span(token: Token) -> Span {
+    return Span {
+        line: token.line,
+        col: token.col,
+        end_line: token.end_line,
+        end_col: token.end_col,
+    };
+}
+
+struct Ident {
+    var name: String,
+    var span: Span,
+}
+
+fn ident_new(name: String, span: Span) -> Ident {
+    return Ident { name: name, span: span };
+}
+
+struct Path {
+    var segments: [Ident],
+    var span: Span,
+}
+
+fn path_text(path: Path) -> String {
+    var out = "";
+    var i = 0;
+    while (i < path.segments.len()) {
+        if (i > 0) {
+            out = out + "::";
+        }
+        out = out + path.segments[i].name;
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+enum ExprKind {
+    EInt(String),
+    EFloat(String),
+    EStr(String),
+    EChar(String),
+    EBool(Bool),
+    EUnit,
+    ENone,
+    ESelf,
+    EPath(Path),
+    ECall(Expr, [Expr]),
+    EMethod(Expr, Ident, [Expr]),
+    EField(Expr, Ident),
+    EIndex(Expr, Expr),
+    EUnary(String, Expr),
+    EBinary(String, Expr, Expr),
+    ECast(Expr, TypeExpr, Bool),
+    ETry(Expr),
+    EArray([Expr]),
+    EArrayRepeat(Expr, Expr),
+    EStruct(Path, [FieldInit]),
+    ELambda([Param], TypeExpr, Block),
+    EParen(Expr),
+    EUnsafe(Block),
+    EError,
+}
+
+struct Expr {
+    var kind: ExprKind,
+    var span: Span,
+}
+
+fn expr_new(kind: ExprKind, span: Span) -> Expr {
+    return Expr { kind: kind, span: span };
+}
+
+fn expr_error(span: Span) -> Expr {
+    return Expr { kind: ExprKind::EError, span: span };
+}
+
+struct FieldInit {
+    var name: Ident,
+    var value: Expr,
+}
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+enum TypeExprKind {
+    TPath(Path, [TypeExpr]),
+    TArray(TypeExpr),
+    TArrayN(TypeExpr, Expr),
+    TRef(Bool, TypeExpr),
+    TFn([TypeExpr], TypeExpr),
+    TUnit,
+    TOption(TypeExpr),
+    TError,
+}
+
+struct TypeExpr {
+    var kind: TypeExprKind,
+    var span: Span,
+}
+
+fn type_error(span: Span) -> TypeExpr {
+    return TypeExpr { kind: TypeExprKind::TError, span: span };
+}
+
+// ---------------------------------------------------------------------------
+// Patterns and statements
+// ---------------------------------------------------------------------------
+
+enum PatternKind {
+    PLiteral(Expr),
+    PWildcard,
+    PNone,
+    PVariant(Ident, [Pattern]?),
+    PError,
+}
+
+struct Pattern {
+    var kind: PatternKind,
+    var span: Span,
+}
+
+struct Param {
+    var name: Ident,
+    var ty: TypeExpr?,
+    var span: Span,
+}
+
+struct Block {
+    var stmts: [Stmt],
+    var span: Span,
+}
+
+enum ElseBranch {
+    EElseIf(IfStmt),
+    EElse(Block),
+}
+
+struct IfStmt {
+    var cond: Expr,
+    var then_block: Block,
+    var else_branch: ElseBranch?,
+    var span: Span,
+}
+
+struct MatchArm {
+    var pattern: Pattern?,
+    var body: Block,
+    var span: Span,
+}
+
+enum StmtKind {
+    SLet(Bool, Ident, TypeExpr?, Expr),
+    SExpr(Expr),
+    SAssign(Expr, String, Expr),
+    SIf(IfStmt),
+    SWhile(Expr, Block),
+    SFor(Ident, Expr, Expr?, Block),
+    SMatch(Expr, [MatchArm]),
+    SReturn(Expr?),
+    SBreak,
+    SContinue,
+    SBlock(Block),
+    SError,
+}
+
+struct Stmt {
+    var kind: StmtKind,
+    var span: Span,
+}
+
+fn stmt_new(kind: StmtKind, span: Span) -> Stmt {
+    return Stmt { kind: kind, span: span };
+}
+
+// ---------------------------------------------------------------------------
+// Declarations
+// ---------------------------------------------------------------------------
+
+struct FieldDecl {
+    var name: Ident,
+    var ty: TypeExpr,
+    var mutable: Bool,
+    var default_value: Expr?,
+    var span: Span,
+}
+
+struct EnumVariant {
+    var name: Ident,
+    var payload: [TypeExpr],
+    var span: Span,
+}
+
+struct GenericParam {
+    var name: Ident,
+    var bounds: [Path],
+    var span: Span,
+}
+
+struct WherePred {
+    var name: Ident,
+    var bounds: [Path],
+    var span: Span,
+}
+
+struct FnSig {
+    var name: Ident,
+    var params: [Param],
+    var ret: TypeExpr,
+    var span: Span,
+}
+
+struct FnDecl {
+    var name: Ident,
+    var generics: [GenericParam],
+    var params: [Param],
+    var ret: TypeExpr,
+    var where_preds: [WherePred],
+    var body: Block,
+    var span: Span,
+}
+
+struct TestDecl {
+    var description: String,
+    var body: Block,
+    var span: Span,
+}
+
+enum DeclKind {
+    DImport(Path),
+    DConst(Ident, TypeExpr, Expr),
+    DAlias(Ident, TypeExpr),
+    DStruct(Ident, [GenericParam], [FieldDecl]),
+    DEnum(Ident, [GenericParam], [EnumVariant]),
+    DTrait(Ident, [GenericParam], [FnSig]),
+    DImpl(TypeExpr?, TypeExpr, [FnDecl]),
+    DFn(FnDecl),
+    DTest(TestDecl),
+}
+
+struct Decl {
+    var kind: DeclKind,
+    var span: Span,
+}
+
+struct Program {
+    var decls: [Decl],
+}
+
+fn program_empty() -> Program {
+    let decls: [Decl] = [];
+    return Program { decls: decls };
+}

@@ -1,0 +1,21 @@
+fn find(items: [String], needle: String) -> String? {
+    for (item in items) {
+        if (item == needle) {
+            return some(item);
+        }
+    }
+    return none;
+}
+
+fn main() -> Unit {
+    let items = ["a", "b"];
+    match (find(items, "b")) {
+        case some(value) => {
+            print(value);
+        }
+        case none => {
+            print("missing");
+        }
+    }
+    return;
+}
