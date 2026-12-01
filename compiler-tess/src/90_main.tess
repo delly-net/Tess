@@ -20,7 +20,7 @@ fn check_text(path: String, source: String, json: Bool, digest: Bool) -> Bool {
 }
 
 fn usage() -> Unit {
-    print("usage: tessc-tess check [--diagnostics=json|human] [--syntax-only] [--diag-digest] <file...>\n");
+    print("usage: tess check [--diagnostics=json|human] [--syntax-only] [--diag-digest] <file...>\n");
     return;
 }
 
@@ -48,11 +48,11 @@ fn main() -> Unit {
             usage();
             return;
         } else if (arg == "-V" || arg == "--version") {
-            print("tessc-tess 0.1.0 (M5 bootstrap frontend)\n");
+            print("tess 0.1.0 (M5 bootstrap frontend)\n");
             return;
         } else if (arg == "check") {
         } else if (arg.starts_with("-")) {
-            eprintln(format("tessc-tess: unknown option `{}`", arg));
+            eprintln(format("tess: unknown option `{}`", arg));
             usage();
             cli::exit(2);
             return;
@@ -81,7 +81,7 @@ fn main() -> Unit {
                 }
             }
             case err(e) => {
-                eprintln(format("tessc-tess: cannot read {}: {}", path, e.message));
+                eprintln(format("tess: cannot read {}: {}", path, e.message));
                 io_error = true;
             }
         }

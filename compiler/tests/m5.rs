@@ -101,9 +101,9 @@ fn build_bootstrap() -> Option<(PathBuf, PathBuf)> {
     let combined_path = dir.join("tessc_tess.tess");
     fs::write(&combined_path, bootstrap_sources()).expect("write combined source");
     let executable = dir.join(if cfg!(windows) {
-        "tessc-tess.exe"
+        "tess.exe"
     } else {
-        "tessc-tess"
+        "tess"
     });
     let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
         .arg("build")

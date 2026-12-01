@@ -30,7 +30,7 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
   - `for ... in` 迭代期间持有缓冲引用，循环体内重赋值不会使迭代失效。
   - 非 debug 构建由 clang `-O2` 提供内联、标量替换与逃逸分析（M5 文档明确此分工）。
   - 新增 `String + String` 拼接与 `String::chars()` 代码生成，支撑用 Tess 编写字符级前端。
-  - **前端自举**：[`../compiler-tess/`](../compiler-tess/) 用 Tess 重写词法 + 语法分析前端（E1xxx/E2xxx、JSONL 诊断），由 `tessc` 构建为 `tessc-tess`，在全部语法 fixtures 上与参考实现**错误码 + 行列区间一致**，并能检查自身源码。
+  - **前端自举**：[`../compiler-tess/`](../compiler-tess/) 用 Tess 重写词法 + 语法分析前端（E1xxx/E2xxx、JSONL 诊断），由 `tessc` 构建为 `tess`，在全部语法 fixtures 上与参考实现**错误码 + 行列区间一致**，并能检查自身源码。
 - **M4 工具链**：
   - **DWARF**：`tess build --debug` 生成 compile unit、函数作用域与逐语句行表（`-O0 -g -gdwarf-4`），可配合 lldb 下断点单步。
   - **panic 结构化报告**：运行期 panic/溢出/越界/除零输出 `panic[R10xx]: message` + `--> file:line:col` + Tess 层 `stack:`；`--json-errors` 输出 §7.3 JSON 字段（附 `stack`）。

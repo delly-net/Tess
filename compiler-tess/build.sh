@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Concatenate the bootstrap sources and build `tessc-tess` with the Rust
+# Concatenate the bootstrap sources and build `tess` with the Rust
 # reference compiler. Run from anywhere; paths are resolved from this script.
 set -euo pipefail
 
@@ -13,8 +13,8 @@ if [[ ! -x "$tessc" ]]; then
 fi
 
 case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) exe="$here/build/tessc-tess.exe" ;;
-    *) exe="$here/build/tessc-tess" ;;
+    MINGW*|MSYS*|CYGWIN*) exe="$here/build/tess.exe" ;;
+    *) exe="$here/build/tess" ;;
 esac
 
 mkdir -p "$here/build"
