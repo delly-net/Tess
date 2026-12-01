@@ -1,0 +1,27 @@
+fn main() -> Unit {
+    var a: [String] = ["a", "b"];
+    var b = a;
+    b.set(0, "z");
+    b.push("c");
+    print(format("{} {} {} {}\n", a.len(), b.len(), a[0], b[0]));
+
+    var c: [String] = ["b", "c", "a"];
+    c.sort();
+    print(c[0] + c[1] + c[2] + "\n");
+
+    let d = c.slice(0, 2);
+    c.set(0, "q");
+    print(format("{}{}\n", d[0], c[0]));
+
+    var i = 0;
+    var last = "";
+    while (i < 100) {
+        var t = a;
+        t.push("x");
+        t.push("y");
+        last = t[3];
+        i = i + 1;
+    }
+    print(last + "\n");
+    return;
+}

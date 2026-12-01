@@ -17,6 +17,11 @@ fn check_text(path: String, source: String, json: Bool, digest: Bool, syntax_onl
         }
     }
     let sorted = sort_diagnostics(diags);
+    print_diagnostics(path, sorted, json, digest);
+    return sorted.len() > 0;
+}
+
+fn print_diagnostics(path: String, sorted: [Diagnostic], json: Bool, digest: Bool) -> Unit {
     var i = 0;
     while (i < sorted.len()) {
         let diag = sorted[i];
@@ -29,11 +34,228 @@ fn check_text(path: String, source: String, json: Bool, digest: Bool, syntax_onl
         }
         i = i + 1;
     }
-    return sorted.len() > 0;
+    return;
+}
+
+fn strip_tess_suffix(path: String) -> String {
+    if (!path.ends_with(".tess")) {
+        return path;
+    }
+    let chars = path.chars();
+    var limit = chars.len() - 5;
+    var out = "";
+    var i = 0;
+    while (i < limit) {
+        out = out + chars[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn exe_suffix() -> String {
+    match (cli::env("OS")) {
+        case some(value) => {
+            if (value.contains("Windows")) {
+                return ".exe";
+            }
+        }
+        case none => {}
+    }
+    return "";
+}
+
+fn with_exe(path: String) -> String {
+    let suffix = exe_suffix();
+    if (suffix != "" && path.ends_with(suffix)) {
+        return path;
+    }
+    return path + suffix;
+}
+
+fn default_output(path: String) -> String {
+    return with_exe(strip_tess_suffix(path));
+}
+
+fn tool_env(name: String) -> String {
+    match (cli::env(name)) {
+        case some(value) => {
+            return value;
+        }
+        case none => {}
+    }
+    return "";
+}
+
+fn find_clang_path() -> String {
+    let configured = tool_env("TESS_CLANG");
+    if (configured != "" && fs::exists(configured)) {
+        return configured;
+    }
+    let fallback = "C:\\Program Files\\LLVM\\bin\\clang.exe";
+    if (fs::exists(fallback)) {
+        return fallback;
+    }
+    return "clang";
+}
+
+fn find_runtime_path() -> String {
+    let configured = tool_env("TESS_RUNTIME_C");
+    if (configured != "" && fs::exists(configured)) {
+        return configured;
+    }
+    let relative = "compiler/src/runtime.c";
+    if (fs::exists(relative)) {
+        return relative;
+    }
+    let crate_relative = "src/runtime.c";
+    if (fs::exists(crate_relative)) {
+        return crate_relative;
+    }
+    return "";
+}
+
+fn analyze_source(path: String, source: String, json: Bool, digest: Bool) -> CgOutput? {
+    var lexer = Lexer::new(source);
+    lexer.run();
+    var parser = Parser::new(lexer.tokens, lexer.diagnostics);
+    parser.parse_program();
+    if (parser.diagnostics.len() > 0) {
+        print_diagnostics(path, sort_diagnostics(parser.diagnostics), json, digest);
+        return none;
+    }
+    var ast_parser = AstParser::new(lexer.tokens);
+    let program = ast_parser.parse_program();
+    if (ast_parser.failed) {
+        eprintln(format("tess: cannot analyse {}", path));
+        return none;
+    }
+    let sema = check_program_semantics_typed(program);
+    if (sema.diagnostics.len() > 0) {
+        print_diagnostics(path, sort_diagnostics(sema.diagnostics), json, digest);
+        return none;
+    }
+    let generated = cg_compile_program(program, sema);
+    if (generated.failed) {
+        print_diagnostics(path, sort_diagnostics(generated.diagnostics), json, digest);
+        return none;
+    }
+    return some(generated);
+}
+
+fn build_file(path: String, output: String, emit_llvm: Bool, json: Bool, digest: Bool, announce: Bool) -> Bool {
+    var target = output;
+    if (target == "") {
+        target = default_output(path);
+    }
+    target = with_exe(target);
+    match (fs::read_text(path)) {
+        case ok(source) => {
+            match (analyze_source(path, source, json, digest)) {
+                case some(generated) => {
+                    let ll_path = target + ".ll";
+                    fs::write_text(ll_path, generated.ir);
+                    if (emit_llvm) {
+                        print("emitted " + ll_path + "\n");
+                        return true;
+                    }
+                    let runtime = find_runtime_path();
+                    if (runtime == "") {
+                        eprintln("tess: runtime.c not found; set TESS_RUNTIME_C");
+                        return false;
+                    }
+                    let clang = find_clang_path();
+                    var args: [String] = [];
+                    args.push("-O2");
+                    args.push(ll_path);
+                    args.push(runtime);
+                    args.push("-o");
+                    args.push(target);
+                    match (process::run(clang, args)) {
+                        case ok(result) => {
+                            if (result.code != 0) {
+                                eprintln(result.stderr);
+                                return false;
+                            }
+                            if (announce) {
+                                print("built " + target + "\n");
+                            }
+                            return true;
+                        }
+                        case err(error) => {
+                            eprintln(format("tess: cannot run clang `{}`: {}", clang, error.message));
+                            return false;
+                        }
+                    }
+                }
+                case none => {
+                    return false;
+                }
+            }
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot read {}: {}", path, error.message));
+            return false;
+        }
+    }
+    return false;
+}
+
+fn strip_cr(text: String) -> String {
+    let chars = text.chars();
+    var out = "";
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] != "\r") {
+            out = out + chars[i];
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn to_exe_path(path: String) -> String {
+    let chars = path.chars();
+    var out = "";
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] == "/") {
+            out = out + "\\";
+        } else {
+            out = out + chars[i];
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn run_file(path: String, output: String, passthrough: [String], json: Bool, digest: Bool) -> Int {
+    var target = output;
+    if (target == "") {
+        target = default_output(path);
+    }
+    target = with_exe(target);
+    if (!build_file(path, target, false, json, digest, false)) {
+        return 1;
+    }
+    match (process::run(to_exe_path(target), passthrough)) {
+        case ok(result) => {
+            print(strip_cr(result.stdout));
+            eprint(strip_cr(result.stderr));
+            return result.code;
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot run {}: {}", target, error.message));
+            return 1;
+        }
+    }
+    return 1;
 }
 
 fn usage() -> Unit {
-    print("usage: tess check [--diagnostics=json|human] [--syntax-only] [--diag-digest] <file...>\n");
+    print("usage: tess <check|build|run> [options] <file>\n");
+    print("  check [--diagnostics=json|human] [--syntax-only] [--diag-digest] <file...>\n");
+    print("  build [--emit-llvm] [-o output] <file>\n");
+    print("  run   [-o output] <file> [-- program-args...]\n");
     return;
 }
 
@@ -42,11 +264,20 @@ fn main() -> Unit {
     var json = false;
     var digest = false;
     var syntax_only = false;
+    var emit_llvm = false;
+    var mode = "check";
+    var output = "";
     var files: [String] = [];
+    var passthrough: [String] = [];
+    var after_separator = false;
     var i = 1;
     while (i < args.len()) {
         let arg = args[i];
-        if (arg == "--diagnostics=json") {
+        if (after_separator) {
+            passthrough.push(arg);
+        } else if (arg == "--") {
+            after_separator = true;
+        } else if (arg == "--diagnostics=json") {
             json = true;
         } else if (arg == "--diagnostics=human") {
             json = false;
@@ -59,13 +290,21 @@ fn main() -> Unit {
             digest = true;
         } else if (arg == "--syntax-only") {
             syntax_only = true;
+        } else if (arg == "--emit-llvm") {
+            emit_llvm = true;
+        } else if (arg == "-o" || arg == "--output") {
+            i = i + 1;
+            if (i < args.len()) {
+                output = args[i];
+            }
         } else if (arg == "-h" || arg == "--help") {
             usage();
             return;
         } else if (arg == "-V" || arg == "--version") {
-            print("tess 0.1.0 (M6 bootstrap frontend with semantic checks)\n");
+            print("tess 0.1.0 (M7 bootstrap compiler with LLVM IR code generation)\n");
             return;
-        } else if (arg == "check") {
+        } else if (arg == "check" || arg == "build" || arg == "run") {
+            mode = arg;
         } else if (arg.starts_with("-")) {
             eprintln(format("tess: unknown option `{}`", arg));
             usage();
@@ -80,6 +319,20 @@ fn main() -> Unit {
     if (files.len() == 0) {
         usage();
         cli::exit(2);
+        return;
+    }
+
+    if (mode == "build") {
+        let ok_build = build_file(files[0], output, emit_llvm, json, digest, true);
+        if (!ok_build) {
+            cli::exit(1);
+        }
+        return;
+    }
+
+    if (mode == "run") {
+        let code = run_file(files[0], output, passthrough, json, digest);
+        cli::exit(code);
         return;
     }
 

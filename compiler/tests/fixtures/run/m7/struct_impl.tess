@@ -1,0 +1,17 @@
+struct P {
+    pub var x: Int,
+}
+
+impl P {
+    fn bump(self: &var Self) -> Unit {
+        self.x += 1;
+        return;
+    }
+}
+
+fn main() -> Unit {
+    var p = P { x: 1 };
+    p.bump();
+    print(format("{}", p.x));
+    return;
+}

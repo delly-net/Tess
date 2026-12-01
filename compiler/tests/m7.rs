@@ -1,0 +1,215 @@
+//! Integration tests for M7: code generation in the Tess bootstrap compiler.
+//!
+//! The bootstrap binary gains `build`/`run`, emits textual LLVM IR and links it
+//! with `runtime.c` via clang. These tests build the bootstrap with the Rust
+//! reference compiler, then compile and run a language corpus with it. Tests
+//! are skipped (not failed) when clang is unavailable.
+
+#[cfg(windows)]
+#[link(name = "LLVM-C")]
+extern "C" {}
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn fixture(relative: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(relative)
+}
+
+fn normalize(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "")
+}
+
+fn clang_available() -> bool {
+    tessc::codegen::find_clang().is_some()
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("tess-m7-{label}-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn bootstrap_sources() -> String {
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root")
+        .join("compiler-tess")
+        .join("src");
+    let mut files: Vec<PathBuf> = fs::read_dir(&src_dir)
+        .expect("read compiler-tess/src")
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "tess"))
+        .collect();
+    files.sort();
+    let mut combined = String::new();
+    for file in files {
+        combined.push_str(&fs::read_to_string(&file).expect("read bootstrap source"));
+        combined.push('\n');
+    }
+    combined
+}
+
+fn build_bootstrap() -> Option<PathBuf> {
+    if !clang_available() {
+        eprintln!("skipping bootstrap codegen test: clang not found");
+        return None;
+    }
+    let dir = temp_dir("bootstrap");
+    let combined_path = dir.join("tessc_tess.tess");
+    fs::write(&combined_path, bootstrap_sources()).expect("write combined source");
+    let executable = dir.join(if cfg!(windows) { "tess.exe" } else { "tess" });
+    let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
+        .arg("build")
+        .arg("-o")
+        .arg(&executable)
+        .arg(&combined_path)
+        .output()
+        .expect("build bootstrap compiler");
+    assert!(
+        output.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(executable)
+}
+
+fn runtime_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("runtime.c")
+}
+
+fn exe_name() -> &'static str {
+    if cfg!(windows) {
+        "m7bin.exe"
+    } else {
+        "m7bin"
+    }
+}
+
+struct RunResult {
+    code: i32,
+    stdout: String,
+}
+
+fn run_fixture(executable: &Path, relative: &str, extra_args: &[&str]) -> RunResult {
+    let dir = temp_dir("run");
+    let target = dir.join(exe_name());
+    let mut command = Command::new(executable);
+    command
+        .arg("run")
+        .arg("-o")
+        .arg(&target)
+        .arg(fixture(relative))
+        .env("TESS_RUNTIME_C", runtime_path());
+    if let Some(clang) = tessc::codegen::find_clang() {
+        command.env("TESS_CLANG", clang);
+    }
+    if !extra_args.is_empty() {
+        command.arg("--");
+        for arg in extra_args {
+            command.arg(arg);
+        }
+    }
+    let output = command.output().expect("run bootstrap fixture");
+    RunResult {
+        code: output.status.code().unwrap_or(-1),
+        stdout: normalize(&String::from_utf8_lossy(&output.stdout)),
+    }
+}
+
+#[test]
+fn bootstrap_compiles_and_runs_language_subset() {
+    let Some(executable) = build_bootstrap() else {
+        return;
+    };
+
+    let cases: &[(&str, &str)] = &[
+        ("run/m7/basics.tess", "5 13\n"),
+        ("run/m7/struct_impl.tess", "2"),
+        ("run/m7/enum_match.tess", "inner 3\nempty\nyes\n"),
+        (
+            "run/m7/arrays_for.tess",
+            "total=10\nv=20\nmissing\ni=0\ni=1\ni=2\nlen=2 first=5\nnine\n",
+        ),
+        ("run/m7/option_result.tess", "value=42\n"),
+        ("run/m7/generic_trait.tess", "daily: 12 lines\n"),
+        ("run/m7/recursive_enum.tess", "6"),
+        ("run/m7/cow_array.tess", "0,99,111\n4,5\n1 42\n54\n"),
+        ("run/m7/cow_strings.tess", "2 3 a z\nabc\naq\ny\n"),
+    ];
+
+    for (relative, expected) in cases {
+        let result = run_fixture(&executable, relative, &[]);
+        assert_eq!(result.code, 0, "fixture {relative} exited non-zero");
+        assert_eq!(result.stdout, *expected, "fixture {relative} stdout");
+    }
+}
+
+#[test]
+fn bootstrap_emits_llvm_ir() {
+    let Some(executable) = build_bootstrap() else {
+        return;
+    };
+    let dir = temp_dir("ir");
+    let target = dir.join(if cfg!(windows) { "m7ir.exe" } else { "m7ir" });
+    let output = Command::new(&executable)
+        .arg("build")
+        .arg("--emit-llvm")
+        .arg("-o")
+        .arg(&target)
+        .arg(fixture("run/m7/basics.tess"))
+        .env("TESS_RUNTIME_C", runtime_path())
+        .output()
+        .expect("emit llvm");
+    assert!(
+        output.status.success(),
+        "emit-llvm failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ll_path = PathBuf::from(format!("{}.ll", target.display()));
+    let text = fs::read_to_string(&ll_path).expect("read emitted LLVM IR");
+    assert!(text.contains("define i32 @main"), "main wrapper missing");
+    assert!(
+        text.contains("define i64 @tess_fn_add"),
+        "add not generated"
+    );
+    assert!(text.contains("@tess_print"), "runtime print call missing");
+}
+
+#[test]
+fn bootstrap_reports_build_errors() {
+    let Some(executable) = build_bootstrap() else {
+        return;
+    };
+    let dir = temp_dir("err");
+    let target = dir.join(exe_name());
+    let output = Command::new(&executable)
+        .arg("build")
+        .arg("-o")
+        .arg(&target)
+        .arg(fixture("run/m7/err/syntax_error.tess"))
+        .env("TESS_RUNTIME_C", runtime_path())
+        .output()
+        .expect("build error fixture");
+    assert!(
+        !output.status.success(),
+        "invalid source must fail to build"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("error[E"),
+        "expected a diagnostic on stderr"
+    );
+}

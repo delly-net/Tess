@@ -1,0 +1,36 @@
+fn make(n: Int) -> [Int] {
+    var out: [Int] = [];
+    var i = 0;
+    while (i < n) {
+        out.push(i);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn total(xs: [Int]) -> Int {
+    var sum = 0;
+    var i = 0;
+    while (i < xs.len()) {
+        sum = sum + xs[i];
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() -> Unit {
+    let a = make(4);
+    var b = a;
+    b.set(0, 99);
+    print(format("{},{},{}\n", a[0], b[0], total(a) + total(b)));
+
+    var c = a;
+    c.push(7);
+    c.set(1, 42);
+    print(format("{},{}\n", a.len(), c.len()));
+    print(format("{} {}\n", a[1], c[1]));
+
+    let d = total(c);
+    print(format("{}\n", d));
+    return;
+}

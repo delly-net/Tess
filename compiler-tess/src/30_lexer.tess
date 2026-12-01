@@ -1,3 +1,27 @@
+/// Decode a simple (non-`\u`) string escape into the character it denotes.
+/// `\u{...}` escapes are validated by `scan_escape` but left undecoded here.
+fn decode_simple_escape(ch: String) -> String {
+    if (ch == "n") {
+        return "\n";
+    }
+    if (ch == "r") {
+        return "\r";
+    }
+    if (ch == "t") {
+        return "\t";
+    }
+    if (ch == "\\") {
+        return "\\";
+    }
+    if (ch == "\"") {
+        return "\"";
+    }
+    if (ch == "'") {
+        return "'";
+    }
+    return "";
+}
+
 /// Bootstrap lexer: mirrors `compiler/src/lexer.rs` (§3).
 struct Lexer {
     var chars: [String],
@@ -370,7 +394,10 @@ impl Lexer {
                 let esl = self.line;
                 let esc = self.column;
                 self.bump();
-                self.scan_escape(esl, esc);
+                let escaped = self.peek();
+                if (self.scan_escape(esl, esc)) {
+                    value = value + decode_simple_escape(escaped);
+                }
             } else if (ch == "\n") {
                 break;
             } else {

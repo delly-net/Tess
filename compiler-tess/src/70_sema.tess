@@ -112,6 +112,49 @@ struct PlaceInfo {
     var ty: Ty?,
 }
 
+/// One expression's resolved type, keyed by its source span.
+///
+/// Mirrors `check::TypeTable` in the Rust reference so code generation can
+/// look up the ABI type of every expression the checker visited.
+struct SpanTy {
+    var line: Int,
+    var col: Int,
+    var end_line: Int,
+    var end_col: Int,
+    var ty: Ty,
+}
+
+struct SemaOutput {
+    var diagnostics: [Diagnostic],
+    var table: [SpanTy],
+    var functions: [FnInfo],
+    var structs: [StructInfo],
+    var enums: [EnumInfo],
+    var impls: [ImplInfo],
+    var traits: [TraitInfo],
+    var type_kinds: [TypeKindEntry],
+    var aliases: [AliasInfo],
+    var consts: [ConstInfo],
+    var imports: [ImportInfo],
+    var modules: [ModuleInfo],
+}
+
+fn span_ty_same(entry: SpanTy, span: Span) -> Bool {
+    return entry.line == span.line && entry.col == span.col
+        && entry.end_line == span.end_line && entry.end_col == span.end_col;
+}
+
+fn table_get(table: [SpanTy], span: Span) -> Ty? {
+    var i = table.len();
+    while (i > 0) {
+        i = i - 1;
+        if (span_ty_same(table[i], span)) {
+            return some(table[i].ty);
+        }
+    }
+    return none;
+}
+
 // ---------------------------------------------------------------------------
 // Free helpers
 // ---------------------------------------------------------------------------
@@ -600,6 +643,7 @@ struct Checker {
     var locals: [LocalVar],
     var scope_depth: Int,
     var loop_depth: Int,
+    var recorded: [SpanTy],
 }
 
 impl Checker {
@@ -618,6 +662,7 @@ impl Checker {
         let generics: [String] = [];
         let bounds: [BoundInfo] = [];
         let locals: [LocalVar] = [];
+        let recorded: [SpanTy] = [];
         return Checker {
             diagnostics: diagnostics,
             infer: Infer::new(),
@@ -639,6 +684,7 @@ impl Checker {
             locals: locals,
             scope_depth: 0,
             loop_depth: 0,
+            recorded: recorded,
         };
     }
 
@@ -2401,6 +2447,18 @@ impl Checker {
     }
 
     fn infer_expr(self: &var Self, expr: Expr) -> Ty {
+        let ty = self.infer_expr_inner(expr);
+        self.recorded.push(SpanTy {
+            line: expr.span.line,
+            col: expr.span.col,
+            end_line: expr.span.end_line,
+            end_col: expr.span.end_col,
+            ty: ty,
+        });
+        return ty;
+    }
+
+    fn infer_expr_inner(self: &var Self, expr: Expr) -> Ty {
         let span = expr.span;
         match (expr.kind) {
             case EInt(text) => {
@@ -4130,10 +4188,54 @@ fn impl_numeric_bound(bound: String) -> Bool {
         || bound == "Not";
 }
 
-fn check_program_semantics(program: Program) -> [Diagnostic] {
+fn check_program_semantics_typed(program: Program) -> SemaOutput {
     var checker = Checker::new();
     checker.install_prelude();
     checker.collect(program);
     checker.check_items(program);
-    return checker.diagnostics;
+    var table: [SpanTy] = [];
+    var i = 0;
+    while (i < checker.recorded.len()) {
+        let entry = checker.recorded[i];
+        let resolved = checker.resolve(entry.ty);
+        var keep = true;
+        match (resolved) {
+            case TVar(_) => {
+                keep = false;
+            }
+            case TErr => {
+                keep = false;
+            }
+            default => {}
+        }
+        if (keep) {
+            table.push(SpanTy {
+                line: entry.line,
+                col: entry.col,
+                end_line: entry.end_line,
+                end_col: entry.end_col,
+                ty: resolved,
+            });
+        }
+        i = i + 1;
+    }
+    return SemaOutput {
+        diagnostics: checker.diagnostics,
+        table: table,
+        functions: checker.functions,
+        structs: checker.structs,
+        enums: checker.enums,
+        impls: checker.impls,
+        traits: checker.traits,
+        type_kinds: checker.type_kinds,
+        aliases: checker.aliases,
+        consts: checker.consts,
+        imports: checker.imports,
+        modules: checker.modules,
+    };
+}
+
+fn check_program_semantics(program: Program) -> [Diagnostic] {
+    let output = check_program_semantics_typed(program);
+    return output.diagnostics;
 }

@@ -1,0 +1,17 @@
+fn add(a: Int, b: Int) -> Int {
+    return a + b;
+}
+
+fn main() -> Unit {
+    let x = add(2, 3);
+    var i = 0;
+    var sum = 0;
+    while (i < 5) {
+        sum = sum + i;
+        i = i + 1;
+    }
+    for (j in 0..3) {
+        sum = sum + j;
+    }
+    print(format("{} {}\n", x, sum));
+}

@@ -1,0 +1,21 @@
+enum List {
+    Cons(Int, List),
+    Nil,
+}
+
+fn total(list: List) -> Int {
+    match (list) {
+        case Cons(head, tail) => {
+            return head + total(tail);
+        }
+        case Nil => {
+            return 0;
+        }
+    }
+}
+
+fn main() -> Unit {
+    let list = List::Cons(1, List::Cons(2, List::Cons(3, List::Nil)));
+    print(format("{}", total(list)));
+    return;
+}

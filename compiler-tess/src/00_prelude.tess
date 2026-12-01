@@ -1,5 +1,6 @@
 import std::fs;
 import std::cli;
+import std::process;
 
 /// Character-class helpers shared by the bootstrap lexer.
 fn is_alpha_char(c: String) -> Bool {

@@ -1,0 +1,2172 @@
+/// Expression and pattern lowering for the bootstrap LLVM IR backend.
+
+struct CgStep {
+    var variant: Int,
+    var field: Int,
+}
+
+struct CgCondition {
+    var is_tag: Bool,
+    var path: [CgStep],
+    var tag: Int,
+    var literal: Expr,
+}
+
+struct CgBinding {
+    var name: String,
+    var ty: Ty,
+    var path: [CgStep],
+}
+
+struct CgPatternPlan {
+    var conditions: [CgCondition],
+    var bindings: [CgBinding],
+}
+
+// ---------------------------------------------------------------------------
+// Aggregate construction / access
+// ---------------------------------------------------------------------------
+
+impl Cg {
+fn cg_variant_fields(self: &Self, ty: Ty, tag: Int) -> [Ty] {
+    let variants = self.cg_enum_variants(ty);
+    if (tag >= 0 && tag < variants.len()) {
+        return variants[tag].fields;
+    }
+    let empty: [Ty] = [];
+    return empty;
+}
+
+fn cg_construct_variant(self: &var Self, ty: Ty, tag: Int, values: [CgVal]) -> CgVal {
+    let variants = self.cg_enum_variants(ty);
+    let size = self.cg_object_size(ty);
+    let enum_ty = cg_llvm_enum(variants);
+    let object = self.cg_reg("enum.obj");
+    self.cg_emit(object + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
+    let tag_ptr = self.cg_reg("enum.tag.slot");
+    self.cg_emit(tag_ptr + " = getelementptr " + enum_ty + ", ptr " + object
+        + ", i32 0, i32 0");
+    self.cg_emit("store i64 " + tag.to_string() + ", ptr " + tag_ptr);
+
+    let fields = self.cg_variant_fields(ty, tag);
+    if (fields.len() > 0) {
+        let base = self.cg_reg("enum.payload");
+        self.cg_emit(base + " = getelementptr " + enum_ty + ", ptr " + object
+            + ", i32 0, i32 1");
+        var offset = 0;
+        var i = 0;
+        while (i < fields.len() && i < values.len()) {
+            let field_ty = fields[i];
+            offset = cg_align_up(offset, cg_value_align(field_ty));
+            let field_ptr = self.cg_reg("enum.field");
+            self.cg_emit(field_ptr + " = getelementptr i8, ptr " + base
+                + ", i64 " + offset.to_string());
+            var repr = values[i].repr;
+            if (cg_ty_eq(field_ty, Ty::TUnit)) {
+                repr = "0";
+            }
+            self.cg_emit("store " + cg_llvm_ty(field_ty) + " " + repr + ", ptr " + field_ptr);
+            offset = offset + cg_value_size(field_ty);
+            i = i + 1;
+        }
+    }
+    return cg_val(ty, object);
+}
+
+fn cg_enum_tag(self: &var Self, object: String, ty: Ty) -> String {
+    let enum_ty = cg_llvm_enum(self.cg_enum_variants(ty));
+    let slot = self.cg_reg("tag.slot");
+    self.cg_emit(slot + " = getelementptr " + enum_ty + ", ptr " + object
+        + ", i32 0, i32 0");
+    let tag = self.cg_reg("tag");
+    self.cg_emit(tag + " = load i64, ptr " + slot);
+    return tag;
+}
+
+fn cg_enum_field(self: &var Self, object: String, ty: Ty, variant: Int, field: Int) -> CgVal {
+    let fields = self.cg_variant_fields(ty, variant);
+    if (field < 0 || field >= fields.len()) {
+        return cg_val(Ty::TErr, "null");
+    }
+    let field_ty = fields[field];
+    var offset = 0;
+    var i = 0;
+    while (i < field) {
+        offset = cg_align_up(offset, cg_value_align(fields[i]));
+        offset = offset + cg_value_size(fields[i]);
+        i = i + 1;
+    }
+    offset = cg_align_up(offset, cg_value_align(field_ty));
+    let enum_ty = cg_llvm_enum(self.cg_enum_variants(ty));
+    let base = self.cg_reg("enum.payload");
+    self.cg_emit(base + " = getelementptr " + enum_ty + ", ptr " + object
+        + ", i32 0, i32 1");
+    let field_ptr = self.cg_reg("enum.field.ptr");
+    self.cg_emit(field_ptr + " = getelementptr i8, ptr " + base + ", i64 "
+        + offset.to_string());
+    let loaded = self.cg_reg("enum.field");
+    if (cg_ty_eq(field_ty, Ty::TUnit)) {
+        return cg_val(field_ty, "0");
+    }
+    self.cg_emit(loaded + " = load " + cg_llvm_ty(field_ty) + ", ptr " + field_ptr);
+    return cg_val(field_ty, loaded);
+}
+
+fn cg_struct_literal(self: &var Self, expr: Expr, fields_init: [FieldInit]) -> CgVal {
+    let ty = self.cg_ty_of(expr);
+    let fields = self.cg_struct_fields(ty);
+    let size = self.cg_object_size(ty);
+    let object = self.cg_reg("struct.obj");
+    self.cg_emit(object + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
+    let struct_ty = cg_llvm_fields(fields);
+    var i = 0;
+    while (i < fields.len()) {
+        let field = fields[i];
+        var value_expr: Expr? = none;
+        var j = 0;
+        while (j < fields_init.len()) {
+            if (fields_init[j].name.name == field.name) {
+                value_expr = some(fields_init[j].value);
+            }
+            j = j + 1;
+        }
+        match (value_expr) {
+            case some(found) => {
+                let value = self.cg_expr(found);
+                let coerced = self.cg_coerce(value, field.ty, found.span);
+                let owned = self.cg_own(coerced);
+                let field_ptr = self.cg_reg("field.init");
+                self.cg_emit(field_ptr + " = getelementptr " + struct_ty + ", ptr "
+                    + object + ", i32 0, i32 " + i.to_string());
+                var repr = owned.repr;
+                if (cg_ty_eq(field.ty, Ty::TUnit)) {
+                    repr = "0";
+                }
+                self.cg_emit("store " + cg_llvm_ty(field.ty) + " " + repr
+                    + ", ptr " + field_ptr);
+            }
+            case none => {}
+        }
+        i = i + 1;
+    }
+    return cg_val(ty, object);
+}
+
+fn cg_field_access(self: &var Self, receiver: Expr, field: Ident) -> CgVal {
+    let recv_ty = cg_auto_deref(self.cg_ty_of(receiver));
+    let fields = self.cg_struct_fields(recv_ty);
+    let index = self.cg_field_index(fields, field.name);
+    if (index < 0) {
+        self.cg_fail("E4005", "struct has no field `" + field.name + "`", field.span);
+        return cg_val(Ty::TErr, "null");
+    }
+    let object = self.cg_expr(receiver);
+    let field_ty = fields[index].ty;
+    let ptr = self.cg_reg("field.ptr");
+    self.cg_emit(ptr + " = getelementptr " + cg_llvm_fields(fields) + ", ptr "
+        + object.repr + ", i32 0, i32 " + index.to_string());
+    if (cg_ty_eq(field_ty, Ty::TUnit)) {
+        return cg_val(field_ty, "0");
+    }
+    let loaded = self.cg_reg("field");
+    self.cg_emit(loaded + " = load " + cg_llvm_ty(field_ty) + ", ptr " + ptr);
+    return cg_val(field_ty, loaded);
+}
+
+fn cg_index_access(self: &var Self, target: Expr, index_expr: Expr) -> CgVal {
+    let array_ty = cg_auto_deref(self.cg_ty_of(target));
+    let elem_ty = self.cg_array_elem(array_ty);
+    if (cg_ty_eq(elem_ty, Ty::TErr)) {
+        self.cg_fail("E4001", "cannot index into a non-array", target.span);
+        return cg_val(Ty::TErr, "null");
+    }
+    let object = self.cg_expr(target);
+    let data = self.cg_array_data(object.repr);
+    let index_value = self.cg_coerce(self.cg_expr(index_expr), Ty::TInt("Int64"), index_expr.span);
+    let ptr = self.cg_reg("index.ptr");
+    self.cg_emit(ptr + " = getelementptr " + cg_llvm_ty(elem_ty) + ", ptr " + data
+        + ", i64 " + index_value.repr);
+    let loaded = self.cg_reg("index");
+    self.cg_emit(loaded + " = load " + cg_llvm_ty(elem_ty) + ", ptr " + ptr);
+    return cg_val(elem_ty, loaded);
+}
+
+fn cg_alloc_array(self: &var Self, elem_ty: Ty, len: String) -> String {
+    let object = self.cg_reg("array.obj");
+    self.cg_emit(object + " = call ptr @tess_alloc(i64 16)");
+    let len_ptr = self.cg_reg("array.len.slot");
+    self.cg_emit(len_ptr + " = getelementptr " + cg_array_llvm() + ", ptr " + object
+        + ", i32 0, i32 0");
+    self.cg_emit("store i64 " + len + ", ptr " + len_ptr);
+    let size = cg_value_size(elem_ty);
+    var size_use = size;
+    if (size_use < 1) {
+        size_use = 1;
+    }
+    let is_string = cg_pick_int(cg_ty_eq(elem_ty, Ty::TString), 1, 0);
+    let data = self.cg_reg("array.data.new");
+    self.cg_emit(data + " = call ptr @tess_array_buf_new(i64 " + len + ", i64 "
+        + size_use.to_string() + ", i32 " + is_string.to_string() + ")");
+    let data_ptr = self.cg_reg("array.data.slot");
+    self.cg_emit(data_ptr + " = getelementptr " + cg_array_llvm() + ", ptr " + object
+        + ", i32 0, i32 1");
+    self.cg_emit("store ptr " + data + ", ptr " + data_ptr);
+    return object;
+}
+
+fn cg_compile_array(self: &var Self, expr: Expr, elems: [Expr]) -> CgVal {
+    let ty = self.cg_ty_of(expr);
+    let elem_ty = self.cg_array_elem(ty);
+    let len = elems.len().to_string();
+    let object = self.cg_alloc_array(elem_ty, len);
+    let data = self.cg_array_data(object);
+    var i = 0;
+    while (i < elems.len()) {
+        let value = self.cg_coerce(self.cg_expr(elems[i]), elem_ty, elems[i].span);
+        let owned = self.cg_own(value);
+        let ptr = self.cg_reg("array.element");
+        self.cg_emit(ptr + " = getelementptr " + cg_llvm_ty(elem_ty) + ", ptr " + data
+            + ", i64 " + i.to_string());
+        self.cg_emit("store " + cg_llvm_ty(elem_ty) + " " + owned.repr + ", ptr " + ptr);
+        i = i + 1;
+    }
+    return cg_val(ty, object);
+}
+
+fn cg_compile_array_repeat(self: &var Self, expr: Expr, elem: Expr, len: Expr) -> CgVal {
+    let ty = self.cg_ty_of(expr);
+    let elem_ty = self.cg_array_elem(ty);
+    var count = 0;
+    var valid = false;
+    match (len.kind) {
+        case EInt(text) => {
+            match (parse_int_literal(text)) {
+                case some(value) => {
+                    count = value;
+                    valid = true;
+                }
+                case none => {}
+            }
+        }
+        default => {}
+    }
+    if (!valid) {
+        self.cg_unsupported("non-literal array repetition", len.span);
+        return cg_val(ty, "null");
+    }
+    let object = self.cg_alloc_array(elem_ty, count.to_string());
+    let data = self.cg_array_data(object);
+    let value = self.cg_coerce(self.cg_expr(elem), elem_ty, elem.span);
+    let owned = self.cg_own(value);
+    var i = 0;
+    while (i < count) {
+        let ptr = self.cg_reg("array.repeat");
+        self.cg_emit(ptr + " = getelementptr " + cg_llvm_ty(elem_ty) + ", ptr " + data
+            + ", i64 " + i.to_string());
+        self.cg_emit("store " + cg_llvm_ty(elem_ty) + " " + owned.repr + ", ptr " + ptr);
+        i = i + 1;
+    }
+    return cg_val(ty, object);
+}
+
+// ---------------------------------------------------------------------------
+// Binary / unary / cast / try
+// ---------------------------------------------------------------------------
+
+fn cg_values_equal(self: &var Self, left: CgVal, right: CgVal) -> String {
+    match (left.ty) {
+        case TInt(_) => {
+            let tmp = self.cg_reg("eq");
+            self.cg_emit(tmp + " = icmp eq " + cg_llvm_ty(left.ty) + " " + left.repr
+                + ", " + right.repr);
+            return tmp;
+        }
+        case TBool => {
+            let tmp = self.cg_reg("eq");
+            self.cg_emit(tmp + " = icmp eq i1 " + left.repr + ", " + right.repr);
+            return tmp;
+        }
+        case TString => {
+            let raw = self.cg_reg("str.eq");
+            self.cg_emit(raw + " = call i32 @tess_str_eq(ptr " + left.repr + ", ptr "
+                + right.repr + ")");
+            return self.cg_bool_of_i32(raw);
+        }
+        default => {}
+    }
+    self.cg_unsupported("equality on this type", span_new(1, 1, 1, 1));
+    return "false";
+}
+
+fn cg_logic(self: &var Self, left: Expr, op: String, right: Expr) -> CgVal {
+    let value = self.cg_expr(left);
+    let slot = self.cg_alloca(Ty::TBool, "logic");
+    self.cg_emit("store i1 " + value.repr + ", ptr " + slot);
+    let rhs_label = self.cg_new_label("logic.rhs");
+    let end_label = self.cg_new_label("logic.end");
+    if (op == "&&") {
+        self.cg_cbr(value.repr, rhs_label, end_label);
+    } else {
+        self.cg_cbr(value.repr, end_label, rhs_label);
+    }
+    self.cg_emit_label(rhs_label);
+    let rhs = self.cg_expr(right);
+    self.cg_emit("store i1 " + rhs.repr + ", ptr " + slot);
+    self.cg_br(end_label);
+    self.cg_emit_label(end_label);
+    let result = self.cg_reg("logic.value");
+    self.cg_emit(result + " = load i1, ptr " + slot);
+    return cg_val(Ty::TBool, result);
+}
+
+fn cg_binary(self: &var Self, left: Expr, op: String, right: Expr, span: Span) -> CgVal {
+    if (op == "&&" || op == "||") {
+        return self.cg_logic(left, op, right);
+    }
+    let left_value = self.cg_expr(left);
+    let right_value = self.cg_coerce(self.cg_expr(right), left_value.ty, right.span);
+    return self.cg_binary_values(left_value, right_value, op, span);
+}
+
+fn cg_binary_values(self: &var Self, left: CgVal, right: CgVal, op: String, span: Span) -> CgVal {
+    if (op == "+" && cg_ty_eq(left.ty, Ty::TString) && cg_ty_eq(right.ty, Ty::TString)) {
+        let tmp = self.cg_reg("concat");
+        self.cg_emit(tmp + " = call ptr @tess_str_concat(ptr " + left.repr + ", ptr "
+            + right.repr + ")");
+        return cg_val(Ty::TString, tmp);
+    }
+
+    match (left.ty) {
+        case TInt(name) => {
+            let ty_text = cg_int_llvm(name);
+            let signed = cg_int_signed(name);
+            if (op == "+") {
+                let tmp = self.cg_reg("add");
+                self.cg_emit(tmp + " = add " + ty_text + " " + left.repr + ", " + right.repr);
+                return cg_val(left.ty, tmp);
+            }
+            if (op == "-") {
+                let tmp = self.cg_reg("sub");
+                self.cg_emit(tmp + " = sub " + ty_text + " " + left.repr + ", " + right.repr);
+                return cg_val(left.ty, tmp);
+            }
+            if (op == "*") {
+                let tmp = self.cg_reg("mul");
+                self.cg_emit(tmp + " = mul " + ty_text + " " + left.repr + ", " + right.repr);
+                return cg_val(left.ty, tmp);
+            }
+            if (op == "/" || op == "%") {
+                var instruction = "udiv";
+                if (op == "/" && signed) {
+                    instruction = "sdiv";
+                } else if (op == "/") {
+                    instruction = "udiv";
+                } else if (signed) {
+                    instruction = "srem";
+                } else {
+                    instruction = "urem";
+                }
+                let tmp = self.cg_reg("div");
+                self.cg_emit(tmp + " = " + instruction + " " + ty_text + " " + left.repr
+                    + ", " + right.repr);
+                return cg_val(left.ty, tmp);
+            }
+            if (op == "&" || op == "|" || op == "^") {
+                var instruction = "and";
+                if (op == "|") {
+                    instruction = "or";
+                } else if (op == "^") {
+                    instruction = "xor";
+                }
+                let tmp = self.cg_reg("bit");
+                self.cg_emit(tmp + " = " + instruction + " " + ty_text + " " + left.repr
+                    + ", " + right.repr);
+                return cg_val(left.ty, tmp);
+            }
+            if (op == "<<" || op == ">>") {
+                var instruction = "shl";
+                if (op == ">>" && signed) {
+                    instruction = "ashr";
+                } else if (op == ">>") {
+                    instruction = "lshr";
+                }
+                let tmp = self.cg_reg("shift");
+                self.cg_emit(tmp + " = " + instruction + " " + ty_text + " " + left.repr
+                    + ", " + right.repr);
+                return cg_val(left.ty, tmp);
+            }
+            if (op == "==" || op == "!=") {
+                let predicate = cg_pick_str(op == "==", "eq", "ne");
+                let tmp = self.cg_reg("cmp");
+                self.cg_emit(tmp + " = icmp " + predicate + " " + ty_text + " " + left.repr
+                    + ", " + right.repr);
+                return cg_val(Ty::TBool, tmp);
+            }
+            if (op == "<" || op == "<=" || op == ">" || op == ">=") {
+                let predicate = self.cg_int_compare(op, signed);
+                let tmp = self.cg_reg("cmp");
+                self.cg_emit(tmp + " = icmp " + predicate + " " + ty_text + " " + left.repr
+                    + ", " + right.repr);
+                return cg_val(Ty::TBool, tmp);
+            }
+        }
+        case TBool => {
+            if (op == "==" || op == "!=") {
+                let predicate = cg_pick_str(op == "==", "eq", "ne");
+                let tmp = self.cg_reg("cmp");
+                self.cg_emit(tmp + " = icmp " + predicate + " i1 " + left.repr + ", "
+                    + right.repr);
+                return cg_val(Ty::TBool, tmp);
+            }
+        }
+        case TString => {
+            if (op == "==" || op == "!=") {
+                let raw = self.cg_reg("str.eq");
+                self.cg_emit(raw + " = call i32 @tess_str_eq(ptr " + left.repr + ", ptr "
+                    + right.repr + ")");
+                let truth = self.cg_bool_of_i32(raw);
+                if (op == "==") {
+                    return cg_val(Ty::TBool, truth);
+                }
+                let tmp = self.cg_reg("ne");
+                self.cg_emit(tmp + " = xor i1 " + truth + ", true");
+                return cg_val(Ty::TBool, tmp);
+            }
+            if (op == "<" || op == "<=" || op == ">" || op == ">=") {
+                let raw = self.cg_reg("str.cmp");
+                self.cg_emit(raw + " = call i32 @tess_str_cmp(ptr " + left.repr + ", ptr "
+                    + right.repr + ")");
+                let predicate = self.cg_int_compare(op, true);
+                let tmp = self.cg_reg("str.order");
+                self.cg_emit(tmp + " = icmp " + predicate + " i32 " + raw + ", 0");
+                return cg_val(Ty::TBool, tmp);
+            }
+        }
+        default => {}
+    }
+    self.cg_unsupported("operator `" + op + "` on this type", span);
+    return cg_unit();
+}
+
+fn cg_int_compare(self: &Self, op: String, signed: Bool) -> String {
+    if (op == "<") {
+        if (signed) { return "slt"; }
+        return "ult";
+    }
+    if (op == "<=") {
+        if (signed) { return "sle"; }
+        return "ule";
+    }
+    if (op == ">") {
+        if (signed) { return "sgt"; }
+        return "ugt";
+    }
+    if (signed) {
+        return "sge";
+    }
+    return "uge";
+}
+
+fn cg_unary(self: &var Self, op: String, operand: Expr, span: Span) -> CgVal {
+    if (op == "+") {
+        return self.cg_expr(operand);
+    }
+    if (op == "!") {
+        let value = self.cg_expr(operand);
+        let tmp = self.cg_reg("not");
+        self.cg_emit(tmp + " = xor i1 " + value.repr + ", true");
+        return cg_val(Ty::TBool, tmp);
+    }
+    if (op == "~") {
+        let value = self.cg_expr(operand);
+        let tmp = self.cg_reg("bitnot");
+        self.cg_emit(tmp + " = xor " + cg_llvm_ty(value.ty) + " " + value.repr + ", -1");
+        return cg_val(value.ty, tmp);
+    }
+    if (op == "-") {
+        match (operand.kind) {
+            case EInt(text) => {
+                match (parse_int_literal(text)) {
+                    case some(value) => {
+                        let ty = self.cg_ty_of(operand);
+                        let negated = 0 - value;
+                        return cg_val(ty, negated.to_string());
+                    }
+                    case none => {}
+                }
+            }
+            default => {}
+        }
+        let value = self.cg_expr(operand);
+        let tmp = self.cg_reg("neg");
+        self.cg_emit(tmp + " = sub " + cg_llvm_ty(value.ty) + " 0, " + value.repr);
+        return cg_val(value.ty, tmp);
+    }
+    self.cg_unsupported("unary operator `" + op + "`", span);
+    return cg_unit();
+}
+
+fn cg_cast(self: &var Self, inner: Expr, span: Span) -> CgVal {
+    let destination = self.cg_ty_of_span(span);
+    let value = self.cg_expr(inner);
+    match (value.ty) {
+        case TInt(from) => {
+            match (destination) {
+                case TInt(to) => {
+                    let from_bits = cg_int_bits(from);
+                    let to_bits = cg_int_bits(to);
+                    if (from == to) {
+                        return value;
+                    }
+                    if (to_bits < from_bits) {
+                        let tmp = self.cg_reg("cast");
+                        self.cg_emit(tmp + " = trunc " + cg_int_llvm(from) + " " + value.repr
+                            + " to " + cg_int_llvm(to));
+                        return cg_val(destination, tmp);
+                    }
+                    let op = cg_pick_str(cg_int_signed(from), "sext", "zext");
+                    let tmp = self.cg_reg("cast");
+                    self.cg_emit(tmp + " = " + op + " " + cg_int_llvm(from) + " " + value.repr
+                        + " to " + cg_int_llvm(to));
+                    return cg_val(destination, tmp);
+                }
+                default => {}
+            }
+        }
+        default => {}
+    }
+    self.cg_unsupported("casts between non-integer types", span);
+    return value;
+}
+
+fn cg_try(self: &var Self, inner: Expr, span: Span) -> CgVal {
+    let inner_ty = self.cg_ty_of(inner);
+    let value = self.cg_expr(inner);
+    var branch_kind = "";
+    match (inner_ty) {
+        case TOption(_) => {
+            branch_kind = "option";
+        }
+        case TResult(_, _) => {
+            branch_kind = "result";
+        }
+        default => {}
+    }
+    if (branch_kind == "") {
+        self.cg_fail("E4001", "`?` requires Option or Result", span);
+        return cg_unit();
+    }
+    let tag = self.cg_enum_tag(value.repr, inner_ty);
+    let bad = self.cg_reg("try.bad");
+    self.cg_emit(bad + " = icmp eq i64 " + tag + ", 1");
+    let bad_label = self.cg_new_label("try.bad");
+    let ok_label = self.cg_new_label("try.ok");
+    self.cg_cbr(bad, bad_label, ok_label);
+
+    self.cg_emit_label(bad_label);
+    if (branch_kind == "option") {
+        let early = self.cg_construct_variant(self.fn_ret, 1, []);
+        self.cg_ret_value(self.fn_ret, early.repr);
+    } else {
+        let err_field = self.cg_enum_field(value.repr, inner_ty, 1, 0);
+        let owned = self.cg_own(err_field);
+        let early = self.cg_construct_variant(self.fn_ret, 1, [owned]);
+        self.cg_ret_value(self.fn_ret, early.repr);
+    }
+
+    self.cg_emit_label(ok_label);
+    let good = self.cg_enum_field(value.repr, inner_ty, 0, 0);
+    return self.cg_own(good);
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+// ---------------------------------------------------------------------------
+
+fn cg_unify_subst(self: &Self, pattern: Ty, actual: Ty, generics: [String], map: [SubstEntry]) -> [SubstEntry] {
+    match (pattern) {
+        case TGeneric(name) => {
+            if (contains_str(generics, name)) {
+                match (find_subst(map, name)) {
+                    case some(_) => {
+                        return map;
+                    }
+                    case none => {
+                        var out = map;
+                        if (!cg_ty_eq(actual, Ty::TErr)) {
+                            out.push(SubstEntry { name: name, ty: actual });
+                        }
+                        return out;
+                    }
+                }
+            }
+        }
+        case TArray(inner) => {
+            match (actual) {
+                case TArray(found) => {
+                    return self.cg_unify_subst(inner, found, generics, map);
+                }
+                case TArrayN(found, _) => {
+                    return self.cg_unify_subst(inner, found, generics, map);
+                }
+                default => {}
+            }
+        }
+        case TOption(inner) => {
+            match (actual) {
+                case TOption(found) => {
+                    return self.cg_unify_subst(inner, found, generics, map);
+                }
+                default => {}
+            }
+        }
+        case TResult(ok_ty, err_ty) => {
+            match (actual) {
+                case TResult(found_ok, found_err) => {
+                    var next = self.cg_unify_subst(ok_ty, found_ok, generics, map);
+                    next = self.cg_unify_subst(err_ty, found_err, generics, next);
+                    return next;
+                }
+                default => {}
+            }
+        }
+        case TRef(_, inner) => {
+            match (actual) {
+                case TRef(_, found) => {
+                    return self.cg_unify_subst(inner, found, generics, map);
+                }
+                default => {
+                    return self.cg_unify_subst(inner, actual, generics, map);
+                }
+            }
+        }
+        case TStruct(name, args) => {
+            match (actual) {
+                case TStruct(found_name, found_args) => {
+                    if (name == found_name) {
+                        var next = map;
+                        var i = 0;
+                        while (i < args.len() && i < found_args.len()) {
+                            next = self.cg_unify_subst(args[i], found_args[i], generics, next);
+                            i = i + 1;
+                        }
+                        return next;
+                    }
+                }
+                default => {}
+            }
+        }
+        case TEnum(name, args) => {
+            match (actual) {
+                case TEnum(found_name, found_args) => {
+                    if (name == found_name) {
+                        var next = map;
+                        var i = 0;
+                        while (i < args.len() && i < found_args.len()) {
+                            next = self.cg_unify_subst(args[i], found_args[i], generics, next);
+                            i = i + 1;
+                        }
+                        return next;
+                    }
+                }
+                default => {}
+            }
+        }
+        default => {}
+    }
+    return map;
+}
+
+fn cg_infer_call_subst(self: &Self, info: FnInfo, args: [Expr]) -> [SubstEntry] {
+    var map: [SubstEntry] = [];
+    if (info.generics.len() == 0) {
+        return map;
+    }
+    var i = 0;
+    while (i < info.params.len() && i < args.len()) {
+        let actual = self.cg_ty_of(args[i]);
+        map = self.cg_unify_subst(info.params[i].ty, actual, info.generics, map);
+        i = i + 1;
+    }
+    return map;
+}
+
+fn cg_call_function(self: &var Self, decl: FnDecl, info: FnInfo, args: [Expr], span: Span) -> CgVal {
+    let map = self.cg_infer_call_subst(info, args);
+    let key = self.cg_ensure_function(decl, map);
+    var arg_text = "";
+    var i = 0;
+    while (i < info.params.len() && i < args.len()) {
+        let expected = subst_named(info.params[i].ty, map);
+        let value = self.cg_coerce(self.cg_expr(args[i]), expected, args[i].span);
+        let owned = self.cg_own(value);
+        if (i > 0) {
+            arg_text = arg_text + ", ";
+        }
+        arg_text = arg_text + cg_llvm_ty(expected) + " " + owned.repr;
+        i = i + 1;
+    }
+    if (info.params.len() != args.len()) {
+        self.cg_fail("E4002", "argument count mismatch calling `" + info.name + "`", span);
+    }
+    let ret = subst_named(info.ret, map);
+    if (cg_ty_eq(ret, Ty::TUnit)) {
+        self.cg_emit("call void @" + key + "(" + arg_text + ")");
+        return cg_unit();
+    }
+    let tmp = self.cg_reg("call");
+    self.cg_emit(tmp + " = call " + cg_llvm_ty(ret) + " @" + key + "(" + arg_text + ")");
+    return cg_val(ret, tmp);
+}
+
+fn cg_call(self: &var Self, callee: Expr, args: [Expr], span: Span) -> CgVal {
+    match (callee.kind) {
+        case EPath(path) => {
+            return self.cg_call_path(path, args, span);
+        }
+        default => {}
+    }
+    self.cg_unsupported("indirect calls", span);
+    return cg_unit();
+}
+
+fn cg_call_path(self: &var Self, path: Path, args: [Expr], span: Span) -> CgVal {
+    if (path.segments.len() == 1) {
+        let name = path.segments[0].name;
+        if (name == "print" || name == "eprint" || name == "eprintln") {
+            return self.cg_print(name, args, span);
+        }
+        if (name == "format") {
+            return self.cg_format(args, span);
+        }
+        if (name == "panic") {
+            return self.cg_panic(args, span);
+        }
+        if (name == "assert") {
+            return self.cg_assert(args, span);
+        }
+        if (name == "some") {
+            let ty = self.cg_ty_of_span(span);
+            let fields = self.cg_variant_fields(ty, 0);
+            var value = cg_unit();
+            if (args.len() > 0 && fields.len() > 0) {
+                value = self.cg_coerce(self.cg_expr(args[0]), fields[0], args[0].span);
+            }
+            return self.cg_construct_variant(ty, 0, [self.cg_own(value)]);
+        }
+        if (name == "ok" || name == "err") {
+            let ty = self.cg_ty_of_span(span);
+            let tag = cg_pick_int(name == "ok", 0, 1);
+            let fields = self.cg_variant_fields(ty, tag);
+            var value = cg_unit();
+            if (args.len() > 0 && fields.len() > 0) {
+                value = self.cg_coerce(self.cg_expr(args[0]), fields[0], args[0].span);
+            }
+            return self.cg_construct_variant(ty, tag, [self.cg_own(value)]);
+        }
+        match (self.cg_find_fn_decl(name)) {
+            case some(decl) => {
+                match (self.cg_find_fn_info(name)) {
+                    case some(info) => {
+                        return self.cg_call_function(decl, info, args, span);
+                    }
+                    case none => {}
+                }
+            }
+            case none => {}
+        }
+        self.cg_fail("E3001", "undefined function `" + name + "`", span);
+        return cg_unit();
+    }
+
+    let first = path.segments[0].name;
+    match (self.cg_import_full(first)) {
+        case some(module) => {
+            let tail = path_tail(path, 1);
+            return self.cg_std_call(module + "::" + tail, args, span);
+        }
+        case none => {}
+    }
+
+    let joined = path_text(path);
+    if (joined.starts_with("std::")) {
+        return self.cg_std_call(joined, args, span);
+    }
+
+    if (path.segments.len() == 2) {
+        let type_name = path.segments[0].name;
+        let variant_name = path.segments[1].name;
+        match (self.cg_find_enum(type_name)) {
+            case some(_) => {
+                let ty = self.cg_ty_of_span(span);
+                let tag = self.cg_variant_tag(ty, variant_name);
+                if (tag < 0) {
+                    self.cg_fail("E3001", "type has no variant `" + variant_name + "`", span);
+                    return cg_unit();
+                }
+                let fields = self.cg_variant_fields(ty, tag);
+                var values: [CgVal] = [];
+                var i = 0;
+                while (i < args.len() && i < fields.len()) {
+                    let value = self.cg_coerce(self.cg_expr(args[i]), fields[i], args[i].span);
+                    values.push(self.cg_own(value));
+                    i = i + 1;
+                }
+                return self.cg_construct_variant(ty, tag, values);
+            }
+            case none => {}
+        }
+        if (type_name == "Error" && variant_name == "new") {
+            let message = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+            return self.cg_construct_error(0, self.cg_own(message));
+        }
+        match (self.cg_find_method_decl(type_name, variant_name)) {
+            case some(decl) => {
+                return self.cg_call_assoc_method(type_name, decl, args, span);
+            }
+            case none => {}
+        }
+    }
+
+    self.cg_unsupported("this call target", span);
+    return cg_unit();
+}
+
+fn cg_call_assoc_method(self: &var Self, type_name: String, decl: FnDecl, args: [Expr], span: Span) -> CgVal {
+    match (self.cg_find_method_info(type_name, decl.name.name)) {
+        case some(info) => {
+            var map: [SubstEntry] = [];
+            var i = 0;
+            while (i < info.params.len() && i < args.len()) {
+                map = self.cg_unify_subst(info.params[i].ty, self.cg_ty_of(args[i]), info.generics, map);
+                i = i + 1;
+            }
+            let key = self.cg_ensure_method(type_name, decl.name.name, map);
+            var arg_text = "";
+            i = 0;
+            while (i < info.params.len() && i < args.len()) {
+                let expected = subst_named(info.params[i].ty, map);
+                let value = self.cg_coerce(self.cg_expr(args[i]), expected, args[i].span);
+                let owned = self.cg_own(value);
+                if (i > 0) {
+                    arg_text = arg_text + ", ";
+                }
+                arg_text = arg_text + cg_llvm_ty(expected) + " " + owned.repr;
+                i = i + 1;
+            }
+            let ret = subst_named(info.ret, map);
+            if (cg_ty_eq(ret, Ty::TUnit)) {
+                self.cg_emit("call void @" + key + "(" + arg_text + ")");
+                return cg_unit();
+            }
+            let tmp = self.cg_reg("call");
+            self.cg_emit(tmp + " = call " + cg_llvm_ty(ret) + " @" + key + "(" + arg_text + ")");
+            return cg_val(ret, tmp);
+        }
+        case none => {}
+    }
+    self.cg_unsupported("associated function `" + type_name + "::" + decl.name.name + "`", span);
+    return cg_unit();
+}
+
+fn cg_method_self_name(self: &Self, ty: Ty) -> String {
+    match (ty) {
+        case TStruct(name, _) => {
+            return name;
+        }
+        case TEnum(name, _) => {
+            return name;
+        }
+        default => {}
+    }
+    return "";
+}
+
+fn cg_method_call(self: &var Self, receiver: Expr, method: Ident, args: [Expr], span: Span) -> CgVal {
+    let recv_ty = cg_auto_deref(self.cg_ty_of(receiver));
+    match (recv_ty) {
+        case TString => {
+            return self.cg_string_method(receiver, method.name, args, span);
+        }
+        case TArray(_) => {
+            return self.cg_array_method(receiver, method.name, args, span);
+        }
+        case TArrayN(_, _) => {
+            return self.cg_array_method(receiver, method.name, args, span);
+        }
+        case TOption(_) => {
+            return self.cg_option_result_method(receiver, method.name, args, span);
+        }
+        case TResult(_, _) => {
+            return self.cg_option_result_method(receiver, method.name, args, span);
+        }
+        case TInt(_) => {
+            return self.cg_primitive_method(receiver, recv_ty, method.name, args, span);
+        }
+        case TFloat(_) => {
+            return self.cg_primitive_method(receiver, recv_ty, method.name, args, span);
+        }
+        case TBool => {
+            return self.cg_primitive_method(receiver, recv_ty, method.name, args, span);
+        }
+        case TStruct(_, _) => {
+            return self.cg_user_method(receiver, recv_ty, method.name, args, span);
+        }
+        case TEnum(_, _) => {
+            return self.cg_user_method(receiver, recv_ty, method.name, args, span);
+        }
+        default => {}
+    }
+    self.cg_unsupported("method `" + method.name + "` on this type", span);
+    return cg_unit();
+}
+
+fn cg_user_method(self: &var Self, receiver: Expr, recv_ty: Ty, method: String, args: [Expr], span: Span) -> CgVal {
+    let self_name = self.cg_method_self_name(recv_ty);
+    match (self.cg_find_method_decl(self_name, method)) {
+        case some(decl) => {
+            match (self.cg_find_method_info(self_name, method)) {
+                case some(info) => {
+                    var map: [SubstEntry] = [];
+                    var i = 0;
+                    while (i < info.params.len() && i < args.len() + 1) {
+                        let arg_index = i - 1;
+                        if (i == 0) {
+                            map = self.cg_unify_subst(info.params[0].ty, recv_ty, info.generics, map);
+                        } else if (arg_index < args.len()) {
+                            map = self.cg_unify_subst(info.params[i].ty, self.cg_ty_of(args[arg_index]),
+                                info.generics, map);
+                        }
+                        i = i + 1;
+                    }
+                    let key = self.cg_ensure_method(self_name, method, map);
+                    var arg_text = "";
+                    var first = true;
+                    i = 0;
+                    while (i < info.params.len()) {
+                        let expected = subst_named(info.params[i].ty, map);
+                        var value = cg_unit();
+                        if (i == 0) {
+                            value = self.cg_receiver_value(receiver, expected);
+                        } else {
+                            let arg_index = i - 1;
+                            if (arg_index < args.len()) {
+                                value = self.cg_coerce(self.cg_expr(args[arg_index]), expected,
+                                    args[arg_index].span);
+                                value = self.cg_own(value);
+                            }
+                        }
+                        if (!first) {
+                            arg_text = arg_text + ", ";
+                        }
+                        first = false;
+                        arg_text = arg_text + cg_llvm_ty(expected) + " " + value.repr;
+                        i = i + 1;
+                    }
+                    let ret = subst_named(info.ret, map);
+                    if (cg_ty_eq(ret, Ty::TUnit)) {
+                        self.cg_emit("call void @" + key + "(" + arg_text + ")");
+                        return cg_unit();
+                    }
+                    let tmp = self.cg_reg("method");
+                    self.cg_emit(tmp + " = call " + cg_llvm_ty(ret) + " @" + key + "("
+                        + arg_text + ")");
+                    return cg_val(ret, tmp);
+                }
+                case none => {}
+            }
+        }
+        case none => {}
+    }
+    self.cg_unsupported("method `" + self_name + "." + method + "`", span);
+    return cg_unit();
+}
+
+fn cg_receiver_value(self: &var Self, receiver: Expr, expected: Ty) -> CgVal {
+    match (expected) {
+        case TRef(_, inner) => {
+            if (cg_is_composite(inner)) {
+                return self.cg_expr(receiver);
+            }
+            let value = self.cg_coerce(self.cg_expr(receiver), inner, receiver.span);
+            let slot = self.cg_alloca(inner, "ref.arg");
+            self.cg_emit("store " + cg_llvm_ty(inner) + " " + value.repr + ", ptr " + slot);
+            return cg_val(expected, slot);
+        }
+        default => {
+            let value = self.cg_coerce(self.cg_expr(receiver), expected, receiver.span);
+            return self.cg_own(value);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Builtins: print / format / panic / assert
+// ---------------------------------------------------------------------------
+
+fn cg_print(self: &var Self, name: String, args: [Expr], span: Span) -> CgVal {
+    if (args.len() != 1) {
+        self.cg_fail("E4002", "`" + name + "` expects 1 argument", span);
+        return cg_unit();
+    }
+    let value = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+    var runtime = "tess_print";
+    if (name == "eprint") {
+        runtime = "tess_eprint";
+    } else if (name == "eprintln") {
+        runtime = "tess_eprintln";
+    }
+    self.cg_emit("call void @" + runtime + "(ptr " + value.repr + ")");
+    return cg_unit();
+}
+
+fn cg_format(self: &var Self, args: [Expr], span: Span) -> CgVal {
+    if (args.len() == 0) {
+        self.cg_fail("E4002", "`format` expects a format string", span);
+        return cg_val(Ty::TString, "null");
+    }
+    var template = "";
+    var has_template = false;
+    match (args[0].kind) {
+        case EStr(text) => {
+            template = text;
+            has_template = true;
+        }
+        default => {}
+    }
+    if (!has_template) {
+        self.cg_fail("E4008", "`format` requires a string literal template", args[0].span);
+        return cg_val(Ty::TString, "null");
+    }
+    var result = "";
+    var hole = 1;
+    var text = "";
+    let chars = template.chars();
+    var i = 0;
+    while (i < chars.len()) {
+        let c = chars[i];
+        if (c == "{" && i + 1 < chars.len() && chars[i + 1] == "{") {
+            text = text + "{";
+            i = i + 2;
+        } else if (c == "}" && i + 1 < chars.len() && chars[i + 1] == "}") {
+            text = text + "}";
+            i = i + 2;
+        } else if (c == "{" && i + 1 < chars.len() && chars[i + 1] == "}") {
+            if (text != "") {
+                result = self.cg_concat(result, self.cg_global_string(text));
+                text = "";
+            }
+            if (hole < args.len()) {
+                let piece = self.cg_format_argument(args[hole]);
+                result = self.cg_concat(result, piece);
+            }
+            hole = hole + 1;
+            i = i + 2;
+        } else {
+            text = text + c;
+            i = i + 1;
+        }
+    }
+    if (text != "") {
+        result = self.cg_concat(result, self.cg_global_string(text));
+    }
+    if (result == "") {
+        result = self.cg_global_string("");
+    }
+    return cg_val(Ty::TString, result);
+}
+
+fn cg_concat(self: &var Self, left: String, right: String) -> String {
+    if (left == "") {
+        return right;
+    }
+    let tmp = self.cg_reg("format.concat");
+    self.cg_emit(tmp + " = call ptr @tess_str_concat(ptr " + left + ", ptr " + right + ")");
+    return tmp;
+}
+
+fn cg_format_argument(self: &var Self, argument: Expr) -> String {
+    let value = self.cg_expr(argument);
+    match (value.ty) {
+        case TString => {
+            return value.repr;
+        }
+        case TInt(_) => {
+            let wide = self.cg_coerce(value, Ty::TInt("Int64"), argument.span);
+            let tmp = self.cg_reg("intstr");
+            self.cg_emit(tmp + " = call ptr @tess_i64_to_str(i64 " + wide.repr + ")");
+            return tmp;
+        }
+        case TBool => {
+            let wide = self.cg_bool_to_i32(value.repr);
+            let tmp = self.cg_reg("boolstr");
+            self.cg_emit(tmp + " = call ptr @tess_bool_to_str(i32 " + wide + ")");
+            return tmp;
+        }
+        default => {}
+    }
+    self.cg_fail("E4001", "cannot format this value", argument.span);
+    return "null";
+}
+
+fn cg_panic(self: &var Self, args: [Expr], span: Span) -> CgVal {
+    if (args.len() != 1) {
+        self.cg_fail("E4002", "`panic` expects 1 argument", span);
+        return cg_unit();
+    }
+    let value = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+    self.cg_emit("call void @tess_panic(ptr " + value.repr + ")");
+    self.cg_emit("unreachable");
+    self.terminated = true;
+    return cg_unit();
+}
+
+fn cg_assert(self: &var Self, args: [Expr], span: Span) -> CgVal {
+    if (args.len() == 0 || args.len() > 2) {
+        self.cg_fail("E4002", "`assert` expects 1 or 2 arguments", span);
+        return cg_unit();
+    }
+    let condition = self.cg_expr(args[0]);
+    let ok_label = self.cg_new_label("assert.ok");
+    let fail_label = self.cg_new_label("assert.fail");
+    self.cg_cbr(condition.repr, ok_label, fail_label);
+
+    self.cg_emit_label(fail_label);
+    var message = self.cg_global_string("assertion failed");
+    if (args.len() == 2) {
+        message = self.cg_coerce(self.cg_expr(args[1]), Ty::TString, args[1].span).repr;
+    }
+    self.cg_emit("call void @tess_panic(ptr " + message + ")");
+    self.cg_emit("unreachable");
+    self.terminated = true;
+
+    self.cg_emit_label(ok_label);
+    return cg_unit();
+}
+
+// ---------------------------------------------------------------------------
+// String / array / option methods
+// ---------------------------------------------------------------------------
+
+fn cg_string_method(self: &var Self, receiver: Expr, method: String, args: [Expr], span: Span) -> CgVal {
+    let target = self.cg_expr(receiver);
+    if (method == "len") {
+        let tmp = self.cg_reg("str.len");
+        self.cg_emit(tmp + " = call i64 @tess_str_len(ptr " + target.repr + ")");
+        return cg_val(Ty::TInt("Int64"), tmp);
+    }
+    if (method == "is_empty") {
+        let length = self.cg_reg("str.len");
+        self.cg_emit(length + " = call i64 @tess_str_len(ptr " + target.repr + ")");
+        let tmp = self.cg_reg("str.empty");
+        self.cg_emit(tmp + " = icmp eq i64 " + length + ", 0");
+        return cg_val(Ty::TBool, tmp);
+    }
+    if (method == "contains" || method == "starts_with" || method == "ends_with") {
+        let arg = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+        var runtime = "tess_str_contains";
+        if (method == "starts_with") {
+            runtime = "tess_str_starts_with";
+        } else if (method == "ends_with") {
+            runtime = "tess_str_ends_with";
+        }
+        let raw = self.cg_reg("str.pred");
+        self.cg_emit(raw + " = call i32 @" + runtime + "(ptr " + target.repr + ", ptr "
+            + arg.repr + ")");
+        return cg_val(Ty::TBool, self.cg_bool_of_i32(raw));
+    }
+    if (method == "trim" || method == "to_upper" || method == "to_lower") {
+        var runtime = "tess_str_trim";
+        if (method == "to_upper") {
+            runtime = "tess_str_to_upper";
+        } else if (method == "to_lower") {
+            runtime = "tess_str_to_lower";
+        }
+        let tmp = self.cg_reg("str.case");
+        self.cg_emit(tmp + " = call ptr @" + runtime + "(ptr " + target.repr + ")");
+        return cg_val(Ty::TString, tmp);
+    }
+    if (method == "to_string") {
+        return target;
+    }
+    if (method == "split") {
+        let arg = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+        let tmp = self.cg_reg("str.split");
+        self.cg_emit(tmp + " = call ptr @tess_str_split(ptr " + target.repr + ", ptr "
+            + arg.repr + ")");
+        return cg_val(Ty::TArray(Ty::TString), tmp);
+    }
+    if (method == "chars") {
+        let tmp = self.cg_reg("str.chars");
+        self.cg_emit(tmp + " = call ptr @tess_str_chars(ptr " + target.repr + ")");
+        return cg_val(Ty::TArray(Ty::TString), tmp);
+    }
+    if (method == "parse_int") {
+        let out = self.cg_alloca(Ty::TInt("Int64"), "parse.out");
+        let ok_flag = self.cg_reg("parse.ok");
+        self.cg_emit(ok_flag + " = call i32 @tess_str_parse_int(ptr " + target.repr + ", ptr "
+            + out + ")");
+        let is_ok = self.cg_reg("parse.is_ok");
+        self.cg_emit(is_ok + " = icmp ne i32 " + ok_flag + ", 0");
+        let ty = self.cg_ty_of_span(span);
+        return self.cg_option_from_flag(ty, is_ok, out, Ty::TInt("Int64"));
+    }
+    self.cg_unsupported("String method `" + method + "`", span);
+    return cg_unit();
+}
+
+fn cg_primitive_method(self: &var Self, receiver: Expr, recv_ty: Ty, method: String, args: [Expr], span: Span) -> CgVal {
+    if (method == "to_string") {
+        let value = self.cg_expr(receiver);
+        match (recv_ty) {
+            case TInt(_) => {
+                let wide = self.cg_coerce(value, Ty::TInt("Int64"), receiver.span);
+                let tmp = self.cg_reg("intstr");
+                self.cg_emit(tmp + " = call ptr @tess_i64_to_str(i64 " + wide.repr + ")");
+                return cg_val(Ty::TString, tmp);
+            }
+            case TBool => {
+                let wide = self.cg_bool_to_i32(value.repr);
+                let tmp = self.cg_reg("boolstr");
+                self.cg_emit(tmp + " = call ptr @tess_bool_to_str(i32 " + wide + ")");
+                return cg_val(Ty::TString, tmp);
+            }
+            default => {}
+        }
+    }
+    self.cg_unsupported("primitive method `" + method + "`", span);
+    return cg_unit();
+}
+
+fn cg_array_method(self: &var Self, receiver: Expr, method: String, args: [Expr], span: Span) -> CgVal {
+    let array_ty = cg_auto_deref(self.cg_ty_of(receiver));
+    let elem_ty = self.cg_array_elem(array_ty);
+    let array = self.cg_expr(receiver);
+    if (method == "len") {
+        return cg_val(Ty::TInt("Int64"), self.cg_array_len(array.repr));
+    }
+    if (method == "is_empty") {
+        let length = self.cg_array_len(array.repr);
+        let tmp = self.cg_reg("arr.empty");
+        self.cg_emit(tmp + " = icmp eq i64 " + length + ", 0");
+        return cg_val(Ty::TBool, tmp);
+    }
+    if (method == "push") {
+        self.cg_array_push(array, elem_ty, args[0]);
+        return cg_unit();
+    }
+    if (method == "set") {
+        self.cg_ensure_array_unique(array.repr, elem_ty);
+        let index = self.cg_coerce(self.cg_expr(args[0]), Ty::TInt("Int64"), args[0].span);
+        let value = self.cg_coerce(self.cg_expr(args[1]), elem_ty, args[1].span);
+        let owned = self.cg_own(value);
+        let data = self.cg_array_data(array.repr);
+        let ptr = self.cg_reg("arr.set");
+        self.cg_emit(ptr + " = getelementptr " + cg_llvm_ty(elem_ty) + ", ptr " + data
+            + ", i64 " + index.repr);
+        self.cg_emit("store " + cg_llvm_ty(elem_ty) + " " + owned.repr + ", ptr " + ptr);
+        return cg_unit();
+    }
+    if (method == "get") {
+        let index = self.cg_coerce(self.cg_expr(args[0]), Ty::TInt("Int64"), args[0].span);
+        let length = self.cg_array_len(array.repr);
+        let in_range = self.cg_reg("arr.in");
+        self.cg_emit(in_range + " = icmp ult i64 " + index.repr + ", " + length);
+        let ty = self.cg_ty_of_span(span);
+        let slot = self.cg_alloca(elem_ty, "arr.get.out");
+        let ok_label = self.cg_new_label("arr.get.ok");
+        let end_label = self.cg_new_label("arr.get.end");
+        self.cg_cbr(in_range, ok_label, end_label);
+        self.cg_emit_label(ok_label);
+        let data = self.cg_array_data(array.repr);
+        let ptr = self.cg_reg("arr.get.ptr");
+        self.cg_emit(ptr + " = getelementptr " + cg_llvm_ty(elem_ty) + ", ptr " + data
+            + ", i64 " + index.repr);
+        let loaded = self.cg_reg("arr.get");
+        self.cg_emit(loaded + " = load " + cg_llvm_ty(elem_ty) + ", ptr " + ptr);
+        self.cg_emit("store " + cg_llvm_ty(elem_ty) + " " + loaded + ", ptr " + slot);
+        self.cg_br(end_label);
+        self.cg_emit_label(end_label);
+        return self.cg_option_from_flag(ty, in_range, slot, elem_ty);
+    }
+    if (method == "pop") {
+        let length = self.cg_array_len(array.repr);
+        let has = self.cg_reg("arr.has");
+        self.cg_emit(has + " = icmp sgt i64 " + length + ", 0");
+        let ty = self.cg_ty_of_span(span);
+        let slot = self.cg_alloca(elem_ty, "arr.pop.out");
+        let ok_label = self.cg_new_label("arr.pop.ok");
+        let end_label = self.cg_new_label("arr.pop.end");
+        self.cg_cbr(has, ok_label, end_label);
+        self.cg_emit_label(ok_label);
+        self.cg_ensure_array_unique(array.repr, elem_ty);
+        let data = self.cg_array_data(array.repr);
+        let last = self.cg_reg("arr.last");
+        self.cg_emit(last + " = sub i64 " + length + ", 1");
+        let ptr = self.cg_reg("arr.pop.ptr");
+        self.cg_emit(ptr + " = getelementptr " + cg_llvm_ty(elem_ty) + ", ptr " + data
+            + ", i64 " + last);
+        let loaded = self.cg_reg("arr.pop");
+        self.cg_emit(loaded + " = load " + cg_llvm_ty(elem_ty) + ", ptr " + ptr);
+        self.cg_emit("store " + cg_llvm_ty(elem_ty) + " " + loaded + ", ptr " + slot);
+        let len_ptr = self.cg_reg("arr.len.slot");
+        self.cg_emit(len_ptr + " = getelementptr " + cg_array_llvm() + ", ptr " + array.repr
+            + ", i32 0, i32 0");
+        self.cg_emit("store i64 " + last + ", ptr " + len_ptr);
+        self.cg_br(end_label);
+        self.cg_emit_label(end_label);
+        return self.cg_option_from_flag(ty, has, slot, elem_ty);
+    }
+    if (method == "contains") {
+        let value = self.cg_coerce(self.cg_expr(args[0]), elem_ty, args[0].span);
+        let size = cg_value_size(elem_ty);
+        var size_use = size;
+        if (size_use < 1) {
+            size_use = 1;
+        }
+        let raw = self.cg_reg("arr.contains");
+        match (elem_ty) {
+            case TString => {
+                self.cg_emit(raw + " = call i32 @tess_array_contains_str(ptr " + array.repr
+                    + ", ptr " + value.repr + ")");
+            }
+            case TInt(_) => {
+                let wide = self.cg_coerce(value, Ty::TInt("Int64"), args[0].span);
+                self.cg_emit(raw + " = call i32 @tess_array_contains_int(ptr " + array.repr
+                    + ", i64 " + wide.repr + ", i64 " + size_use.to_string() + ")");
+            }
+            default => {
+                self.cg_emit(raw + " = call i32 @tess_array_contains_ptr(ptr " + array.repr
+                    + ", ptr " + value.repr + ")");
+            }
+        }
+        return cg_val(Ty::TBool, self.cg_bool_of_i32(raw));
+    }
+    if (method == "slice") {
+        let start = self.cg_coerce(self.cg_expr(args[0]), Ty::TInt("Int64"), args[0].span);
+        let end = self.cg_coerce(self.cg_expr(args[1]), Ty::TInt("Int64"), args[1].span);
+        let size = cg_value_size(elem_ty);
+        var size_use = size;
+        if (size_use < 1) {
+            size_use = 1;
+        }
+        let is_string = cg_pick_int(cg_ty_eq(elem_ty, Ty::TString), 1, 0);
+        let tmp = self.cg_reg("arr.slice");
+        self.cg_emit(tmp + " = call ptr @tess_array_slice(ptr " + array.repr + ", i64 "
+            + start.repr + ", i64 " + end.repr + ", i64 " + size_use.to_string()
+            + ", i32 " + is_string.to_string() + ")");
+        return cg_val(array_ty, tmp);
+    }
+    if (method == "sort") {
+        let size = cg_value_size(elem_ty);
+        var size_use = size;
+        if (size_use < 1) {
+            size_use = 1;
+        }
+        self.cg_emit("call void @tess_array_sort(ptr " + array.repr + ", i64 "
+            + size_use.to_string() + ", i32 0)");
+        return cg_unit();
+    }
+    self.cg_unsupported("array method `" + method + "`", span);
+    return cg_unit();
+}
+
+fn cg_array_push(self: &var Self, array: CgVal, elem_ty: Ty, value_expr: Expr) -> Unit {
+    self.cg_ensure_array_unique(array.repr, elem_ty);
+    let len = self.cg_array_len(array.repr);
+    let next = self.cg_reg("push.next");
+    self.cg_emit(next + " = add i64 " + len + ", 1");
+    let size = cg_value_size(elem_ty);
+    var size_use = size;
+    if (size_use < 1) {
+        size_use = 1;
+    }
+    let is_string = cg_pick_int(cg_ty_eq(elem_ty, Ty::TString), 1, 0);
+    let new_data = self.cg_reg("push.data");
+    self.cg_emit(new_data + " = call ptr @tess_array_buf_new(i64 " + next + ", i64 "
+        + size_use.to_string() + ", i32 " + is_string.to_string() + ")");
+    let old_data = self.cg_array_data(array.repr);
+    let bytes = self.cg_reg("push.bytes");
+    self.cg_emit(bytes + " = mul i64 " + len + ", " + size_use.to_string());
+    let has_old = self.cg_reg("push.nonzero");
+    self.cg_emit(has_old + " = icmp ne i64 " + len + ", 0");
+    let copy_label = self.cg_new_label("push.copy");
+    let store_label = self.cg_new_label("push.store");
+    self.cg_cbr(has_old, copy_label, store_label);
+    self.cg_emit_label(copy_label);
+    self.cg_emit("call void @llvm.memcpy.p0.p0.i64(ptr " + new_data + ", ptr " + old_data
+        + ", i64 " + bytes + ", i1 false)");
+    self.cg_br(store_label);
+
+    self.cg_emit_label(store_label);
+    let value = self.cg_coerce(self.cg_expr(value_expr), elem_ty, value_expr.span);
+    let owned = self.cg_own(value);
+    let element = self.cg_reg("push.element");
+    self.cg_emit(element + " = getelementptr " + cg_llvm_ty(elem_ty) + ", ptr " + new_data
+        + ", i64 " + len);
+    self.cg_emit("store " + cg_llvm_ty(elem_ty) + " " + owned.repr + ", ptr " + element);
+    let len_ptr = self.cg_reg("push.len.slot");
+    self.cg_emit(len_ptr + " = getelementptr " + cg_array_llvm() + ", ptr " + array.repr
+        + ", i32 0, i32 0");
+    self.cg_emit("store i64 " + next + ", ptr " + len_ptr);
+    let data_ptr = self.cg_reg("push.data.slot");
+    self.cg_emit(data_ptr + " = getelementptr " + cg_array_llvm() + ", ptr " + array.repr
+        + ", i32 0, i32 1");
+    self.cg_emit("store ptr " + new_data + ", ptr " + data_ptr);
+    return;
+}
+
+fn cg_option_from_flag(self: &var Self, ty: Ty, flag: String, slot: String, inner: Ty) -> CgVal {
+    let slot_result = self.cg_alloca(ty, "option.result");
+    let some_label = self.cg_new_label("option.some");
+    let none_label = self.cg_new_label("option.none");
+    let end_label = self.cg_new_label("option.end");
+    self.cg_cbr(flag, some_label, none_label);
+    self.cg_emit_label(some_label);
+    let loaded = self.cg_reg("option.value");
+    self.cg_emit(loaded + " = load " + cg_llvm_ty(inner) + ", ptr " + slot);
+    let some_value = self.cg_construct_variant(ty, 0, [cg_val(inner, loaded)]);
+    self.cg_emit("store ptr " + some_value.repr + ", ptr " + slot_result);
+    self.cg_br(end_label);
+    self.cg_emit_label(none_label);
+    let none_value = self.cg_construct_variant(ty, 1, []);
+    self.cg_emit("store ptr " + none_value.repr + ", ptr " + slot_result);
+    self.cg_br(end_label);
+    self.cg_emit_label(end_label);
+    let result = self.cg_reg("option.out");
+    self.cg_emit(result + " = load ptr, ptr " + slot_result);
+    return cg_val(ty, result);
+}
+
+fn cg_option_result_method(self: &var Self, receiver: Expr, method: String, args: [Expr], span: Span) -> CgVal {
+    let recv_ty = cg_auto_deref(self.cg_ty_of(receiver));
+    let value = self.cg_expr(receiver);
+    if (method == "is_some" || method == "is_none" || method == "is_ok" || method == "is_err") {
+        let tag = self.cg_enum_tag(value.repr, recv_ty);
+        let expected = cg_pick_int(method == "is_some" || method == "is_ok", 0, 1);
+        let tmp = self.cg_reg("tag.cmp");
+        self.cg_emit(tmp + " = icmp eq i64 " + tag + ", " + expected.to_string());
+        return cg_val(Ty::TBool, tmp);
+    }
+    if (method == "unwrap" || method == "unwrap_err") {
+        let variant = cg_pick_int(method == "unwrap", 0, 1);
+        let field = self.cg_enum_field(value.repr, recv_ty, variant, 0);
+        return self.cg_own(field);
+    }
+    if (method == "unwrap_or") {
+        let inner = self.cg_variant_fields(recv_ty, 0);
+        var inner_ty = Ty::TErr;
+        if (inner.len() > 0) {
+            inner_ty = inner[0];
+        }
+        let default_value = self.cg_coerce(self.cg_expr(args[0]), inner_ty, args[0].span);
+        let slot = self.cg_alloca(inner_ty, "unwrap_or.slot");
+        let tag = self.cg_enum_tag(value.repr, recv_ty);
+        let is_some = self.cg_reg("unwrap_or.some");
+        self.cg_emit(is_some + " = icmp eq i64 " + tag + ", 0");
+        let some_label = self.cg_new_label("unwrap_or.some");
+        let none_label = self.cg_new_label("unwrap_or.none");
+        let end_label = self.cg_new_label("unwrap_or.end");
+        self.cg_cbr(is_some, some_label, none_label);
+        self.cg_emit_label(some_label);
+        let good = self.cg_enum_field(value.repr, recv_ty, 0, 0);
+        self.cg_emit("store " + cg_llvm_ty(inner_ty) + " " + good.repr + ", ptr " + slot);
+        self.cg_br(end_label);
+        self.cg_emit_label(none_label);
+        self.cg_emit("store " + cg_llvm_ty(inner_ty) + " " + default_value.repr + ", ptr "
+            + slot);
+        self.cg_br(end_label);
+        self.cg_emit_label(end_label);
+        let result = self.cg_reg("unwrap_or.value");
+        self.cg_emit(result + " = load " + cg_llvm_ty(inner_ty) + ", ptr " + slot);
+        return cg_val(inner_ty, result);
+    }
+    if (method == "ok_or") {
+        let result_ty = self.cg_ty_of_span(span);
+        let ok_fields = self.cg_variant_fields(result_ty, 0);
+        let err_fields = self.cg_variant_fields(result_ty, 1);
+        var ok_ty = Ty::TErr;
+        var err_ty = Ty::TErr;
+        if (ok_fields.len() > 0) {
+            ok_ty = ok_fields[0];
+        }
+        if (err_fields.len() > 0) {
+            err_ty = err_fields[0];
+        }
+        let err_value = self.cg_coerce(self.cg_expr(args[0]), err_ty, args[0].span);
+        let slot = self.cg_alloca(result_ty, "ok_or.slot");
+        let tag = self.cg_enum_tag(value.repr, recv_ty);
+        let is_some = self.cg_reg("ok_or.some");
+        self.cg_emit(is_some + " = icmp eq i64 " + tag + ", 0");
+        let some_label = self.cg_new_label("ok_or.some");
+        let none_label = self.cg_new_label("ok_or.none");
+        let end_label = self.cg_new_label("ok_or.end");
+        self.cg_cbr(is_some, some_label, none_label);
+        self.cg_emit_label(some_label);
+        let good = self.cg_enum_field(value.repr, recv_ty, 0, 0);
+        let ok_value = self.cg_construct_variant(result_ty, 0, [good]);
+        self.cg_emit("store ptr " + ok_value.repr + ", ptr " + slot);
+        self.cg_br(end_label);
+        self.cg_emit_label(none_label);
+        let err_value2 = self.cg_construct_variant(result_ty, 1, [self.cg_own(err_value)]);
+        self.cg_emit("store ptr " + err_value2.repr + ", ptr " + slot);
+        self.cg_br(end_label);
+        self.cg_emit_label(end_label);
+        let result = self.cg_reg("ok_or.out");
+        self.cg_emit(result + " = load ptr, ptr " + slot);
+        return cg_val(result_ty, result);
+    }
+    self.cg_unsupported("Option/Result method `" + method + "`", span);
+    return cg_unit();
+}
+
+// ---------------------------------------------------------------------------
+// Standard library calls
+// ---------------------------------------------------------------------------
+
+fn cg_string_data(self: &var Self, value: CgVal) -> String {
+    let tmp = self.cg_reg("str.data");
+    self.cg_emit(tmp + " = call ptr @tess_str_data(ptr " + value.repr + ")");
+    return tmp;
+}
+
+fn cg_string_len_value(self: &var Self, value: CgVal) -> String {
+    let tmp = self.cg_reg("str.len");
+    self.cg_emit(tmp + " = call i64 @tess_str_len(ptr " + value.repr + ")");
+    return tmp;
+}
+
+fn cg_construct_error(self: &var Self, code: Int, message: CgVal) -> CgVal {
+    let ty = Ty::TStruct("Error", []);
+    let fields = self.cg_struct_fields(ty);
+    let object = self.cg_reg("error.obj");
+    self.cg_emit(object + " = call ptr @tess_alloc(i64 " + self.cg_object_size(ty).to_string()
+        + ")");
+    let struct_ty = cg_llvm_fields(fields);
+    let code_ptr = self.cg_reg("error.code");
+    self.cg_emit(code_ptr + " = getelementptr " + struct_ty + ", ptr " + object
+        + ", i32 0, i32 0");
+    self.cg_emit("store i64 " + code.to_string() + ", ptr " + code_ptr);
+    let msg_ptr = self.cg_reg("error.msg");
+    self.cg_emit(msg_ptr + " = getelementptr " + struct_ty + ", ptr " + object
+        + ", i32 0, i32 1");
+    self.cg_emit("store ptr " + message.repr + ", ptr " + msg_ptr);
+    return cg_val(ty, object);
+}
+
+fn cg_construct_last_error(self: &var Self) -> CgVal {
+    let message = self.cg_reg("last.error");
+    self.cg_emit(message + " = call ptr @tess_last_error()");
+    return self.cg_construct_error(0, cg_val(Ty::TString, message));
+}
+
+fn cg_construct_output(self: &var Self, code: String, out: String, err_text: String) -> CgVal {
+    let ty = Ty::TStruct("Output", []);
+    let fields = self.cg_struct_fields(ty);
+    let object = self.cg_reg("output.obj");
+    self.cg_emit(object + " = call ptr @tess_alloc(i64 " + self.cg_object_size(ty).to_string()
+        + ")");
+    let struct_ty = cg_llvm_fields(fields);
+    let code_ptr = self.cg_reg("output.code");
+    self.cg_emit(code_ptr + " = getelementptr " + struct_ty + ", ptr " + object
+        + ", i32 0, i32 0");
+    self.cg_emit("store i64 " + code + ", ptr " + code_ptr);
+    let out_ptr = self.cg_reg("output.out");
+    self.cg_emit(out_ptr + " = getelementptr " + struct_ty + ", ptr " + object
+        + ", i32 0, i32 1");
+    self.cg_emit("store ptr " + out + ", ptr " + out_ptr);
+    let err_ptr = self.cg_reg("output.err");
+    self.cg_emit(err_ptr + " = getelementptr " + struct_ty + ", ptr " + object
+        + ", i32 0, i32 2");
+    self.cg_emit("store ptr " + err_text + ", ptr " + err_ptr);
+    return cg_val(ty, object);
+}
+
+fn cg_std_call(self: &var Self, full: String, args: [Expr], span: Span) -> CgVal {
+    if (full == "std::cli::args") {
+        let tmp = self.cg_reg("cli.args");
+        self.cg_emit(tmp + " = call ptr @tess_cli_args()");
+        return cg_val(Ty::TArray(Ty::TString), tmp);
+    }
+    if (full == "std::cli::exit") {
+        let code = self.cg_coerce(self.cg_expr(args[0]), Ty::TInt("Int64"), args[0].span);
+        let narrowed = self.cg_reg("exit.code");
+        self.cg_emit(narrowed + " = trunc i64 " + code.repr + " to i32");
+        self.cg_emit("call void @tess_exit(i32 " + narrowed + ")");
+        self.cg_emit("unreachable");
+        self.terminated = true;
+        return cg_unit();
+    }
+    if (full == "std::cli::env") {
+        let name = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+        let pointer = self.cg_reg("cli.env");
+        self.cg_emit(pointer + " = call ptr @tess_cli_env(ptr " + name.repr + ")");
+        let ty = self.cg_ty_of_span(span);
+        return self.cg_option_from_null(ty, pointer, Ty::TString);
+    }
+    if (full == "std::fs::read_text") {
+        return self.cg_fs_read_text(args, span);
+    }
+    if (full == "std::fs::write_text") {
+        return self.cg_fs_write_text(args, span);
+    }
+    if (full == "std::fs::copy") {
+        return self.cg_fs_copy(args, span);
+    }
+    if (full == "std::fs::exists") {
+        let path = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+        let data = self.cg_string_data(path);
+        let len = self.cg_string_len_value(path);
+        let raw = self.cg_reg("fs.exists");
+        self.cg_emit(raw + " = call i32 @tess_fs_exists(ptr " + data + ", i64 " + len + ")");
+        return cg_val(Ty::TBool, self.cg_bool_of_i32(raw));
+    }
+    if (full == "std::fs::remove") {
+        let result_ty = self.cg_ty_of_span(span);
+        let path = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+        let data = self.cg_string_data(path);
+        let len = self.cg_string_len_value(path);
+        let code = self.cg_reg("fs.remove");
+        self.cg_emit(code + " = call i32 @tess_fs_remove(ptr " + data + ", i64 " + len + ")");
+        return self.cg_finish_unit_result(result_ty, code, "fs.remove");
+    }
+    if (full == "std::fs::list_dir") {
+        let result_ty = self.cg_ty_of_span(span);
+        let path = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+        let data = self.cg_string_data(path);
+        let len = self.cg_string_len_value(path);
+        let pointer = self.cg_reg("fs.list");
+        self.cg_emit(pointer + " = call ptr @tess_fs_list_dir(ptr " + data + ", i64 " + len + ")");
+        return self.cg_finish_pointer_result(result_ty, pointer, Ty::TArray(Ty::TString), "fs.list");
+    }
+    if (full == "std::process::run") {
+        return self.cg_process_run(args, span);
+    }
+    if (full == "std::path::join") {
+        let a = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+        let b = self.cg_coerce(self.cg_expr(args[1]), Ty::TString, args[1].span);
+        let tmp = self.cg_reg("path.join");
+        self.cg_emit(tmp + " = call ptr @tess_path_join(ptr " + a.repr + ", ptr " + b.repr + ")");
+        return cg_val(Ty::TString, tmp);
+    }
+    if (full == "std::path::basename" || full == "std::path::dirname") {
+        let path = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+        let runtime = cg_pick_str(full == "std::path::basename", "tess_path_basename",
+            "tess_path_dirname");
+        let tmp = self.cg_reg("path.part");
+        self.cg_emit(tmp + " = call ptr @" + runtime + "(ptr " + path.repr + ")");
+        return cg_val(Ty::TString, tmp);
+    }
+    if (full == "std::path::extension") {
+        let ty = self.cg_ty_of_span(span);
+        let path = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+        let pointer = self.cg_reg("path.ext");
+        self.cg_emit(pointer + " = call ptr @tess_path_extension(ptr " + path.repr + ")");
+        return self.cg_option_from_null(ty, pointer, Ty::TString);
+    }
+    self.cg_unsupported("standard library function `" + full + "`", span);
+    return cg_unit();
+}
+
+fn cg_option_from_null(self: &var Self, ty: Ty, pointer: String, inner_ty: Ty) -> CgVal {
+    let is_some = self.cg_reg("option.nonnull");
+    self.cg_emit(is_some + " = icmp ne ptr " + pointer + ", null");
+    let slot = self.cg_alloca(inner_ty, "option.ptr");
+    self.cg_emit("store ptr " + pointer + ", ptr " + slot);
+    return self.cg_option_from_flag(ty, is_some, slot, inner_ty);
+}
+
+fn cg_finish_pointer_result(self: &var Self, result_ty: Ty, pointer: String, ok_ty: Ty, prefix: String) -> CgVal {
+    let slot = self.cg_alloca(result_ty, prefix + ".slot");
+    let is_null = self.cg_reg(prefix + ".null");
+    self.cg_emit(is_null + " = icmp eq ptr " + pointer + ", null");
+    let ok_label = self.cg_new_label(prefix + ".ok");
+    let err_label = self.cg_new_label(prefix + ".err");
+    let end_label = self.cg_new_label(prefix + ".end");
+    self.cg_cbr(is_null, err_label, ok_label);
+
+    self.cg_emit_label(ok_label);
+    let ok_value = self.cg_construct_variant(result_ty, 0, [cg_val(ok_ty, pointer)]);
+    self.cg_emit("store ptr " + ok_value.repr + ", ptr " + slot);
+    self.cg_br(end_label);
+
+    self.cg_emit_label(err_label);
+    let error = self.cg_construct_last_error();
+    let err_value = self.cg_construct_variant(result_ty, 1, [error]);
+    self.cg_emit("store ptr " + err_value.repr + ", ptr " + slot);
+    self.cg_br(end_label);
+
+    self.cg_emit_label(end_label);
+    let result = self.cg_reg(prefix + ".out");
+    self.cg_emit(result + " = load ptr, ptr " + slot);
+    return cg_val(result_ty, result);
+}
+
+fn cg_finish_unit_result(self: &var Self, result_ty: Ty, code: String, prefix: String) -> CgVal {
+    let ok_flag = self.cg_reg(prefix + ".okflag");
+    self.cg_emit(ok_flag + " = icmp eq i32 " + code + ", 0");
+    let slot = self.cg_alloca(result_ty, prefix + ".slot");
+    let ok_label = self.cg_new_label(prefix + ".ok");
+    let err_label = self.cg_new_label(prefix + ".err");
+    let end_label = self.cg_new_label(prefix + ".end");
+    self.cg_cbr(ok_flag, ok_label, err_label);
+
+    self.cg_emit_label(ok_label);
+    let ok_value = self.cg_construct_variant(result_ty, 0, [cg_unit()]);
+    self.cg_emit("store ptr " + ok_value.repr + ", ptr " + slot);
+    self.cg_br(end_label);
+
+    self.cg_emit_label(err_label);
+    let error = self.cg_construct_last_error();
+    let err_value = self.cg_construct_variant(result_ty, 1, [error]);
+    self.cg_emit("store ptr " + err_value.repr + ", ptr " + slot);
+    self.cg_br(end_label);
+
+    self.cg_emit_label(end_label);
+    let result = self.cg_reg(prefix + ".out");
+    self.cg_emit(result + " = load ptr, ptr " + slot);
+    return cg_val(result_ty, result);
+}
+
+fn cg_fs_read_text(self: &var Self, args: [Expr], span: Span) -> CgVal {
+    let result_ty = self.cg_ty_of_span(span);
+    let path = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+    let data = self.cg_string_data(path);
+    let len = self.cg_string_len_value(path);
+    let out_len = self.cg_alloca(Ty::TInt("Int64"), "fs.out_len");
+    let pointer = self.cg_reg("fs.read");
+    self.cg_emit(pointer + " = call ptr @tess_fs_read_text(ptr " + data + ", i64 " + len
+        + ", ptr " + out_len + ")");
+
+    let slot = self.cg_alloca(result_ty, "fs.read.slot");
+    let is_null = self.cg_reg("fs.null");
+    self.cg_emit(is_null + " = icmp eq ptr " + pointer + ", null");
+    let ok_label = self.cg_new_label("fs.read.ok");
+    let err_label = self.cg_new_label("fs.read.err");
+    let end_label = self.cg_new_label("fs.read.end");
+    self.cg_cbr(is_null, err_label, ok_label);
+
+    self.cg_emit_label(ok_label);
+    let length = self.cg_reg("fs.len");
+    self.cg_emit(length + " = load i64, ptr " + out_len);
+    let text = self.cg_reg("fs.text");
+    self.cg_emit(text + " = call ptr @tess_str_new(ptr " + pointer + ", i64 " + length + ")");
+    self.cg_emit("call void @tess_free(ptr " + pointer + ")");
+    let ok_value = self.cg_construct_variant(result_ty, 0, [cg_val(Ty::TString, text)]);
+    self.cg_emit("store ptr " + ok_value.repr + ", ptr " + slot);
+    self.cg_br(end_label);
+
+    self.cg_emit_label(err_label);
+    let error = self.cg_construct_last_error();
+    let err_value = self.cg_construct_variant(result_ty, 1, [error]);
+    self.cg_emit("store ptr " + err_value.repr + ", ptr " + slot);
+    self.cg_br(end_label);
+
+    self.cg_emit_label(end_label);
+    let result = self.cg_reg("fs.read.out");
+    self.cg_emit(result + " = load ptr, ptr " + slot);
+    return cg_val(result_ty, result);
+}
+
+fn cg_fs_write_text(self: &var Self, args: [Expr], span: Span) -> CgVal {
+    let result_ty = self.cg_ty_of_span(span);
+    let path = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+    let text = self.cg_coerce(self.cg_expr(args[1]), Ty::TString, args[1].span);
+    let path_data = self.cg_string_data(path);
+    let path_len = self.cg_string_len_value(path);
+    let text_data = self.cg_string_data(text);
+    let text_len = self.cg_string_len_value(text);
+    let code = self.cg_reg("fs.write");
+    self.cg_emit(code + " = call i32 @tess_fs_write_text(ptr " + path_data + ", i64 "
+        + path_len + ", ptr " + text_data + ", i64 " + text_len + ")");
+    return self.cg_finish_unit_result(result_ty, code, "fs.write");
+}
+
+fn cg_fs_copy(self: &var Self, args: [Expr], span: Span) -> CgVal {
+    let result_ty = self.cg_ty_of_span(span);
+    let from = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+    let to = self.cg_coerce(self.cg_expr(args[1]), Ty::TString, args[1].span);
+    let from_data = self.cg_string_data(from);
+    let from_len = self.cg_string_len_value(from);
+    let to_data = self.cg_string_data(to);
+    let to_len = self.cg_string_len_value(to);
+    let code = self.cg_reg("fs.copy");
+    self.cg_emit(code + " = call i32 @tess_fs_copy(ptr " + from_data + ", i64 " + from_len
+        + ", ptr " + to_data + ", i64 " + to_len + ")");
+    return self.cg_finish_unit_result(result_ty, code, "fs.copy");
+}
+
+fn cg_process_run(self: &var Self, args: [Expr], span: Span) -> CgVal {
+    let result_ty = self.cg_ty_of_span(span);
+    let program = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+    let program_data = self.cg_string_data(program);
+    let program_len = self.cg_string_len_value(program);
+    let arg_ty = self.cg_ty_of(args[1]);
+    let arg_value = self.cg_coerce(self.cg_expr(args[1]), arg_ty, args[1].span);
+    let pointer = self.cg_reg("process");
+    self.cg_emit(pointer + " = call ptr @tess_process_run(ptr " + program_data + ", i64 "
+        + program_len + ", ptr " + arg_value.repr + ")");
+
+    let slot = self.cg_alloca(result_ty, "process.slot");
+    let is_null = self.cg_reg("process.null");
+    self.cg_emit(is_null + " = icmp eq ptr " + pointer + ", null");
+    let ok_label = self.cg_new_label("process.ok");
+    let err_label = self.cg_new_label("process.err");
+    let end_label = self.cg_new_label("process.end");
+    self.cg_cbr(is_null, err_label, ok_label);
+
+    self.cg_emit_label(ok_label);
+    let raw_ty = "{ i64, ptr, ptr }";
+    let code_ptr = self.cg_reg("process.code.ptr");
+    self.cg_emit(code_ptr + " = getelementptr " + raw_ty + ", ptr " + pointer
+        + ", i32 0, i32 0");
+    let code = self.cg_reg("process.code");
+    self.cg_emit(code + " = load i64, ptr " + code_ptr);
+    let out_ptr = self.cg_reg("process.out.ptr");
+    self.cg_emit(out_ptr + " = getelementptr " + raw_ty + ", ptr " + pointer
+        + ", i32 0, i32 1");
+    let out = self.cg_reg("process.out");
+    self.cg_emit(out + " = load ptr, ptr " + out_ptr);
+    let err_ptr = self.cg_reg("process.err.ptr");
+    self.cg_emit(err_ptr + " = getelementptr " + raw_ty + ", ptr " + pointer
+        + ", i32 0, i32 2");
+    let err_text = self.cg_reg("process.err");
+    self.cg_emit(err_text + " = load ptr, ptr " + err_ptr);
+    self.cg_emit("call void @tess_free(ptr " + pointer + ")");
+    let output = self.cg_construct_output(code, out, err_text);
+    let ok_value = self.cg_construct_variant(result_ty, 0, [output]);
+    self.cg_emit("store ptr " + ok_value.repr + ", ptr " + slot);
+    self.cg_br(end_label);
+
+    self.cg_emit_label(err_label);
+    let error = self.cg_construct_last_error();
+    let err_value = self.cg_construct_variant(result_ty, 1, [error]);
+    self.cg_emit("store ptr " + err_value.repr + ", ptr " + slot);
+    self.cg_br(end_label);
+
+    self.cg_emit_label(end_label);
+    let result = self.cg_reg("process.out.value");
+    self.cg_emit(result + " = load ptr, ptr " + slot);
+    return cg_val(result_ty, result);
+}
+
+// ---------------------------------------------------------------------------
+// Pattern matching
+// ---------------------------------------------------------------------------
+
+fn cg_pattern_plan(self: &Self, ty: Ty, pattern: Pattern) -> CgPatternPlan {
+    var plan = CgPatternPlan {
+        conditions: [],
+        bindings: [],
+    };
+    let empty_path: [CgStep] = [];
+    return self.cg_pattern_into_sub(ty, pattern, empty_path, plan);
+}
+
+fn cg_path_append(self: &Self, base: [CgStep], variant: Int, field: Int) -> [CgStep] {
+    var out: [CgStep] = [];
+    var i = 0;
+    while (i < base.len()) {
+        out.push(base[i]);
+        i = i + 1;
+    }
+    out.push(CgStep { variant: variant, field: field });
+    return out;
+}
+
+fn cg_pattern_into_sub(self: &Self, ty: Ty, pattern: Pattern, path: [CgStep], plan: CgPatternPlan) -> CgPatternPlan {
+    match (pattern.kind) {
+        case PLiteral(literal) => {
+            var next = plan;
+            next.conditions.push(CgCondition {
+                is_tag: false,
+                path: path,
+                tag: 0,
+                literal: literal,
+            });
+            return next;
+        }
+        case PNone => {
+            var next = plan;
+            next.conditions.push(CgCondition {
+                is_tag: true,
+                path: path,
+                tag: 1,
+                literal: expr_error(pattern.span),
+            });
+            return next;
+        }
+        case PVariant(name, args) => {
+            let tag = self.cg_variant_tag(ty, name.name);
+            if (tag < 0) {
+                var next = plan;
+                match (args) {
+                    case none => {
+                        next.bindings.push(CgBinding {
+                            name: name.name,
+                            ty: ty,
+                            path: path,
+                        });
+                    }
+                    case some(_) => {}
+                }
+                return next;
+            }
+            var next = plan;
+            next.conditions.push(CgCondition {
+                is_tag: true,
+                path: path,
+                tag: tag,
+                literal: expr_error(pattern.span),
+            });
+            let fields = self.cg_variant_fields(ty, tag);
+            match (args) {
+                case some(sub_patterns) => {
+                    var i = 0;
+                    while (i < sub_patterns.len() && i < fields.len()) {
+                        let deeper = self.cg_path_append(path, tag, i);
+                        next = self.cg_pattern_into_sub(fields[i], sub_patterns[i], deeper, next);
+                        i = i + 1;
+                    }
+                }
+                case none => {}
+            }
+            return next;
+        }
+        default => {
+            return plan;
+        }
+    }
+}
+
+fn cg_resolve_path(self: &var Self, scrutinee: CgVal, path: [CgStep]) -> CgVal {
+    var current = scrutinee;
+    var i = 0;
+    while (i < path.len()) {
+        let step = path[i];
+        current = self.cg_enum_field(current.repr, current.ty, step.variant, step.field);
+        i = i + 1;
+    }
+    return current;
+}
+
+fn cg_match(self: &var Self, scrutinee_expr: Expr, arms: [MatchArm]) -> Unit {
+    let scrutinee_ty = self.cg_ty_of(scrutinee_expr);
+    let scrutinee = self.cg_expr(scrutinee_expr);
+    let end_label = self.cg_new_label("match.end");
+    var i = 0;
+    while (i < arms.len()) {
+        let arm = arms[i];
+        var plan = CgPatternPlan {
+            conditions: [],
+            bindings: [],
+        };
+        match (arm.pattern) {
+            case some(pattern) => {
+                plan = self.cg_pattern_plan(scrutinee_ty, pattern);
+            }
+            case none => {}
+        }
+        let body_label = self.cg_new_label("match.arm");
+        let next_label = self.cg_new_label("match.next");
+        self.cg_emit_conditions(plan.conditions, scrutinee, body_label, next_label);
+
+        self.cg_emit_label(body_label);
+        self.depth = self.depth + 1;
+        var b = 0;
+        while (b < plan.bindings.len()) {
+            let binding = plan.bindings[b];
+            let value = self.cg_resolve_path(scrutinee, binding.path);
+            let owned = self.cg_own(value);
+            let slot = self.cg_alloca(binding.ty, "pattern." + binding.name);
+            self.cg_emit("store " + cg_llvm_ty(binding.ty) + " " + owned.repr
+                + ", ptr " + slot);
+            self.cg_bind_local(binding.name, binding.ty, slot, false);
+            b = b + 1;
+        }
+        self.cg_compile_block(arm.body);
+        self.depth = self.depth - 1;
+        if (!self.terminated) {
+            self.cg_br(end_label);
+        }
+        self.cg_emit_label(next_label);
+        i = i + 1;
+    }
+    if (!self.terminated) {
+        self.cg_br(end_label);
+    }
+    self.cg_emit_label(end_label);
+    return;
+}
+
+fn cg_emit_conditions(self: &var Self, conditions: [CgCondition], scrutinee: CgVal, body_label: String, fail_label: String) -> Unit {
+    if (conditions.len() == 0) {
+        self.cg_br(body_label);
+        return;
+    }
+    var i = 0;
+    while (i < conditions.len()) {
+        let condition = conditions[i];
+        let ok_label = self.cg_new_label("pattern.ok");
+        if (condition.is_tag) {
+            let value = self.cg_resolve_path(scrutinee, condition.path);
+            let tag = self.cg_enum_tag(value.repr, value.ty);
+            let cmp = self.cg_reg("pattern.tag");
+            self.cg_emit(cmp + " = icmp eq i64 " + tag + ", " + condition.tag.to_string());
+            self.cg_cbr(cmp, ok_label, fail_label);
+        } else {
+            let value = self.cg_resolve_path(scrutinee, condition.path);
+            let literal = self.cg_expr(condition.literal);
+            let equal = self.cg_values_equal(value, literal);
+            self.cg_cbr(equal, ok_label, fail_label);
+        }
+        self.cg_emit_label(ok_label);
+        i = i + 1;
+    }
+    self.cg_br(body_label);
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Expression dispatch
+// ---------------------------------------------------------------------------
+
+fn cg_expr(self: &var Self, expr: Expr) -> CgVal {
+    match (expr.kind) {
+        case EInt(text) => {
+            var value = 0;
+            match (parse_int_literal(text)) {
+                case some(parsed) => {
+                    value = parsed;
+                }
+                case none => {}
+            }
+            let ty = self.cg_ty_of(expr);
+            return cg_val(ty, value.to_string());
+        }
+        case EFloat(_) => {
+            self.cg_unsupported("floating-point literals", expr.span);
+            return cg_unit();
+        }
+        case EStr(text) => {
+            return cg_val(Ty::TString, self.cg_global_string(text));
+        }
+        case EChar(_) => {
+            self.cg_unsupported("character literals", expr.span);
+            return cg_unit();
+        }
+        case EBool(value) => {
+            if (value) {
+                return cg_val(Ty::TBool, "true");
+            }
+            return cg_val(Ty::TBool, "false");
+        }
+        case EUnit => {
+            return cg_unit();
+        }
+        case ENone => {
+            let ty = self.cg_ty_of(expr);
+            return self.cg_construct_variant(ty, 1, []);
+        }
+        case ESelf => {
+            let index = self.cg_lookup("self");
+            if (index >= 0) {
+                return self.cg_load_local(self.locals[index], "self");
+            }
+            self.cg_fail("E3001", "`self` is not available here", expr.span);
+            return cg_unit();
+        }
+        case EPath(path) => {
+            return self.cg_expr_path(path, expr);
+        }
+        case ECall(callee, args) => {
+            return self.cg_call(callee, args, expr.span);
+        }
+        case EMethod(receiver, method, args) => {
+            return self.cg_method_call(receiver, method, args, expr.span);
+        }
+        case EField(receiver, field) => {
+            return self.cg_field_access(receiver, field);
+        }
+        case EIndex(target, index) => {
+            return self.cg_index_access(target, index);
+        }
+        case EUnary(op, operand) => {
+            return self.cg_unary(op, operand, expr.span);
+        }
+        case EBinary(op, left, right) => {
+            return self.cg_binary(left, op, right, expr.span);
+        }
+        case ECast(inner, ty, unchecked) => {
+            return self.cg_cast(inner, expr.span);
+        }
+        case ETry(inner) => {
+            return self.cg_try(inner, expr.span);
+        }
+        case EArray(elems) => {
+            return self.cg_compile_array(expr, elems);
+        }
+        case EArrayRepeat(elem, len) => {
+            return self.cg_compile_array_repeat(expr, elem, len);
+        }
+        case EStruct(path, fields) => {
+            return self.cg_struct_literal(expr, fields);
+        }
+        case ELambda(_, _, _) => {
+            self.cg_unsupported("lambdas", expr.span);
+            return cg_unit();
+        }
+        case EParen(inner) => {
+            return self.cg_expr(inner);
+        }
+        case EUnsafe(block) => {
+            self.cg_compile_block(block);
+            return cg_unit();
+        }
+        case EError => {
+            return cg_unit();
+        }
+    }
+    return cg_unit();
+}
+
+fn cg_expr_path(self: &var Self, path: Path, expr: Expr) -> CgVal {
+    if (path.segments.len() == 1) {
+        let name = path.segments[0].name;
+        let index = self.cg_lookup(name);
+        if (index >= 0) {
+            return self.cg_load_local(self.locals[index], name);
+        }
+        match (self.cg_find_const(name)) {
+            case some(constant) => {
+                return self.cg_expr(constant.value);
+            }
+            case none => {}
+        }
+        let ty = self.cg_ty_of(expr);
+        let tag = self.cg_variant_tag(ty, name);
+        if (tag >= 0) {
+            return self.cg_construct_variant(ty, tag, []);
+        }
+        self.cg_fail("E3001", "undefined name `" + name + "`", path.span);
+        return cg_unit();
+    }
+    if (path.segments.len() == 2) {
+        let type_name = path.segments[0].name;
+        let variant_name = path.segments[1].name;
+        match (self.cg_find_enum(type_name)) {
+            case some(_) => {
+                let ty = self.cg_ty_of(expr);
+                let tag = self.cg_variant_tag(ty, variant_name);
+                if (tag >= 0) {
+                    return self.cg_construct_variant(ty, tag, []);
+                }
+            }
+            case none => {}
+        }
+    }
+    self.cg_unsupported("module paths", path.span);
+    return cg_unit();
+}
+
+}

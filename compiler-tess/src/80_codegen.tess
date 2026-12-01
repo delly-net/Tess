@@ -1,0 +1,2028 @@
+/// M7 code generation for the bootstrap compiler: textual LLVM IR.
+///
+/// Mirrors the reference backend in `compiler/src/codegen.rs` but emits LLVM
+/// IR text instead of driving inkwell, then links with clang and `runtime.c`.
+/// Expression ABI types come from the checker's span-keyed type table
+/// (`SemaOutput.table`); generic bodies are substituted during monomorphisation.
+
+struct CgVal {
+    var ty: Ty,
+    var repr: String,
+    var owned: Bool,
+}
+
+struct CgLocal {
+    var name: String,
+    var ty: Ty,
+    var ptr: String,
+    var mutable: Bool,
+    var depth: Int,
+}
+
+struct CgLoop {
+    var break_label: String,
+    var continue_label: String,
+    var scope_depth: Int,
+}
+
+struct CgPlace {
+    var ty: Ty,
+    var ptr: String,
+}
+
+struct CgMethodDecl {
+    var self_name: String,
+    var decl: FnDecl,
+}
+
+struct CgConstDecl {
+    var name: String,
+    var value: Expr,
+}
+
+struct Cg {
+    var sema: SemaOutput,
+    var fn_decls: [FnDecl],
+    var method_decls: [CgMethodDecl],
+    var tests: [TestDecl],
+    var const_decls: [CgConstDecl],
+    var out: String,
+    var defines: String,
+    var globals: String,
+    var body: String,
+    var entry: String,
+    var reg: Int,
+    var label_seq: Int,
+    var global_seq: Int,
+    var terminated: Bool,
+    var locals: [CgLocal],
+    var depth: Int,
+    var loops: [CgLoop],
+    var fn_ret: Ty,
+    var subst: [SubstEntry],
+    var cur_self: Ty,
+    var emitted: [String],
+    var compiling: [String],
+    var diagnostics: [Diagnostic],
+    var failed: Bool,
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn cg_pick_str(cond: Bool, yes: String, no: String) -> String {
+    if (cond) {
+        return yes;
+    }
+    return no;
+}
+
+fn cg_pick_int(cond: Bool, yes: Int, no: Int) -> Int {
+    if (cond) {
+        return yes;
+    }
+    return no;
+}
+
+fn cg_val(ty: Ty, repr: String) -> CgVal {
+    return CgVal { ty: ty, repr: repr, owned: false };
+}
+
+fn cg_unit() -> CgVal {
+    return CgVal { ty: Ty::TUnit, repr: "", owned: false };
+}
+
+fn cg_ty_key(ty: Ty) -> String {
+    let text = ty_display(ty);
+    var out = "";
+    var i = 0;
+    let chars = text.chars();
+    while (i < chars.len()) {
+        let c = chars[i];
+        if (c == "_"
+            || (c >= "a" && c <= "z")
+            || (c >= "A" && c <= "Z")
+            || (c >= "0" && c <= "9")) {
+            out = out + c;
+        } else if (!out.ends_with("_")) {
+            out = out + "_";
+        }
+        i = i + 1;
+    }
+    let tail_chars = out.chars();
+    var limit = tail_chars.len();
+    while (limit > 0 && tail_chars[limit - 1] == "_") {
+        limit = limit - 1;
+    }
+    var trimmed = "";
+    var j = 0;
+    while (j < limit) {
+        trimmed = trimmed + tail_chars[j];
+        j = j + 1;
+    }
+    return trimmed;
+}
+
+fn cg_int_llvm(name: String) -> String {
+    if (name == "Int8" || name == "UInt8") {
+        return "i8";
+    }
+    if (name == "Int16" || name == "UInt16") {
+        return "i16";
+    }
+    if (name == "Int32" || name == "UInt32") {
+        return "i32";
+    }
+    return "i64";
+}
+
+fn cg_int_bits(name: String) -> Int {
+    if (name == "Int8" || name == "UInt8") {
+        return 8;
+    }
+    if (name == "Int16" || name == "UInt16") {
+        return 16;
+    }
+    if (name == "Int32" || name == "UInt32") {
+        return 32;
+    }
+    return 64;
+}
+
+fn cg_int_signed(name: String) -> Bool {
+    return name.starts_with("Int");
+}
+
+/// LLVM value type for a semantic type (Unit is represented as i8).
+fn cg_llvm_ty(ty: Ty) -> String {
+    match (ty) {
+        case TUnit => {
+            return "i8";
+        }
+        case TBool => {
+            return "i1";
+        }
+        case TChar => {
+            return "i32";
+        }
+        case TString => {
+            return "ptr";
+        }
+        case TInt(name) => {
+            return cg_int_llvm(name);
+        }
+        case TFloat(name) => {
+            if (name == "Float32") {
+                return "float";
+            }
+            return "double";
+        }
+        default => {}
+    }
+    return "ptr";
+}
+
+fn cg_ret_ty(ty: Ty) -> String {
+    match (ty) {
+        case TUnit => {
+            return "void";
+        }
+        default => {}
+    }
+    return cg_llvm_ty(ty);
+}
+
+fn cg_ty_list_eq(left: [Ty], right: [Ty]) -> Bool {
+    if (left.len() != right.len()) {
+        return false;
+    }
+    var i = 0;
+    while (i < left.len()) {
+        if (!cg_ty_eq(left[i], right[i])) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn cg_ty_eq(left: Ty, right: Ty) -> Bool {
+    match (left) {
+        case TUnit => {
+            match (right) {
+                case TUnit => {
+                    return true;
+                }
+                default => {}
+            }
+        }
+        case TBool => {
+            match (right) {
+                case TBool => {
+                    return true;
+                }
+                default => {}
+            }
+        }
+        case TChar => {
+            match (right) {
+                case TChar => {
+                    return true;
+                }
+                default => {}
+            }
+        }
+        case TString => {
+            match (right) {
+                case TString => {
+                    return true;
+                }
+                default => {}
+            }
+        }
+        case TInt(name) => {
+            match (right) {
+                case TInt(other) => {
+                    return name == other;
+                }
+                default => {}
+            }
+        }
+        case TFloat(name) => {
+            match (right) {
+                case TFloat(other) => {
+                    return name == other;
+                }
+                default => {}
+            }
+        }
+        case TArray(inner) => {
+            match (right) {
+                case TArray(other) => {
+                    return cg_ty_eq(inner, other);
+                }
+                case TArrayN(other, _) => {
+                    return cg_ty_eq(inner, other);
+                }
+                default => {}
+            }
+        }
+        case TArrayN(inner, _) => {
+            match (right) {
+                case TArray(other) => {
+                    return cg_ty_eq(inner, other);
+                }
+                case TArrayN(other, _) => {
+                    return cg_ty_eq(inner, other);
+                }
+                default => {}
+            }
+        }
+        case TOption(inner) => {
+            match (right) {
+                case TOption(other) => {
+                    return cg_ty_eq(inner, other);
+                }
+                default => {}
+            }
+        }
+        case TResult(ok_ty, err_ty) => {
+            match (right) {
+                case TResult(other_ok, other_err) => {
+                    return cg_ty_eq(ok_ty, other_ok) && cg_ty_eq(err_ty, other_err);
+                }
+                default => {}
+            }
+        }
+        case TRef(mutable, inner) => {
+            match (right) {
+                case TRef(other_mutable, other) => {
+                    return mutable == other_mutable && cg_ty_eq(inner, other);
+                }
+                default => {}
+            }
+        }
+        case TFn(params, ret) => {
+            match (right) {
+                case TFn(other_params, other_ret) => {
+                    return cg_ty_list_eq(params, other_params) && cg_ty_eq(ret, other_ret);
+                }
+                default => {}
+            }
+        }
+        case TStruct(name, args) => {
+            match (right) {
+                case TStruct(other_name, other_args) => {
+                    return name == other_name && cg_ty_list_eq(args, other_args);
+                }
+                default => {}
+            }
+        }
+        case TEnum(name, args) => {
+            match (right) {
+                case TEnum(other_name, other_args) => {
+                    return name == other_name && cg_ty_list_eq(args, other_args);
+                }
+                default => {}
+            }
+        }
+        case TGeneric(name) => {
+            match (right) {
+                case TGeneric(other) => {
+                    return name == other;
+                }
+                default => {}
+            }
+        }
+        case TVar(id) => {
+            match (right) {
+                case TVar(other) => {
+                    return id == other;
+                }
+                default => {}
+            }
+        }
+        case TErr => {
+            match (right) {
+                case TErr => {
+                    return true;
+                }
+                default => {}
+            }
+        }
+    }
+    return false;
+}
+
+fn cg_is_composite(ty: Ty) -> Bool {
+    match (ty) {
+        case TStruct(_, _) => {
+            return true;
+        }
+        case TEnum(_, _) => {
+            return true;
+        }
+        case TOption(_) => {
+            return true;
+        }
+        case TResult(_, _) => {
+            return true;
+        }
+        case TArray(_) => {
+            return true;
+        }
+        case TArrayN(_, _) => {
+            return true;
+        }
+        default => {}
+    }
+    return false;
+}
+
+fn cg_auto_deref(ty: Ty) -> Ty {
+    var current = ty;
+    while (true) {
+        match (current) {
+            case TRef(_, inner) => {
+                current = inner;
+            }
+            default => {
+                return current;
+            }
+        }
+    }
+    return current;
+}
+
+fn cg_value_size(ty: Ty) -> Int {
+    match (ty) {
+        case TUnit => {
+            return 0;
+        }
+        case TBool => {
+            return 1;
+        }
+        case TChar => {
+            return 4;
+        }
+        case TInt(name) => {
+            return cg_int_bits(name) / 8;
+        }
+        case TFloat(name) => {
+            if (name == "Float32") {
+                return 4;
+            }
+            return 8;
+        }
+        default => {}
+    }
+    return 8;
+}
+
+fn cg_value_align(ty: Ty) -> Int {
+    match (ty) {
+        case TUnit => {
+            return 1;
+        }
+        case TBool => {
+            return 1;
+        }
+        case TChar => {
+            return 4;
+        }
+        case TInt(name) => {
+            return cg_int_bits(name) / 8;
+        }
+        case TFloat(name) => {
+            if (name == "Float32") {
+                return 4;
+            }
+            return 8;
+        }
+        default => {}
+    }
+    return 8;
+}
+
+fn cg_align_up(offset: Int, align: Int) -> Int {
+    if (align <= 1) {
+        return offset;
+    }
+    let rem = offset % align;
+    if (rem == 0) {
+        return offset;
+    }
+    return offset + (align - rem);
+}
+
+fn cg_fields_size(fields: [FieldInfo]) -> Int {
+    var offset = 0;
+    var alignment = 1;
+    var i = 0;
+    while (i < fields.len()) {
+        let size = cg_value_size(fields[i].ty);
+        let align = cg_value_align(fields[i].ty);
+        offset = cg_align_up(offset, align);
+        offset = offset + size;
+        if (align > alignment) {
+            alignment = align;
+        }
+        i = i + 1;
+    }
+    return cg_align_up(offset, alignment);
+}
+
+fn cg_ty_list_size(fields: [Ty]) -> Int {
+    var offset = 0;
+    var alignment = 1;
+    var i = 0;
+    while (i < fields.len()) {
+        let size = cg_value_size(fields[i]);
+        let align = cg_value_align(fields[i]);
+        offset = cg_align_up(offset, align);
+        offset = offset + size;
+        if (align > alignment) {
+            alignment = align;
+        }
+        i = i + 1;
+    }
+    return cg_align_up(offset, alignment);
+}
+
+fn cg_payload_words(variants: [VariantInfo]) -> Int {
+    var max = 0;
+    var i = 0;
+    while (i < variants.len()) {
+        let size = cg_ty_list_size(variants[i].fields);
+        if (size > max) {
+            max = size;
+        }
+        i = i + 1;
+    }
+    var words = max / 8;
+    if (max % 8 != 0) {
+        words = words + 1;
+    }
+    if (words < 1) {
+        words = 1;
+    }
+    return words;
+}
+
+fn cg_llvm_fields(fields: [FieldInfo]) -> String {
+    var out = "{ ";
+    var i = 0;
+    while (i < fields.len()) {
+        if (i > 0) {
+            out = out + ", ";
+        }
+        out = out + cg_llvm_ty(fields[i].ty);
+        i = i + 1;
+    }
+    return out + " }";
+}
+
+fn cg_llvm_payload(fields: [Ty]) -> String {
+    var out = "{ ";
+    var i = 0;
+    while (i < fields.len()) {
+        if (i > 0) {
+            out = out + ", ";
+        }
+        out = out + cg_llvm_ty(fields[i]);
+        i = i + 1;
+    }
+    return out + " }";
+}
+
+fn cg_llvm_enum(variants: [VariantInfo]) -> String {
+    let words = cg_payload_words(variants);
+    return "{ i64, [" + words.to_string() + " x i64] }";
+}
+
+fn cg_array_llvm() -> String {
+    return "{ i64, ptr }";
+}
+
+fn cg_escape_ir(text: String) -> String {
+    var out = "";
+    var i = 0;
+    let chars = text.chars();
+    while (i < chars.len()) {
+        let c = chars[i];
+        if (c == "\"") {
+            out = out + "\\22";
+        } else if (c == "\\") {
+            out = out + "\\5C";
+        } else if (c == "\n") {
+            out = out + "\\0A";
+        } else if (c == "\r") {
+            out = out + "\\0D";
+        } else if (c == "\t") {
+            out = out + "\\09";
+        } else {
+            out = out + c;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cg_path_name(path: Path) -> String {
+    if (path.segments.len() == 0) {
+        return "";
+    }
+    return path.segments[path.segments.len() - 1].name;
+}
+
+// ---------------------------------------------------------------------------
+// Construction / lookup over the collected program
+// ---------------------------------------------------------------------------
+
+fn cg_new(program: Program, sema: SemaOutput) -> Cg {
+    var fn_decls: [FnDecl] = [];
+    var method_decls: [CgMethodDecl] = [];
+    var tests: [TestDecl] = [];
+    var const_decls: [CgConstDecl] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DFn(decl) => {
+                fn_decls.push(decl);
+            }
+            case DImpl(trait_ty, self_ty, methods) => {
+                let self_name = type_path_name(self_ty);
+                match (self_name) {
+                    case some(name) => {
+                        var j = 0;
+                        while (j < methods.len()) {
+                            method_decls.push(CgMethodDecl {
+                                self_name: name,
+                                decl: methods[j],
+                            });
+                            j = j + 1;
+                        }
+                    }
+                    case none => {}
+                }
+            }
+            case DTest(decl) => {
+                tests.push(decl);
+            }
+            case DConst(name, ty, value) => {
+                const_decls.push(CgConstDecl {
+                    name: name.name,
+                    value: value,
+                });
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    var locals: [CgLocal] = [];
+    var loops: [CgLoop] = [];
+    var emitted: [String] = [];
+    var compiling: [String] = [];
+    var diagnostics: [Diagnostic] = [];
+    var subst: [SubstEntry] = [];
+    return Cg {
+        sema: sema,
+        fn_decls: fn_decls,
+        method_decls: method_decls,
+        tests: tests,
+        const_decls: const_decls,
+        out: "",
+        defines: "",
+        globals: "",
+        body: "",
+        entry: "",
+        reg: 0,
+        label_seq: 0,
+        global_seq: 0,
+        terminated: false,
+        locals: locals,
+        depth: 0,
+        loops: loops,
+        fn_ret: Ty::TUnit,
+        subst: subst,
+        cur_self: Ty::TErr,
+        emitted: emitted,
+        compiling: compiling,
+        diagnostics: diagnostics,
+        failed: false,
+    };
+}
+
+impl Cg {
+fn cg_fail(self: &var Self, code: String, message: String, span: Span) -> Unit {
+    self.failed = true;
+    self.diagnostics.push(Diagnostic {
+        code: code,
+        message: message,
+        line: span.line,
+        col: span.col,
+        end_line: span.end_line,
+        end_col: span.end_col,
+    });
+    return;
+}
+
+fn cg_unsupported(self: &var Self, what: String, span: Span) -> Unit {
+    self.cg_fail("E4008", "code generation does not support " + what + " yet", span);
+    return;
+}
+
+fn cg_find_fn_decl(self: &Self, name: String) -> FnDecl? {
+    var i = 0;
+    while (i < self.fn_decls.len()) {
+        if (self.fn_decls[i].name.name == name) {
+            return some(self.fn_decls[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+fn cg_find_fn_info(self: &Self, name: String) -> FnInfo? {
+    var i = 0;
+    while (i < self.sema.functions.len()) {
+        if (self.sema.functions[i].name == name) {
+            return some(self.sema.functions[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+fn cg_find_struct(self: &Self, name: String) -> StructInfo? {
+    var i = 0;
+    while (i < self.sema.structs.len()) {
+        if (self.sema.structs[i].name == name) {
+            return some(self.sema.structs[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+fn cg_find_enum(self: &Self, name: String) -> EnumInfo? {
+    var i = 0;
+    while (i < self.sema.enums.len()) {
+        if (self.sema.enums[i].name == name) {
+            return some(self.sema.enums[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+fn cg_find_const(self: &Self, name: String) -> CgConstDecl? {
+    var i = 0;
+    while (i < self.const_decls.len()) {
+        if (self.const_decls[i].name == name) {
+            return some(self.const_decls[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+fn cg_find_method_info(self: &Self, self_name: String, method: String) -> FnInfo? {
+    var i = 0;
+    while (i < self.sema.impls.len()) {
+        if (self.sema.impls[i].self_name == self_name) {
+            var j = 0;
+            while (j < self.sema.impls[i].methods.len()) {
+                if (self.sema.impls[i].methods[j].name == method) {
+                    return some(self.sema.impls[i].methods[j].info);
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+fn cg_find_method_decl(self: &Self, self_name: String, method: String) -> FnDecl? {
+    var i = 0;
+    while (i < self.method_decls.len()) {
+        if (self.method_decls[i].self_name == self_name
+            && self.method_decls[i].decl.name.name == method) {
+            return some(self.method_decls[i].decl);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+fn cg_find_assoc_method(self: &Self, self_name: String, method: String) -> FnDecl? {
+    return self.cg_find_method_decl(self_name, method);
+}
+
+fn cg_import_full(self: &Self, alias: String) -> String? {
+    var i = 0;
+    while (i < self.sema.imports.len()) {
+        if (self.sema.imports[i].alias == alias) {
+            return some(self.sema.imports[i].full);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+// ---------------------------------------------------------------------------
+// Struct / enum instances (layout, generics substituted)
+// ---------------------------------------------------------------------------
+
+fn cg_struct_fields(self: &Self, ty: Ty) -> [FieldInfo] {
+    match (ty) {
+        case TStruct(name, args) => {
+            match (self.cg_find_struct(name)) {
+                case some(info) => {
+                    var map: [SubstEntry] = [];
+                    var i = 0;
+                    while (i < info.generics.len() && i < args.len()) {
+                        map.push(SubstEntry { name: info.generics[i], ty: args[i] });
+                        i = i + 1;
+                    }
+                    var fields: [FieldInfo] = [];
+                    i = 0;
+                    while (i < info.fields.len()) {
+                        fields.push(FieldInfo {
+                            name: info.fields[i].name,
+                            ty: subst_named(info.fields[i].ty, map),
+                            mutable: info.fields[i].mutable,
+                            has_default: info.fields[i].has_default,
+                        });
+                        i = i + 1;
+                    }
+                    return fields;
+                }
+                case none => {}
+            }
+        }
+        default => {}
+    }
+    let empty: [FieldInfo] = [];
+    return empty;
+}
+
+fn cg_enum_variants(self: &Self, ty: Ty) -> [VariantInfo] {
+    match (ty) {
+        case TOption(inner) => {
+            let payload: [Ty] = [inner];
+            let none_fields: [Ty] = [];
+            return [
+                VariantInfo { name: "some", fields: payload },
+                VariantInfo { name: "none", fields: none_fields },
+            ];
+        }
+        case TResult(ok_ty, err_ty) => {
+            let ok_fields: [Ty] = [ok_ty];
+            let err_fields: [Ty] = [err_ty];
+            return [
+                VariantInfo { name: "ok", fields: ok_fields },
+                VariantInfo { name: "err", fields: err_fields },
+            ];
+        }
+        case TEnum(name, args) => {
+            match (self.cg_find_enum(name)) {
+                case some(info) => {
+                    var map: [SubstEntry] = [];
+                    var i = 0;
+                    while (i < info.generics.len() && i < args.len()) {
+                        map.push(SubstEntry { name: info.generics[i], ty: args[i] });
+                        i = i + 1;
+                    }
+                    var variants: [VariantInfo] = [];
+                    i = 0;
+                    while (i < info.variants.len()) {
+                        var fields: [Ty] = [];
+                        var j = 0;
+                        while (j < info.variants[i].fields.len()) {
+                            fields.push(subst_named(info.variants[i].fields[j], map));
+                            j = j + 1;
+                        }
+                        variants.push(VariantInfo {
+                            name: info.variants[i].name,
+                            fields: fields,
+                        });
+                        i = i + 1;
+                    }
+                    return variants;
+                }
+                case none => {}
+            }
+        }
+        default => {}
+    }
+    let empty: [VariantInfo] = [];
+    return empty;
+}
+
+fn cg_variant_tag(self: &Self, ty: Ty, name: String) -> Int {
+    let variants = self.cg_enum_variants(ty);
+    var i = 0;
+    while (i < variants.len()) {
+        if (variants[i].name == name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn cg_object_size(self: &Self, ty: Ty) -> Int {
+    match (ty) {
+        case TStruct(_, _) => {
+            let fields = self.cg_struct_fields(ty);
+            return cg_fields_size(fields);
+        }
+        case TEnum(_, _) => {
+            return 8 + 8 * cg_payload_words(self.cg_enum_variants(ty));
+        }
+        case TOption(_) => {
+            return 8 + 8 * cg_payload_words(self.cg_enum_variants(ty));
+        }
+        case TResult(_, _) => {
+            return 8 + 8 * cg_payload_words(self.cg_enum_variants(ty));
+        }
+        case TArray(_) => {
+            return 16;
+        }
+        case TArrayN(_, _) => {
+            return 16;
+        }
+        default => {}
+    }
+    return 8;
+}
+
+// ---------------------------------------------------------------------------
+// IR emission primitives
+// ---------------------------------------------------------------------------
+
+fn cg_reg(self: &var Self, prefix: String) -> String {
+    self.reg = self.reg + 1;
+    return "%" + prefix + "." + self.reg.to_string();
+}
+
+fn cg_new_label(self: &var Self, prefix: String) -> String {
+    self.label_seq = self.label_seq + 1;
+    return prefix + "." + self.label_seq.to_string();
+}
+
+fn cg_emit(self: &var Self, line: String) -> Unit {
+    self.body = self.body + "  " + line + "\n";
+    return;
+}
+
+fn cg_emit_label(self: &var Self, label: String) -> Unit {
+    self.body = self.body + label + ":\n";
+    self.terminated = false;
+    return;
+}
+
+fn cg_ensure_open(self: &var Self) -> Unit {
+    if (self.terminated) {
+        let label = self.cg_new_label("dead");
+        self.cg_emit_label(label);
+    }
+    return;
+}
+
+fn cg_alloca(self: &var Self, ty: Ty, label: String) -> String {
+    self.reg = self.reg + 1;
+    let slot = "%" + label + "." + self.reg.to_string();
+    self.entry = self.entry + "  " + slot + " = alloca " + cg_llvm_ty(ty) + "\n";
+    return slot;
+}
+
+fn cg_br(self: &var Self, target: String) -> Unit {
+    self.cg_emit("br label %" + target);
+    self.terminated = true;
+    return;
+}
+
+fn cg_cbr(self: &var Self, cond: String, then_label: String, else_label: String) -> Unit {
+    self.cg_emit("br i1 " + cond + ", label %" + then_label + ", label %" + else_label);
+    self.terminated = true;
+    return;
+}
+
+fn cg_ret_void(self: &var Self) -> Unit {
+    self.cg_emit("ret void");
+    self.terminated = true;
+    return;
+}
+
+fn cg_ret_value(self: &var Self, ty: Ty, repr: String) -> Unit {
+    self.cg_emit("ret " + cg_llvm_ty(ty) + " " + repr);
+    self.terminated = true;
+    return;
+}
+
+fn cg_global_string(self: &var Self, text: String) -> String {
+    self.global_seq = self.global_seq + 1;
+    let name = "@.str." + self.global_seq.to_string();
+    let len = text.len() + 1;
+    self.globals = self.globals + name + " = private unnamed_addr constant ["
+        + len.to_string() + " x i8] c\"" + cg_escape_ir(text) + "\\00\"\n";
+    let value = self.cg_reg("str");
+    self.cg_emit(value + " = call ptr @tess_str_new(ptr " + name + ", i64 "
+        + text.len().to_string() + ")");
+    return value;
+}
+
+fn cg_zero(self: &Self, ty: Ty) -> String {
+    match (ty) {
+        case TBool => {
+            return "false";
+        }
+        case TInt(_) => {
+            return "0";
+        }
+        case TChar => {
+            return "0";
+        }
+        case TFloat(_) => {
+            return "0.0";
+        }
+        default => {}
+    }
+    return "null";
+}
+
+fn cg_default_return(self: &var Self) -> Unit {
+    let ret = self.fn_ret;
+    match (ret) {
+        case TUnit => {
+            self.cg_ret_void();
+        }
+        default => {
+            let zero = self.cg_zero(ret);
+            self.cg_ret_value(ret, zero);
+        }
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Type table lookups
+// ---------------------------------------------------------------------------
+
+fn cg_ty_of(self: &Self, expr: Expr) -> Ty {
+    match (table_get(self.sema.table, expr.span)) {
+        case some(ty) => {
+            return subst_named(ty, self.subst);
+        }
+        case none => {}
+    }
+    return Ty::TErr;
+}
+
+fn cg_ty_of_span(self: &Self, span: Span) -> Ty {
+    match (table_get(self.sema.table, span)) {
+        case some(ty) => {
+            return subst_named(ty, self.subst);
+        }
+        case none => {}
+    }
+    return Ty::TErr;
+}
+
+// ---------------------------------------------------------------------------
+// Locals and scopes
+// ---------------------------------------------------------------------------
+
+fn cg_lookup(self: &Self, name: String) -> Int {
+    var i = self.locals.len();
+    while (i > 0) {
+        i = i - 1;
+        if (self.locals[i].name == name && self.locals[i].depth <= self.depth) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn cg_bind_local(self: &var Self, name: String, ty: Ty, ptr: String, mutable: Bool) -> Unit {
+    self.locals.push(CgLocal {
+        name: name,
+        ty: ty,
+        ptr: ptr,
+        mutable: mutable,
+        depth: self.depth,
+    });
+    return;
+}
+
+fn cg_load_local(self: &var Self, slot: CgLocal, label: String) -> CgVal {
+    let tmp = self.cg_reg(label);
+    self.cg_emit(tmp + " = load " + cg_llvm_ty(slot.ty) + ", ptr " + slot.ptr);
+    return cg_val(slot.ty, tmp);
+}
+
+// ---------------------------------------------------------------------------
+// Ownership / coercion
+// ---------------------------------------------------------------------------
+
+/// Clone composites so binding/assignment keeps value semantics. Strings are
+/// immutable and shared; ARC release is intentionally omitted (leaks only).
+fn cg_own(self: &var Self, value: CgVal) -> CgVal {
+    match (value.ty) {
+        case TArray(elem) => {
+            let elem_size = cg_value_size(elem);
+            if (elem_size < 1) {
+                return value;
+            }
+            let tmp = self.cg_reg("copy.array");
+            self.cg_emit(tmp + " = call ptr @tess_array_clone(ptr " + value.repr
+                + ", i64 " + elem_size.to_string() + ")");
+            return cg_val(value.ty, tmp);
+        }
+        case TArrayN(elem, _) => {
+            let elem_size = cg_value_size(elem);
+            if (elem_size < 1) {
+                return value;
+            }
+            let tmp = self.cg_reg("copy.array");
+            self.cg_emit(tmp + " = call ptr @tess_array_clone(ptr " + value.repr
+                + ", i64 " + elem_size.to_string() + ")");
+            return cg_val(value.ty, tmp);
+        }
+        case TStruct(_, _) => {
+            let size = self.cg_object_size(value.ty);
+            let dest = self.cg_reg("copy.obj");
+            self.cg_emit(dest + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
+            self.cg_emit("call void @llvm.memcpy.p0.p0.i64(ptr " + dest + ", ptr "
+                + value.repr + ", i64 " + size.to_string() + ", i1 false)");
+            return cg_val(value.ty, dest);
+        }
+        case TEnum(_, _) => {
+            let size = self.cg_object_size(value.ty);
+            let dest = self.cg_reg("copy.obj");
+            self.cg_emit(dest + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
+            self.cg_emit("call void @llvm.memcpy.p0.p0.i64(ptr " + dest + ", ptr "
+                + value.repr + ", i64 " + size.to_string() + ", i1 false)");
+            return cg_val(value.ty, dest);
+        }
+        case TOption(_) => {
+            let size = self.cg_object_size(value.ty);
+            let dest = self.cg_reg("copy.obj");
+            self.cg_emit(dest + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
+            self.cg_emit("call void @llvm.memcpy.p0.p0.i64(ptr " + dest + ", ptr "
+                + value.repr + ", i64 " + size.to_string() + ", i1 false)");
+            return cg_val(value.ty, dest);
+        }
+        case TResult(_, _) => {
+            let size = self.cg_object_size(value.ty);
+            let dest = self.cg_reg("copy.obj");
+            self.cg_emit(dest + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
+            self.cg_emit("call void @llvm.memcpy.p0.p0.i64(ptr " + dest + ", ptr "
+                + value.repr + ", i64 " + size.to_string() + ", i1 false)");
+            return cg_val(value.ty, dest);
+        }
+        default => {}
+    }
+    return value;
+}
+
+fn cg_coerce(self: &var Self, value: CgVal, to: Ty, span: Span) -> CgVal {
+    if (cg_ty_eq(value.ty, to)) {
+        return value;
+    }
+    match (value.ty) {
+        case TInt(from) => {
+            match (to) {
+                case TInt(target) => {
+                    let from_bits = cg_int_bits(from);
+                    let to_bits = cg_int_bits(target);
+                    let target_llvm = cg_int_llvm(target);
+                    if (to_bits < from_bits) {
+                        let tmp = self.cg_reg("coerce");
+                        self.cg_emit(tmp + " = trunc " + cg_int_llvm(from) + " " + value.repr
+                            + " to " + target_llvm);
+                        return cg_val(to, tmp);
+                    }
+                    if (to_bits > from_bits) {
+                        let op = cg_pick_str(cg_int_signed(from), "sext", "zext");
+                        let tmp = self.cg_reg("coerce");
+                        self.cg_emit(tmp + " = " + op + " " + cg_int_llvm(from) + " "
+                            + value.repr + " to " + target_llvm);
+                        return cg_val(to, tmp);
+                    }
+                    let tmp = self.cg_reg("coerce");
+                    self.cg_emit(tmp + " = bitcast " + cg_int_llvm(from) + " " + value.repr
+                        + " to " + target_llvm);
+                    return cg_val(to, tmp);
+                }
+                default => {}
+            }
+        }
+        default => {}
+    }
+    self.cg_fail("E4001", "expected `" + ty_display(to) + "`, found `"
+        + ty_display(value.ty) + "`", span);
+    return value;
+}
+
+fn cg_bool_of_i32(self: &var Self, raw: String) -> String {
+    let tmp = self.cg_reg("bool");
+    self.cg_emit(tmp + " = icmp ne i32 " + raw + ", 0");
+    return tmp;
+}
+
+fn cg_i32_to_i64(self: &var Self, raw: String) -> String {
+    let tmp = self.cg_reg("i64");
+    self.cg_emit(tmp + " = sext i32 " + raw + " to i64");
+    return tmp;
+}
+
+fn cg_bool_to_i32(self: &var Self, raw: String) -> String {
+    let tmp = self.cg_reg("i32");
+    self.cg_emit(tmp + " = zext i1 " + raw + " to i32");
+    return tmp;
+}
+
+// ---------------------------------------------------------------------------
+// Runtime declarations
+// ---------------------------------------------------------------------------
+
+fn cg_runtime_decls(self: &Self) -> String {
+    var out = "";
+    out = out + "declare ptr @tess_str_new(ptr, i64)\n";
+    out = out + "declare ptr @tess_str_retain(ptr)\n";
+    out = out + "declare void @tess_str_release(ptr)\n";
+    out = out + "declare ptr @tess_str_concat(ptr, ptr)\n";
+    out = out + "declare i32 @tess_str_eq(ptr, ptr)\n";
+    out = out + "declare i32 @tess_str_cmp(ptr, ptr)\n";
+    out = out + "declare i64 @tess_str_len(ptr)\n";
+    out = out + "declare ptr @tess_str_data(ptr)\n";
+    out = out + "declare i32 @tess_str_contains(ptr, ptr)\n";
+    out = out + "declare i32 @tess_str_starts_with(ptr, ptr)\n";
+    out = out + "declare i32 @tess_str_ends_with(ptr, ptr)\n";
+    out = out + "declare ptr @tess_str_trim(ptr)\n";
+    out = out + "declare ptr @tess_str_to_upper(ptr)\n";
+    out = out + "declare ptr @tess_str_to_lower(ptr)\n";
+    out = out + "declare ptr @tess_str_chars(ptr)\n";
+    out = out + "declare ptr @tess_i64_to_str(i64)\n";
+    out = out + "declare ptr @tess_bool_to_str(i32)\n";
+    out = out + "declare void @tess_print(ptr)\n";
+    out = out + "declare void @tess_eprint(ptr)\n";
+    out = out + "declare void @tess_eprintln(ptr)\n";
+    out = out + "declare void @tess_panic(ptr)\n";
+    out = out + "declare void @tess_panic_overflow()\n";
+    out = out + "declare void @tess_panic_div_zero()\n";
+    out = out + "declare void @tess_exit(i32)\n";
+    out = out + "declare ptr @tess_alloc(i64)\n";
+    out = out + "declare void @tess_free(ptr)\n";
+    out = out + "declare ptr @tess_array_clone(ptr, i64)\n";
+    out = out + "declare ptr @tess_array_buf_new(i64, i64, i32)\n";
+    out = out + "declare void @tess_array_ensure_unique(ptr, i64, i32)\n";
+    out = out + "declare void @tess_array_release(ptr)\n";
+    out = out + "declare void @tess_array_release_temp(ptr)\n";
+    out = out + "declare void @tess_set_args(i32, ptr)\n";
+    out = out + "declare ptr @tess_cli_args()\n";
+    out = out + "declare i64 @tess_cstr_len(ptr)\n";
+    out = out + "declare ptr @tess_last_error()\n";
+    out = out + "declare void @tess_report_error(ptr)\n";
+    out = out + "declare ptr @tess_fs_read_text(ptr, i64, ptr)\n";
+    out = out + "declare i32 @tess_fs_write_text(ptr, i64, ptr, i64)\n";
+    out = out + "declare i32 @tess_fs_copy(ptr, i64, ptr, i64)\n";
+    out = out + "declare i32 @tess_fs_exists(ptr, i64)\n";
+    out = out + "declare i64 @tess_test_index(i32, ptr)\n";
+    out = out + "declare void @tess_set_loc(ptr, i32, i32)\n";
+    out = out + "declare void @tess_set_json_errors(i32)\n";
+    out = out + "declare void @tess_frame_push(ptr, i32)\n";
+    out = out + "declare void @tess_frame_pop()\n";
+    out = out + "declare void @tess_panic_bounds(i64, i64)\n";
+    out = out + "declare ptr @tess_cli_env(ptr)\n";
+    out = out + "declare i32 @tess_fs_remove(ptr, i64)\n";
+    out = out + "declare ptr @tess_fs_list_dir(ptr, i64)\n";
+    out = out + "declare ptr @tess_io_read_line(ptr)\n";
+    out = out + "declare i64 @tess_io_std_handle(i32)\n";
+    out = out + "declare i32 @tess_io_write(i64, ptr)\n";
+    out = out + "declare i32 @tess_io_flush(i64)\n";
+    out = out + "declare ptr @tess_process_run(ptr, i64, ptr)\n";
+    out = out + "declare ptr @tess_path_join(ptr, ptr)\n";
+    out = out + "declare ptr @tess_path_basename(ptr)\n";
+    out = out + "declare ptr @tess_path_dirname(ptr)\n";
+    out = out + "declare ptr @tess_path_extension(ptr)\n";
+    out = out + "declare ptr @tess_str_split(ptr, ptr)\n";
+    out = out + "declare i32 @tess_str_parse_int(ptr, ptr)\n";
+    out = out + "declare ptr @tess_array_slice(ptr, i64, i64, i64, i32)\n";
+    out = out + "declare i32 @tess_array_contains_int(ptr, i64, i64)\n";
+    out = out + "declare i32 @tess_array_contains_str(ptr, ptr)\n";
+    out = out + "declare i32 @tess_array_contains_ptr(ptr, ptr)\n";
+    out = out + "declare void @tess_array_sort(ptr, i64, i32)\n";
+    out = out + "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n";
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Function / method generation
+// ---------------------------------------------------------------------------
+
+fn cg_generic_key_suffix(self: &Self, generics: [String], map: [SubstEntry]) -> String {
+    var out = "";
+    var i = 0;
+    while (i < generics.len()) {
+        var ty = Ty::TGeneric(generics[i]);
+        match (find_subst(map, generics[i])) {
+            case some(found) => {
+                ty = found;
+            }
+            case none => {}
+        }
+        out = out + "_" + cg_ty_key(ty);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cg_function_key(self: &Self, decl: FnDecl, map: [SubstEntry]) -> String {
+    let generics = generics_of(decl.generics);
+    return "tess_fn_" + decl.name.name + self.cg_generic_key_suffix(generics, map);
+}
+
+fn cg_method_key(self: &Self, self_name: String, decl: FnDecl, map: [SubstEntry]) -> String {
+    let generics = generics_of(decl.generics);
+    return "tess_m_" + self_name + "_" + decl.name.name
+        + self.cg_generic_key_suffix(generics, map);
+}
+
+fn cg_ensure_function(self: &var Self, decl: FnDecl, map: [SubstEntry]) -> String {
+    let key = self.cg_function_key(decl, map);
+    if (contains_str(self.emitted, key)) {
+        return key;
+    }
+    match (self.cg_find_fn_info(decl.name.name)) {
+        case some(info) => {
+            self.emitted.push(key);
+            self.compiling.push(key);
+            self.cg_compile_body(decl, info, key, map, false);
+            self.cg_remove_compiling(key);
+        }
+        case none => {}
+    }
+    return key;
+}
+
+fn cg_remove_compiling(self: &var Self, key: String) -> Unit {
+    var out: [String] = [];
+    var i = 0;
+    while (i < self.compiling.len()) {
+        if (self.compiling[i] != key) {
+            out.push(self.compiling[i]);
+        }
+        i = i + 1;
+    }
+    self.compiling = out;
+    return;
+}
+
+fn cg_ensure_method(
+    self: &var Self,
+    self_name: String,
+    method: String,
+    map: [SubstEntry],
+) -> String {
+    match (self.cg_find_method_decl(self_name, method)) {
+        case some(decl) => {
+            let key = self.cg_method_key(self_name, decl, map);
+            if (contains_str(self.emitted, key)) {
+                return key;
+            }
+            match (self.cg_find_method_info(self_name, method)) {
+                case some(info) => {
+                    self.emitted.push(key);
+                    self.compiling.push(key);
+                    var saved = map;
+                    var has_self = false;
+                    if (map.len() > 0) {
+                        has_self = true;
+                    }
+                    self.cg_compile_body(decl, info, key, saved, true);
+                    self.cg_remove_compiling(key);
+                }
+                case none => {}
+            }
+            return key;
+        }
+        case none => {}
+    }
+    return "";
+}
+
+fn cg_signature(self: &Self, info: FnInfo, map: [SubstEntry]) -> String {
+    var params = "";
+    var i = 0;
+    while (i < info.params.len()) {
+        if (i > 0) {
+            params = params + ", ";
+        }
+        let ty = subst_named(info.params[i].ty, map);
+        params = params + cg_llvm_ty(ty) + " %p" + i.to_string();
+        i = i + 1;
+    }
+    let ret = subst_named(info.ret, map);
+    return cg_ret_ty(ret) + " @";
+}
+
+fn cg_compile_body(
+    self: &var Self,
+    decl: FnDecl,
+    info: FnInfo,
+    key: String,
+    map: [SubstEntry],
+    is_method: Bool,
+) -> Unit {
+    let saved_body = self.body;
+    let saved_entry = self.entry;
+    let saved_terminated = self.terminated;
+    let saved_locals = self.locals;
+    let saved_depth = self.depth;
+    let saved_loops = self.loops;
+    let saved_ret = self.fn_ret;
+    let saved_subst = self.subst;
+    let saved_self = self.cur_self;
+
+    self.body = "";
+    self.entry = "";
+    self.terminated = false;
+    let empty_locals: [CgLocal] = [];
+    self.locals = empty_locals;
+    self.depth = 0;
+    let empty_loops: [CgLoop] = [];
+    self.loops = empty_loops;
+    self.fn_ret = subst_named(info.ret, map);
+    self.subst = map;
+    if (is_method) {
+        self.cur_self = self.cg_decl_self_ty(info);
+    } else {
+        self.cur_self = Ty::TErr;
+    }
+
+    var sig = cg_ret_ty(self.fn_ret) + " @" + key + "(";
+    var i = 0;
+    while (i < info.params.len()) {
+        if (i > 0) {
+            sig = sig + ", ";
+        }
+        let ty = subst_named(info.params[i].ty, map);
+        sig = sig + cg_llvm_ty(ty) + " %p" + i.to_string();
+        i = i + 1;
+    }
+    sig = sig + ")";
+
+    var header = "define " + sig + " {\nentry:\n";
+
+    i = 0;
+    while (i < info.params.len()) {
+        let ty = subst_named(info.params[i].ty, map);
+        let slot = self.cg_alloca(ty, "param." + info.params[i].name);
+        self.cg_emit("store " + cg_llvm_ty(ty) + " %p" + i.to_string() + ", ptr " + slot);
+        var mutable = false;
+        match (ty) {
+            case TRef(is_mut, _) => {
+                mutable = is_mut;
+            }
+            default => {}
+        }
+        self.cg_bind_local(info.params[i].name, ty, slot, mutable);
+        i = i + 1;
+    }
+
+    self.cg_compile_block(decl.body);
+
+    if (!self.terminated) {
+        self.cg_default_return();
+    }
+
+    self.defines = self.defines + header + self.entry + self.body + "}\n\n";
+
+    self.body = saved_body;
+    self.entry = saved_entry;
+    self.terminated = saved_terminated;
+    self.locals = saved_locals;
+    self.depth = saved_depth;
+    self.loops = saved_loops;
+    self.fn_ret = saved_ret;
+    self.subst = saved_subst;
+    self.cur_self = saved_self;
+    return;
+}
+
+fn cg_decl_self_ty(self: &Self, info: FnInfo) -> Ty {
+    if (info.params.len() == 0) {
+        return Ty::TErr;
+    }
+    return cg_auto_deref(info.params[0].ty);
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+fn cg_compile_block(self: &var Self, block: Block) -> Unit {
+    self.depth = self.depth + 1;
+    var i = 0;
+    while (i < block.stmts.len()) {
+        self.cg_ensure_open();
+        self.cg_stmt(block.stmts[i]);
+        i = i + 1;
+    }
+    self.depth = self.depth - 1;
+    return;
+}
+
+fn cg_stmt(self: &var Self, stmt: Stmt) -> Unit {
+    match (stmt.kind) {
+        case SLet(mutable, name, annotation, value_expr) => {
+            let value = self.cg_expr(value_expr);
+            if (cg_ty_eq(value.ty, Ty::TUnit)) {
+                self.cg_unsupported("binding a Unit value", stmt.span);
+                return;
+            }
+            let owned = self.cg_own(value);
+            let slot = self.cg_alloca(owned.ty, "local." + name.name);
+            self.cg_emit("store " + cg_llvm_ty(owned.ty) + " " + owned.repr
+                + ", ptr " + slot);
+            self.cg_bind_local(name.name, owned.ty, slot, mutable);
+        }
+        case SExpr(expr) => {
+            self.cg_expr(expr);
+        }
+        case SAssign(target, op, value_expr) => {
+            self.cg_assign(target, op, value_expr, stmt.span);
+        }
+        case SIf(item) => {
+            self.cg_if(item);
+        }
+        case SWhile(cond, body) => {
+            self.cg_while(cond, body);
+        }
+        case SFor(var_ident, iter, range_end, body) => {
+            self.cg_for(var_ident, iter, range_end, body);
+        }
+        case SMatch(scrutinee, arms) => {
+            self.cg_match(scrutinee, arms);
+        }
+        case SReturn(value) => {
+            self.cg_return(value);
+        }
+        case SBreak => {
+            self.cg_jump(true, stmt.span);
+        }
+        case SContinue => {
+            self.cg_jump(false, stmt.span);
+        }
+        case SBlock(block) => {
+            self.cg_compile_block(block);
+        }
+        case SError => {}
+    }
+    return;
+}
+
+fn cg_assign(self: &var Self, target: Expr, op: String, value_expr: Expr, span: Span) -> Unit {
+    let place = self.cg_place(target);
+    if (place.ptr == "") {
+        return;
+    }
+    if (op == "=") {
+        let value = self.cg_expr(value_expr);
+        let coerced = self.cg_coerce(value, place.ty, value_expr.span);
+        let owned = self.cg_own(coerced);
+        self.cg_emit("store " + cg_llvm_ty(place.ty) + " " + owned.repr
+            + ", ptr " + place.ptr);
+        return;
+    }
+    let old = self.cg_reg("old");
+    self.cg_emit(old + " = load " + cg_llvm_ty(place.ty) + ", ptr " + place.ptr);
+    let value = self.cg_expr(value_expr);
+    let coerced = self.cg_coerce(value, place.ty, value_expr.span);
+    let binary = self.cg_assign_binary(op);
+    let result = self.cg_binary_values(cg_val(place.ty, old), coerced, binary, span);
+    self.cg_emit("store " + cg_llvm_ty(place.ty) + " " + result.repr
+        + ", ptr " + place.ptr);
+    return;
+}
+
+fn cg_assign_binary(self: &Self, op: String) -> String {
+    if (op == "+=") {
+        return "+";
+    }
+    if (op == "-=") {
+        return "-";
+    }
+    if (op == "*=") {
+        return "*";
+    }
+    if (op == "/=") {
+        return "/";
+    }
+    return "%";
+}
+
+fn cg_place(self: &var Self, target: Expr) -> CgPlace {
+    match (target.kind) {
+        case EPath(path) => {
+            if (path.segments.len() == 1) {
+                let name = path.segments[0].name;
+                let index = self.cg_lookup(name);
+                if (index >= 0) {
+                    let slot = self.locals[index];
+                    if (!slot.mutable) {
+                        self.cg_fail("E5002", "cannot assign to immutable binding `"
+                            + name + "`", target.span);
+                        return CgPlace { ty: slot.ty, ptr: "" };
+                    }
+                    return CgPlace { ty: slot.ty, ptr: slot.ptr };
+                }
+                self.cg_fail("E3001", "undefined name `" + name + "`", target.span);
+            }
+        }
+        case EField(receiver, field) => {
+            let recv_ty = cg_auto_deref(self.cg_ty_of(receiver));
+            let fields = self.cg_struct_fields(recv_ty);
+            let index = self.cg_field_index(fields, field.name);
+            if (index < 0) {
+                self.cg_fail("E4005", "struct has no field `" + field.name + "`", field.span);
+                return CgPlace { ty: Ty::TErr, ptr: "" };
+            }
+            let object = self.cg_expr(receiver);
+            let field_ty = fields[index].ty;
+            let ptr = self.cg_reg("field.assign");
+            self.cg_emit(ptr + " = getelementptr " + cg_llvm_fields(fields) + ", ptr "
+                + object.repr + ", i32 0, i32 " + index.to_string());
+            return CgPlace { ty: field_ty, ptr: ptr };
+        }
+        case EIndex(array, index_expr) => {
+            let array_ty = cg_auto_deref(self.cg_ty_of(array));
+            let elem_ty = self.cg_array_elem(array_ty);
+            if (cg_ty_eq(array_ty, Ty::TErr)) {
+                self.cg_fail("E4001", "cannot index into a non-array", array.span);
+                return CgPlace { ty: Ty::TErr, ptr: "" };
+            }
+            let object = self.cg_expr(array);
+            self.cg_ensure_array_unique(object.repr, elem_ty);
+            let data = self.cg_array_data(object.repr);
+            let index_value = self.cg_expr(index_expr);
+            let index64 = self.cg_coerce(index_value, Ty::TInt("Int64"), index_expr.span);
+            let ptr = self.cg_reg("elem");
+            self.cg_emit(ptr + " = getelementptr " + cg_llvm_ty(elem_ty) + ", ptr "
+                + data + ", i64 " + index64.repr);
+            return CgPlace { ty: elem_ty, ptr: ptr };
+        }
+        default => {}
+    }
+    self.cg_unsupported("assignment to this target", target.span);
+    return CgPlace { ty: Ty::TErr, ptr: "" };
+}
+
+fn cg_field_index(self: &Self, fields: [FieldInfo], name: String) -> Int {
+    var i = 0;
+    while (i < fields.len()) {
+        if (fields[i].name == name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn cg_array_elem(self: &Self, array_ty: Ty) -> Ty {
+    match (array_ty) {
+        case TArray(elem) => {
+            return elem;
+        }
+        case TArrayN(elem, _) => {
+            return elem;
+        }
+        default => {}
+    }
+    return Ty::TErr;
+}
+
+fn cg_array_data(self: &var Self, object: String) -> String {
+    let data_ptr = self.cg_reg("arr.data.slot");
+    self.cg_emit(data_ptr + " = getelementptr " + cg_array_llvm() + ", ptr " + object
+        + ", i32 0, i32 1");
+    let data = self.cg_reg("arr.data");
+    self.cg_emit(data + " = load ptr, ptr " + data_ptr);
+    return data;
+}
+
+fn cg_array_len(self: &var Self, object: String) -> String {
+    let len_ptr = self.cg_reg("arr.len.slot");
+    self.cg_emit(len_ptr + " = getelementptr " + cg_array_llvm() + ", ptr " + object
+        + ", i32 0, i32 0");
+    let len = self.cg_reg("arr.len");
+    self.cg_emit(len + " = load i64, ptr " + len_ptr);
+    return len;
+}
+
+fn cg_ensure_array_unique(self: &var Self, object: String, elem_ty: Ty) -> Unit {
+    let size = cg_value_size(elem_ty);
+    var size_use = size;
+    if (size_use < 1) {
+        size_use = 1;
+    }
+    let is_string = cg_pick_int(cg_ty_eq(elem_ty, Ty::TString), 1, 0);
+    self.cg_emit("call void @tess_array_ensure_unique(ptr " + object + ", i64 "
+        + size_use.to_string() + ", i32 " + is_string.to_string() + ")");
+    return;
+}
+
+fn cg_if(self: &var Self, item: IfStmt) -> Unit {
+    let cond = self.cg_expr(item.cond);
+    let then_label = self.cg_new_label("if.then");
+    let else_label = self.cg_new_label("if.else");
+    let end_label = self.cg_new_label("if.end");
+    self.cg_cbr(cond.repr, then_label, else_label);
+
+    self.cg_emit_label(then_label);
+    self.cg_compile_block(item.then_block);
+    if (!self.terminated) {
+        self.cg_br(end_label);
+    }
+
+    self.cg_emit_label(else_label);
+    match (item.else_branch) {
+        case some(branch) => {
+            match (branch) {
+                case EElseIf(nested) => {
+                    self.cg_if(nested);
+                }
+                case EElse(block) => {
+                    self.cg_compile_block(block);
+                }
+            }
+        }
+        case none => {}
+    }
+    if (!self.terminated) {
+        self.cg_br(end_label);
+    }
+
+    self.cg_emit_label(end_label);
+    return;
+}
+
+fn cg_while(self: &var Self, cond: Expr, body: Block) -> Unit {
+    let cond_label = self.cg_new_label("while.cond");
+    let body_label = self.cg_new_label("while.body");
+    let end_label = self.cg_new_label("while.end");
+    self.cg_br(cond_label);
+
+    self.cg_emit_label(cond_label);
+    let condition = self.cg_expr(cond);
+    self.cg_cbr(condition.repr, body_label, end_label);
+
+    self.cg_emit_label(body_label);
+    self.loops.push(CgLoop {
+        break_label: end_label,
+        continue_label: cond_label,
+        scope_depth: self.depth,
+    });
+    self.cg_compile_block(body);
+    self.cg_pop_loop();
+    if (!self.terminated) {
+        self.cg_br(cond_label);
+    }
+
+    self.cg_emit_label(end_label);
+    return;
+}
+
+fn cg_pop_loop(self: &var Self) -> Unit {
+    var out: [CgLoop] = [];
+    var i = 0;
+    while (i < self.loops.len() - 1) {
+        out.push(self.loops[i]);
+        i = i + 1;
+    }
+    self.loops = out;
+    return;
+}
+
+fn cg_current_loop(self: &Self) -> CgLoop {
+    return self.loops[self.loops.len() - 1];
+}
+
+fn cg_for(self: &var Self, var_ident: Ident, iter: Expr, range_end: Expr?, body: Block) -> Unit {
+    match (range_end) {
+        case some(end_expr) => {
+            self.cg_range_for(var_ident, iter, end_expr, body);
+        }
+        case none => {
+            self.cg_iter_for(var_ident, iter, body);
+        }
+    }
+    return;
+}
+
+fn cg_range_for(self: &var Self, var_ident: Ident, start_expr: Expr, end_expr: Expr, body: Block) -> Unit {
+    let start = self.cg_coerce(self.cg_expr(start_expr), Ty::TInt("Int64"), start_expr.span);
+    let end = self.cg_coerce(self.cg_expr(end_expr), Ty::TInt("Int64"), end_expr.span);
+    let index_slot = self.cg_alloca(Ty::TInt("Int64"), "range.index");
+    self.cg_emit("store i64 " + start.repr + ", ptr " + index_slot);
+    let end_slot = self.cg_alloca(Ty::TInt("Int64"), "range.end");
+    self.cg_emit("store i64 " + end.repr + ", ptr " + end_slot);
+
+    let cond_label = self.cg_new_label("range.cond");
+    let body_label = self.cg_new_label("range.body");
+    let inc_label = self.cg_new_label("range.inc");
+    let end_label = self.cg_new_label("range.end");
+    self.cg_br(cond_label);
+
+    self.cg_emit_label(cond_label);
+    let index = self.cg_reg("range.index");
+    self.cg_emit(index + " = load i64, ptr " + index_slot);
+    let limit = self.cg_reg("range.end");
+    self.cg_emit(limit + " = load i64, ptr " + end_slot);
+    let more = self.cg_reg("range.more");
+    self.cg_emit(more + " = icmp slt i64 " + index + ", " + limit);
+    self.cg_cbr(more, body_label, end_label);
+
+    self.cg_emit_label(body_label);
+    let value_slot = self.cg_alloca(Ty::TInt("Int64"), "range." + var_ident.name);
+    self.cg_emit("store i64 " + index + ", ptr " + value_slot);
+    let saved_depth = self.depth;
+    self.depth = self.depth + 1;
+    self.cg_bind_local(var_ident.name, Ty::TInt("Int64"), value_slot, false);
+    self.loops.push(CgLoop {
+        break_label: end_label,
+        continue_label: inc_label,
+        scope_depth: saved_depth,
+    });
+    self.cg_compile_block(body);
+    self.cg_pop_loop();
+    self.depth = saved_depth;
+    if (!self.terminated) {
+        self.cg_br(inc_label);
+    }
+
+    self.cg_emit_label(inc_label);
+    let current = self.cg_reg("range.index");
+    self.cg_emit(current + " = load i64, ptr " + index_slot);
+    let next = self.cg_reg("range.next");
+    self.cg_emit(next + " = add i64 " + current + ", 1");
+    self.cg_emit("store i64 " + next + ", ptr " + index_slot);
+    self.cg_br(cond_label);
+
+    self.cg_emit_label(end_label);
+    return;
+}
+
+fn cg_iter_for(self: &var Self, var_ident: Ident, iter_expr: Expr, body: Block) -> Unit {
+    let array_ty = cg_auto_deref(self.cg_ty_of(iter_expr));
+    let elem_ty = self.cg_array_elem(array_ty);
+    let array = self.cg_expr(iter_expr);
+    let size = cg_value_size(elem_ty);
+    var size_use = size;
+    if (size_use < 1) {
+        size_use = 1;
+    }
+    let object = self.cg_reg("for.array");
+    self.cg_emit(object + " = call ptr @tess_array_clone(ptr " + array.repr
+        + ", i64 " + size_use.to_string() + ")");
+    let len = self.cg_array_len(object);
+    let data = self.cg_array_data(object);
+    let index_slot = self.cg_alloca(Ty::TInt("Int64"), "for.index");
+    self.cg_emit("store i64 0, ptr " + index_slot);
+
+    let cond_label = self.cg_new_label("for.cond");
+    let body_label = self.cg_new_label("for.body");
+    let inc_label = self.cg_new_label("for.inc");
+    let end_label = self.cg_new_label("for.end");
+    self.cg_br(cond_label);
+
+    self.cg_emit_label(cond_label);
+    let index = self.cg_reg("for.index");
+    self.cg_emit(index + " = load i64, ptr " + index_slot);
+    let more = self.cg_reg("for.more");
+    self.cg_emit(more + " = icmp slt i64 " + index + ", " + len);
+    self.cg_cbr(more, body_label, end_label);
+
+    self.cg_emit_label(body_label);
+    let element_ptr = self.cg_reg("for.element");
+    self.cg_emit(element_ptr + " = getelementptr " + cg_llvm_ty(elem_ty) + ", ptr "
+        + data + ", i64 " + index);
+    let loaded = self.cg_reg("for.value");
+    self.cg_emit(loaded + " = load " + cg_llvm_ty(elem_ty) + ", ptr " + element_ptr);
+    let value = self.cg_own(cg_val(elem_ty, loaded));
+    let value_slot = self.cg_alloca(elem_ty, "for." + var_ident.name);
+    self.cg_emit("store " + cg_llvm_ty(elem_ty) + " " + value.repr + ", ptr " + value_slot);
+
+    let saved_depth = self.depth;
+    self.depth = self.depth + 1;
+    self.cg_bind_local(var_ident.name, elem_ty, value_slot, false);
+    self.loops.push(CgLoop {
+        break_label: end_label,
+        continue_label: inc_label,
+        scope_depth: saved_depth,
+    });
+    self.cg_compile_block(body);
+    self.cg_pop_loop();
+    self.depth = saved_depth;
+    if (!self.terminated) {
+        self.cg_br(inc_label);
+    }
+
+    self.cg_emit_label(inc_label);
+    let current = self.cg_reg("for.index");
+    self.cg_emit(current + " = load i64, ptr " + index_slot);
+    let next = self.cg_reg("for.next");
+    self.cg_emit(next + " = add i64 " + current + ", 1");
+    self.cg_emit("store i64 " + next + ", ptr " + index_slot);
+    self.cg_br(cond_label);
+
+    self.cg_emit_label(end_label);
+    return;
+}
+
+fn cg_return(self: &var Self, value: Expr?) -> Unit {
+    match (value) {
+        case some(expr) => {
+            if (!cg_ty_eq(self.fn_ret, Ty::TUnit)) {
+                let val = self.cg_expr(expr);
+                let coerced = self.cg_coerce(val, self.fn_ret, expr.span);
+                let owned = self.cg_own(coerced);
+                self.cg_ret_value(self.fn_ret, owned.repr);
+                return;
+            }
+        }
+        case none => {}
+    }
+    self.cg_ret_void();
+    return;
+}
+
+fn cg_jump(self: &var Self, is_break: Bool, span: Span) -> Unit {
+    if (self.loops.len() == 0) {
+        self.cg_fail("E3006", "`break`/`continue` outside of a loop", span);
+        return;
+    }
+    let info = self.cg_current_loop();
+    if (is_break) {
+        self.cg_br(info.break_label);
+    } else {
+        self.cg_br(info.continue_label);
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// main wrapper / module assembly
+// ---------------------------------------------------------------------------
+
+fn cg_emit_main(self: &var Self) -> Unit {
+    var main_ret = Ty::TUnit;
+    match (self.cg_find_fn_info("main")) {
+        case some(info) => {
+            if (info.params.len() != 0) {
+                self.cg_unsupported("`main` signatures with parameters", info.span);
+                return;
+            }
+            main_ret = info.ret;
+        }
+        case none => {
+            self.cg_fail("E3001", "missing `main` function", span_new(1, 1, 1, 1));
+            return;
+        }
+    }
+    if (cg_ty_eq(main_ret, Ty::TUnit)) {
+        var wrapper = "";
+        wrapper = wrapper + "define i32 @main(i32 %argc, ptr %argv) {\n";
+        wrapper = wrapper + "entry:\n";
+        wrapper = wrapper + "  call void @tess_set_args(i32 %argc, ptr %argv)\n";
+        wrapper = wrapper + "  call void @tess_fn_main()\n";
+        wrapper = wrapper + "  call void @tess_exit(i32 0)\n";
+        wrapper = wrapper + "  unreachable\n";
+        wrapper = wrapper + "}\n";
+        self.defines = self.defines + wrapper;
+        return;
+    }
+    var result_main = false;
+    match (main_ret) {
+        case TResult(_, _) => {
+            result_main = true;
+        }
+        default => {}
+    }
+    if (!result_main) {
+        self.cg_unsupported("`main` return type `" + ty_display(main_ret) + "`",
+            span_new(1, 1, 1, 1));
+        return;
+    }
+
+    let enum_ty = cg_llvm_enum(self.cg_enum_variants(main_ret));
+    var wrapper = "";
+    wrapper = wrapper + "define i32 @main(i32 %argc, ptr %argv) {\n";
+    wrapper = wrapper + "entry:\n";
+    wrapper = wrapper + "  call void @tess_set_args(i32 %argc, ptr %argv)\n";
+    wrapper = wrapper + "  %main.result = call ptr @tess_fn_main()\n";
+    wrapper = wrapper + "  %main.tag.ptr = getelementptr " + enum_ty
+        + ", ptr %main.result, i32 0, i32 0\n";
+    wrapper = wrapper + "  %main.tag = load i64, ptr %main.tag.ptr\n";
+    wrapper = wrapper + "  %main.ok = icmp eq i64 %main.tag, 0\n";
+    wrapper = wrapper + "  br i1 %main.ok, label %main.ok.block, label %main.err.block\n";
+    wrapper = wrapper + "main.ok.block:\n";
+    wrapper = wrapper + "  call void @tess_exit(i32 0)\n";
+    wrapper = wrapper + "  unreachable\n";
+    wrapper = wrapper + "main.err.block:\n";
+    wrapper = wrapper + "  %main.payload = getelementptr " + enum_ty
+        + ", ptr %main.result, i32 0, i32 1\n";
+    wrapper = wrapper + "  %main.error = load ptr, ptr %main.payload\n";
+    wrapper = wrapper + "  %main.msg.ptr = getelementptr { i64, ptr }, ptr %main.error, i32 0, i32 1\n";
+    wrapper = wrapper + "  %main.msg = load ptr, ptr %main.msg.ptr\n";
+    wrapper = wrapper + "  call void @tess_report_error(ptr %main.msg)\n";
+    wrapper = wrapper + "  call void @tess_exit(i32 1)\n";
+    wrapper = wrapper + "  unreachable\n";
+    wrapper = wrapper + "}\n";
+    self.defines = self.defines + wrapper;
+    return;
+}
+
+fn cg_generate(self: &var Self) -> String {
+    var i = 0;
+    while (i < self.fn_decls.len()) {
+        if (generics_of(self.fn_decls[i].generics).len() == 0) {
+            self.cg_ensure_function(self.fn_decls[i], []);
+        }
+        i = i + 1;
+    }
+    self.cg_emit_main();
+
+    var out = "";
+    out = out + "; ModuleID = 'tess'\n";
+    out = out + self.cg_runtime_decls();
+    out = out + "\n";
+    out = out + self.globals;
+    out = out + "\n";
+    out = out + self.defines;
+    return out;
+}
+
+}
+
+struct CgOutput {
+    var ir: String,
+    var diagnostics: [Diagnostic],
+    var failed: Bool,
+}
+
+fn cg_compile_program(program: Program, sema: SemaOutput) -> CgOutput {
+    var cg = cg_new(program, sema);
+    let ir = cg.cg_generate();
+    return CgOutput {
+        ir: ir,
+        diagnostics: cg.diagnostics,
+        failed: cg.failed,
+    };
+}

@@ -29,6 +29,8 @@ cat \
     "$here/src/50_json.tess" \
     "$here/src/60_ty.tess" \
     "$here/src/70_sema.tess" \
+    "$here/src/80_codegen.tess" \
+    "$here/src/82_codegen_expr.tess" \
     "$here/src/90_main.tess" \
     > "$here/build/tessc_tess.tess"
 

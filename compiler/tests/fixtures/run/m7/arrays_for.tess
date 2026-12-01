@@ -1,0 +1,51 @@
+struct Pair {
+    pub a: Int,
+    pub b: Int,
+}
+
+fn main() -> Unit {
+    let pairs = [Pair { a: 1, b: 2 }, Pair { a: 3, b: 4 }];
+    var total = 0;
+    for (p in pairs) {
+        total += p.a + p.b;
+    }
+    print(format("total={}\n", total));
+
+    let arr: [Int] = [10, 20];
+    match (arr.get(1)) {
+        case some(v) => {
+            print(format("v={}\n", v));
+        }
+        case none => {
+            print("none\n");
+        }
+    }
+    match (arr.get(5)) {
+        case some(v) => {
+            print("bad\n");
+        }
+        case none => {
+            print("missing\n");
+        }
+    }
+
+    for (i in 0..3) {
+        print(format("i={}\n", i));
+    }
+
+    var nums: [Int] = [];
+    nums.push(5);
+    nums.push(6);
+    print(format("len={} first={}\n", nums.len(), nums.get(0).unwrap()));
+
+    let pair = Pair { a: 9, b: 10 };
+    match (pair.a) {
+        case 9 => {
+            print("nine\n");
+        }
+        default => {
+            print("other\n");
+        }
+    }
+    return;
+}

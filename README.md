@@ -4,7 +4,7 @@ Tess 是面向 AI 编写的 CLI 编程语言：零歧义语法、静态全量推
 
 - 语言规范：[`design/grammar/Tess基础语法规范.md`](design/grammar/Tess基础语法规范.md)
 - Rust 参考编译器：[`compiler/`](compiler/README.md)（M0 前端 → M5 性能与自举）
-- Tess 自举前端：[`compiler-tess/`](compiler-tess/README.md)（用 Tess 编写的词法 + 语法 + 核心语义检查器）
+- Tess 自举编译器：[`compiler-tess/`](compiler-tess/README.md)（用 Tess 编写的词法 + 语法 + 核心语义检查 + LLVM IR 代码生成）
 
 ## 快速开始
 
@@ -35,3 +35,10 @@ compiler-tess/verify.sh
 - `compiler-tess/` 在词法 + 语法之上新增 AST 解析与核心语义检查：名称解析、合一式类型推断/检查、可变性/借用基础、`match` 穷尽性，产出 E3xxx–E6xxx 诊断。
 - `check` 默认执行完整语义管线，`--syntax-only` 退回纯语法；诊断仍按「错误码 + 行列区间」与参考实现 `check_source_full` 对齐。
 - 语义语料位于 `compiler/tests/fixtures/semantics/`，由 `compiler/tests/m6.rs` 覆盖；自举前端以完整管线检查自身源码零诊断。
+
+## M7：自举代码生成
+
+- `compiler-tess/` 新增直接生成**文本 LLVM IR** 的后端：`tess build` 产出 `.ll`，调用 `clang` 与 `compiler/src/runtime.c` 链接为原生可执行文件；`tess run` 构建并运行、透传参数与退出码。
+- 覆盖 Int/Bool/String、函数、控制流、`struct` + `impl`、`enum`/`match`、`Option`/`Result`/`?`、动态数组（COW 值语义）、泛型单态化与最小标准库（`std::cli`/`std::fs`/`std::process`/`std::path`）。
+- 代码生成复用 M6 记录的表达式类型表（按 span 查询），并按调用点实参类型做泛型单态化。
+- 端到端语料位于 `compiler/tests/fixtures/run/m7/`，由 `compiler/tests/m7.rs` 覆盖；无 clang 时跳过。
