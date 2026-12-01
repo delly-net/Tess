@@ -39,6 +39,7 @@ declare ptr @tess_fs_read_text(ptr, i64, ptr)
 declare i32 @tess_fs_write_text(ptr, i64, ptr, i64)
 declare i32 @tess_fs_copy(ptr, i64, ptr, i64)
 declare i32 @tess_fs_exists(ptr, i64)
+declare i32 @tess_fs_is_dir(ptr, i64)
 declare i64 @tess_test_index(i32, ptr)
 declare void @tess_set_loc(ptr, i32, i32)
 declare void @tess_set_json_errors(i32)
@@ -53,6 +54,16 @@ declare i64 @tess_io_std_handle(i32)
 declare i32 @tess_io_write(i64, ptr)
 declare i32 @tess_io_flush(i64)
 declare ptr @tess_process_run(ptr, i64, ptr)
+declare i64 @tess_proc_spawn(ptr, i64, ptr)
+declare ptr @tess_proc_read_chunk(i64, i64, ptr)
+declare i32 @tess_proc_write_str(i64, ptr)
+declare void @tess_proc_close_stdin(i64)
+declare i64 @tess_proc_wait(i64)
+declare i32 @tess_stdio_poll(i64, i32)
+declare ptr @tess_stdin_read_chunk(i64, ptr)
+declare i32 @tess_stdout_write_str(ptr)
+declare ptr @tess_str_byte_slice(ptr, i64, i64)
+declare i64 @tess_str_byte_find(ptr, ptr)
 declare ptr @tess_path_join(ptr, ptr)
 declare ptr @tess_path_basename(ptr)
 declare ptr @tess_path_dirname(ptr)
@@ -66,12 +77,15 @@ declare i32 @tess_array_contains_ptr(ptr, ptr)
 declare void @tess_array_sort(ptr, i64, i32)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 
-@.str.1 = private unnamed_addr constant [13 x i8] c"Hello, Tess!\00"
+@.frame.1 = private unnamed_addr constant [5 x i8] c"main\00"
+@.str.2 = private unnamed_addr constant [13 x i8] c"Hello, Tess!\00"
 
 define void @tess_fn_main() {
 entry:
-  %str.1 = call ptr @tess_str_new(ptr @.str.1, i64 12)
+  call void @tess_frame_push(ptr @.frame.1, i32 1)
+  %str.1 = call ptr @tess_str_new(ptr @.str.2, i64 12)
   call void @tess_print(ptr %str.1)
+  call void @tess_frame_pop()
   ret void
 }
 
