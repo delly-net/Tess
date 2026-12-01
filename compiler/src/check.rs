@@ -18,9 +18,56 @@ use crate::ty::{FloatTy, IntTy, Ty};
 
 /// Run M1 semantic checks over a parsed program.
 pub fn check_program(program: &Program) -> Vec<Diagnostic> {
+    check_program_typed(program).0
+}
+
+/// Expression types recovered by M1, keyed by the expression's source span.
+///
+/// Code generation reuses these instead of re-implementing type inference:
+/// the checker already resolved every expression against the full prelude,
+/// generics and trait bounds.
+#[derive(Debug, Clone, Default)]
+pub struct TypeTable {
+    expr_types: HashMap<(u32, u32), Ty>,
+}
+
+impl TypeTable {
+    fn key(span: Span) -> (u32, u32) {
+        (span.start.offset as u32, span.end.offset as u32)
+    }
+
+    /// Resolved type recorded for `expr`, if the checker visited it.
+    pub fn get(&self, expr: &Expr) -> Option<Ty> {
+        self.expr_types.get(&Self::key(expr.span)).cloned()
+    }
+
+    pub fn get_span(&self, span: Span) -> Option<Ty> {
+        self.expr_types.get(&Self::key(span)).cloned()
+    }
+
+    pub fn len(&self) -> usize {
+        self.expr_types.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.expr_types.is_empty()
+    }
+}
+
+/// Run M1 semantic checks and return both diagnostics and the expression type
+/// table used by M3 code generation.
+pub fn check_program_typed(program: &Program) -> (Vec<Diagnostic>, TypeTable) {
     let mut checker = Checker::new();
     checker.collect(program);
     checker.check_items(program);
+
+    let mut table = HashMap::new();
+    for (span, ty) in std::mem::take(&mut checker.recorded) {
+        let resolved = checker.resolve(&ty);
+        if !matches!(resolved, Ty::Var(_) | Ty::Error) {
+            table.insert(TypeTable::key(span), resolved);
+        }
+    }
 
     let mut diagnostics = checker.diagnostics;
     diagnostics.sort_by(|a, b| {
@@ -32,7 +79,7 @@ pub fn check_program(program: &Program) -> Vec<Diagnostic> {
         ))
     });
     diagnostics.dedup();
-    diagnostics
+    (diagnostics, TypeTable { expr_types: table })
 }
 
 // ---------------------------------------------------------------------------
@@ -369,6 +416,8 @@ struct Checker {
     diagnostics: Vec<Diagnostic>,
     infer: Infer,
     ctx: Option<FnCtx>,
+    /// Every expression type encountered during checking, resolved on exit.
+    recorded: Vec<(Span, Ty)>,
 }
 
 impl Checker {
@@ -388,6 +437,7 @@ impl Checker {
             diagnostics: Vec::new(),
             infer: Infer::new(),
             ctx: None,
+            recorded: Vec::new(),
         };
         checker.install_prelude();
         checker
@@ -1060,7 +1110,6 @@ impl Checker {
     // -----------------------------------------------------------------------
 
     fn check_items(&mut self, program: &Program) {
-        let mut impl_cursor = 0usize;
         for decl in &program.decls {
             match decl {
                 Decl::Const(item) => {
@@ -1089,8 +1138,20 @@ impl Checker {
                     }
                 }
                 Decl::Impl(item) => {
-                    let impl_info = self.impls.get(impl_cursor).cloned();
-                    impl_cursor += 1;
+                    let self_ty = self.resolve_type(&item.self_ty, &[], None);
+                    let self_name = self.type_name_of(&self_ty);
+                    let trait_name = item.trait_ty.as_ref().and_then(type_path_name);
+                    let impl_info = self
+                        .impls
+                        .iter()
+                        .find(|info| {
+                            info.self_name == self_name
+                                && info.trait_name == trait_name
+                                && item.methods.iter().all(|method| {
+                                    info.methods.iter().any(|def| def.name == method.name.name)
+                                })
+                        })
+                        .cloned();
                     let Some(impl_info) = impl_info else {
                         continue;
                     };
@@ -1750,6 +1811,12 @@ impl Checker {
     // -----------------------------------------------------------------------
 
     fn infer_expr(&mut self, expr: &Expr) -> Ty {
+        let ty = self.infer_expr_inner(expr);
+        self.recorded.push((expr.span, ty.clone()));
+        ty
+    }
+
+    fn infer_expr_inner(&mut self, expr: &Expr) -> Ty {
         match &expr.kind {
             ExprKind::Int(text) => int_literal_ty(text, &mut self.infer, expr.span),
             ExprKind::Float(text) => {
@@ -3054,6 +3121,9 @@ impl Checker {
                 }
             }
             ExprKind::SelfExpr => {
+                if let Some(var) = self.lookup_var("self") {
+                    return (var.mutable, Some(var.ty));
+                }
                 let Some(self_ty) = self.current_self_ty() else {
                     return (false, None);
                 };

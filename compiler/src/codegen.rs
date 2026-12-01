@@ -1,21 +1,25 @@
-//! M2 native code generation.
+//! M3 native code generation.
 //!
-//! The generator lowers the M2 subset of the AST directly to LLVM IR (no MIR
-//! yet) and links it with a small C runtime (`runtime.c`) that implements
-//! ARC-managed strings and console I/O.
+//! The generator lowers the AST directly to LLVM IR (still no separate MIR)
+//! and links it with the C runtime (`runtime.c`).
 //!
-//! Supported subset: `Int*`/`Bool`/`String`, functions, `let`/assignment,
-//! `if`/`else if`/`else`, `while`, `break`/`continue`, `return`, arithmetic,
-//! comparisons, short-circuit logic, casts between integers, `print`/`eprint`/
-//! `eprintln`/`format`/`panic`/`assert`, and the minimal String methods.
-//! Everything else (structs, enums, `match`, arrays, generics, `Option`/
-//! `Result`/`?`, borrows) is rejected with E4008 and deferred to M3.
+//! M2 subset: `Int*`/`Bool`/`String`, functions, `let`/assignment,
+//! `if`/`while`, `break`/`continue`, `return`, arithmetic, comparisons,
+//! short-circuit logic, integer casts, `print`/`eprint`/`eprintln`/`format`/
+//! `panic`/`assert`, and the minimal String methods.
+//!
+//! M3 adds: structs, enums, `match`, arrays and `for`, `Option`/`Result`/`?`,
+//! generic monomorphisation, trait/impl methods with static dispatch, a small
+//! standard runtime (`std::cli`, `std::fs`, `Error`) and `tess test` runners.
+//!
+//! Types come from the M1 checker (`check::TypeTable`); the generator does not
+//! re-implement inference. Generic values are monomorphised on demand.
 
 // Diagnostics are intentionally rich (notes, fixes, spans); boxing every error
 // value would complicate the lowering code for little practical benefit.
 #![allow(clippy::result_large_err)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt;
 use std::fs;
@@ -26,26 +30,33 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::Module;
-use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, IntType, StructType};
+use inkwell::types::{
+    BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, IntType, StructType,
+};
 use inkwell::values::{
     BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue,
     ValueKind,
 };
 use inkwell::{AddressSpace, IntPredicate};
 
-use crate::ast;
 use crate::ast::{
-    AssignOp, BinaryOp, Block, Decl, Expr, ExprKind, FnDecl, Program, Stmt, TypeExpr, TypeExprKind,
-    UnaryOp,
+    AssignOp, BinaryOp, Block, ConstDecl, Decl, EnumDecl, Expr, ExprKind, FieldInit, FnDecl,
+    ForStmt, ImplDecl, MatchStmt, Pattern, PatternKind, Program, Stmt, StructDecl, TestDecl,
+    TraitDecl, TypeAliasDecl, TypeExpr, TypeExprKind, UnaryOp,
 };
-use crate::diagnostic::Diagnostic;
+use crate::check::TypeTable;
+use crate::diagnostic::{Diagnostic, Severity};
 use crate::span::Span;
-use crate::ty::IntTy;
+use crate::ty::{FloatTy, IntTy, Ty};
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
 
 /// A value produced by code generation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct CValue<'ctx> {
-    ty: CgTy,
+    ty: Ty,
     val: Option<BasicValueEnum<'ctx>>,
     /// True when the value owns one String reference that must be released.
     owned: bool,
@@ -54,7 +65,7 @@ struct CValue<'ctx> {
 impl<'ctx> CValue<'ctx> {
     fn unit() -> Self {
         Self {
-            ty: CgTy::Unit,
+            ty: Ty::Unit,
             val: None,
             owned: false,
         }
@@ -62,7 +73,7 @@ impl<'ctx> CValue<'ctx> {
 
     fn int(ty: IntTy, value: IntValue<'ctx>) -> Self {
         Self {
-            ty: CgTy::Int(ty),
+            ty: Ty::Int(ty),
             val: Some(value.into()),
             owned: false,
         }
@@ -70,7 +81,7 @@ impl<'ctx> CValue<'ctx> {
 
     fn boolean(value: IntValue<'ctx>) -> Self {
         Self {
-            ty: CgTy::Bool,
+            ty: Ty::Bool,
             val: Some(value.into()),
             owned: false,
         }
@@ -78,51 +89,67 @@ impl<'ctx> CValue<'ctx> {
 
     fn string(value: PointerValue<'ctx>, owned: bool) -> Self {
         Self {
-            ty: CgTy::Str,
+            ty: Ty::String,
             val: Some(value.into()),
             owned,
         }
     }
 
-    fn basic(self) -> BasicValueEnum<'ctx> {
+    fn composite(ty: Ty, value: PointerValue<'ctx>) -> Self {
+        Self {
+            ty,
+            val: Some(value.into()),
+            owned: false,
+        }
+    }
+
+    fn raw(ty: Ty, value: BasicValueEnum<'ctx>) -> Self {
+        Self {
+            ty,
+            val: Some(value),
+            owned: false,
+        }
+    }
+
+    fn basic(&self) -> BasicValueEnum<'ctx> {
         self.val.expect("value is present")
     }
 
-    fn int_value(self) -> IntValue<'ctx> {
+    fn int_value(&self) -> IntValue<'ctx> {
         self.basic().into_int_value()
     }
-}
 
-/// Restricted M2 value type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CgTy {
-    Unit,
-    Bool,
-    Int(IntTy),
-    Str,
-}
-
-impl fmt::Display for CgTy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CgTy::Unit => f.write_str("Unit"),
-            CgTy::Bool => f.write_str("Bool"),
-            CgTy::Int(int) => f.write_str(int.name()),
-            CgTy::Str => f.write_str("String"),
-        }
+    fn pointer(&self) -> PointerValue<'ctx> {
+        self.basic().into_pointer_value()
     }
+}
+
+/// Value type category used for LLVM layout decisions.
+fn is_composite(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Struct(_, _)
+            | Ty::Enum(_, _)
+            | Ty::Option(_)
+            | Ty::Result(_, _)
+            | Ty::Array(_)
+            | Ty::ArrayN(_, _)
+    )
+}
+
+fn is_reference(ty: &Ty) -> bool {
+    matches!(ty, Ty::Ref { .. })
 }
 
 #[derive(Debug, Clone)]
 struct FnSig {
-    name: String,
-    params: Vec<CgTy>,
-    ret: CgTy,
+    params: Vec<Ty>,
+    ret: Ty,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct VarSlot<'ctx> {
-    ty: CgTy,
+    ty: Ty,
     ptr: PointerValue<'ctx>,
     mutable: bool,
 }
@@ -137,6 +164,60 @@ struct LoopInfo<'ctx> {
     break_bb: inkwell::basic_block::BasicBlock<'ctx>,
     continue_bb: inkwell::basic_block::BasicBlock<'ctx>,
     scope_depth: usize,
+}
+
+#[derive(Debug, Clone)]
+struct FieldInst {
+    name: String,
+    ty: Ty,
+    default: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+struct StructInst {
+    fields: Vec<FieldInst>,
+}
+
+#[derive(Debug, Clone)]
+struct VariantInst {
+    name: String,
+    fields: Vec<Ty>,
+}
+
+#[derive(Debug, Clone)]
+struct EnumInst {
+    variants: Vec<VariantInst>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MethodRef<'p> {
+    decl: &'p FnDecl,
+    impl_decl: &'p ImplDecl,
+}
+
+#[derive(Debug, Clone)]
+enum PatternCondition {
+    Tag {
+        path: Vec<(usize, usize)>,
+        tag: usize,
+    },
+    Literal {
+        path: Vec<(usize, usize)>,
+        lit: Box<Expr>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PatternBinding {
+    name: String,
+    ty: Ty,
+    path: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PatternPlan {
+    conditions: Vec<PatternCondition>,
+    bindings: Vec<PatternBinding>,
 }
 
 /// Error raised while lowering. It always carries a structured diagnostic.
@@ -161,29 +242,66 @@ impl fmt::Display for BuildError {
 
 impl std::error::Error for BuildError {}
 
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
 /// Generate LLVM IR text for a parsed program.
+///
+/// Runs the M1 checker to recover expression types, so callers that already
+/// checked the program should use [`generate_llvm_typed`] instead.
 pub fn generate_llvm(program: &Program, module_name: &str) -> Result<String, Vec<Diagnostic>> {
+    let (diagnostics, table) = crate::check::check_program_typed(program);
+    if diagnostics
+        .iter()
+        .any(|diagnostic| matches!(diagnostic.severity, Severity::Error))
+    {
+        return Err(diagnostics);
+    }
+    generate_llvm_typed(program, module_name, &table)
+}
+
+/// Generate LLVM IR text for a program whose types are already known.
+pub fn generate_llvm_typed(
+    program: &Program,
+    module_name: &str,
+    table: &TypeTable,
+) -> Result<String, Vec<Diagnostic>> {
+    generate_in_context(program, module_name, table, false)
+}
+
+/// Generate a test runner: every `test` block becomes a function selected by
+/// the first program argument.
+pub fn generate_test_runner(
+    program: &Program,
+    module_name: &str,
+    table: &TypeTable,
+) -> Result<String, Vec<Diagnostic>> {
+    generate_in_context(program, module_name, table, true)
+}
+
+fn generate_in_context(
+    program: &Program,
+    module_name: &str,
+    table: &TypeTable,
+    test_mode: bool,
+) -> Result<String, Vec<Diagnostic>> {
     let context = Context::create();
     let module = context.create_module(module_name);
     let builder = context.create_builder();
     let alloca_builder = context.create_builder();
 
-    let mut generator = Generator {
-        context: &context,
+    let mut generator = Generator::new(
+        &context,
         module,
         builder,
         alloca_builder,
-        sigs: HashMap::new(),
-        functions: HashMap::new(),
-        runtime: HashMap::new(),
-        scopes: Vec::new(),
-        loops: Vec::new(),
-        current_fn: None,
-        current_entry: None,
-        fn_ret: CgTy::Unit,
-    };
+        table,
+        program,
+        test_mode,
+    );
 
-    if let Err(diagnostic) = generator.run(program) {
+    if let Err(diagnostic) = generator.run() {
         return Err(vec![diagnostic]);
     }
 
@@ -191,7 +309,7 @@ pub fn generate_llvm(program: &Program, module_name: &str) -> Result<String, Vec
         return Err(vec![Diagnostic::error(
             "E4008",
             format!("internal error: generated invalid LLVM module: {message}"),
-            module_span(program),
+            program.span,
         )]);
     }
 
@@ -206,15 +324,52 @@ pub fn build_executable(
     output: &Path,
     emit_llvm: bool,
 ) -> Result<PathBuf, BuildError> {
-    let module_name = source_path
+    let (diagnostics, table) = crate::check::check_program_typed(program);
+    if diagnostics
+        .iter()
+        .any(|diagnostic| matches!(diagnostic.severity, Severity::Error))
+    {
+        return Err(BuildError::Diagnostics(diagnostics));
+    }
+    build_executable_typed(program, &table, source_path, output, emit_llvm)
+}
+
+pub fn build_executable_typed(
+    program: &Program,
+    table: &TypeTable,
+    source_path: &Path,
+    output: &Path,
+    emit_llvm: bool,
+) -> Result<PathBuf, BuildError> {
+    let module_name = module_name(source_path);
+    let ir = generate_llvm_typed(program, &module_name, table).map_err(BuildError::Diagnostics)?;
+    link_with_clang(&ir, output, emit_llvm)
+}
+
+pub fn build_test_executable(
+    program: &Program,
+    table: &TypeTable,
+    source_path: &Path,
+    output: &Path,
+    emit_llvm: bool,
+) -> Result<PathBuf, BuildError> {
+    let module_name = format!("{}_tests", module_name(source_path));
+    let ir = generate_test_runner(program, &module_name, table).map_err(BuildError::Diagnostics)?;
+    link_with_clang(&ir, output, emit_llvm)
+}
+
+fn module_name(source_path: &Path) -> String {
+    source_path
         .file_stem()
         .and_then(|stem| stem.to_str())
-        .unwrap_or("tess_program");
-    let ir = generate_llvm(program, module_name).map_err(BuildError::Diagnostics)?;
+        .unwrap_or("tess_program")
+        .to_string()
+}
 
+fn link_with_clang(ir: &str, output: &Path, emit_llvm: bool) -> Result<PathBuf, BuildError> {
     if emit_llvm {
         let ll_path = output.with_extension("ll");
-        fs::write(&ll_path, &ir).map_err(|err| {
+        fs::write(&ll_path, ir).map_err(|err| {
             BuildError::Message(format!("cannot write {}: {err}", ll_path.display()))
         })?;
     }
@@ -236,7 +391,7 @@ pub fn build_executable(
 
     let ll_path = temp_dir.join("program.ll");
     let runtime_path = temp_dir.join("runtime.c");
-    fs::write(&ll_path, &ir)
+    fs::write(&ll_path, ir)
         .map_err(|err| BuildError::Message(format!("cannot write {}: {err}", ll_path.display())))?;
     fs::write(&runtime_path, include_str!("runtime.c")).map_err(|err| {
         BuildError::Message(format!("cannot write {}: {err}", runtime_path.display()))
@@ -333,14 +488,10 @@ pub fn find_clang() -> Option<PathBuf> {
     None
 }
 
-fn module_span(program: &Program) -> Span {
-    program.span
-}
-
 fn unsupported<T>(what: &str, span: Span) -> GResult<T> {
     Err(Diagnostic::error(
         "E4008",
-        format!("M2 code generation does not support {what} yet"),
+        format!("code generation does not support {what} yet"),
         span,
     ))
 }
@@ -349,132 +500,225 @@ fn error_at<T>(code: &'static str, message: impl Into<String>, span: Span) -> GR
     Err(Diagnostic::error(code, message, span))
 }
 
-struct Generator<'ctx> {
+/// Sanitised, deterministic key for a semantic type.
+fn ty_key(ty: &Ty) -> String {
+    let mut out = String::new();
+    for ch in ty.to_string().chars() {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn subst_ty(ty: &Ty, subst: &HashMap<String, Ty>) -> Ty {
+    match ty {
+        Ty::Generic(name) => subst.get(name).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::Array(inner) => Ty::Array(Box::new(subst_ty(inner, subst))),
+        Ty::ArrayN(inner, len) => Ty::ArrayN(Box::new(subst_ty(inner, subst)), *len),
+        Ty::Option(inner) => Ty::Option(Box::new(subst_ty(inner, subst))),
+        Ty::Result(a, b) => Ty::Result(Box::new(subst_ty(a, subst)), Box::new(subst_ty(b, subst))),
+        Ty::Ref { mutable, inner } => Ty::Ref {
+            mutable: *mutable,
+            inner: Box::new(subst_ty(inner, subst)),
+        },
+        Ty::Fn(params, ret) => Ty::Fn(
+            params.iter().map(|p| subst_ty(p, subst)).collect(),
+            Box::new(subst_ty(ret, subst)),
+        ),
+        Ty::Struct(name, args) => Ty::Struct(
+            name.clone(),
+            args.iter().map(|a| subst_ty(a, subst)).collect(),
+        ),
+        Ty::Enum(name, args) => Ty::Enum(
+            name.clone(),
+            args.iter().map(|a| subst_ty(a, subst)).collect(),
+        ),
+        _ => ty.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generator
+// ---------------------------------------------------------------------------
+
+struct Generator<'ctx, 'p> {
     context: &'ctx Context,
     module: Module<'ctx>,
     builder: Builder<'ctx>,
     alloca_builder: Builder<'ctx>,
-    sigs: HashMap<String, FnSig>,
+    table: TypeTable,
+    program: &'p Program,
+    test_mode: bool,
+
+    structs: HashMap<String, &'p StructDecl>,
+    enums: HashMap<String, &'p EnumDecl>,
+    traits: HashMap<String, &'p TraitDecl>,
+    impls: Vec<&'p ImplDecl>,
+    functions_decl: HashMap<String, &'p FnDecl>,
+    consts: HashMap<String, &'p ConstDecl>,
+    aliases: HashMap<String, &'p TypeAliasDecl>,
+    imports: HashMap<String, String>,
+    tests: Vec<&'p TestDecl>,
+
     functions: HashMap<String, FunctionValue<'ctx>>,
+    fn_sigs: HashMap<String, FnSig>,
     runtime: HashMap<String, FunctionValue<'ctx>>,
+    compiling: HashSet<String>,
+
     scopes: Vec<Scope<'ctx>>,
     loops: Vec<LoopInfo<'ctx>>,
     current_fn: Option<FunctionValue<'ctx>>,
     current_entry: Option<inkwell::basic_block::BasicBlock<'ctx>>,
-    fn_ret: CgTy,
+    fn_ret: Ty,
+    subst: HashMap<String, Ty>,
+    self_ty: Option<Ty>,
 }
 
-impl<'ctx> Generator<'ctx> {
-    fn run(&mut self, program: &Program) -> GResult<()> {
-        self.collect_declarations(program)?;
+impl<'ctx, 'p> Generator<'ctx, 'p> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        context: &'ctx Context,
+        module: Module<'ctx>,
+        builder: Builder<'ctx>,
+        alloca_builder: Builder<'ctx>,
+        table: &TypeTable,
+        program: &'p Program,
+        test_mode: bool,
+    ) -> Self {
+        Self {
+            context,
+            module,
+            builder,
+            alloca_builder,
+            table: table.clone(),
+            program,
+            test_mode,
+            structs: HashMap::new(),
+            enums: HashMap::new(),
+            traits: HashMap::new(),
+            impls: Vec::new(),
+            functions_decl: HashMap::new(),
+            consts: HashMap::new(),
+            aliases: HashMap::new(),
+            imports: HashMap::new(),
+            tests: Vec::new(),
+            functions: HashMap::new(),
+            fn_sigs: HashMap::new(),
+            runtime: HashMap::new(),
+            compiling: HashSet::new(),
+            scopes: Vec::new(),
+            loops: Vec::new(),
+            current_fn: None,
+            current_entry: None,
+            fn_ret: Ty::Unit,
+            subst: HashMap::new(),
+            self_ty: None,
+        }
+    }
+
+    fn run(&mut self) -> GResult<()> {
+        self.collect_declarations();
         self.declare_runtime();
-        self.declare_functions();
-        self.define_functions(program)?;
-        self.emit_main_wrapper(program)
+        self.define_program_functions()?;
+        if self.test_mode {
+            self.emit_test_runner()
+        } else {
+            self.emit_main_wrapper()
+        }
     }
 
-    // ------------------------------------------------------------------
-    // Declarations
-    // ------------------------------------------------------------------
-
-    fn collect_declarations(&mut self, program: &Program) -> GResult<()> {
-        for decl in &program.decls {
+    fn collect_declarations(&mut self) {
+        for decl in &self.program.decls {
             match decl {
-                Decl::Fn(function) => {
-                    let sig = self.collect_fn_sig(function)?;
-                    self.sigs.insert(sig.name.clone(), sig);
+                Decl::Import(import) => {
+                    let full = import
+                        .module
+                        .segments
+                        .iter()
+                        .map(|segment| segment.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    if let Some(alias) = import.module.segments.last() {
+                        self.imports.insert(alias.name.clone(), full);
+                    }
                 }
-                Decl::Import(_) => {
-                    // Imports are resolved by M1; the M2 runtime has no module
-                    // bindings yet, so they are ignored here.
+                Decl::Struct(item) => {
+                    self.structs.insert(item.name.name.clone(), item);
                 }
-                Decl::Const(constant) => {
-                    return unsupported("constant declarations", constant.span);
+                Decl::Enum(item) => {
+                    self.enums.insert(item.name.name.clone(), item);
                 }
-                Decl::TypeAlias(alias) => {
-                    return unsupported("type aliases", alias.span);
+                Decl::Trait(item) => {
+                    self.traits.insert(item.name.name.clone(), item);
                 }
-                Decl::Struct(item) => return unsupported("struct declarations", item.span),
-                Decl::Enum(item) => return unsupported("enum declarations", item.span),
-                Decl::Trait(item) => return unsupported("trait declarations", item.span),
-                Decl::Impl(item) => return unsupported("impl blocks", item.span),
-                Decl::Test(item) => return unsupported("test blocks", item.span),
+                Decl::Impl(item) => self.impls.push(item),
+                Decl::Fn(item) => {
+                    self.functions_decl.insert(item.name.name.clone(), item);
+                }
+                Decl::Const(item) => {
+                    self.consts.insert(item.name.name.clone(), item);
+                }
+                Decl::TypeAlias(item) => {
+                    self.aliases.insert(item.name.name.clone(), item);
+                }
+                Decl::Test(item) => self.tests.push(item),
             }
         }
-        Ok(())
     }
 
-    fn collect_fn_sig(&mut self, function: &FnDecl) -> GResult<FnSig> {
-        if function.generics.is_some() || function.where_clause.is_some() {
-            return unsupported("generic functions", function.span);
-        }
-
-        let mut params = Vec::with_capacity(function.params.len());
-        for param in &function.params {
-            let Some(ty) = &param.ty else {
-                return unsupported("`self` receivers", param.span);
-            };
-            params.push(self.resolve_type(ty)?);
-        }
-
-        let ret = self.resolve_type(&function.ret)?;
-        Ok(FnSig {
-            name: mangle(&function.name.name),
-            params,
-            ret,
-        })
-    }
-
-    fn resolve_type(&mut self, ty: &TypeExpr) -> GResult<CgTy> {
-        match &ty.kind {
-            TypeExprKind::Unit => Ok(CgTy::Unit),
-            TypeExprKind::Path { path, args } if args.is_empty() => {
-                let Some(last) = path.last() else {
-                    return unsupported("empty type paths", ty.span);
-                };
-                let resolved = match last.name.as_str() {
-                    "Unit" => CgTy::Unit,
-                    "Bool" => CgTy::Bool,
-                    "String" => CgTy::Str,
-                    "Int" => CgTy::Int(IntTy::I64),
-                    name => match IntTy::from_name(name) {
-                        Some(int) => CgTy::Int(int),
-                        None => return unsupported(&format!("type `{name}`"), ty.span),
-                    },
-                };
-                Ok(resolved)
-            }
-            _ => unsupported("this type", ty.span),
-        }
-    }
+    // ------------------------------------------------------------------
+    // Runtime declarations
+    // ------------------------------------------------------------------
 
     fn declare_runtime(&mut self) {
-        let ptr_ty = self.ptr_type().as_basic_type_enum();
-        let i64_basic = self.context.i64_type().as_basic_type_enum();
-        let i32_basic = self.context.i32_type().as_basic_type_enum();
+        let ptr = self.ptr_type().as_basic_type_enum();
+        let i64_ty = self.context.i64_type().as_basic_type_enum();
+        let i32_ty = self.context.i32_type().as_basic_type_enum();
 
-        self.declare_runtime_fn("tess_str_new", Some(ptr_ty), &[ptr_ty, i64_basic]);
-        self.declare_runtime_fn("tess_str_retain", Some(ptr_ty), &[ptr_ty]);
-        self.declare_runtime_fn("tess_str_release", None, &[ptr_ty]);
-        self.declare_runtime_fn("tess_str_concat", Some(ptr_ty), &[ptr_ty, ptr_ty]);
-        self.declare_runtime_fn("tess_str_eq", Some(i32_basic), &[ptr_ty, ptr_ty]);
-        self.declare_runtime_fn("tess_str_cmp", Some(i32_basic), &[ptr_ty, ptr_ty]);
-        self.declare_runtime_fn("tess_str_len", Some(i64_basic), &[ptr_ty]);
-        self.declare_runtime_fn("tess_str_contains", Some(i32_basic), &[ptr_ty, ptr_ty]);
-        self.declare_runtime_fn("tess_str_starts_with", Some(i32_basic), &[ptr_ty, ptr_ty]);
-        self.declare_runtime_fn("tess_str_ends_with", Some(i32_basic), &[ptr_ty, ptr_ty]);
-        self.declare_runtime_fn("tess_str_trim", Some(ptr_ty), &[ptr_ty]);
-        self.declare_runtime_fn("tess_str_to_upper", Some(ptr_ty), &[ptr_ty]);
-        self.declare_runtime_fn("tess_str_to_lower", Some(ptr_ty), &[ptr_ty]);
-        self.declare_runtime_fn("tess_i64_to_str", Some(ptr_ty), &[i64_basic]);
-        self.declare_runtime_fn("tess_bool_to_str", Some(ptr_ty), &[i32_basic]);
-        self.declare_runtime_fn("tess_print", None, &[ptr_ty]);
-        self.declare_runtime_fn("tess_eprint", None, &[ptr_ty]);
-        self.declare_runtime_fn("tess_eprintln", None, &[ptr_ty]);
-        self.declare_runtime_fn("tess_panic", None, &[ptr_ty]);
+        self.declare_runtime_fn("tess_str_new", Some(ptr), &[ptr, i64_ty]);
+        self.declare_runtime_fn("tess_str_retain", Some(ptr), &[ptr]);
+        self.declare_runtime_fn("tess_str_release", None, &[ptr]);
+        self.declare_runtime_fn("tess_str_concat", Some(ptr), &[ptr, ptr]);
+        self.declare_runtime_fn("tess_str_eq", Some(i32_ty), &[ptr, ptr]);
+        self.declare_runtime_fn("tess_str_cmp", Some(i32_ty), &[ptr, ptr]);
+        self.declare_runtime_fn("tess_str_len", Some(i64_ty), &[ptr]);
+        self.declare_runtime_fn("tess_str_data", Some(ptr), &[ptr]);
+        self.declare_runtime_fn("tess_str_contains", Some(i32_ty), &[ptr, ptr]);
+        self.declare_runtime_fn("tess_str_starts_with", Some(i32_ty), &[ptr, ptr]);
+        self.declare_runtime_fn("tess_str_ends_with", Some(i32_ty), &[ptr, ptr]);
+        self.declare_runtime_fn("tess_str_trim", Some(ptr), &[ptr]);
+        self.declare_runtime_fn("tess_str_to_upper", Some(ptr), &[ptr]);
+        self.declare_runtime_fn("tess_str_to_lower", Some(ptr), &[ptr]);
+        self.declare_runtime_fn("tess_i64_to_str", Some(ptr), &[i64_ty]);
+        self.declare_runtime_fn("tess_bool_to_str", Some(ptr), &[i32_ty]);
+        self.declare_runtime_fn("tess_print", None, &[ptr]);
+        self.declare_runtime_fn("tess_eprint", None, &[ptr]);
+        self.declare_runtime_fn("tess_eprintln", None, &[ptr]);
+        self.declare_runtime_fn("tess_panic", None, &[ptr]);
         self.declare_runtime_fn("tess_panic_overflow", None, &[]);
         self.declare_runtime_fn("tess_panic_div_zero", None, &[]);
-        self.declare_runtime_fn("tess_exit", None, &[i32_basic]);
+        self.declare_runtime_fn("tess_exit", None, &[i32_ty]);
+
+        self.declare_runtime_fn("tess_alloc", Some(ptr), &[i64_ty]);
+        self.declare_runtime_fn("tess_free", None, &[ptr]);
+        self.declare_runtime_fn("tess_array_clone", Some(ptr), &[ptr, i64_ty]);
+        self.declare_runtime_fn("tess_set_args", None, &[i32_ty, ptr]);
+        self.declare_runtime_fn("tess_cli_args", Some(ptr), &[]);
+        self.declare_runtime_fn("tess_cstr_len", Some(i64_ty), &[ptr]);
+        self.declare_runtime_fn("tess_last_error", Some(ptr), &[]);
+        self.declare_runtime_fn("tess_report_error", None, &[ptr]);
+        self.declare_runtime_fn("tess_fs_read_text", Some(ptr), &[ptr, i64_ty, ptr]);
+        self.declare_runtime_fn(
+            "tess_fs_write_text",
+            Some(i32_ty),
+            &[ptr, i64_ty, ptr, i64_ty],
+        );
+        self.declare_runtime_fn("tess_fs_copy", Some(i32_ty), &[ptr, i64_ty, ptr, i64_ty]);
+        self.declare_runtime_fn("tess_fs_exists", Some(i32_ty), &[ptr, i64_ty]);
+        self.declare_runtime_fn("tess_test_index", Some(i64_ty), &[i32_ty, ptr]);
     }
 
     fn declare_runtime_fn(
@@ -493,79 +737,118 @@ impl<'ctx> Generator<'ctx> {
         self.runtime.insert(name.to_string(), function);
     }
 
-    fn declare_functions(&mut self) {
-        for sig in self.sigs.values() {
-            let params: Vec<BasicMetadataTypeEnum<'ctx>> = sig
-                .params
-                .iter()
-                .map(|ty| {
-                    self.llvm_basic(*ty)
-                        .expect("supported parameter type")
-                        .into()
-                })
-                .collect();
-            let fn_ty = match sig.ret {
-                CgTy::Unit => self.context.void_type().fn_type(&params, false),
-                ret => self
-                    .llvm_basic(ret)
-                    .expect("supported return type")
-                    .fn_type(&params, false),
-            };
-            let function = self.module.add_function(&sig.name, fn_ty, None);
-            self.functions.insert(sig.name.clone(), function);
-        }
+    fn runtime_fn(&self, name: &str) -> FunctionValue<'ctx> {
+        *self.runtime.get(name).expect("runtime function declared")
     }
 
-    fn define_functions(&mut self, program: &Program) -> GResult<()> {
-        for decl in &program.decls {
+    // ------------------------------------------------------------------
+    // Function and method declarations
+    // ------------------------------------------------------------------
+
+    fn define_program_functions(&mut self) -> GResult<()> {
+        for decl in self.program.decls.iter() {
             if let Decl::Fn(function) = decl {
-                self.define_function(function)?;
+                if function.generics.is_none() {
+                    self.ensure_function(function, &HashMap::new())?;
+                }
             }
         }
         Ok(())
     }
 
-    fn define_function(&mut self, function: &FnDecl) -> GResult<()> {
-        let mangled = mangle(&function.name.name);
-        let fn_value = *self
-            .functions
-            .get(&mangled)
-            .expect("function declared before definition");
-        let sig = self
-            .sigs
-            .get(&mangled)
-            .expect("signature collected")
-            .clone();
+    fn ensure_function(
+        &mut self,
+        function: &'p FnDecl,
+        subst: &HashMap<String, Ty>,
+    ) -> GResult<FunctionValue<'ctx>> {
+        let key = if function.generics.is_none() {
+            format!("tess_fn_{}", function.name.name)
+        } else {
+            let mut key = format!("tess_fn_{}", function.name.name);
+            for generic in generics_of(function.generics.as_ref()) {
+                let ty = subst.get(&generic).cloned().unwrap_or(Ty::Generic(generic));
+                key.push('_');
+                key.push_str(&ty_key(&ty));
+            }
+            key
+        };
 
-        let entry = self.context.append_basic_block(fn_value, "entry");
+        if let Some(value) = self.functions.get(&key) {
+            return Ok(*value);
+        }
+
+        let saved = subst.clone();
+        let params: Vec<Ty> = function
+            .params
+            .iter()
+            .map(|param| match &param.ty {
+                Some(ty) => self.resolve_type_with(ty, &saved, self.self_ty.as_ref()),
+                None => Ok(self.self_ty.clone().unwrap_or(Ty::Error)),
+            })
+            .collect::<GResult<Vec<_>>>()?;
+        let ret = self.resolve_type_with(&function.ret, &saved, self.self_ty.as_ref())?;
+        let fn_ty = self.function_type(&params, &ret);
+        let value = self.module.add_function(&key, fn_ty, None);
+        self.functions.insert(key.clone(), value);
+        self.fn_sigs.insert(
+            key.clone(),
+            FnSig {
+                params: params.clone(),
+                ret: ret.clone(),
+            },
+        );
+
+        if !self.compiling.insert(key.clone()) {
+            return Ok(value);
+        }
+        self.compile_function_body(function, value, &params, &ret, &saved)?;
+        self.compiling.remove(&key);
+        Ok(value)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_function_body(
+        &mut self,
+        function: &'p FnDecl,
+        value: FunctionValue<'ctx>,
+        params: &[Ty],
+        ret: &Ty,
+        subst: &HashMap<String, Ty>,
+    ) -> GResult<()> {
+        let saved_block = self.builder.get_insert_block();
+        let saved_fn = self.current_fn;
+        let saved_entry = self.current_entry;
+        let saved_ret = self.fn_ret.clone();
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_loops = std::mem::take(&mut self.loops);
+        let saved_subst = std::mem::replace(&mut self.subst, subst.clone());
+        let saved_self = self.self_ty.clone();
+
+        let entry = self.context.append_basic_block(value, "entry");
         self.builder.position_at_end(entry);
-        self.current_fn = Some(fn_value);
+        self.current_fn = Some(value);
         self.current_entry = Some(entry);
-        self.fn_ret = sig.ret;
-        self.scopes.clear();
-        self.loops.clear();
+        self.fn_ret = ret.clone();
         self.scopes.push(Scope::default());
 
-        for (index, (param, ty)) in function.params.iter().zip(sig.params.iter()).enumerate() {
-            let raw = fn_value
-                .get_nth_param(index as u32)
-                .expect("parameter value");
-            let value = if *ty == CgTy::Str {
+        for (index, (param, ty)) in function.params.iter().zip(params.iter()).enumerate() {
+            let raw = value.get_nth_param(index as u32).expect("parameter value");
+            let value = if *ty == Ty::String {
                 self.call_runtime_value("tess_str_retain", &[raw])
                     .expect("retain returns a value")
             } else {
                 raw
             };
-            let alloca = self.entry_alloca(*ty, &format!("param.{}", param.name.name));
+            let alloca = self.entry_alloca(ty, &format!("param.{}", param.name.name));
             self.builder
                 .build_store(alloca, value)
                 .expect("store parameter");
             self.scopes[0].vars.insert(
                 param.name.name.clone(),
                 VarSlot {
-                    ty: *ty,
+                    ty: ty.clone(),
                     ptr: alloca,
-                    mutable: false,
+                    mutable: matches!(ty, Ty::Ref { mutable: true, .. }),
                 },
             );
         }
@@ -574,39 +857,274 @@ impl<'ctx> Generator<'ctx> {
 
         if !self.is_terminated() {
             self.emit_release_scope(0);
-            self.emit_default_return(sig.ret);
+            self.emit_default_return(ret);
         }
 
+        self.scopes = saved_scopes;
+        self.loops = saved_loops;
+        self.subst = saved_subst;
+        self.self_ty = saved_self;
+        self.current_fn = saved_fn;
+        self.current_entry = saved_entry;
+        self.fn_ret = saved_ret;
+        if let Some(block) = saved_block {
+            self.builder.position_at_end(block);
+        }
         Ok(())
     }
 
-    fn emit_main_wrapper(&mut self, program: &Program) -> GResult<()> {
-        let Some(user_main) = self.functions.get(&mangle("main")).copied() else {
-            return error_at("E3001", "missing `main` function", module_span(program));
+    fn ensure_method_function(
+        &mut self,
+        method: &MethodRef<'p>,
+        subst: &HashMap<String, Ty>,
+        self_ty: &Ty,
+    ) -> GResult<FunctionValue<'ctx>> {
+        let type_name = self_ty_name(self_ty).unwrap_or("Self");
+        let mut key = format!("tess_m_{}_{}", type_name, method.decl.name.name);
+        for generic in method_generics(method, self_ty) {
+            let ty = subst.get(&generic).cloned().unwrap_or(Ty::Generic(generic));
+            key.push('_');
+            key.push_str(&ty_key(&ty));
+        }
+
+        if let Some(value) = self.functions.get(&key) {
+            return Ok(*value);
+        }
+
+        let mut saved = subst.clone();
+        saved.insert("Self".to_string(), self_ty.clone());
+        let params: Vec<Ty> = method
+            .decl
+            .params
+            .iter()
+            .map(|param| match &param.ty {
+                Some(ty) => self.resolve_type_with(ty, &saved, Some(self_ty)),
+                None => Ok(self_ty.clone()),
+            })
+            .collect::<GResult<Vec<_>>>()?;
+        let ret = self.resolve_type_with(&method.decl.ret, &saved, Some(self_ty))?;
+        let fn_ty = self.function_type(&params, &ret);
+        let value = self.module.add_function(&key, fn_ty, None);
+        self.functions.insert(key.clone(), value);
+        self.fn_sigs.insert(
+            key.clone(),
+            FnSig {
+                params: params.clone(),
+                ret: ret.clone(),
+            },
+        );
+
+        if !self.compiling.insert(key.clone()) {
+            return Ok(value);
+        }
+        let saved_self = self.self_ty.replace(self_ty.clone());
+        let result = self.compile_function_body(method.decl, value, &params, &ret, &saved);
+        self.self_ty = saved_self;
+        self.compiling.remove(&key);
+        result?;
+        Ok(value)
+    }
+
+    fn function_type(&self, params: &[Ty], ret: &Ty) -> FunctionType<'ctx> {
+        let params: Vec<BasicMetadataTypeEnum<'ctx>> = params
+            .iter()
+            .map(|ty| self.llvm_value_type_or_i8(ty).into())
+            .collect();
+        match ret {
+            Ty::Unit => self.context.void_type().fn_type(&params, false),
+            ret => self
+                .llvm_value_type(ret)
+                .expect("supported return type")
+                .fn_type(&params, false),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // main / test wrappers
+    // ------------------------------------------------------------------
+
+    fn emit_main_wrapper(&mut self) -> GResult<()> {
+        let Some(user_main) = self.functions.get("tess_fn_main").copied() else {
+            return error_at("E3001", "missing `main` function", self.program.span);
         };
-        let Some(main_sig) = self.sigs.get(&mangle("main")).cloned() else {
-            return error_at("E3001", "missing `main` function", module_span(program));
-        };
-        if main_sig.ret != CgTy::Unit || !main_sig.params.is_empty() {
-            return unsupported(
-                "`main` signatures other than `fn main() -> Unit`",
-                module_span(program),
-            );
+        let main_sig = self
+            .fn_sigs
+            .get("tess_fn_main")
+            .expect("main signature")
+            .clone();
+        if !main_sig.params.is_empty() {
+            return unsupported("`main` signatures with parameters", self.program.span);
         }
 
         let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
         let ptr_ty = self.ptr_type();
         let fn_ty = i32_ty.fn_type(&[i32_ty.into(), ptr_ty.into()], false);
         let wrapper = self.module.add_function("main", fn_ty, None);
         let entry = self.context.append_basic_block(wrapper, "entry");
         self.builder.position_at_end(entry);
-        self.builder
-            .build_call(user_main, &[], "")
+        self.current_fn = Some(wrapper);
+        self.current_entry = Some(entry);
+
+        let argc = wrapper.get_nth_param(0).expect("argc");
+        let argv = wrapper.get_nth_param(1).expect("argv");
+        self.call_runtime_void("tess_set_args", &[argc, argv]);
+
+        let call = self
+            .builder
+            .build_call(user_main, &[], "main.call")
             .expect("call user main");
-        let zero = i32_ty.const_int(0, false);
+
+        match &main_sig.ret {
+            Ty::Unit => {
+                self.call_runtime_void("tess_exit", &[i32_ty.const_zero().into()]);
+                self.builder.build_unreachable().expect("unreachable");
+            }
+            Ty::Result(_, err) => {
+                let ValueKind::Basic(value) = call.try_as_basic_value() else {
+                    return error_at("E4008", "`main` returned no value", self.program.span);
+                };
+                let result_ptr = value.into_pointer_value();
+                let result_ty = Ty::Result(Box::new(Ty::Unit), err.clone());
+                let tag = self.enum_tag(result_ptr, &result_ty, "main.tag")?;
+                let is_ok = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, tag, i64_ty.const_zero(), "main.ok")
+                    .expect("compare tag");
+
+                let ok_bb = self.context.append_basic_block(wrapper, "main.ok");
+                let err_bb = self.context.append_basic_block(wrapper, "main.err");
+                self.builder
+                    .build_conditional_branch(is_ok, ok_bb, err_bb)
+                    .expect("branch on main result");
+
+                self.builder.position_at_end(ok_bb);
+                self.call_runtime_void("tess_exit", &[i32_ty.const_zero().into()]);
+                self.builder.build_unreachable().expect("unreachable");
+
+                self.builder.position_at_end(err_bb);
+                let payload = self.enum_field_value(result_ptr, &result_ty, 1, 0, "main.err");
+                let message = match (&payload.ty, payload.basic()) {
+                    (Ty::Struct(name, _), BasicValueEnum::PointerValue(ptr)) if name == "Error" => {
+                        let inst = self.struct_inst(&payload.ty)?;
+                        let message_index = inst
+                            .fields
+                            .iter()
+                            .position(|field| field.name == "message")
+                            .unwrap_or(1);
+                        let struct_ty = self.struct_llvm_ty(&payload.ty, &inst);
+                        let field_ptr = self
+                            .builder
+                            .build_struct_gep(struct_ty, ptr, message_index as u32, "error.msg")
+                            .expect("error message field");
+                        let loaded = self
+                            .builder
+                            .build_load(self.ptr_type(), field_ptr, "error.msg")
+                            .expect("load error message")
+                            .into_pointer_value();
+                        loaded
+                    }
+                    (Ty::String, BasicValueEnum::PointerValue(ptr)) => ptr,
+                    _ => self.emit_string_literal("program failed").pointer(),
+                };
+                self.call_runtime_void("tess_report_error", &[message.into()]);
+                self.call_runtime_void("tess_exit", &[i32_ty.const_int(1, false).into()]);
+                self.builder.build_unreachable().expect("unreachable");
+            }
+            other => {
+                return unsupported(&format!("`main` return type `{other}`"), self.program.span)
+            }
+        }
+
+        Ok(())
+    }
+
+    fn emit_test_runner(&mut self) -> GResult<()> {
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.ptr_type();
+
+        let mut test_functions = Vec::new();
+        for (index, test) in self.tests.clone().into_iter().enumerate() {
+            let key = format!("tess_test_{index}");
+            let fn_ty = self.context.void_type().fn_type(&[], false);
+            let value = self.module.add_function(&key, fn_ty, None);
+            self.functions.insert(key.clone(), value);
+
+            let saved_block = self.builder.get_insert_block();
+            let saved_fn = self.current_fn;
+            let saved_entry = self.current_entry;
+            let saved_ret = self.fn_ret.clone();
+            let saved_scopes = std::mem::take(&mut self.scopes);
+            let saved_loops = std::mem::take(&mut self.loops);
+            let saved_subst = std::mem::take(&mut self.subst);
+            let saved_self = self.self_ty.clone();
+
+            let entry = self.context.append_basic_block(value, "entry");
+            self.builder.position_at_end(entry);
+            self.current_fn = Some(value);
+            self.current_entry = Some(entry);
+            self.fn_ret = Ty::Unit;
+            self.scopes.push(Scope::default());
+            self.compile_block(&test.body)?;
+            if !self.is_terminated() {
+                self.emit_release_scope(0);
+                self.builder.build_return(None).expect("return from test");
+            }
+
+            self.scopes = saved_scopes;
+            self.loops = saved_loops;
+            self.subst = saved_subst;
+            self.self_ty = saved_self;
+            self.current_fn = saved_fn;
+            self.current_entry = saved_entry;
+            self.fn_ret = saved_ret;
+            if let Some(block) = saved_block {
+                self.builder.position_at_end(block);
+            }
+            test_functions.push(value);
+        }
+
+        let fn_ty = i32_ty.fn_type(&[i32_ty.into(), ptr_ty.into()], false);
+        let wrapper = self.module.add_function("main", fn_ty, None);
+        let entry = self.context.append_basic_block(wrapper, "entry");
+        self.builder.position_at_end(entry);
+        self.current_fn = Some(wrapper);
+        self.current_entry = Some(entry);
+
+        let argc = wrapper.get_nth_param(0).expect("argc");
+        let argv = wrapper.get_nth_param(1).expect("argv");
+        let index = self
+            .call_runtime_value("tess_test_index", &[argc, argv])
+            .expect("test index")
+            .into_int_value();
+
+        let default_bb = self.context.append_basic_block(wrapper, "test.default");
+        let mut cases = Vec::new();
+        let mut blocks = Vec::new();
+        for (case_index, function) in test_functions.iter().enumerate() {
+            let block = self.context.append_basic_block(wrapper, "test.case");
+            cases.push((i64_ty.const_int(case_index as u64, false), block));
+            blocks.push((block, *function));
+        }
         self.builder
-            .build_return(Some(&zero))
-            .expect("return from main");
+            .build_switch(index, default_bb, &cases)
+            .expect("switch on test index");
+
+        for (block, function) in blocks {
+            self.builder.position_at_end(block);
+            self.builder
+                .build_call(function, &[], "")
+                .expect("call test");
+            self.builder
+                .build_return(Some(&i32_ty.const_zero()))
+                .expect("return test ok");
+        }
+
+        self.builder.position_at_end(default_bb);
+        self.builder
+            .build_return(Some(&i32_ty.const_int(2, false)))
+            .expect("return test missing");
         Ok(())
     }
 
@@ -636,17 +1154,17 @@ impl<'ctx> Generator<'ctx> {
                     Some(ty) => Some(self.resolve_type(ty)?),
                     None => None,
                 };
-                let value = self.compile_expr(&item.value, declared)?;
+                let value = self.compile_expr(&item.value, declared.as_ref())?;
                 let ty = match declared {
                     Some(ty) => ty,
-                    None => value.ty,
+                    None => value.ty.clone(),
                 };
-                if ty == CgTy::Unit {
+                if ty == Ty::Unit {
                     return unsupported("binding a Unit value", item.span);
                 }
-                let value = self.coerce(value, ty, item.value.span)?;
-                let value = self.ensure_owned(value, ty);
-                let alloca = self.entry_alloca(ty, &format!("local.{}", item.name.name));
+                let value = self.coerce(value, &ty, item.value.span)?;
+                let value = self.ensure_owned(value);
+                let alloca = self.entry_alloca(&ty, &format!("local.{}", item.name.name));
                 self.builder
                     .build_store(alloca, value.basic())
                     .expect("store local");
@@ -674,8 +1192,8 @@ impl<'ctx> Generator<'ctx> {
                 item.span,
             ),
             Stmt::While(item) => self.compile_while(&item.cond, &item.body, item.span),
-            Stmt::For(item) => unsupported("`for` loops", item.span),
-            Stmt::Match(item) => unsupported("`match` statements", item.span),
+            Stmt::For(item) => self.compile_for(item),
+            Stmt::Match(item) => self.compile_match(item),
             Stmt::Return(item) => self.compile_return(item.value.as_ref(), item.span),
             Stmt::Break(span) => self.compile_jump(true, *span),
             Stmt::Continue(span) => self.compile_jump(false, *span),
@@ -686,61 +1204,33 @@ impl<'ctx> Generator<'ctx> {
         }
     }
 
-    fn compile_assign(&mut self, item: &ast::AssignStmt) -> GResult<()> {
-        let ExprKind::Path(path) = &item.target.kind else {
-            return unsupported("assignment to non-local targets", item.target.span);
-        };
-        if path.segments.len() != 1 {
-            return unsupported("assignment through paths", item.target.span);
-        }
-        let name = path.segments[0].name.clone();
-        let Some(slot) = self.lookup_var(&name) else {
-            return error_at(
-                "E3001",
-                format!("undefined name `{name}`"),
-                item.target.span,
-            );
-        };
-        if !slot.mutable {
-            return error_at(
-                "E5002",
-                format!("cannot assign to immutable binding `{name}`"),
-                item.target.span,
-            );
-        }
+    fn compile_assign(&mut self, item: &crate::ast::AssignStmt) -> GResult<()> {
+        let target_ty = self.auto_deref_ty(&self.ty_of(&item.target)?);
 
-        let value = self.compile_expr(&item.value, Some(slot.ty))?;
-        let value = self.coerce(value, slot.ty, item.value.span)?;
+        let store = |gen: &mut Self, pointer: PointerValue<'ctx>, ty: &Ty, value: CValue<'ctx>| {
+            let value = gen.coerce(value, ty, item.value.span)?;
+            let value = gen.ensure_owned(value);
+            gen.builder
+                .build_store(pointer, value.basic())
+                .expect("store assignment");
+            Ok(())
+        };
 
         match item.op {
             AssignOp::Assign => {
-                let value = self.ensure_owned(value, slot.ty);
-                if slot.ty == CgTy::Str {
-                    let old = self
-                        .builder
-                        .build_load(self.ptr_type(), slot.ptr, "old")
-                        .expect("load old string");
-                    self.call_runtime_void("tess_str_release", &[old]);
-                }
-                self.builder
-                    .build_store(slot.ptr, value.basic())
-                    .expect("store assignment");
-                Ok(())
+                let (pointer, ty) = self.place_pointer(&item.target)?;
+                let value = self.compile_expr(&item.value, Some(&ty))?;
+                store(self, pointer, &ty, value)
             }
             op => {
+                let (pointer, ty) = self.place_pointer(&item.target)?;
                 let old = self
                     .builder
-                    .build_load(
-                        self.llvm_basic(slot.ty).expect("basic type"),
-                        slot.ptr,
-                        "old",
-                    )
+                    .build_load(self.llvm_value_type_or_i8(&ty), pointer, "old")
                     .expect("load assignment target");
-                let old = CValue {
-                    ty: slot.ty,
-                    val: Some(old),
-                    owned: false,
-                };
+                let old = CValue::raw(ty.clone(), old);
+                let value = self.compile_expr(&item.value, Some(&ty))?;
+                let value = self.coerce(value, &ty, item.value.span)?;
                 let binary = match op {
                     AssignOp::AddAssign => BinaryOp::Add,
                     AssignOp::SubAssign => BinaryOp::Sub,
@@ -751,10 +1241,76 @@ impl<'ctx> Generator<'ctx> {
                 };
                 let result = self.compile_binary_values(old, value, binary, item.span)?;
                 self.builder
-                    .build_store(slot.ptr, result.basic())
+                    .build_store(pointer, result.basic())
                     .expect("store compound assignment");
+                let _ = target_ty;
                 Ok(())
             }
+        }
+    }
+
+    /// Resolve an assignment target to the address of its storage.
+    fn place_pointer(&mut self, target: &Expr) -> GResult<(PointerValue<'ctx>, Ty)> {
+        match &target.kind {
+            ExprKind::Path(path) => {
+                if path.segments.len() != 1 {
+                    return unsupported("assignment through paths", target.span);
+                }
+                let name = &path.segments[0].name;
+                let Some(slot) = self.lookup_var(name) else {
+                    return error_at("E3001", format!("undefined name `{name}`"), target.span);
+                };
+                if !slot.mutable {
+                    return error_at(
+                        "E5002",
+                        format!("cannot assign to immutable binding `{name}`"),
+                        target.span,
+                    );
+                }
+                Ok((slot.ptr, slot.ty))
+            }
+            ExprKind::Field { receiver, field } => {
+                let base_ty = self.auto_deref_ty(&self.ty_of(receiver)?);
+                let inst = self.struct_inst(&base_ty)?;
+                let index = inst
+                    .fields
+                    .iter()
+                    .position(|item| item.name == field.name)
+                    .ok_or_else(|| {
+                        Diagnostic::error(
+                            "E4005",
+                            format!("struct has no field `{}`", field.name),
+                            field.span,
+                        )
+                    })?;
+                let object = self.object_pointer(receiver)?;
+                let struct_ty = self.struct_llvm_ty(&base_ty, &inst);
+                let pointer = self
+                    .builder
+                    .build_struct_gep(struct_ty, object, index as u32, "field.assign")
+                    .expect("field address");
+                Ok((pointer, inst.fields[index].ty.clone()))
+            }
+            ExprKind::Index {
+                target: array,
+                index,
+            } => {
+                let array_ty = self.auto_deref_ty(&self.ty_of(array)?);
+                let elem_ty = match &array_ty {
+                    Ty::Array(elem) | Ty::ArrayN(elem, _) => (**elem).clone(),
+                    other => {
+                        return error_at(
+                            "E4001",
+                            format!("cannot index into `{other}`"),
+                            array.span,
+                        )
+                    }
+                };
+                let object = self.compile_expr(array, None)?.pointer();
+                let element = self.array_element_pointer(object, &array_ty, index)?;
+                Ok((element, elem_ty))
+            }
+            _ => unsupported("assignment to this target", target.span),
         }
     }
 
@@ -762,11 +1318,11 @@ impl<'ctx> Generator<'ctx> {
         &mut self,
         cond: &Expr,
         then_block: &Block,
-        else_branch: Option<&ast::ElseBranch>,
+        else_branch: Option<&crate::ast::ElseBranch>,
         span: Span,
     ) -> GResult<()> {
-        let condition = self.compile_expr(cond, Some(CgTy::Bool))?;
-        if condition.ty != CgTy::Bool {
+        let condition = self.compile_expr(cond, Some(&Ty::Bool))?;
+        if condition.ty != Ty::Bool {
             return error_at("E4001", "`if` condition must be Bool", cond.span);
         }
         let condition = condition.int_value();
@@ -789,11 +1345,11 @@ impl<'ctx> Generator<'ctx> {
         self.builder.position_at_end(else_bb);
         if let Some(branch) = else_branch {
             match branch {
-                ast::ElseBranch::ElseIf(nested) => {
+                crate::ast::ElseBranch::ElseIf(nested) => {
                     let stmt = Stmt::If((**nested).clone());
                     self.compile_stmt(&stmt)?;
                 }
-                ast::ElseBranch::Else(block) => {
+                crate::ast::ElseBranch::Else(block) => {
                     self.compile_block(block)?;
                 }
             }
@@ -818,8 +1374,8 @@ impl<'ctx> Generator<'ctx> {
             .expect("branch to while condition");
 
         self.builder.position_at_end(cond_bb);
-        let condition = self.compile_expr(cond, Some(CgTy::Bool))?;
-        if condition.ty != CgTy::Bool {
+        let condition = self.compile_expr(cond, Some(&Ty::Bool))?;
+        if condition.ty != Ty::Bool {
             return error_at("E4001", "`while` condition must be Bool", cond.span);
         }
         self.builder
@@ -845,11 +1401,430 @@ impl<'ctx> Generator<'ctx> {
         Ok(())
     }
 
+    fn compile_for(&mut self, item: &ForStmt) -> GResult<()> {
+        if let Some(end) = &item.range_end {
+            return self.compile_range_for(item, end);
+        }
+
+        let array_ty = self.auto_deref_ty(&self.ty_of(&item.iter)?);
+        let elem_ty = match &array_ty {
+            Ty::Array(elem) | Ty::ArrayN(elem, _) => (**elem).clone(),
+            other => {
+                return error_at(
+                    "E4001",
+                    format!("`for ... in` requires an array, found `{other}`"),
+                    item.iter.span,
+                )
+            }
+        };
+        let array = self.compile_expr(&item.iter, Some(&array_ty))?;
+        let object = array.pointer();
+        let array_struct = self.array_llvm_ty();
+        let i64_ty = self.context.i64_type();
+        let len = self
+            .builder
+            .build_load(
+                i64_ty,
+                self.builder
+                    .build_struct_gep(array_struct, object, 0, "for.len")
+                    .expect("array len field"),
+                "for.len",
+            )
+            .expect("load array len")
+            .into_int_value();
+        let data = self
+            .builder
+            .build_load(
+                self.ptr_type(),
+                self.builder
+                    .build_struct_gep(array_struct, object, 1, "for.data")
+                    .expect("array data field"),
+                "for.data",
+            )
+            .expect("load array data")
+            .into_pointer_value();
+
+        let index_alloca = self.entry_alloca(&Ty::int_default(), "for.index");
+        self.builder
+            .build_store(index_alloca, i64_ty.const_zero())
+            .expect("init for index");
+
+        let cond_bb = self.append_block("for.cond");
+        let body_bb = self.append_block("for.body");
+        let inc_bb = self.append_block("for.inc");
+        let exit_bb = self.append_block("for.end");
+        self.builder
+            .build_unconditional_branch(cond_bb)
+            .expect("branch to for cond");
+
+        self.builder.position_at_end(cond_bb);
+        let index = self
+            .builder
+            .build_load(i64_ty, index_alloca, "for.index")
+            .expect("load for index")
+            .into_int_value();
+        let more = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, index, len, "for.more")
+            .expect("compare for index");
+        self.builder
+            .build_conditional_branch(more, body_bb, exit_bb)
+            .expect("branch on for condition");
+
+        self.builder.position_at_end(body_bb);
+        let elem_llvm = self.llvm_value_type_or_i8(&elem_ty);
+        let element_ptr = unsafe {
+            self.builder
+                .build_gep(elem_llvm, data, &[index], "for.element")
+        }
+        .expect("array element address");
+        let loaded = self
+            .builder
+            .build_load(elem_llvm, element_ptr, "for.element")
+            .expect("load array element");
+        let value = self.materialize_load(&elem_ty, loaded)?;
+        let value = self.ensure_owned(value);
+        let alloca = self.entry_alloca(&elem_ty, &format!("for.{}", item.var.name));
+        self.builder
+            .build_store(alloca, value.basic())
+            .expect("store for variable");
+
+        let scope_depth = self.scopes.len();
+        self.scopes.push(Scope::default());
+        self.scopes.last_mut().expect("scope").vars.insert(
+            item.var.name.clone(),
+            VarSlot {
+                ty: elem_ty.clone(),
+                ptr: alloca,
+                mutable: false,
+            },
+        );
+        self.loops.push(LoopInfo {
+            break_bb: exit_bb,
+            continue_bb: inc_bb,
+            scope_depth,
+        });
+        self.compile_block(&item.body)?;
+        self.loops.pop();
+        if !self.is_terminated() {
+            self.emit_release_scope(scope_depth + 1);
+        }
+        self.scopes.pop();
+        if !self.is_terminated() {
+            self.builder
+                .build_unconditional_branch(inc_bb)
+                .expect("branch to for increment");
+        }
+
+        self.builder.position_at_end(inc_bb);
+        let index = self
+            .builder
+            .build_load(i64_ty, index_alloca, "for.index")
+            .expect("load for index")
+            .into_int_value();
+        let next = self
+            .builder
+            .build_int_add(index, i64_ty.const_int(1, false), "for.next")
+            .expect("increment for index");
+        self.builder
+            .build_store(index_alloca, next)
+            .expect("store for index");
+        self.builder
+            .build_unconditional_branch(cond_bb)
+            .expect("branch back to for cond");
+
+        self.builder.position_at_end(exit_bb);
+        Ok(())
+    }
+
+    fn compile_range_for(&mut self, item: &ForStmt, end: &Expr) -> GResult<()> {
+        let i64_ty = self.context.i64_type();
+        let start = self.compile_expr(&item.iter, Some(&Ty::int_default()))?;
+        let end_value = self.compile_expr(end, Some(&Ty::int_default()))?;
+        let start = self.coerce(start, &Ty::int_default(), item.iter.span)?;
+        let end_value = self.coerce(end_value, &Ty::int_default(), end.span)?;
+
+        let index_alloca = self.entry_alloca(&Ty::int_default(), "range.index");
+        self.builder
+            .build_store(index_alloca, start.basic())
+            .expect("init range index");
+        let end_alloca = self.entry_alloca(&Ty::int_default(), "range.end");
+        self.builder
+            .build_store(end_alloca, end_value.basic())
+            .expect("init range end");
+
+        let cond_bb = self.append_block("range.cond");
+        let body_bb = self.append_block("range.body");
+        let inc_bb = self.append_block("range.inc");
+        let exit_bb = self.append_block("range.end");
+        self.builder
+            .build_unconditional_branch(cond_bb)
+            .expect("branch to range cond");
+
+        self.builder.position_at_end(cond_bb);
+        let index = self
+            .builder
+            .build_load(i64_ty, index_alloca, "range.index")
+            .expect("load range index")
+            .into_int_value();
+        let limit = self
+            .builder
+            .build_load(i64_ty, end_alloca, "range.end")
+            .expect("load range end")
+            .into_int_value();
+        let more = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, index, limit, "range.more")
+            .expect("compare range index");
+        self.builder
+            .build_conditional_branch(more, body_bb, exit_bb)
+            .expect("branch on range condition");
+
+        self.builder.position_at_end(body_bb);
+        let alloca = self.entry_alloca(&Ty::int_default(), &format!("range.{}", item.var.name));
+        self.builder
+            .build_store(alloca, index)
+            .expect("store range variable");
+        let scope_depth = self.scopes.len();
+        self.scopes.push(Scope::default());
+        self.scopes.last_mut().expect("scope").vars.insert(
+            item.var.name.clone(),
+            VarSlot {
+                ty: Ty::int_default(),
+                ptr: alloca,
+                mutable: false,
+            },
+        );
+        self.loops.push(LoopInfo {
+            break_bb: exit_bb,
+            continue_bb: inc_bb,
+            scope_depth,
+        });
+        self.compile_block(&item.body)?;
+        self.loops.pop();
+        self.scopes.pop();
+        if !self.is_terminated() {
+            self.builder
+                .build_unconditional_branch(inc_bb)
+                .expect("branch to range increment");
+        }
+
+        self.builder.position_at_end(inc_bb);
+        let index = self
+            .builder
+            .build_load(i64_ty, index_alloca, "range.index")
+            .expect("load range index")
+            .into_int_value();
+        let next = self
+            .builder
+            .build_int_add(index, i64_ty.const_int(1, false), "range.next")
+            .expect("increment range index");
+        self.builder
+            .build_store(index_alloca, next)
+            .expect("store range index");
+        self.builder
+            .build_unconditional_branch(cond_bb)
+            .expect("branch back to range cond");
+
+        self.builder.position_at_end(exit_bb);
+        Ok(())
+    }
+
+    fn compile_match(&mut self, item: &MatchStmt) -> GResult<()> {
+        let scrutinee_ty = self.ty_of(&item.scrutinee)?;
+        let scrutinee = self.compile_expr(&item.scrutinee, Some(&scrutinee_ty))?;
+        let scrutinee = self.materialize_load(&scrutinee_ty, scrutinee.val.expect("scrutinee"))?;
+        let end_bb = self.append_block("match.end");
+
+        for arm in &item.arms {
+            let plan = match &arm.pattern {
+                Some(pattern) => self.pattern_plan(pattern, &scrutinee_ty)?,
+                None => PatternPlan::default(),
+            };
+            let body_bb = self.append_block("match.arm");
+            let next_bb = self.append_block("match.next");
+
+            self.emit_pattern_conditions(
+                &plan.conditions,
+                &scrutinee,
+                &scrutinee_ty,
+                body_bb,
+                next_bb,
+            )?;
+
+            self.builder.position_at_end(body_bb);
+            self.scopes.push(Scope::default());
+            self.bind_pattern_values(&plan.bindings, &scrutinee, &scrutinee_ty)?;
+            self.compile_block(&arm.body)?;
+            let depth = self.scopes.len() - 1;
+            if !self.is_terminated() {
+                self.emit_release_scope(depth);
+            }
+            self.scopes.pop();
+            if !self.is_terminated() {
+                self.builder
+                    .build_unconditional_branch(end_bb)
+                    .expect("branch to match end");
+            }
+
+            self.builder.position_at_end(next_bb);
+        }
+
+        if !self.is_terminated() {
+            self.builder
+                .build_unconditional_branch(end_bb)
+                .expect("branch to match end");
+        }
+        self.builder.position_at_end(end_bb);
+        Ok(())
+    }
+
+    fn emit_pattern_conditions(
+        &mut self,
+        conditions: &[PatternCondition],
+        scrutinee: &CValue<'ctx>,
+        scrutinee_ty: &Ty,
+        body_bb: inkwell::basic_block::BasicBlock<'ctx>,
+        fail_bb: inkwell::basic_block::BasicBlock<'ctx>,
+    ) -> GResult<()> {
+        if conditions.is_empty() {
+            self.builder
+                .build_unconditional_branch(body_bb)
+                .expect("pattern match");
+            return Ok(());
+        }
+
+        for condition in conditions {
+            let ok_bb = self.append_block("pattern.ok");
+            match condition {
+                PatternCondition::Tag { path, tag } => {
+                    let value = self.resolve_path(scrutinee, scrutinee_ty, path)?;
+                    let current = self.enum_tag(value.pointer(), &value.ty, "pattern.tag")?;
+                    let expected = self.context.i64_type().const_int(*tag as u64, false);
+                    let equal = self
+                        .builder
+                        .build_int_compare(IntPredicate::EQ, current, expected, "pattern.tag.eq")
+                        .expect("tag compare");
+                    self.builder
+                        .build_conditional_branch(equal, ok_bb, fail_bb)
+                        .expect("branch on tag pattern");
+                }
+                PatternCondition::Literal { path, lit } => {
+                    let value = self.resolve_path(scrutinee, scrutinee_ty, path)?;
+                    let literal = self.compile_expr(lit, Some(&value.ty))?;
+                    let equal = self.values_equal(&value, &literal, lit.span)?;
+                    self.release_temp(literal);
+                    self.builder
+                        .build_conditional_branch(equal, ok_bb, fail_bb)
+                        .expect("branch on literal pattern");
+                }
+            }
+            self.builder.position_at_end(ok_bb);
+        }
+
+        self.builder
+            .build_unconditional_branch(body_bb)
+            .expect("pattern match");
+        Ok(())
+    }
+
+    fn bind_pattern_values(
+        &mut self,
+        bindings: &[PatternBinding],
+        scrutinee: &CValue<'ctx>,
+        scrutinee_ty: &Ty,
+    ) -> GResult<()> {
+        for binding in bindings {
+            let value = self.resolve_path(scrutinee, scrutinee_ty, &binding.path)?;
+            let value = self.ensure_owned(value);
+            let alloca = self.entry_alloca(&binding.ty, &format!("pattern.{}", binding.name));
+            self.builder
+                .build_store(alloca, value.basic())
+                .expect("store pattern binding");
+            self.scopes.last_mut().expect("scope").vars.insert(
+                binding.name.clone(),
+                VarSlot {
+                    ty: binding.ty.clone(),
+                    ptr: alloca,
+                    mutable: false,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn pattern_plan(&self, pattern: &Pattern, ty: &Ty) -> GResult<PatternPlan> {
+        let mut plan = PatternPlan::default();
+        self.pattern_plan_into(pattern, ty, &mut Vec::new(), &mut plan)?;
+        Ok(plan)
+    }
+
+    fn pattern_plan_into(
+        &self,
+        pattern: &Pattern,
+        ty: &Ty,
+        path: &mut Vec<(usize, usize)>,
+        plan: &mut PatternPlan,
+    ) -> GResult<()> {
+        match &pattern.kind {
+            PatternKind::Wildcard | PatternKind::Error => Ok(()),
+            PatternKind::None => {
+                if !matches!(ty, Ty::Option(_)) {
+                    return error_at("E4001", "`none` pattern requires an Option", pattern.span);
+                }
+                plan.conditions.push(PatternCondition::Tag {
+                    path: path.clone(),
+                    tag: 1,
+                });
+                Ok(())
+            }
+            PatternKind::Literal(lit) => {
+                plan.conditions.push(PatternCondition::Literal {
+                    path: path.clone(),
+                    lit: Box::new(lit.clone()),
+                });
+                Ok(())
+            }
+            PatternKind::Variant { name, args } => {
+                let Some((tag, fields)) = self.variant_lookup(ty, &name.name) else {
+                    if args.is_none() {
+                        plan.bindings.push(PatternBinding {
+                            name: name.name.clone(),
+                            ty: ty.clone(),
+                            path: path.clone(),
+                        });
+                        return Ok(());
+                    }
+                    return error_at(
+                        "E3001",
+                        format!("type `{ty}` has no variant `{}`", name.name),
+                        pattern.span,
+                    );
+                };
+                plan.conditions.push(PatternCondition::Tag {
+                    path: path.clone(),
+                    tag,
+                });
+                let patterns = args.as_deref().unwrap_or(&[]);
+                for (index, (sub_pattern, field_ty)) in
+                    patterns.iter().zip(fields.iter()).enumerate()
+                {
+                    path.push((tag, index));
+                    self.pattern_plan_into(sub_pattern, field_ty, path, plan)?;
+                    path.pop();
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn compile_return(&mut self, value: Option<&Expr>, span: Span) -> GResult<()> {
         let result = match value {
-            Some(expr) if self.fn_ret != CgTy::Unit => {
-                let value = self.compile_expr(expr, Some(self.fn_ret))?;
-                let value = self.coerce(value, self.fn_ret, expr.span)?;
+            Some(expr) if self.fn_ret != Ty::Unit => {
+                let ret = self.fn_ret.clone();
+                let value = self.compile_expr(expr, Some(&ret))?;
+                let value = self.coerce(value, &ret, expr.span)?;
+                let value = self.ensure_owned(value);
                 Some(value.basic())
             }
             Some(_) => None,
@@ -888,10 +1863,7 @@ impl<'ctx> Generator<'ctx> {
     // Expressions
     // ------------------------------------------------------------------
 
-    fn compile_expr<'a>(&'a mut self, expr: &Expr, hint: Option<CgTy>) -> GResult<CValue<'ctx>>
-    where
-        'ctx: 'a,
-    {
+    fn compile_expr(&mut self, expr: &Expr, hint: Option<&Ty>) -> GResult<CValue<'ctx>> {
         match &expr.kind {
             ExprKind::Int(raw) => self.compile_int_literal(raw, hint, expr.span),
             ExprKind::Float(_) => unsupported("floating-point literals", expr.span),
@@ -903,17 +1875,19 @@ impl<'ctx> Generator<'ctx> {
                 Ok(CValue::boolean(value))
             }
             ExprKind::Unit => Ok(CValue::unit()),
-            ExprKind::None => unsupported("`none`", expr.span),
-            ExprKind::SelfExpr => unsupported("`self`", expr.span),
-            ExprKind::Path(path) => self.compile_path(path, expr.span),
+            ExprKind::None => self.compile_none_literal(expr),
+            ExprKind::SelfExpr => self.compile_self(expr),
+            ExprKind::Path(path) => self.compile_path(path, expr),
             ExprKind::Call { callee, args } => self.compile_call(callee, args, expr.span),
             ExprKind::MethodCall {
                 receiver,
                 method,
                 args,
             } => self.compile_method_call(receiver, &method.name, args, expr.span),
-            ExprKind::Field { .. } => unsupported("field access", expr.span),
-            ExprKind::Index { .. } => unsupported("indexing", expr.span),
+            ExprKind::Field { receiver, field } => {
+                self.compile_field(receiver, &field.name, field.span)
+            }
+            ExprKind::Index { target, index } => self.compile_index(target, index, expr.span),
             ExprKind::Unary { op, operand } => self.compile_unary(*op, operand, expr.span, hint),
             ExprKind::Binary { left, op, right } => {
                 self.compile_binary(left, *op, right, expr.span)
@@ -923,11 +1897,10 @@ impl<'ctx> Generator<'ctx> {
                 ty,
                 unchecked,
             } => self.compile_cast(inner, ty, *unchecked, expr.span),
-            ExprKind::Try(_) => unsupported("the `?` operator", expr.span),
-            ExprKind::Array(_) | ExprKind::ArrayRepeat { .. } => {
-                unsupported("array literals", expr.span)
-            }
-            ExprKind::StructLiteral { .. } => unsupported("struct literals", expr.span),
+            ExprKind::Try(inner) => self.compile_try(inner, expr.span),
+            ExprKind::Array(elems) => self.compile_array(elems, expr),
+            ExprKind::ArrayRepeat { elem, len } => self.compile_array_repeat(elem, len, expr),
+            ExprKind::StructLiteral { ty, fields } => self.compile_struct_literal(ty, fields, expr),
             ExprKind::Lambda { .. } => unsupported("lambdas", expr.span),
             ExprKind::Paren(inner) => self.compile_expr(inner, hint),
             ExprKind::UnsafeBlock(block) => {
@@ -938,10 +1911,21 @@ impl<'ctx> Generator<'ctx> {
         }
     }
 
+    fn compile_self(&mut self, expr: &Expr) -> GResult<CValue<'ctx>> {
+        let Some(slot) = self.lookup_var("self") else {
+            return error_at("E3001", "`self` is not available here", expr.span);
+        };
+        let loaded = self
+            .builder
+            .build_load(self.llvm_value_type_or_i8(&slot.ty), slot.ptr, "self")
+            .expect("load self");
+        self.materialize_load(&slot.ty, loaded)
+    }
+
     fn compile_int_literal(
         &mut self,
         raw: &str,
-        hint: Option<CgTy>,
+        hint: Option<&Ty>,
         span: Span,
     ) -> GResult<CValue<'ctx>> {
         let (value, suffix) = parse_int_literal(raw).ok_or_else(|| {
@@ -950,7 +1934,7 @@ impl<'ctx> Generator<'ctx> {
         let ty = match suffix {
             Some(ty) => ty,
             None => match hint {
-                Some(CgTy::Int(ty)) => ty,
+                Some(Ty::Int(ty)) => *ty,
                 _ => IntTy::I64,
             },
         };
@@ -969,63 +1953,192 @@ impl<'ctx> Generator<'ctx> {
         Ok(CValue::int(ty, int_ty.const_int(value as u64, false)))
     }
 
-    fn compile_path(&mut self, path: &ast::Path, span: Span) -> GResult<CValue<'ctx>> {
-        if path.segments.len() != 1 {
-            return unsupported("module paths", span);
+    fn compile_none_literal(&mut self, expr: &Expr) -> GResult<CValue<'ctx>> {
+        let ty = self.ty_of(expr)?;
+        match &ty {
+            Ty::Option(_) => self.construct_variant_value(&ty, 1, &[]),
+            other => error_at(
+                "E4001",
+                format!("`none` requires Option, found `{other}`"),
+                expr.span,
+            ),
         }
-        let name = &path.segments[0].name;
-        let Some(slot) = self.lookup_var(name) else {
-            return error_at("E3001", format!("undefined name `{name}`"), span);
-        };
-        let loaded = self
-            .builder
-            .build_load(
-                self.llvm_basic(slot.ty).expect("basic type"),
-                slot.ptr,
-                name,
-            )
-            .expect("load local");
-        let value = CValue {
-            ty: slot.ty,
-            val: Some(loaded),
-            owned: false,
-        };
-        Ok(if slot.ty == CgTy::Str {
-            let retained = self
-                .call_runtime_value("tess_str_retain", &[loaded])
-                .expect("retain string");
-            CValue::string(retained.into_pointer_value(), true)
-        } else {
-            value
-        })
+    }
+
+    fn compile_path(&mut self, path: &crate::ast::Path, expr: &Expr) -> GResult<CValue<'ctx>> {
+        if path.segments.len() == 1 {
+            let name = &path.segments[0].name;
+            if let Some(slot) = self.lookup_var(name) {
+                let loaded = self
+                    .builder
+                    .build_load(self.llvm_value_type_or_i8(&slot.ty), slot.ptr, name)
+                    .expect("load local");
+                return self.materialize_load(&slot.ty, loaded);
+            }
+            if let Some(constant) = self.consts.get(name).copied() {
+                let ty = self.ty_of(expr)?;
+                return self.compile_expr(&constant.value, Some(&ty));
+            }
+            return error_at("E3001", format!("undefined name `{name}`"), path.span);
+        }
+
+        if path.segments.len() == 2 {
+            let type_name = &path.segments[0].name;
+            if self.enums.contains_key(type_name) {
+                let ty = self.ty_of(expr)?;
+                let variant = &path.segments[1].name;
+                let Some((tag, _)) = self.variant_lookup(&ty, variant) else {
+                    return error_at(
+                        "E3001",
+                        format!("enum `{type_name}` has no variant `{variant}`"),
+                        path.span,
+                    );
+                };
+                return self.construct_variant_value(&ty, tag, &[]);
+            }
+        }
+
+        unsupported("module paths", path.span)
     }
 
     fn compile_call(&mut self, callee: &Expr, args: &[Expr], span: Span) -> GResult<CValue<'ctx>> {
         let ExprKind::Path(path) = &callee.kind else {
             return unsupported("indirect calls", span);
         };
-        if path.segments.len() != 1 {
-            return unsupported("standard-library calls", span);
-        }
-        let name = path.segments[0].name.as_str();
+        let segments: Vec<String> = path
+            .segments
+            .iter()
+            .map(|segment| segment.name.clone())
+            .collect();
 
-        match name {
-            "print" | "eprint" | "eprintln" => return self.compile_print(name, args, span),
-            "format" => return self.compile_format(args, span),
-            "panic" => return self.compile_panic(args, span),
-            "assert" => return self.compile_assert(args, span),
-            _ => {}
+        if segments.len() == 1 {
+            let name = segments[0].as_str();
+            match name {
+                "print" | "eprint" | "eprintln" => return self.compile_print(name, args, span),
+                "format" => return self.compile_format(args, span),
+                "panic" => return self.compile_panic(args, span),
+                "assert" => return self.compile_assert(args, span),
+                "some" => {
+                    let ty = self.ty_of_span(span)?;
+                    let inner = match &ty {
+                        Ty::Option(inner) => (**inner).clone(),
+                        _ => Ty::Error,
+                    };
+                    let value = self.compile_expr(&args[0], Some(&inner))?;
+                    let value = self.coerce(value, &inner, args[0].span)?;
+                    return self.construct_variant_value(&ty.clone(), 0, &[value]);
+                }
+                "ok" | "err" => {
+                    let ty = self.ty_of_span(span)?;
+                    let inner = match (&ty, name) {
+                        (Ty::Result(ok, _), "ok") => (**ok).clone(),
+                        (Ty::Result(_, err), _) => (**err).clone(),
+                        _ => Ty::Error,
+                    };
+                    let value = self.compile_expr(&args[0], Some(&inner))?;
+                    let value = self.coerce(value, &inner, args[0].span)?;
+                    let tag = if name == "ok" { 0 } else { 1 };
+                    return self.construct_variant_value(&ty.clone(), tag, &[value]);
+                }
+                _ => {}
+            }
+
+            let Some(function) = self.functions_decl.get(name).copied() else {
+                return error_at("E3001", format!("undefined function `{name}`"), span);
+            };
+            let subst = self.infer_call_subst(function, args)?;
+            let fn_value = self.ensure_function(function, &subst)?;
+            return self.call_function(fn_value, function, &subst, args, span);
         }
 
-        let Some(sig) = self.sigs.get(&mangle(name)).cloned() else {
-            return error_at("E3001", format!("undefined function `{name}`"), span);
-        };
-        if sig.params.len() != args.len() {
+        if let Some(module) = self.imports.get(&segments[0]).cloned() {
+            let full = format!("{module}::{}", segments[1..].join("::"));
+            return self.compile_std_call(&full, args, span);
+        }
+
+        let joined = segments.join("::");
+        if joined.starts_with("std::") {
+            return self.compile_std_call(&joined, args, span);
+        }
+
+        if let Some(enum_decl) = self.enums.get(&segments[0]).copied() {
+            if segments.len() == 2 {
+                let ty = self.ty_of_span(span)?;
+                let variant = &segments[1];
+                let Some((tag, fields)) = self.variant_lookup(&ty, variant) else {
+                    return error_at(
+                        "E3001",
+                        format!("enum `{}` has no variant `{variant}`", enum_decl.name.name),
+                        span,
+                    );
+                };
+                let mut values = Vec::new();
+                for (arg, field_ty) in args.iter().zip(fields.iter()) {
+                    let value = self.compile_expr(arg, Some(field_ty))?;
+                    let value = self.coerce(value, field_ty, arg.span)?;
+                    values.push(self.ensure_owned(value));
+                }
+                return self.construct_variant_value(&ty, tag, &values);
+            }
+        }
+
+        if segments[0] == "Error" && segments[1] == "new" {
+            let message = self.compile_expr(&args[0], Some(&Ty::String))?;
+            let message = self.coerce(message, &Ty::String, args[0].span)?;
+            return self.construct_error(0, message);
+        }
+
+        if let Some(method) = self.find_assoc_method(&segments[0], &segments[1]) {
+            let self_ty = self.named_type(&segments[0]);
+            let subst = self.infer_method_subst(&method, &self_ty, args, true)?;
+            let fn_value = self.ensure_method_function(&method, &subst, &self_ty)?;
+            return self
+                .call_method_function(fn_value, &method, &subst, &self_ty, None, args, span);
+        }
+
+        unsupported("this call target", span)
+    }
+
+    fn infer_call_subst(&self, function: &FnDecl, args: &[Expr]) -> GResult<HashMap<String, Ty>> {
+        let generics = generics_of(function.generics.as_ref());
+        if generics.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut map = HashMap::new();
+        let generic_set: HashSet<String> = generics.iter().cloned().collect();
+        for (param, arg) in function.params.iter().zip(args.iter()) {
+            if let Some(ty) = &param.ty {
+                let actual = self.ty_of(arg)?;
+                self.unify_decl_type(ty, &actual, &generic_set, &mut map);
+            }
+        }
+        Ok(map)
+    }
+
+    fn call_function(
+        &mut self,
+        fn_value: FunctionValue<'ctx>,
+        function: &FnDecl,
+        subst: &HashMap<String, Ty>,
+        args: &[Expr],
+        span: Span,
+    ) -> GResult<CValue<'ctx>> {
+        let saved = subst.clone();
+        let params: Vec<Ty> = function
+            .params
+            .iter()
+            .map(|param| match &param.ty {
+                Some(ty) => self.resolve_type_with(ty, &saved, None),
+                None => Ok(Ty::Error),
+            })
+            .collect::<GResult<Vec<_>>>()?;
+        if params.len() != args.len() {
             return error_at(
                 "E4002",
                 format!(
-                    "`{name}` expects {} argument(s), found {}",
-                    sig.params.len(),
+                    "`{}` expects {} argument(s), found {}",
+                    function.name.name,
+                    params.len(),
                     args.len()
                 ),
                 span,
@@ -1033,32 +2146,136 @@ impl<'ctx> Generator<'ctx> {
         }
 
         let mut values = Vec::with_capacity(args.len());
-        for (arg, expected) in args.iter().zip(sig.params.iter()) {
-            let value = self.compile_expr(arg, Some(*expected))?;
-            let value = self.coerce(value, *expected, arg.span)?;
-            values.push(self.ensure_owned(value, *expected));
+        for (arg, expected) in args.iter().zip(params.iter()) {
+            let value = self.compile_expr(arg, Some(expected))?;
+            let value = self.coerce(value, expected, arg.span)?;
+            values.push(self.ensure_owned(value));
         }
 
-        let function = *self.functions.get(&sig.name).expect("function declared");
         let meta: Vec<BasicMetadataValueEnum<'ctx>> =
             values.iter().map(|value| value.basic().into()).collect();
         let call = self
             .builder
-            .build_call(function, &meta, "call")
+            .build_call(fn_value, &meta, "call")
             .expect("build function call");
 
         for value in values {
             self.release_temp(value);
         }
 
+        let ret = self.resolve_type_with(&function.ret, &saved, None)?;
+        self.call_result(call, &ret)
+    }
+
+    fn call_result(
+        &mut self,
+        call: inkwell::values::CallSiteValue<'ctx>,
+        ret: &Ty,
+    ) -> GResult<CValue<'ctx>> {
         match call.try_as_basic_value() {
-            ValueKind::Basic(value) => match sig.ret {
-                CgTy::Str => Ok(CValue::string(value.into_pointer_value(), true)),
-                CgTy::Bool => Ok(CValue::boolean(value.into_int_value())),
-                CgTy::Int(ty) => Ok(CValue::int(ty, value.into_int_value())),
-                CgTy::Unit => Ok(CValue::unit()),
+            ValueKind::Basic(value) => match ret {
+                Ty::String => Ok(CValue::string(value.into_pointer_value(), true)),
+                Ty::Bool => Ok(CValue::boolean(value.into_int_value())),
+                Ty::Int(ty) => Ok(CValue::int(*ty, value.into_int_value())),
+                Ty::Unit => Ok(CValue::unit()),
+                _ => Ok(CValue::composite(ret.clone(), value.into_pointer_value())),
             },
             ValueKind::Instruction(_) => Ok(CValue::unit()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_method_function(
+        &mut self,
+        fn_value: FunctionValue<'ctx>,
+        method: &MethodRef<'p>,
+        subst: &HashMap<String, Ty>,
+        self_ty: &Ty,
+        receiver: Option<&Expr>,
+        args: &[Expr],
+        span: Span,
+    ) -> GResult<CValue<'ctx>> {
+        let mut saved = subst.clone();
+        saved.insert("Self".to_string(), self_ty.clone());
+        let params: Vec<Ty> = method
+            .decl
+            .params
+            .iter()
+            .map(|param| match &param.ty {
+                Some(ty) => self.resolve_type_with(ty, &saved, Some(self_ty)),
+                None => Ok(self_ty.clone()),
+            })
+            .collect::<GResult<Vec<_>>>()?;
+
+        let self_offset = if method
+            .decl
+            .params
+            .first()
+            .is_some_and(|param| param.name.name == "self")
+        {
+            1
+        } else {
+            0
+        };
+        let expected_args = params.len().saturating_sub(self_offset);
+        if expected_args != args.len() {
+            return error_at(
+                "E4002",
+                format!(
+                    "method `{}` expects {} argument(s), found {}",
+                    method.decl.name.name,
+                    expected_args,
+                    args.len()
+                ),
+                span,
+            );
+        }
+
+        let mut values = Vec::with_capacity(params.len());
+        if self_offset == 1 {
+            let receiver = receiver.expect("method receiver");
+            let self_ty_param = &params[0];
+            let value = self.receiver_value(receiver, self_ty_param)?;
+            values.push(value);
+        }
+        for (arg, expected) in args.iter().zip(params.iter().skip(self_offset)) {
+            let value = self.compile_expr(arg, Some(expected))?;
+            let value = self.coerce(value, expected, arg.span)?;
+            values.push(self.ensure_owned(value));
+        }
+
+        let meta: Vec<BasicMetadataValueEnum<'ctx>> =
+            values.iter().map(|value| value.basic().into()).collect();
+        let call = self
+            .builder
+            .build_call(fn_value, &meta, "method")
+            .expect("build method call");
+        for value in values {
+            self.release_temp(value);
+        }
+        let ret = self.resolve_type_with(&method.decl.ret, &saved, Some(self_ty))?;
+        self.call_result(call, &ret)
+    }
+
+    fn receiver_value(&mut self, receiver: &Expr, param_ty: &Ty) -> GResult<CValue<'ctx>> {
+        match param_ty {
+            Ty::Ref { inner, .. } => {
+                if is_composite(inner) {
+                    self.compile_expr(receiver, None)
+                } else {
+                    let value = self.compile_expr(receiver, Some(inner))?;
+                    let alloca = self.entry_alloca(inner, "ref.arg");
+                    self.builder
+                        .build_store(alloca, value.basic())
+                        .expect("store reference argument");
+                    Ok(CValue::raw(param_ty.clone(), alloca.into()))
+                }
+            }
+            _ => {
+                let value = self.compile_expr(receiver, Some(param_ty))?;
+                let value = self.coerce(value, param_ty, receiver.span)?;
+                Ok(self.ensure_owned(value))
+            }
         }
     }
 
@@ -1066,11 +2283,11 @@ impl<'ctx> Generator<'ctx> {
         if args.len() != 1 {
             return error_at("E4002", format!("`{name}` expects 1 argument"), span);
         }
-        let value = self.compile_expr(&args[0], Some(CgTy::Str))?;
-        if value.ty != CgTy::Str {
+        let value = self.compile_expr(&args[0], Some(&Ty::String))?;
+        if value.ty != Ty::String {
             return error_at("E4001", "`print` expects a String", args[0].span);
         }
-        let value = self.ensure_owned(value, CgTy::Str);
+        let value = self.ensure_owned(value);
         let runtime = match name {
             "print" => "tess_print",
             "eprint" => "tess_eprint",
@@ -1088,7 +2305,7 @@ impl<'ctx> Generator<'ctx> {
         let ExprKind::Str(template) = &args[0].kind else {
             return error_at(
                 "E4008",
-                "`format` requires a string literal template in M2",
+                "`format` requires a string literal template",
                 args[0].span,
             );
         };
@@ -1140,15 +2357,16 @@ impl<'ctx> Generator<'ctx> {
     fn format_argument(&mut self, argument: &Expr) -> GResult<CValue<'ctx>> {
         let value = self.compile_expr(argument, None)?;
         match value.ty {
-            CgTy::Str => Ok(value),
-            CgTy::Int(_) => {
-                let value = self.coerce(value, CgTy::Int(IntTy::I64), argument.span)?;
+            Ty::String => Ok(value),
+            Ty::Int(ty) => {
+                let value = self.coerce(value, &Ty::Int(IntTy::I64), argument.span)?;
+                let _ = ty;
                 let string = self
                     .call_runtime_value("tess_i64_to_str", &[value.basic()])
                     .expect("int to string");
                 Ok(CValue::string(string.into_pointer_value(), true))
             }
-            CgTy::Bool => {
+            Ty::Bool => {
                 let widened = self
                     .builder
                     .build_int_z_extend(value.int_value(), self.context.i32_type(), "bool.i32")
@@ -1158,7 +2376,7 @@ impl<'ctx> Generator<'ctx> {
                     .expect("bool to string");
                 Ok(CValue::string(string.into_pointer_value(), true))
             }
-            CgTy::Unit => error_at("E4001", "cannot format a Unit value", argument.span),
+            _ => error_at("E4001", "cannot format this value", argument.span),
         }
     }
 
@@ -1166,11 +2384,11 @@ impl<'ctx> Generator<'ctx> {
         if args.len() != 1 {
             return error_at("E4002", "`panic` expects 1 argument", span);
         }
-        let value = self.compile_expr(&args[0], Some(CgTy::Str))?;
-        if value.ty != CgTy::Str {
+        let value = self.compile_expr(&args[0], Some(&Ty::String))?;
+        if value.ty != Ty::String {
             return error_at("E4001", "`panic` expects a String", args[0].span);
         }
-        let value = self.ensure_owned(value, CgTy::Str);
+        let value = self.ensure_owned(value);
         self.call_runtime_void("tess_panic", &[value.basic()]);
         self.builder
             .build_unreachable()
@@ -1179,11 +2397,11 @@ impl<'ctx> Generator<'ctx> {
     }
 
     fn compile_assert(&mut self, args: &[Expr], span: Span) -> GResult<CValue<'ctx>> {
-        if args.len() != 1 {
-            return error_at("E4002", "`assert` expects 1 argument", span);
+        if args.is_empty() || args.len() > 2 {
+            return error_at("E4002", "`assert` expects 1 or 2 arguments", span);
         }
-        let condition = self.compile_expr(&args[0], Some(CgTy::Bool))?;
-        if condition.ty != CgTy::Bool {
+        let condition = self.compile_expr(&args[0], Some(&Ty::Bool))?;
+        if condition.ty != Ty::Bool {
             return error_at("E4001", "`assert` expects a Bool", args[0].span);
         }
 
@@ -1194,7 +2412,12 @@ impl<'ctx> Generator<'ctx> {
             .expect("branch on assertion");
 
         self.builder.position_at_end(fail_bb);
-        let message = self.emit_string_literal("assertion failed");
+        let message = if args.len() == 2 {
+            let value = self.compile_expr(&args[1], Some(&Ty::String))?;
+            self.ensure_owned(value)
+        } else {
+            self.emit_string_literal("assertion failed")
+        };
         self.call_runtime_void("tess_panic", &[message.basic()]);
         self.builder
             .build_unreachable()
@@ -1204,85 +2427,12 @@ impl<'ctx> Generator<'ctx> {
         Ok(CValue::unit())
     }
 
-    fn compile_method_call(
-        &mut self,
-        receiver: &Expr,
-        method: &str,
-        args: &[Expr],
-        span: Span,
-    ) -> GResult<CValue<'ctx>> {
-        let receiver_value = self.compile_expr(receiver, None)?;
-
-        match (receiver_value.ty, method) {
-            (CgTy::Str, "len") if args.is_empty() => {
-                let length = self
-                    .call_runtime_value("tess_str_len", &[receiver_value.basic()])
-                    .expect("string length");
-                self.release_temp(receiver_value);
-                Ok(CValue::int(IntTy::I64, length.into_int_value()))
-            }
-            (CgTy::Str, "contains" | "starts_with" | "ends_with") if args.len() == 1 => {
-                let needle = self.compile_expr(&args[0], Some(CgTy::Str))?;
-                if needle.ty != CgTy::Str {
-                    return error_at("E4001", "string predicate expects a String", args[0].span);
-                }
-                let needle = self.ensure_owned(needle, CgTy::Str);
-                let runtime = match method {
-                    "contains" => "tess_str_contains",
-                    "starts_with" => "tess_str_starts_with",
-                    _ => "tess_str_ends_with",
-                };
-                let result = self
-                    .call_runtime_value(runtime, &[receiver_value.basic(), needle.basic()])
-                    .expect("string predicate");
-                self.release_temp(receiver_value);
-                self.release_temp(needle);
-                Ok(CValue::boolean(self.i32_to_bool(result)))
-            }
-            (CgTy::Str, "trim" | "to_upper" | "to_lower") if args.is_empty() => {
-                let runtime = match method {
-                    "trim" => "tess_str_trim",
-                    "to_upper" => "tess_str_to_upper",
-                    _ => "tess_str_to_lower",
-                };
-                let result = self
-                    .call_runtime_value(runtime, &[receiver_value.basic()])
-                    .expect("string transform");
-                self.release_temp(receiver_value);
-                Ok(CValue::string(result.into_pointer_value(), true))
-            }
-            (CgTy::Str, "to_string") if args.is_empty() => Ok(receiver_value),
-            (CgTy::Int(_), "to_string") if args.is_empty() => {
-                let value = self.coerce(receiver_value, CgTy::Int(IntTy::I64), receiver.span)?;
-                let result = self
-                    .call_runtime_value("tess_i64_to_str", &[value.basic()])
-                    .expect("int to string");
-                Ok(CValue::string(result.into_pointer_value(), true))
-            }
-            (CgTy::Bool, "to_string") if args.is_empty() => {
-                let widened = self
-                    .builder
-                    .build_int_z_extend(
-                        receiver_value.int_value(),
-                        self.context.i32_type(),
-                        "bool.i32",
-                    )
-                    .expect("widen bool");
-                let result = self
-                    .call_runtime_value("tess_bool_to_str", &[widened.into()])
-                    .expect("bool to string");
-                Ok(CValue::string(result.into_pointer_value(), true))
-            }
-            _ => unsupported(&format!("String/Int method `{method}`"), span),
-        }
-    }
-
     fn compile_unary(
         &mut self,
         op: UnaryOp,
         operand: &Expr,
         span: Span,
-        hint: Option<CgTy>,
+        hint: Option<&Ty>,
     ) -> GResult<CValue<'ctx>> {
         match op {
             UnaryOp::Pos => self.compile_expr(operand, hint),
@@ -1294,7 +2444,7 @@ impl<'ctx> Generator<'ctx> {
                         let ty = match suffix {
                             Some(ty) => ty,
                             None => match hint {
-                                Some(CgTy::Int(ty)) => ty,
+                                Some(Ty::Int(ty)) => *ty,
                                 _ => IntTy::I64,
                             },
                         };
@@ -1316,15 +2466,15 @@ impl<'ctx> Generator<'ctx> {
                     }
                 }
                 let value = self.compile_expr(operand, None)?;
-                let CgTy::Int(ty) = value.ty else {
+                let Ty::Int(ty) = value.ty else {
                     return error_at("E4008", "unary `-` requires an integer", operand.span);
                 };
                 let zero = self.int_type(ty).const_zero();
                 self.checked_int_op(CValue::int(ty, zero), value, ty, CheckedOp::Sub, span)
             }
             UnaryOp::Not => {
-                let value = self.compile_expr(operand, Some(CgTy::Bool))?;
-                if value.ty != CgTy::Bool {
+                let value = self.compile_expr(operand, Some(&Ty::Bool))?;
+                if value.ty != Ty::Bool {
                     return error_at("E4001", "logical `!` requires Bool", operand.span);
                 }
                 let negated = self
@@ -1335,20 +2485,33 @@ impl<'ctx> Generator<'ctx> {
             }
             UnaryOp::BitNot => {
                 let value = self.compile_expr(operand, None)?;
-                if !matches!(value.ty, CgTy::Int(_)) {
+                if !matches!(value.ty, Ty::Int(_)) {
                     return error_at("E4008", "bitwise `~` requires an integer", operand.span);
                 }
                 let negated = self
                     .builder
                     .build_not(value.int_value(), "bitnot")
                     .expect("bitwise not");
-                Ok(CValue {
-                    ty: value.ty,
-                    val: Some(negated.into()),
-                    owned: false,
-                })
+                Ok(CValue::raw(value.ty.clone(), negated.into()))
             }
-            UnaryOp::Ref { .. } => unsupported("borrow expressions", span),
+            UnaryOp::Ref { .. } => {
+                let inner_ty = self.ty_of(operand)?;
+                let ref_ty = Ty::Ref {
+                    mutable: matches!(op, UnaryOp::Ref { mutable: true }),
+                    inner: Box::new(inner_ty.clone()),
+                };
+                if is_composite(&inner_ty) {
+                    let value = self.compile_expr(operand, None)?;
+                    Ok(CValue::raw(ref_ty, value.basic()))
+                } else {
+                    let value = self.compile_expr(operand, Some(&inner_ty))?;
+                    let alloca = self.entry_alloca(&inner_ty, "ref.temp");
+                    self.builder
+                        .build_store(alloca, value.basic())
+                        .expect("store borrow temporary");
+                    Ok(CValue::raw(ref_ty, alloca.into()))
+                }
+            }
         }
     }
 
@@ -1364,8 +2527,8 @@ impl<'ctx> Generator<'ctx> {
         }
 
         let left_value = self.compile_expr(left, None)?;
-        let right_value = self.compile_expr(right, Some(left_value.ty))?;
-        let right_value = self.coerce(right_value, left_value.ty, right.span)?;
+        let right_value = self.compile_expr(right, Some(&left_value.ty))?;
+        let right_value = self.coerce(right_value, &left_value.ty, right.span)?;
         self.compile_binary_values(left_value, right_value, op, span)
     }
 
@@ -1378,7 +2541,7 @@ impl<'ctx> Generator<'ctx> {
     ) -> GResult<CValue<'ctx>> {
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
-                let CgTy::Int(ty) = left.ty else {
+                let Ty::Int(ty) = left.ty else {
                     return error_at("E4008", "arithmetic requires integer operands", span);
                 };
                 let checked = match op {
@@ -1392,40 +2555,38 @@ impl<'ctx> Generator<'ctx> {
                 };
                 self.checked_int_op(left, right, ty, checked, span)
             }
-            BinaryOp::Eq | BinaryOp::Ne => match left.ty {
-                CgTy::Int(_) | CgTy::Bool => {
-                    let predicate = if matches!(op, BinaryOp::Eq) {
-                        IntPredicate::EQ
-                    } else {
-                        IntPredicate::NE
-                    };
-                    let result = self
+            BinaryOp::Eq | BinaryOp::Ne => {
+                let predicate = if matches!(op, BinaryOp::Eq) {
+                    IntPredicate::EQ
+                } else {
+                    IntPredicate::NE
+                };
+                let result = match left.ty {
+                    Ty::Int(_) | Ty::Bool | Ty::Char => self
                         .builder
                         .build_int_compare(predicate, left.int_value(), right.int_value(), "cmp")
-                        .expect("compare");
-                    Ok(CValue::boolean(result))
-                }
-                CgTy::Str => {
-                    let result = self
-                        .call_runtime_value("tess_str_eq", &[left.basic(), right.basic()])
-                        .expect("string equality");
-                    self.release_temp(left);
-                    self.release_temp(right);
-                    let is_equal = self.i32_to_bool(result);
-                    if matches!(op, BinaryOp::Eq) {
-                        Ok(CValue::boolean(is_equal))
-                    } else {
-                        let negated = self
-                            .builder
-                            .build_not(is_equal, "ne")
-                            .expect("negate equality");
-                        Ok(CValue::boolean(negated))
+                        .expect("compare"),
+                    Ty::String => {
+                        let equal = self
+                            .call_runtime_value("tess_str_eq", &[left.basic(), right.basic()])
+                            .expect("string equality");
+                        self.release_temp(left);
+                        self.release_temp(right);
+                        let is_equal = self.i32_to_bool(equal);
+                        if matches!(op, BinaryOp::Eq) {
+                            is_equal
+                        } else {
+                            self.builder
+                                .build_not(is_equal, "ne")
+                                .expect("negate equality")
+                        }
                     }
-                }
-                _ => error_at("E4008", "comparison requires Int, Bool or String", span),
-            },
+                    _ => return error_at("E4008", "comparison requires Int, Bool or String", span),
+                };
+                Ok(CValue::boolean(result))
+            }
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => match left.ty {
-                CgTy::Int(int) => {
+                Ty::Int(int) => {
                     let signed = int.is_signed();
                     let predicate = match (op, signed) {
                         (BinaryOp::Lt, true) => IntPredicate::SLT,
@@ -1444,7 +2605,7 @@ impl<'ctx> Generator<'ctx> {
                         .expect("compare");
                     Ok(CValue::boolean(result))
                 }
-                CgTy::Str => {
+                Ty::String => {
                     let order = self
                         .call_runtime_value("tess_str_cmp", &[left.basic(), right.basic()])
                         .expect("string compare");
@@ -1471,7 +2632,7 @@ impl<'ctx> Generator<'ctx> {
             | BinaryOp::BitXor
             | BinaryOp::Shl
             | BinaryOp::Shr => {
-                if !matches!(left.ty, CgTy::Int(_)) {
+                if !matches!(left.ty, Ty::Int(_)) {
                     return error_at("E4008", "bitwise operators require integers", span);
                 }
                 let result = match op {
@@ -1494,17 +2655,13 @@ impl<'ctx> Generator<'ctx> {
                     BinaryOp::Shr => self.builder.build_right_shift(
                         left.int_value(),
                         right.int_value(),
-                        matches!(left.ty, CgTy::Int(int) if int.is_signed()),
+                        matches!(left.ty, Ty::Int(int) if int.is_signed()),
                         "shr",
                     ),
                     _ => unreachable!(),
                 }
                 .expect("bitwise operation");
-                Ok(CValue {
-                    ty: left.ty,
-                    val: Some(result.into()),
-                    owned: false,
-                })
+                Ok(CValue::raw(left.ty.clone(), result.into()))
             }
             BinaryOp::And | BinaryOp::Or => unreachable!("handled by compile_logic"),
         }
@@ -1517,8 +2674,8 @@ impl<'ctx> Generator<'ctx> {
         right: &Expr,
         span: Span,
     ) -> GResult<CValue<'ctx>> {
-        let left_value = self.compile_expr(left, Some(CgTy::Bool))?;
-        if left_value.ty != CgTy::Bool {
+        let left_value = self.compile_expr(left, Some(&Ty::Bool))?;
+        if left_value.ty != Ty::Bool {
             return error_at("E4001", "logical operators require Bool operands", span);
         }
 
@@ -1537,8 +2694,8 @@ impl<'ctx> Generator<'ctx> {
         let left_block = self.builder.get_insert_block().expect("left block");
 
         self.builder.position_at_end(rhs_bb);
-        let right_value = self.compile_expr(right, Some(CgTy::Bool))?;
-        if right_value.ty != CgTy::Bool {
+        let right_value = self.compile_expr(right, Some(&Ty::Bool))?;
+        if right_value.ty != Ty::Bool {
             return error_at("E4001", "logical operators require Bool operands", span);
         }
         let right_block = self.builder.get_insert_block().expect("right block");
@@ -1558,11 +2715,7 @@ impl<'ctx> Generator<'ctx> {
                 right_block,
             ),
         ]);
-        Ok(CValue {
-            ty: CgTy::Bool,
-            val: Some(phi.as_basic_value()),
-            owned: false,
-        })
+        Ok(CValue::raw(Ty::Bool, phi.as_basic_value()))
     }
 
     fn compile_div_rem(
@@ -1725,7 +2878,7 @@ impl<'ctx> Generator<'ctx> {
         // literal such as `300 as UInt8` must be materialised at its natural
         // type first so the narrowing check can detect the overflow.
         let value = self.compile_expr(inner, None)?;
-        let (CgTy::Int(from), CgTy::Int(to)) = (value.ty, destination) else {
+        let (Ty::Int(from), Ty::Int(to)) = (value.ty.clone(), destination) else {
             return unsupported("casts between non-integer types", span);
         };
         if from == to {
@@ -1750,15 +2903,12 @@ impl<'ctx> Generator<'ctx> {
             self.builder
                 .build_int_z_extend(value.int_value(), destination_ty, "cast")
         } else {
-            // Same width, different signedness: reinterpret the bits.
             Ok(value.int_value())
         }
         .expect("cast");
         Ok(CValue::int(to, casted))
     }
 
-    /// Range-check a narrowing `as` conversion. Bounds are materialised in the
-    /// source type; widening (or same-width reinterpretation) is unchecked.
     fn check_range(&mut self, value: IntValue<'ctx>, from: IntTy, to: IntTy) -> GResult<()> {
         let source_ty = self.int_type(from);
         let to_bits = self.int_type(to).get_bit_width();
@@ -1818,20 +2968,2169 @@ impl<'ctx> Generator<'ctx> {
     }
 
     // ------------------------------------------------------------------
-    // Helpers
+    // M3: aggregates
+    // ------------------------------------------------------------------
+
+    fn compile_struct_literal(
+        &mut self,
+        _ty: &crate::ast::Path,
+        fields: &[FieldInit],
+        expr: &Expr,
+    ) -> GResult<CValue<'ctx>> {
+        let ty = self.ty_of(expr)?;
+        let inst = self.struct_inst(&ty)?;
+        let struct_ty = self.struct_llvm_ty(&ty, &inst);
+        let size = self.struct_inst_size(&inst);
+        let pointer = self.alloc_object(size);
+
+        for (index, field) in inst.fields.iter().enumerate() {
+            let value_expr = fields
+                .iter()
+                .find(|init| init.name.name == field.name)
+                .map(|init| &init.value)
+                .or(field.default.as_ref());
+            let Some(value_expr) = value_expr else {
+                continue;
+            };
+            let value = self.compile_expr(value_expr, Some(&field.ty))?;
+            let value = self.coerce(value, &field.ty, value_expr.span)?;
+            let value = self.ensure_owned(value);
+            let stored = self.stored_value(&field.ty, value);
+            let field_ptr = self
+                .builder
+                .build_struct_gep(struct_ty, pointer, index as u32, "field.init")
+                .expect("struct field address");
+            self.builder
+                .build_store(field_ptr, stored)
+                .expect("store struct field");
+        }
+
+        Ok(CValue::composite(ty, pointer))
+    }
+
+    fn compile_field(&mut self, receiver: &Expr, field: &str, span: Span) -> GResult<CValue<'ctx>> {
+        let base_ty = self.auto_deref_ty(&self.ty_of(receiver)?);
+        let inst = self.struct_inst(&base_ty)?;
+        let index = inst
+            .fields
+            .iter()
+            .position(|item| item.name == field)
+            .ok_or_else(|| {
+                Diagnostic::error("E4005", format!("struct has no field `{field}`"), span)
+            })?;
+        let object = self.object_pointer(receiver)?;
+        let struct_ty = self.struct_llvm_ty(&base_ty, &inst);
+        let field_ptr = self
+            .builder
+            .build_struct_gep(struct_ty, object, index as u32, "field")
+            .expect("field address");
+        let field_ty = inst.fields[index].ty.clone();
+        let loaded = self
+            .builder
+            .build_load(self.llvm_value_type_or_i8(&field_ty), field_ptr, "field")
+            .expect("load field");
+        self.materialize_load(&field_ty, loaded)
+    }
+
+    fn compile_index(&mut self, target: &Expr, index: &Expr, span: Span) -> GResult<CValue<'ctx>> {
+        let array_ty = self.auto_deref_ty(&self.ty_of(target)?);
+        let elem_ty = match &array_ty {
+            Ty::Array(elem) | Ty::ArrayN(elem, _) => (**elem).clone(),
+            other => return error_at("E4001", format!("cannot index into `{other}`"), target.span),
+        };
+        let object = self.compile_expr(target, None)?.pointer();
+        let element = self.array_element_pointer(object, &array_ty, index)?;
+        let loaded = self
+            .builder
+            .build_load(self.llvm_value_type_or_i8(&elem_ty), element, "index")
+            .expect("load element");
+        let _ = span;
+        self.materialize_load(&elem_ty, loaded)
+    }
+
+    fn array_element_pointer(
+        &mut self,
+        object: PointerValue<'ctx>,
+        array_ty: &Ty,
+        index: &Expr,
+    ) -> GResult<PointerValue<'ctx>> {
+        let elem_ty = match array_ty {
+            Ty::Array(elem) | Ty::ArrayN(elem, _) => (**elem).clone(),
+            _ => return unsupported("indexing a non-array", index.span),
+        };
+        let index_value = self.compile_expr(index, Some(&Ty::int_default()))?;
+        let index_value = self.coerce(index_value, &Ty::int_default(), index.span)?;
+        let index_value = index_value.int_value();
+
+        let array_struct = self.array_llvm_ty();
+        let i64_ty = self.context.i64_type();
+        let len = self
+            .builder
+            .build_load(
+                i64_ty,
+                self.builder
+                    .build_struct_gep(array_struct, object, 0, "arr.len")
+                    .expect("array len field"),
+                "arr.len",
+            )
+            .expect("load array len")
+            .into_int_value();
+        let data = self
+            .builder
+            .build_load(
+                self.ptr_type(),
+                self.builder
+                    .build_struct_gep(array_struct, object, 1, "arr.data")
+                    .expect("array data field"),
+                "arr.data",
+            )
+            .expect("load array data")
+            .into_pointer_value();
+
+        let below = self
+            .builder
+            .build_int_compare(
+                IntPredicate::SLT,
+                index_value,
+                i64_ty.const_zero(),
+                "idx.neg",
+            )
+            .expect("index lower bound");
+        let above = self
+            .builder
+            .build_int_compare(IntPredicate::SGE, index_value, len, "idx.over")
+            .expect("index upper bound");
+        let out_of_bounds = self
+            .builder
+            .build_or(below, above, "idx.bad")
+            .expect("index bounds");
+        let ok_bb = self.append_block("index.ok");
+        let panic_bb = self.append_block("index.panic");
+        self.builder
+            .build_conditional_branch(out_of_bounds, panic_bb, ok_bb)
+            .expect("branch on index bounds");
+
+        self.builder.position_at_end(panic_bb);
+        let message = self.emit_string_literal("index out of bounds");
+        self.call_runtime_void("tess_panic", &[message.basic()]);
+        self.builder.build_unreachable().expect("unreachable");
+
+        self.builder.position_at_end(ok_bb);
+        let elem_llvm = self.llvm_value_type_or_i8(&elem_ty);
+        let pointer = unsafe {
+            self.builder
+                .build_gep(elem_llvm, data, &[index_value], "arr.element")
+        }
+        .expect("element address");
+        Ok(pointer)
+    }
+
+    fn compile_array(&mut self, elems: &[Expr], expr: &Expr) -> GResult<CValue<'ctx>> {
+        let ty = self.ty_of(expr)?;
+        let elem_ty = match &ty {
+            Ty::Array(elem) | Ty::ArrayN(elem, _) => (**elem).clone(),
+            _ => return unsupported("array literals of unknown type", expr.span),
+        };
+        let len = elems.len() as u64;
+        let object = self.alloc_array(&elem_ty, len);
+
+        for (index, element) in elems.iter().enumerate() {
+            let value = self.compile_expr(element, Some(&elem_ty))?;
+            let value = self.coerce(value, &elem_ty, element.span)?;
+            let value = self.ensure_owned(value);
+            let elem_llvm = self.llvm_value_type_or_i8(&elem_ty);
+            let pointer = self
+                .array_data_pointer(object)
+                .and_then(|data| {
+                    unsafe {
+                        self.builder.build_gep(
+                            elem_llvm,
+                            data,
+                            &[self.context.i64_type().const_int(index as u64, false)],
+                            "array.element",
+                        )
+                    }
+                    .ok()
+                })
+                .expect("array element address");
+            self.builder
+                .build_store(pointer, value.basic())
+                .expect("store array element");
+        }
+
+        Ok(CValue::composite(ty, object))
+    }
+
+    fn compile_array_repeat(
+        &mut self,
+        elem: &Expr,
+        len: &Expr,
+        expr: &Expr,
+    ) -> GResult<CValue<'ctx>> {
+        let ty = self.ty_of(expr)?;
+        let elem_ty = match &ty {
+            Ty::Array(elem) | Ty::ArrayN(elem, _) => (**elem).clone(),
+            _ => return unsupported("array literals of unknown type", expr.span),
+        };
+        let ExprKind::Int(raw) = &len.kind else {
+            return unsupported("non-literal array repetition", len.span);
+        };
+        let Some((count, _)) = parse_int_literal(raw) else {
+            return error_at("E1004", format!("invalid array length `{raw}`"), len.span);
+        };
+        let count = count as u64;
+        let object = self.alloc_array(&elem_ty, count);
+        let value = self.compile_expr(elem, Some(&elem_ty))?;
+        let value = self.coerce(value, &elem_ty, elem.span)?;
+        let value = self.ensure_owned(value);
+        let elem_llvm = self.llvm_value_type_or_i8(&elem_ty);
+        for index in 0..count {
+            let pointer = self
+                .array_data_pointer(object)
+                .and_then(|data| {
+                    unsafe {
+                        self.builder.build_gep(
+                            elem_llvm,
+                            data,
+                            &[self.context.i64_type().const_int(index, false)],
+                            "array.repeat",
+                        )
+                    }
+                    .ok()
+                })
+                .expect("array element address");
+            self.builder
+                .build_store(pointer, value.basic())
+                .expect("store repeated element");
+        }
+        Ok(CValue::composite(ty, object))
+    }
+
+    fn compile_try(&mut self, inner: &Expr, span: Span) -> GResult<CValue<'ctx>> {
+        let inner_ty = self.ty_of(inner)?;
+        let value = self.compile_expr(inner, Some(&inner_ty))?;
+        let object = value.pointer();
+
+        let tag = match &inner_ty {
+            Ty::Option(_) | Ty::Result(_, _) => 1usize,
+            other => {
+                return error_at(
+                    "E4001",
+                    format!("`?` requires Option or Result, found `{other}`"),
+                    span,
+                )
+            }
+        };
+
+        let current = self.enum_tag(object, &inner_ty, "try.tag")?;
+        let is_bad = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                current,
+                self.context.i64_type().const_int(tag as u64, false),
+                "try.bad",
+            )
+            .expect("compare try tag");
+        let bad_bb = self.append_block("try.bad");
+        let ok_bb = self.append_block("try.ok");
+        self.builder
+            .build_conditional_branch(is_bad, bad_bb, ok_bb)
+            .expect("branch on try");
+
+        self.builder.position_at_end(bad_bb);
+        let bad_value = match &self.fn_ret {
+            Ty::Result(_, _) => {
+                let err = self.enum_field_value(object, &inner_ty, 1, 0, "try.err");
+                let err = self.ensure_owned(err);
+                self.construct_variant_value(&self.fn_ret.clone(), 1, &[err])?
+            }
+            Ty::Option(_) => self.construct_variant_value(&self.fn_ret.clone(), 1, &[])?,
+            other => {
+                return error_at(
+                    "E4001",
+                    format!("`?` cannot propagate into `{other}`"),
+                    span,
+                )
+            }
+        };
+        self.emit_release_all_scopes();
+        self.builder
+            .build_return(Some(&bad_value.basic()))
+            .expect("return early");
+
+        self.builder.position_at_end(ok_bb);
+        let good = self.enum_field_value(object, &inner_ty, 0, 0, "try.ok");
+        Ok(self.ensure_owned(good))
+    }
+
+    fn values_equal(
+        &mut self,
+        left: &CValue<'ctx>,
+        right: &CValue<'ctx>,
+        span: Span,
+    ) -> GResult<IntValue<'ctx>> {
+        match (&left.ty, &right.ty) {
+            (Ty::Int(_), Ty::Int(_)) | (Ty::Bool, Ty::Bool) | (Ty::Char, Ty::Char) => Ok(self
+                .builder
+                .build_int_compare(IntPredicate::EQ, left.int_value(), right.int_value(), "eq")
+                .expect("literal compare")),
+            (Ty::String, Ty::String) => {
+                let equal = self
+                    .call_runtime_value("tess_str_eq", &[left.basic(), right.basic()])
+                    .expect("string compare");
+                Ok(self.i32_to_bool(equal))
+            }
+            _ => error_at("E4008", "unsupported literal pattern", span),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Method dispatch
+    // ------------------------------------------------------------------
+
+    fn compile_method_call(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> GResult<CValue<'ctx>> {
+        let receiver_ty = self.ty_of(receiver)?;
+        let base = self.auto_deref_ty(&receiver_ty);
+
+        match &base {
+            Ty::String => {
+                return self.compile_string_method(receiver, &receiver_ty, method, args, span)
+            }
+            Ty::Int(_) | Ty::Bool => {
+                return self.compile_primitive_method(receiver, &base, method, args, span)
+            }
+            Ty::Array(_) | Ty::ArrayN(_, _) => {
+                return self.compile_array_method(receiver, &base, method, args, span)
+            }
+            Ty::Option(_) | Ty::Result(_, _) => {
+                return self.compile_option_result_method(receiver, &base, method, args, span)
+            }
+            _ => {}
+        }
+
+        let Some(method_ref) = self.find_method(&base, method) else {
+            return error_at(
+                "E4006",
+                format!("type `{base}` has no method `{method}`"),
+                span,
+            );
+        };
+        let subst = self.infer_method_subst(&method_ref, &base, args, false)?;
+        let fn_value = self.ensure_method_function(&method_ref, &subst, &base)?;
+        self.call_method_function(
+            fn_value,
+            &method_ref,
+            &subst,
+            &base,
+            Some(receiver),
+            args,
+            span,
+        )
+    }
+
+    fn compile_string_method(
+        &mut self,
+        receiver: &Expr,
+        receiver_ty: &Ty,
+        method: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> GResult<CValue<'ctx>> {
+        let mut receiver_value = self.compile_expr(receiver, Some(&Ty::String))?;
+        if is_reference(receiver_ty) {
+            receiver_value = self.deref_value(receiver_value)?;
+        }
+
+        match method {
+            "len" if args.is_empty() => {
+                let length = self
+                    .call_runtime_value("tess_str_len", &[receiver_value.basic()])
+                    .expect("string length");
+                self.release_temp(receiver_value);
+                Ok(CValue::int(IntTy::I64, length.into_int_value()))
+            }
+            "contains" | "starts_with" | "ends_with" if args.len() == 1 => {
+                let needle = self.compile_expr(&args[0], Some(&Ty::String))?;
+                if needle.ty != Ty::String {
+                    return error_at("E4001", "string predicate expects a String", args[0].span);
+                }
+                let needle = self.ensure_owned(needle);
+                let runtime = match method {
+                    "contains" => "tess_str_contains",
+                    "starts_with" => "tess_str_starts_with",
+                    _ => "tess_str_ends_with",
+                };
+                let result = self
+                    .call_runtime_value(runtime, &[receiver_value.basic(), needle.basic()])
+                    .expect("string predicate");
+                self.release_temp(receiver_value);
+                self.release_temp(needle);
+                Ok(CValue::boolean(self.i32_to_bool(result)))
+            }
+            "trim" | "to_upper" | "to_lower" if args.is_empty() => {
+                let runtime = match method {
+                    "trim" => "tess_str_trim",
+                    "to_upper" => "tess_str_to_upper",
+                    _ => "tess_str_to_lower",
+                };
+                let result = self
+                    .call_runtime_value(runtime, &[receiver_value.basic()])
+                    .expect("string transform");
+                self.release_temp(receiver_value);
+                Ok(CValue::string(result.into_pointer_value(), true))
+            }
+            "to_string" if args.is_empty() => Ok(receiver_value),
+            _ => unsupported(&format!("String method `{method}`"), span),
+        }
+    }
+
+    fn compile_primitive_method(
+        &mut self,
+        receiver: &Expr,
+        base: &Ty,
+        method: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> GResult<CValue<'ctx>> {
+        let value = self.compile_expr(receiver, Some(base))?;
+        match (base, method) {
+            (Ty::Int(_), "to_string") if args.is_empty() => {
+                let value = self.coerce(value, &Ty::Int(IntTy::I64), receiver.span)?;
+                let result = self
+                    .call_runtime_value("tess_i64_to_str", &[value.basic()])
+                    .expect("int to string");
+                Ok(CValue::string(result.into_pointer_value(), true))
+            }
+            (Ty::Bool, "to_string") if args.is_empty() => {
+                let widened = self
+                    .builder
+                    .build_int_z_extend(value.int_value(), self.context.i32_type(), "bool.i32")
+                    .expect("widen bool");
+                let result = self
+                    .call_runtime_value("tess_bool_to_str", &[widened.into()])
+                    .expect("bool to string");
+                Ok(CValue::string(result.into_pointer_value(), true))
+            }
+            (Ty::Int(_), "abs") if args.is_empty() => Ok(value),
+            _ => unsupported(&format!("method `{method}` on `{base}`"), span),
+        }
+    }
+
+    fn compile_array_method(
+        &mut self,
+        receiver: &Expr,
+        base: &Ty,
+        method: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> GResult<CValue<'ctx>> {
+        let elem_ty = match base {
+            Ty::Array(elem) | Ty::ArrayN(elem, _) => (**elem).clone(),
+            _ => unreachable!(),
+        };
+        let object = self.compile_expr(receiver, None)?.pointer();
+        let array_struct = self.array_llvm_ty();
+        let i64_ty = self.context.i64_type();
+
+        match method {
+            "len" if args.is_empty() => {
+                let len = self
+                    .builder
+                    .build_load(
+                        i64_ty,
+                        self.builder
+                            .build_struct_gep(array_struct, object, 0, "array.len")
+                            .expect("array len"),
+                        "array.len",
+                    )
+                    .expect("load array len");
+                Ok(CValue::int(IntTy::I64, len.into_int_value()))
+            }
+            "is_empty" if args.is_empty() => {
+                let len = self
+                    .builder
+                    .build_load(
+                        i64_ty,
+                        self.builder
+                            .build_struct_gep(array_struct, object, 0, "array.len")
+                            .expect("array len"),
+                        "array.len",
+                    )
+                    .expect("load array len")
+                    .into_int_value();
+                let empty = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, len, i64_ty.const_zero(), "array.empty")
+                    .expect("array empty");
+                Ok(CValue::boolean(empty))
+            }
+            "get" if args.len() == 1 => {
+                let index = self.compile_expr(&args[0], Some(&Ty::int_default()))?;
+                let index = self.coerce(index, &Ty::int_default(), args[0].span)?;
+                let index = index.int_value();
+                let len = self
+                    .builder
+                    .build_load(
+                        i64_ty,
+                        self.builder
+                            .build_struct_gep(array_struct, object, 0, "array.len")
+                            .expect("array len"),
+                        "array.len",
+                    )
+                    .expect("load array len")
+                    .into_int_value();
+                let below = self
+                    .builder
+                    .build_int_compare(IntPredicate::SLT, index, i64_ty.const_zero(), "get.neg")
+                    .expect("index lower");
+                let above = self
+                    .builder
+                    .build_int_compare(IntPredicate::SGE, index, len, "get.over")
+                    .expect("index upper");
+                let out = self
+                    .builder
+                    .build_or(below, above, "get.out")
+                    .expect("index bounds");
+                let some_bb = self.append_block("get.some");
+                let none_bb = self.append_block("get.none");
+                let merge = self.append_block("get.end");
+                self.builder
+                    .build_conditional_branch(out, none_bb, some_bb)
+                    .expect("branch on get");
+
+                self.builder.position_at_end(none_bb);
+                let none =
+                    self.construct_variant_value(&Ty::Option(Box::new(elem_ty.clone())), 1, &[])?;
+                self.builder
+                    .build_unconditional_branch(merge)
+                    .expect("get none");
+                let none_block = none_bb;
+
+                self.builder.position_at_end(some_bb);
+                let data = self
+                    .builder
+                    .build_load(
+                        self.ptr_type(),
+                        self.builder
+                            .build_struct_gep(array_struct, object, 1, "array.data")
+                            .expect("array data"),
+                        "array.data",
+                    )
+                    .expect("load array data")
+                    .into_pointer_value();
+                let elem_llvm = self.llvm_value_type_or_i8(&elem_ty);
+                let element = unsafe {
+                    self.builder
+                        .build_gep(elem_llvm, data, &[index], "get.element")
+                }
+                .expect("element address");
+                let loaded = self
+                    .builder
+                    .build_load(elem_llvm, element, "get.value")
+                    .expect("load get element");
+                let value = self.materialize_load(&elem_ty, loaded)?;
+                let value = self.ensure_owned(value);
+                let some = self.construct_variant_value(
+                    &Ty::Option(Box::new(elem_ty.clone())),
+                    0,
+                    &[value],
+                )?;
+                let some_block = self.builder.get_insert_block().expect("some block");
+                self.builder
+                    .build_unconditional_branch(merge)
+                    .expect("get some");
+
+                self.builder.position_at_end(merge);
+                let phi = self
+                    .builder
+                    .build_phi(self.ptr_type(), "get.result")
+                    .expect("get phi");
+                phi.add_incoming(&[
+                    (&none.pointer() as &dyn BasicValue<'ctx>, none_block),
+                    (&some.pointer() as &dyn BasicValue<'ctx>, some_block),
+                ]);
+                Ok(CValue::composite(
+                    Ty::Option(Box::new(elem_ty)),
+                    phi.as_basic_value().into_pointer_value(),
+                ))
+            }
+            "push" if args.len() == 1 => {
+                let value = self.compile_expr(&args[0], Some(&elem_ty))?;
+                let value = self.coerce(value, &elem_ty, args[0].span)?;
+                let value = self.ensure_owned(value);
+                self.array_push(object, &elem_ty, value)?;
+                Ok(CValue::unit())
+            }
+            "set" if args.len() == 2 => {
+                let index = self.compile_expr(&args[0], Some(&Ty::int_default()))?;
+                let index = self.coerce(index, &Ty::int_default(), args[0].span)?;
+                let index = index.int_value();
+                let value = self.compile_expr(&args[1], Some(&elem_ty))?;
+                let value = self.coerce(value, &elem_ty, args[1].span)?;
+                let value = self.ensure_owned(value);
+                let data = self
+                    .builder
+                    .build_load(
+                        self.ptr_type(),
+                        self.builder
+                            .build_struct_gep(array_struct, object, 1, "array.data")
+                            .expect("array data"),
+                        "array.data",
+                    )
+                    .expect("load array data")
+                    .into_pointer_value();
+                let elem_llvm = self.llvm_value_type_or_i8(&elem_ty);
+                let element = unsafe {
+                    self.builder
+                        .build_gep(elem_llvm, data, &[index], "set.element")
+                }
+                .expect("element address");
+                self.builder
+                    .build_store(element, value.basic())
+                    .expect("store set element");
+                Ok(CValue::unit())
+            }
+            "pop" if args.is_empty() => {
+                let len = self
+                    .builder
+                    .build_load(
+                        i64_ty,
+                        self.builder
+                            .build_struct_gep(array_struct, object, 0, "array.len")
+                            .expect("array len"),
+                        "array.len",
+                    )
+                    .expect("load array len")
+                    .into_int_value();
+                let empty = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, len, i64_ty.const_zero(), "pop.empty")
+                    .expect("pop empty");
+                let pop_bb = self.append_block("pop.some");
+                let none_bb = self.append_block("pop.none");
+                let merge = self.append_block("pop.end");
+                self.builder
+                    .build_conditional_branch(empty, none_bb, pop_bb)
+                    .expect("branch on pop");
+
+                self.builder.position_at_end(none_bb);
+                let none =
+                    self.construct_variant_value(&Ty::Option(Box::new(elem_ty.clone())), 1, &[])?;
+                self.builder
+                    .build_unconditional_branch(merge)
+                    .expect("pop none");
+                let none_block = none_bb;
+
+                self.builder.position_at_end(pop_bb);
+                let next = self
+                    .builder
+                    .build_int_sub(len, i64_ty.const_int(1, false), "pop.next")
+                    .expect("pop index");
+                let data = self
+                    .builder
+                    .build_load(
+                        self.ptr_type(),
+                        self.builder
+                            .build_struct_gep(array_struct, object, 1, "array.data")
+                            .expect("array data"),
+                        "array.data",
+                    )
+                    .expect("load array data")
+                    .into_pointer_value();
+                let elem_llvm = self.llvm_value_type_or_i8(&elem_ty);
+                let element = unsafe {
+                    self.builder
+                        .build_gep(elem_llvm, data, &[next], "pop.element")
+                }
+                .expect("element address");
+                let loaded = self
+                    .builder
+                    .build_load(elem_llvm, element, "pop.value")
+                    .expect("load pop element");
+                let value = self.materialize_load(&elem_ty, loaded)?;
+                let value = self.ensure_owned(value);
+                let some = self.construct_variant_value(
+                    &Ty::Option(Box::new(elem_ty.clone())),
+                    0,
+                    &[value],
+                )?;
+                self.builder
+                    .build_store(
+                        self.builder
+                            .build_struct_gep(array_struct, object, 0, "array.len")
+                            .expect("array len"),
+                        next,
+                    )
+                    .expect("store new len");
+                let some_block = self.builder.get_insert_block().expect("pop some block");
+                self.builder
+                    .build_unconditional_branch(merge)
+                    .expect("pop some");
+
+                self.builder.position_at_end(merge);
+                let phi = self
+                    .builder
+                    .build_phi(self.ptr_type(), "pop.result")
+                    .expect("pop phi");
+                phi.add_incoming(&[
+                    (&none.pointer() as &dyn BasicValue<'ctx>, none_block),
+                    (&some.pointer() as &dyn BasicValue<'ctx>, some_block),
+                ]);
+                Ok(CValue::composite(
+                    Ty::Option(Box::new(elem_ty)),
+                    phi.as_basic_value().into_pointer_value(),
+                ))
+            }
+            _ => unsupported(&format!("array method `{method}`"), span),
+        }
+    }
+
+    fn array_push(
+        &mut self,
+        object: PointerValue<'ctx>,
+        elem_ty: &Ty,
+        value: CValue<'ctx>,
+    ) -> GResult<()> {
+        let array_struct = self.array_llvm_ty();
+        let i64_ty = self.context.i64_type();
+        let len = self
+            .builder
+            .build_load(
+                i64_ty,
+                self.builder
+                    .build_struct_gep(array_struct, object, 0, "push.len")
+                    .expect("array len"),
+                "push.len",
+            )
+            .expect("load push len")
+            .into_int_value();
+        let old_data = self
+            .builder
+            .build_load(
+                self.ptr_type(),
+                self.builder
+                    .build_struct_gep(array_struct, object, 1, "push.data")
+                    .expect("array data"),
+                "push.data",
+            )
+            .expect("load push data")
+            .into_pointer_value();
+        let next = self
+            .builder
+            .build_int_add(len, i64_ty.const_int(1, false), "push.next")
+            .expect("push next len");
+        let elem_size = self.value_size_align(elem_ty).0.max(1);
+        let bytes = self
+            .builder
+            .build_int_mul(next, i64_ty.const_int(elem_size, false), "push.bytes")
+            .expect("push bytes");
+        let new_data = self
+            .call_runtime_value("tess_alloc", &[bytes.into()])
+            .expect("allocate array")
+            .into_pointer_value();
+
+        let nonzero = self
+            .builder
+            .build_int_compare(IntPredicate::NE, len, i64_ty.const_zero(), "push.nonzero")
+            .expect("push nonzero");
+        let copy_bb = self.append_block("push.copy");
+        let store_bb = self.append_block("push.store");
+        self.builder
+            .build_conditional_branch(nonzero, copy_bb, store_bb)
+            .expect("branch on push copy");
+        self.builder.position_at_end(copy_bb);
+        let len_bytes = self
+            .builder
+            .build_int_mul(len, i64_ty.const_int(elem_size, false), "push.len.bytes")
+            .expect("push len bytes");
+        self.builder
+            .build_memcpy(new_data, 8, old_data, 8, len_bytes)
+            .expect("copy array");
+        self.builder
+            .build_unconditional_branch(store_bb)
+            .expect("push copy done");
+
+        self.builder.position_at_end(store_bb);
+        let elem_llvm = self.llvm_value_type_or_i8(elem_ty);
+        let element = unsafe {
+            self.builder
+                .build_gep(elem_llvm, new_data, &[len], "push.element")
+        }
+        .expect("push element address");
+        self.builder
+            .build_store(element, value.basic())
+            .expect("store push element");
+        // The old buffer is intentionally not freed: a composite nested in a
+        // shallow-copied parent may still reference it. Full COW/reclamation is
+        // part of M5.
+        let _ = old_data;
+        self.builder
+            .build_store(
+                self.builder
+                    .build_struct_gep(array_struct, object, 0, "push.len.store")
+                    .expect("array len"),
+                next,
+            )
+            .expect("store push len");
+        self.builder
+            .build_store(
+                self.builder
+                    .build_struct_gep(array_struct, object, 1, "push.data.store")
+                    .expect("array data"),
+                new_data,
+            )
+            .expect("store push data");
+        Ok(())
+    }
+
+    fn compile_option_result_method(
+        &mut self,
+        receiver: &Expr,
+        base: &Ty,
+        method: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> GResult<CValue<'ctx>> {
+        let object = self.compile_expr(receiver, None)?.pointer();
+        let i64_ty = self.context.i64_type();
+        let tag = self.enum_tag(object, base, "option.tag")?;
+
+        match method {
+            "is_some" if matches!(base, Ty::Option(_)) && args.is_empty() => {
+                let result = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, tag, i64_ty.const_zero(), "is_some")
+                    .expect("is_some");
+                Ok(CValue::boolean(result))
+            }
+            "is_none" if matches!(base, Ty::Option(_)) && args.is_empty() => {
+                let result = self
+                    .builder
+                    .build_int_compare(IntPredicate::NE, tag, i64_ty.const_zero(), "is_none")
+                    .expect("is_none");
+                Ok(CValue::boolean(result))
+            }
+            "is_ok" if matches!(base, Ty::Result(_, _)) && args.is_empty() => {
+                let result = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, tag, i64_ty.const_zero(), "is_ok")
+                    .expect("is_ok");
+                Ok(CValue::boolean(result))
+            }
+            "is_err" if matches!(base, Ty::Result(_, _)) && args.is_empty() => {
+                let result = self
+                    .builder
+                    .build_int_compare(IntPredicate::NE, tag, i64_ty.const_zero(), "is_err")
+                    .expect("is_err");
+                Ok(CValue::boolean(result))
+            }
+            "unwrap" if args.is_empty() => {
+                let bad_tag = 1u64;
+                let is_bad = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        tag,
+                        i64_ty.const_int(bad_tag, false),
+                        "unwrap.bad",
+                    )
+                    .expect("unwrap tag");
+                let ok_bb = self.append_block("unwrap.ok");
+                let panic_bb = self.append_block("unwrap.panic");
+                self.builder
+                    .build_conditional_branch(is_bad, panic_bb, ok_bb)
+                    .expect("branch on unwrap");
+                self.builder.position_at_end(panic_bb);
+                let message = self.emit_string_literal("unwrap on an empty value");
+                self.call_runtime_void("tess_panic", &[message.basic()]);
+                self.builder.build_unreachable().expect("unreachable");
+                self.builder.position_at_end(ok_bb);
+                let value = self.enum_field_value(object, base, 0, 0, "unwrap.value");
+                Ok(self.ensure_owned(value))
+            }
+            "unwrap_err" if matches!(base, Ty::Result(_, _)) && args.is_empty() => {
+                let is_bad = self
+                    .builder
+                    .build_int_compare(IntPredicate::NE, tag, i64_ty.const_zero(), "unwrap_err.bad")
+                    .expect("unwrap_err tag");
+                let ok_bb = self.append_block("unwrap_err.ok");
+                let panic_bb = self.append_block("unwrap_err.panic");
+                self.builder
+                    .build_conditional_branch(is_bad, ok_bb, panic_bb)
+                    .expect("branch on unwrap_err");
+                self.builder.position_at_end(panic_bb);
+                let message = self.emit_string_literal("unwrap_err on ok");
+                self.call_runtime_void("tess_panic", &[message.basic()]);
+                self.builder.build_unreachable().expect("unreachable");
+                self.builder.position_at_end(ok_bb);
+                let value = self.enum_field_value(object, base, 1, 0, "unwrap_err.value");
+                Ok(self.ensure_owned(value))
+            }
+            _ => unsupported(&format!("method `{method}` on `{base}`"), span),
+        }
+    }
+
+    fn compile_std_call(&mut self, full: &str, args: &[Expr], span: Span) -> GResult<CValue<'ctx>> {
+        match full {
+            "std::cli::args" => {
+                let value = self
+                    .call_runtime_value("tess_cli_args", &[])
+                    .expect("cli args")
+                    .into_pointer_value();
+                Ok(CValue::composite(Ty::Array(Box::new(Ty::String)), value))
+            }
+            "std::cli::exit" => {
+                let code = self.compile_expr(&args[0], Some(&Ty::int_default()))?;
+                let code = self.coerce(code, &Ty::int_default(), args[0].span)?;
+                let narrowed = self
+                    .builder
+                    .build_int_truncate(code.int_value(), self.context.i32_type(), "exit.code")
+                    .expect("narrow exit code");
+                self.call_runtime_void("tess_exit", &[narrowed.into()]);
+                self.builder.build_unreachable().expect("unreachable");
+                Ok(CValue::unit())
+            }
+            "std::fs::read_text" => self.compile_fs_read_text(args, span),
+            "std::fs::write_text" => self.compile_fs_write_text(args, span),
+            "std::fs::copy" => self.compile_fs_copy(args, span),
+            "std::fs::exists" => {
+                let path = self.compile_expr(&args[0], Some(&Ty::String))?;
+                let (data, len) = self.string_data_len(&path);
+                let exists = self
+                    .call_runtime_value("tess_fs_exists", &[data.into(), len.into()])
+                    .expect("fs exists");
+                self.release_temp(path);
+                let nonzero = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::NE,
+                        exists.into_int_value(),
+                        self.context.i32_type().const_zero(),
+                        "exists",
+                    )
+                    .expect("exists bool");
+                Ok(CValue::boolean(nonzero))
+            }
+            _ => unsupported(&format!("standard library function `{full}`"), span),
+        }
+    }
+
+    fn compile_fs_read_text(&mut self, args: &[Expr], span: Span) -> GResult<CValue<'ctx>> {
+        let result_ty = self.ty_of_span(span)?;
+        let path = self.compile_expr(&args[0], Some(&Ty::String))?;
+        let (data, len) = self.string_data_len(&path);
+        let i64_ty = self.context.i64_type();
+        let out_len = self.entry_alloca(&Ty::int_default(), "fs.out_len");
+        let pointer = self
+            .call_runtime_value(
+                "tess_fs_read_text",
+                &[data.into(), len.into(), out_len.into()],
+            )
+            .expect("fs read")
+            .into_pointer_value();
+        self.release_temp(path);
+
+        let ok_bb = self.append_block("fs.read.ok");
+        let err_bb = self.append_block("fs.read.err");
+        let merge = self.append_block("fs.read.end");
+        let is_null = self
+            .builder
+            .build_is_null(pointer, "fs.null")
+            .expect("null check");
+        self.builder
+            .build_conditional_branch(is_null, err_bb, ok_bb)
+            .expect("branch on read");
+
+        self.builder.position_at_end(ok_bb);
+        let length = self
+            .builder
+            .build_load(i64_ty, out_len, "fs.len")
+            .expect("load read len");
+        let text = self
+            .call_runtime_value("tess_str_new", &[pointer.into(), length])
+            .expect("create string")
+            .into_pointer_value();
+        self.call_runtime_void("tess_free", &[pointer.into()]);
+        let ok_value =
+            self.construct_variant_value(&result_ty, 0, &[CValue::string(text, true)])?;
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("read ok");
+        let ok_block = ok_bb;
+
+        self.builder.position_at_end(err_bb);
+        let error = self.construct_last_error()?;
+        let err_value = self.construct_variant_value(&result_ty, 1, &[error])?;
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("read err");
+        let err_block = err_bb;
+
+        self.builder.position_at_end(merge);
+        let phi = self
+            .builder
+            .build_phi(self.ptr_type(), "fs.read.result")
+            .expect("read phi");
+        phi.add_incoming(&[
+            (&ok_value.pointer() as &dyn BasicValue<'ctx>, ok_block),
+            (&err_value.pointer() as &dyn BasicValue<'ctx>, err_block),
+        ]);
+        Ok(CValue::composite(
+            result_ty,
+            phi.as_basic_value().into_pointer_value(),
+        ))
+    }
+
+    fn compile_fs_write_text(&mut self, args: &[Expr], span: Span) -> GResult<CValue<'ctx>> {
+        let result_ty = self.ty_of_span(span)?;
+        let path = self.compile_expr(&args[0], Some(&Ty::String))?;
+        let text = self.compile_expr(&args[1], Some(&Ty::String))?;
+        let (path_data, path_len) = self.string_data_len(&path);
+        let (text_data, text_len) = self.string_data_len(&text);
+        let code = self
+            .call_runtime_value(
+                "tess_fs_write_text",
+                &[
+                    path_data.into(),
+                    path_len.into(),
+                    text_data.into(),
+                    text_len.into(),
+                ],
+            )
+            .expect("fs write")
+            .into_int_value();
+        self.release_temp(path);
+        self.release_temp(text);
+        self.finish_unit_result(result_ty, code, "fs.write")
+    }
+
+    fn compile_fs_copy(&mut self, args: &[Expr], span: Span) -> GResult<CValue<'ctx>> {
+        let result_ty = self.ty_of_span(span)?;
+        let from = self.compile_expr(&args[0], Some(&Ty::String))?;
+        let to = self.compile_expr(&args[1], Some(&Ty::String))?;
+        let (from_data, from_len) = self.string_data_len(&from);
+        let (to_data, to_len) = self.string_data_len(&to);
+        let code = self
+            .call_runtime_value(
+                "tess_fs_copy",
+                &[
+                    from_data.into(),
+                    from_len.into(),
+                    to_data.into(),
+                    to_len.into(),
+                ],
+            )
+            .expect("fs copy")
+            .into_int_value();
+        self.release_temp(from);
+        self.release_temp(to);
+        self.finish_unit_result(result_ty, code, "fs.copy")
+    }
+
+    fn finish_unit_result(
+        &mut self,
+        result_ty: Ty,
+        code: IntValue<'ctx>,
+        prefix: &str,
+    ) -> GResult<CValue<'ctx>> {
+        let is_ok = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                code,
+                self.context.i32_type().const_zero(),
+                "fs.ok",
+            )
+            .expect("compare fs result");
+        let ok_bb = self.append_block(&format!("{prefix}.ok"));
+        let err_bb = self.append_block(&format!("{prefix}.err"));
+        let merge = self.append_block(&format!("{prefix}.end"));
+        self.builder
+            .build_conditional_branch(is_ok, ok_bb, err_bb)
+            .expect("branch on fs result");
+
+        self.builder.position_at_end(ok_bb);
+        let unit = CValue::unit();
+        let ok_value = self.construct_variant_value(&result_ty, 0, &[unit])?;
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("fs ok");
+        let ok_block = ok_bb;
+
+        self.builder.position_at_end(err_bb);
+        let error = self.construct_last_error()?;
+        let err_value = self.construct_variant_value(&result_ty, 1, &[error])?;
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("fs err");
+        let err_block = err_bb;
+
+        self.builder.position_at_end(merge);
+        let phi = self
+            .builder
+            .build_phi(self.ptr_type(), "fs.result")
+            .expect("fs phi");
+        phi.add_incoming(&[
+            (&ok_value.pointer() as &dyn BasicValue<'ctx>, ok_block),
+            (&err_value.pointer() as &dyn BasicValue<'ctx>, err_block),
+        ]);
+        Ok(CValue::composite(
+            result_ty,
+            phi.as_basic_value().into_pointer_value(),
+        ))
+    }
+
+    fn string_data_len(&mut self, value: &CValue<'ctx>) -> (PointerValue<'ctx>, IntValue<'ctx>) {
+        let data = self
+            .call_runtime_value("tess_str_data", &[value.basic()])
+            .expect("string data")
+            .into_pointer_value();
+        let len = self
+            .call_runtime_value("tess_str_len", &[value.basic()])
+            .expect("string len")
+            .into_int_value();
+        (data, len)
+    }
+
+    fn construct_last_error(&mut self) -> GResult<CValue<'ctx>> {
+        let pointer = self
+            .call_runtime_value("tess_last_error", &[])
+            .expect("last error")
+            .into_pointer_value();
+        let len = self
+            .call_runtime_value("tess_cstr_len", &[pointer.into()])
+            .expect("error len")
+            .into_int_value();
+        let message = self
+            .call_runtime_value("tess_str_new", &[pointer.into(), len.into()])
+            .expect("error string");
+        self.construct_error(1, CValue::string(message.into_pointer_value(), true))
+    }
+
+    fn construct_error(&mut self, code: i64, message: CValue<'ctx>) -> GResult<CValue<'ctx>> {
+        let ty = Ty::Struct("Error".to_string(), vec![]);
+        let inst = self.struct_inst(&ty)?;
+        let struct_ty = self.struct_llvm_ty(&ty, &inst);
+        let size = self.struct_inst_size(&inst);
+        let pointer = self.alloc_object(size);
+        let code_ptr = self
+            .builder
+            .build_struct_gep(struct_ty, pointer, 0, "error.code")
+            .expect("error code");
+        self.builder
+            .build_store(
+                code_ptr,
+                self.context.i64_type().const_int(code as u64, true),
+            )
+            .expect("store error code");
+        let message = self.ensure_owned(message);
+        let message_ptr = self
+            .builder
+            .build_struct_gep(struct_ty, pointer, 1, "error.message")
+            .expect("error message");
+        self.builder
+            .build_store(message_ptr, message.basic())
+            .expect("store error message");
+        Ok(CValue::composite(ty, pointer))
+    }
+
+    // ------------------------------------------------------------------
+    // Type resolution
+    // ------------------------------------------------------------------
+
+    fn ty_of(&self, expr: &Expr) -> GResult<Ty> {
+        let ty = self.table.get(expr).ok_or_else(|| {
+            Diagnostic::error(
+                "E4008",
+                "missing type information for expression",
+                expr.span,
+            )
+        })?;
+        Ok(subst_ty(&ty, &self.subst))
+    }
+
+    fn ty_of_span(&self, span: Span) -> GResult<Ty> {
+        let ty = self.table.get_span(span).ok_or_else(|| {
+            Diagnostic::error("E4008", "missing type information for expression", span)
+        })?;
+        Ok(subst_ty(&ty, &self.subst))
+    }
+
+    fn auto_deref_ty(&self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::Ref { inner, .. } => (**inner).clone(),
+            other => other.clone(),
+        }
+    }
+
+    fn resolve_type(&self, ty: &TypeExpr) -> GResult<Ty> {
+        let self_ty = self.self_ty.clone();
+        self.resolve_type_with(ty, &self.subst, self_ty.as_ref())
+    }
+
+    fn resolve_type_with(
+        &self,
+        ty: &TypeExpr,
+        subst: &HashMap<String, Ty>,
+        self_ty: Option<&Ty>,
+    ) -> GResult<Ty> {
+        match &ty.kind {
+            TypeExprKind::Unit => Ok(Ty::Unit),
+            TypeExprKind::Option(inner) => Ok(Ty::Option(Box::new(
+                self.resolve_type_with(inner, subst, self_ty)?,
+            ))),
+            TypeExprKind::Ref { mutable, ty: inner } => Ok(Ty::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.resolve_type_with(inner, subst, self_ty)?),
+            }),
+            TypeExprKind::Array { elem, len } => {
+                let elem = self.resolve_type_with(elem, subst, self_ty)?;
+                match len.as_deref().and_then(|expr| match &expr.kind {
+                    ExprKind::Int(raw) => parse_int_literal(raw).map(|(value, _)| value as usize),
+                    _ => None,
+                }) {
+                    Some(len) => Ok(Ty::ArrayN(Box::new(elem), len)),
+                    None => Ok(Ty::Array(Box::new(elem))),
+                }
+            }
+            TypeExprKind::Fn { params, ret } => {
+                let params = params
+                    .iter()
+                    .map(|param| self.resolve_type_with(param, subst, self_ty))
+                    .collect::<GResult<Vec<_>>>()?;
+                let ret = self.resolve_type_with(ret, subst, self_ty)?;
+                Ok(Ty::Fn(params, Box::new(ret)))
+            }
+            TypeExprKind::Path { path, args } => {
+                let name = path
+                    .last()
+                    .map(|segment| segment.name.as_str())
+                    .unwrap_or("");
+                if args.is_empty() {
+                    if name == "Self" {
+                        if let Some(self_ty) = self_ty {
+                            return Ok(self_ty.clone());
+                        }
+                    }
+                    if let Some(mapped) = subst.get(name) {
+                        return Ok(mapped.clone());
+                    }
+                }
+                let args = args
+                    .iter()
+                    .map(|arg| self.resolve_type_with(arg, subst, self_ty))
+                    .collect::<GResult<Vec<_>>>()?;
+                match name {
+                    "Unit" => Ok(Ty::Unit),
+                    "Bool" => Ok(Ty::Bool),
+                    "Char" => Ok(Ty::Char),
+                    "String" => Ok(Ty::String),
+                    "Int" => Ok(Ty::Int(IntTy::I64)),
+                    "Float32" => Ok(Ty::Float(FloatTy::F32)),
+                    "Float64" => Ok(Ty::Float(FloatTy::F64)),
+                    "Option" if args.len() == 1 => Ok(Ty::Option(Box::new(args[0].clone()))),
+                    "Result" if args.len() == 2 => Ok(Ty::Result(
+                        Box::new(args[0].clone()),
+                        Box::new(args[1].clone()),
+                    )),
+                    _ => {
+                        if let Some(int) = IntTy::from_name(name) {
+                            return Ok(Ty::Int(int));
+                        }
+                        if let Some(alias) = self.aliases.get(name) {
+                            return self.resolve_type_with(&alias.ty, subst, self_ty);
+                        }
+                        if self.structs.contains_key(name) || name == "Error" || name == "Output" {
+                            return Ok(Ty::Struct(name.to_string(), args));
+                        }
+                        if self.enums.contains_key(name) {
+                            return Ok(Ty::Enum(name.to_string(), args));
+                        }
+                        error_at("E3004", format!("unknown type `{name}`"), ty.span)
+                    }
+                }
+            }
+            TypeExprKind::Error => Ok(Ty::Error),
+        }
+    }
+
+    fn struct_inst(&self, ty: &Ty) -> GResult<StructInst> {
+        let Ty::Struct(name, args) = ty else {
+            return error_at("E4001", format!("`{ty}` is not a struct"), Span::default());
+        };
+        if name == "Error" {
+            return Ok(StructInst {
+                fields: vec![
+                    FieldInst {
+                        name: "code".to_string(),
+                        ty: Ty::int_default(),
+                        default: None,
+                    },
+                    FieldInst {
+                        name: "message".to_string(),
+                        ty: Ty::String,
+                        default: None,
+                    },
+                ],
+            });
+        }
+        if name == "Output" {
+            return Ok(StructInst {
+                fields: vec![
+                    FieldInst {
+                        name: "code".to_string(),
+                        ty: Ty::int_default(),
+                        default: None,
+                    },
+                    FieldInst {
+                        name: "stdout".to_string(),
+                        ty: Ty::String,
+                        default: None,
+                    },
+                    FieldInst {
+                        name: "stderr".to_string(),
+                        ty: Ty::String,
+                        default: None,
+                    },
+                ],
+            });
+        }
+        let Some(decl) = self.structs.get(name).copied() else {
+            return error_at("E3004", format!("unknown struct `{name}`"), Span::default());
+        };
+        let generics = generics_of(decl.generics.as_ref());
+        let mut subst = HashMap::new();
+        for (generic, arg) in generics.iter().zip(args.iter()) {
+            subst.insert(generic.clone(), arg.clone());
+        }
+        let mut fields = Vec::new();
+        for field in &decl.fields {
+            let field_ty = self.resolve_type_with(&field.ty, &subst, None)?;
+            fields.push(FieldInst {
+                name: field.name.name.clone(),
+                ty: field_ty,
+                default: field.default.clone(),
+            });
+        }
+        Ok(StructInst { fields })
+    }
+
+    fn enum_inst(&self, ty: &Ty) -> GResult<EnumInst> {
+        match ty {
+            Ty::Option(inner) => Ok(EnumInst {
+                variants: vec![
+                    VariantInst {
+                        name: "some".to_string(),
+                        fields: vec![(**inner).clone()],
+                    },
+                    VariantInst {
+                        name: "none".to_string(),
+                        fields: vec![],
+                    },
+                ],
+            }),
+            Ty::Result(ok, err) => Ok(EnumInst {
+                variants: vec![
+                    VariantInst {
+                        name: "ok".to_string(),
+                        fields: vec![(**ok).clone()],
+                    },
+                    VariantInst {
+                        name: "err".to_string(),
+                        fields: vec![(**err).clone()],
+                    },
+                ],
+            }),
+            Ty::Enum(name, args) => {
+                let Some(decl) = self.enums.get(name).copied() else {
+                    return error_at("E3004", format!("unknown enum `{name}`"), Span::default());
+                };
+                let generics = generics_of(decl.generics.as_ref());
+                let mut subst = HashMap::new();
+                for (generic, arg) in generics.iter().zip(args.iter()) {
+                    subst.insert(generic.clone(), arg.clone());
+                }
+                let mut variants = Vec::new();
+                for variant in &decl.variants {
+                    let fields = variant
+                        .payload
+                        .iter()
+                        .map(|payload| self.resolve_type_with(payload, &subst, None))
+                        .collect::<GResult<Vec<_>>>()?;
+                    variants.push(VariantInst {
+                        name: variant.name.name.clone(),
+                        fields,
+                    });
+                }
+                Ok(EnumInst { variants })
+            }
+            other => error_at(
+                "E4001",
+                format!("`{other}` is not an enum"),
+                Span::default(),
+            ),
+        }
+    }
+
+    fn variant_lookup(&self, ty: &Ty, name: &str) -> Option<(usize, Vec<Ty>)> {
+        let inst = self.enum_inst(ty).ok()?;
+        inst.variants
+            .iter()
+            .enumerate()
+            .find(|(_, variant)| variant.name == name)
+            .map(|(index, variant)| (index, variant.fields.clone()))
+    }
+
+    fn llvm_value_type(&self, ty: &Ty) -> Option<BasicTypeEnum<'ctx>> {
+        Some(match ty {
+            Ty::Unit => return None,
+            Ty::Bool => self.context.bool_type().as_basic_type_enum(),
+            Ty::Char => self.context.i32_type().as_basic_type_enum(),
+            Ty::Int(int) => self.int_type(*int).as_basic_type_enum(),
+            Ty::Float(FloatTy::F32) => self.context.f32_type().as_basic_type_enum(),
+            Ty::Float(FloatTy::F64) => self.context.f64_type().as_basic_type_enum(),
+            Ty::String
+            | Ty::Ref { .. }
+            | Ty::Fn(_, _)
+            | Ty::Struct(_, _)
+            | Ty::Enum(_, _)
+            | Ty::Option(_)
+            | Ty::Result(_, _)
+            | Ty::Array(_)
+            | Ty::ArrayN(_, _) => self.ptr_type().as_basic_type_enum(),
+            Ty::Generic(_) | Ty::Var(_) | Ty::Error => return None,
+        })
+    }
+
+    fn llvm_value_type_or_i8(&self, ty: &Ty) -> BasicTypeEnum<'ctx> {
+        self.llvm_value_type(ty)
+            .unwrap_or_else(|| self.context.i8_type().as_basic_type_enum())
+    }
+
+    fn struct_llvm_ty(&self, _ty: &Ty, inst: &StructInst) -> StructType<'ctx> {
+        let fields: Vec<BasicTypeEnum<'ctx>> = inst
+            .fields
+            .iter()
+            .map(|field| self.llvm_value_type_or_i8(&field.ty))
+            .collect();
+        self.context.struct_type(&fields, false)
+    }
+
+    fn payload_struct_ty(&self, fields: &[Ty]) -> StructType<'ctx> {
+        let types: Vec<BasicTypeEnum<'ctx>> = fields
+            .iter()
+            .map(|ty| self.llvm_value_type_or_i8(ty))
+            .collect();
+        self.context.struct_type(&types, false)
+    }
+
+    /// ABI size and alignment for x86_64/aarch64. LLVM lowers `size_of()` to a
+    /// constant expression, so the generator computes layout itself.
+    fn value_size_align(&self, ty: &Ty) -> (u64, u64) {
+        match ty {
+            Ty::Unit => (0, 1),
+            Ty::Bool => (1, 1),
+            Ty::Char => (4, 4),
+            Ty::Int(int) => {
+                let size = (int_bits(*int) / 8) as u64;
+                (size, size.max(1))
+            }
+            Ty::Float(FloatTy::F32) => (4, 4),
+            Ty::Float(FloatTy::F64) => (8, 8),
+            _ => (8, 8),
+        }
+    }
+
+    fn struct_layout_size(&self, fields: &[Ty]) -> u64 {
+        let mut offset = 0u64;
+        let mut alignment = 1u64;
+        for field in fields {
+            let (size, align) = self.value_size_align(field);
+            let align = align.max(1);
+            offset = align_up(offset, align);
+            offset += size;
+            alignment = alignment.max(align);
+        }
+        align_up(offset, alignment)
+    }
+
+    fn struct_inst_size(&self, inst: &StructInst) -> u64 {
+        let fields: Vec<Ty> = inst.fields.iter().map(|field| field.ty.clone()).collect();
+        self.struct_layout_size(&fields)
+    }
+
+    fn payload_size(&self, fields: &[Ty]) -> u64 {
+        self.struct_layout_size(fields)
+    }
+
+    fn enum_size(&self, inst: &EnumInst) -> u64 {
+        8 + 8 * u64::from(self.enum_payload_words(inst))
+    }
+
+    fn object_size(&self, ty: &Ty) -> u64 {
+        match ty {
+            Ty::Struct(_, _) => self
+                .struct_inst(ty)
+                .map(|inst| self.struct_inst_size(&inst))
+                .unwrap_or(8),
+            Ty::Enum(_, _) | Ty::Option(_) | Ty::Result(_, _) => self
+                .enum_inst(ty)
+                .map(|inst| self.enum_size(&inst))
+                .unwrap_or(16),
+            Ty::Array(_) | Ty::ArrayN(_, _) => 16,
+            _ => 8,
+        }
+    }
+
+    fn enum_payload_words(&self, inst: &EnumInst) -> u32 {
+        let max = inst
+            .variants
+            .iter()
+            .map(|variant| self.payload_size(&variant.fields))
+            .max()
+            .unwrap_or(0);
+        max.div_ceil(8).max(1) as u32
+    }
+
+    fn enum_llvm_ty(&self, inst: &EnumInst) -> StructType<'ctx> {
+        let words = self.enum_payload_words(inst);
+        let payload = self.context.i64_type().array_type(words);
+        self.context.struct_type(
+            &[
+                self.context.i64_type().as_basic_type_enum(),
+                payload.as_basic_type_enum(),
+            ],
+            false,
+        )
+    }
+
+    fn array_llvm_ty(&self) -> StructType<'ctx> {
+        self.context.struct_type(
+            &[
+                self.context.i64_type().as_basic_type_enum(),
+                self.ptr_type().as_basic_type_enum(),
+            ],
+            false,
+        )
+    }
+
+    fn named_type(&self, name: &str) -> Ty {
+        if self.enums.contains_key(name) {
+            Ty::Enum(name.to_string(), vec![])
+        } else {
+            Ty::Struct(name.to_string(), vec![])
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Aggregate construction / access
+    // ------------------------------------------------------------------
+
+    fn construct_variant_value(
+        &mut self,
+        ty: &Ty,
+        tag: usize,
+        fields: &[CValue<'ctx>],
+    ) -> GResult<CValue<'ctx>> {
+        let inst = self.enum_inst(ty)?;
+        let enum_ty = self.enum_llvm_ty(&inst);
+        let size = self.enum_size(&inst);
+        let pointer = self.alloc_object(size);
+
+        let tag_ptr = self
+            .builder
+            .build_struct_gep(enum_ty, pointer, 0, "enum.tag")
+            .expect("enum tag field");
+        self.builder
+            .build_store(
+                tag_ptr,
+                self.context.i64_type().const_int(tag as u64, false),
+            )
+            .expect("store enum tag");
+
+        let Some(variant) = inst.variants.get(tag) else {
+            return error_at(
+                "E3001",
+                format!("variant index {tag} is out of range"),
+                Span::default(),
+            );
+        };
+        if variant.fields.is_empty() {
+            return Ok(CValue::composite(ty.clone(), pointer));
+        }
+        let payload_ty = self.payload_struct_ty(&variant.fields);
+        let payload_ptr = self
+            .builder
+            .build_struct_gep(enum_ty, pointer, 1, "enum.payload")
+            .expect("enum payload");
+        for (index, (field, value)) in variant.fields.iter().zip(fields.iter()).enumerate() {
+            let value = self.coerce(value.clone(), field, Span::default())?;
+            let value = self.ensure_owned(value);
+            let stored = self.stored_value(field, value);
+            let field_ptr = self
+                .builder
+                .build_struct_gep(payload_ty, payload_ptr, index as u32, "enum.field")
+                .expect("enum field");
+            self.builder
+                .build_store(field_ptr, stored)
+                .expect("store enum field");
+        }
+        Ok(CValue::composite(ty.clone(), pointer))
+    }
+
+    fn enum_tag(
+        &mut self,
+        object: PointerValue<'ctx>,
+        ty: &Ty,
+        name: &str,
+    ) -> GResult<IntValue<'ctx>> {
+        let inst = self.enum_inst(ty)?;
+        let enum_ty = self.enum_llvm_ty(&inst);
+        let tag_ptr = self
+            .builder
+            .build_struct_gep(enum_ty, object, 0, name)
+            .expect("enum tag");
+        Ok(self
+            .builder
+            .build_load(self.context.i64_type(), tag_ptr, name)
+            .expect("load enum tag")
+            .into_int_value())
+    }
+
+    fn enum_field_value(
+        &mut self,
+        object: PointerValue<'ctx>,
+        ty: &Ty,
+        variant: usize,
+        field: usize,
+        name: &str,
+    ) -> CValue<'ctx> {
+        let inst = self.enum_inst(ty).expect("enum instance");
+        let enum_ty = self.enum_llvm_ty(&inst);
+        let variant_inst = &inst.variants[variant];
+        let field_ty = variant_inst.fields[field].clone();
+        let payload_ty = self.payload_struct_ty(&variant_inst.fields);
+        let payload = self
+            .builder
+            .build_struct_gep(enum_ty, object, 1, "enum.payload")
+            .expect("enum payload");
+        let field_ptr = self
+            .builder
+            .build_struct_gep(payload_ty, payload, field as u32, name)
+            .expect("enum field");
+        let loaded = self
+            .builder
+            .build_load(self.llvm_value_type_or_i8(&field_ty), field_ptr, name)
+            .expect("load enum field");
+        CValue::raw(field_ty, loaded)
+    }
+
+    fn resolve_path(
+        &mut self,
+        root: &CValue<'ctx>,
+        root_ty: &Ty,
+        path: &[(usize, usize)],
+    ) -> GResult<CValue<'ctx>> {
+        let mut current = CValue::raw(root_ty.clone(), root.basic());
+        for (variant, field) in path {
+            let value = self.enum_field_value(
+                current.pointer(),
+                &current.ty,
+                *variant,
+                *field,
+                "pattern.field",
+            );
+            current = value;
+        }
+        Ok(current)
+    }
+
+    fn object_pointer(&mut self, expr: &Expr) -> GResult<PointerValue<'ctx>> {
+        let ty = self.ty_of(expr)?;
+        let value = self.compile_expr(expr, None)?;
+        match &ty {
+            Ty::Ref { inner, .. } if is_composite(inner) => Ok(value.pointer()),
+            Ty::Struct(_, _) | Ty::Enum(_, _) | Ty::Array(_) | Ty::ArrayN(_, _) => {
+                Ok(value.pointer())
+            }
+            _ => error_at("E4008", "expected an aggregate value", expr.span),
+        }
+    }
+
+    fn alloc_object(&mut self, size: u64) -> PointerValue<'ctx> {
+        let size_value = self.context.i64_type().const_int(size, false);
+        self.call_runtime_value("tess_alloc", &[size_value.into()])
+            .expect("allocate object")
+            .into_pointer_value()
+    }
+
+    fn alloc_array(&mut self, elem_ty: &Ty, len: u64) -> PointerValue<'ctx> {
+        let array_ty = self.array_llvm_ty();
+        let object = self.alloc_object(16);
+        let i64_ty = self.context.i64_type();
+        let len_value = i64_ty.const_int(len, false);
+        self.builder
+            .build_store(
+                self.builder
+                    .build_struct_gep(array_ty, object, 0, "array.len")
+                    .expect("array len"),
+                len_value,
+            )
+            .expect("store array len");
+
+        let elem_size = self.value_size_align(elem_ty).0.max(1);
+        let bytes = self
+            .builder
+            .build_int_mul(len_value, i64_ty.const_int(elem_size, false), "array.bytes")
+            .expect("array bytes");
+        let data = if len == 0 {
+            self.ptr_type().const_null()
+        } else {
+            self.call_runtime_value("tess_alloc", &[bytes.into()])
+                .expect("allocate array data")
+                .into_pointer_value()
+        };
+        self.builder
+            .build_store(
+                self.builder
+                    .build_struct_gep(array_ty, object, 1, "array.data")
+                    .expect("array data"),
+                data,
+            )
+            .expect("store array data");
+        object
+    }
+
+    fn array_data_pointer(&mut self, object: PointerValue<'ctx>) -> Option<PointerValue<'ctx>> {
+        let array_ty = self.array_llvm_ty();
+        let field = self
+            .builder
+            .build_struct_gep(array_ty, object, 1, "array.data")
+            .ok()?;
+        self.builder
+            .build_load(self.ptr_type(), field, "array.data")
+            .ok()
+            .map(|value| value.into_pointer_value())
+    }
+
+    // ------------------------------------------------------------------
+    // Impl / trait resolution
+    // ------------------------------------------------------------------
+
+    fn find_method(&self, ty: &Ty, method: &str) -> Option<MethodRef<'p>> {
+        let name = self_ty_name(ty)?;
+        self.impls.iter().find_map(|impl_decl| {
+            let self_name = type_path_name(&impl_decl.self_ty)?;
+            if self_name != name {
+                return None;
+            }
+            let decl = impl_decl
+                .methods
+                .iter()
+                .find(|decl| decl.name.name == method)?;
+            Some(MethodRef { decl, impl_decl })
+        })
+    }
+
+    fn find_assoc_method(&self, type_name: &str, method: &str) -> Option<MethodRef<'p>> {
+        self.impls.iter().find_map(|impl_decl| {
+            let self_name = type_path_name(&impl_decl.self_ty)?;
+            if self_name != type_name {
+                return None;
+            }
+            let decl = impl_decl.methods.iter().find(|decl| {
+                decl.name.name == method
+                    && !decl
+                        .params
+                        .first()
+                        .is_some_and(|param| param.name.name == "self")
+            })?;
+            Some(MethodRef { decl, impl_decl })
+        })
+    }
+
+    fn infer_method_subst(
+        &self,
+        method: &MethodRef<'p>,
+        self_ty: &Ty,
+        args: &[Expr],
+        associated: bool,
+    ) -> GResult<HashMap<String, Ty>> {
+        let mut map = HashMap::new();
+        map.insert("Self".to_string(), self_ty.clone());
+
+        let mut generic_set: HashSet<String> = generics_of(method.decl.generics.as_ref())
+            .into_iter()
+            .collect();
+        if let TypeExprKind::Path {
+            args: impl_args, ..
+        } = &method.impl_decl.self_ty.kind
+        {
+            for arg in impl_args {
+                if let Some(name) = bare_type_name(arg) {
+                    generic_set.insert(name);
+                }
+            }
+        }
+        if let Some(trait_ty) = &method.impl_decl.trait_ty {
+            if let TypeExprKind::Path {
+                args: trait_args, ..
+            } = &trait_ty.kind
+            {
+                for arg in trait_args {
+                    if let Some(name) = bare_type_name(arg) {
+                        generic_set.insert(name);
+                    }
+                }
+            }
+        }
+
+        let self_types = match self_ty {
+            Ty::Struct(_, args) | Ty::Enum(_, args) => args.clone(),
+            _ => Vec::new(),
+        };
+        if let TypeExprKind::Path {
+            args: impl_args, ..
+        } = &method.impl_decl.self_ty.kind
+        {
+            for (arg, actual) in impl_args.iter().zip(self_types.iter()) {
+                if let Some(name) = bare_type_name(arg) {
+                    map.insert(name, actual.clone());
+                }
+            }
+        }
+
+        let offset = if !associated
+            && method
+                .decl
+                .params
+                .first()
+                .is_some_and(|param| param.name.name == "self")
+        {
+            1
+        } else {
+            0
+        };
+        for (param, arg) in method.decl.params.iter().skip(offset).zip(args.iter()) {
+            if let Some(ty) = &param.ty {
+                let actual = self.ty_of(arg)?;
+                self.unify_decl_type(ty, &actual, &generic_set, &mut map);
+            }
+        }
+        Ok(map)
+    }
+
+    fn unify_decl_type(
+        &self,
+        decl: &TypeExpr,
+        actual: &Ty,
+        generics: &HashSet<String>,
+        map: &mut HashMap<String, Ty>,
+    ) {
+        match &decl.kind {
+            TypeExprKind::Path { path, args } => {
+                let name = path.last().map(|ident| ident.name.as_str()).unwrap_or("");
+                if args.is_empty() && generics.contains(name) {
+                    map.entry(name.to_string())
+                        .or_insert_with(|| actual.clone());
+                    return;
+                }
+                match (name, actual) {
+                    ("Option", Ty::Option(inner)) => {
+                        if let Some(arg) = args.first() {
+                            self.unify_decl_type(arg, inner, generics, map);
+                        }
+                    }
+                    ("Result", Ty::Result(ok, err)) => {
+                        if let Some(arg) = args.first() {
+                            self.unify_decl_type(arg, ok, generics, map);
+                        }
+                        if let Some(arg) = args.get(1) {
+                            self.unify_decl_type(arg, err, generics, map);
+                        }
+                    }
+                    _ => match actual {
+                        Ty::Struct(_, actual_args) | Ty::Enum(_, actual_args) => {
+                            for (arg, actual) in args.iter().zip(actual_args.iter()) {
+                                self.unify_decl_type(arg, actual, generics, map);
+                            }
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            TypeExprKind::Array { elem, .. } => {
+                if let Ty::Array(inner) | Ty::ArrayN(inner, _) = actual {
+                    self.unify_decl_type(elem, inner, generics, map);
+                }
+            }
+            TypeExprKind::Ref { ty, .. } => {
+                if let Ty::Ref { inner, .. } = actual {
+                    self.unify_decl_type(ty, inner, generics, map);
+                }
+            }
+            TypeExprKind::Option(inner) => {
+                if let Ty::Option(actual_inner) = actual {
+                    self.unify_decl_type(inner, actual_inner, generics, map);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Value helpers
+    // ------------------------------------------------------------------
+
+    fn stored_value(&self, ty: &Ty, value: CValue<'ctx>) -> BasicValueEnum<'ctx> {
+        match ty {
+            Ty::Unit => self.context.i8_type().const_zero().into(),
+            _ => value.basic(),
+        }
+    }
+
+    fn materialize_load(&mut self, ty: &Ty, value: BasicValueEnum<'ctx>) -> GResult<CValue<'ctx>> {
+        match ty {
+            Ty::String => {
+                let retained = self
+                    .call_runtime_value("tess_str_retain", &[value])
+                    .expect("retain string");
+                Ok(CValue::string(retained.into_pointer_value(), true))
+            }
+            _ => Ok(CValue::raw(ty.clone(), value)),
+        }
+    }
+
+    fn ensure_owned(&mut self, value: CValue<'ctx>) -> CValue<'ctx> {
+        match &value.ty {
+            Ty::String if !value.owned => {
+                let retained = self
+                    .call_runtime_value("tess_str_retain", &[value.basic()])
+                    .expect("retain string");
+                CValue::string(retained.into_pointer_value(), true)
+            }
+            ty if is_composite(ty) => {
+                let cloned = self.clone_composite(&value);
+                CValue::composite(value.ty.clone(), cloned)
+            }
+            _ => value,
+        }
+    }
+
+    fn clone_composite(&mut self, value: &CValue<'ctx>) -> PointerValue<'ctx> {
+        if let Ty::Array(elem) | Ty::ArrayN(elem, _) = &value.ty {
+            let elem_size = self.value_size_align(elem).0.max(1);
+            let cloned = self
+                .call_runtime_value(
+                    "tess_array_clone",
+                    &[
+                        value.basic(),
+                        self.context.i64_type().const_int(elem_size, false).into(),
+                    ],
+                )
+                .expect("clone array");
+            return cloned.into_pointer_value();
+        }
+        let size = self.object_size(&value.ty);
+        let pointer = self.alloc_object(size);
+        self.builder
+            .build_memcpy(
+                pointer,
+                8,
+                value.pointer(),
+                8,
+                self.context.i64_type().const_int(size, false),
+            )
+            .expect("copy composite");
+        pointer
+    }
+
+    fn release_temp(&mut self, value: CValue<'ctx>) {
+        if value.ty == Ty::String && value.owned {
+            self.call_runtime_void("tess_str_release", &[value.basic()]);
+        }
+    }
+
+    fn deref_value(&mut self, value: CValue<'ctx>) -> GResult<CValue<'ctx>> {
+        let Ty::Ref { inner, .. } = value.ty.clone() else {
+            return Ok(value);
+        };
+        if is_composite(&inner) {
+            return Ok(CValue::composite(*inner, value.pointer()));
+        }
+        let loaded = self
+            .builder
+            .build_load(self.llvm_value_type_or_i8(&inner), value.pointer(), "deref")
+            .expect("deref reference");
+        self.materialize_load(&inner, loaded)
+    }
+
+    fn coerce(&mut self, value: CValue<'ctx>, to: &Ty, span: Span) -> GResult<CValue<'ctx>> {
+        if value.ty == *to {
+            return Ok(value);
+        }
+        match (&value.ty, to) {
+            (Ty::Int(from), Ty::Int(target)) => {
+                let value_ty = value.int_value();
+                let target_ty = self.int_type(*target);
+                let from_bits = self.int_type(*from).get_bit_width();
+                let to_bits = target_ty.get_bit_width();
+                let casted = if to_bits < from_bits {
+                    self.builder
+                        .build_int_truncate(value_ty, target_ty, "coerce")
+                } else if from.is_signed() {
+                    self.builder
+                        .build_int_s_extend(value_ty, target_ty, "coerce")
+                } else {
+                    self.builder
+                        .build_int_z_extend(value_ty, target_ty, "coerce")
+                }
+                .expect("coerce integer");
+                Ok(CValue::int(*target, casted))
+            }
+            _ => error_at(
+                "E4001",
+                format!("expected `{to}`, found `{}`", value.ty),
+                span,
+            ),
+        }
+    }
+
+    fn emit_release_scope(&mut self, index: usize) {
+        let Some(scope) = self.scopes.get(index) else {
+            return;
+        };
+        let slots: Vec<VarSlot<'ctx>> = scope
+            .vars
+            .values()
+            .filter(|slot| slot.ty == Ty::String)
+            .cloned()
+            .collect();
+        for slot in slots {
+            let loaded = self
+                .builder
+                .build_load(self.ptr_type(), slot.ptr, "drop")
+                .expect("load string to release");
+            self.call_runtime_void("tess_str_release", &[loaded]);
+        }
+    }
+
+    fn emit_release_all_scopes(&mut self) {
+        for index in (0..self.scopes.len()).rev() {
+            self.emit_release_scope(index);
+        }
+    }
+
+    fn emit_release_scopes_above(&mut self, depth: usize) {
+        for index in (depth..self.scopes.len()).rev() {
+            self.emit_release_scope(index);
+        }
+    }
+
+    fn emit_default_return(&mut self, ret: &Ty) {
+        match ret {
+            Ty::Unit => {
+                self.builder.build_return(None).expect("default return");
+            }
+            Ty::Bool => {
+                let value = self.context.bool_type().const_zero();
+                self.builder
+                    .build_return(Some(&value))
+                    .expect("default bool return");
+            }
+            Ty::Char => {
+                let value = self.context.i32_type().const_zero();
+                self.builder
+                    .build_return(Some(&value))
+                    .expect("default char return");
+            }
+            Ty::Int(ty) => {
+                let value = self.int_type(*ty).const_zero();
+                self.builder
+                    .build_return(Some(&value))
+                    .expect("default int return");
+            }
+            Ty::Float(FloatTy::F32) => {
+                let value = self.context.f32_type().const_zero();
+                self.builder
+                    .build_return(Some(&value))
+                    .expect("default f32 return");
+            }
+            Ty::Float(FloatTy::F64) => {
+                let value = self.context.f64_type().const_zero();
+                self.builder
+                    .build_return(Some(&value))
+                    .expect("default f64 return");
+            }
+            _ => {
+                let value = self.ptr_type().const_null();
+                self.builder
+                    .build_return(Some(&value))
+                    .expect("default pointer return");
+            }
+        }
+    }
+
+    fn emit_string_literal(&mut self, text: &str) -> CValue<'ctx> {
+        let global = self
+            .builder
+            .build_global_string_ptr(text, "tess.str")
+            .expect("string literal global");
+        let pointer = global.as_pointer_value();
+        let length = self.context.i64_type().const_int(text.len() as u64, false);
+        let value = self
+            .call_runtime_value("tess_str_new", &[pointer.into(), length.into()])
+            .expect("create string literal");
+        CValue::string(value.into_pointer_value(), true)
+    }
+
+    fn i32_to_bool(&mut self, value: BasicValueEnum<'ctx>) -> IntValue<'ctx> {
+        let zero = self.context.i32_type().const_zero();
+        self.builder
+            .build_int_compare(IntPredicate::NE, value.into_int_value(), zero, "to_bool")
+            .expect("convert i32 to bool")
+    }
+
+    fn call_runtime_value(
+        &mut self,
+        name: &str,
+        args: &[BasicValueEnum<'ctx>],
+    ) -> Option<BasicValueEnum<'ctx>> {
+        let function = self.runtime_fn(name);
+        let args: Vec<BasicMetadataValueEnum<'ctx>> =
+            args.iter().map(|value| (*value).into()).collect();
+        let call = self
+            .builder
+            .build_call(function, &args, "rt")
+            .expect("runtime call");
+        match call.try_as_basic_value() {
+            ValueKind::Basic(value) => Some(value),
+            ValueKind::Instruction(_) => None,
+        }
+    }
+
+    fn call_runtime_void(&mut self, name: &str, args: &[BasicValueEnum<'ctx>]) {
+        let function = self.runtime_fn(name);
+        let args: Vec<BasicMetadataValueEnum<'ctx>> =
+            args.iter().map(|value| (*value).into()).collect();
+        self.builder
+            .build_call(function, &args, "")
+            .expect("runtime call");
+    }
+
+    // ------------------------------------------------------------------
+    // Low-level helpers
     // ------------------------------------------------------------------
 
     fn ptr_type(&self) -> inkwell::types::PointerType<'ctx> {
         self.context.ptr_type(AddressSpace::default())
-    }
-
-    fn llvm_basic(&self, ty: CgTy) -> Option<BasicTypeEnum<'ctx>> {
-        Some(match ty {
-            CgTy::Unit => return None,
-            CgTy::Bool => self.context.bool_type().as_basic_type_enum(),
-            CgTy::Int(int) => self.int_type(int).as_basic_type_enum(),
-            CgTy::Str => self.ptr_type().as_basic_type_enum(),
-        })
     }
 
     fn const_int_value(&self, ty: IntType<'ctx>, value: i128) -> IntValue<'ctx> {
@@ -1854,8 +5153,8 @@ impl<'ctx> Generator<'ctx> {
         }
     }
 
-    fn entry_alloca(&mut self, ty: CgTy, name: &str) -> PointerValue<'ctx> {
-        let basic = self.llvm_basic(ty).expect("allocatable type");
+    fn entry_alloca(&mut self, ty: &Ty, name: &str) -> PointerValue<'ctx> {
+        let basic = self.llvm_value_type_or_i8(ty);
         let entry = self.current_entry.expect("entry block");
         if let Some(first) = entry.get_first_instruction() {
             self.alloca_builder.position_before(&first);
@@ -1895,161 +5194,13 @@ impl<'ctx> Generator<'ctx> {
         self.scopes
             .iter()
             .rev()
-            .find_map(|scope| scope.vars.get(name).copied())
-    }
-
-    fn coerce(&mut self, value: CValue<'ctx>, to: CgTy, span: Span) -> GResult<CValue<'ctx>> {
-        if value.ty == to {
-            return Ok(value);
-        }
-        match (value.ty, to) {
-            (CgTy::Int(from), CgTy::Int(target)) => {
-                let value_ty = value.int_value();
-                let target_ty = self.int_type(target);
-                let from_bits = self.int_type(from).get_bit_width();
-                let to_bits = target_ty.get_bit_width();
-                let casted = if to_bits < from_bits {
-                    self.builder
-                        .build_int_truncate(value_ty, target_ty, "coerce")
-                } else if from.is_signed() {
-                    self.builder
-                        .build_int_s_extend(value_ty, target_ty, "coerce")
-                } else {
-                    self.builder
-                        .build_int_z_extend(value_ty, target_ty, "coerce")
-                }
-                .expect("coerce integer");
-                Ok(CValue::int(target, casted))
-            }
-            _ => error_at(
-                "E4001",
-                format!("expected `{to}`, found `{}`", value.ty),
-                span,
-            ),
-        }
-    }
-
-    fn ensure_owned(&mut self, value: CValue<'ctx>, ty: CgTy) -> CValue<'ctx> {
-        if ty == CgTy::Str && !value.owned {
-            let retained = self
-                .call_runtime_value("tess_str_retain", &[value.basic()])
-                .expect("retain string");
-            CValue::string(retained.into_pointer_value(), true)
-        } else {
-            value
-        }
-    }
-
-    fn release_temp(&mut self, value: CValue<'ctx>) {
-        if value.ty == CgTy::Str && value.owned {
-            self.call_runtime_void("tess_str_release", &[value.basic()]);
-        }
-    }
-
-    fn emit_release_scope(&mut self, index: usize) {
-        let Some(scope) = self.scopes.get(index) else {
-            return;
-        };
-        let slots: Vec<VarSlot<'ctx>> = scope
-            .vars
-            .values()
-            .copied()
-            .filter(|slot| slot.ty == CgTy::Str)
-            .collect();
-        for slot in slots {
-            let loaded = self
-                .builder
-                .build_load(self.ptr_type(), slot.ptr, "drop")
-                .expect("load string to release");
-            self.call_runtime_void("tess_str_release", &[loaded]);
-        }
-    }
-
-    fn emit_release_all_scopes(&mut self) {
-        for index in (0..self.scopes.len()).rev() {
-            self.emit_release_scope(index);
-        }
-    }
-
-    fn emit_release_scopes_above(&mut self, depth: usize) {
-        for index in (depth..self.scopes.len()).rev() {
-            self.emit_release_scope(index);
-        }
-    }
-
-    fn emit_default_return(&mut self, ret: CgTy) {
-        match ret {
-            CgTy::Unit => {
-                self.builder.build_return(None).expect("default return");
-            }
-            CgTy::Bool => {
-                let value = self.context.bool_type().const_zero();
-                self.builder
-                    .build_return(Some(&value))
-                    .expect("default bool return");
-            }
-            CgTy::Int(ty) => {
-                let value = self.int_type(ty).const_zero();
-                self.builder
-                    .build_return(Some(&value))
-                    .expect("default int return");
-            }
-            CgTy::Str => {
-                let value = self.ptr_type().const_null();
-                self.builder
-                    .build_return(Some(&value))
-                    .expect("default string return");
-            }
-        }
-    }
-
-    fn emit_string_literal(&mut self, text: &str) -> CValue<'ctx> {
-        let global = self
-            .builder
-            .build_global_string_ptr(text, "tess.str")
-            .expect("string literal global");
-        let pointer = global.as_pointer_value();
-        let length = self.context.i64_type().const_int(text.len() as u64, false);
-        let value = self
-            .call_runtime_value("tess_str_new", &[pointer.into(), length.into()])
-            .expect("create string literal");
-        CValue::string(value.into_pointer_value(), true)
-    }
-
-    fn i32_to_bool(&mut self, value: BasicValueEnum<'ctx>) -> IntValue<'ctx> {
-        let zero = self.context.i32_type().const_zero();
-        self.builder
-            .build_int_compare(IntPredicate::NE, value.into_int_value(), zero, "to_bool")
-            .expect("convert i32 to bool")
-    }
-
-    fn call_runtime_value(
-        &mut self,
-        name: &str,
-        args: &[BasicValueEnum<'ctx>],
-    ) -> Option<BasicValueEnum<'ctx>> {
-        let function = *self.runtime.get(name).expect("runtime function declared");
-        let args: Vec<BasicMetadataValueEnum<'ctx>> =
-            args.iter().map(|value| (*value).into()).collect();
-        let call = self
-            .builder
-            .build_call(function, &args, "rt")
-            .expect("runtime call");
-        match call.try_as_basic_value() {
-            ValueKind::Basic(value) => Some(value),
-            ValueKind::Instruction(_) => None,
-        }
-    }
-
-    fn call_runtime_void(&mut self, name: &str, args: &[BasicValueEnum<'ctx>]) {
-        let function = *self.runtime.get(name).expect("runtime function declared");
-        let args: Vec<BasicMetadataValueEnum<'ctx>> =
-            args.iter().map(|value| (*value).into()).collect();
-        self.builder
-            .build_call(function, &args, "")
-            .expect("runtime call");
+            .find_map(|scope| scope.vars.get(name).cloned())
     }
 }
+
+// ---------------------------------------------------------------------------
+// Free helpers
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 enum CheckedOp {
@@ -2062,6 +5213,95 @@ enum CheckedOp {
 enum FormatPart {
     Text(String),
     Hole,
+}
+
+fn generics_of(generics: Option<&crate::ast::Generics>) -> Vec<String> {
+    generics
+        .map(|generics| {
+            generics
+                .params
+                .iter()
+                .map(|param| param.name.name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn method_generics(method: &MethodRef<'_>, _self_ty: &Ty) -> Vec<String> {
+    let mut names = Vec::new();
+    if let TypeExprKind::Path { args, .. } = &method.impl_decl.self_ty.kind {
+        for arg in args {
+            if let Some(name) = bare_type_name(arg) {
+                names.push(name);
+            }
+        }
+    }
+    if let Some(trait_ty) = &method.impl_decl.trait_ty {
+        if let TypeExprKind::Path { args, .. } = &trait_ty.kind {
+            for arg in args {
+                if let Some(name) = bare_type_name(arg) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    for generic in generics_of(method.decl.generics.as_ref()) {
+        names.push(generic);
+    }
+    names
+}
+
+fn bare_type_name(ty: &TypeExpr) -> Option<String> {
+    match &ty.kind {
+        TypeExprKind::Path { path, args } if args.is_empty() => {
+            let name = path.last()?.name.clone();
+            if is_builtin_type(&name) {
+                None
+            } else {
+                Some(name)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "Unit"
+            | "Bool"
+            | "Char"
+            | "String"
+            | "Int"
+            | "Int8"
+            | "Int16"
+            | "Int32"
+            | "Int64"
+            | "UInt8"
+            | "UInt16"
+            | "UInt32"
+            | "UInt64"
+            | "Float32"
+            | "Float64"
+            | "Option"
+            | "Result"
+            | "Self"
+    )
+}
+
+fn self_ty_name(ty: &Ty) -> Option<&str> {
+    match ty {
+        Ty::Struct(name, _) | Ty::Enum(name, _) => Some(name),
+        Ty::Ref { inner, .. } => self_ty_name(inner),
+        _ => None,
+    }
+}
+
+fn type_path_name(ty: &TypeExpr) -> Option<String> {
+    match &ty.kind {
+        TypeExprKind::Path { path, .. } => path.last().map(|ident| ident.name.clone()),
+        _ => None,
+    }
 }
 
 fn parse_format_template(template: &str) -> Vec<FormatPart> {
@@ -2147,8 +5387,21 @@ fn parse_int_literal(raw: &str) -> Option<(i128, Option<IntTy>)> {
     Some((value as i128, suffix))
 }
 
-fn mangle(name: &str) -> String {
-    format!("tess_fn_{name}")
+fn int_bits(ty: IntTy) -> u32 {
+    match ty {
+        IntTy::I8 | IntTy::U8 => 8,
+        IntTy::I16 | IntTy::U16 => 16,
+        IntTy::I32 | IntTy::U32 => 32,
+        IntTy::I64 | IntTy::U64 => 64,
+    }
+}
+
+fn align_up(offset: u64, align: u64) -> u64 {
+    if align <= 1 {
+        offset
+    } else {
+        offset.div_ceil(align) * align
+    }
 }
 
 fn int_bounds(ty: IntTy) -> (i128, i128) {

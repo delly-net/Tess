@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 build = "build.rs"
 default-run = "tessc"
-description = "Tess compiler (M0 frontend, M1 semantic checks, M2 native codegen)"
+description = "Tess compiler (M0 frontend, M1 semantic checks, M2/M3 native codegen)"
 license = "MIT"
 
 [lib]

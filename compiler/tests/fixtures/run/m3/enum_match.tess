@@ -1,0 +1,43 @@
+enum Maybe<T> {
+    Yes(T),
+    No,
+}
+
+enum Wrapper {
+    Wrap(Maybe<Int>),
+    Empty,
+}
+
+fn show(value: Wrapper) -> Unit {
+    match (value) {
+        case Wrap(Yes(n)) => {
+            print(format("inner {}\n", n));
+        }
+        case Wrap(No) => {
+            print("wrapped no\n");
+        }
+        case Empty => {
+            print("empty\n");
+        }
+    }
+    return;
+}
+
+fn classify(flag: Bool) -> String {
+    match (flag) {
+        case true => {
+            return "yes";
+        }
+        case false => {
+            return "no";
+        }
+    }
+}
+
+fn main() -> Unit {
+    show(Wrapper::Wrap(Maybe::Yes(3)));
+    show(Wrapper::Empty);
+    print(classify(true));
+    print("\n");
+    return;
+}

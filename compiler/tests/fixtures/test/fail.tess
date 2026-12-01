@@ -1,0 +1,15 @@
+fn add(a: Int, b: Int) -> Int {
+    return a + b;
+}
+
+test "adds" {
+    assert(add(1, 2) == 3, "add");
+}
+
+test "fails" {
+    assert(add(1, 2) == 4, "bad add");
+}
+
+test "again" {
+    assert(add(2, 2) == 4, "two");
+}

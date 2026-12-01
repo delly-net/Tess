@@ -7,10 +7,18 @@
  * calls.
  */
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* A dynamic array view: { int64_t len; void *data; }. The compiler uses the
+ * same layout for `[T]` and `[T; N]`. */
+typedef struct TessArray {
+    int64_t len;
+    void *data;
+} TessArray;
 
 typedef struct TessStr {
     int64_t rc;
@@ -239,4 +247,230 @@ void tess_panic_div_zero(void) {
 void tess_exit(int32_t code) {
     tess_flush();
     exit(code);
+}
+
+/* -------------------------------------------------------------------------
+ * M3: allocation, standard library and test-runner helpers.
+ * ---------------------------------------------------------------------- */
+
+void *tess_alloc(int64_t size) {
+    if (size <= 0) {
+        size = 1;
+    }
+    void *memory = calloc(1, (size_t)size);
+    if (memory == NULL) {
+        fprintf(stderr, "panic[R1003]: out of memory\n");
+        exit(1);
+    }
+    return memory;
+}
+
+void tess_free(void *pointer) {
+    free(pointer);
+}
+
+TessArray *tess_array_clone(TessArray *source, int64_t elem_size) {
+    if (source == NULL) {
+        return NULL;
+    }
+    TessArray *copy = (TessArray *)malloc(sizeof(TessArray));
+    if (copy == NULL) {
+        fprintf(stderr, "panic[R1003]: out of memory\n");
+        exit(1);
+    }
+    copy->len = source->len;
+    if (source->len <= 0 || source->data == NULL) {
+        copy->data = NULL;
+        return copy;
+    }
+    int64_t bytes = source->len * elem_size;
+    copy->data = malloc((size_t)bytes);
+    if (copy->data == NULL) {
+        fprintf(stderr, "panic[R1003]: out of memory\n");
+        exit(1);
+    }
+    memcpy(copy->data, source->data, (size_t)bytes);
+    return copy;
+}
+
+char *tess_str_data(TessStr *s) {
+    return s == NULL ? NULL : s->data;
+}
+
+int64_t tess_cstr_len(const char *s) {
+    return s == NULL ? 0 : (int64_t)strlen(s);
+}
+
+static int32_t tess_argc = 0;
+static char **tess_argv = NULL;
+
+void tess_set_args(int32_t argc, char **argv) {
+    tess_argc = argc;
+    tess_argv = argv;
+}
+
+TessArray *tess_cli_args(void) {
+    TessArray *array = (TessArray *)malloc(sizeof(TessArray));
+    if (array == NULL) {
+        fprintf(stderr, "panic[R1003]: out of memory\n");
+        exit(1);
+    }
+    array->len = tess_argc;
+    if (tess_argc <= 0) {
+        array->data = NULL;
+        return array;
+    }
+    TessStr **items = (TessStr **)malloc(sizeof(TessStr *) * (size_t)tess_argc);
+    if (items == NULL) {
+        fprintf(stderr, "panic[R1003]: out of memory\n");
+        exit(1);
+    }
+    for (int32_t index = 0; index < tess_argc; index++) {
+        const char *text = tess_argv[index] == NULL ? "" : tess_argv[index];
+        items[index] = tess_str_new(text, (int64_t)strlen(text));
+    }
+    array->data = items;
+    return array;
+}
+
+int64_t tess_test_index(int32_t argc, char **argv) {
+    if (argc < 2 || argv[1] == NULL) {
+        return -1;
+    }
+    return (int64_t)strtoll(argv[1], NULL, 10);
+}
+
+static char tess_error_buffer[512];
+
+const char *tess_last_error(void) {
+    if (tess_error_buffer[0] == '\0') {
+        return "unknown error";
+    }
+    return tess_error_buffer;
+}
+
+static void tess_set_error(const char *what, const char *path) {
+    int code = errno;
+    snprintf(tess_error_buffer, sizeof(tess_error_buffer), "%s `%s` failed: %s", what,
+             path == NULL ? "" : path, strerror(code));
+}
+
+static char *tess_dup_path(const char *data, int64_t len) {
+    char *path = (char *)malloc((size_t)len + 1);
+    if (path == NULL) {
+        return NULL;
+    }
+    if (len > 0 && data != NULL) {
+        memcpy(path, data, (size_t)len);
+    }
+    path[len] = '\0';
+    return path;
+}
+
+char *tess_fs_read_text(const char *path_data, int64_t path_len, int64_t *out_len) {
+    char *path = tess_dup_path(path_data, path_len);
+    if (path == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "out of memory");
+        return NULL;
+    }
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        tess_set_error("open", path);
+        free(path);
+        return NULL;
+    }
+    if (fseek(file, 0, SEEK_END) != 0) {
+        tess_set_error("seek", path);
+        fclose(file);
+        free(path);
+        return NULL;
+    }
+    long size = ftell(file);
+    if (size < 0) {
+        tess_set_error("tell", path);
+        fclose(file);
+        free(path);
+        return NULL;
+    }
+    rewind(file);
+    char *buffer = (char *)malloc((size_t)size + 1);
+    if (buffer == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "out of memory");
+        fclose(file);
+        free(path);
+        return NULL;
+    }
+    size_t read = fread(buffer, 1, (size_t)size, file);
+    fclose(file);
+    free(path);
+    if (read != (size_t)size) {
+        tess_set_error("read", "");
+        free(buffer);
+        return NULL;
+    }
+    buffer[size] = '\0';
+    if (out_len != NULL) {
+        *out_len = (int64_t)size;
+    }
+    return buffer;
+}
+
+int32_t tess_fs_write_text(const char *path_data, int64_t path_len, const char *text_data,
+                           int64_t text_len) {
+    char *path = tess_dup_path(path_data, path_len);
+    if (path == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "out of memory");
+        return -1;
+    }
+    FILE *file = fopen(path, "wb");
+    if (file == NULL) {
+        tess_set_error("open", path);
+        free(path);
+        return -1;
+    }
+    size_t written = text_len > 0 ? fwrite(text_data, 1, (size_t)text_len, file) : 0;
+    int close_result = fclose(file);
+    if (written != (size_t)text_len || close_result != 0) {
+        tess_set_error("write", path);
+        free(path);
+        return -1;
+    }
+    free(path);
+    return 0;
+}
+
+int32_t tess_fs_copy(const char *from_data, int64_t from_len, const char *to_data,
+                     int64_t to_len) {
+    int64_t size = 0;
+    char *buffer = tess_fs_read_text(from_data, from_len, &size);
+    if (buffer == NULL) {
+        return -1;
+    }
+    int32_t result = tess_fs_write_text(to_data, to_len, buffer, size);
+    free(buffer);
+    return result;
+}
+
+int32_t tess_fs_exists(const char *path_data, int64_t path_len) {
+    char *path = tess_dup_path(path_data, path_len);
+    if (path == NULL) {
+        return 0;
+    }
+    FILE *file = fopen(path, "rb");
+    free(path);
+    if (file == NULL) {
+        return 0;
+    }
+    fclose(file);
+    return 1;
+}
+
+void tess_report_error(TessStr *message) {
+    fflush(stdout);
+    fputs("error: ", stderr);
+    if (message != NULL && message->len > 0) {
+        fwrite(message->data, 1, (size_t)message->len, stderr);
+    }
+    fputc('\n', stderr);
+    fflush(stderr);
 }

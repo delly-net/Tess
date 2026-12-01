@@ -1,0 +1,50 @@
+import std::cli;
+import std::fs;
+
+enum Command {
+    Read(String),
+    Write(String, String),
+    Help,
+}
+
+fn parse(args: [String]) -> Result<Command, Error> {
+    if (args.len() < 2) {
+        return ok(Command::Help);
+    }
+    let verb = args[1];
+    if (verb == "read") {
+        if (args.len() != 3) {
+            return err(Error::new("read needs a path"));
+        }
+        return ok(Command::Read(args[2]));
+    }
+    if (verb == "write") {
+        if (args.len() != 4) {
+            return err(Error::new("write needs path and content"));
+        }
+        return ok(Command::Write(args[2], args[3]));
+    }
+    return ok(Command::Help);
+}
+
+fn run(command: Command) -> Result<Unit, Error> {
+    match (command) {
+        case Read(path) => {
+            let text = fs::read_text(path)?;
+            print(text);
+        }
+        case Write(path, content) => {
+            fs::write_text(path, content)?;
+            print("written");
+        }
+        case Help => {
+            eprintln("usage: tool read <path> | tool write <path> <content>");
+        }
+    }
+    return ok(());
+}
+
+fn main() -> Result<Unit, Error> {
+    let command = parse(cli::args())?;
+    return run(command);
+}

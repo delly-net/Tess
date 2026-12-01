@@ -214,7 +214,7 @@ fn build_produces_a_runnable_executable() {
 
 #[test]
 fn unsupported_features_report_e4008() {
-    let source = "struct Point { x: Int }\nfn main() -> Unit { return; }\n";
+    let source = "fn main() -> Unit {\n    let x = 1.5;\n    return;\n}\n";
     let outcome = tessc::check_source(source);
     assert!(
         outcome.diagnostics.is_empty(),
@@ -222,7 +222,7 @@ fn unsupported_features_report_e4008() {
         outcome.diagnostics
     );
     let error = tessc::codegen::generate_llvm(&outcome.program, "unsupported")
-        .expect_err("structs are not supported in M2");
+        .expect_err("floating-point literals are not supported");
     assert!(
         error.iter().any(|diagnostic| diagnostic.code == "E4008"),
         "expected E4008, got {error:?}"

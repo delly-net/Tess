@@ -1,0 +1,9 @@
+fn main() -> Unit {
+    var a: [Int] = [1, 2];
+    var b = a;
+    b.set(0, 9);
+    print(format("{} {}\n", a.get(0).unwrap(), b.get(0).unwrap()));
+    b.push(3);
+    print(format("{} {}\n", a.len(), b.len()));
+    return;
+}

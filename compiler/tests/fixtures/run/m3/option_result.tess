@@ -1,0 +1,17 @@
+fn read(value: Int) -> Result<Int, Error> {
+    if (value < 0) {
+        return err(Error::new("negative"));
+    }
+    return ok(value);
+}
+
+fn double(value: Int) -> Result<Int, Error> {
+    let inner = read(value)?;
+    return ok(inner * 2);
+}
+
+fn main() -> Result<Unit, Error> {
+    let value = double(21)?;
+    print(format("value={}\n", value));
+    return ok(());
+}

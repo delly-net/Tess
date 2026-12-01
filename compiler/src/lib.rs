@@ -1,12 +1,16 @@
-//! Tess compiler: M0 frontend, M1 semantic checks and M2 native code generation.
+//! Tess compiler: M0 frontend, M1 semantic checks, M2/M3 native code generation.
 //!
 //! - M0: lexer, recursive-descent parser, AST and structured diagnostics
 //!   (human readable and JSON Lines).
 //! - M1: name resolution, HM type inference/checking, generics/traits, match
-//!   exhaustiveness and conservative borrow/mutability checks.
+//!   exhaustiveness and conservative borrow/mutability checks. Also exports the
+//!   expression type table consumed by code generation.
 //! - M2: direct LLVM IR generation for the core subset (Int/Bool/String,
 //!   functions, control flow) with an ARC-aware C runtime and `build`/`run`
-//!   commands. See `codegen` and `cli`.
+//!   commands.
+//! - M3: structs, enums, `match`, arrays/`for`, `Option`/`Result`/`?`, generic
+//!   monomorphisation, static trait dispatch, a small standard library and
+//!   `tess test`. See `codegen` and `cli`.
 
 // The LLVM C API is linked dynamically. The official Windows LLVM package
 // ships only `LLVM-C.dll` + `LLVM-C.lib`, so build.rs adds the library search
@@ -127,13 +131,20 @@ pub fn check_source(source: &str) -> CheckOutcome {
 /// Semantic analysis only runs when the source parsed without errors, so that
 /// syntax recover placeholders do not produce misleading type diagnostics.
 pub fn check_source_full(source: &str) -> CheckOutcome {
+    check_source_typed(source).0
+}
+
+/// Like [`check_source_full`], but also returns the expression type table that
+/// M3 code generation consumes.
+pub fn check_source_typed(source: &str) -> (CheckOutcome, check::TypeTable) {
     let mut outcome = check_source(source);
-    if !has_errors(&outcome) {
-        let semantic = check::check_program(&outcome.program);
-        outcome.diagnostics.extend(semantic);
-        sort_diagnostics(&mut outcome.diagnostics);
+    if has_errors(&outcome) {
+        return (outcome, check::TypeTable::default());
     }
-    outcome
+    let (semantic, table) = check::check_program_typed(&outcome.program);
+    outcome.diagnostics.extend(semantic);
+    sort_diagnostics(&mut outcome.diagnostics);
+    (outcome, table)
 }
 
 /// Deterministic diagnostic ordering: by line, then column, then code.

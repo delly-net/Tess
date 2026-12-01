@@ -5,9 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use crate::check::TypeTable;
 use crate::codegen::{self, BuildError};
 use crate::diagnostic::Severity;
-use crate::{check_source, check_source_full};
+use crate::json;
+use crate::{check_source, check_source_typed};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -28,6 +30,7 @@ enum Subcommand {
     Check,
     Build,
     Run,
+    Test,
 }
 
 impl Subcommand {
@@ -36,18 +39,58 @@ impl Subcommand {
             "check" => Subcommand::Check,
             "build" => Subcommand::Build,
             "run" => Subcommand::Run,
+            "test" => Subcommand::Test,
             _ => return None,
         })
     }
+
+    fn name(self) -> &'static str {
+        match self {
+            Subcommand::Check => "check",
+            Subcommand::Build => "build",
+            Subcommand::Run => "run",
+            Subcommand::Test => "test",
+        }
+    }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestFormat {
+    Tap,
+    Json,
+}
+
+impl TestFormat {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "tap" | "text" => Ok(TestFormat::Tap),
+            "json" | "jsonl" => Ok(TestFormat::Json),
+            other => Err(format!("unknown test format `{other}`")),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct Options {
     json: bool,
     syntax_only: bool,
     emit_llvm: bool,
     output: Option<PathBuf>,
     program_args: Vec<String>,
+    test_format: TestFormat,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            json: false,
+            syntax_only: false,
+            emit_llvm: false,
+            output: None,
+            program_args: Vec::new(),
+            test_format: TestFormat::Tap,
+        }
+    }
 }
 
 fn run(args: &[String]) -> Result<u8, String> {
@@ -72,7 +115,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M2)");
+                println!("tessc {VERSION} (M3)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -87,6 +130,16 @@ fn run(args: &[String]) -> Result<u8, String> {
             }
             "--syntax-only" => options.syntax_only = true,
             "--emit-llvm" => options.emit_llvm = true,
+            "--format" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing value for `--format`".to_string())?;
+                options.test_format = TestFormat::parse(value)?;
+            }
+            _ if arg.starts_with("--format=") => {
+                options.test_format = TestFormat::parse(&arg["--format=".len()..])?;
+            }
             "-o" | "--output" => {
                 index += 1;
                 let value = args
@@ -119,8 +172,8 @@ fn run(args: &[String]) -> Result<u8, String> {
     let command = command.unwrap_or(Subcommand::Check);
     if paths.is_empty() {
         return Err(format!(
-            "missing input file or directory (usage: tessc {command_name} <path>...)",
-            command_name = command_name(command)
+            "missing input file or directory (usage: tessc {} <path>...)",
+            command.name()
         ));
     }
 
@@ -128,14 +181,7 @@ fn run(args: &[String]) -> Result<u8, String> {
         Subcommand::Check => run_check(&paths, &options),
         Subcommand::Build => run_build(&paths, &options),
         Subcommand::Run => run_run(&paths, &options),
-    }
-}
-
-fn command_name(command: Subcommand) -> &'static str {
-    match command {
-        Subcommand::Check => "check",
-        Subcommand::Build => "build",
-        Subcommand::Run => "run",
+        Subcommand::Test => run_test(&paths, &options),
     }
 }
 
@@ -160,7 +206,7 @@ fn run_check(paths: &[String], options: &Options) -> Result<u8, String> {
         let outcome = if options.syntax_only {
             check_source(&source)
         } else {
-            check_source_full(&source)
+            check_source_typed(&source).0
         };
         error_count += print_diagnostics(&outcome.diagnostics, &display, &source, options.json);
     }
@@ -178,7 +224,7 @@ fn run_check(paths: &[String], options: &Options) -> Result<u8, String> {
 
 fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
     let source_path = single_source(paths)?;
-    let Some(program) = parse_and_check(&source_path, options)? else {
+    let Some((program, table)) = parse_and_check(&source_path, options)? else {
         return Ok(1);
     };
 
@@ -187,7 +233,13 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
         .clone()
         .unwrap_or_else(|| default_output(&source_path));
 
-    match codegen::build_executable(&program, &source_path, &output, options.emit_llvm) {
+    match codegen::build_executable_typed(
+        &program,
+        &table,
+        &source_path,
+        &output,
+        options.emit_llvm,
+    ) {
         Ok(output) => {
             println!("built {}", output.display());
             Ok(0)
@@ -204,7 +256,7 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
 
 fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
     let source_path = single_source(paths)?;
-    let Some(program) = parse_and_check(&source_path, options)? else {
+    let Some((program, table)) = parse_and_check(&source_path, options)? else {
         return Ok(1);
     };
 
@@ -221,8 +273,13 @@ fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
         "program"
     });
 
-    let build_result =
-        codegen::build_executable(&program, &source_path, &executable, options.emit_llvm);
+    let build_result = codegen::build_executable_typed(
+        &program,
+        &table,
+        &source_path,
+        &executable,
+        options.emit_llvm,
+    );
     if let Err(error) = build_result {
         let _ = fs::remove_dir_all(&temp_dir);
         return match error {
@@ -249,19 +306,182 @@ fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
         .unwrap_or(1))
 }
 
-fn parse_and_check(path: &Path, options: &Options) -> Result<Option<crate::ast::Program>, String> {
+struct TestSuite {
+    file: PathBuf,
+    program: crate::ast::Program,
+    table: TypeTable,
+    names: Vec<String>,
+}
+
+fn run_test(paths: &[String], options: &Options) -> Result<u8, String> {
+    let files = collect_tess_files(paths)?;
+    if files.is_empty() {
+        return Err("no `.tess` files found".to_string());
+    }
+
+    let mut suites: Vec<TestSuite> = Vec::new();
+    let mut reported_failures = 0usize;
+    let mut total_tests = 0usize;
+
+    for file in &files {
+        let display = file.to_string_lossy().to_string();
+        let source =
+            fs::read_to_string(file).map_err(|err| format!("cannot read {display}: {err}"))?;
+        let (outcome, table) = check_source_typed(&source);
+        let errors = print_diagnostics(&outcome.diagnostics, &display, &source, options.json);
+        if errors > 0 {
+            reported_failures += 1;
+            if matches!(options.test_format, TestFormat::Tap) {
+                total_tests += 1;
+                suites.push(TestSuite {
+                    file: file.clone(),
+                    program: outcome.program,
+                    table: TypeTable::default(),
+                    names: vec![format!("{display}: compile error")],
+                });
+            }
+            continue;
+        }
+        let names: Vec<String> = outcome
+            .program
+            .decls
+            .iter()
+            .filter_map(|decl| match decl {
+                crate::ast::Decl::Test(test) => Some(test.description.clone()),
+                _ => None,
+            })
+            .collect();
+        total_tests += names.len();
+        if !names.is_empty() {
+            suites.push(TestSuite {
+                file: file.clone(),
+                program: outcome.program,
+                table,
+                names,
+            });
+        }
+    }
+
+    if matches!(options.test_format, TestFormat::Tap) {
+        println!("TAP version 13");
+        println!("1..{total_tests}");
+    }
+
+    let mut index = 0usize;
+    let mut failed = reported_failures;
+    for suite in &suites {
+        if suite.table.is_empty() {
+            for name in &suite.names {
+                index += 1;
+                emit_test_line(options.test_format, &suite.file, index, name, false, 1);
+            }
+            continue;
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let temp_dir = env::temp_dir().join(format!("tess-test-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&temp_dir)
+            .map_err(|err| format!("cannot create {}: {err}", temp_dir.display()))?;
+        let executable = temp_dir.join(if cfg!(windows) { "tests.exe" } else { "tests" });
+        let build = codegen::build_test_executable(
+            &suite.program,
+            &suite.table,
+            &suite.file,
+            &executable,
+            options.emit_llvm,
+        );
+        if let Err(error) = build {
+            let _ = fs::remove_dir_all(&temp_dir);
+            match error {
+                BuildError::Diagnostics(diagnostics) => {
+                    let source = fs::read_to_string(&suite.file).unwrap_or_default();
+                    let display = suite.file.to_string_lossy().to_string();
+                    print_diagnostics(&diagnostics, &display, &source, options.json);
+                }
+                BuildError::Message(message) => return Err(message),
+            }
+            for name in &suite.names {
+                index += 1;
+                failed += 1;
+                emit_test_line(options.test_format, &suite.file, index, name, false, 1);
+            }
+            continue;
+        }
+
+        for (case, name) in suite.names.iter().enumerate() {
+            let output = Command::new(&executable)
+                .arg(case.to_string())
+                .output()
+                .map_err(|err| format!("cannot run {}: {err}", executable.display()))?;
+            let passed = output.status.success();
+            index += 1;
+            if !passed {
+                failed += 1;
+            }
+            emit_test_line(
+                options.test_format,
+                &suite.file,
+                index,
+                name,
+                passed,
+                output.status.code().unwrap_or(1),
+            );
+            if !passed && matches!(options.test_format, TestFormat::Tap) {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                for line in stderr.lines() {
+                    println!("  # {line}");
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    Ok(if failed == 0 { 0 } else { 1 })
+}
+
+fn emit_test_line(
+    format: TestFormat,
+    file: &Path,
+    index: usize,
+    name: &str,
+    passed: bool,
+    code: i32,
+) {
+    match format {
+        TestFormat::Tap => {
+            let status = if passed { "ok" } else { "not ok" };
+            println!("{status} {index} - {name}");
+        }
+        TestFormat::Json => {
+            println!(
+                "{{\"file\":{},\"index\":{index},\"name\":{},\"status\":{},\"exit\":{code}}}",
+                json::quoted(&file.to_string_lossy()),
+                json::quoted(name),
+                json::quoted(if passed { "ok" } else { "failed" }),
+            );
+        }
+    }
+}
+
+fn parse_and_check(
+    path: &Path,
+    options: &Options,
+) -> Result<Option<(crate::ast::Program, TypeTable)>, String> {
     let display = path.to_string_lossy().to_string();
     let source = fs::read_to_string(path).map_err(|err| format!("cannot read {display}: {err}"))?;
-    let outcome = if options.syntax_only {
-        check_source(&source)
+    let (outcome, table) = if options.syntax_only {
+        (check_source(&source), TypeTable::default())
     } else {
-        check_source_full(&source)
+        check_source_typed(&source)
     };
     let errors = print_diagnostics(&outcome.diagnostics, &display, &source, options.json);
     if errors > 0 {
         return Ok(None);
     }
-    Ok(Some(outcome.program))
+    Ok(Some((outcome.program, table)))
 }
 
 fn single_source(paths: &[String]) -> Result<PathBuf, String> {
@@ -351,12 +571,13 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M2: native code generation)\n\
+        "tessc {VERSION} — Tess compiler (M3: complete language)\n\
          \n\
          Usage:\n\
          \x20 tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...\n\
          \x20 tessc build [-o <output>] [--emit-llvm] [--diagnostics=json|human] <file.tess>\n\
          \x20 tessc run [--diagnostics=json|human] <file.tess> [-- <program args>...]\n\
+         \x20 tessc test [--format=tap|json] [--emit-llvm] <file-or-directory>...\n\
          \n\
          Options:\n\
          \x20 -h, --help              Print this help\n\
@@ -365,6 +586,7 @@ fn print_help() {
          \x20 --diagnostics=human     Emit human-readable diagnostics (default)\n\
          \x20 --syntax-only           Only lex and parse (skip M1 semantic checks)\n\
          \x20 -o, --output <path>     Output executable path for `build`\n\
-         \x20 --emit-llvm             Also write the generated LLVM IR (`.ll`)\n"
+         \x20 --emit-llvm             Also write the generated LLVM IR (`.ll`)\n\
+         \x20 --format=tap|json       Test report format (default tap)\n"
     );
 }

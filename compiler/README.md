@@ -1,6 +1,6 @@
-# tessc — Tess 编译器（M0 前端 + M1 语义检查 + M2 原生代码生成）
+# tessc — Tess 编译器（M0 前端 + M1 语义检查 + M2 原生代码生成 + M3 完整语言）
 
-Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/grammar/Tess基础语法规范.md)）的 Rust 参考实现。当前完成 **M0 前端骨架**、**M1 语义检查** 与 **M2 原生代码生成（核心子集）**：
+Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/grammar/Tess基础语法规范.md)）的 Rust 参考实现。当前完成 **M0 前端骨架**、**M1 语义检查**、**M2 原生代码生成** 与 **M3 完整语言（含最小标准库与 `tess test`）**：
 
 - 词法分析：完整覆盖规范 §3（嵌套块注释、文档注释、进制/下划线/后缀数字、原始字符串、转义、Unicode 字符）。
 - 语法分析：递归下降 + 优先级爬升，覆盖规范 §4 的全部 EBNF。
@@ -16,6 +16,15 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
   - 内置：`print`/`eprint`/`eprintln`/`format`/`panic`/`assert`；String 方法 `len`/`contains`/`starts_with`/`ends_with`/`trim`/`to_upper`/`to_lower`/`to_string`。
   - 运行时：`String` 采用 ARC 引用计数 + 值语义；编译器在作用域退出、重赋值、`return`/`break`/`continue` 处插入 retain/release。
   - `tessc build` 产出原生可执行文件，`tessc run` 构建后运行并透传退出码；`tess` 为同一实现的别名。
+- **M3 完整语言**：复用 M1 的表达式类型表（`check::TypeTable`）驱动代码生成，不再重复推导。
+  - struct / enum / `match`（字面量、通配、`none`、变体与嵌套绑定、`default`）。
+  - 定长与动态数组 `[T]`/`[T; N]`、数组字面量、索引、`for ... in` 与 `for (i in a..b)`；数组方法 `len`/`is_empty`/`get`/`push`/`set`/`pop`。
+  - `Option` / `Result` 构造、`?` 错误传播、`unwrap`/`is_some`/`is_none`/`is_ok`/`is_err`/`unwrap_err`。
+  - 泛型单态化：泛型函数、泛型结构体/枚举、impl 方法按调用点具体类型懒生成；trait 方法按接收者类型静态派发。
+  - 结构体方法（`self` / `&Self` / `&var Self`）、字段访问与赋值、关联函数 `Type::func`、`Error::new`。
+  - 最小标准库运行时：`std::cli::{args,exit}`、`std::fs::{read_text,write_text,copy,exists}`、`Error`。
+  - `fn main() -> Result<Unit, Error>`：`err` 时打印 `error: <message>` 并以 1 退出。
+  - `tess test`：每个 `test` 块编译为独立函数，子进程隔离 panic；默认 TAP，`--format=json` 输出 JSON Lines。
 - 零第三方依赖的约束在 M2 被放宽：引入 `inkwell 0.11` / `llvm-sys 231`（LLVM 23.1）。
 
 ## 环境要求
@@ -45,6 +54,14 @@ cargo run -- run tests/fixtures/run/ok/hello.tess
 cargo run -- build -o hello.exe --emit-llvm tests/fixtures/run/ok/hello.tess
 ./hello.exe
 
+# M3：结构体/枚举/泛型/标准库
+cargo run -- run tests/fixtures/run/m3/struct_impl.tess
+cargo run -- run tests/fixtures/run/m3/std_args.tess -- Alice
+
+# M3：测试运行（默认 TAP，`--format=json` 输出 JSON Lines）
+cargo run -- test tests/fixtures/test/ok.tess
+cargo run -- test --format=json tests/fixtures/test/fail.tess
+
 # 也可使用 tess 别名
 cargo run --bin tess -- run tests/fixtures/run/ok/arith.tess
 ```
@@ -54,6 +71,7 @@ cargo run --bin tess -- run tests/fixtures/run/ok/arith.tess
 - `check`：`0` 无错误；`1` 存在编译错误；`2` 参数/IO 错误。
 - `build`：`0` 成功；`1` 编译错误；`2` 参数/IO/工具链错误。
 - `run`：编译成功后透传程序退出码；`panic` 以 `1` 退出。
+- `test`：全部测试通过 `0`；存在失败或编译错误 `1`；参数/IO/工具链错误 `2`。
 
 ## 目录结构
 
@@ -62,33 +80,36 @@ compiler/
 ├── Cargo.toml
 ├── build.rs            # 链接 LLVM-C，并复制 LLVM-C.dll 到构建产物目录
 ├── src/
-│   ├── lib.rs          # check_source / check_source_full、LLVM 目标初始化包装
+│   ├── lib.rs          # check_source / check_source_typed / check_source_full
 │   ├── main.rs         # tessc 二进制入口
 │   ├── bin/tess.rs     # tess 别名入口
-│   ├── cli.rs          # check / build / run 子命令
+│   ├── cli.rs          # check / build / run / test 子命令
 │   ├── span.rs         # Pos / Span（offset + 1-based 行列）
 │   ├── token.rs        # TokenKind、33 个关键字、Token
 │   ├── lexer.rs        # 词法分析（E1xxx）
 │   ├── ast.rs          # AST 定义
 │   ├── parser.rs       # 递归下降解析（E2xxx）
 │   ├── ty.rs           # 语义类型 Ty、整数/浮点种类、类型显示
-│   ├── check.rs        # M1：环境收集、名称解析、HM 推导、泛型/trait、穷尽性、借用
-│   ├── codegen.rs      # M2：轻量类型推导 + LLVM IR 生成 + clang 链接
-│   ├── runtime.c       # M2 运行时：ARC String、输出、panic
+│   ├── check.rs        # M1：环境收集、名称解析、HM 推导、泛型/trait、穷尽性、借用、TypeTable
+│   ├── codegen.rs      # M2/M3：类型表驱动 + LLVM IR 生成 + 单态化 + clang 链接
+│   ├── runtime.c       # M2/M3 运行时：ARC String、输出、panic、数组/标准库/测试辅助
 │   ├── diagnostic.rs   # 诊断结构与人类/JSON 渲染
 │   └── json.rs         # 手写 JSON 转义
 └── tests/
     ├── frontend.rs     # M0/M1 集成测试 + CLI 测试
     ├── codegen.rs      # M2 端到端测试（无 clang 时跳过）
+    ├── m3.rs           # M3 端到端测试（聚合/泛型/标准库/tess test）
     └── fixtures/
         ├── ok/         # 纯语法正例（--syntax-only）
         ├── err/        # 词法/语法负例（断言错误码）
         ├── types/
         │   ├── ok/     # 语义正例：规范 §9.1–9.6 + 结构体/枚举/泛型/推导
         │   └── err/    # 语义负例：E3001/E3003/E4001/E4003/E4007/E5001/E5002/E5003/E6001
-        └── run/
-            ├── ok/     # M2 可编译运行正例（hello/arith/control/string/bool/cast）
-            └── err/    # M2 运行期负例（panic/overflow/divzero/cast_overflow）
+        ├── run/
+        │   ├── ok/     # M2 可编译运行正例（hello/arith/control/string/bool/cast）
+        │   ├── err/    # M2 运行期负例（panic/overflow/divzero/cast_overflow）
+        │   └── m3/     # M3 正例（struct/enum/match/数组/泛型/标准库/§9.4 命令）
+        └── test/       # tess test 用例（通过/失败隔离）
 ```
 
 ## 诊断
@@ -107,14 +128,18 @@ JSON Lines 字段与规范 §7.3 一致：`code`、`severity`、`message`、`spa
 
 > 说明：单文件即单模块，因此同一文件内私有成员的访问不会触发 E3002；跨模块可见性检查依赖后续的多文件模块解析。
 
-## M2 支持范围与限制
+## M3 支持范围与限制
 
-- 代码生成只覆盖核心子集；structs、enums、`match`、arrays、`for`、泛型、trait/impl、`Option`/`Result`/`?`、裸指针与借用代码生成会以 `E4008` 拒绝（按 README 里程碑留待 M3）。
-- 整数溢出、除零与 `as` 收窄越界通过运行时 `panic[R1001]/panic[R1003]` 报告，退出码 1。
-- `format` 目前要求字面量模板；`{}` 占位符数量必须与参数一致。
-- String 的 COW 目前仅体现为值语义的 retain/release；真正的写入时复制优化留待 M5。
+- 复合值（struct/enum/Option/Result/数组）以堆对象 + 指针表示；绑定、按值传参、按值返回与字段读取通过浅拷贝保证值语义；`&`/`&var` 以指针传递，`&var Self` 方法原地修改调用方对象。
+- **内存回收**：String 继续使用 ARC；复合对象在 M3 不做递归释放（进程内不回收其内部 String 载荷），完整的嵌套 ARC 清理、写入时复制（COW）与逃逸分析留待 M5。不会产生悬垂或双重释放。
+- 泛型单态化按调用点具体类型懒生成；`impl<T>` 的泛型参数由接收者类型实参绑定（泛型 impl 语法受 M1 支持范围限制）。
+- M1 的类型推导限制同样作用于 M3：无法从上下文推断类型实参的裸泛型变体（如 `Maybe::No` 无载荷且无注释）会报 E4003/E4001，需显式标注或构造带载荷的值。
+- `format` 目前要求字面量模板；`{}` 占位符数量必须与参数一致，参数支持 String/Int/Bool。
+- 标准库仅实现 `std::cli::{args,exit}`、`std::fs::{read_text,write_text,copy,exists}`、`Error::new`；其余模块以 `E4008` 拒绝，留待 M4。
+- 浮点数、字符字面量、lambda、`unsafe` 块代码生成仍以 `E4008` 拒绝。
+- 整数溢出、除零、`as` 收窄越界与数组越界通过运行时 `panic[R1001]/panic[R1003]` 报告，退出码 1。
 - Windows 下 stdout 为文本模式，`\n` 可能输出为 `\r\n`。
-- `main` 仅支持 `fn main() -> Unit`；`Result` 入口留待 M3。
+- `main` 支持 `fn main() -> Unit` 与 `fn main() -> Result<Unit, Error>`。
 
 ## 测试
 
@@ -126,13 +151,13 @@ cargo test
 - `err/` 下负例断言稳定的词法/语法错误码。
 - `types/ok/` 下全部 fixture 必须零诊断通过 `check_source_full`（含 §9.1–9.6）。
 - `types/err/` 下负例断言稳定的语义错误码。
-- `run/ok/` 与 `run/err/` 在检测到 `clang` 时执行端到端构建/运行断言；未安装 `clang` 时显式跳过。
+- `run/ok/`、`run/err/` 与 `run/m3/` 在检测到 `clang` 时执行端到端构建/运行断言；未安装 `clang` 时显式跳过。
+- `test/` 用例校验 `tess test` 的 TAP/JSON 输出、失败隔离与退出码。
 - CLI 集成测试校验退出码、JSON Lines 输出与 `--syntax-only`。
 
 ## 后续里程碑
 
 | 阶段 | 范围 |
 | --- | --- |
-| M3 | struct/enum/match/单态化、`Option`/`Result`/`?` 代码生成、`tess test` |
-| M4 | DWARF、panic 结构化报告、DAP、`tess fmt`/`doc` |
-| M5 | 优化与自举、COW/逃逸分析 |
+| M4 | DWARF、panic 结构化报告、DAP、`tess fmt`/`doc`、标准库补全 |
+| M5 | 优化与自举、嵌套 ARC 清理、COW/逃逸分析 |
