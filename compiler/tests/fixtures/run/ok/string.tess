@@ -1,0 +1,13 @@
+fn greet(name: String) -> String {
+    return format("Hello, {}!", name);
+}
+
+fn main() -> Unit {
+    let a = "Tess";
+    let b = greet(a);
+    print(b);
+    print(format("\nlen={}\n", a.len()));
+    let c = a.to_upper();
+    print(format("upper={}\n", c));
+    return;
+}

@@ -1,13 +1,95 @@
-//! Tess compiler frontend (M0).
+//! Tess compiler: M0 frontend, M1 semantic checks and M2 native code generation.
 //!
-//! M0 covers the lexical and syntactic layers described by
-//! `design/grammar/基础语法.md`: a lexer, a recursive-descent parser that
-//! produces an AST, and structured diagnostics (human readable and JSON
-//! Lines). Name resolution, type checking, borrow checking and code
-//! generation belong to later milestones (M1+).
+//! - M0: lexer, recursive-descent parser, AST and structured diagnostics
+//!   (human readable and JSON Lines).
+//! - M1: name resolution, HM type inference/checking, generics/traits, match
+//!   exhaustiveness and conservative borrow/mutability checks.
+//! - M2: direct LLVM IR generation for the core subset (Int/Bool/String,
+//!   functions, control flow) with an ARC-aware C runtime and `build`/`run`
+//!   commands. See `codegen` and `cli`.
+
+// The LLVM C API is linked dynamically. The official Windows LLVM package
+// ships only `LLVM-C.dll` + `LLVM-C.lib`, so build.rs adds the library search
+// path and this attribute propagates the link requirement to every binary that
+// depends on this crate.
+#[cfg(windows)]
+#[link(name = "LLVM-C")]
+extern "C" {}
+
+/// Target initialisation wrappers that `llvm-sys` normally compiles from
+/// `wrappers/target.c`. The official LLVM Windows installer ships neither the
+/// C headers nor static libraries, so this crate supplies the wrappers itself
+/// for the x86 target it supports (M2 targets x86_64).
+#[cfg(windows)]
+#[allow(dead_code)]
+mod llvm_target_wrappers {
+    use llvm_sys::prelude::LLVMBool;
+    use llvm_sys::target::{
+        LLVMInitializeX86AsmParser, LLVMInitializeX86AsmPrinter, LLVMInitializeX86Disassembler,
+        LLVMInitializeX86Target, LLVMInitializeX86TargetInfo, LLVMInitializeX86TargetMC,
+    };
+
+    #[no_mangle]
+    pub unsafe extern "C" fn LLVM_InitializeAllTargetInfos() {
+        LLVMInitializeX86TargetInfo();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn LLVM_InitializeAllTargets() {
+        LLVMInitializeX86Target();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn LLVM_InitializeAllTargetMCs() {
+        LLVMInitializeX86TargetMC();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn LLVM_InitializeAllAsmPrinters() {
+        LLVMInitializeX86AsmPrinter();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn LLVM_InitializeAllAsmParsers() {
+        LLVMInitializeX86AsmParser();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn LLVM_InitializeAllDisassemblers() {
+        LLVMInitializeX86Disassembler();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn LLVM_InitializeNativeTarget() -> LLVMBool {
+        LLVMInitializeX86TargetInfo();
+        LLVMInitializeX86Target();
+        LLVMInitializeX86TargetMC();
+        0
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn LLVM_InitializeNativeAsmParser() -> LLVMBool {
+        LLVMInitializeX86AsmParser();
+        0
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn LLVM_InitializeNativeAsmPrinter() -> LLVMBool {
+        LLVMInitializeX86AsmPrinter();
+        0
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn LLVM_InitializeNativeDisassembler() -> LLVMBool {
+        LLVMInitializeX86Disassembler();
+        0
+    }
+}
 
 pub mod ast;
 pub mod check;
+pub mod cli;
+pub mod codegen;
 pub mod diagnostic;
 pub mod json;
 pub mod lexer;

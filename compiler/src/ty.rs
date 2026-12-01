@@ -36,6 +36,21 @@ impl IntTy {
         matches!(self, IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64)
     }
 
+    /// Maps a surface type name (`Int8`, `UInt64`, …) to an integer type.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "Int8" => IntTy::I8,
+            "Int16" => IntTy::I16,
+            "Int32" => IntTy::I32,
+            "Int64" => IntTy::I64,
+            "UInt8" => IntTy::U8,
+            "UInt16" => IntTy::U16,
+            "UInt32" => IntTy::U32,
+            "UInt64" => IntTy::U64,
+            _ => return None,
+        })
+    }
+
     /// Maps a literal suffix (`u8`, `i64`, …) to an integer type.
     pub fn from_suffix(suffix: &str) -> Option<Self> {
         Some(match suffix {

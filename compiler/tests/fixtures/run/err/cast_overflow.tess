@@ -1,0 +1,6 @@
+fn main() -> Unit {
+    let x = 300;
+    let y = x as UInt8;
+    print(format("{}", y));
+    return;
+}

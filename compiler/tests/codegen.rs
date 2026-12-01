@@ -1,0 +1,230 @@
+//! Integration tests for M2 native code generation.
+//!
+//! Tests that need a linker/program compiler are skipped (not failed) when
+//! `clang` cannot be found; the compiler itself may still be built against the
+//! LLVM C API in that case only if LLVM is installed.
+
+#[cfg(windows)]
+#[link(name = "LLVM-C")]
+extern "C" {}
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn fixture(relative: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(relative)
+}
+
+fn normalize(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+fn clang_available() -> bool {
+    tessc::codegen::find_clang().is_some()
+}
+
+fn run_fixture(relative: &str) -> (i32, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
+        .arg("run")
+        .arg(fixture(relative))
+        .output()
+        .expect("run tessc");
+    (
+        output.status.code().unwrap_or(-1),
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        normalize(&String::from_utf8_lossy(&output.stderr)),
+    )
+}
+
+#[test]
+fn hello_world_runs() {
+    if !clang_available() {
+        eprintln!("skipping: clang not found");
+        return;
+    }
+    let (code, stdout, stderr) = run_fixture("run/ok/hello.tess");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout, "Hello, Tess!");
+}
+
+#[test]
+fn arithmetic_and_functions_run() {
+    if !clang_available() {
+        eprintln!("skipping: clang not found");
+        return;
+    }
+    let (code, stdout, stderr) = run_fixture("run/ok/arith.tess");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout, "x=14\nfib=55\nq=3 r=2\n");
+}
+
+#[test]
+fn control_flow_runs() {
+    if !clang_available() {
+        eprintln!("skipping: clang not found");
+        return;
+    }
+    let (code, stdout, stderr) = run_fixture("run/ok/control.tess");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout, "sum=12\nbig\n");
+}
+
+#[test]
+fn strings_and_arc_runtime_run() {
+    if !clang_available() {
+        eprintln!("skipping: clang not found");
+        return;
+    }
+    let (code, stdout, stderr) = run_fixture("run/ok/string.tess");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout, "Hello, Tess!\nlen=4\nupper=TESS\n");
+}
+
+#[test]
+fn booleans_and_short_circuit_run() {
+    if !clang_available() {
+        eprintln!("skipping: clang not found");
+        return;
+    }
+    let (code, stdout, stderr) = run_fixture("run/ok/bool.tess");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout, "ok\nyes\nsame\n");
+}
+
+#[test]
+fn casts_and_literal_bounds_run() {
+    if !clang_available() {
+        eprintln!("skipping: clang not found");
+        return;
+    }
+    let (code, stdout, stderr) = run_fixture("run/ok/cast.tess");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(
+        stdout,
+        "y=200\nz=200\nk=-5\ns=255\nmin=-9223372036854775808\n"
+    );
+}
+
+#[test]
+fn overflow_reports_r1001() {
+    if !clang_available() {
+        eprintln!("skipping: clang not found");
+        return;
+    }
+    let (code, _stdout, stderr) = run_fixture("run/err/overflow.tess");
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert!(
+        stderr.contains("panic[R1001]"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn division_by_zero_reports_r1003() {
+    if !clang_available() {
+        eprintln!("skipping: clang not found");
+        return;
+    }
+    let (code, _stdout, stderr) = run_fixture("run/err/divzero.tess");
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert!(
+        stderr.contains("panic[R1003]") && stderr.contains("division by zero"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn narrowing_cast_overflow_reports_r1001() {
+    if !clang_available() {
+        eprintln!("skipping: clang not found");
+        return;
+    }
+    let (code, _stdout, stderr) = run_fixture("run/err/cast_overflow.tess");
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert!(
+        stderr.contains("panic[R1001]"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn panic_reports_runtime_error_and_nonzero_exit() {
+    if !clang_available() {
+        eprintln!("skipping: clang not found");
+        return;
+    }
+    let (code, stdout, stderr) = run_fixture("run/err/panic.tess");
+    assert_eq!(code, 1, "stdout: {stdout}, stderr: {stderr}");
+    assert!(
+        stderr.contains("panic[R1003]") && stderr.contains("boom"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn build_produces_a_runnable_executable() {
+    if !clang_available() {
+        eprintln!("skipping: clang not found");
+        return;
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("tess-codegen-test-{stamp}"));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let output = dir.join(if cfg!(windows) { "hello.exe" } else { "hello" });
+
+    let build = Command::new(env!("CARGO_BIN_EXE_tessc"))
+        .arg("build")
+        .arg("--emit-llvm")
+        .arg("-o")
+        .arg(&output)
+        .arg(fixture("run/ok/hello.tess"))
+        .output()
+        .expect("run tessc build");
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(output.is_file(), "executable not produced");
+    assert!(
+        output.with_extension("ll").is_file(),
+        "LLVM IR not produced by --emit-llvm"
+    );
+
+    let run = Command::new(&output)
+        .output()
+        .expect("run built executable");
+    assert!(run.status.success());
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&run.stdout)),
+        "Hello, Tess!"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unsupported_features_report_e4008() {
+    let source = "struct Point { x: Int }\nfn main() -> Unit { return; }\n";
+    let outcome = tessc::check_source(source);
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "fixture should parse: {:?}",
+        outcome.diagnostics
+    );
+    let error = tessc::codegen::generate_llvm(&outcome.program, "unsupported")
+        .expect_err("structs are not supported in M2");
+    assert!(
+        error.iter().any(|diagnostic| diagnostic.code == "E4008"),
+        "expected E4008, got {error:?}"
+    );
+}

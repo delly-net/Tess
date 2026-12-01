@@ -2,7 +2,9 @@
 name = "tessc"
 version = "0.1.0"
 edition = "2021"
-description = "Tess compiler frontend (M0: lexer, parser, AST, structured diagnostics)"
+build = "build.rs"
+default-run = "tessc"
+description = "Tess compiler (M0 frontend, M1 semantic checks, M2 native codegen)"
 license = "MIT"
 
 [lib]
@@ -12,6 +14,17 @@ path = "src/lib.rs"
 [[bin]]
 name = "tessc"
 path = "src/main.rs"
+
+[[bin]]
+name = "tess"
+path = "src/bin/tess.rs"
+
+[dependencies]
+# LLVM 23.1 via inkwell. The official Windows LLVM installer ships only
+# `LLVM-C.dll` + import library (no static libs, no llvm-config), so we use the
+# `no-llvm-linking` path and link `LLVM-C.lib` ourselves in build.rs.
+inkwell = { version = "0.11", default-features = false, features = ["llvm23-1-no-llvm-linking", "target-x86"] }
+llvm-sys = { version = "231.0.3", features = ["no-llvm-linking", "disable-alltargets-init"] }
 
 [profile.release]
 opt-level = 3

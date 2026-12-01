@@ -1,5 +1,9 @@
 //! Integration tests for the M0 frontend and the `tessc` CLI.
 
+#[cfg(windows)]
+#[link(name = "LLVM-C")]
+extern "C" {}
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

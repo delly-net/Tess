@@ -1,0 +1,21 @@
+fn add(a: Int, b: Int) -> Int {
+    return a + b;
+}
+
+fn fib(n: Int) -> Int {
+    if (n < 2) {
+        return n;
+    }
+    return add(fib(n - 1), fib(n - 2));
+}
+
+fn main() -> Unit {
+    let x = 2 + 3 * 4;
+    print(format("x={}\n", x));
+    let f = fib(10);
+    print(format("fib={}\n", f));
+    let q = 17 / 5;
+    let r = 17 % 5;
+    print(format("q={} r={}\n", q, r));
+    return;
+}

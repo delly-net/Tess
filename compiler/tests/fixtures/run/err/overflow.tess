@@ -1,0 +1,6 @@
+fn main() -> Unit {
+    let x: Int8 = 127;
+    let y = x + 1;
+    print(format("{}", y));
+    return;
+}

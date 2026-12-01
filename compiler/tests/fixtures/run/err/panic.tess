@@ -1,0 +1,4 @@
+fn main() -> Unit {
+    panic("boom");
+    return;
+}

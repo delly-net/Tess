@@ -1,0 +1,18 @@
+fn main() -> Unit {
+    let a = true;
+    let b = false;
+    if (!a || b) {
+        print("bad\n");
+    } else {
+        print("ok\n");
+    }
+    let x = 1;
+    let y = x > 0 && a;
+    if (y) {
+        print("yes\n");
+    }
+    if ("abc" == "abc") {
+        print("same\n");
+    }
+    return;
+}
