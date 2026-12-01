@@ -1,4 +1,5 @@
-//! Tess compiler: M0 frontend, M1 semantic checks, M2/M3 native code generation.
+//! Tess compiler: M0 frontend, M1 semantic checks, M2/M3 native code generation,
+//! M4 toolchain (DWARF, structured panics, DAP, `fmt`, `doc`).
 //!
 //! - M0: lexer, recursive-descent parser, AST and structured diagnostics
 //!   (human readable and JSON Lines).
@@ -11,6 +12,9 @@
 //! - M3: structs, enums, `match`, arrays/`for`, `Option`/`Result`/`?`, generic
 //!   monomorphisation, static trait dispatch, a small standard library and
 //!   `tess test`. See `codegen` and `cli`.
+//! - M4: DWARF line tables, structured runtime panic reports, a `lldb-dap`
+//!   proxy (`dap`), canonical formatting (`fmt`), documentation generation
+//!   (`doc`) and the CLI-oriented standard library subset.
 
 // The LLVM C API is linked dynamically. The official Windows LLVM package
 // ships only `LLVM-C.dll` + `LLVM-C.lib`, so build.rs adds the library search
@@ -94,7 +98,10 @@ pub mod ast;
 pub mod check;
 pub mod cli;
 pub mod codegen;
+pub mod dap;
 pub mod diagnostic;
+pub mod doc;
+pub mod fmt;
 pub mod json;
 pub mod lexer;
 pub mod parser;

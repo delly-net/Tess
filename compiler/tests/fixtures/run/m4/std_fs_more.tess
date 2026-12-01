@@ -1,0 +1,18 @@
+import std::cli;
+import std::fs;
+
+fn main() -> Result<Unit, Error> {
+    let args = cli::args();
+    if (args.len() < 2) {
+        return err(Error::new("expected a directory"));
+    }
+    let dir = args[1];
+    let path = format("{}/tess_m4.txt", dir);
+    fs::write_text(path, "tess")?;
+    let entries = fs::list_dir(dir)?;
+    assert(entries.contains("tess_m4.txt"), "list_dir entry");
+    fs::remove(path)?;
+    assert(!fs::exists(path), "remove");
+    print("fs-ok");
+    return ok(());
+}

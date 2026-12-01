@@ -1,0 +1,7 @@
+import std::io;
+
+fn main() -> Result<Unit, Error> {
+    let line = io::read_line()?;
+    print(line);
+    return ok(());
+}

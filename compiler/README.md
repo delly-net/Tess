@@ -1,6 +1,6 @@
-# tessc — Tess 编译器（M0 前端 + M1 语义检查 + M2 原生代码生成 + M3 完整语言）
+# tessc — Tess 编译器（M0 前端 + M1 语义检查 + M2 原生代码生成 + M3 完整语言 + M4 工具链）
 
-Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/grammar/Tess基础语法规范.md)）的 Rust 参考实现。当前完成 **M0 前端骨架**、**M1 语义检查**、**M2 原生代码生成** 与 **M3 完整语言（含最小标准库与 `tess test`）**：
+Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/grammar/Tess基础语法规范.md)）的 Rust 参考实现。当前完成 **M0 前端骨架**、**M1 语义检查**、**M2 原生代码生成**、**M3 完整语言（含最小标准库与 `tess test`）** 与 **M4 工具链**：
 
 - 词法分析：完整覆盖规范 §3（嵌套块注释、文档注释、进制/下划线/后缀数字、原始字符串、转义、Unicode 字符）。
 - 语法分析：递归下降 + 优先级爬升，覆盖规范 §4 的全部 EBNF。
@@ -25,6 +25,13 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
   - 最小标准库运行时：`std::cli::{args,exit}`、`std::fs::{read_text,write_text,copy,exists}`、`Error`。
   - `fn main() -> Result<Unit, Error>`：`err` 时打印 `error: <message>` 并以 1 退出。
   - `tess test`：每个 `test` 块编译为独立函数，子进程隔离 panic；默认 TAP，`--format=json` 输出 JSON Lines。
+- **M4 工具链**：
+  - **DWARF**：`tess build --debug` 生成 compile unit、函数作用域与逐语句行表（`-O0 -g -gdwarf-4`），可配合 lldb 下断点单步。
+  - **panic 结构化报告**：运行期 panic/溢出/越界/除零输出 `panic[R10xx]: message` + `--> file:line:col` + Tess 层 `stack:`；`--json-errors` 输出 §7.3 JSON 字段（附 `stack`）。
+  - **DAP**：`tess dap [<file.tess>]` 构建 `--debug` 产物并代理本机 `lldb-dap` 的 DAP 流；给出源文件时自动注入 `launch` 的 `program`/`args`。
+  - **`tess fmt`**：token 级规范格式化（保留注释与空行、幂等），`--check` 仅检查；词法/语法有错时拒绝改写。
+  - **`tess doc`**：读取 `///` 文档注释生成 Markdown/HTML API 文档。
+  - **标准库补全（CLI 子集）**：`std::cli::env`、`std::io::{read_line,stdin,stdout,stderr,write,flush}`、`std::fs::{remove,list_dir}`、`std::process::run + Output`、`String::{split,parse_int}`、`[T]::{slice,contains,sort}`、`std::path::{join,basename,dirname,extension}`。
 - 零第三方依赖的约束在 M2 被放宽：引入 `inkwell 0.11` / `llvm-sys 231`（LLVM 23.1）。
 
 ## 环境要求
@@ -62,9 +69,26 @@ cargo run -- run tests/fixtures/run/m3/std_args.tess -- Alice
 cargo run -- test tests/fixtures/test/ok.tess
 cargo run -- test --format=json tests/fixtures/test/fail.tess
 
+# M4：格式化 / 文档 / 调试
+cargo run -- fmt --check tests/fixtures/fmt/messy.expected.tess
+cargo run -- fmt tests/fixtures/fmt/messy.tess
+cargo run -- doc --format=md -o docs tests/fixtures/doc
+cargo run -- build --debug --emit-llvm -o hello.exe tests/fixtures/run/ok/hello.tess
+cargo run -- dap tests/fixtures/run/ok/hello.tess
+
+# M4：结构化 panic（--json-errors 输出 JSON Lines）
+cargo run -- run tests/fixtures/run/err/nested_panic.tess
+cargo run -- build --json-errors -o panic.exe tests/fixtures/run/err/panic.tess
+
+# M4：标准库 CLI 子集
+cargo run -- run tests/fixtures/run/m4/std_string_vec.tess
+cargo run -- run tests/fixtures/run/m4/std_fs_more.tess -- <temp-dir>
+
 # 也可使用 tess 别名
 cargo run --bin tess -- run tests/fixtures/run/ok/arith.tess
 ```
+
+`tess dap` 需要 `lldb-dap`：优先 `TESS_LLDB_DAP`，其次 LLVM 前缀下 `bin/lldb-dap.exe`，最后从 `PATH` 查找；缺失时以退出码 2 报错。
 
 退出码：
 
@@ -72,6 +96,9 @@ cargo run --bin tess -- run tests/fixtures/run/ok/arith.tess
 - `build`：`0` 成功；`1` 编译错误；`2` 参数/IO/工具链错误。
 - `run`：编译成功后透传程序退出码；`panic` 以 `1` 退出。
 - `test`：全部测试通过 `0`；存在失败或编译错误 `1`；参数/IO/工具链错误 `2`。
+- `fmt`：成功 `0`；解析/IO 错误或 `--check` 发现未格式化文件 `1`；参数错误 `2`。
+- `doc`：生成成功 `0`；编译错误 `1`；参数/IO 错误 `2`。
+- `dap`：适配器正常退出透传其退出码；`lldb-dap` 缺失或启动失败 `2`。
 
 ## 目录结构
 
@@ -83,7 +110,10 @@ compiler/
 │   ├── lib.rs          # check_source / check_source_typed / check_source_full
 │   ├── main.rs         # tessc 二进制入口
 │   ├── bin/tess.rs     # tess 别名入口
-│   ├── cli.rs          # check / build / run / test 子命令
+│   ├── cli.rs          # check / build / run / test / fmt / doc / dap 子命令
+│   ├── fmt.rs          # M4：token 级规范格式化
+│   ├── doc.rs          # M4：/// 文档注释 → Markdown/HTML
+│   ├── dap.rs          # M4：DAP 代理（lldb-dap）
 │   ├── span.rs         # Pos / Span（offset + 1-based 行列）
 │   ├── token.rs        # TokenKind、33 个关键字、Token
 │   ├── lexer.rs        # 词法分析（E1xxx）
@@ -91,14 +121,15 @@ compiler/
 │   ├── parser.rs       # 递归下降解析（E2xxx）
 │   ├── ty.rs           # 语义类型 Ty、整数/浮点种类、类型显示
 │   ├── check.rs        # M1：环境收集、名称解析、HM 推导、泛型/trait、穷尽性、借用、TypeTable
-│   ├── codegen.rs      # M2/M3：类型表驱动 + LLVM IR 生成 + 单态化 + clang 链接
-│   ├── runtime.c       # M2/M3 运行时：ARC String、输出、panic、数组/标准库/测试辅助
+│   ├── codegen.rs      # M2/M3/M4：类型表驱动 + LLVM IR + 单态化 + DWARF + clang 链接
+│   ├── runtime.c       # M2–M4 运行时：ARC String、panic 位置/栈、数组/标准库/测试辅助
 │   ├── diagnostic.rs   # 诊断结构与人类/JSON 渲染
 │   └── json.rs         # 手写 JSON 转义
 └── tests/
     ├── frontend.rs     # M0/M1 集成测试 + CLI 测试
     ├── codegen.rs      # M2 端到端测试（无 clang 时跳过）
     ├── m3.rs           # M3 端到端测试（聚合/泛型/标准库/tess test）
+    ├── m4.rs           # M4 端到端测试（fmt/doc/DWARF/panic/DAP/标准库）
     └── fixtures/
         ├── ok/         # 纯语法正例（--syntax-only）
         ├── err/        # 词法/语法负例（断言错误码）
@@ -107,8 +138,11 @@ compiler/
         │   └── err/    # 语义负例：E3001/E3003/E4001/E4003/E4007/E5001/E5002/E5003/E6001
         ├── run/
         │   ├── ok/     # M2 可编译运行正例（hello/arith/control/string/bool/cast）
-        │   ├── err/    # M2 运行期负例（panic/overflow/divzero/cast_overflow）
-        │   └── m3/     # M3 正例（struct/enum/match/数组/泛型/标准库/§9.4 命令）
+        │   ├── err/    # M2/M4 运行期负例（panic/overflow/divzero/cast_overflow/嵌套栈/越界）
+        │   ├── m3/     # M3 正例（struct/enum/match/数组/泛型/标准库/§9.4 命令）
+        │   └── m4/     # M4 标准库正例（split/slice/sort/path/env/fs/io/process）
+        ├── fmt/        # 格式化用例（messy.tess + golden）
+        ├── doc/        # 文档生成用例
         └── test/       # tess test 用例（通过/失败隔离）
 ```
 
@@ -122,11 +156,19 @@ compiler/
 | E4xxx | 类型 | E4001 类型不匹配、E4002 参数/类型实参数量不符、E4003 推导不唯一、E4005 字段不存在、E4006 方法不存在、E4007 结构体字面量字段不符、E4008 运算/转换/代码生成不支持、E4009 不可调用、E4010 trait 约束不满足 |
 | E5xxx | 借用/可变性 | E5001 可变借用冲突、E5002 对不可变位置赋值/可变借用、E5003 引用类型出现在非参数位置 |
 | E6xxx | 穷尽性 | E6001 match 未穷尽 |
-| R1xxx | 运行期 | R1001 整数溢出、R1003 panic/除零（由 M2 运行时输出） |
+| R1xxx | 运行期 | R1001 整数溢出、R1002 数组越界、R1003 panic/除零（M4 起附源位置与 Tess 栈） |
 
 JSON Lines 字段与规范 §7.3 一致：`code`、`severity`、`message`、`span`（`file` + `start`/`end` 的 `line`/`column`）、`notes`、`fixes`。
 
 > 说明：单文件即单模块，因此同一文件内私有成员的访问不会触发 E3002；跨模块可见性检查依赖后续的多文件模块解析。
+
+## M4 工具链说明
+
+- **fmt**：token 级规范化，不重排语义；仅在词法/语法零错误时改写。规则包括 4 空格缩进、`{}` 空块折叠、`else` 同行、运算符/逗号/冒号空格、泛型角括号紧凑、保留注释与至多一个空行；格式化两次结果字节一致。
+- **doc**：紧邻声明的连续 `///` 行归属该声明；支持 struct/enum/trait/fn/const/type/test/import 与 impl 方法；私有项标记 `(private)`；HTML 对 `& < > "` 转义。
+- **panic**：`tess_set_loc`/`tess_frame_push` 由 codegen 注入；frame 记录函数定义行，panic 位置为出错表达式所在行列。JSON 模式字段为 `code/severity/message/span/notes/fixes` 并附 `stack`。
+- **DAP**：`tess dap <file>` 先用 `--debug` 构建到临时目录，再代理 `lldb-dap`；断点/单步/变量由 lldb 提供。无源文件时为纯代理。
+- **标准库**：`std::io` 的 `stdin/stdout/stderr` 返回 `Result<Int, Error>` 流句柄（0/1/2），配合 `write`/`flush` 使用；`process::run` 通过系统 shell 执行并捕获 stdout/stderr/退出码；`list_dir` 返回非空行条目；`slice` 越界按 clamp 处理；`contains` 对复合元素按指针相等。
 
 ## M3 支持范围与限制
 
@@ -135,7 +177,7 @@ JSON Lines 字段与规范 §7.3 一致：`code`、`severity`、`message`、`spa
 - 泛型单态化按调用点具体类型懒生成；`impl<T>` 的泛型参数由接收者类型实参绑定（泛型 impl 语法受 M1 支持范围限制）。
 - M1 的类型推导限制同样作用于 M3：无法从上下文推断类型实参的裸泛型变体（如 `Maybe::No` 无载荷且无注释）会报 E4003/E4001，需显式标注或构造带载荷的值。
 - `format` 目前要求字面量模板；`{}` 占位符数量必须与参数一致，参数支持 String/Int/Bool。
-- 标准库仅实现 `std::cli::{args,exit}`、`std::fs::{read_text,write_text,copy,exists}`、`Error::new`；其余模块以 `E4008` 拒绝，留待 M4。
+- 标准库实现 §8 的 CLI 关键子集（见 M4 说明）；`std::map`、`std::json` 仍未实现并以 `E4008` 拒绝。
 - 浮点数、字符字面量、lambda、`unsafe` 块代码生成仍以 `E4008` 拒绝。
 - 整数溢出、除零、`as` 收窄越界与数组越界通过运行时 `panic[R1001]/panic[R1003]` 报告，退出码 1。
 - Windows 下 stdout 为文本模式，`\n` 可能输出为 `\r\n`。
@@ -151,13 +193,16 @@ cargo test
 - `err/` 下负例断言稳定的词法/语法错误码。
 - `types/ok/` 下全部 fixture 必须零诊断通过 `check_source_full`（含 §9.1–9.6）。
 - `types/err/` 下负例断言稳定的语义错误码。
-- `run/ok/`、`run/err/` 与 `run/m3/` 在检测到 `clang` 时执行端到端构建/运行断言；未安装 `clang` 时显式跳过。
+- `run/ok/`、`run/err/`、`run/m3/` 与 `run/m4/` 在检测到 `clang` 时执行端到端构建/运行断言；未安装 `clang` 时显式跳过。
 - `test/` 用例校验 `tess test` 的 TAP/JSON 输出、失败隔离与退出码。
+- `fmt/` 校验 golden 输出、注释保留、`--check` 退出码与幂等性。
+- `doc/` 校验 Markdown 内容与 HTML 转义。
+- M4 用例同时覆盖 DWARF（IR `!DILocation` + 二进制 `.debug_info`）、结构化 panic（位置/栈/JSON）与 DAP `initialize` 握手（无 `lldb-dap` 时跳过）。
 - CLI 集成测试校验退出码、JSON Lines 输出与 `--syntax-only`。
 
 ## 后续里程碑
 
 | 阶段 | 范围 |
 | --- | --- |
-| M4 | DWARF、panic 结构化报告、DAP、`tess fmt`/`doc`、标准库补全 |
-| M5 | 优化与自举、嵌套 ARC 清理、COW/逃逸分析 |
+| M4 ✅ | DWARF、panic 结构化报告、DAP、`tess fmt`/`doc`、标准库补全 |
+| M5 | 优化与自举、嵌套 ARC 清理、COW/逃逸分析；`std::map`/`std::json` |

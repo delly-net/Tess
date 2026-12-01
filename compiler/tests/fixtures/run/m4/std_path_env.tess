@@ -1,0 +1,33 @@
+import std::cli;
+import std::path;
+
+fn main() -> Result<Unit, Error> {
+    let joined = path::join("src", "main.tess");
+    print(format("{}\n", joined));
+    print(format("{}\n", path::basename(joined)));
+    print(format("{}\n", path::dirname(joined)));
+    let extension = path::extension(joined);
+    match (extension) {
+        case some(value) => {
+            print(format("{}\n", value));
+        }
+        case none => {
+            panic("missing extension");
+        }
+    }
+    let value = cli::env("TESS_M4_ENV");
+    match (value) {
+        case some(text) => {
+            print(format("{}\n", text));
+        }
+        case none => {
+            println_missing();
+        }
+    }
+    return ok(());
+}
+
+fn println_missing() -> Unit {
+    print("env-missing\n");
+    return;
+}

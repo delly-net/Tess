@@ -1,0 +1,23 @@
+import std::cli;
+import std::io;
+import std::process;
+
+fn main() -> Result<Unit, Error> {
+    let out = io::stdout()?;
+    io::write(out, "io-ok ")?;
+    io::flush(out)?;
+
+    let argv = cli::args();
+    if (argv.len() < 2) {
+        return err(Error::new("expected a program path"));
+    }
+    var command_args: [String] = [];
+    command_args.push("--version");
+    let output = process::run(argv[1], command_args)?;
+    if (output.code != 0) {
+        return err(Error::new("child program failed"));
+    }
+    assert(output.stdout.contains("clang"), "captured stdout");
+    print("process-ok");
+    return ok(());
+}

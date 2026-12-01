@@ -603,6 +603,18 @@ impl Checker {
                 Ty::Result(Box::new(Ty::String), Box::new(error.clone())),
             ),
         );
+        let result_int = Ty::Result(Box::new(int.clone()), Box::new(error.clone()));
+        io.insert("stdin".to_string(), simple_fn(vec![], result_int.clone()));
+        io.insert("stdout".to_string(), simple_fn(vec![], result_int.clone()));
+        io.insert("stderr".to_string(), simple_fn(vec![], result_int));
+        io.insert(
+            "write".to_string(),
+            simple_fn(vec![int.clone(), string.clone()], result_unit.clone()),
+        );
+        io.insert(
+            "flush".to_string(),
+            simple_fn(vec![int.clone()], result_unit.clone()),
+        );
         self.modules.insert("std::io".to_string(), io);
 
         let output = Ty::Struct("Output".to_string(), vec![]);

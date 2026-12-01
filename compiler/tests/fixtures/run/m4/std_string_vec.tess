@@ -1,0 +1,29 @@
+import std::string;
+import std::vec;
+
+fn main() -> Unit {
+    let parts = "1,2,3".split(",");
+    assert(parts.len() == 3, "split length");
+    let first = parts[0].parse_int();
+    match (first) {
+        case some(value) => {
+            print(format("{}\n", value));
+        }
+        case none => {
+            panic("parse failed");
+        }
+    }
+    var nums = [3, 1, 2];
+    nums.sort();
+    assert(nums[0] == 1 && nums[1] == 2 && nums[2] == 3, "sorted ints");
+    let middle = nums.slice(1, 3);
+    assert(middle.len() == 2 && middle[0] == 2 && middle[1] == 3, "slice");
+    assert(nums.contains(2), "contains int");
+    assert(!nums.contains(9), "not contains");
+    var words = ["c", "a", "b"];
+    words.sort();
+    assert(words[0] == "a" && words[1] == "b" && words[2] == "c", "sorted strings");
+    assert(words.contains("b"), "contains string");
+    print("string-vec-ok");
+    return;
+}

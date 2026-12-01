@@ -1,5 +1,6 @@
 /*
- * Tess M2 runtime: ARC-managed strings, console output and panic reporting.
+ * Tess runtime (M2–M4): ARC-managed strings, console output, structured panic
+ * reporting, arrays, standard-library primitives and test helpers.
  *
  * Strings are reference counted with copy-on-write semantics at the language
  * level. A `String` value is a `TessStr *`; every owned reference holds one
@@ -12,6 +13,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#ifdef _WIN32
+#include <process.h>
+#define TESS_GETPID _getpid
+#else
+#include <sys/wait.h>
+#include <unistd.h>
+#define TESS_GETPID getpid
+#endif
 
 /* A dynamic array view: { int64_t len; void *data; }. The compiler uses the
  * same layout for `[T]` and `[T; N]`. */
@@ -222,26 +233,164 @@ void tess_flush(void) {
     fflush(stderr);
 }
 
-void tess_panic(TessStr *message) {
-    fflush(stdout);
-    fputs("panic[R1003]: ", stderr);
-    if (message != NULL && message->len > 0) {
-        fwrite(message->data, 1, (size_t)message->len, stderr);
+/* -------------------------------------------------------------------------
+ * M4: structured panic context and Tess-level stack frames.
+ * ---------------------------------------------------------------------- */
+
+#define TESS_MAX_FRAMES 64
+
+static const char *tess_src_file = NULL;
+static int64_t tess_src_line = 0;
+static int64_t tess_src_col = 0;
+static int32_t tess_json_errors = 0;
+static const char *tess_frame_names[TESS_MAX_FRAMES];
+static int64_t tess_frame_lines[TESS_MAX_FRAMES];
+static int32_t tess_frame_count = 0;
+
+void tess_set_loc(const char *file, int32_t line, int32_t column) {
+    if (file != NULL) {
+        tess_src_file = file;
     }
-    fputc('\n', stderr);
+    tess_src_line = (int64_t)line;
+    tess_src_col = (int64_t)column;
+}
+
+void tess_set_json_errors(int32_t enabled) {
+    tess_json_errors = enabled != 0;
+}
+
+void tess_frame_push(const char *name, int32_t line) {
+    if (tess_frame_count < TESS_MAX_FRAMES) {
+        tess_frame_names[tess_frame_count] = name == NULL ? "?" : name;
+        tess_frame_lines[tess_frame_count] = (int64_t)line;
+        tess_frame_count += 1;
+    }
+}
+
+void tess_frame_pop(void) {
+    if (tess_frame_count > 0) {
+        tess_frame_count -= 1;
+    }
+}
+
+static void tess_json_write_string(FILE *out, const char *data, int64_t len) {
+    fputc('"', out);
+    for (int64_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)data[i];
+        switch (ch) {
+        case '"':
+            fputs("\\\"", out);
+            break;
+        case '\\':
+            fputs("\\\\", out);
+            break;
+        case '\n':
+            fputs("\\n", out);
+            break;
+        case '\r':
+            fputs("\\r", out);
+            break;
+        case '\t':
+            fputs("\\t", out);
+            break;
+        default:
+            if (ch < 0x20) {
+                fprintf(out, "\\u%04x", (unsigned)ch);
+            } else {
+                fputc((char)ch, out);
+            }
+            break;
+        }
+    }
+    fputc('"', out);
+}
+
+static const char *tess_src_file_name(void) {
+    return tess_src_file == NULL ? "" : tess_src_file;
+}
+
+static void tess_report_panic(const char *code, const char *message, int64_t len) {
+    fflush(stdout);
+    if (tess_json_errors) {
+        const char *file = tess_src_file_name();
+        int64_t flen = (int64_t)strlen(file);
+        fputs("{\"code\":", stderr);
+        tess_json_write_string(stderr, code, (int64_t)strlen(code));
+        fputs(",\"severity\":\"error\",\"message\":", stderr);
+        tess_json_write_string(stderr, message == NULL ? "" : message, len);
+        fputs(",\"span\":{\"file\":", stderr);
+        tess_json_write_string(stderr, file, flen);
+        fprintf(stderr,
+                ",\"start\":{\"line\":%lld,\"column\":%lld},\"end\":{\"line\":%lld,"
+                "\"column\":%lld}},\"notes\":[],\"fixes\":[],\"stack\":[",
+                (long long)tess_src_line, (long long)tess_src_col,
+                (long long)tess_src_line, (long long)tess_src_col);
+        for (int32_t i = 0; i < tess_frame_count; i++) {
+            if (i > 0) {
+                fputc(',', stderr);
+            }
+            fputs("{\"function\":", stderr);
+            const char *name = tess_frame_names[i];
+            tess_json_write_string(stderr, name, (int64_t)strlen(name));
+            fprintf(stderr, ",\"line\":%lld}", (long long)tess_frame_lines[i]);
+        }
+        fputs("]}\n", stderr);
+        fflush(stderr);
+        exit(1);
+    }
+
+    fprintf(stderr, "panic[%s]: ", code);
+    if (message != NULL && len > 0) {
+        fwrite(message, 1, (size_t)len, stderr);
+    }
+    if (tess_src_file != NULL && tess_src_line > 0) {
+        fprintf(stderr, "\n  --> %s:%lld:%lld", tess_src_file,
+                (long long)tess_src_line, (long long)tess_src_col);
+    }
+    if (tess_frame_count > 0) {
+        fputs("\nstack:\n", stderr);
+        for (int32_t i = 0; i < tess_frame_count; i++) {
+            const char *name = tess_frame_names[i];
+            if (tess_src_file != NULL && tess_frame_lines[i] > 0) {
+                fprintf(stderr, "  %s at %s:%lld\n", name, tess_src_file,
+                        (long long)tess_frame_lines[i]);
+            } else {
+                fprintf(stderr, "  %s\n", name);
+            }
+        }
+        fputc('\n', stderr);
+    } else {
+        fputc('\n', stderr);
+    }
+    fflush(stderr);
     exit(1);
+}
+
+void tess_panic(TessStr *message) {
+    if (message == NULL) {
+        tess_report_panic("R1003", "", 0);
+        return;
+    }
+    tess_report_panic("R1003", message->data, message->len);
 }
 
 void tess_panic_overflow(void) {
-    fflush(stdout);
-    fputs("panic[R1001]: integer overflow\n", stderr);
-    exit(1);
+    tess_report_panic("R1001", "integer overflow", 16);
 }
 
 void tess_panic_div_zero(void) {
-    fflush(stdout);
-    fputs("panic[R1003]: division by zero\n", stderr);
-    exit(1);
+    tess_report_panic("R1003", "division by zero", 16);
+}
+
+void tess_panic_bounds(int64_t index, int64_t length) {
+    char buffer[128];
+    int written = snprintf(buffer, sizeof(buffer),
+                           "index out of bounds: index %lld, length %lld",
+                           (long long)index, (long long)length);
+    if (written < 0) {
+        written = 0;
+    }
+    tess_report_panic("R1002", buffer, (int64_t)written);
 }
 
 void tess_exit(int32_t code) {
@@ -473,4 +622,659 @@ void tess_report_error(TessStr *message) {
     }
     fputc('\n', stderr);
     fflush(stderr);
+}
+
+/* -------------------------------------------------------------------------
+ * M4: standard library primitives (CLI-oriented subset of §8).
+ * ---------------------------------------------------------------------- */
+
+static int64_t tess_exit_status(int status) {
+#ifdef _WIN32
+    return (int64_t)status;
+#else
+    if (status == -1) {
+        return -1;
+    }
+    if (WIFEXITED(status)) {
+        return (int64_t)WEXITSTATUS(status);
+    }
+    return -1;
+#endif
+}
+
+static const char *tess_temp_dir(void) {
+    const char *dir = getenv("TEMP");
+    if (dir == NULL || dir[0] == '\0') {
+        dir = getenv("TMP");
+    }
+    if (dir == NULL || dir[0] == '\0') {
+        dir = getenv("TMPDIR");
+    }
+    if (dir == NULL || dir[0] == '\0') {
+        dir = ".";
+    }
+    return dir;
+}
+
+static void tess_make_temp_paths(char *out_path, size_t out_cap, char *err_path,
+                                 size_t err_cap) {
+    static int counter = 0;
+    int stamp = counter++;
+    snprintf(out_path, out_cap, "%s/tess_cap_%ld_%d.out", tess_temp_dir(),
+             (long)TESS_GETPID(), stamp);
+    snprintf(err_path, err_cap, "%s/tess_cap_%ld_%d.err", tess_temp_dir(),
+             (long)TESS_GETPID(), stamp);
+}
+
+/* Run `command` through the system shell, capturing stdout/stderr in temp
+ * files. Returns 0 on success; the caller owns `*out_data`/`*err_data`. */
+static int32_t tess_capture(const char *command, char **out_data, int64_t *out_len,
+                            char **err_data, int64_t *err_len, int64_t *code) {
+    char out_path[1024];
+    char err_path[1024];
+    tess_make_temp_paths(out_path, sizeof(out_path), err_path, sizeof(err_path));
+
+    size_t command_len = strlen(command);
+    size_t full_len = command_len + strlen(out_path) + strlen(err_path) + 16;
+    char *full = (char *)malloc(full_len);
+    if (full == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "out of memory");
+        return -1;
+    }
+    snprintf(full, full_len, "%s > \"%s\" 2> \"%s\"", command, out_path, err_path);
+    int status = system(full);
+    free(full);
+
+    *out_data = tess_fs_read_text(out_path, (int64_t)strlen(out_path), out_len);
+    *err_data = tess_fs_read_text(err_path, (int64_t)strlen(err_path), err_len);
+    remove(out_path);
+    remove(err_path);
+    if (*out_data == NULL) {
+        *out_data = (char *)malloc(1);
+        if (*out_data != NULL) {
+            (*out_data)[0] = '\0';
+            *out_len = 0;
+        }
+    }
+    if (*err_data == NULL) {
+        *err_data = (char *)malloc(1);
+        if (*err_data != NULL) {
+            (*err_data)[0] = '\0';
+            *err_len = 0;
+        }
+    }
+    if (code != NULL) {
+        *code = tess_exit_status(status);
+    }
+    return 0;
+}
+
+static int32_t tess_append_text(char *buffer, size_t cap, size_t *used, const char *data,
+                                int64_t len, int quote) {
+    if (*used >= cap) {
+        return 0;
+    }
+    if (*used > 0) {
+        buffer[(*used)++] = ' ';
+    }
+    if (quote) {
+        const char quote_char = (char)quote;
+        buffer[(*used)++] = quote_char;
+        for (int64_t i = 0; i < len; i++) {
+            char ch = data[i];
+            if (ch == quote_char) {
+                if (*used + 4 >= cap) {
+                    return 0;
+                }
+#ifdef _WIN32
+                buffer[(*used)++] = '\\';
+                buffer[(*used)++] = quote_char;
+#else
+                buffer[(*used)++] = '\'';
+                buffer[(*used)++] = '\\';
+                buffer[(*used)++] = '\'';
+                buffer[(*used)++] = '\'';
+#endif
+            } else {
+                if (*used + 1 >= cap) {
+                    return 0;
+                }
+                buffer[(*used)++] = ch;
+            }
+        }
+        if (*used + 1 >= cap) {
+            return 0;
+        }
+        buffer[(*used)++] = quote_char;
+    } else {
+        for (int64_t i = 0; i < len; i++) {
+            if (*used + 1 >= cap) {
+                return 0;
+            }
+            buffer[(*used)++] = data[i];
+        }
+    }
+    buffer[*used] = '\0';
+    return 1;
+}
+
+TessStr *tess_cli_env(TessStr *name) {
+    char *key = tess_dup_path(name == NULL ? NULL : name->data, name == NULL ? 0 : name->len);
+    if (key == NULL) {
+        return NULL;
+    }
+    const char *value = getenv(key);
+    free(key);
+    if (value == NULL) {
+        return NULL;
+    }
+    return tess_str_new(value, (int64_t)strlen(value));
+}
+
+int32_t tess_fs_remove(const char *path_data, int64_t path_len) {
+    char *path = tess_dup_path(path_data, path_len);
+    if (path == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "out of memory");
+        return -1;
+    }
+    if (remove(path) != 0) {
+        tess_set_error("remove", path);
+        free(path);
+        return -1;
+    }
+    free(path);
+    return 0;
+}
+
+static TessArray *tess_split_lines(const char *data, int64_t len) {
+    TessArray *array = (TessArray *)malloc(sizeof(TessArray));
+    if (array == NULL) {
+        return NULL;
+    }
+    int64_t count = 0;
+    for (int64_t i = 0; i < len; i++) {
+        if (data[i] == '\n') {
+            count++;
+        }
+    }
+    if (len > 0 && data[len - 1] != '\n') {
+        count++;
+    }
+    TessStr **items = count > 0 ? (TessStr **)malloc(sizeof(TessStr *) * (size_t)count) : NULL;
+    int64_t written = 0;
+    int64_t start = 0;
+    for (int64_t i = 0; i <= len; i++) {
+        if (i == len || data[i] == '\n') {
+            int64_t end = i;
+            if (end > start && data[end - 1] == '\r') {
+                end--;
+            }
+            if (end > start) {
+                items[written++] = tess_str_new(data + start, end - start);
+            }
+            start = i + 1;
+        }
+    }
+    array->len = written;
+    array->data = items;
+    return array;
+}
+
+TessArray *tess_fs_list_dir(const char *path_data, int64_t path_len) {
+    char *path = tess_dup_path(path_data, path_len);
+    if (path == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "out of memory");
+        return NULL;
+    }
+    size_t cap = strlen(path) + 64;
+    char *command = (char *)malloc(cap);
+    if (command == NULL) {
+        free(path);
+        return NULL;
+    }
+#ifdef _WIN32
+    snprintf(command, cap, "dir /b /a \"%s\"", path);
+#else
+    snprintf(command, cap, "ls -1 -- \"%s\"", path);
+#endif
+    char *out_data = NULL;
+    char *err_data = NULL;
+    int64_t out_len = 0;
+    int64_t err_len = 0;
+    int64_t code = -1;
+    int32_t status = tess_capture(command, &out_data, &out_len, &err_data, &err_len, &code);
+    free(command);
+    if (status != 0) {
+        free(path);
+        return NULL;
+    }
+    if (code != 0) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "list_dir `%s` failed", path);
+        free(out_data);
+        free(err_data);
+        free(path);
+        return NULL;
+    }
+    TessArray *array = tess_split_lines(out_data, out_len);
+    free(out_data);
+    free(err_data);
+    free(path);
+    return array;
+}
+
+char *tess_io_read_line(int64_t *out_len) {
+    size_t cap = 128;
+    size_t len = 0;
+    char *buffer = (char *)malloc(cap);
+    if (buffer == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "out of memory");
+        return NULL;
+    }
+    int ch = 0;
+    int any = 0;
+    while ((ch = fgetc(stdin)) != EOF && ch != '\n') {
+        any = 1;
+        if (len + 1 >= cap) {
+            cap *= 2;
+            char *grown = (char *)realloc(buffer, cap);
+            if (grown == NULL) {
+                free(buffer);
+                snprintf(tess_error_buffer, sizeof(tess_error_buffer), "out of memory");
+                return NULL;
+            }
+            buffer = grown;
+        }
+        buffer[len++] = (char)ch;
+    }
+    if (ch == EOF && !any) {
+        free(buffer);
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "end of input");
+        return NULL;
+    }
+    if (len > 0 && buffer[len - 1] == '\r') {
+        len--;
+    }
+    if (out_len != NULL) {
+        *out_len = (int64_t)len;
+    }
+    return buffer;
+}
+
+int64_t tess_io_std_handle(int32_t which) {
+    return (int64_t)which;
+}
+
+int32_t tess_io_write(int64_t fd, TessStr *text) {
+    FILE *stream = fd == 2 ? stderr : stdout;
+    if (fd != 1 && fd != 2) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "stream is not writable");
+        return -1;
+    }
+    if (text != NULL && text->len > 0) {
+        fwrite(text->data, 1, (size_t)text->len, stream);
+    }
+    return 0;
+}
+
+int32_t tess_io_flush(int64_t fd) {
+    if (fd == 2) {
+        return fflush(stderr) == 0 ? 0 : -1;
+    }
+    if (fd == 1) {
+        return fflush(stdout) == 0 ? 0 : -1;
+    }
+    return -1;
+}
+
+/* { int64_t code; TessStr *out; TessStr *err; } */
+typedef struct TessProcessResult {
+    int64_t code;
+    TessStr *out;
+    TessStr *err;
+} TessProcessResult;
+
+TessProcessResult *tess_process_run(const char *program_data, int64_t program_len,
+                                    TessArray *args) {
+    if (program_data == NULL || program_len <= 0) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "missing program");
+        return NULL;
+    }
+    size_t cap = 8192;
+    size_t used = 0;
+    char *command = (char *)malloc(cap);
+    if (command == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "out of memory");
+        return NULL;
+    }
+    command[0] = '\0';
+#ifdef _WIN32
+    const int quote = '"';
+    (void)tess_append_text(command, cap, &used, "call", 4, 0);
+#else
+    const int quote = '\'';
+#endif
+    if (!tess_append_text(command, cap, &used, program_data, program_len, quote)) {
+        free(command);
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "command too long");
+        return NULL;
+    }
+    if (args != NULL && args->data != NULL) {
+        TessStr **items = (TessStr **)args->data;
+        for (int64_t i = 0; i < args->len; i++) {
+            TessStr *arg = items[i];
+            if (arg == NULL) {
+                continue;
+            }
+            if (!tess_append_text(command, cap, &used, arg->data, arg->len, quote)) {
+                free(command);
+                snprintf(tess_error_buffer, sizeof(tess_error_buffer), "command too long");
+                return NULL;
+            }
+        }
+    }
+    char *out_data = NULL;
+    char *err_data = NULL;
+    int64_t out_len = 0;
+    int64_t err_len = 0;
+    int64_t code = -1;
+    int32_t status = tess_capture(command, &out_data, &out_len, &err_data, &err_len, &code);
+    free(command);
+    if (status != 0) {
+        return NULL;
+    }
+    TessProcessResult *result = (TessProcessResult *)malloc(sizeof(TessProcessResult));
+    if (result == NULL) {
+        free(out_data);
+        free(err_data);
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "out of memory");
+        return NULL;
+    }
+    result->code = code;
+    result->out = tess_str_new(out_data == NULL ? "" : out_data, out_len);
+    result->err = tess_str_new(err_data == NULL ? "" : err_data, err_len);
+    free(out_data);
+    free(err_data);
+    return result;
+}
+
+static int tess_is_sep(char ch) {
+    return ch == '/' || ch == '\\';
+}
+
+TessStr *tess_path_join(TessStr *a, TessStr *b) {
+    int64_t alen = a == NULL ? 0 : a->len;
+    int64_t blen = b == NULL ? 0 : b->len;
+    int need_sep = alen > 0 && !tess_is_sep(a->data[alen - 1]);
+    TessStr *out = tess_str_alloc(alen + blen + (need_sep ? 1 : 0));
+    int64_t at = 0;
+    if (alen > 0) {
+        memcpy(out->data, a->data, (size_t)alen);
+        at = alen;
+    }
+    if (need_sep) {
+        out->data[at++] = '/';
+    }
+    if (blen > 0) {
+        memcpy(out->data + at, b->data, (size_t)blen);
+    }
+    return out;
+}
+
+TessStr *tess_path_basename(TessStr *path) {
+    if (path == NULL) {
+        return tess_str_new(NULL, 0);
+    }
+    int64_t end = path->len;
+    while (end > 1 && tess_is_sep(path->data[end - 1])) {
+        end--;
+    }
+    int64_t start = end;
+    while (start > 0 && !tess_is_sep(path->data[start - 1])) {
+        start--;
+    }
+    return tess_str_new(path->data + start, end - start);
+}
+
+TessStr *tess_path_dirname(TessStr *path) {
+    if (path == NULL || path->len == 0) {
+        return tess_str_new(".", 1);
+    }
+    int64_t end = path->len;
+    while (end > 1 && tess_is_sep(path->data[end - 1])) {
+        end--;
+    }
+    while (end > 0 && !tess_is_sep(path->data[end - 1])) {
+        end--;
+    }
+    while (end > 1 && tess_is_sep(path->data[end - 1])) {
+        end--;
+    }
+    if (end == 0) {
+        return tess_str_new(".", 1);
+    }
+    return tess_str_new(path->data, end);
+}
+
+TessStr *tess_path_extension(TessStr *path) {
+    if (path == NULL) {
+        return NULL;
+    }
+    int64_t end = path->len;
+    while (end > 1 && tess_is_sep(path->data[end - 1])) {
+        end--;
+    }
+    int64_t dot = -1;
+    for (int64_t i = end; i > 0; i--) {
+        char ch = path->data[i - 1];
+        if (tess_is_sep(ch)) {
+            break;
+        }
+        if (ch == '.') {
+            dot = i - 1;
+            break;
+        }
+    }
+    if (dot < 0 || dot + 1 >= end) {
+        return NULL;
+    }
+    return tess_str_new(path->data + dot + 1, end - dot - 1);
+}
+
+TessArray *tess_str_split(TessStr *text, TessStr *separator) {
+    TessArray *array = (TessArray *)malloc(sizeof(TessArray));
+    if (array == NULL) {
+        return NULL;
+    }
+    int64_t text_len = text == NULL ? 0 : text->len;
+    const char *data = text == NULL ? "" : text->data;
+    int64_t sep_len = separator == NULL ? 0 : separator->len;
+    const char *sep = separator == NULL ? "" : separator->data;
+    if (sep_len == 0) {
+        TessStr **items =
+            text_len > 0 ? (TessStr **)malloc(sizeof(TessStr *) * (size_t)text_len) : NULL;
+        for (int64_t i = 0; i < text_len; i++) {
+            items[i] = tess_str_new(data + i, 1);
+        }
+        array->len = text_len;
+        array->data = items;
+        return array;
+    }
+    int64_t count = 1;
+    for (int64_t i = 0; i + sep_len <= text_len;) {
+        if (memcmp(data + i, sep, (size_t)sep_len) == 0) {
+            count++;
+            i += sep_len;
+        } else {
+            i++;
+        }
+    }
+    TessStr **items = (TessStr **)malloc(sizeof(TessStr *) * (size_t)count);
+    int64_t written = 0;
+    int64_t start = 0;
+    int64_t i = 0;
+    while (i + sep_len <= text_len) {
+        if (memcmp(data + i, sep, (size_t)sep_len) == 0) {
+            items[written++] = tess_str_new(data + start, i - start);
+            i += sep_len;
+            start = i;
+        } else {
+            i++;
+        }
+    }
+    items[written++] = tess_str_new(data + start, text_len - start);
+    array->len = written;
+    array->data = items;
+    return array;
+}
+
+int32_t tess_str_parse_int(TessStr *text, int64_t *out_value) {
+    if (text == NULL || text->len == 0) {
+        return 0;
+    }
+    char *copy = (char *)malloc((size_t)text->len + 1);
+    if (copy == NULL) {
+        return 0;
+    }
+    memcpy(copy, text->data, (size_t)text->len);
+    copy[text->len] = '\0';
+    errno = 0;
+    char *end = NULL;
+    long long value = strtoll(copy, &end, 10);
+    int ok = errno == 0 && end != copy && *end == '\0';
+    free(copy);
+    if (!ok) {
+        return 0;
+    }
+    *out_value = (int64_t)value;
+    return 1;
+}
+
+TessArray *tess_array_slice(TessArray *source, int64_t start, int64_t end,
+                            int64_t elem_size, int32_t retain_strings) {
+    TessArray *copy = (TessArray *)malloc(sizeof(TessArray));
+    if (copy == NULL) {
+        return NULL;
+    }
+    int64_t len = source == NULL ? 0 : source->len;
+    if (start < 0) {
+        start = 0;
+    }
+    if (end > len) {
+        end = len;
+    }
+    if (end < start) {
+        end = start;
+    }
+    int64_t count = end - start;
+    copy->len = count;
+    if (count <= 0 || source == NULL || source->data == NULL || elem_size <= 0) {
+        copy->data = NULL;
+        return copy;
+    }
+    int64_t bytes = count * elem_size;
+    copy->data = malloc((size_t)bytes);
+    if (copy->data == NULL) {
+        fprintf(stderr, "panic[R1003]: out of memory\n");
+        exit(1);
+    }
+    memcpy(copy->data, (char *)source->data + start * elem_size, (size_t)bytes);
+    if (retain_strings) {
+        TessStr **items = (TessStr **)copy->data;
+        for (int64_t i = 0; i < count; i++) {
+            tess_str_retain(items[i]);
+        }
+    }
+    return copy;
+}
+
+int32_t tess_array_contains_int(TessArray *array, int64_t value, int64_t elem_size) {
+    if (array == NULL || array->data == NULL) {
+        return 0;
+    }
+    for (int64_t i = 0; i < array->len; i++) {
+        const char *element = (const char *)array->data + i * elem_size;
+        int64_t loaded = 0;
+        memcpy(&loaded, element, (size_t)elem_size);
+        if (elem_size < 8) {
+            int64_t shift = (8 - elem_size) * 8;
+            loaded = (loaded << shift) >> shift;
+        }
+        if (loaded == value) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int32_t tess_array_contains_str(TessArray *array, TessStr *value) {
+    if (array == NULL || array->data == NULL) {
+        return 0;
+    }
+    TessStr **items = (TessStr **)array->data;
+    for (int64_t i = 0; i < array->len; i++) {
+        if (tess_str_eq(items[i], value)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int32_t tess_array_contains_ptr(TessArray *array, void *value) {
+    if (array == NULL || array->data == NULL) {
+        return 0;
+    }
+    void **items = (void **)array->data;
+    for (int64_t i = 0; i < array->len; i++) {
+        if (items[i] == value) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int tess_sort_compare(const char *a, const char *b, int64_t elem_size, int32_t kind) {
+    if (kind == 2) {
+        TessStr *left = NULL;
+        TessStr *right = NULL;
+        memcpy(&left, a, sizeof(left));
+        memcpy(&right, b, sizeof(right));
+        return tess_str_cmp(left, right);
+    }
+    int64_t left = 0;
+    int64_t right = 0;
+    memcpy(&left, a, (size_t)elem_size);
+    memcpy(&right, b, (size_t)elem_size);
+    if (elem_size < 8) {
+        int64_t shift = (8 - elem_size) * 8;
+        if (kind == 0) {
+            left = (left << shift) >> shift;
+            right = (right << shift) >> shift;
+        } else {
+            uint64_t mask = (1ULL << (elem_size * 8)) - 1;
+            left = (int64_t)((uint64_t)left & mask);
+            right = (int64_t)((uint64_t)right & mask);
+        }
+    }
+    if (left == right) {
+        return 0;
+    }
+    return left < right ? -1 : 1;
+}
+
+void tess_array_sort(TessArray *array, int64_t elem_size, int32_t kind) {
+    if (array == NULL || array->data == NULL || array->len < 2 || elem_size <= 0 ||
+        elem_size > 8) {
+        return;
+    }
+    char *data = (char *)array->data;
+    char temp[8];
+    for (int64_t i = 1; i < array->len; i++) {
+        memcpy(temp, data + i * elem_size, (size_t)elem_size);
+        int64_t j = i - 1;
+        while (j >= 0 && tess_sort_compare(data + j * elem_size, temp, elem_size, kind) > 0) {
+            memcpy(data + (j + 1) * elem_size, data + j * elem_size, (size_t)elem_size);
+            j--;
+        }
+        memcpy(data + (j + 1) * elem_size, temp, (size_t)elem_size);
+    }
 }

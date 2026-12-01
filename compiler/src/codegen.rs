@@ -29,7 +29,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use inkwell::builder::Builder;
 use inkwell::context::Context;
-use inkwell::module::Module;
+use inkwell::debug_info::{
+    AsDIScope, DICompileUnit, DIFile, DIFlags, DIFlagsConstants, DISubprogram, DWARFEmissionKind,
+    DWARFSourceLanguage, DebugInfoBuilder,
+};
+use inkwell::module::{FlagBehavior, Module};
 use inkwell::types::{
     BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, IntType, StructType,
 };
@@ -261,13 +265,34 @@ pub fn generate_llvm(program: &Program, module_name: &str) -> Result<String, Vec
     generate_llvm_typed(program, module_name, &table)
 }
 
+/// M4 code generation switches.
+#[derive(Debug, Clone, Default)]
+pub struct CodegenOptions {
+    /// Emit DWARF line tables and function scopes.
+    pub debug: bool,
+    /// Print runtime panics as JSON Lines (§7.3 fields).
+    pub json_errors: bool,
+    /// Source file path used in panic locations and DWARF.
+    pub source_file: String,
+}
+
 /// Generate LLVM IR text for a program whose types are already known.
 pub fn generate_llvm_typed(
     program: &Program,
     module_name: &str,
     table: &TypeTable,
 ) -> Result<String, Vec<Diagnostic>> {
-    generate_in_context(program, module_name, table, false)
+    generate_llvm_typed_with(program, module_name, table, &CodegenOptions::default())
+}
+
+/// Like [`generate_llvm_typed`], with M4 options.
+pub fn generate_llvm_typed_with(
+    program: &Program,
+    module_name: &str,
+    table: &TypeTable,
+    options: &CodegenOptions,
+) -> Result<String, Vec<Diagnostic>> {
+    generate_in_context(program, module_name, table, false, options)
 }
 
 /// Generate a test runner: every `test` block becomes a function selected by
@@ -277,7 +302,17 @@ pub fn generate_test_runner(
     module_name: &str,
     table: &TypeTable,
 ) -> Result<String, Vec<Diagnostic>> {
-    generate_in_context(program, module_name, table, true)
+    generate_test_runner_with(program, module_name, table, &CodegenOptions::default())
+}
+
+/// Like [`generate_test_runner`], with M4 options.
+pub fn generate_test_runner_with(
+    program: &Program,
+    module_name: &str,
+    table: &TypeTable,
+    options: &CodegenOptions,
+) -> Result<String, Vec<Diagnostic>> {
+    generate_in_context(program, module_name, table, true, options)
 }
 
 fn generate_in_context(
@@ -285,6 +320,7 @@ fn generate_in_context(
     module_name: &str,
     table: &TypeTable,
     test_mode: bool,
+    options: &CodegenOptions,
 ) -> Result<String, Vec<Diagnostic>> {
     let context = Context::create();
     let module = context.create_module(module_name);
@@ -299,6 +335,7 @@ fn generate_in_context(
         table,
         program,
         test_mode,
+        options.clone(),
     );
 
     if let Err(diagnostic) = generator.run() {
@@ -341,9 +378,32 @@ pub fn build_executable_typed(
     output: &Path,
     emit_llvm: bool,
 ) -> Result<PathBuf, BuildError> {
+    build_executable_typed_with(
+        program,
+        table,
+        source_path,
+        output,
+        emit_llvm,
+        &CodegenOptions {
+            source_file: source_path.to_string_lossy().to_string(),
+            ..CodegenOptions::default()
+        },
+    )
+}
+
+/// Like [`build_executable_typed`], with M4 code generation options.
+pub fn build_executable_typed_with(
+    program: &Program,
+    table: &TypeTable,
+    source_path: &Path,
+    output: &Path,
+    emit_llvm: bool,
+    options: &CodegenOptions,
+) -> Result<PathBuf, BuildError> {
     let module_name = module_name(source_path);
-    let ir = generate_llvm_typed(program, &module_name, table).map_err(BuildError::Diagnostics)?;
-    link_with_clang(&ir, output, emit_llvm)
+    let ir = generate_llvm_typed_with(program, &module_name, table, options)
+        .map_err(BuildError::Diagnostics)?;
+    link_with_clang(&ir, output, emit_llvm, options.debug)
 }
 
 pub fn build_test_executable(
@@ -353,9 +413,32 @@ pub fn build_test_executable(
     output: &Path,
     emit_llvm: bool,
 ) -> Result<PathBuf, BuildError> {
+    build_test_executable_with(
+        program,
+        table,
+        source_path,
+        output,
+        emit_llvm,
+        &CodegenOptions {
+            source_file: source_path.to_string_lossy().to_string(),
+            ..CodegenOptions::default()
+        },
+    )
+}
+
+/// Like [`build_test_executable`], with M4 code generation options.
+pub fn build_test_executable_with(
+    program: &Program,
+    table: &TypeTable,
+    source_path: &Path,
+    output: &Path,
+    emit_llvm: bool,
+    options: &CodegenOptions,
+) -> Result<PathBuf, BuildError> {
     let module_name = format!("{}_tests", module_name(source_path));
-    let ir = generate_test_runner(program, &module_name, table).map_err(BuildError::Diagnostics)?;
-    link_with_clang(&ir, output, emit_llvm)
+    let ir = generate_test_runner_with(program, &module_name, table, options)
+        .map_err(BuildError::Diagnostics)?;
+    link_with_clang(&ir, output, emit_llvm, options.debug)
 }
 
 fn module_name(source_path: &Path) -> String {
@@ -366,7 +449,12 @@ fn module_name(source_path: &Path) -> String {
         .to_string()
 }
 
-fn link_with_clang(ir: &str, output: &Path, emit_llvm: bool) -> Result<PathBuf, BuildError> {
+fn link_with_clang(
+    ir: &str,
+    output: &Path,
+    emit_llvm: bool,
+    debug: bool,
+) -> Result<PathBuf, BuildError> {
     if emit_llvm {
         let ll_path = output.with_extension("ll");
         fs::write(&ll_path, ir).map_err(|err| {
@@ -405,10 +493,10 @@ fn link_with_clang(ir: &str, output: &Path, emit_llvm: bool) -> Result<PathBuf, 
             .unwrap_or_else(|_| output.to_path_buf())
     };
 
-    let attempt = run_clang(&clang, &output_abs, &ll_path, &runtime_path, false);
+    let attempt = run_clang(&clang, &output_abs, &ll_path, &runtime_path, false, debug);
     let attempt = match attempt {
         Ok(()) => Ok(()),
-        Err(first) => run_clang(&clang, &output_abs, &ll_path, &runtime_path, true)
+        Err(first) => run_clang(&clang, &output_abs, &ll_path, &runtime_path, true, debug)
             .map_err(|second| BuildError::Message(format!("{first}\n{second}"))),
     };
 
@@ -425,9 +513,15 @@ fn run_clang(
     ll_path: &Path,
     runtime_path: &Path,
     use_lld: bool,
+    debug: bool,
 ) -> Result<(), String> {
     let mut command = Command::new(clang);
-    command.arg("-O2").arg("-Wno-override-module");
+    if debug {
+        command.arg("-O0").arg("-g").arg("-gdwarf-4");
+    } else {
+        command.arg("-O2");
+    }
+    command.arg("-Wno-override-module");
     if use_lld {
         command.arg("-fuse-ld=lld");
     }
@@ -552,6 +646,12 @@ struct Generator<'ctx, 'p> {
     table: TypeTable,
     program: &'p Program,
     test_mode: bool,
+    options: CodegenOptions,
+    di_builder: Option<DebugInfoBuilder<'ctx>>,
+    di_file: Option<DIFile<'ctx>>,
+    di_cu: Option<DICompileUnit<'ctx>>,
+    di_subprogram: Option<DISubprogram<'ctx>>,
+    source_file_ptr: Option<PointerValue<'ctx>>,
 
     structs: HashMap<String, &'p StructDecl>,
     enums: HashMap<String, &'p EnumDecl>,
@@ -587,6 +687,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         table: &TypeTable,
         program: &'p Program,
         test_mode: bool,
+        options: CodegenOptions,
     ) -> Self {
         Self {
             context,
@@ -596,6 +697,12 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             table: table.clone(),
             program,
             test_mode,
+            options,
+            di_builder: None,
+            di_file: None,
+            di_cu: None,
+            di_subprogram: None,
+            source_file_ptr: None,
             structs: HashMap::new(),
             enums: HashMap::new(),
             traits: HashMap::new(),
@@ -622,11 +729,155 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
     fn run(&mut self) -> GResult<()> {
         self.collect_declarations();
         self.declare_runtime();
+        if self.options.debug {
+            self.init_debug_info();
+        }
         self.define_program_functions()?;
         if self.test_mode {
-            self.emit_test_runner()
+            self.emit_test_runner()?;
         } else {
-            self.emit_main_wrapper()
+            self.emit_main_wrapper()?;
+        }
+        if let Some(builder) = self.di_builder.take() {
+            builder.finalize();
+        }
+        Ok(())
+    }
+
+    fn init_debug_info(&mut self) {
+        let version = self.context.i32_type().const_int(3, false);
+        self.module
+            .add_basic_value_flag("Debug Info Version", FlagBehavior::Warning, version);
+        let source = if self.options.source_file.is_empty() {
+            "<input>"
+        } else {
+            self.options.source_file.as_str()
+        };
+        let path = Path::new(source);
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(source);
+        let directory = path
+            .parent()
+            .map(|parent| parent.to_string_lossy().to_string())
+            .filter(|parent| !parent.is_empty())
+            .unwrap_or_else(|| ".".to_string());
+        let (builder, compile_unit) = self.module.create_debug_info_builder(
+            false,
+            DWARFSourceLanguage::C,
+            name,
+            &directory,
+            "tessc",
+            false,
+            "",
+            0,
+            "",
+            DWARFEmissionKind::Full,
+            0,
+            false,
+            false,
+            "",
+            "",
+        );
+        self.di_file = Some(compile_unit.get_file());
+        self.di_cu = Some(compile_unit);
+        self.di_builder = Some(builder);
+    }
+
+    fn begin_debug_function(
+        &mut self,
+        name: &str,
+        key: &str,
+        span: Span,
+    ) -> Option<DISubprogram<'ctx>> {
+        let builder = self.di_builder.as_ref()?;
+        let compile_unit = self.di_cu?;
+        let file = compile_unit.get_file();
+        let line = span.start.line.max(1);
+        let subroutine = builder.create_subroutine_type(file, None, &[], DIFlags::PUBLIC);
+        let subprogram = builder.create_function(
+            compile_unit.as_debug_info_scope(),
+            name,
+            Some(key),
+            file,
+            line,
+            subroutine,
+            true,
+            true,
+            line,
+            DIFlags::PUBLIC,
+            false,
+        );
+        self.di_subprogram = Some(subprogram);
+        Some(subprogram)
+    }
+
+    fn emit_debug_location(&mut self, span: Span) {
+        let Some(builder) = self.di_builder.as_ref() else {
+            return;
+        };
+        let Some(subprogram) = self.di_subprogram else {
+            return;
+        };
+        let location = builder.create_debug_location(
+            self.context,
+            span.start.line.max(1),
+            span.start.column.max(1),
+            subprogram.as_debug_info_scope(),
+            None,
+        );
+        self.builder.set_current_debug_location(location);
+    }
+
+    fn source_file_pointer(&mut self) -> PointerValue<'ctx> {
+        if let Some(pointer) = self.source_file_ptr {
+            return pointer;
+        }
+        let file = if self.options.source_file.is_empty() {
+            "<input>"
+        } else {
+            self.options.source_file.as_str()
+        };
+        let global = self
+            .builder
+            .build_global_string_ptr(file, "tess.src.file")
+            .expect("source file global");
+        let pointer = global.as_pointer_value();
+        self.source_file_ptr = Some(pointer);
+        pointer
+    }
+
+    /// Record the current source location for runtime panic reports.
+    fn emit_set_loc(&mut self, span: Span) {
+        let file = self.source_file_pointer();
+        let i32_ty = self.context.i32_type();
+        let line = i32_ty.const_int(span.start.line as u64, false);
+        let column = i32_ty.const_int(span.start.column as u64, false);
+        self.call_runtime_void("tess_set_loc", &[file.into(), line.into(), column.into()]);
+    }
+
+    fn emit_frame_push(&mut self, name: &str, line: u32) {
+        let global = self
+            .builder
+            .build_global_string_ptr(name, "tess.frame.name")
+            .expect("frame name global");
+        let i32_ty = self.context.i32_type();
+        let line = i32_ty.const_int(line as u64, false);
+        self.call_runtime_void(
+            "tess_frame_push",
+            &[global.as_pointer_value().into(), line.into()],
+        );
+    }
+
+    fn emit_frame_pop(&mut self) {
+        self.call_runtime_void("tess_frame_pop", &[]);
+    }
+
+    fn emit_json_errors_flag(&mut self) {
+        if self.options.json_errors {
+            let i32_ty = self.context.i32_type();
+            self.call_runtime_void("tess_set_json_errors", &[i32_ty.const_int(1, false).into()]);
         }
     }
 
@@ -719,6 +970,42 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         self.declare_runtime_fn("tess_fs_copy", Some(i32_ty), &[ptr, i64_ty, ptr, i64_ty]);
         self.declare_runtime_fn("tess_fs_exists", Some(i32_ty), &[ptr, i64_ty]);
         self.declare_runtime_fn("tess_test_index", Some(i64_ty), &[i32_ty, ptr]);
+
+        // M4: structured panic context and Tess stack frames.
+        self.declare_runtime_fn("tess_set_loc", None, &[ptr, i32_ty, i32_ty]);
+        self.declare_runtime_fn("tess_set_json_errors", None, &[i32_ty]);
+        self.declare_runtime_fn("tess_frame_push", None, &[ptr, i32_ty]);
+        self.declare_runtime_fn("tess_frame_pop", None, &[]);
+        self.declare_runtime_fn("tess_panic_bounds", None, &[i64_ty, i64_ty]);
+
+        // M4: standard library primitives (§8 CLI subset).
+        self.declare_runtime_fn("tess_cli_env", Some(ptr), &[ptr]);
+        self.declare_runtime_fn("tess_fs_remove", Some(i32_ty), &[ptr, i64_ty]);
+        self.declare_runtime_fn("tess_fs_list_dir", Some(ptr), &[ptr, i64_ty]);
+        self.declare_runtime_fn("tess_io_read_line", Some(ptr), &[ptr]);
+        self.declare_runtime_fn("tess_io_std_handle", Some(i64_ty), &[i32_ty]);
+        self.declare_runtime_fn("tess_io_write", Some(i32_ty), &[i64_ty, ptr]);
+        self.declare_runtime_fn("tess_io_flush", Some(i32_ty), &[i64_ty]);
+        self.declare_runtime_fn("tess_process_run", Some(ptr), &[ptr, i64_ty, ptr]);
+        self.declare_runtime_fn("tess_path_join", Some(ptr), &[ptr, ptr]);
+        self.declare_runtime_fn("tess_path_basename", Some(ptr), &[ptr]);
+        self.declare_runtime_fn("tess_path_dirname", Some(ptr), &[ptr]);
+        self.declare_runtime_fn("tess_path_extension", Some(ptr), &[ptr]);
+        self.declare_runtime_fn("tess_str_split", Some(ptr), &[ptr, ptr]);
+        self.declare_runtime_fn("tess_str_parse_int", Some(i32_ty), &[ptr, ptr]);
+        self.declare_runtime_fn(
+            "tess_array_slice",
+            Some(ptr),
+            &[ptr, i64_ty, i64_ty, i64_ty, i32_ty],
+        );
+        self.declare_runtime_fn(
+            "tess_array_contains_int",
+            Some(i32_ty),
+            &[ptr, i64_ty, i64_ty],
+        );
+        self.declare_runtime_fn("tess_array_contains_str", Some(i32_ty), &[ptr, ptr]);
+        self.declare_runtime_fn("tess_array_contains_ptr", Some(i32_ty), &[ptr, ptr]);
+        self.declare_runtime_fn("tess_array_sort", None, &[ptr, i64_ty, i32_ty]);
     }
 
     fn declare_runtime_fn(
@@ -801,7 +1088,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         if !self.compiling.insert(key.clone()) {
             return Ok(value);
         }
-        self.compile_function_body(function, value, &params, &ret, &saved)?;
+        self.compile_function_body(function, value, &params, &ret, &saved, &function.name.name)?;
         self.compiling.remove(&key);
         Ok(value)
     }
@@ -814,6 +1101,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         params: &[Ty],
         ret: &Ty,
         subst: &HashMap<String, Ty>,
+        display_name: &str,
     ) -> GResult<()> {
         let saved_block = self.builder.get_insert_block();
         let saved_fn = self.current_fn;
@@ -830,6 +1118,17 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         self.current_entry = Some(entry);
         self.fn_ret = ret.clone();
         self.scopes.push(Scope::default());
+
+        let linkage = value
+            .get_name()
+            .to_str()
+            .unwrap_or(display_name)
+            .to_string();
+        if let Some(subprogram) = self.begin_debug_function(display_name, &linkage, function.span) {
+            value.set_subprogram(subprogram);
+        }
+        self.emit_debug_location(function.span);
+        self.emit_frame_push(display_name, function.span.start.line);
 
         for (index, (param, ty)) in function.params.iter().zip(params.iter()).enumerate() {
             let raw = value.get_nth_param(index as u32).expect("parameter value");
@@ -918,7 +1217,9 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             return Ok(value);
         }
         let saved_self = self.self_ty.replace(self_ty.clone());
-        let result = self.compile_function_body(method.decl, value, &params, &ret, &saved);
+        let display_name = format!("{type_name}.{}", method.decl.name.name);
+        let result =
+            self.compile_function_body(method.decl, value, &params, &ret, &saved, &display_name);
         self.self_ty = saved_self;
         self.compiling.remove(&key);
         result?;
@@ -969,6 +1270,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         let argc = wrapper.get_nth_param(0).expect("argc");
         let argv = wrapper.get_nth_param(1).expect("argv");
         self.call_runtime_void("tess_set_args", &[argc, argv]);
+        self.emit_json_errors_flag();
 
         let call = self
             .builder
@@ -1066,9 +1368,16 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             self.current_entry = Some(entry);
             self.fn_ret = Ty::Unit;
             self.scopes.push(Scope::default());
+            if let Some(subprogram) = self.begin_debug_function(&test.description, &key, test.span)
+            {
+                value.set_subprogram(subprogram);
+            }
+            self.emit_debug_location(test.span);
+            self.emit_frame_push(&test.description, test.span.start.line);
             self.compile_block(&test.body)?;
             if !self.is_terminated() {
                 self.emit_release_scope(0);
+                self.emit_frame_pop();
                 self.builder.build_return(None).expect("return from test");
             }
 
@@ -1094,6 +1403,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
 
         let argc = wrapper.get_nth_param(0).expect("argc");
         let argv = wrapper.get_nth_param(1).expect("argv");
+        self.emit_json_errors_flag();
         let index = self
             .call_runtime_value("tess_test_index", &[argc, argv])
             .expect("test index")
@@ -1136,6 +1446,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         self.scopes.push(Scope::default());
         for stmt in &block.stmts {
             self.ensure_open_block("stmt");
+            self.emit_debug_location(stmt_span(stmt));
             self.compile_stmt(stmt)?;
         }
 
@@ -1831,7 +2142,9 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             None => None,
         };
 
+        self.emit_debug_location(span);
         self.emit_release_all_scopes();
+        self.emit_frame_pop();
         match result {
             Some(value) => self
                 .builder
@@ -1839,7 +2152,6 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 .expect("return value"),
             None => self.builder.build_return(None).expect("return"),
         };
-        let _ = span;
         Ok(())
     }
 
@@ -2389,6 +2701,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             return error_at("E4001", "`panic` expects a String", args[0].span);
         }
         let value = self.ensure_owned(value);
+        self.emit_set_loc(span);
         self.call_runtime_void("tess_panic", &[value.basic()]);
         self.builder
             .build_unreachable()
@@ -2418,6 +2731,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         } else {
             self.emit_string_literal("assertion failed")
         };
+        self.emit_set_loc(span);
         self.call_runtime_void("tess_panic", &[message.basic()]);
         self.builder
             .build_unreachable()
@@ -2739,6 +3053,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             .expect("branch on zero divisor");
 
         self.builder.position_at_end(panic_bb);
+        self.emit_set_loc(span);
         self.call_runtime_void("tess_panic_div_zero", &[]);
         self.builder.build_unreachable().expect("unreachable");
 
@@ -2770,6 +3085,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 .build_conditional_branch(overflow, overflow_bb, ok_bb)
                 .expect("branch on division overflow");
             self.builder.position_at_end(overflow_bb);
+            self.emit_set_loc(span);
             self.call_runtime_void("tess_panic_overflow", &[]);
             self.builder.build_unreachable().expect("unreachable");
             self.builder.position_at_end(ok_bb);
@@ -2859,6 +3175,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             .expect("branch on overflow");
 
         self.builder.position_at_end(panic_bb);
+        self.emit_set_loc(span);
         self.call_runtime_void("tess_panic_overflow", &[]);
         self.builder.build_unreachable().expect("unreachable");
 
@@ -2890,7 +3207,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         let destination_ty = self.int_type(to);
 
         if to_bits < from_bits && !unchecked {
-            self.check_range(value.int_value(), from, to)?;
+            self.check_range(value.int_value(), from, to, span)?;
         }
 
         let casted = if to_bits < from_bits {
@@ -2909,7 +3226,13 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         Ok(CValue::int(to, casted))
     }
 
-    fn check_range(&mut self, value: IntValue<'ctx>, from: IntTy, to: IntTy) -> GResult<()> {
+    fn check_range(
+        &mut self,
+        value: IntValue<'ctx>,
+        from: IntTy,
+        to: IntTy,
+        span: Span,
+    ) -> GResult<()> {
         let source_ty = self.int_type(from);
         let to_bits = self.int_type(to).get_bit_width();
 
@@ -2961,6 +3284,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             .build_conditional_branch(out_of_range, panic_bb, ok_bb)
             .expect("branch on cast range");
         self.builder.position_at_end(panic_bb);
+        self.emit_set_loc(span);
         self.call_runtime_void("tess_panic_overflow", &[]);
         self.builder.build_unreachable().expect("unreachable");
         self.builder.position_at_end(ok_bb);
@@ -3111,8 +3435,8 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             .expect("branch on index bounds");
 
         self.builder.position_at_end(panic_bb);
-        let message = self.emit_string_literal("index out of bounds");
-        self.call_runtime_void("tess_panic", &[message.basic()]);
+        self.emit_set_loc(index.span);
+        self.call_runtime_void("tess_panic_bounds", &[index_value.into(), len.into()]);
         self.builder.build_unreachable().expect("unreachable");
 
         self.builder.position_at_end(ok_bb);
@@ -3255,6 +3579,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             }
         };
         self.emit_release_all_scopes();
+        self.emit_frame_pop();
         self.builder
             .build_return(Some(&bad_value.basic()))
             .expect("return early");
@@ -3387,6 +3712,77 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 Ok(CValue::string(result.into_pointer_value(), true))
             }
             "to_string" if args.is_empty() => Ok(receiver_value),
+            "split" if args.len() == 1 => {
+                let separator = self.compile_expr(&args[0], Some(&Ty::String))?;
+                if separator.ty != Ty::String {
+                    return error_at("E4001", "split expects a String separator", args[0].span);
+                }
+                let separator = self.ensure_owned(separator);
+                let result = self
+                    .call_runtime_value(
+                        "tess_str_split",
+                        &[receiver_value.basic(), separator.basic()],
+                    )
+                    .expect("split")
+                    .into_pointer_value();
+                self.release_temp(receiver_value);
+                self.release_temp(separator);
+                Ok(CValue::composite(Ty::Array(Box::new(Ty::String)), result))
+            }
+            "parse_int" if args.is_empty() => {
+                let out = self.entry_alloca(&Ty::int_default(), "parse.value");
+                let ok = self
+                    .call_runtime_value("tess_str_parse_int", &[receiver_value.basic(), out.into()])
+                    .expect("parse_int")
+                    .into_int_value();
+                self.release_temp(receiver_value);
+                let ty = Ty::Option(Box::new(Ty::int_default()));
+                let zero = self.context.i32_type().const_zero();
+                let parsed = self
+                    .builder
+                    .build_int_compare(IntPredicate::NE, ok, zero, "parse.ok")
+                    .expect("parse compare");
+                let some_bb = self.append_block("parse.some");
+                let none_bb = self.append_block("parse.none");
+                let merge = self.append_block("parse.end");
+                self.builder
+                    .build_conditional_branch(parsed, some_bb, none_bb)
+                    .expect("branch on parse");
+
+                self.builder.position_at_end(some_bb);
+                let value = self
+                    .builder
+                    .build_load(self.context.i64_type(), out, "parse.load")
+                    .expect("load parsed value")
+                    .into_int_value();
+                let some =
+                    self.construct_variant_value(&ty, 0, &[CValue::int(IntTy::I64, value)])?;
+                self.builder
+                    .build_unconditional_branch(merge)
+                    .expect("parse some");
+                let some_block = some_bb;
+
+                self.builder.position_at_end(none_bb);
+                let none = self.construct_variant_value(&ty, 1, &[])?;
+                self.builder
+                    .build_unconditional_branch(merge)
+                    .expect("parse none");
+                let none_block = none_bb;
+
+                self.builder.position_at_end(merge);
+                let phi = self
+                    .builder
+                    .build_phi(self.ptr_type(), "parse.result")
+                    .expect("parse phi");
+                phi.add_incoming(&[
+                    (&some.pointer() as &dyn BasicValue<'ctx>, some_block),
+                    (&none.pointer() as &dyn BasicValue<'ctx>, none_block),
+                ]);
+                Ok(CValue::composite(
+                    ty,
+                    phi.as_basic_value().into_pointer_value(),
+                ))
+            }
             _ => unsupported(&format!("String method `{method}`"), span),
         }
     }
@@ -3595,6 +3991,117 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 self.builder
                     .build_store(element, value.basic())
                     .expect("store set element");
+                Ok(CValue::unit())
+            }
+            "contains" if args.len() == 1 => {
+                let value = self.compile_expr(&args[0], Some(&elem_ty))?;
+                let value = self.coerce(value, &elem_ty, args[0].span)?;
+                let result = match &elem_ty {
+                    Ty::Int(ty) => {
+                        let widened = if ty.is_signed() {
+                            self.builder.build_int_s_extend(
+                                value.int_value(),
+                                i64_ty,
+                                "contains.sext",
+                            )
+                        } else {
+                            self.builder.build_int_z_extend(
+                                value.int_value(),
+                                i64_ty,
+                                "contains.zext",
+                            )
+                        }
+                        .expect("widen contains value");
+                        let elem_size = self.value_size_align(&elem_ty).0.max(1) as u64;
+                        self.call_runtime_value(
+                            "tess_array_contains_int",
+                            &[
+                                object.into(),
+                                widened.into(),
+                                i64_ty.const_int(elem_size, false).into(),
+                            ],
+                        )
+                        .expect("array contains int")
+                        .into_int_value()
+                    }
+                    Ty::Bool => {
+                        let widened = self
+                            .builder
+                            .build_int_z_extend(value.int_value(), i64_ty, "contains.bool")
+                            .expect("widen bool");
+                        self.call_runtime_value(
+                            "tess_array_contains_int",
+                            &[
+                                object.into(),
+                                widened.into(),
+                                i64_ty.const_int(1, false).into(),
+                            ],
+                        )
+                        .expect("array contains bool")
+                        .into_int_value()
+                    }
+                    Ty::String => {
+                        let value = self.ensure_owned(value);
+                        let result = self
+                            .call_runtime_value(
+                                "tess_array_contains_str",
+                                &[object.into(), value.basic()],
+                            )
+                            .expect("array contains string")
+                            .into_int_value();
+                        self.release_temp(value);
+                        result
+                    }
+                    _ => self
+                        .call_runtime_value(
+                            "tess_array_contains_ptr",
+                            &[object.into(), value.pointer().into()],
+                        )
+                        .expect("array contains pointer")
+                        .into_int_value(),
+                };
+                Ok(CValue::boolean(self.i32_to_bool(result.into())))
+            }
+            "slice" if args.len() == 2 => {
+                let start = self.compile_expr(&args[0], Some(&Ty::int_default()))?;
+                let start = self.coerce(start, &Ty::int_default(), args[0].span)?;
+                let end = self.compile_expr(&args[1], Some(&Ty::int_default()))?;
+                let end = self.coerce(end, &Ty::int_default(), args[1].span)?;
+                let elem_size = self.value_size_align(&elem_ty).0.max(1) as u64;
+                let retain = if elem_ty == Ty::String { 1 } else { 0 };
+                let result = self
+                    .call_runtime_value(
+                        "tess_array_slice",
+                        &[
+                            object.into(),
+                            start.int_value().into(),
+                            end.int_value().into(),
+                            i64_ty.const_int(elem_size, false).into(),
+                            self.context.i32_type().const_int(retain, false).into(),
+                        ],
+                    )
+                    .expect("array slice")
+                    .into_pointer_value();
+                Ok(CValue::composite(Ty::Array(Box::new(elem_ty)), result))
+            }
+            "sort" if args.is_empty() => {
+                let (kind, elem_size) = match &elem_ty {
+                    Ty::Int(ty) => (
+                        if ty.is_signed() { 0 } else { 1 },
+                        self.value_size_align(&elem_ty).0.max(1),
+                    ),
+                    Ty::Bool => (1, 1),
+                    Ty::String => (2, 8),
+                    other => return unsupported(&format!("sort on `{other}` elements"), span),
+                };
+                self.call_runtime_void(
+                    "tess_array_sort",
+                    &[
+                        object.into(),
+                        i64_ty.const_int(elem_size, false).into(),
+                        self.context.i32_type().const_int(kind, false).into(),
+                    ],
+                );
                 Ok(CValue::unit())
             }
             "pop" if args.is_empty() => {
@@ -3849,6 +4356,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     .expect("branch on unwrap");
                 self.builder.position_at_end(panic_bb);
                 let message = self.emit_string_literal("unwrap on an empty value");
+                self.emit_set_loc(span);
                 self.call_runtime_void("tess_panic", &[message.basic()]);
                 self.builder.build_unreachable().expect("unreachable");
                 self.builder.position_at_end(ok_bb);
@@ -3867,6 +4375,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     .expect("branch on unwrap_err");
                 self.builder.position_at_end(panic_bb);
                 let message = self.emit_string_literal("unwrap_err on ok");
+                self.emit_set_loc(span);
                 self.call_runtime_void("tess_panic", &[message.basic()]);
                 self.builder.build_unreachable().expect("unreachable");
                 self.builder.position_at_end(ok_bb);
@@ -3918,8 +4427,413 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     .expect("exists bool");
                 Ok(CValue::boolean(nonzero))
             }
+            "std::cli::env" => {
+                let name = self.compile_expr(&args[0], Some(&Ty::String))?;
+                let name = self.coerce(name, &Ty::String, args[0].span)?;
+                let pointer = self
+                    .call_runtime_value("tess_cli_env", &[name.basic()])
+                    .expect("cli env")
+                    .into_pointer_value();
+                self.release_temp(name);
+                let ty = self.ty_of_span(span)?;
+                self.finish_option_string(ty, pointer)
+            }
+            "std::io::stdin" | "std::io::stdout" | "std::io::stderr" => {
+                let result_ty = self.ty_of_span(span)?;
+                let handle = match full {
+                    "std::io::stdin" => 0u64,
+                    "std::io::stdout" => 1,
+                    _ => 2,
+                };
+                let value = self
+                    .call_runtime_value(
+                        "tess_io_std_handle",
+                        &[self.context.i32_type().const_int(handle, false).into()],
+                    )
+                    .expect("io handle")
+                    .into_int_value();
+                self.construct_variant_value(&result_ty, 0, &[CValue::int(IntTy::I64, value)])
+            }
+            "std::io::read_line" => self.compile_io_read_line(span),
+            "std::io::write" => {
+                let result_ty = self.ty_of_span(span)?;
+                let stream = self.compile_expr(&args[0], Some(&Ty::int_default()))?;
+                let stream = self.coerce(stream, &Ty::int_default(), args[0].span)?;
+                let text = self.compile_expr(&args[1], Some(&Ty::String))?;
+                let text = self.coerce(text, &Ty::String, args[1].span)?;
+                let code = self
+                    .call_runtime_value("tess_io_write", &[stream.int_value().into(), text.basic()])
+                    .expect("io write")
+                    .into_int_value();
+                self.release_temp(text);
+                self.finish_unit_result(result_ty, code, "io.write")
+            }
+            "std::io::flush" => {
+                let result_ty = self.ty_of_span(span)?;
+                let stream = self.compile_expr(&args[0], Some(&Ty::int_default()))?;
+                let stream = self.coerce(stream, &Ty::int_default(), args[0].span)?;
+                let code = self
+                    .call_runtime_value("tess_io_flush", &[stream.int_value().into()])
+                    .expect("io flush")
+                    .into_int_value();
+                self.finish_unit_result(result_ty, code, "io.flush")
+            }
+            "std::fs::remove" => {
+                let result_ty = self.ty_of_span(span)?;
+                let path = self.compile_expr(&args[0], Some(&Ty::String))?;
+                let path = self.coerce(path, &Ty::String, args[0].span)?;
+                let (data, len) = self.string_data_len(&path);
+                let code = self
+                    .call_runtime_value("tess_fs_remove", &[data.into(), len.into()])
+                    .expect("fs remove")
+                    .into_int_value();
+                self.release_temp(path);
+                self.finish_unit_result(result_ty, code, "fs.remove")
+            }
+            "std::fs::list_dir" => self.compile_fs_list_dir(args, span),
+            "std::process::run" => self.compile_process_run(args, span),
+            "std::path::join" => {
+                let a = self.compile_expr(&args[0], Some(&Ty::String))?;
+                let a = self.coerce(a, &Ty::String, args[0].span)?;
+                let b = self.compile_expr(&args[1], Some(&Ty::String))?;
+                let b = self.coerce(b, &Ty::String, args[1].span)?;
+                let result = self
+                    .call_runtime_value("tess_path_join", &[a.basic(), b.basic()])
+                    .expect("path join")
+                    .into_pointer_value();
+                self.release_temp(a);
+                self.release_temp(b);
+                Ok(CValue::string(result, true))
+            }
+            "std::path::basename" | "std::path::dirname" => {
+                let path = self.compile_expr(&args[0], Some(&Ty::String))?;
+                let path = self.coerce(path, &Ty::String, args[0].span)?;
+                let runtime = if full == "std::path::basename" {
+                    "tess_path_basename"
+                } else {
+                    "tess_path_dirname"
+                };
+                let result = self
+                    .call_runtime_value(runtime, &[path.basic()])
+                    .expect("path part")
+                    .into_pointer_value();
+                self.release_temp(path);
+                Ok(CValue::string(result, true))
+            }
+            "std::path::extension" => {
+                let ty = self.ty_of_span(span)?;
+                let path = self.compile_expr(&args[0], Some(&Ty::String))?;
+                let path = self.coerce(path, &Ty::String, args[0].span)?;
+                let result = self
+                    .call_runtime_value("tess_path_extension", &[path.basic()])
+                    .expect("path extension")
+                    .into_pointer_value();
+                self.release_temp(path);
+                self.finish_option_string(ty, result)
+            }
             _ => unsupported(&format!("standard library function `{full}`"), span),
         }
+    }
+
+    fn finish_option_string(
+        &mut self,
+        ty: Ty,
+        pointer: PointerValue<'ctx>,
+    ) -> GResult<CValue<'ctx>> {
+        let some_bb = self.append_block("option.some");
+        let none_bb = self.append_block("option.none");
+        let merge = self.append_block("option.end");
+        let is_null = self
+            .builder
+            .build_is_null(pointer, "option.null")
+            .expect("null check");
+        self.builder
+            .build_conditional_branch(is_null, none_bb, some_bb)
+            .expect("branch on option");
+
+        self.builder.position_at_end(none_bb);
+        let none = self.construct_variant_value(&ty, 1, &[])?;
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("none branch");
+        let none_block = none_bb;
+
+        self.builder.position_at_end(some_bb);
+        let some = self.construct_variant_value(&ty, 0, &[CValue::string(pointer, true)])?;
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("some branch");
+        let some_block = some_bb;
+
+        self.builder.position_at_end(merge);
+        let phi = self
+            .builder
+            .build_phi(self.ptr_type(), "option.result")
+            .expect("option phi");
+        phi.add_incoming(&[
+            (&none.pointer() as &dyn BasicValue<'ctx>, none_block),
+            (&some.pointer() as &dyn BasicValue<'ctx>, some_block),
+        ]);
+        let inner = match &ty {
+            Ty::Option(inner) => (**inner).clone(),
+            _ => Ty::String,
+        };
+        Ok(CValue::composite(
+            Ty::Option(Box::new(inner)),
+            phi.as_basic_value().into_pointer_value(),
+        ))
+    }
+
+    fn finish_pointer_result(
+        &mut self,
+        result_ty: Ty,
+        pointer: PointerValue<'ctx>,
+        ok_ty: Ty,
+        prefix: &str,
+    ) -> GResult<CValue<'ctx>> {
+        let ok_bb = self.append_block(&format!("{prefix}.ok"));
+        let err_bb = self.append_block(&format!("{prefix}.err"));
+        let merge = self.append_block(&format!("{prefix}.end"));
+        let is_null = self
+            .builder
+            .build_is_null(pointer, "result.null")
+            .expect("null check");
+        self.builder
+            .build_conditional_branch(is_null, err_bb, ok_bb)
+            .expect("branch on result");
+
+        self.builder.position_at_end(ok_bb);
+        let ok =
+            self.construct_variant_value(&result_ty, 0, &[CValue::composite(ok_ty, pointer)])?;
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("ok branch");
+        let ok_block = ok_bb;
+
+        self.builder.position_at_end(err_bb);
+        let error = self.construct_last_error()?;
+        let err = self.construct_variant_value(&result_ty, 1, &[error])?;
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("err branch");
+        let err_block = err_bb;
+
+        self.builder.position_at_end(merge);
+        let phi = self
+            .builder
+            .build_phi(self.ptr_type(), "result.value")
+            .expect("result phi");
+        phi.add_incoming(&[
+            (&ok.pointer() as &dyn BasicValue<'ctx>, ok_block),
+            (&err.pointer() as &dyn BasicValue<'ctx>, err_block),
+        ]);
+        Ok(CValue::composite(
+            result_ty,
+            phi.as_basic_value().into_pointer_value(),
+        ))
+    }
+
+    fn compile_io_read_line(&mut self, span: Span) -> GResult<CValue<'ctx>> {
+        let result_ty = self.ty_of_span(span)?;
+        let i64_ty = self.context.i64_type();
+        let out_len = self.entry_alloca(&Ty::int_default(), "io.line_len");
+        let pointer = self
+            .call_runtime_value("tess_io_read_line", &[out_len.into()])
+            .expect("read line")
+            .into_pointer_value();
+        let ok_bb = self.append_block("io.line.ok");
+        let err_bb = self.append_block("io.line.err");
+        let merge = self.append_block("io.line.end");
+        let is_null = self
+            .builder
+            .build_is_null(pointer, "io.line.null")
+            .expect("null check");
+        self.builder
+            .build_conditional_branch(is_null, err_bb, ok_bb)
+            .expect("branch on read line");
+
+        self.builder.position_at_end(ok_bb);
+        let length = self
+            .builder
+            .build_load(i64_ty, out_len, "io.line.len")
+            .expect("load line len");
+        let text = self
+            .call_runtime_value("tess_str_new", &[pointer.into(), length])
+            .expect("line string")
+            .into_pointer_value();
+        self.call_runtime_void("tess_free", &[pointer.into()]);
+        let ok = self.construct_variant_value(&result_ty, 0, &[CValue::string(text, true)])?;
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("line ok");
+        let ok_block = ok_bb;
+
+        self.builder.position_at_end(err_bb);
+        let error = self.construct_last_error()?;
+        let err = self.construct_variant_value(&result_ty, 1, &[error])?;
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("line err");
+        let err_block = err_bb;
+
+        self.builder.position_at_end(merge);
+        let phi = self
+            .builder
+            .build_phi(self.ptr_type(), "io.line.result")
+            .expect("line phi");
+        phi.add_incoming(&[
+            (&ok.pointer() as &dyn BasicValue<'ctx>, ok_block),
+            (&err.pointer() as &dyn BasicValue<'ctx>, err_block),
+        ]);
+        Ok(CValue::composite(
+            result_ty,
+            phi.as_basic_value().into_pointer_value(),
+        ))
+    }
+
+    fn compile_fs_list_dir(&mut self, args: &[Expr], span: Span) -> GResult<CValue<'ctx>> {
+        let result_ty = self.ty_of_span(span)?;
+        let path = self.compile_expr(&args[0], Some(&Ty::String))?;
+        let path = self.coerce(path, &Ty::String, args[0].span)?;
+        let (data, len) = self.string_data_len(&path);
+        let pointer = self
+            .call_runtime_value("tess_fs_list_dir", &[data.into(), len.into()])
+            .expect("fs list_dir")
+            .into_pointer_value();
+        self.release_temp(path);
+        self.finish_pointer_result(
+            result_ty,
+            pointer,
+            Ty::Array(Box::new(Ty::String)),
+            "fs.list",
+        )
+    }
+
+    fn compile_process_run(&mut self, args: &[Expr], span: Span) -> GResult<CValue<'ctx>> {
+        let result_ty = self.ty_of_span(span)?;
+        let program = self.compile_expr(&args[0], Some(&Ty::String))?;
+        let program = self.coerce(program, &Ty::String, args[0].span)?;
+        let (program_data, program_len) = self.string_data_len(&program);
+        let arg_ty = self.ty_of(&args[1])?;
+        let args_value = self.compile_expr(&args[1], Some(&arg_ty))?;
+        let array_ptr = args_value.pointer();
+        let pointer = self
+            .call_runtime_value(
+                "tess_process_run",
+                &[program_data.into(), program_len.into(), array_ptr.into()],
+            )
+            .expect("process run")
+            .into_pointer_value();
+        self.release_temp(program);
+
+        let ok_bb = self.append_block("process.ok");
+        let err_bb = self.append_block("process.err");
+        let merge = self.append_block("process.end");
+        let is_null = self
+            .builder
+            .build_is_null(pointer, "process.null")
+            .expect("null check");
+        self.builder
+            .build_conditional_branch(is_null, err_bb, ok_bb)
+            .expect("branch on process");
+
+        self.builder.position_at_end(ok_bb);
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.ptr_type();
+        let raw_ty = self
+            .context
+            .struct_type(&[i64_ty.into(), ptr_ty.into(), ptr_ty.into()], false);
+        let code_ptr = self
+            .builder
+            .build_struct_gep(raw_ty, pointer, 0, "process.code")
+            .expect("process code");
+        let code = self
+            .builder
+            .build_load(i64_ty, code_ptr, "process.code")
+            .expect("load process code")
+            .into_int_value();
+        let out_ptr = self
+            .builder
+            .build_struct_gep(raw_ty, pointer, 1, "process.out")
+            .expect("process out");
+        let out = self
+            .builder
+            .build_load(ptr_ty, out_ptr, "process.out")
+            .expect("load process out")
+            .into_pointer_value();
+        let err_ptr = self
+            .builder
+            .build_struct_gep(raw_ty, pointer, 2, "process.err")
+            .expect("process err");
+        let err = self
+            .builder
+            .build_load(ptr_ty, err_ptr, "process.err")
+            .expect("load process err")
+            .into_pointer_value();
+        self.call_runtime_void("tess_free", &[pointer.into()]);
+        let output = self.construct_output(code, out, err)?;
+        let ok = self.construct_variant_value(&result_ty, 0, &[output])?;
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("process ok");
+        let ok_block = ok_bb;
+
+        self.builder.position_at_end(err_bb);
+        let error = self.construct_last_error()?;
+        let err_value = self.construct_variant_value(&result_ty, 1, &[error])?;
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("process err");
+        let err_block = err_bb;
+
+        self.builder.position_at_end(merge);
+        let phi = self
+            .builder
+            .build_phi(self.ptr_type(), "process.result")
+            .expect("process phi");
+        phi.add_incoming(&[
+            (&ok.pointer() as &dyn BasicValue<'ctx>, ok_block),
+            (&err_value.pointer() as &dyn BasicValue<'ctx>, err_block),
+        ]);
+        Ok(CValue::composite(
+            result_ty,
+            phi.as_basic_value().into_pointer_value(),
+        ))
+    }
+
+    fn construct_output(
+        &mut self,
+        code: IntValue<'ctx>,
+        out: PointerValue<'ctx>,
+        err: PointerValue<'ctx>,
+    ) -> GResult<CValue<'ctx>> {
+        let ty = Ty::Struct("Output".to_string(), vec![]);
+        let inst = self.struct_inst(&ty)?;
+        let struct_ty = self.struct_llvm_ty(&ty, &inst);
+        let size = self.struct_inst_size(&inst);
+        let pointer = self.alloc_object(size);
+        let fields = [
+            ("code", CValue::int(IntTy::I64, code)),
+            ("stdout", CValue::string(out, false)),
+            ("stderr", CValue::string(err, false)),
+        ];
+        for (name, value) in fields {
+            let index = inst
+                .fields
+                .iter()
+                .position(|field| field.name == name)
+                .unwrap_or(0) as u32;
+            let field_ty = inst.fields[index as usize].ty.clone();
+            let stored = self.stored_value(&field_ty, value);
+            let field_ptr = self
+                .builder
+                .build_struct_gep(struct_ty, pointer, index, "output.field")
+                .expect("output field");
+            self.builder
+                .build_store(field_ptr, stored)
+                .expect("store output field");
+        }
+        Ok(CValue::composite(ty, pointer))
     }
 
     fn compile_fs_read_text(&mut self, args: &[Expr], span: Span) -> GResult<CValue<'ctx>> {
@@ -5035,6 +5949,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
     }
 
     fn emit_default_return(&mut self, ret: &Ty) {
+        self.emit_frame_pop();
         match ret {
             Ty::Unit => {
                 self.builder.build_return(None).expect("default return");
@@ -5401,6 +6316,22 @@ fn align_up(offset: u64, align: u64) -> u64 {
         offset
     } else {
         offset.div_ceil(align) * align
+    }
+}
+
+fn stmt_span(stmt: &Stmt) -> Span {
+    match stmt {
+        Stmt::Let(item) => item.span,
+        Stmt::Expr(item) => item.span,
+        Stmt::Assign(item) => item.span,
+        Stmt::If(item) => item.span,
+        Stmt::While(item) => item.span,
+        Stmt::For(item) => item.span,
+        Stmt::Match(item) => item.span,
+        Stmt::Return(item) => item.span,
+        Stmt::Break(span) => *span,
+        Stmt::Continue(span) => *span,
+        Stmt::Block(block) => block.span,
     }
 }
 

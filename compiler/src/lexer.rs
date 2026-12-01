@@ -8,11 +8,29 @@ use crate::diagnostic::Diagnostic;
 use crate::span::{Pos, Span};
 use crate::token::{keyword, Token, TokenKind};
 
+/// A comment captured while lexing.
+///
+/// Line comments keep their `//` prefix; block comments keep both delimiters.
+/// Documentation comments are marked by `is_doc` (`///` and `/**`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Comment {
+    pub span: Span,
+    pub text: String,
+    pub is_block: bool,
+    pub is_doc: bool,
+}
+
 pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
+    let (tokens, _comments, diagnostics) = lex_with_trivia(source);
+    (tokens, diagnostics)
+}
+
+/// Like [`lex`], but also returns the comments that were skipped as trivia.
+pub fn lex_with_trivia(source: &str) -> (Vec<Token>, Vec<Comment>, Vec<Diagnostic>) {
     let chars: Vec<char> = source.chars().collect();
     let mut lexer = Lexer::new(chars);
     lexer.run();
-    (lexer.tokens, lexer.diagnostics)
+    (lexer.tokens, lexer.comments, lexer.diagnostics)
 }
 
 struct Lexer {
@@ -21,6 +39,7 @@ struct Lexer {
     line: u32,
     column: u32,
     tokens: Vec<Token>,
+    comments: Vec<Comment>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -32,6 +51,7 @@ impl Lexer {
             line: 1,
             column: 1,
             tokens: Vec::new(),
+            comments: Vec::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -110,12 +130,21 @@ impl Lexer {
                     self.bump();
                 }
                 Some('/') if self.peek_at(1) == Some('/') => {
+                    let start = self.pos();
                     while let Some(ch) = self.peek() {
                         if ch == '\n' {
                             break;
                         }
                         self.bump();
                     }
+                    let text: String = self.chars[start.offset..self.index].iter().collect();
+                    let is_doc = text.starts_with("///") && !text.starts_with("////");
+                    self.comments.push(Comment {
+                        span: span_between(start, self.pos()),
+                        text,
+                        is_block: false,
+                        is_doc,
+                    });
                 }
                 Some('/') if self.peek_at(1) == Some('*') => {
                     self.skip_block_comment();
@@ -133,6 +162,7 @@ impl Lexer {
         while depth > 0 {
             match (self.peek(), self.peek_at(1)) {
                 (None, _) => {
+                    self.record_block_comment(start);
                     self.error(
                         span_between(start, self.pos()),
                         "E1006",
@@ -155,6 +185,19 @@ impl Lexer {
                 }
             }
         }
+        self.record_block_comment(start);
+    }
+
+    fn record_block_comment(&mut self, start: Pos) {
+        let end = self.pos();
+        let text: String = self.chars[start.offset..end.offset].iter().collect();
+        let is_doc = text.starts_with("/**");
+        self.comments.push(Comment {
+            span: span_between(start, end),
+            text,
+            is_block: true,
+            is_doc,
+        });
     }
 
     fn lex_ident(&mut self, start: Pos) {

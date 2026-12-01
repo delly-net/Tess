@@ -1,0 +1,18 @@
+//| module header comment
+import std::cli;
+
+/// Adds two numbers.
+fn add(a:Int,b:Int)->Int{
+return a+b;
+}
+
+fn main()->Unit{
+let x=add(1,2);// trailing comment
+/* block comment */
+if(x>2){
+print(format("{}",x));
+}else{
+print("no");
+}
+return;
+}

@@ -1,0 +1,25 @@
+/// A point in 2D space.
+pub struct Point {
+    /// Horizontal coordinate.
+    pub x: Int,
+    /// Vertical coordinate.
+    pub y: Int,
+}
+
+/// Colors used by the CLI.
+pub enum Color {
+    Red,
+    Green,
+}
+
+/// Adds two numbers and returns the sum.
+pub fn add(a: Int, b: Int) -> Int {
+    return a + b;
+}
+
+/// Not part of the public surface.
+fn hidden() -> Unit {
+    return;
+}
+
+const LIMIT: Int = 10;

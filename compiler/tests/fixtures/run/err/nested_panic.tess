@@ -1,0 +1,14 @@
+fn inner() -> Unit {
+    panic("nested");
+    return;
+}
+
+fn outer() -> Unit {
+    inner();
+    return;
+}
+
+fn main() -> Unit {
+    outer();
+    return;
+}
