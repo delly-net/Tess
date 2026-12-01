@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 build = "build.rs"
 default-run = "tessc"
-description = "Tess compiler (M0-M3 frontend/codegen, M4 toolchain: DWARF, DAP, fmt, doc)"
+description = "Tess compiler (M0-M4 frontend/codegen/toolchain, M5 COW arrays and bootstrap frontend)"
 license = "MIT"
 
 [lib]

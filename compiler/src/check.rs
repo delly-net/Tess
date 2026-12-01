@@ -2831,6 +2831,9 @@ impl Checker {
                 }
                 self.expect(&left_ty, &right_ty, span);
                 let result = self.resolve(&left_ty);
+                if matches!(op, BinaryOp::Add) && result == Ty::String {
+                    return Ty::String;
+                }
                 if result.is_numeric() || matches!(result, Ty::Var(_) | Ty::Generic(_) | Ty::Error)
                 {
                     result

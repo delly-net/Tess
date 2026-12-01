@@ -1,0 +1,62 @@
+/// Minimal JSON string escaping for §7.3 JSON Lines diagnostics.
+fn json_escape(text: String) -> String {
+    var out = "";
+    let chars = text.chars();
+    var i = 0;
+    while (i < chars.len()) {
+        let c = chars[i];
+        if (c == "\"") {
+            out = out + "\\\"";
+        } else if (c == "\\") {
+            out = out + "\\\\";
+        } else if (c == "\n") {
+            out = out + "\\n";
+        } else if (c == "\t") {
+            out = out + "\\t";
+        } else if (c == "\r") {
+            out = out + "\\r";
+        } else {
+            out = out + c;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn print_diagnostic_json(path: String, diag: Diagnostic) -> Unit {
+    let file = json_escape(path);
+    let message = json_escape(diag.message);
+    let line = "{\"code\":\"" + diag.code + "\",\"severity\":\"error\",\"message\":\""
+        + message + "\",\"span\":{\"file\":\"" + file + "\",\"start\":{\"line\":"
+        + diag.line.to_string() + ",\"column\":" + diag.col.to_string()
+        + "},\"end\":{\"line\":" + diag.end_line.to_string() + ",\"column\":"
+        + diag.end_col.to_string() + "}},\"notes\":[],\"fixes\":[]}";
+    print(line + "\n");
+    return;
+}
+
+fn print_diagnostic_human(path: String, diag: Diagnostic) -> Unit {
+    let line = format(
+        "{}:{}:{}: error[{}]: {}",
+        path,
+        diag.line,
+        diag.col,
+        diag.code,
+        diag.message,
+    );
+    eprintln(line);
+    return;
+}
+
+fn print_diagnostic_digest(diag: Diagnostic) -> Unit {
+    let line = format(
+        "{} {} {} {} {}",
+        diag.code,
+        diag.line,
+        diag.col,
+        diag.end_line,
+        diag.end_col,
+    );
+    print(line + "\n");
+    return;
+}

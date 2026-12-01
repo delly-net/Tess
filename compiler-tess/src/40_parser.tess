@@ -1,0 +1,1052 @@
+/// Bootstrap syntax-only parser: mirrors `compiler/src/parser.rs` (§4).
+///
+/// The parser validates syntax and produces the same E2xxx diagnostics as the
+/// reference implementation; it intentionally does not build an AST.
+struct Parser {
+    var tokens: [Token],
+    var pos: Int,
+    var diagnostics: [Diagnostic],
+    var allow_struct_literals: Bool,
+}
+
+impl Parser {
+    fn new(tokens: [Token], diagnostics: [Diagnostic]) -> Parser {
+        return Parser {
+            tokens: tokens,
+            pos: 0,
+            diagnostics: diagnostics,
+            allow_struct_literals: true,
+        };
+    }
+
+    fn peek_kind(self: &Self) -> String {
+        return self.tokens[self.pos].kind;
+    }
+
+    fn check(self: &Self, kind: String) -> Bool {
+        return self.peek_kind() == kind;
+    }
+
+    fn at_eof(self: &Self) -> Bool {
+        return self.check("eof");
+    }
+
+    fn bump(self: &var Self) -> Unit {
+        if (self.pos + 1 < self.tokens.len()) {
+            self.pos = self.pos + 1;
+        }
+        return;
+    }
+
+    fn eat(self: &var Self, kind: String) -> Bool {
+        if (self.check(kind)) {
+            self.bump();
+            return true;
+        }
+        return false;
+    }
+
+    fn error(self: &var Self, code: String, message: String) -> Unit {
+        let token = self.tokens[self.pos];
+        let diag = Diagnostic {
+            code: code,
+            message: message,
+            line: token.line,
+            col: token.col,
+            end_line: token.end_line,
+            end_col: token.end_col,
+        };
+        self.diagnostics.push(diag);
+        return;
+    }
+
+    fn found(self: &Self) -> String {
+        let token = self.tokens[self.pos];
+        if (token.kind == "eof") {
+            return "end of file";
+        }
+        return "`" + token.text + "`";
+    }
+
+    fn expect(self: &var Self, kind: String, code: String, message: String) -> Bool {
+        if (self.check(kind)) {
+            self.bump();
+            return true;
+        }
+        let full = format("{}, found {}", message, self.found());
+        self.error(code, full);
+        return false;
+    }
+
+    fn expect_semi(self: &var Self) -> Unit {
+        self.expect(";", "E2001", "expected `;` after statement");
+        return;
+    }
+
+    fn expect_ident(self: &var Self, message: String) -> Bool {
+        if (self.check("ident")) {
+            self.bump();
+            return true;
+        }
+        let full = format("{}, found {}", message, self.found());
+        self.error("E2007", full);
+        return false;
+    }
+
+    fn insert_token(self: &var Self, index: Int, token: Token) -> Unit {
+        let len = self.tokens.len();
+        self.tokens.push(token);
+        var i = len;
+        while (i > index) {
+            self.tokens.set(i, self.tokens[i - 1]);
+            i = i - 1;
+        }
+        self.tokens.set(index, token);
+        return;
+    }
+
+    fn expect_gt(self: &var Self, message: String) -> Bool {
+        if (self.check(">")) {
+            self.bump();
+            return true;
+        }
+        if (self.check(">>")) {
+            let token = self.tokens[self.pos];
+            let first = Token {
+                kind: ">",
+                text: ">",
+                line: token.line,
+                col: token.col,
+                end_line: token.line,
+                end_col: token.col,
+            };
+            let second = Token {
+                kind: ">",
+                text: ">",
+                line: token.line,
+                col: token.col,
+                end_line: token.end_line,
+                end_col: token.end_col,
+            };
+            self.tokens.set(self.pos, first);
+            self.insert_token(self.pos + 1, second);
+            self.bump();
+            return true;
+        }
+        let full = format("{}, found {}", message, self.found());
+        self.error("E2007", full);
+        return false;
+    }
+
+    // ----------------------------------------------------------------
+    // Program and declarations
+    // ----------------------------------------------------------------
+
+    fn parse_program(self: &var Self) -> Unit {
+        while (!self.at_eof()) {
+            let before = self.pos;
+            if (self.check("import")) {
+                self.parse_import();
+            } else {
+                self.parse_top_decl();
+            }
+            if (self.pos == before) {
+                self.bump();
+            }
+        }
+        return;
+    }
+
+    fn parse_top_decl(self: &var Self) -> Unit {
+        let public = self.eat("pub");
+        let kind = self.peek_kind();
+        if (kind == "import") {
+            self.parse_import();
+        } else if (kind == "const") {
+            self.parse_const();
+        } else if (kind == "type") {
+            self.parse_type_alias();
+        } else if (kind == "struct") {
+            self.parse_struct();
+        } else if (kind == "enum") {
+            self.parse_enum();
+        } else if (kind == "trait") {
+            self.parse_trait();
+        } else if (kind == "impl") {
+            self.parse_impl();
+        } else if (kind == "fn") {
+            self.parse_fn_decl();
+        } else if (kind == "test") {
+            self.parse_test();
+        } else {
+            let full = format("expected a top-level declaration, found {}", self.found());
+            self.error("E2007", full);
+        }
+        return;
+    }
+
+    fn parse_import(self: &var Self) -> Unit {
+        self.bump();
+        if (!self.parse_path()) {
+            return;
+        }
+        self.expect_semi();
+        return;
+    }
+
+    fn parse_const(self: &var Self) -> Unit {
+        self.bump();
+        if (!self.expect_ident("expected constant name")) {
+            return;
+        }
+        self.expect(":", "E2002", "expected `:` after constant name");
+        self.parse_type();
+        self.expect("=", "E2002", "expected `=` before constant value");
+        self.parse_expr();
+        self.expect_semi();
+        return;
+    }
+
+    fn parse_type_alias(self: &var Self) -> Unit {
+        self.bump();
+        if (!self.expect_ident("expected type alias name")) {
+            return;
+        }
+        self.expect("=", "E2002", "expected `=` in type alias");
+        self.parse_type();
+        self.expect_semi();
+        return;
+    }
+
+    fn parse_struct(self: &var Self) -> Unit {
+        self.bump();
+        if (!self.expect_ident("expected struct name")) {
+            return;
+        }
+        if (self.check("<")) {
+            self.parse_generics();
+        }
+        self.expect("{", "E2002", "expected `{` after struct name");
+        while (!self.check("}") && !self.at_eof()) {
+            let before = self.pos;
+            let _field_start = self.pos;
+            let _public = self.eat("pub");
+            let _mutable = self.eat("var");
+            if (!self.expect_ident("expected field name")) {
+                if (self.pos == before) {
+                    self.bump();
+                }
+                continue;
+            }
+            self.expect(":", "E2002", "expected `:` after field name");
+            self.parse_type();
+            if (self.eat("=")) {
+                self.parse_expr();
+            }
+            if (!self.eat(",") && !self.check("}")) {
+                self.error("E2001", "expected `,` between struct fields");
+            }
+        }
+        self.expect("}", "E2003", "expected `}` to close struct");
+        return;
+    }
+
+    fn parse_enum(self: &var Self) -> Unit {
+        self.bump();
+        if (!self.expect_ident("expected enum name")) {
+            return;
+        }
+        if (self.check("<")) {
+            self.parse_generics();
+        }
+        self.expect("{", "E2002", "expected `{` after enum name");
+        while (!self.check("}") && !self.at_eof()) {
+            let before = self.pos;
+            if (!self.expect_ident("expected enum variant name")) {
+                if (self.pos == before) {
+                    self.bump();
+                }
+                continue;
+            }
+            if (self.eat("(")) {
+                if (!self.check(")")) {
+                    while (true) {
+                        self.parse_type();
+                        if (!self.eat(",")) {
+                            break;
+                        }
+                        if (self.check(")")) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(")", "E2005", "expected `)` after enum payload");
+            }
+            if (!self.eat(",") && !self.check("}")) {
+                self.error("E2001", "expected `,` between enum variants");
+            }
+        }
+        self.expect("}", "E2003", "expected `}` to close enum");
+        return;
+    }
+
+    fn parse_trait(self: &var Self) -> Unit {
+        self.bump();
+        if (!self.expect_ident("expected trait name")) {
+            return;
+        }
+        if (self.check("<")) {
+            self.parse_generics();
+        }
+        self.expect("{", "E2002", "expected `{` after trait name");
+        while (!self.check("}") && !self.at_eof()) {
+            let before = self.pos;
+            if (self.check("fn")) {
+                self.bump();
+                self.parse_fn_sig();
+            } else {
+                let full = format("expected `fn` in trait body, found {}", self.found());
+                self.error("E2007", full);
+                self.bump();
+            }
+            if (self.pos == before) {
+                self.bump();
+            }
+        }
+        self.expect("}", "E2003", "expected `}` to close trait");
+        return;
+    }
+
+    fn parse_fn_sig(self: &var Self) -> Unit {
+        if (!self.expect_ident("expected method name")) {
+            return;
+        }
+        self.parse_param_list();
+        self.parse_optional_return_type();
+        self.expect_semi();
+        return;
+    }
+
+    fn parse_impl(self: &var Self) -> Unit {
+        self.bump();
+        self.parse_type();
+        if (self.eat("for")) {
+            self.parse_type();
+        }
+        self.expect("{", "E2002", "expected `{` after impl header");
+        while (!self.check("}") && !self.at_eof()) {
+            let before = self.pos;
+            if (self.check("fn") || self.check("pub")) {
+                let _method_public = self.eat("pub");
+                if (self.check("fn")) {
+                    self.parse_fn_decl();
+                } else {
+                    let full = format("expected `fn` in impl body, found {}", self.found());
+                    self.error("E2007", full);
+                    self.bump();
+                }
+            } else {
+                let full = format("expected `fn` in impl body, found {}", self.found());
+                self.error("E2007", full);
+                self.bump();
+            }
+            if (self.pos == before) {
+                self.bump();
+            }
+        }
+        self.expect("}", "E2003", "expected `}` to close impl");
+        return;
+    }
+
+    fn parse_fn_decl(self: &var Self) -> Unit {
+        self.bump();
+        if (!self.expect_ident("expected function name")) {
+            return;
+        }
+        if (self.check("<")) {
+            self.parse_generics();
+        }
+        self.parse_param_list();
+        self.parse_optional_return_type();
+        if (self.eat("where")) {
+            self.parse_where_clause();
+        }
+        self.parse_block();
+        return;
+    }
+
+    fn parse_test(self: &var Self) -> Unit {
+        self.bump();
+        if (self.check("str")) {
+            self.bump();
+        } else {
+            let full = format("expected string literal after `test`, found {}", self.found());
+            self.error("E2007", full);
+        }
+        self.parse_block();
+        return;
+    }
+
+    fn parse_optional_return_type(self: &var Self) -> Unit {
+        if (self.eat("->")) {
+            self.parse_type();
+        }
+        return;
+    }
+
+    fn parse_generics(self: &var Self) -> Unit {
+        self.bump();
+        while (true) {
+            if (!self.expect_ident("expected generic parameter name")) {
+                break;
+            }
+            if (self.eat(":")) {
+                self.parse_bounds();
+            }
+            if (!self.eat(",")) {
+                break;
+            }
+            if (self.check(">") || self.check(">>")) {
+                break;
+            }
+        }
+        self.expect_gt("expected `>` to close generic parameters");
+        return;
+    }
+
+    fn parse_where_clause(self: &var Self) -> Unit {
+        while (true) {
+            if (!self.expect_ident("expected type parameter in `where` clause")) {
+                break;
+            }
+            self.expect(":", "E2002", "expected `:` in `where` clause");
+            self.parse_bounds();
+            if (!self.eat(",")) {
+                break;
+            }
+        }
+        return;
+    }
+
+    fn parse_bounds(self: &var Self) -> Unit {
+        if (self.parse_path()) {
+            while (self.eat("+")) {
+                if (!self.parse_path()) {
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    fn parse_param_list(self: &var Self) -> Unit {
+        self.expect("(", "E2004", "expected `(`");
+        if (!self.check(")")) {
+            while (true) {
+                if (self.check("self")) {
+                    self.bump();
+                    if (self.eat(":")) {
+                        self.parse_type();
+                    }
+                } else {
+                    if (!self.expect_ident("expected parameter name")) {
+                        break;
+                    }
+                    self.expect(":", "E2002", "expected `:` after parameter name");
+                    self.parse_type();
+                }
+                if (!self.eat(",")) {
+                    break;
+                }
+                if (self.check(")")) {
+                    break;
+                }
+            }
+        }
+        self.expect(")", "E2005", "expected `)` after parameters");
+        return;
+    }
+
+    fn parse_block(self: &var Self) -> Unit {
+        let has_brace = self.eat("{");
+        if (!has_brace) {
+            self.error("E2002", "expected `{` to open block");
+        }
+        while (!self.check("}") && !self.at_eof()) {
+            let before = self.pos;
+            self.parse_statement();
+            if (self.pos == before) {
+                self.bump();
+            }
+        }
+        if (self.check("}")) {
+            self.bump();
+        } else {
+            self.error("E2003", "expected `}` to close block");
+        }
+        return;
+    }
+
+    // ----------------------------------------------------------------
+    // Statements
+    // ----------------------------------------------------------------
+
+    fn parse_statement(self: &var Self) -> Unit {
+        let kind = self.peek_kind();
+        if (kind == "let") {
+            self.parse_let();
+        } else if (kind == "var") {
+            self.parse_let();
+        } else if (kind == "if") {
+            self.parse_if();
+        } else if (kind == "while") {
+            self.parse_while();
+        } else if (kind == "for") {
+            self.parse_for();
+        } else if (kind == "match") {
+            self.parse_match();
+        } else if (kind == "return") {
+            self.parse_return();
+        } else if (kind == "break") {
+            self.bump();
+            self.expect_semi();
+        } else if (kind == "continue") {
+            self.bump();
+            self.expect_semi();
+        } else if (kind == "{") {
+            self.parse_block();
+        } else {
+            self.parse_expr_or_assign();
+        }
+        return;
+    }
+
+    fn parse_let(self: &var Self) -> Unit {
+        self.bump();
+        if (!self.expect_ident("expected variable name")) {
+            return;
+        }
+        if (self.eat(":")) {
+            self.parse_type();
+        }
+        self.expect("=", "E2002", "expected `=` in binding");
+        self.parse_expr();
+        self.expect_semi();
+        return;
+    }
+
+    fn parse_if(self: &var Self) -> Unit {
+        self.bump();
+        self.parse_condition("if");
+        self.parse_block();
+        if (self.eat("else")) {
+            if (self.check("if")) {
+                self.parse_if();
+            } else {
+                self.parse_block();
+            }
+        }
+        return;
+    }
+
+    fn parse_while(self: &var Self) -> Unit {
+        self.bump();
+        self.parse_condition("while");
+        self.parse_block();
+        return;
+    }
+
+    fn parse_for(self: &var Self) -> Unit {
+        self.bump();
+        self.expect("(", "E2004", "expected `(` after `for`");
+        if (!self.expect_ident("expected loop variable")) {
+            return;
+        }
+        self.expect("in", "E2007", "expected `in` in `for` loop");
+        let old = self.allow_struct_literals;
+        self.allow_struct_literals = false;
+        self.parse_expr();
+        self.allow_struct_literals = old;
+        if (self.eat("..")) {
+            let old_end = self.allow_struct_literals;
+            self.allow_struct_literals = false;
+            self.parse_expr();
+            self.allow_struct_literals = old_end;
+        }
+        self.expect(")", "E2005", "expected `)` after `for` header");
+        self.parse_block();
+        return;
+    }
+
+    fn parse_match(self: &var Self) -> Unit {
+        self.bump();
+        self.parse_condition("match");
+        self.expect("{", "E2002", "expected `{` after match expression");
+        while (!self.check("}") && !self.at_eof()) {
+            if (self.eat("case")) {
+                self.parse_pattern();
+                self.expect("=>", "E2007", "expected `=>` after match pattern");
+                self.parse_block();
+            } else if (self.eat("default")) {
+                self.expect("=>", "E2007", "expected `=>` after `default`");
+                self.parse_block();
+            } else {
+                let full = format("expected `case` or `default` in match, found {}", self.found());
+                self.error("E2007", full);
+                self.bump();
+            }
+        }
+        self.expect("}", "E2003", "expected `}` to close match");
+        return;
+    }
+
+    fn parse_return(self: &var Self) -> Unit {
+        self.bump();
+        if (!self.check(";")) {
+            self.parse_expr();
+        }
+        self.expect_semi();
+        return;
+    }
+
+    fn parse_expr_or_assign(self: &var Self) -> Unit {
+        self.parse_expr();
+        if (self.parse_assign_op()) {
+            self.parse_expr();
+        }
+        self.expect_semi();
+        return;
+    }
+
+    fn parse_assign_op(self: &var Self) -> Bool {
+        let kind = self.peek_kind();
+        if (kind == "=" || kind == "+=" || kind == "-=" || kind == "*="
+            || kind == "/=" || kind == "%=") {
+            self.bump();
+            return true;
+        }
+        return false;
+    }
+
+    fn parse_condition(self: &var Self, construct: String) -> Unit {
+        let expected = format("expected `(` after `{}`", construct);
+        self.expect("(", "E2009", expected);
+        let old = self.allow_struct_literals;
+        self.allow_struct_literals = false;
+        self.parse_expr();
+        self.allow_struct_literals = old;
+        self.expect(")", "E2005", "expected `)` after condition");
+        return;
+    }
+
+    // ----------------------------------------------------------------
+    // Patterns
+    // ----------------------------------------------------------------
+
+    fn parse_pattern(self: &var Self) -> Unit {
+        let kind = self.peek_kind();
+        if (kind == "int" || kind == "float" || kind == "str" || kind == "char"
+            || kind == "true" || kind == "false") {
+            self.bump();
+            return;
+        }
+        if (kind == "_") {
+            self.bump();
+            return;
+        }
+        if (kind == "none") {
+            self.bump();
+            return;
+        }
+        if (kind == "some" || kind == "ok" || kind == "err" || kind == "ident") {
+            self.bump();
+            if (self.eat("(")) {
+                if (!self.check(")")) {
+                    while (true) {
+                        let before = self.pos;
+                        self.parse_pattern();
+                        if (self.pos == before) {
+                            self.bump();
+                            break;
+                        }
+                        if (!self.eat(",")) {
+                            break;
+                        }
+                        if (self.check(")")) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(")", "E2005", "expected `)` after pattern");
+            }
+            return;
+        }
+        let full = format("expected pattern, found {}", self.found());
+        self.error("E2007", full);
+        return;
+    }
+
+    // ----------------------------------------------------------------
+    // Expressions
+    // ----------------------------------------------------------------
+
+    fn parse_expr(self: &var Self) -> Unit {
+        self.parse_logic_or();
+        return;
+    }
+
+    fn parse_logic_or(self: &var Self) -> Unit {
+        self.parse_logic_and();
+        while (self.check("||")) {
+            self.bump();
+            self.parse_logic_and();
+        }
+        return;
+    }
+
+    fn parse_logic_and(self: &var Self) -> Unit {
+        self.parse_equality();
+        while (self.check("&&")) {
+            self.bump();
+            self.parse_equality();
+        }
+        return;
+    }
+
+    fn parse_equality(self: &var Self) -> Unit {
+        self.parse_compare();
+        var seen = false;
+        while (self.check("==") || self.check("!=")) {
+            if (seen) {
+                self.error("E2011", "comparison operators cannot be chained; use parentheses");
+            }
+            seen = true;
+            self.bump();
+            self.parse_compare();
+        }
+        return;
+    }
+
+    fn parse_compare(self: &var Self) -> Unit {
+        self.parse_bit_or();
+        var seen = false;
+        while (self.check("<") || self.check("<=") || self.check(">") || self.check(">=")) {
+            if (seen) {
+                self.error("E2011", "comparison operators cannot be chained; use parentheses");
+            }
+            seen = true;
+            self.bump();
+            self.parse_bit_or();
+        }
+        return;
+    }
+
+    fn parse_bit_or(self: &var Self) -> Unit {
+        self.parse_bit_xor();
+        while (self.check("|")) {
+            self.bump();
+            self.parse_bit_xor();
+        }
+        return;
+    }
+
+    fn parse_bit_xor(self: &var Self) -> Unit {
+        self.parse_bit_and();
+        while (self.check("^")) {
+            self.bump();
+            self.parse_bit_and();
+        }
+        return;
+    }
+
+    fn parse_bit_and(self: &var Self) -> Unit {
+        self.parse_shift();
+        while (self.check("&")) {
+            self.bump();
+            self.parse_shift();
+        }
+        return;
+    }
+
+    fn parse_shift(self: &var Self) -> Unit {
+        self.parse_additive();
+        while (self.check("<<") || self.check(">>")) {
+            self.bump();
+            self.parse_additive();
+        }
+        return;
+    }
+
+    fn parse_additive(self: &var Self) -> Unit {
+        self.parse_multiplicative();
+        while (self.check("+") || self.check("-")) {
+            self.bump();
+            self.parse_multiplicative();
+        }
+        return;
+    }
+
+    fn parse_multiplicative(self: &var Self) -> Unit {
+        self.parse_cast();
+        while (self.check("*") || self.check("/") || self.check("%")) {
+            self.bump();
+            self.parse_cast();
+        }
+        return;
+    }
+
+    fn parse_cast(self: &var Self) -> Unit {
+        self.parse_unary();
+        while (true) {
+            if (self.check("as") || self.check("as!")) {
+                self.bump();
+                self.parse_type();
+            } else {
+                break;
+            }
+        }
+        return;
+    }
+
+    fn parse_unary(self: &var Self) -> Unit {
+        if (self.check("&")) {
+            self.bump();
+            let _mutable = self.eat("var");
+            self.parse_unary();
+            return;
+        }
+        if (self.check("-") || self.check("+") || self.check("!") || self.check("~")) {
+            self.bump();
+            self.parse_unary();
+            return;
+        }
+        self.parse_postfix();
+        return;
+    }
+
+    fn parse_postfix(self: &var Self) -> Unit {
+        self.parse_primary();
+        while (true) {
+            if (self.check(".")) {
+                self.bump();
+                if (!self.expect_ident("expected field or method name after `.`")) {
+                    break;
+                }
+                if (self.check("(")) {
+                    self.parse_call_args();
+                }
+            } else if (self.check("[")) {
+                self.bump();
+                self.parse_expr();
+                self.expect("]", "E2007", "expected `]` after index");
+            } else if (self.check("(")) {
+                self.parse_call_args();
+            } else if (self.check("?")) {
+                self.bump();
+                break;
+            } else {
+                break;
+            }
+        }
+        return;
+    }
+
+    fn parse_call_args(self: &var Self) -> Unit {
+        self.expect("(", "E2004", "expected `(`");
+        if (!self.check(")")) {
+            while (true) {
+                let before = self.pos;
+                self.parse_expr();
+                if (self.pos == before) {
+                    self.bump();
+                    break;
+                }
+                if (!self.eat(",")) {
+                    break;
+                }
+                if (self.check(")")) {
+                    break;
+                }
+            }
+        }
+        self.expect(")", "E2005", "expected `)` after arguments");
+        return;
+    }
+
+    fn parse_primary(self: &var Self) -> Unit {
+        let kind = self.peek_kind();
+        if (kind == "int" || kind == "float" || kind == "str" || kind == "char"
+            || kind == "true" || kind == "false" || kind == "none" || kind == "self") {
+            self.bump();
+            return;
+        }
+        if (kind == "(") {
+            self.bump();
+            if (self.check(")")) {
+                self.bump();
+                return;
+            }
+            self.parse_expr();
+            self.expect(")", "E2005", "expected `)`");
+            return;
+        }
+        if (kind == "[") {
+            self.bump();
+            if (self.check("]")) {
+                self.bump();
+                return;
+            }
+            self.parse_expr();
+            if (self.eat(";")) {
+                self.parse_expr();
+                self.expect("]", "E2007", "expected `]` after array repeat");
+                return;
+            }
+            while (self.eat(",")) {
+                if (self.check("]")) {
+                    break;
+                }
+                self.parse_expr();
+            }
+            self.expect("]", "E2007", "expected `]` after array literal");
+            return;
+        }
+        if (kind == "some" || kind == "ok" || kind == "err") {
+            let name = self.tokens[self.pos].text;
+            self.bump();
+            if (self.check("(")) {
+                self.parse_call_args();
+            } else {
+                let message = format("expected `(` after `{}` constructor", name);
+                self.error("E2004", message);
+            }
+            return;
+        }
+        if (kind == "fn") {
+            self.bump();
+            self.parse_param_list();
+            self.expect("->", "E2007", "lambda must declare an explicit return type after `->`");
+            self.parse_type();
+            self.parse_block();
+            return;
+        }
+        if (kind == "unsafe") {
+            self.bump();
+            self.parse_block();
+            return;
+        }
+        if (kind == "ident") {
+            if (!self.parse_path()) {
+                return;
+            }
+            if (self.allow_struct_literals && self.check("{")) {
+                self.parse_struct_literal_fields();
+            }
+            return;
+        }
+        let full = format("expected expression, found {}", self.found());
+        self.error("E2007", full);
+        return;
+    }
+
+    fn parse_struct_literal_fields(self: &var Self) -> Unit {
+        self.expect("{", "E2002", "expected `{` in struct literal");
+        while (self.expect_ident("expected field name in struct literal")) {
+            self.expect(":", "E2002", "expected `:` after field name");
+            self.parse_expr();
+            if (!self.eat(",")) {
+                break;
+            }
+            if (self.check("}")) {
+                break;
+            }
+        }
+        self.expect("}", "E2003", "expected `}` to close struct literal");
+        return;
+    }
+
+    // ----------------------------------------------------------------
+    // Types
+    // ----------------------------------------------------------------
+
+    fn parse_type(self: &var Self) -> Unit {
+        let kind = self.peek_kind();
+        if (kind == "(") {
+            self.bump();
+            self.expect(")", "E2005", "expected `)` in unit type");
+        } else if (kind == "[") {
+            self.bump();
+            self.parse_type();
+            if (self.eat(";")) {
+                self.parse_expr();
+            }
+            self.expect("]", "E2007", "expected `]` in array type");
+        } else if (kind == "&") {
+            self.bump();
+            let _mutable = self.eat("var");
+            self.parse_type();
+        } else if (kind == "fn") {
+            self.bump();
+            self.expect("(", "E2004", "expected `(` in function type");
+            if (!self.check(")")) {
+                while (true) {
+                    self.parse_type();
+                    if (!self.eat(",")) {
+                        break;
+                    }
+                    if (self.check(")")) {
+                        break;
+                    }
+                }
+            }
+            self.expect(")", "E2005", "expected `)` in function type");
+            self.expect("->", "E2007", "expected `->` in function type");
+            self.parse_type();
+        } else if (kind == "ident") {
+            if (!self.parse_path()) {
+                return;
+            }
+            if (self.check("<")) {
+                self.parse_type_args();
+            }
+        } else {
+            let full = format("expected type, found {}", self.found());
+            self.error("E2007", full);
+        }
+
+        while (self.check("?")) {
+            self.bump();
+        }
+        return;
+    }
+
+    fn parse_type_args(self: &var Self) -> Unit {
+        self.bump();
+        if (!self.check(">") && !self.check(">>")) {
+            while (true) {
+                self.parse_type();
+                if (!self.eat(",")) {
+                    break;
+                }
+                if (self.check(">") || self.check(">>")) {
+                    break;
+                }
+            }
+        }
+        self.expect_gt("expected `>` to close generic arguments");
+        return;
+    }
+
+    fn parse_path(self: &var Self) -> Bool {
+        if (!self.expect_ident("expected identifier")) {
+            return false;
+        }
+        while (self.check("::")) {
+            self.bump();
+            if (!self.expect_ident("expected identifier after `::`")) {
+                return false;
+            }
+        }
+        return true;
+    }
+}

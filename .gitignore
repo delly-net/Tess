@@ -2,3 +2,4 @@
 .claude\settings.*.json
 .vs/
 compiler/target/
+compiler-tess/build/

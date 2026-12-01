@@ -1,0 +1,15 @@
+fn main() -> Unit {
+    var xs: [String] = ["a", "b", "c"];
+    var seen = "";
+    for (s in xs) {
+        seen = seen + s;
+        xs.push("z");
+    }
+    print(seen + "\n");
+    print(format("{} {} {}\n", xs.len(), xs[0], xs[3]));
+
+    xs = xs;
+    xs.push("q");
+    print(format("{} {}\n", xs.len(), xs[4]));
+    return;
+}

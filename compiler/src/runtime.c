@@ -31,6 +31,35 @@ typedef struct TessArray {
     void *data;
 } TessArray;
 
+/* M5 copy-on-write buffer header. `TessArray.data` points just past this
+ * header; sharing a buffer only bumps `rc`. */
+typedef struct TessArrayBuf {
+    int64_t rc;
+    int64_t elem_size;
+    int32_t is_string;
+    int32_t reserved;
+} TessArrayBuf;
+
+void *tess_array_buf_new(int64_t len, int64_t elem_size, int32_t is_string) {
+    if (len <= 0 || elem_size <= 0) {
+        return NULL;
+    }
+    size_t bytes = sizeof(TessArrayBuf) + (size_t)len * (size_t)elem_size;
+    TessArrayBuf *buf = (TessArrayBuf *)calloc(1, bytes);
+    if (buf == NULL) {
+        fprintf(stderr, "panic[R1003]: out of memory\n");
+        exit(1);
+    }
+    buf->rc = 1;
+    buf->elem_size = elem_size;
+    buf->is_string = is_string;
+    return (void *)(buf + 1);
+}
+
+static TessArrayBuf *tess_array_buf_of(void *data) {
+    return data == NULL ? NULL : ((TessArrayBuf *)data) - 1;
+}
+
 typedef struct TessStr {
     int64_t rc;
     int64_t len;
@@ -78,6 +107,45 @@ void tess_str_release(TessStr *s) {
         free(s->data);
         free(s);
     }
+}
+
+static void tess_array_buf_release(void *data, int64_t live_len) {
+    TessArrayBuf *buf = tess_array_buf_of(data);
+    if (buf == NULL) {
+        return;
+    }
+    buf->rc -= 1;
+    if (buf->rc > 0) {
+        return;
+    }
+    if (buf->is_string) {
+        TessStr **items = (TessStr **)data;
+        for (int64_t i = 0; i < live_len; i++) {
+            tess_str_release(items[i]);
+        }
+    }
+    free(buf);
+}
+
+/* Release one array value held by a local variable or parameter. The 16-byte
+ * array object itself is not freed (composites keep process-lifetime shells),
+ * but the shared buffer and its `[String]` payload are reclaimed. */
+void tess_array_release(TessArray *array) {
+    if (array == NULL || array->data == NULL) {
+        return;
+    }
+    tess_array_buf_release(array->data, array->len);
+    array->data = NULL;
+}
+
+/* Release a loop-snapshot array object created by `tess_array_clone` for
+ * `for ... in`; the object is uniquely owned by the loop. */
+void tess_array_release_temp(TessArray *array) {
+    if (array == NULL) {
+        return;
+    }
+    tess_array_release(array);
+    free(array);
 }
 
 TessStr *tess_str_concat(TessStr *a, TessStr *b) {
@@ -418,7 +486,11 @@ void tess_free(void *pointer) {
     free(pointer);
 }
 
+/* M5: array copies share the buffer (O(1)); writers call
+ * `tess_array_ensure_unique` first. `elem_size` is retained for ABI
+ * compatibility with earlier codegen. */
 TessArray *tess_array_clone(TessArray *source, int64_t elem_size) {
+    (void)elem_size;
     if (source == NULL) {
         return NULL;
     }
@@ -428,18 +500,40 @@ TessArray *tess_array_clone(TessArray *source, int64_t elem_size) {
         exit(1);
     }
     copy->len = source->len;
-    if (source->len <= 0 || source->data == NULL) {
-        copy->data = NULL;
-        return copy;
+    copy->data = source->data;
+    TessArrayBuf *buf = tess_array_buf_of(source->data);
+    if (buf != NULL) {
+        buf->rc += 1;
     }
-    int64_t bytes = source->len * elem_size;
-    copy->data = malloc((size_t)bytes);
-    if (copy->data == NULL) {
-        fprintf(stderr, "panic[R1003]: out of memory\n");
-        exit(1);
-    }
-    memcpy(copy->data, source->data, (size_t)bytes);
     return copy;
+}
+
+/* Make `array->data` exclusively owned before a write. Shared buffers are
+ * copied; `[String]` elements are retained by the new buffer. */
+void tess_array_ensure_unique(TessArray *array, int64_t elem_size, int32_t is_string) {
+    if (array == NULL || array->data == NULL) {
+        return;
+    }
+    TessArrayBuf *buf = tess_array_buf_of(array->data);
+    if (buf == NULL || buf->rc <= 1) {
+        return;
+    }
+    int64_t len = array->len;
+    void *copy = tess_array_buf_new(len, elem_size, is_string);
+    if (copy == NULL) {
+        return;
+    }
+    if (len > 0) {
+        memcpy(copy, array->data, (size_t)(len * elem_size));
+    }
+    if (is_string) {
+        TessStr **items = (TessStr **)copy;
+        for (int64_t i = 0; i < len; i++) {
+            tess_str_retain(items[i]);
+        }
+    }
+    tess_array_buf_release(array->data, len);
+    array->data = copy;
 }
 
 char *tess_str_data(TessStr *s) {
@@ -469,11 +563,7 @@ TessArray *tess_cli_args(void) {
         array->data = NULL;
         return array;
     }
-    TessStr **items = (TessStr **)malloc(sizeof(TessStr *) * (size_t)tess_argc);
-    if (items == NULL) {
-        fprintf(stderr, "panic[R1003]: out of memory\n");
-        exit(1);
-    }
+    TessStr **items = (TessStr **)tess_array_buf_new(tess_argc, sizeof(TessStr *), 1);
     for (int32_t index = 0; index < tess_argc; index++) {
         const char *text = tess_argv[index] == NULL ? "" : tess_argv[index];
         items[index] = tess_str_new(text, (int64_t)strlen(text));
@@ -800,7 +890,7 @@ static TessArray *tess_split_lines(const char *data, int64_t len) {
     if (len > 0 && data[len - 1] != '\n') {
         count++;
     }
-    TessStr **items = count > 0 ? (TessStr **)malloc(sizeof(TessStr *) * (size_t)count) : NULL;
+    TessStr **items = (TessStr **)tess_array_buf_new(count, sizeof(TessStr *), 1);
     int64_t written = 0;
     int64_t start = 0;
     for (int64_t i = 0; i <= len; i++) {
@@ -1090,8 +1180,7 @@ TessArray *tess_str_split(TessStr *text, TessStr *separator) {
     int64_t sep_len = separator == NULL ? 0 : separator->len;
     const char *sep = separator == NULL ? "" : separator->data;
     if (sep_len == 0) {
-        TessStr **items =
-            text_len > 0 ? (TessStr **)malloc(sizeof(TessStr *) * (size_t)text_len) : NULL;
+        TessStr **items = (TessStr **)tess_array_buf_new(text_len, sizeof(TessStr *), 1);
         for (int64_t i = 0; i < text_len; i++) {
             items[i] = tess_str_new(data + i, 1);
         }
@@ -1108,7 +1197,7 @@ TessArray *tess_str_split(TessStr *text, TessStr *separator) {
             i++;
         }
     }
-    TessStr **items = (TessStr **)malloc(sizeof(TessStr *) * (size_t)count);
+    TessStr **items = (TessStr **)tess_array_buf_new(count, sizeof(TessStr *), 1);
     int64_t written = 0;
     int64_t start = 0;
     int64_t i = 0;
@@ -1123,6 +1212,55 @@ TessArray *tess_str_split(TessStr *text, TessStr *separator) {
     }
     items[written++] = tess_str_new(data + start, text_len - start);
     array->len = written;
+    array->data = items;
+    return array;
+}
+
+/* Split a UTF-8 string into an array of single-scalar strings (`String::chars`).
+ * Invalid byte sequences degrade to one byte per element so callers never see
+ * partial scalar values. Each element owns its own reference. */
+TessArray *tess_str_chars(TessStr *text) {
+    TessArray *array = (TessArray *)malloc(sizeof(TessArray));
+    if (array == NULL) {
+        fprintf(stderr, "panic[R1003]: out of memory\n");
+        exit(1);
+    }
+    int64_t len = text == NULL ? 0 : text->len;
+    const unsigned char *data = (const unsigned char *)(text == NULL ? "" : text->data);
+    array->len = 0;
+    if (len <= 0) {
+        array->data = NULL;
+        return array;
+    }
+    TessStr **items = (TessStr **)tess_array_buf_new(len, sizeof(TessStr *), 1);
+    int64_t i = 0;
+    int64_t count = 0;
+    while (i < len) {
+        unsigned char byte = data[i];
+        int64_t step = 1;
+        if ((byte & 0x80) == 0) {
+            step = 1;
+        } else if ((byte & 0xE0) == 0xC0) {
+            step = 2;
+        } else if ((byte & 0xF0) == 0xE0) {
+            step = 3;
+        } else if ((byte & 0xF8) == 0xF0) {
+            step = 4;
+        }
+        if (i + step > len) {
+            step = 1;
+        } else {
+            for (int64_t k = 1; k < step; k++) {
+                if ((data[i + k] & 0xC0) != 0x80) {
+                    step = 1;
+                    break;
+                }
+            }
+        }
+        items[count++] = tess_str_new((const char *)data + i, step);
+        i += step;
+    }
+    array->len = count;
     array->data = items;
     return array;
 }
@@ -1171,13 +1309,8 @@ TessArray *tess_array_slice(TessArray *source, int64_t start, int64_t end,
         copy->data = NULL;
         return copy;
     }
-    int64_t bytes = count * elem_size;
-    copy->data = malloc((size_t)bytes);
-    if (copy->data == NULL) {
-        fprintf(stderr, "panic[R1003]: out of memory\n");
-        exit(1);
-    }
-    memcpy(copy->data, (char *)source->data + start * elem_size, (size_t)bytes);
+    copy->data = tess_array_buf_new(count, elem_size, retain_strings ? 1 : 0);
+    memcpy(copy->data, (char *)source->data + start * elem_size, (size_t)(count * elem_size));
     if (retain_strings) {
         TessStr **items = (TessStr **)copy->data;
         for (int64_t i = 0; i < count; i++) {

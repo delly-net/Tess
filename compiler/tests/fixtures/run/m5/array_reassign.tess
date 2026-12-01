@@ -1,0 +1,25 @@
+fn main() -> Unit {
+    var xs: [String] = ["a", "b", "c"];
+    var seen = "";
+    var i = 0;
+    for (s in xs) {
+        seen = seen + s;
+        if (i == 0) {
+            xs = ["x", "y"];
+        }
+        i = i + 1;
+    }
+    print(seen + "\n");
+    print(format("{}\n", xs.len()));
+
+    var count = 0;
+    var j = 0;
+    while (j < 50) {
+        var copy = xs;
+        copy.push("z");
+        count = count + copy.len();
+        j = j + 1;
+    }
+    print(format("{}\n", count));
+    return;
+}

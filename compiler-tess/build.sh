@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Concatenate the bootstrap sources and build `tessc-tess` with the Rust
+# reference compiler. Run from anywhere; paths are resolved from this script.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="$(dirname "$here")"
+
+tessc="${TESS__TESSC:-$root/compiler/target/debug/tessc.exe}"
+if [[ ! -x "$tessc" ]]; then
+    echo "tessc not found: $tessc (build compiler/ first or set TESS__TESSC)" >&2
+    exit 2
+fi
+
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) exe="$here/build/tessc-tess.exe" ;;
+    *) exe="$here/build/tessc-tess" ;;
+esac
+
+mkdir -p "$here/build"
+cat \
+    "$here/src/00_prelude.tess" \
+    "$here/src/10_token.tess" \
+    "$here/src/20_diag.tess" \
+    "$here/src/30_lexer.tess" \
+    "$here/src/40_parser.tess" \
+    "$here/src/50_json.tess" \
+    "$here/src/90_main.tess" \
+    > "$here/build/tessc_tess.tess"
+
+"$tessc" build -o "$exe" "$here/build/tessc_tess.tess"
+echo "built $exe"
+
+# Self-check: the bootstrap frontend must accept its own source.
+"$exe" --diag-digest "$here/build/tessc_tess.tess"
+echo "self-check: no diagnostics"

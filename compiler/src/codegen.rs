@@ -943,6 +943,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         self.declare_runtime_fn("tess_str_trim", Some(ptr), &[ptr]);
         self.declare_runtime_fn("tess_str_to_upper", Some(ptr), &[ptr]);
         self.declare_runtime_fn("tess_str_to_lower", Some(ptr), &[ptr]);
+        self.declare_runtime_fn("tess_str_chars", Some(ptr), &[ptr]);
         self.declare_runtime_fn("tess_i64_to_str", Some(ptr), &[i64_ty]);
         self.declare_runtime_fn("tess_bool_to_str", Some(ptr), &[i32_ty]);
         self.declare_runtime_fn("tess_print", None, &[ptr]);
@@ -956,6 +957,10 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         self.declare_runtime_fn("tess_alloc", Some(ptr), &[i64_ty]);
         self.declare_runtime_fn("tess_free", None, &[ptr]);
         self.declare_runtime_fn("tess_array_clone", Some(ptr), &[ptr, i64_ty]);
+        self.declare_runtime_fn("tess_array_buf_new", Some(ptr), &[i64_ty, i64_ty, i32_ty]);
+        self.declare_runtime_fn("tess_array_ensure_unique", None, &[ptr, i64_ty, i32_ty]);
+        self.declare_runtime_fn("tess_array_release", None, &[ptr]);
+        self.declare_runtime_fn("tess_array_release_temp", None, &[ptr]);
         self.declare_runtime_fn("tess_set_args", None, &[i32_ty, ptr]);
         self.declare_runtime_fn("tess_cli_args", Some(ptr), &[]);
         self.declare_runtime_fn("tess_cstr_len", Some(i64_ty), &[ptr]);
@@ -1516,22 +1521,29 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
     }
 
     fn compile_assign(&mut self, item: &crate::ast::AssignStmt) -> GResult<()> {
-        let target_ty = self.auto_deref_ty(&self.ty_of(&item.target)?);
-
-        let store = |gen: &mut Self, pointer: PointerValue<'ctx>, ty: &Ty, value: CValue<'ctx>| {
-            let value = gen.coerce(value, ty, item.value.span)?;
-            let value = gen.ensure_owned(value);
-            gen.builder
-                .build_store(pointer, value.basic())
-                .expect("store assignment");
-            Ok(())
-        };
-
         match item.op {
             AssignOp::Assign => {
                 let (pointer, ty) = self.place_pointer(&item.target)?;
                 let value = self.compile_expr(&item.value, Some(&ty))?;
-                store(self, pointer, &ty, value)
+                // Own the new value before releasing the old one: `xs = xs`
+                // must clone the value while the source object is intact.
+                let value = self.coerce(value, &ty, item.value.span)?;
+                let value = self.ensure_owned(value);
+                if matches!(ty, Ty::Array(_)) {
+                    if let ExprKind::Path(path) = &item.target.kind {
+                        if path.segments.len() == 1 {
+                            let old = self
+                                .builder
+                                .build_load(self.ptr_type(), pointer, "reassign.old")
+                                .expect("load old array");
+                            self.call_runtime_void("tess_array_release", &[old]);
+                        }
+                    }
+                }
+                self.builder
+                    .build_store(pointer, value.basic())
+                    .expect("store assignment");
+                Ok::<(), Diagnostic>(())
             }
             op => {
                 let (pointer, ty) = self.place_pointer(&item.target)?;
@@ -1554,7 +1566,6 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 self.builder
                     .build_store(pointer, result.basic())
                     .expect("store compound assignment");
-                let _ = target_ty;
                 Ok(())
             }
         }
@@ -1618,6 +1629,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     }
                 };
                 let object = self.compile_expr(array, None)?.pointer();
+                self.ensure_array_unique(object, &elem_ty);
                 let element = self.array_element_pointer(object, &array_ty, index)?;
                 Ok((element, elem_ty))
             }
@@ -1729,7 +1741,20 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             }
         };
         let array = self.compile_expr(&item.iter, Some(&array_ty))?;
-        let object = array.pointer();
+        // Iterate a snapshot object sharing the original buffer. Mutating the
+        // source array inside the body (push/reassign) must not replace or
+        // free the buffer under the iterator.
+        let elem_size = self.value_size_align(&elem_ty).0.max(1);
+        let object = self
+            .call_runtime_value(
+                "tess_array_clone",
+                &[
+                    array.pointer().into(),
+                    self.context.i64_type().const_int(elem_size, false).into(),
+                ],
+            )
+            .expect("clone loop array")
+            .into_pointer_value();
         let array_struct = self.array_llvm_ty();
         let i64_ty = self.context.i64_type();
         let len = self
@@ -1818,7 +1843,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         self.compile_block(&item.body)?;
         self.loops.pop();
         if !self.is_terminated() {
-            self.emit_release_scope(scope_depth + 1);
+            self.emit_release_scope(scope_depth);
         }
         self.scopes.pop();
         if !self.is_terminated() {
@@ -1845,6 +1870,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             .expect("branch back to for cond");
 
         self.builder.position_at_end(exit_bb);
+        self.call_runtime_void("tess_array_release_temp", &[object.into()]);
         Ok(())
     }
 
@@ -2853,6 +2879,17 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         op: BinaryOp,
         span: Span,
     ) -> GResult<CValue<'ctx>> {
+        // M5: `String + String` concatenation (checker already permits it).
+        if matches!(op, BinaryOp::Add) && left.ty == Ty::String && right.ty == Ty::String {
+            let joined = self
+                .call_runtime_value("tess_str_concat", &[left.basic(), right.basic()])
+                .expect("string concat")
+                .into_pointer_value();
+            self.release_temp(left);
+            self.release_temp(right);
+            return Ok(CValue::string(joined, true));
+        }
+
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
                 let Ty::Int(ty) = left.ty else {
@@ -3509,6 +3546,12 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         let value = self.ensure_owned(value);
         let elem_llvm = self.llvm_value_type_or_i8(&elem_ty);
         for index in 0..count {
+            // One buffer owns one reference per element; extra repetitions
+            // retain the shared String value.
+            if index > 0 && elem_ty == Ty::String {
+                self.call_runtime_value("tess_str_retain", &[value.basic()])
+                    .expect("retain repeated string");
+            }
             let pointer = self
                 .array_data_pointer(object)
                 .and_then(|data| {
@@ -3727,6 +3770,14 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     .into_pointer_value();
                 self.release_temp(receiver_value);
                 self.release_temp(separator);
+                Ok(CValue::composite(Ty::Array(Box::new(Ty::String)), result))
+            }
+            "chars" if args.is_empty() => {
+                let result = self
+                    .call_runtime_value("tess_str_chars", &[receiver_value.basic()])
+                    .expect("string chars")
+                    .into_pointer_value();
+                self.release_temp(receiver_value);
                 Ok(CValue::composite(Ty::Array(Box::new(Ty::String)), result))
             }
             "parse_int" if args.is_empty() => {
@@ -3971,6 +4022,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 let value = self.compile_expr(&args[1], Some(&elem_ty))?;
                 let value = self.coerce(value, &elem_ty, args[1].span)?;
                 let value = self.ensure_owned(value);
+                self.ensure_array_unique(object, &elem_ty);
                 let data = self
                     .builder
                     .build_load(
@@ -4094,6 +4146,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     Ty::String => (2, 8),
                     other => return unsupported(&format!("sort on `{other}` elements"), span),
                 };
+                self.ensure_array_unique(object, &elem_ty);
                 self.call_runtime_void(
                     "tess_array_sort",
                     &[
@@ -4199,12 +4252,26 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         }
     }
 
+    fn ensure_array_unique(&mut self, object: PointerValue<'ctx>, elem_ty: &Ty) {
+        let elem_size = self.value_size_align(elem_ty).0.max(1);
+        let is_string = if *elem_ty == Ty::String { 1 } else { 0 };
+        self.call_runtime_void(
+            "tess_array_ensure_unique",
+            &[
+                object.into(),
+                self.context.i64_type().const_int(elem_size, false).into(),
+                self.context.i32_type().const_int(is_string, false).into(),
+            ],
+        );
+    }
+
     fn array_push(
         &mut self,
         object: PointerValue<'ctx>,
         elem_ty: &Ty,
         value: CValue<'ctx>,
     ) -> GResult<()> {
+        self.ensure_array_unique(object, elem_ty);
         let array_struct = self.array_llvm_ty();
         let i64_ty = self.context.i64_type();
         let len = self
@@ -4234,12 +4301,16 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             .build_int_add(len, i64_ty.const_int(1, false), "push.next")
             .expect("push next len");
         let elem_size = self.value_size_align(elem_ty).0.max(1);
-        let bytes = self
-            .builder
-            .build_int_mul(next, i64_ty.const_int(elem_size, false), "push.bytes")
-            .expect("push bytes");
+        let is_string = if *elem_ty == Ty::String { 1 } else { 0 };
         let new_data = self
-            .call_runtime_value("tess_alloc", &[bytes.into()])
+            .call_runtime_value(
+                "tess_array_buf_new",
+                &[
+                    next.into(),
+                    i64_ty.const_int(elem_size, false).into(),
+                    self.context.i32_type().const_int(is_string, false).into(),
+                ],
+            )
             .expect("allocate array")
             .into_pointer_value();
 
@@ -5600,16 +5671,20 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             .expect("store array len");
 
         let elem_size = self.value_size_align(elem_ty).0.max(1);
-        let bytes = self
-            .builder
-            .build_int_mul(len_value, i64_ty.const_int(elem_size, false), "array.bytes")
-            .expect("array bytes");
+        let is_string = if *elem_ty == Ty::String { 1 } else { 0 };
         let data = if len == 0 {
             self.ptr_type().const_null()
         } else {
-            self.call_runtime_value("tess_alloc", &[bytes.into()])
-                .expect("allocate array data")
-                .into_pointer_value()
+            self.call_runtime_value(
+                "tess_array_buf_new",
+                &[
+                    len_value.into(),
+                    i64_ty.const_int(elem_size, false).into(),
+                    self.context.i32_type().const_int(is_string, false).into(),
+                ],
+            )
+            .expect("allocate array data")
+            .into_pointer_value()
         };
         self.builder
             .build_store(
@@ -5921,18 +5996,31 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         let Some(scope) = self.scopes.get(index) else {
             return;
         };
-        let slots: Vec<VarSlot<'ctx>> = scope
+        let strings: Vec<VarSlot<'ctx>> = scope
             .vars
             .values()
             .filter(|slot| slot.ty == Ty::String)
             .cloned()
             .collect();
-        for slot in slots {
+        let arrays: Vec<VarSlot<'ctx>> = scope
+            .vars
+            .values()
+            .filter(|slot| matches!(slot.ty, Ty::Array(_)))
+            .cloned()
+            .collect();
+        for slot in strings {
             let loaded = self
                 .builder
                 .build_load(self.ptr_type(), slot.ptr, "drop")
                 .expect("load string to release");
             self.call_runtime_void("tess_str_release", &[loaded]);
+        }
+        for slot in arrays {
+            let loaded = self
+                .builder
+                .build_load(self.ptr_type(), slot.ptr, "drop.array")
+                .expect("load array to release");
+            self.call_runtime_void("tess_array_release", &[loaded]);
         }
     }
 

@@ -1,0 +1,507 @@
+/// Bootstrap lexer: mirrors `compiler/src/lexer.rs` (§3).
+struct Lexer {
+    var chars: [String],
+    var index: Int,
+    var line: Int,
+    var column: Int,
+    var tokens: [Token],
+    var diagnostics: [Diagnostic],
+}
+
+impl Lexer {
+    fn new(source: String) -> Lexer {
+        return Lexer {
+            chars: source.chars(),
+            index: 0,
+            line: 1,
+            column: 1,
+            tokens: [],
+            diagnostics: [],
+        };
+    }
+
+    fn peek(self: &Self) -> String {
+        if (self.index < self.chars.len()) {
+            return self.chars[self.index];
+        }
+        return "";
+    }
+
+    fn peek_at(self: &Self, offset: Int) -> String {
+        let at = self.index + offset;
+        if (at < self.chars.len()) {
+            return self.chars[at];
+        }
+        return "";
+    }
+
+    fn bump(self: &var Self) -> String {
+        if (self.index >= self.chars.len()) {
+            return "";
+        }
+        let ch = self.chars[self.index];
+        self.index = self.index + 1;
+        if (ch == "\n") {
+            self.line = self.line + 1;
+            self.column = 1;
+        } else {
+            self.column = self.column + 1;
+        }
+        return ch;
+    }
+
+    fn eat(self: &var Self, expected: String) -> Bool {
+        if (self.peek() == expected) {
+            self.bump();
+            return true;
+        }
+        return false;
+    }
+
+    fn slice_range(self: &Self, start: Int, end: Int) -> String {
+        var text = "";
+        var i = start;
+        while (i < end) {
+            text = text + self.chars[i];
+            i = i + 1;
+        }
+        return text;
+    }
+
+    fn push_token(self: &var Self, kind: String, text: String, sl: Int, sc: Int) -> Unit {
+        let token = Token {
+            kind: kind,
+            text: text,
+            line: sl,
+            col: sc,
+            end_line: self.line,
+            end_col: self.column,
+        };
+        self.tokens.push(token);
+        return;
+    }
+
+    fn add_error(self: &var Self, code: String, message: String, sl: Int, sc: Int) -> Unit {
+        let diag = Diagnostic {
+            code: code,
+            message: message,
+            line: sl,
+            col: sc,
+            end_line: self.line,
+            end_col: self.column,
+        };
+        self.diagnostics.push(diag);
+        return;
+    }
+
+    fn run(self: &var Self) -> Unit {
+        while (true) {
+            self.skip_trivia();
+            let sl = self.line;
+            let sc = self.column;
+            let ch = self.peek();
+            if (ch == "") {
+                self.push_token("eof", "", sl, sc);
+                return;
+            }
+            if (ch == "r" && self.peek_at(1) == "\"") {
+                self.lex_raw_string(sl, sc);
+            } else if (is_alpha_char(ch)) {
+                self.lex_ident(sl, sc);
+            } else if (is_digit_char(ch)) {
+                self.lex_number(sl, sc);
+            } else if (ch == "\"") {
+                self.lex_string(sl, sc);
+            } else if (ch == "'") {
+                self.lex_char(sl, sc);
+            } else {
+                self.lex_operator(sl, sc);
+            }
+        }
+    }
+
+    fn skip_trivia(self: &var Self) -> Unit {
+        while (true) {
+            let ch = self.peek();
+            if (ch != "" && is_space_char(ch)) {
+                self.bump();
+                continue;
+            }
+            if (ch == "/" && self.peek_at(1) == "/") {
+                while (self.peek() != "" && self.peek() != "\n") {
+                    self.bump();
+                }
+                continue;
+            }
+            if (ch == "/" && self.peek_at(1) == "*") {
+                self.skip_block_comment();
+                continue;
+            }
+            return;
+        }
+    }
+
+    fn skip_block_comment(self: &var Self) -> Unit {
+        let sl = self.line;
+        let sc = self.column;
+        self.bump();
+        self.bump();
+        var depth = 1;
+        while (depth > 0) {
+            let a = self.peek();
+            let b = self.peek_at(1);
+            if (a == "") {
+                self.add_error("E1006", "unterminated block comment", sl, sc);
+                return;
+            }
+            if (a == "/" && b == "*") {
+                self.bump();
+                self.bump();
+                depth = depth + 1;
+            } else if (a == "*" && b == "/") {
+                self.bump();
+                self.bump();
+                depth = depth - 1;
+            } else {
+                self.bump();
+            }
+        }
+        return;
+    }
+
+    fn lex_ident(self: &var Self, sl: Int, sc: Int) -> Unit {
+        let begin = self.index;
+        while (is_alnum_char(self.peek())) {
+            self.bump();
+        }
+        let text = self.slice_range(begin, self.index);
+        if (text == "_") {
+            self.push_token("_", text, sl, sc);
+            return;
+        }
+        if (text == "as" && self.peek() == "!") {
+            self.bump();
+            self.push_token("as!", "as!", sl, sc);
+            return;
+        }
+        self.push_token(keyword_kind(text), text, sl, sc);
+        return;
+    }
+
+    fn scan_suffix(self: &var Self) -> String {
+        if (!is_alpha_char(self.peek())) {
+            return "";
+        }
+        let begin = self.index;
+        while (is_alnum_char(self.peek())) {
+            self.bump();
+        }
+        return self.slice_range(begin, self.index);
+    }
+
+    fn lex_number(self: &var Self, sl: Int, sc: Int) -> Unit {
+        let begin = self.index;
+        if (self.peek() == "0") {
+            let next = self.peek_at(1);
+            var base = 0;
+            if (next == "x" || next == "X") {
+                base = 16;
+            } else if (next == "b" || next == "B") {
+                base = 2;
+            } else if (next == "o" || next == "O") {
+                base = 8;
+            }
+            if (base != 0) {
+                self.bump();
+                self.bump();
+                var digits = 0;
+                while (true) {
+                    let ch = self.peek();
+                    if (ch == "_") {
+                        self.bump();
+                    } else if (ch != "" && is_base_digit(ch, base)) {
+                        digits = digits + 1;
+                        self.bump();
+                    } else if (ch != "" && is_digit_char(ch)) {
+                        let message = format("invalid digit `{}` for base {} integer literal", ch, base);
+                        self.add_error("E1004", message, sl, sc);
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                if (digits == 0) {
+                    self.add_error("E1004", "expected at least one digit after base prefix", sl, sc);
+                }
+                let suffix = self.scan_suffix();
+                if (suffix != "" && !is_int_suffix(suffix)) {
+                    let message = format("invalid integer literal suffix `{}`", suffix);
+                    self.add_error("E1004", message, sl, sc);
+                }
+                self.push_token("int", self.slice_range(begin, self.index), sl, sc);
+                return;
+            }
+        }
+
+        while (is_digit_char(self.peek()) || self.peek() == "_") {
+            self.bump();
+        }
+
+        var is_float = false;
+        if (self.peek() == "." && is_digit_char(self.peek_at(1))) {
+            is_float = true;
+            self.bump();
+            while (is_digit_char(self.peek()) || self.peek() == "_") {
+                self.bump();
+            }
+        }
+
+        if (self.peek() == "e" || self.peek() == "E") {
+            is_float = true;
+            self.bump();
+            if (self.peek() == "+" || self.peek() == "-") {
+                self.bump();
+            }
+            var digits = 0;
+            while (true) {
+                let ch = self.peek();
+                if (is_digit_char(ch)) {
+                    digits = digits + 1;
+                    self.bump();
+                } else if (ch == "_") {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            if (digits == 0) {
+                self.add_error("E1004", "expected digits in float exponent", sl, sc);
+            }
+        }
+
+        let suffix = self.scan_suffix();
+        if (suffix != "") {
+            var valid = false;
+            if (is_float) {
+                valid = is_float_suffix(suffix);
+            } else {
+                valid = is_int_suffix(suffix);
+            }
+            if (!valid) {
+                let message = format("invalid numeric literal suffix `{}`", suffix);
+                self.add_error("E1004", message, sl, sc);
+            }
+        }
+
+        if (is_float) {
+            self.push_token("float", self.slice_range(begin, self.index), sl, sc);
+        } else {
+            self.push_token("int", self.slice_range(begin, self.index), sl, sc);
+        }
+        return;
+    }
+
+    fn lex_raw_string(self: &var Self, sl: Int, sc: Int) -> Unit {
+        self.bump();
+        self.bump();
+        let content_start = self.index;
+        var content_end = content_start;
+        var terminated = false;
+        while (self.peek() != "") {
+            if (self.peek() == "\"") {
+                content_end = self.index;
+                self.bump();
+                terminated = true;
+                break;
+            }
+            self.bump();
+            content_end = self.index;
+        }
+        let value = self.slice_range(content_start, content_end);
+        if (!terminated) {
+            self.add_error("E1009", "unterminated raw string literal", sl, sc);
+        }
+        self.push_token("str", value, sl, sc);
+        return;
+    }
+
+    fn scan_escape(self: &var Self, sl: Int, sc: Int) -> Bool {
+        let ch = self.peek();
+        if (ch == "") {
+            return false;
+        }
+        if (ch == "u") {
+            self.bump();
+            if (!self.eat("{")) {
+                self.add_error("E1003", "expected `{` after `\\u`", sl, sc);
+                return false;
+            }
+            while (self.peek() != "" && self.peek() != "}") {
+                self.bump();
+            }
+            if (!self.eat("}")) {
+                self.add_error("E1003", "expected `}` to close `\\u{...}` escape", sl, sc);
+                return false;
+            }
+            return true;
+        }
+        self.bump();
+        if (ch == "n" || ch == "r" || ch == "t" || ch == "\\" || ch == "\""
+            || ch == "'" || ch == "0") {
+            return true;
+        }
+        let message = format("invalid escape sequence `\\{}`", ch);
+        self.add_error("E1003", message, sl, sc);
+        return false;
+    }
+
+    fn lex_string(self: &var Self, sl: Int, sc: Int) -> Unit {
+        self.bump();
+        var value = "";
+        var terminated = false;
+        while (self.peek() != "") {
+            let ch = self.peek();
+            if (ch == "\"") {
+                self.bump();
+                terminated = true;
+                break;
+            }
+            if (ch == "\\") {
+                let esl = self.line;
+                let esc = self.column;
+                self.bump();
+                self.scan_escape(esl, esc);
+            } else if (ch == "\n") {
+                break;
+            } else {
+                value = value + ch;
+                self.bump();
+            }
+        }
+        if (!terminated) {
+            self.add_error("E1002", "unterminated string literal", sl, sc);
+        }
+        self.push_token("str", value, sl, sc);
+        return;
+    }
+
+    fn lex_char(self: &var Self, sl: Int, sc: Int) -> Unit {
+        self.bump();
+        var has_value = false;
+        var had_escape_error = false;
+        let first = self.peek();
+        if (first == "\\") {
+            let esl = self.line;
+            let esc = self.column;
+            self.bump();
+            let escaped_ok = self.scan_escape(esl, esc);
+            has_value = escaped_ok;
+            had_escape_error = !escaped_ok;
+        } else if (first == "'" || first == "") {
+            has_value = false;
+        } else {
+            has_value = true;
+            self.bump();
+        }
+
+        var closed = false;
+        if (self.peek() == "'") {
+            self.bump();
+            closed = true;
+        } else {
+            while (self.peek() != "") {
+                if (self.peek() == "'") {
+                    self.bump();
+                    closed = true;
+                    break;
+                }
+                if (self.peek() == "\n") {
+                    break;
+                }
+                self.bump();
+            }
+        }
+
+        if (!closed) {
+            self.add_error("E1005", "unterminated character literal", sl, sc);
+        } else if (!has_value && !had_escape_error) {
+            self.add_error(
+                "E1007",
+                "character literal must contain exactly one Unicode scalar value",
+                sl,
+                sc,
+            );
+        }
+        self.push_token("char", "", sl, sc);
+        return;
+    }
+
+    fn lex_operator(self: &var Self, sl: Int, sc: Int) -> Unit {
+        let begin = self.index;
+        let ch = self.bump();
+        var kind = "";
+        if (ch == "+") {
+            if (self.eat("=")) { kind = "+="; } else { kind = "+"; }
+        } else if (ch == "-") {
+            if (self.eat("=")) { kind = "-="; }
+            else if (self.eat(">")) { kind = "->"; }
+            else { kind = "-"; }
+        } else if (ch == "*") {
+            if (self.eat("=")) { kind = "*="; } else { kind = "*"; }
+        } else if (ch == "/") {
+            if (self.eat("=")) { kind = "/="; } else { kind = "/"; }
+        } else if (ch == "%") {
+            if (self.eat("=")) { kind = "%="; } else { kind = "%"; }
+        } else if (ch == "=") {
+            if (self.eat("=")) { kind = "=="; }
+            else if (self.eat(">")) { kind = "=>"; }
+            else { kind = "="; }
+        } else if (ch == "!") {
+            if (self.eat("=")) { kind = "!="; } else { kind = "!"; }
+        } else if (ch == "<") {
+            if (self.eat("=")) { kind = "<="; }
+            else if (self.eat("<")) { kind = "<<"; }
+            else { kind = "<"; }
+        } else if (ch == ">") {
+            if (self.eat("=")) { kind = ">="; }
+            else if (self.eat(">")) { kind = ">>"; }
+            else { kind = ">"; }
+        } else if (ch == "&") {
+            if (self.eat("&")) { kind = "&&"; } else { kind = "&"; }
+        } else if (ch == "|") {
+            if (self.eat("|")) { kind = "||"; } else { kind = "|"; }
+        } else if (ch == "^") {
+            kind = "^";
+        } else if (ch == "~") {
+            kind = "~";
+        } else if (ch == ":") {
+            if (self.eat(":")) { kind = "::"; } else { kind = ":"; }
+        } else if (ch == ".") {
+            if (self.eat(".")) { kind = ".."; } else { kind = "."; }
+        } else if (ch == ",") {
+            kind = ",";
+        } else if (ch == ";") {
+            kind = ";";
+        } else if (ch == "(") {
+            kind = "(";
+        } else if (ch == ")") {
+            kind = ")";
+        } else if (ch == "[") {
+            kind = "[";
+        } else if (ch == "]") {
+            kind = "]";
+        } else if (ch == "{") {
+            kind = "{";
+        } else if (ch == "}") {
+            kind = "}";
+        } else if (ch == "?") {
+            kind = "?";
+        } else {
+            let message = format("unexpected character `{}`", ch);
+            self.add_error("E1001", message, sl, sc);
+            return;
+        }
+        self.push_token(kind, self.slice_range(begin, self.index), sl, sc);
+        return;
+    }
+}

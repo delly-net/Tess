@@ -1,2 +1,31 @@
 # Tess
-Tess AI programming language
+
+Tess 是面向 AI 编写的 CLI 编程语言：零歧义语法、静态全量推导、AOT 原生执行、结构化诊断。
+
+- 语言规范：[`design/grammar/Tess基础语法规范.md`](design/grammar/Tess基础语法规范.md)
+- Rust 参考编译器：[`compiler/`](compiler/README.md)（M0 前端 → M5 性能与自举）
+- Tess 自举前端：[`compiler-tess/`](compiler-tess/README.md)（用 Tess 编写的词法 + 语法分析器）
+
+## 快速开始
+
+```bash
+cd compiler
+cargo build
+cargo test
+
+# 检查 / 运行 / 测试
+cargo run -- check tests/fixtures/types/ok
+cargo run -- run tests/fixtures/run/m3/struct_impl.tess
+cargo run -- test tests/fixtures/test/ok.tess
+```
+
+## M5：性能与自举
+
+- 动态数组使用引用计数缓冲 + 写时复制，数组局部变量退出作用域时回收缓冲，`[String]` 缓冲归零时释放字符串载荷。
+- 内联、标量替换与逃逸分析由 clang `-O2` 承担。
+- `compiler-tess/` 用 Tess 重写编译器前端，由 `tessc` 构建并在全部语法 fixtures 上与参考实现保持「错误码 + 行列区间」一致，且能检查自身源码。
+
+```bash
+# 构建并验证自举前端（需要 clang）
+compiler-tess/verify.sh
+```

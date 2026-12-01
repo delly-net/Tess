@@ -1,0 +1,26 @@
+/// Stable ordering: (line, column, code), matching the reference compiler.
+fn diag_before(left: Diagnostic, right: Diagnostic) -> Bool {
+    if (left.line != right.line) {
+        return left.line < right.line;
+    }
+    if (left.col != right.col) {
+        return left.col < right.col;
+    }
+    return left.code < right.code;
+}
+
+fn sort_diagnostics(items: [Diagnostic]) -> [Diagnostic] {
+    var out = items;
+    var i = 1;
+    while (i < out.len()) {
+        let current = out[i];
+        var j = i - 1;
+        while (j >= 0 && diag_before(current, out[j])) {
+            out.set(j + 1, out[j]);
+            j = j - 1;
+        }
+        out.set(j + 1, current);
+        i = i + 1;
+    }
+    return out;
+}

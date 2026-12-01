@@ -1,0 +1,100 @@
+fn check_text(path: String, source: String, json: Bool, digest: Bool) -> Bool {
+    var lexer = Lexer::new(source);
+    lexer.run();
+    var parser = Parser::new(lexer.tokens, lexer.diagnostics);
+    parser.parse_program();
+    let diags = sort_diagnostics(parser.diagnostics);
+    var i = 0;
+    while (i < diags.len()) {
+        let diag = diags[i];
+        if (digest) {
+            print_diagnostic_digest(diag);
+        } else if (json) {
+            print_diagnostic_json(path, diag);
+        } else {
+            print_diagnostic_human(path, diag);
+        }
+        i = i + 1;
+    }
+    return diags.len() > 0;
+}
+
+fn usage() -> Unit {
+    print("usage: tessc-tess check [--diagnostics=json|human] [--syntax-only] [--diag-digest] <file...>\n");
+    return;
+}
+
+fn main() -> Unit {
+    let args = cli::args();
+    var json = false;
+    var digest = false;
+    var files: [String] = [];
+    var i = 1;
+    while (i < args.len()) {
+        let arg = args[i];
+        if (arg == "--diagnostics=json") {
+            json = true;
+        } else if (arg == "--diagnostics=human") {
+            json = false;
+        } else if (arg == "--diagnostics") {
+            i = i + 1;
+            if (i < args.len() && args[i] == "json") {
+                json = true;
+            }
+        } else if (arg == "--diag-digest") {
+            digest = true;
+        } else if (arg == "--syntax-only") {
+        } else if (arg == "-h" || arg == "--help") {
+            usage();
+            return;
+        } else if (arg == "-V" || arg == "--version") {
+            print("tessc-tess 0.1.0 (M5 bootstrap frontend)\n");
+            return;
+        } else if (arg == "check") {
+        } else if (arg.starts_with("-")) {
+            eprintln(format("tessc-tess: unknown option `{}`", arg));
+            usage();
+            cli::exit(2);
+            return;
+        } else {
+            files.push(arg);
+        }
+        i = i + 1;
+    }
+
+    if (files.len() == 0) {
+        usage();
+        cli::exit(2);
+        return;
+    }
+
+    var had_error = false;
+    var io_error = false;
+    i = 0;
+    while (i < files.len()) {
+        let path = files[i];
+        match (fs::read_text(path)) {
+            case ok(text) => {
+                let failed = check_text(path, text, json, digest);
+                if (failed) {
+                    had_error = true;
+                }
+            }
+            case err(e) => {
+                eprintln(format("tessc-tess: cannot read {}: {}", path, e.message));
+                io_error = true;
+            }
+        }
+        i = i + 1;
+    }
+
+    if (io_error) {
+        cli::exit(2);
+        return;
+    }
+    if (had_error) {
+        cli::exit(1);
+        return;
+    }
+    return;
+}

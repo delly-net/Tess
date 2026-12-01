@@ -1,0 +1,58 @@
+/// One lexed token. `kind` is a stable textual tag shared with the parser.
+struct Token {
+    var kind: String,
+    var text: String,
+    var line: Int,
+    var col: Int,
+    var end_line: Int,
+    var end_col: Int,
+}
+
+/// A syntax-level diagnostic. Only `code` and the span take part in the
+/// bootstrap equivalence check; `message` is advisory.
+struct Diagnostic {
+    var code: String,
+    var message: String,
+    var line: Int,
+    var col: Int,
+    var end_line: Int,
+    var end_col: Int,
+}
+
+/// Map identifier text to a keyword token kind (33 keywords, §附录 B).
+fn keyword_kind(text: String) -> String {
+    if (text == "import") { return "import"; }
+    if (text == "pub") { return "pub"; }
+    if (text == "const") { return "const"; }
+    if (text == "type") { return "type"; }
+    if (text == "struct") { return "struct"; }
+    if (text == "enum") { return "enum"; }
+    if (text == "trait") { return "trait"; }
+    if (text == "impl") { return "impl"; }
+    if (text == "fn") { return "fn"; }
+    if (text == "let") { return "let"; }
+    if (text == "var") { return "var"; }
+    if (text == "return") { return "return"; }
+    if (text == "if") { return "if"; }
+    if (text == "else") { return "else"; }
+    if (text == "while") { return "while"; }
+    if (text == "for") { return "for"; }
+    if (text == "in") { return "in"; }
+    if (text == "match") { return "match"; }
+    if (text == "case") { return "case"; }
+    if (text == "default") { return "default"; }
+    if (text == "break") { return "break"; }
+    if (text == "continue") { return "continue"; }
+    if (text == "true") { return "true"; }
+    if (text == "false") { return "false"; }
+    if (text == "none") { return "none"; }
+    if (text == "some") { return "some"; }
+    if (text == "ok") { return "ok"; }
+    if (text == "err") { return "err"; }
+    if (text == "self") { return "self"; }
+    if (text == "where") { return "where"; }
+    if (text == "test") { return "test"; }
+    if (text == "unsafe") { return "unsafe"; }
+    if (text == "as") { return "as"; }
+    return "ident";
+}

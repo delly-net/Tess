@@ -1,6 +1,6 @@
-# tessc — Tess 编译器（M0 前端 + M1 语义检查 + M2 原生代码生成 + M3 完整语言 + M4 工具链）
+# tessc — Tess 编译器（M0 前端 + M1 语义检查 + M2 原生代码生成 + M3 完整语言 + M4 工具链 + M5 性能与自举）
 
-Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/grammar/Tess基础语法规范.md)）的 Rust 参考实现。当前完成 **M0 前端骨架**、**M1 语义检查**、**M2 原生代码生成**、**M3 完整语言（含最小标准库与 `tess test`）** 与 **M4 工具链**：
+Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/grammar/Tess基础语法规范.md)）的 Rust 参考实现。当前完成 **M0 前端骨架**、**M1 语义检查**、**M2 原生代码生成**、**M3 完整语言（含最小标准库与 `tess test`）**、**M4 工具链** 与 **M5 性能与前端自举**：
 
 - 词法分析：完整覆盖规范 §3（嵌套块注释、文档注释、进制/下划线/后缀数字、原始字符串、转义、Unicode 字符）。
 - 语法分析：递归下降 + 优先级爬升，覆盖规范 §4 的全部 EBNF。
@@ -13,7 +13,7 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
 - 结构化诊断：E1xxx（词法）/ E2xxx（语法）/ E3xxx–E6xxx（语义），1-based 行列 span，人类可读与 JSON Lines（§7.3）两种输出。
 - **M2 原生代码生成**：AST 直接降级为 LLVM IR（暂无独立 MIR），由 `clang` 编译并与 C 运行时链接为原生可执行文件。
   - 支持：`Int8/16/32/64`、`UInt8/16/32/64`（`Int` 默认 `Int64`）、`Bool`、`String`、函数（含递归）、`let`/`var`、赋值与复合赋值、`if`/`else if`/`else`、`while`、`break`/`continue`、`return`、算术（带溢出/除零检查）、比较、短路逻辑、数值 `as` 转换（含有无符号互转，收窄越界 panic）；整数字面量按目标类型范围校验。
-  - 内置：`print`/`eprint`/`eprintln`/`format`/`panic`/`assert`；String 方法 `len`/`contains`/`starts_with`/`ends_with`/`trim`/`to_upper`/`to_lower`/`to_string`。
+  - 内置：`print`/`eprint`/`eprintln`/`format`/`panic`/`assert`；String 方法 `len`/`contains`/`starts_with`/`ends_with`/`trim`/`to_upper`/`to_lower`/`to_string`；M5 增加 `String + String` 拼接与 `chars()`。
   - 运行时：`String` 采用 ARC 引用计数 + 值语义；编译器在作用域退出、重赋值、`return`/`break`/`continue` 处插入 retain/release。
   - `tessc build` 产出原生可执行文件，`tessc run` 构建后运行并透传退出码；`tess` 为同一实现的别名。
 - **M3 完整语言**：复用 M1 的表达式类型表（`check::TypeTable`）驱动代码生成，不再重复推导。
@@ -25,6 +25,12 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
   - 最小标准库运行时：`std::cli::{args,exit}`、`std::fs::{read_text,write_text,copy,exists}`、`Error`。
   - `fn main() -> Result<Unit, Error>`：`err` 时打印 `error: <message>` 并以 1 退出。
   - `tess test`：每个 `test` 块编译为独立函数，子进程隔离 panic；默认 TAP，`--format=json` 输出 JSON Lines。
+- **M5 性能与前端自举**：
+  - 动态数组 `[T]` 改为**引用计数缓冲 + 写时复制（COW）**：值拷贝 O(1) 共享缓冲，`push`/`set`/`sort`/索引赋值前自动 `ensure_unique`；数组局部变量在作用域退出/重赋值时释放缓冲，`[String]` 缓冲归零时递归释放全部字符串载荷。
+  - `for ... in` 迭代期间持有缓冲引用，循环体内重赋值不会使迭代失效。
+  - 非 debug 构建由 clang `-O2` 提供内联、标量替换与逃逸分析（M5 文档明确此分工）。
+  - 新增 `String + String` 拼接与 `String::chars()` 代码生成，支撑用 Tess 编写字符级前端。
+  - **前端自举**：[`../compiler-tess/`](../compiler-tess/) 用 Tess 重写词法 + 语法分析前端（E1xxx/E2xxx、JSONL 诊断），由 `tessc` 构建为 `tessc-tess`，在全部语法 fixtures 上与参考实现**错误码 + 行列区间一致**，并能检查自身源码。
 - **M4 工具链**：
   - **DWARF**：`tess build --debug` 生成 compile unit、函数作用域与逐语句行表（`-O0 -g -gdwarf-4`），可配合 lldb 下断点单步。
   - **panic 结构化报告**：运行期 panic/溢出/越界/除零输出 `panic[R10xx]: message` + `--> file:line:col` + Tess 层 `stack:`；`--json-errors` 输出 §7.3 JSON 字段（附 `stack`）。
@@ -170,10 +176,19 @@ JSON Lines 字段与规范 §7.3 一致：`code`、`severity`、`message`、`spa
 - **DAP**：`tess dap <file>` 先用 `--debug` 构建到临时目录，再代理 `lldb-dap`；断点/单步/变量由 lldb 提供。无源文件时为纯代理。
 - **标准库**：`std::io` 的 `stdin/stdout/stderr` 返回 `Result<Int, Error>` 流句柄（0/1/2），配合 `write`/`flush` 使用；`process::run` 通过系统 shell 执行并捕获 stdout/stderr/退出码；`list_dir` 返回非空行条目；`slice` 越界按 clamp 处理；`contains` 对复合元素按指针相等。
 
+## M5 性能与前端自举说明
+
+- **COW 数组**：数据缓冲前置 `TessArrayBuf { rc, elem_size, is_string }` 头；`tess_array_clone` 仅共享缓冲并 `rc++`（O(1)）。`push`/`set`/`sort`/索引赋值先调用 `tess_array_ensure_unique`，共享时复制缓冲并为字符串元素 retain。
+- **回收**：数组类型的局部变量与参数在作用域退出、`break`/`continue`/`return` 及重赋值时调用 `tess_array_release`；缓冲 `rc` 归零时 free，`[String]` 缓冲会逐元素释放字符串。数组对象壳（16 字节）与 struct/enum 字段中的数组缓冲不递归释放，避免与现有浅拷贝复合表示冲突。
+- **迭代安全**：`for ... in` 迭代共享缓冲的数组快照（`tess_array_clone`），循环体内 `push` 或替换源变量不会造成悬垂，循环结束后释放快照引用。
+- **内联/逃逸分析**：非 debug 构建使用 clang `-O2`，由 LLVM 完成函数内联、标量替换与逃逸分析；编译器前端不重复实现。
+- **语言补充**：新增 `String + String` 拼接与 `String::chars()`（UTF-8 标量数组）。
+- **自举前端**：见 [`../compiler-tess/README.md`](../compiler-tess/README.md)。`tests/m5.rs` 构建该前端并校验其在全部语法 fixtures 上的诊断 `code + 行列区间` 与参考实现一致，同时通过自身源码检查。
+
 ## M3 支持范围与限制
 
 - 复合值（struct/enum/Option/Result/数组）以堆对象 + 指针表示；绑定、按值传参、按值返回与字段读取通过浅拷贝保证值语义；`&`/`&var` 以指针传递，`&var Self` 方法原地修改调用方对象。
-- **内存回收**：String 继续使用 ARC；复合对象在 M3 不做递归释放（进程内不回收其内部 String 载荷），完整的嵌套 ARC 清理、写入时复制（COW）与逃逸分析留待 M5。不会产生悬垂或双重释放。
+- **内存回收**：String 使用 ARC；M5 起动态数组使用引用计数缓冲 + COW，数组局部变量退出作用域/重赋值时释放缓冲，`[String]` 缓冲归零时递归释放元素。数组对象壳（16 字节）以及嵌套在 struct/enum 字段中的数组仍不递归释放（由进程生命周期回收）；完整逃逸分析由 LLVM 承担。详见下节 M5 说明。不会产生悬垂或双重释放。
 - 泛型单态化按调用点具体类型懒生成；`impl<T>` 的泛型参数由接收者类型实参绑定（泛型 impl 语法受 M1 支持范围限制）。
 - M1 的类型推导限制同样作用于 M3：无法从上下文推断类型实参的裸泛型变体（如 `Maybe::No` 无载荷且无注释）会报 E4003/E4001，需显式标注或构造带载荷的值。
 - `format` 目前要求字面量模板；`{}` 占位符数量必须与参数一致，参数支持 String/Int/Bool。
@@ -193,11 +208,12 @@ cargo test
 - `err/` 下负例断言稳定的词法/语法错误码。
 - `types/ok/` 下全部 fixture 必须零诊断通过 `check_source_full`（含 §9.1–9.6）。
 - `types/err/` 下负例断言稳定的语义错误码。
-- `run/ok/`、`run/err/`、`run/m3/` 与 `run/m4/` 在检测到 `clang` 时执行端到端构建/运行断言；未安装 `clang` 时显式跳过。
+- `run/ok/`、`run/err/`、`run/m3/`、`run/m4/` 与 `run/m5/` 在检测到 `clang` 时执行端到端构建/运行断言；未安装 `clang` 时显式跳过。
 - `test/` 用例校验 `tess test` 的 TAP/JSON 输出、失败隔离与退出码。
 - `fmt/` 校验 golden 输出、注释保留、`--check` 退出码与幂等性。
 - `doc/` 校验 Markdown 内容与 HTML 转义。
 - M4 用例同时覆盖 DWARF（IR `!DILocation` + 二进制 `.debug_info`）、结构化 panic（位置/栈/JSON）与 DAP `initialize` 握手（无 `lldb-dap` 时跳过）。
+- M5 用例覆盖 COW 值语义/重赋值/迭代安全/字符串缓冲回收，以及 `compiler-tess` 的构建、全语料诊断一致性、JSONL 形状与自举自检。
 - CLI 集成测试校验退出码、JSON Lines 输出与 `--syntax-only`。
 
 ## 后续里程碑
@@ -205,4 +221,5 @@ cargo test
 | 阶段 | 范围 |
 | --- | --- |
 | M4 ✅ | DWARF、panic 结构化报告、DAP、`tess fmt`/`doc`、标准库补全 |
-| M5 | 优化与自举、嵌套 ARC 清理、COW/逃逸分析；`std::map`/`std::json` |
+| M5 ✅ | 动态数组 COW 与缓冲回收、`String +`/`chars()`、`compiler-tess` 前端自举；内联/逃逸由 LLVM `-O2` 承担 |
+| 后续 | struct/enum 字段的嵌套 ARC 清理、`std::map`/`std::json`、浮点/字符/lambda/`unsafe` 代码生成 |
