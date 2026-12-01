@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use tessc::check_source;
+use tessc::check_source_full;
 use tessc::diagnostic::Severity;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -23,6 +24,7 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<u8, String> {
     let mut json = false;
+    let mut syntax_only = false;
     let mut command: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
 
@@ -49,6 +51,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 let value = &arg["--diagnostics=".len()..];
                 json = parse_diagnostics_format(value)?;
             }
+            "--syntax-only" => syntax_only = true,
             _ if arg.starts_with('-') => {
                 return Err(format!("unknown option `{arg}`"));
             }
@@ -66,7 +69,7 @@ fn run(args: &[String]) -> Result<u8, String> {
     let command = command.unwrap_or_else(|| "check".to_string());
     if command != "check" {
         return Err(format!(
-            "unsupported subcommand `{command}` (M0 only implements `check`)"
+            "unsupported subcommand `{command}` (only `check` is implemented)"
         ));
     }
     if paths.is_empty() {
@@ -90,7 +93,11 @@ fn run(args: &[String]) -> Result<u8, String> {
             }
         };
 
-        let outcome = check_source(&source);
+        let outcome = if syntax_only {
+            check_source(&source)
+        } else {
+            check_source_full(&source)
+        };
         for diagnostic in &outcome.diagnostics {
             if matches!(diagnostic.severity, Severity::Error) {
                 error_count += 1;
@@ -159,15 +166,16 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler frontend (M0)\n\
+        "tessc {VERSION} — Tess compiler frontend (M1)\n\
          \n\
          Usage:\n\
-         \x20 tessc check [--diagnostics=json|human] <file-or-directory>...\n\
+         \x20 tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...\n\
          \n\
          Options:\n\
          \x20 -h, --help              Print this help\n\
          \x20 -V, --version           Print version\n\
          \x20 --diagnostics=json      Emit diagnostics as JSON Lines (§7.3)\n\
-         \x20 --diagnostics=human     Emit human-readable diagnostics (default)\n"
+         \x20 --diagnostics=human     Emit human-readable diagnostics (default)\n\
+         \x20 --syntax-only           Only lex and parse (skip M1 semantic checks)\n"
     );
 }

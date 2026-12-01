@@ -107,7 +107,11 @@ impl Diagnostic {
         }
 
         for note in &self.notes {
-            out.push_str(&format!("note: {}\n", note.text));
+            if note.kind.is_empty() {
+                out.push_str(&format!("note: {}\n", note.text));
+            } else {
+                out.push_str(&format!("note[{}]: {}\n", note.kind, note.text));
+            }
         }
         out
     }

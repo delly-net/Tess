@@ -1,0 +1,18 @@
+enum Command {
+    Read(String),
+    Help,
+}
+
+fn run(command: Command) -> Unit {
+    match (command) {
+        case Read(path) => {
+            print(path);
+        }
+    }
+    return;
+}
+
+fn main() -> Unit {
+    run(Command::Help);
+    return;
+}

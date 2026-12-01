@@ -1,0 +1,9 @@
+fn bump(value: &var Int, other: Int) -> Unit {
+    return;
+}
+
+fn main() -> Unit {
+    var total = 0;
+    bump(&var total, total);
+    return;
+}

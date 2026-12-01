@@ -1,0 +1,6 @@
+fn main() -> Unit {
+    let count = 3;
+    let other = count();
+    print(format("{}", other));
+    return;
+}

@@ -1,0 +1,9 @@
+fn take(value: Int) -> Int {
+    return value;
+}
+
+fn main() -> Unit {
+    let result = take(1, 2);
+    print(format("{}", result));
+    return;
+}

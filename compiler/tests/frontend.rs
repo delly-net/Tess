@@ -138,6 +138,80 @@ fn human_render_includes_location_and_caret() {
 }
 
 #[test]
+fn types_ok_fixtures_pass_semantic_checks() {
+    let dir = fixture("types/ok");
+    let mut checked = 0usize;
+
+    for entry in fs::read_dir(&dir).expect("types/ok fixture directory") {
+        let path = entry.expect("directory entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("tess") {
+            continue;
+        }
+        let source = fs::read_to_string(&path).expect("read fixture");
+        let outcome = tessc::check_source_full(&source);
+        assert!(
+            outcome.diagnostics.is_empty(),
+            "{} produced diagnostics: {:?}",
+            path.display(),
+            outcome.diagnostics
+        );
+        checked += 1;
+    }
+
+    assert!(
+        checked >= 7,
+        "expected at least 7 typed ok fixtures, found {checked}"
+    );
+}
+
+#[test]
+fn types_err_fixtures_report_expected_codes() {
+    let cases: &[(&str, &str)] = &[
+        ("types/err/undefined_name.tess", "E3001"),
+        ("types/err/duplicate_def.tess", "E3003"),
+        ("types/err/type_mismatch.tess", "E4001"),
+        ("types/err/wrong_arity.tess", "E4002"),
+        ("types/err/ambiguous.tess", "E4003"),
+        ("types/err/unknown_field.tess", "E4005"),
+        ("types/err/unknown_method.tess", "E4006"),
+        ("types/err/missing_field.tess", "E4007"),
+        ("types/err/not_callable.tess", "E4009"),
+        ("types/err/bound_violation.tess", "E4010"),
+        ("types/err/immutable_assign.tess", "E5002"),
+        ("types/err/mutable_borrow_conflict.tess", "E5001"),
+        ("types/err/ref_in_return.tess", "E5003"),
+        ("types/err/non_exhaustive_match.tess", "E6001"),
+    ];
+
+    for (file, expected) in cases {
+        let source = read_fixture(file);
+        let outcome = tessc::check_source_full(&source);
+        let codes: Vec<_> = outcome.diagnostics.iter().map(|d| d.code).collect();
+        assert!(
+            codes.contains(expected),
+            "{file}: expected {expected}, got {codes:?}"
+        );
+    }
+}
+
+#[test]
+fn full_check_adds_semantic_diagnostics() {
+    let source = "fn main() -> Unit {\n    print(missing_name);\n    return;\n}\n";
+
+    let syntax_only = tessc::check_source(source);
+    assert!(
+        syntax_only.diagnostics.is_empty(),
+        "syntax-only check should not report semantic errors"
+    );
+
+    let full = tessc::check_source_full(source);
+    assert!(full
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == "E3001"));
+}
+
+#[test]
 fn cli_reports_errors_and_exit_codes() {
     let ok = Command::new(env!("CARGO_BIN_EXE_tessc"))
         .arg("check")
@@ -162,4 +236,19 @@ fn cli_reports_errors_and_exit_codes() {
             "not a JSON line: {line}"
         );
     }
+
+    let typed = Command::new(env!("CARGO_BIN_EXE_tessc"))
+        .arg("check")
+        .arg(fixture("types/err/undefined_name.tess"))
+        .output()
+        .expect("run tessc");
+    assert_eq!(typed.status.code(), Some(1), "{:?}", typed);
+
+    let syntax_only = Command::new(env!("CARGO_BIN_EXE_tessc"))
+        .arg("check")
+        .arg("--syntax-only")
+        .arg(fixture("types/err/undefined_name.tess"))
+        .output()
+        .expect("run tessc");
+    assert_eq!(syntax_only.status.code(), Some(0), "{:?}", syntax_only);
 }

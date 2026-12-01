@@ -1,0 +1,10 @@
+struct Point {
+    pub x: Int,
+    pub y: Int,
+}
+
+fn main() -> Unit {
+    let point = Point { x: 1, y: 2 };
+    print(format("{}", point.z));
+    return;
+}

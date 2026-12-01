@@ -1,0 +1,7 @@
+fn leak(text: String) -> &String {
+    return &text;
+}
+
+fn main() -> Unit {
+    return;
+}

@@ -1,0 +1,17 @@
+fn first(items: [Int]) -> Int? {
+    let value = items.get(0)?;
+    return some(value);
+}
+
+fn main() -> Unit {
+    let maybe = first([5, 6]);
+    match (maybe) {
+        case some(value) => {
+            print(format("{}", value));
+        }
+        case none => {
+            print("none");
+        }
+    }
+    return;
+}

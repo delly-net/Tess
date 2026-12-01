@@ -1,0 +1,13 @@
+import std::cli;
+import std::string;
+
+fn main() -> Result<Unit, Error> {
+    let args = cli::args();
+    if (args.len() < 2) {
+        eprintln("usage: greet <name>");
+        return err(Error::new("missing argument"));
+    }
+    let name = args[1];
+    print(format("Hello, {}!", name));
+    return ok(());
+}

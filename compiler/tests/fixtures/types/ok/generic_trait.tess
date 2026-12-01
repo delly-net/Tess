@@ -1,0 +1,26 @@
+trait Summary {
+    fn summary(self: &Self) -> String;
+}
+
+struct Report {
+    pub title: String,
+    pub lines: Int,
+}
+
+impl Summary for Report {
+    fn summary(self: &Self) -> String {
+        return format("{}: {} lines", self.title, self.lines);
+    }
+}
+
+fn print_all<T: Summary>(items: [T]) -> Unit {
+    for (item in items) {
+        print(item.summary());
+    }
+    return;
+}
+
+test "summary format" {
+    let report = Report { title: "daily", lines: 12 };
+    assert(report.summary() == "daily: 12 lines", "summary");
+}

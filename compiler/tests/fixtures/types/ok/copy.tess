@@ -1,0 +1,15 @@
+import std::cli;
+import std::fs;
+
+fn main() -> Result<Unit, Error> {
+    let args = cli::args();
+    if (args.len() != 3) {
+        eprintln("usage: copy <src> <dst>");
+        return err(Error::new("invalid arguments"));
+    }
+    let src = args[1];
+    let dst = args[2];
+    fs::copy(src, dst)?;
+    print(format("copied {} -> {}", src, dst));
+    return ok(());
+}

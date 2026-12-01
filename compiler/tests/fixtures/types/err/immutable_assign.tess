@@ -1,0 +1,6 @@
+fn main() -> Unit {
+    let answer = 1;
+    answer = 2;
+    print(format("{}", answer));
+    return;
+}

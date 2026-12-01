@@ -1,0 +1,12 @@
+fn helper() -> Int {
+    return 1;
+}
+
+fn helper() -> Int {
+    return 2;
+}
+
+fn main() -> Unit {
+    print(format("{}", helper()));
+    return;
+}

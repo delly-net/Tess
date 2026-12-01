@@ -1,0 +1,69 @@
+struct Point {
+    pub var x: Int,
+    pub var y: Int,
+}
+
+impl Point {
+    fn shift(self: &var Self, dx: Int, dy: Int) -> Unit {
+        self.x += dx;
+        self.y += dy;
+        return;
+    }
+}
+
+enum Shape {
+    Circle(Int),
+    Square(Int, Int),
+    Empty,
+}
+
+fn area(shape: Shape) -> Int {
+    match (shape) {
+        case Circle(r) => {
+            return r * r * 3;
+        }
+        case Square(w, h) => {
+            return w * h;
+        }
+        case Empty => {
+            return 0;
+        }
+    }
+}
+
+fn choose(flag: Bool) -> Int? {
+    if (flag) {
+        return some(1);
+    }
+    return none;
+}
+
+fn unwrap_or(value: Int?) -> Int {
+    match (value) {
+        case some(v) => {
+            return v;
+        }
+        case none => {
+            return 0;
+        }
+    }
+}
+
+fn main() -> Result<Unit, Error> {
+    var point = Point { x: 1, y: 2 };
+    point.shift(3, 4);
+    let s = area(Shape::Circle(2));
+    let o = choose(true);
+    let u = unwrap_or(o);
+    let arr: [Int] = [1, 2, 3];
+    var total = 0;
+    for (item in arr) {
+        total += item;
+    }
+    let count = arr.len();
+    let cast = 42u8 as Int;
+    if (count > 0 && u == 0) {
+        print(format("{} {} {}", s, count, cast));
+    }
+    return ok(());
+}

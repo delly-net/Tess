@@ -7,12 +7,14 @@
 //! generation belong to later milestones (M1+).
 
 pub mod ast;
+pub mod check;
 pub mod diagnostic;
 pub mod json;
 pub mod lexer;
 pub mod parser;
 pub mod span;
 pub mod token;
+pub mod ty;
 
 use diagnostic::Diagnostic;
 
@@ -36,6 +38,20 @@ pub fn check_source(source: &str) -> CheckOutcome {
         program,
         diagnostics,
     }
+}
+
+/// Lex, parse and run the M1 semantic checks over a Tess source file.
+///
+/// Semantic analysis only runs when the source parsed without errors, so that
+/// syntax recover placeholders do not produce misleading type diagnostics.
+pub fn check_source_full(source: &str) -> CheckOutcome {
+    let mut outcome = check_source(source);
+    if !has_errors(&outcome) {
+        let semantic = check::check_program(&outcome.program);
+        outcome.diagnostics.extend(semantic);
+        sort_diagnostics(&mut outcome.diagnostics);
+    }
+    outcome
 }
 
 /// Deterministic diagnostic ordering: by line, then column, then code.

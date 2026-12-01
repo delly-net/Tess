@@ -1,0 +1,13 @@
+trait Show {
+    fn show(self: &Self) -> String;
+}
+
+fn needs<T: Show>(value: T) -> Unit {
+    print(value.show());
+    return;
+}
+
+fn main() -> Unit {
+    needs(42);
+    return;
+}
