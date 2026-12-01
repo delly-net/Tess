@@ -43,9 +43,13 @@ typedef struct TessArray {
 typedef struct TessArrayBuf {
     int64_t rc;
     int64_t elem_size;
+    int64_t cap;
     int32_t is_string;
     int32_t reserved;
 } TessArrayBuf;
+
+/* Minimum capacity granted to the first `push` on an empty array. */
+#define TESS_ARRAY_INITIAL_CAP 4
 
 void *tess_array_buf_new(int64_t len, int64_t elem_size, int32_t is_string) {
     if (len <= 0 || elem_size <= 0) {
@@ -59,12 +63,62 @@ void *tess_array_buf_new(int64_t len, int64_t elem_size, int32_t is_string) {
     }
     buf->rc = 1;
     buf->elem_size = elem_size;
+    buf->cap = len;
     buf->is_string = is_string;
     return (void *)(buf + 1);
 }
 
 static TessArrayBuf *tess_array_buf_of(void *data) {
     return data == NULL ? NULL : ((TessArrayBuf *)data) - 1;
+}
+
+/* Ensure `data` can hold at least `min_cap` elements and return the data
+ * pointer to use. Capacity doubles so repeated `push` is amortised O(1)
+ * instead of allocating an exact-size buffer on every element. When growth is
+ * needed a fresh buffer is allocated and the first `live_len` elements are
+ * copied; the old buffer is intentionally left alive because a shallow-copied
+ * composite may still hold a separate 16-byte array shell pointing at it (see
+ * the nested-array limitation in README). The geometric growth bounds the
+ * retained memory to O(n) per array. `[String]` payload pointers are moved
+ * verbatim: ownership travels to the new buffer and the old buffer is never
+ * released, so the payload is neither retained nor released twice. */
+void *tess_array_buf_reserve(
+    void *data,
+    int64_t live_len,
+    int64_t min_cap,
+    int64_t elem_size,
+    int32_t is_string) {
+    if (min_cap <= 0 || elem_size <= 0) {
+        return data;
+    }
+    if (data == NULL) {
+        int64_t initial = min_cap < TESS_ARRAY_INITIAL_CAP ? TESS_ARRAY_INITIAL_CAP : min_cap;
+        return tess_array_buf_new(initial, elem_size, is_string);
+    }
+    TessArrayBuf *buf = tess_array_buf_of(data);
+    if (buf->cap >= min_cap) {
+        return data;
+    }
+    int64_t new_cap = buf->cap > 0 ? buf->cap : 1;
+    while (new_cap < min_cap) {
+        if (new_cap > INT64_MAX / 2) {
+            new_cap = min_cap;
+            break;
+        }
+        new_cap *= 2;
+    }
+    if (new_cap < TESS_ARRAY_INITIAL_CAP) {
+        new_cap = TESS_ARRAY_INITIAL_CAP;
+    }
+    void *grown = tess_array_buf_new(new_cap, elem_size, is_string);
+    if (grown == NULL) {
+        fprintf(stderr, "panic[R1003]: out of memory\n");
+        exit(1);
+    }
+    if (live_len > 0) {
+        memcpy(grown, data, (size_t)live_len * (size_t)elem_size);
+    }
+    return grown;
 }
 
 typedef struct TessStr {

@@ -1393,6 +1393,7 @@ fn cg_runtime_decls(self: &Self) -> String {
     out = out + "declare void @tess_free(ptr)\n";
     out = out + "declare ptr @tess_array_clone(ptr, i64)\n";
     out = out + "declare ptr @tess_array_buf_new(i64, i64, i32)\n";
+    out = out + "declare ptr @tess_array_buf_reserve(ptr, i64, i64, i64, i32)\n";
     out = out + "declare void @tess_array_ensure_unique(ptr, i64, i32)\n";
     out = out + "declare void @tess_array_release(ptr)\n";
     out = out + "declare void @tess_array_release_temp(ptr)\n";

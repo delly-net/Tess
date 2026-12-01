@@ -125,6 +125,7 @@ compiler-tess/verify.sh
 - `match` 穷尽性按 enum/Option/Result/Bool/default 判定；`int`/`String` 等非枚举匹配必须带 `default`（与参考实现一致）。
 - 单文件即单模块；E3002 跨模块私有访问尚无多文件模块解析支撑。
 - 代码生成**不做 ARC 释放**：String/数组在作用域退出、`return`、`break`/`continue` 时不回收，程序行为正确但会泄漏内存；数组通过 `tess_array_clone` 保持 COW 值语义。嵌套在 struct/enum 字段中的数组不做递归释放（与参考实现一致的已知约束）。
+- 数组 `push` 与参考实现一致：调用共享运行时的 `tess_array_buf_reserve`，容量不足时按 `max(需要长度, cap×2)` 分配新缓冲并搬移存活元素（空数组初始容量 4），后续 `push` 复用该缓冲；生成程序与自举编译器自身均为摊还 O(1)、缓冲占用 O(n)，避免每次 `push` 精确扩容并整份拷贝导致的内存膨胀。
 - 整数溢出不注入 `panic[R1xxx]`，直接使用 LLVM 原生 `add`/`sub`/`mul`；整数转换不做收窄越界检查。
 - 浮点/字符字面量、lambda、`unsafe` 块、`std::map`/`std::json` 仍以 `E4008` 拒绝。
 - DWARF 仅覆盖编译单元、函数 `DISubprogram` 与入口/语句行表，不生成局部变量 DI；`--debug` 以 `-O0 -g -gdwarf-4` 链接。

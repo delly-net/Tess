@@ -979,6 +979,11 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         self.declare_runtime_fn("tess_free", None, &[ptr]);
         self.declare_runtime_fn("tess_array_clone", Some(ptr), &[ptr, i64_ty]);
         self.declare_runtime_fn("tess_array_buf_new", Some(ptr), &[i64_ty, i64_ty, i32_ty]);
+        self.declare_runtime_fn(
+            "tess_array_buf_reserve",
+            Some(ptr),
+            &[ptr, i64_ty, i64_ty, i64_ty, i32_ty],
+        );
         self.declare_runtime_fn("tess_array_ensure_unique", None, &[ptr, i64_ty, i32_ty]);
         self.declare_runtime_fn("tess_array_release", None, &[ptr]);
         self.declare_runtime_fn("tess_array_release_temp", None, &[ptr]);
@@ -1561,16 +1566,24 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 // must clone the value while the source object is intact.
                 let value = self.coerce(value, &ty, item.value.span)?;
                 let value = self.ensure_owned(value);
-                if matches!(ty, Ty::Array(_)) {
-                    if let ExprKind::Path(path) = &item.target.kind {
-                        if path.segments.len() == 1 {
-                            let old = self
-                                .builder
-                                .build_load(self.ptr_type(), pointer, "reassign.old")
-                                .expect("load old array");
-                            self.call_runtime_void("tess_array_release", &[old]);
-                        }
-                    }
+                let simple_local =
+                    matches!(&item.target.kind, ExprKind::Path(path) if path.segments.len() == 1);
+                if simple_local && matches!(ty, Ty::Array(_)) {
+                    let old = self
+                        .builder
+                        .build_load(self.ptr_type(), pointer, "reassign.old")
+                        .expect("load old array");
+                    self.call_runtime_void("tess_array_release", &[old]);
+                } else if simple_local && ty == Ty::String {
+                    // Release the previous owned string, mirroring arrays: a
+                    // local reassignment (`value = value + ch`) would otherwise
+                    // leak every intermediate string. `ensure_owned` above
+                    // retained the new value first, so `s = s` stays safe.
+                    let old = self
+                        .builder
+                        .build_load(self.ptr_type(), pointer, "reassign.old.str")
+                        .expect("load old string");
+                    self.call_runtime_void("tess_str_release", &[old]);
                 }
                 self.builder
                     .build_store(pointer, value.basic())
@@ -4334,40 +4347,34 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             .expect("push next len");
         let elem_size = self.value_size_align(elem_ty).0.max(1);
         let is_string = if *elem_ty == Ty::String { 1 } else { 0 };
+        // Grow by capacity doubling; `reserve` keeps the old buffer alive for
+        // shallow-copied composites and copies the live elements into the new
+        // one. Repeated `push` therefore amortises to O(1) instead of
+        // reallocating an exact-size buffer every time.
         let new_data = self
             .call_runtime_value(
-                "tess_array_buf_new",
+                "tess_array_buf_reserve",
                 &[
+                    old_data.into(),
+                    len.into(),
                     next.into(),
                     i64_ty.const_int(elem_size, false).into(),
                     self.context.i32_type().const_int(is_string, false).into(),
                 ],
             )
-            .expect("allocate array")
+            .expect("reserve array")
             .into_pointer_value();
+        // `reserve` may move the buffer; update the array before writing the
+        // element so no stale pointer is used.
+        self.builder
+            .build_store(
+                self.builder
+                    .build_struct_gep(array_struct, object, 1, "push.data.store")
+                    .expect("array data"),
+                new_data,
+            )
+            .expect("store push data");
 
-        let nonzero = self
-            .builder
-            .build_int_compare(IntPredicate::NE, len, i64_ty.const_zero(), "push.nonzero")
-            .expect("push nonzero");
-        let copy_bb = self.append_block("push.copy");
-        let store_bb = self.append_block("push.store");
-        self.builder
-            .build_conditional_branch(nonzero, copy_bb, store_bb)
-            .expect("branch on push copy");
-        self.builder.position_at_end(copy_bb);
-        let len_bytes = self
-            .builder
-            .build_int_mul(len, i64_ty.const_int(elem_size, false), "push.len.bytes")
-            .expect("push len bytes");
-        self.builder
-            .build_memcpy(new_data, 8, old_data, 8, len_bytes)
-            .expect("copy array");
-        self.builder
-            .build_unconditional_branch(store_bb)
-            .expect("push copy done");
-
-        self.builder.position_at_end(store_bb);
         let elem_llvm = self.llvm_value_type_or_i8(elem_ty);
         let element = unsafe {
             self.builder
@@ -4377,10 +4384,6 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         self.builder
             .build_store(element, value.basic())
             .expect("store push element");
-        // The old buffer is intentionally not freed: a composite nested in a
-        // shallow-copied parent may still reference it. Full COW/reclamation is
-        // part of M5.
-        let _ = old_data;
         self.builder
             .build_store(
                 self.builder
@@ -4389,14 +4392,6 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 next,
             )
             .expect("store push len");
-        self.builder
-            .build_store(
-                self.builder
-                    .build_struct_gep(array_struct, object, 1, "push.data.store")
-                    .expect("array data"),
-                new_data,
-            )
-            .expect("store push data");
         Ok(())
     }
 

@@ -1399,23 +1399,18 @@ fn cg_array_push(self: &var Self, array: CgVal, elem_ty: Ty, value_expr: Expr) -
         size_use = 1;
     }
     let is_string = cg_pick_int(cg_ty_eq(elem_ty, Ty::TString), 1, 0);
-    let new_data = self.cg_reg("push.data");
-    self.cg_emit(new_data + " = call ptr @tess_array_buf_new(i64 " + next + ", i64 "
-        + size_use.to_string() + ", i32 " + is_string.to_string() + ")");
     let old_data = self.cg_array_data(array.repr);
-    let bytes = self.cg_reg("push.bytes");
-    self.cg_emit(bytes + " = mul i64 " + len + ", " + size_use.to_string());
-    let has_old = self.cg_reg("push.nonzero");
-    self.cg_emit(has_old + " = icmp ne i64 " + len + ", 0");
-    let copy_label = self.cg_new_label("push.copy");
-    let store_label = self.cg_new_label("push.store");
-    self.cg_cbr(has_old, copy_label, store_label);
-    self.cg_emit_label(copy_label);
-    self.cg_emit("call void @llvm.memcpy.p0.p0.i64(ptr " + new_data + ", ptr " + old_data
-        + ", i64 " + bytes + ", i1 false)");
-    self.cg_br(store_label);
+    // Grow by capacity doubling; `reserve` copies the live elements into a new
+    // buffer and keeps the old one alive for shallow-copied composites.
+    let new_data = self.cg_reg("push.data");
+    self.cg_emit(new_data + " = call ptr @tess_array_buf_reserve(ptr " + old_data
+        + ", i64 " + len + ", i64 " + next + ", i64 " + size_use.to_string()
+        + ", i32 " + is_string.to_string() + ")");
+    let data_ptr = self.cg_reg("push.data.slot");
+    self.cg_emit(data_ptr + " = getelementptr " + cg_array_llvm() + ", ptr " + array.repr
+        + ", i32 0, i32 1");
+    self.cg_emit("store ptr " + new_data + ", ptr " + data_ptr);
 
-    self.cg_emit_label(store_label);
     let value = self.cg_coerce(self.cg_expr(value_expr), elem_ty, value_expr.span);
     let owned = self.cg_own(value);
     let element = self.cg_reg("push.element");
@@ -1426,10 +1421,6 @@ fn cg_array_push(self: &var Self, array: CgVal, elem_ty: Ty, value_expr: Expr) -
     self.cg_emit(len_ptr + " = getelementptr " + cg_array_llvm() + ", ptr " + array.repr
         + ", i32 0, i32 0");
     self.cg_emit("store i64 " + next + ", ptr " + len_ptr);
-    let data_ptr = self.cg_reg("push.data.slot");
-    self.cg_emit(data_ptr + " = getelementptr " + cg_array_llvm() + ", ptr " + array.repr
-        + ", i32 0, i32 1");
-    self.cg_emit("store ptr " + new_data + ", ptr " + data_ptr);
     return;
 }
 

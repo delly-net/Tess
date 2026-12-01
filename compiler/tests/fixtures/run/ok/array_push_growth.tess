@@ -1,0 +1,18 @@
+fn main() -> Unit {
+    var xs: [Int] = [];
+    var i = 0;
+    while (i < 100) {
+        xs.push(i * 2);
+        i = i + 1;
+    }
+    print(format("{} {}\n", xs.len(), xs[99]));
+
+    var names: [String] = [];
+    var j = 0;
+    while (j < 10) {
+        names.push("n" + format("{}", j));
+        j = j + 1;
+    }
+    print(format("{} {}\n", names.len(), names[9]));
+    return;
+}

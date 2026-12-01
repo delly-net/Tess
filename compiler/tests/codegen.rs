@@ -75,6 +75,17 @@ fn control_flow_runs() {
 }
 
 #[test]
+fn array_push_grows_by_capacity() {
+    if !clang_available() {
+        eprintln!("skipping: clang not found");
+        return;
+    }
+    let (code, stdout, stderr) = run_fixture("run/ok/array_push_growth.tess");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout, "100 198\n10 n9\n");
+}
+
+#[test]
 fn strings_and_arc_runtime_run() {
     if !clang_available() {
         eprintln!("skipping: clang not found");

@@ -183,8 +183,9 @@ JSON Lines 字段与规范 §7.3 一致：`code`、`severity`、`message`、`spa
 
 ## M5 性能与前端自举说明
 
-- **COW 数组**：数据缓冲前置 `TessArrayBuf { rc, elem_size, is_string }` 头；`tess_array_clone` 仅共享缓冲并 `rc++`（O(1)）。`push`/`set`/`sort`/索引赋值先调用 `tess_array_ensure_unique`，共享时复制缓冲并为字符串元素 retain。
-- **回收**：数组类型的局部变量与参数在作用域退出、`break`/`continue`/`return` 及重赋值时调用 `tess_array_release`；缓冲 `rc` 归零时 free，`[String]` 缓冲会逐元素释放字符串。数组对象壳（16 字节）与 struct/enum 字段中的数组缓冲不递归释放，避免与现有浅拷贝复合表示冲突。
+- **COW 数组**：数据缓冲前置 `TessArrayBuf { rc, elem_size, cap, is_string }` 头；`tess_array_clone` 仅共享缓冲并 `rc++`（O(1)）。`push`/`set`/`sort`/索引赋值先调用 `tess_array_ensure_unique`，共享时复制缓冲并为字符串元素 retain。
+- **容量增长**：`push` 在唯一化后调用 `tess_array_buf_reserve`，容量不足时按 `max(需要长度, cap×2)` 分配新缓冲并搬移存活元素，后续 `push` 复用该缓冲；空数组首次 `push` 分配初始容量 4。重复 `push` 摊还为 O(1)，缓冲总占用按几何级数收敛为 O(n)。旧缓冲保留至进程结束，避免浅拷贝复合表示中另一数组壳悬垂（与嵌套数组不递归释放的既有约束一致）。
+- **回收**：数组类型的局部变量与参数在作用域退出、`break`/`continue`/`return` 及重赋值时调用 `tess_array_release`；String 局部变量重赋值时先 `ensure_owned` 新值再 `tess_str_release` 旧值（`s = s` 安全）。缓冲 `rc` 归零时 free，`[String]` 缓冲会逐元素释放字符串。数组对象壳（16 字节）与 struct/enum 字段中的数组缓冲不递归释放，避免与现有浅拷贝复合表示冲突。
 - **迭代安全**：`for ... in` 迭代共享缓冲的数组快照（`tess_array_clone`），循环体内 `push` 或替换源变量不会造成悬垂，循环结束后释放快照引用。
 - **内联/逃逸分析**：非 debug 构建使用 clang `-O2`，由 LLVM 完成函数内联、标量替换与逃逸分析；编译器前端不重复实现。
 - **语言补充**：新增 `String + String` 拼接与 `String::chars()`（UTF-8 标量数组）。
@@ -193,7 +194,7 @@ JSON Lines 字段与规范 §7.3 一致：`code`、`severity`、`message`、`spa
 ## M3 支持范围与限制
 
 - 复合值（struct/enum/Option/Result/数组）以堆对象 + 指针表示；绑定、按值传参、按值返回与字段读取通过浅拷贝保证值语义；`&`/`&var` 以指针传递，`&var Self` 方法原地修改调用方对象。
-- **内存回收**：String 使用 ARC；M5 起动态数组使用引用计数缓冲 + COW，数组局部变量退出作用域/重赋值时释放缓冲，`[String]` 缓冲归零时递归释放元素。数组对象壳（16 字节）以及嵌套在 struct/enum 字段中的数组仍不递归释放（由进程生命周期回收）；完整逃逸分析由 LLVM 承担。详见下节 M5 说明。不会产生悬垂或双重释放。
+- **内存回收**：String 使用 ARC；M5 起动态数组使用引用计数缓冲 + COW，数组局部变量退出作用域/重赋值时释放缓冲（`push` 按容量翻倍复用缓冲，摊还 O(1)），`[String]` 缓冲归零时递归释放元素；String 局部变量重赋值时释放旧值（先 retain 新值，`s = s` 安全）。数组对象壳（16 字节）以及嵌套在 struct/enum 字段中的数组仍不递归释放（由进程生命周期回收）；完整逃逸分析由 LLVM 承担。详见下节 M5 说明。不会产生悬垂或双重释放。
 - 泛型单态化按调用点具体类型懒生成；`impl<T>` 的泛型参数由接收者类型实参绑定（泛型 impl 语法受 M1 支持范围限制）。
 - M1 的类型推导限制同样作用于 M3：无法从上下文推断类型实参的裸泛型变体（如 `Maybe::No` 无载荷且无注释）会报 E4003/E4001，需显式标注或构造带载荷的值。
 - `format` 目前要求字面量模板；`{}` 占位符数量必须与参数一致，参数支持 String/Int/Bool。
