@@ -33,6 +33,37 @@ case "$(uname -s)" in
 esac
 
 mkdir -p "$here/build"
+
+# Embed the program icon and VERSIONINFO resource on Windows. `llvm-rc` ships
+# with LLVM alongside `clang`; the resulting `.res` is forwarded to `tessc
+# build` through `--link-arg` so clang hands it to the linker.
+link_args=()
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        llvm_rc="${TESS_LLVM_RC:-}"
+        if [[ -z "$llvm_rc" ]]; then
+            for prefix in "${TESS_LLVM_PREFIX:-}" "${LLVM_SYS_231_PREFIX:-}" "/c/Program Files/LLVM" "C:/Program Files/LLVM"; do
+                prefix="${prefix//\\//}"
+                if [[ -n "$prefix" && -x "$prefix/bin/llvm-rc.exe" ]]; then
+                    llvm_rc="$prefix/bin/llvm-rc.exe"
+                    break
+                fi
+            done
+        fi
+        if [[ -z "$llvm_rc" ]] && command -v llvm-rc >/dev/null 2>&1; then
+            llvm_rc="$(command -v llvm-rc)"
+        fi
+        if [[ -z "$llvm_rc" ]]; then
+            echo "llvm-rc not found; install LLVM 23.1 or set TESS_LLVM_RC" >&2
+            exit 2
+        fi
+        # `llvm-rc` resolves the icon path against the current directory, so
+        # run from `compiler-tess/` where `../design/icon/tess.ico` resolves.
+        ( cd "$here" && "$llvm_rc" -fo "$here/build/tess.res" resources/tess.rc )
+        link_args+=(--link-arg "$here/build/tess.res")
+        ;;
+esac
+
 cat \
     "$here/src/00_prelude.tess" \
     "$here/src/10_token.tess" \
@@ -53,7 +84,11 @@ cat \
     "$here/src/90_main.tess" \
     > "$here/build/tessc_tess.tess"
 
-"$tessc" build -o "$exe" "$here/build/tessc_tess.tess"
+if [[ ${#link_args[@]} -gt 0 ]]; then
+    "$tessc" build -o "$exe" "${link_args[@]}" "$here/build/tessc_tess.tess"
+else
+    "$tessc" build -o "$exe" "$here/build/tessc_tess.tess"
+fi
 echo "built $exe"
 
 # Self-check: the bootstrap frontend must accept its own source.

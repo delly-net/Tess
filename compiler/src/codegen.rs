@@ -274,6 +274,9 @@ pub struct CodegenOptions {
     pub json_errors: bool,
     /// Source file path used in panic locations and DWARF.
     pub source_file: String,
+    /// Extra arguments forwarded verbatim to the `clang` link step (e.g. a
+    /// Windows `.res` file produced from an icon/version resource script).
+    pub link_args: Vec<String>,
 }
 
 /// Generate LLVM IR text for a program whose types are already known.
@@ -403,7 +406,7 @@ pub fn build_executable_typed_with(
     let module_name = module_name(source_path);
     let ir = generate_llvm_typed_with(program, &module_name, table, options)
         .map_err(BuildError::Diagnostics)?;
-    link_with_clang(&ir, output, emit_llvm, options.debug)
+    link_with_clang(&ir, output, emit_llvm, options.debug, &options.link_args)
 }
 
 pub fn build_test_executable(
@@ -438,7 +441,7 @@ pub fn build_test_executable_with(
     let module_name = format!("{}_tests", module_name(source_path));
     let ir = generate_test_runner_with(program, &module_name, table, options)
         .map_err(BuildError::Diagnostics)?;
-    link_with_clang(&ir, output, emit_llvm, options.debug)
+    link_with_clang(&ir, output, emit_llvm, options.debug, &options.link_args)
 }
 
 fn module_name(source_path: &Path) -> String {
@@ -454,6 +457,7 @@ fn link_with_clang(
     output: &Path,
     emit_llvm: bool,
     debug: bool,
+    link_args: &[String],
 ) -> Result<PathBuf, BuildError> {
     if emit_llvm {
         let ll_path = output.with_extension("ll");
@@ -493,11 +497,27 @@ fn link_with_clang(
             .unwrap_or_else(|_| output.to_path_buf())
     };
 
-    let attempt = run_clang(&clang, &output_abs, &ll_path, &runtime_path, false, debug);
+    let attempt = run_clang(
+        &clang,
+        &output_abs,
+        &ll_path,
+        &runtime_path,
+        false,
+        debug,
+        link_args,
+    );
     let attempt = match attempt {
         Ok(()) => Ok(()),
-        Err(first) => run_clang(&clang, &output_abs, &ll_path, &runtime_path, true, debug)
-            .map_err(|second| BuildError::Message(format!("{first}\n{second}"))),
+        Err(first) => run_clang(
+            &clang,
+            &output_abs,
+            &ll_path,
+            &runtime_path,
+            true,
+            debug,
+            link_args,
+        )
+        .map_err(|second| BuildError::Message(format!("{first}\n{second}"))),
     };
 
     if attempt.is_ok() {
@@ -514,6 +534,7 @@ fn run_clang(
     runtime_path: &Path,
     use_lld: bool,
     debug: bool,
+    link_args: &[String],
 ) -> Result<(), String> {
     let mut command = Command::new(clang);
     if debug {
@@ -525,11 +546,11 @@ fn run_clang(
     if use_lld {
         command.arg("-fuse-ld=lld");
     }
+    command.arg("-o").arg(output).arg(ll_path).arg(runtime_path);
+    for arg in link_args {
+        command.arg(arg);
+    }
     let result = command
-        .arg("-o")
-        .arg(output)
-        .arg(ll_path)
-        .arg(runtime_path)
         .output()
         .map_err(|err| format!("failed to run {}: {err}", clang.display()))?;
 

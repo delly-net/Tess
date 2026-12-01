@@ -30,6 +30,8 @@ compiler-tess/
 ├── README.md
 ├── build.sh                 # 拼接源码并用 tessc 构建
 ├── verify.sh                # 构建 + M5/M6/M7/M8 一致性测试
+├── resources/
+│   └── tess.rc              # 图标 + VERSIONINFO（llvm-rc 编译后经 --link-arg 链接）
 ├── build/                   # 生成物（不纳入版本控制）
 └── src/
     ├── 00_prelude.tess      # imports + 字符分类
@@ -55,7 +57,9 @@ compiler-tess/
 
 ## 构建与运行
 
-前置：Rust 参考实现已构建（`compiler/target/debug/tessc.exe`），本机有 clang 与 `compiler/src/runtime.c`。
+前置：Rust 参考实现已构建（`compiler/target/debug/tessc.exe`），本机有 clang 与 `compiler/src/runtime.c`；Windows 下还需 LLVM 自带的 `llvm-rc.exe`（可用 `TESS_LLVM_RC` 指定）用于嵌入图标与版本信息。
+
+`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.1.0.0`）。
 
 ```bash
 # 仓库根目录

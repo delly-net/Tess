@@ -88,6 +88,7 @@ struct Options {
     check: bool,
     output: Option<PathBuf>,
     format: Option<String>,
+    link_args: Vec<String>,
     program_args: Vec<String>,
 }
 
@@ -150,6 +151,18 @@ fn run(args: &[String]) -> Result<u8, String> {
             }
             _ if arg.starts_with("--output=") => {
                 options.output = Some(PathBuf::from(&arg["--output=".len()..]));
+            }
+            "--link-arg" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing value for `--link-arg`".to_string())?;
+                options.link_args.push(value.clone());
+            }
+            _ if arg.starts_with("--link-arg=") => {
+                options
+                    .link_args
+                    .push(arg["--link-arg=".len()..].to_string());
             }
             "--" => after_separator = true,
             _ if arg.starts_with('-') => {
@@ -497,6 +510,7 @@ fn codegen_options(options: &Options, source_path: &Path) -> CodegenOptions {
         debug: options.debug,
         json_errors: options.json_errors,
         source_file: source_path.to_string_lossy().to_string(),
+        link_args: options.link_args.clone(),
     }
 }
 
@@ -706,7 +720,7 @@ fn print_help() {
          
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
-           tessc build [-o <output>] [--emit-llvm] [--debug] [--json-errors] <file.tess>
+           tessc build [-o <output>] [--link-arg <arg>]... [--emit-llvm] [--debug] [--json-errors] <file.tess>
            tessc run [--debug] [--json-errors] <file.tess> [-- <program args>...]
            tessc test [--format=tap|json] [--emit-llvm] <file-or-directory>...
            tessc fmt [--check] <file-or-directory>...
@@ -720,6 +734,7 @@ fn print_help() {
            --diagnostics=human     Emit human-readable diagnostics (default)
            --syntax-only           Only lex and parse (skip M1 semantic checks)
            -o, --output <path>     Output path for `build` or output directory for `doc`
+           --link-arg <arg>        Extra argument for the `clang` link step (repeatable)
            --emit-llvm             Also write the generated LLVM IR (`.ll`)
            --debug                 Emit DWARF line tables and compile at -O0
            --json-errors           Report runtime panics as JSON Lines (§7.3)

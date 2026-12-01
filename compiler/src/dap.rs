@@ -100,6 +100,7 @@ fn build_debug_binary(source: &Path) -> Result<(PathBuf, PathBuf), DapBuildError
         debug: true,
         json_errors: false,
         source_file: display.clone(),
+        ..CodegenOptions::default()
     };
     codegen::build_executable_typed_with(
         &outcome.program,
