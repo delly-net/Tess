@@ -1363,8 +1363,23 @@ fn cg_array_method(self: &var Self, receiver: Expr, method: String, args: [Expr]
         if (size_use < 1) {
             size_use = 1;
         }
+        var kind: Int = 0;
+        match (elem_ty) {
+            case TString => {
+                kind = 2;
+            }
+            case TBool => {
+                kind = 1;
+            }
+            case TInt(name) => {
+                if (!cg_int_signed(name)) {
+                    kind = 1;
+                }
+            }
+            default => {}
+        }
         self.cg_emit("call void @tess_array_sort(ptr " + array.repr + ", i64 "
-            + size_use.to_string() + ", i32 0)");
+            + size_use.to_string() + ", i32 " + kind.to_string() + ")");
         return cg_unit();
     }
     self.cg_unsupported("array method `" + method + "`", span);

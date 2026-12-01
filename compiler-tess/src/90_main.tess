@@ -98,7 +98,34 @@ fn find_clang_path() -> String {
     return "clang";
 }
 
-fn find_runtime_path() -> String {
+fn auto_generate_runtime(target: String) -> String {
+    let content = embedded_runtime_c();
+    var dir = tool_env("TEMP");
+    if (dir == "") {
+        dir = tool_env("TMP");
+    }
+    if (dir != "") {
+        let generated = path::join(dir, "tess_runtime.c");
+        match (fs::write_text(generated, content)) {
+            case ok(_) => {
+                return generated;
+            }
+            case err(_) => {}
+        }
+    }
+    if (target != "") {
+        let fallback = target + ".runtime.c";
+        match (fs::write_text(fallback, content)) {
+            case ok(_) => {
+                return fallback;
+            }
+            case err(_) => {}
+        }
+    }
+    return "";
+}
+
+fn find_runtime_path(target: String) -> String {
     let configured = tool_env("TESS_RUNTIME_C");
     if (configured != "" && fs::exists(configured)) {
         return configured;
@@ -111,7 +138,7 @@ fn find_runtime_path() -> String {
     if (fs::exists(crate_relative)) {
         return crate_relative;
     }
-    return "";
+    return auto_generate_runtime(target);
 }
 
 fn analyze_source(path: String, source: String, json: Bool, digest: Bool) -> CgOutput? {
@@ -158,9 +185,9 @@ fn build_file(path: String, output: String, emit_llvm: Bool, json: Bool, digest:
                         print("emitted " + ll_path + "\n");
                         return true;
                     }
-                    let runtime = find_runtime_path();
+                    let runtime = find_runtime_path(target);
                     if (runtime == "") {
-                        eprintln("tess: runtime.c not found; set TESS_RUNTIME_C");
+                        eprintln("tess: cannot generate runtime.c; set TESS_RUNTIME_C");
                         return false;
                     }
                     let clang = find_clang_path();

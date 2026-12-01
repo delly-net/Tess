@@ -39,6 +39,7 @@ compiler-tess/
     ├── 70_sema.tess         # 名称解析、类型检查、可变性/借用、穷尽性 + 表达式类型表
     ├── 80_codegen.tess      # LLVM IR 文本构造、布局、函数/方法/语句、main 包装
     ├── 82_codegen_expr.tess # 表达式/模式降级、内建与标准库分发
+    ├── 85_runtime_src.tess  # 生成物：内嵌的 compiler/src/runtime.c
     └── 90_main.tess         # CLI 入口（check / build / run）
 ```
 
@@ -72,7 +73,7 @@ compiler-tess/build/tess.exe run path/to/main.tess -- arg1 arg2
 compiler-tess/build/tess.exe build --emit-llvm -o out/app path/to/main.tess
 ```
 
-运行时 `runtime.c` 默认从 `TESS_RUNTIME_C` 环境变量定位，其次尝试 `compiler/src/runtime.c` 与 `src/runtime.c`；clang 默认从 `TESS_CLANG` 或 `C:\Program Files\LLVM\bin\clang.exe` 定位。
+运行时 `runtime.c` 按以下顺序定位：`TESS_RUNTIME_C` 环境变量 → 相对当前目录的 `compiler/src/runtime.c` 与 `src/runtime.c` → 若都找不到，则把编译器内嵌的 `compiler/src/runtime.c` 副本自动写到 `TEMP`（或 `TMP`）下的 `tess_runtime.c` 并链接；因此 `tess.exe` 可单文件分发。内嵌副本由 `build.sh` 调用 `gen_runtime_src.py` 生成到 `src/85_runtime_src.tess`，`runtime.c` 变更后重跑 `build.sh` 即可同步。clang 默认从 `TESS_CLANG` 或 `C:\Program Files\LLVM\bin\clang.exe` 定位。
 
 ## 一致性验收
 

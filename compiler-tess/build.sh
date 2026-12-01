@@ -12,6 +12,21 @@ if [[ ! -x "$tessc" ]]; then
     exit 2
 fi
 
+# Embed compiler/src/runtime.c as Tess source so `tess build` can write it out
+# when no external runtime.c is found.
+python=""
+for candidate in python python3; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "import sys" >/dev/null 2>&1; then
+        python="$candidate"
+        break
+    fi
+done
+if [[ -z "$python" ]]; then
+    echo "python not found; needed to embed compiler/src/runtime.c" >&2
+    exit 2
+fi
+"$python" "$here/gen_runtime_src.py"
+
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) exe="$here/build/tess.exe" ;;
     *) exe="$here/build/tess" ;;
@@ -31,6 +46,7 @@ cat \
     "$here/src/70_sema.tess" \
     "$here/src/80_codegen.tess" \
     "$here/src/82_codegen_expr.tess" \
+    "$here/src/85_runtime_src.tess" \
     "$here/src/90_main.tess" \
     > "$here/build/tessc_tess.tess"
 

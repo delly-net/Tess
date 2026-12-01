@@ -190,6 +190,77 @@ fn bootstrap_emits_llvm_ir() {
 }
 
 #[test]
+fn bootstrap_builds_without_external_runtime() {
+    let Some(executable) = build_bootstrap() else {
+        return;
+    };
+    let dir = temp_dir("no-runtime");
+    let target = dir.join(exe_name());
+    let mut command = Command::new(&executable);
+    command
+        .arg("build")
+        .arg("-o")
+        .arg(&target)
+        .arg(fixture("types/ok/hello.tess"))
+        .current_dir(&dir)
+        .env_remove("TESS_RUNTIME_C");
+    if let Some(clang) = tessc::codegen::find_clang() {
+        command.env("TESS_CLANG", clang);
+    }
+    let output = command.output().expect("build without external runtime.c");
+    assert!(
+        output.status.success(),
+        "build without TESS_RUNTIME_C failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(target.exists(), "expected executable at {}", target.display());
+
+    let run = Command::new(&target)
+        .output()
+        .expect("run binary built with embedded runtime");
+    assert!(run.status.success(), "binary built with embedded runtime failed");
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&run.stdout)),
+        "Hello, Tess!"
+    );
+}
+
+fn escape_tess(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[test]
+fn embedded_runtime_matches_runtime_c() {
+    let generated_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root")
+        .join("compiler-tess")
+        .join("src")
+        .join("85_runtime_src.tess");
+    let generated = fs::read_to_string(&generated_path).expect("read generated embed");
+    let source = fs::read_to_string(runtime_path()).expect("read runtime.c");
+    let source = source.replace("\r\n", "\n").replace('\r', "\n");
+    let expected = format!("return \"{}\";", escape_tess(&source));
+    assert!(
+        generated.contains(&expected),
+        "{} is stale; run compiler-tess/build.sh",
+        generated_path.display()
+    );
+}
+
+#[test]
 fn bootstrap_reports_build_errors() {
     let Some(executable) = build_bootstrap() else {
         return;
