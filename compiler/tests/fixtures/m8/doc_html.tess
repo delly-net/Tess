@@ -1,0 +1,11 @@
+/// Escapes <tag> & "quotes".
+pub struct Widget {
+    pub name: String,
+}
+
+impl Widget {
+    /// Returns the name & length.
+    pub fn len(self: &Self) -> Int {
+        return 0;
+    }
+}

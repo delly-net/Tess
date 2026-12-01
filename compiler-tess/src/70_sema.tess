@@ -867,6 +867,11 @@ impl Checker {
             name: "exists",
             info: simple_fn("exists", exists_params, Ty::TBool),
         });
+        let is_dir_params: [Ty] = [string_ty];
+        fs_fns.push(ModuleFn {
+            name: "is_dir",
+            info: simple_fn("is_dir", is_dir_params, Ty::TBool),
+        });
         let remove_params: [Ty] = [string_ty];
         fs_fns.push(ModuleFn {
             name: "remove",
@@ -922,6 +927,46 @@ impl Checker {
             name: "run",
             info: simple_fn("run", run_params, Ty::TResult(output_ty, Ty::TStruct("Error", []))),
         });
+        let spawn_params: [Ty] = [string_ty, Ty::TArray(Ty::TString)];
+        process_fns.push(ModuleFn {
+            name: "spawn",
+            info: simple_fn("spawn", spawn_params, Ty::TInt("Int64")),
+        });
+        let poll_params: [Ty] = [Ty::TInt("Int64"), Ty::TInt("Int64")];
+        process_fns.push(ModuleFn {
+            name: "poll",
+            info: simple_fn("poll", poll_params, Ty::TInt("Int64")),
+        });
+        let proc_read_params: [Ty] = [Ty::TInt("Int64"), Ty::TInt("Int64")];
+        process_fns.push(ModuleFn {
+            name: "read",
+            info: simple_fn("read", proc_read_params, string_ty),
+        });
+        let proc_write_params: [Ty] = [Ty::TInt("Int64"), string_ty];
+        process_fns.push(ModuleFn {
+            name: "write",
+            info: simple_fn("write", proc_write_params, Ty::TInt("Int64")),
+        });
+        let wait_params: [Ty] = [Ty::TInt("Int64")];
+        process_fns.push(ModuleFn {
+            name: "wait",
+            info: simple_fn("wait", wait_params, Ty::TInt("Int64")),
+        });
+        let close_params: [Ty] = [Ty::TInt("Int64")];
+        process_fns.push(ModuleFn {
+            name: "close_stdin",
+            info: simple_fn("close_stdin", close_params, Ty::TUnit),
+        });
+        let stdin_params: [Ty] = [Ty::TInt("Int64")];
+        process_fns.push(ModuleFn {
+            name: "stdin_read",
+            info: simple_fn("stdin_read", stdin_params, string_ty),
+        });
+        let stdout_params: [Ty] = [string_ty];
+        process_fns.push(ModuleFn {
+            name: "stdout_write",
+            info: simple_fn("stdout_write", stdout_params, Ty::TInt("Int64")),
+        });
         self.modules.push(ModuleInfo { name: "std::process", functions: process_fns });
 
         // std::path
@@ -948,8 +993,18 @@ impl Checker {
         });
         self.modules.push(ModuleInfo { name: "std::path", functions: path_fns });
 
-        let empty_string: [ModuleFn] = [];
-        self.modules.push(ModuleInfo { name: "std::string", functions: empty_string });
+        var string_fns: [ModuleFn] = [];
+        let byte_slice_params: [Ty] = [string_ty, Ty::TInt("Int64"), Ty::TInt("Int64")];
+        string_fns.push(ModuleFn {
+            name: "byte_slice",
+            info: simple_fn("byte_slice", byte_slice_params, string_ty),
+        });
+        let byte_find_params: [Ty] = [string_ty, string_ty];
+        string_fns.push(ModuleFn {
+            name: "byte_find",
+            info: simple_fn("byte_find", byte_find_params, Ty::TInt("Int64")),
+        });
+        self.modules.push(ModuleInfo { name: "std::string", functions: string_fns });
         let empty_vec: [ModuleFn] = [];
         self.modules.push(ModuleInfo { name: "std::vec", functions: empty_vec });
         let empty_map: [ModuleFn] = [];

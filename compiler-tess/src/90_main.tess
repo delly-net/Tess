@@ -1,3 +1,31 @@
+/// Bootstrap compiler driver: check / build / run / test / fmt / doc / dap.
+
+struct TestSuite {
+    var file: String,
+    var program: Program,
+    var names: [String],
+    var checked: Bool,
+}
+
+fn json_quoted(text: String) -> String {
+    return "\"" + json_escape(text) + "\"";
+}
+
+fn strip_prefix(text: String, prefix: String) -> String {
+    if (!text.starts_with(prefix)) {
+        return text;
+    }
+    let chars = text.chars();
+    let start = prefix.chars().len();
+    var out = "";
+    var i = start;
+    while (i < chars.len()) {
+        out = out + chars[i];
+        i = i + 1;
+    }
+    return out;
+}
+
 fn check_text(path: String, source: String, json: Bool, digest: Bool, syntax_only: Bool) -> Bool {
     var lexer = Lexer::new(source);
     lexer.run();
@@ -86,6 +114,17 @@ fn tool_env(name: String) -> String {
     return "";
 }
 
+fn temp_dir() -> String {
+    var dir = tool_env("TEMP");
+    if (dir == "") {
+        dir = tool_env("TMP");
+    }
+    if (dir == "") {
+        dir = ".";
+    }
+    return dir;
+}
+
 fn find_clang_path() -> String {
     let configured = tool_env("TESS_CLANG");
     if (configured != "" && fs::exists(configured)) {
@@ -119,7 +158,7 @@ fn auto_generate_runtime(target: String) -> String {
             case ok(_) => {
                 return fallback;
             }
-            case err(_) => {}
+        case err(_) => {}
         }
     }
     return "";
@@ -141,7 +180,7 @@ fn find_runtime_path(target: String) -> String {
     return auto_generate_runtime(target);
 }
 
-fn analyze_source(path: String, source: String, json: Bool, digest: Bool) -> CgOutput? {
+fn analyze_source(path: String, source: String, json: Bool, digest: Bool, options: CgOptions) -> CgOutput? {
     var lexer = Lexer::new(source);
     lexer.run();
     var parser = Parser::new(lexer.tokens, lexer.diagnostics);
@@ -161,7 +200,7 @@ fn analyze_source(path: String, source: String, json: Bool, digest: Bool) -> CgO
         print_diagnostics(path, sort_diagnostics(sema.diagnostics), json, digest);
         return none;
     }
-    let generated = cg_compile_program(program, sema);
+    let generated = cg_compile_program_with(program, sema, options);
     if (generated.failed) {
         print_diagnostics(path, sort_diagnostics(generated.diagnostics), json, digest);
         return none;
@@ -169,7 +208,15 @@ fn analyze_source(path: String, source: String, json: Bool, digest: Bool) -> CgO
     return some(generated);
 }
 
-fn build_file(path: String, output: String, emit_llvm: Bool, json: Bool, digest: Bool, announce: Bool) -> Bool {
+fn build_file(
+    path: String,
+    output: String,
+    emit_llvm: Bool,
+    json: Bool,
+    digest: Bool,
+    announce: Bool,
+    options: CgOptions,
+) -> Bool {
     var target = output;
     if (target == "") {
         target = default_output(path);
@@ -177,7 +224,7 @@ fn build_file(path: String, output: String, emit_llvm: Bool, json: Bool, digest:
     target = with_exe(target);
     match (fs::read_text(path)) {
         case ok(source) => {
-            match (analyze_source(path, source, json, digest)) {
+            match (analyze_source(path, source, json, digest, options)) {
                 case some(generated) => {
                     let ll_path = target + ".ll";
                     fs::write_text(ll_path, generated.ir);
@@ -192,7 +239,14 @@ fn build_file(path: String, output: String, emit_llvm: Bool, json: Bool, digest:
                     }
                     let clang = find_clang_path();
                     var args: [String] = [];
-                    args.push("-O2");
+                    if (options.debug) {
+                        args.push("-O0");
+                        args.push("-g");
+                        args.push("-gdwarf-4");
+                    } else {
+                        args.push("-O2");
+                    }
+                    args.push("-Wno-override-module");
                     args.push(ll_path);
                     args.push(runtime);
                     args.push("-o");
@@ -261,7 +315,7 @@ fn run_file(path: String, output: String, passthrough: [String], json: Bool, dig
         target = default_output(path);
     }
     target = with_exe(target);
-    if (!build_file(path, target, false, json, digest, false)) {
+    if (!build_file(path, target, false, json, digest, false, cg_options_default())) {
         return 1;
     }
     match (process::run(to_exe_path(target), passthrough)) {
@@ -278,12 +332,389 @@ fn run_file(path: String, output: String, passthrough: [String], json: Bool, dig
     return 1;
 }
 
-fn usage() -> Unit {
-    print("usage: tess <check|build|run> [options] <file>\n");
-    print("  check [--diagnostics=json|human] [--syntax-only] [--diag-digest] <file...>\n");
-    print("  build [--emit-llvm] [-o output] <file>\n");
-    print("  run   [-o output] <file> [-- program-args...]\n");
+// ---------------------------------------------------------------------------
+// File collection / directory recursion
+// ---------------------------------------------------------------------------
+
+fn collect_path(path: String, out: &var [String], from_dir: Bool) -> Unit {
+    if (fs::is_dir(path)) {
+        match (fs::list_dir(path)) {
+            case ok(entries) => {
+                var i = 0;
+                while (i < entries.len()) {
+                    collect_path(path::join(path, entries[i]), out, true);
+                    i = i + 1;
+                }
+            }
+            case err(_) => {}
+        }
+        return;
+    }
+    if (fs::exists(path)) {
+        if (!from_dir || path.ends_with(".tess")) {
+            out.push(path);
+        }
+    }
     return;
+}
+
+fn path_present(path: String) -> Bool {
+    return fs::exists(path) || fs::is_dir(path);
+}
+
+fn collect_tess_files(paths: [String]) -> [String] {
+    var out: [String] = [];
+    var i = 0;
+    while (i < paths.len()) {
+        collect_path(paths[i], &var out, false);
+        i = i + 1;
+    }
+    out.sort();
+    return out;
+}
+
+fn missing_path(paths: [String]) -> String {
+    var i = 0;
+    while (i < paths.len()) {
+        if (!path_present(paths[i])) {
+            return paths[i];
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// test runner
+// ---------------------------------------------------------------------------
+
+fn test_format_is_json(format: String) -> Bool {
+    return format == "json" || format == "jsonl";
+}
+
+fn emit_test_line(format: String, file: String, index: Int, name: String, passed: Bool, code: Int) -> Unit {
+    if (test_format_is_json(format)) {
+        let status = cg_pick_str(passed, "ok", "failed");
+        print("{\"file\":" + json_quoted(file) + ",\"index\":" + index.to_string()
+            + ",\"name\":" + json_quoted(name) + ",\"status\":" + json_quoted(status)
+            + ",\"exit\":" + code.to_string() + "}\n");
+        return;
+    }
+    let status = cg_pick_str(passed, "ok", "not ok");
+    print(status + " " + index.to_string() + " - " + name + "\n");
+    return;
+}
+
+fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, json: Bool) -> Int {
+    var next = index;
+    var failures = failed;
+    if (!suite.checked) {
+        var i = 0;
+        while (i < suite.names.len()) {
+            next = next + 1;
+            failures = failures + 1;
+            emit_test_line(format, suite.file, next, suite.names[i], false, 1);
+            i = i + 1;
+        }
+        return failures;
+    }
+    let exe = path::join(temp_dir(), "tess_test_run" + exe_suffix());
+    let options = CgOptions {
+        debug: false,
+        json_errors: false,
+        source_file: suite.file,
+        test_mode: true,
+    };
+    if (!build_file(suite.file, exe, false, json, false, false, options)) {
+        var x = 0;
+        while (x < suite.names.len()) {
+            next = next + 1;
+            failures = failures + 1;
+            emit_test_line(format, suite.file, next, suite.names[x], false, 1);
+            x = x + 1;
+        }
+        return failures;
+    }
+    var case_index = 0;
+    while (case_index < suite.names.len()) {
+        var args: [String] = [];
+        args.push(case_index.to_string());
+        var passed = false;
+        var code = 1;
+        match (process::run(to_exe_path(exe), args)) {
+            case ok(result) => {
+                passed = result.code == 0;
+                code = result.code;
+                if (!passed && !test_format_is_json(format)) {
+                    let lines = result.stderr.split("\n");
+                    var k = 0;
+                    while (k < lines.len()) {
+                        if (lines[k] != "") {
+                            print("  # " + lines[k] + "\n");
+                        }
+                        k = k + 1;
+                    }
+                }
+            }
+            case err(_) => {}
+        }
+        next = next + 1;
+        if (!passed) {
+            failures = failures + 1;
+        }
+        emit_test_line(format, suite.file, next, suite.names[case_index], passed, code);
+        case_index = case_index + 1;
+    }
+    match (fs::remove(exe)) {
+        case ok(_) => {}
+        case err(_) => {}
+    }
+    return failures;
+}
+
+fn run_test(paths: [String], format: String, json: Bool) -> Int {
+    let files = collect_tess_files(paths);
+    var suites: [TestSuite] = [];
+    var total = 0;
+    var failed = 0;
+    var i = 0;
+    while (i < files.len()) {
+        let file = files[i];
+        var names: [String] = [];
+        var program_ok = false;
+        var program = program_empty();
+        match (fs::read_text(file)) {
+            case ok(source) => {
+                var lexer = Lexer::new(source);
+                lexer.run();
+                var parser = Parser::new(lexer.tokens, lexer.diagnostics);
+                parser.parse_program();
+                var diags = parser.diagnostics;
+                if (diags.len() == 0) {
+                    var ast_parser = AstParser::new(lexer.tokens);
+                    program = ast_parser.parse_program();
+                    if (!ast_parser.failed) {
+                        let sema = check_program_semantics_typed(program);
+                        if (sema.diagnostics.len() == 0) {
+                            program_ok = true;
+                        } else {
+                            print_diagnostics(file, sort_diagnostics(sema.diagnostics), json, false);
+                        }
+                    }
+                }
+                if (!program_ok) {
+                    if (diags.len() > 0) {
+                        print_diagnostics(file, sort_diagnostics(diags), json, false);
+                    }
+                }
+                var d = 0;
+                while (d < program.decls.len()) {
+                    match (program.decls[d].kind) {
+                        case DTest(decl) => {
+                            names.push(decl.description);
+                        }
+                        default => {}
+                    }
+                    d = d + 1;
+                }
+            }
+            case err(error) => {
+                eprintln(format("tess: cannot read {}: {}", file, error.message));
+            }
+        }
+        if (!program_ok) {
+            names.push(file + ": compile error");
+        }
+        total = total + names.len();
+        if (names.len() > 0) {
+            suites.push(TestSuite {
+                file: file,
+                program: program,
+                names: names,
+                checked: program_ok,
+            });
+        }
+        i = i + 1;
+    }
+    if (!test_format_is_json(format)) {
+        print("TAP version 13\n");
+        print("1.." + total.to_string() + "\n");
+    }
+    var index = 0;
+    var k = 0;
+    while (k < suites.len()) {
+        failed = run_test_suite(suites[k], format, index, failed, json);
+        index = index + suites[k].names.len();
+        k = k + 1;
+    }
+    if (failed > 0) {
+        return 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// formatter driver
+// ---------------------------------------------------------------------------
+
+fn run_fmt(paths: [String], check_flag: Bool, json: Bool) -> Int {
+    let files = collect_tess_files(paths);
+    if (files.len() == 0) {
+        eprintln("tess: no `.tess` files found");
+        return 2;
+    }
+    var changed = 0;
+    var errors = 0;
+    var i = 0;
+    while (i < files.len()) {
+        let file = files[i];
+        match (fs::read_text(file)) {
+            case ok(source) => {
+                let result = format_source(source);
+                if (!result.success) {
+                    errors = errors + 1;
+                    print_diagnostics(file, result.diagnostics, json, false);
+                } else if (result.text != source) {
+                    changed = changed + 1;
+                    if (check_flag) {
+                        print(file + "\n");
+                    } else {
+                        match (fs::write_text(file, result.text)) {
+                            case ok(_) => {
+                                print("formatted " + file + "\n");
+                            }
+                            case err(error) => {
+                                errors = errors + 1;
+                                eprintln(format("tess: cannot write {}: {}", file, error.message));
+                            }
+                        }
+                    }
+                }
+            }
+            case err(error) => {
+                errors = errors + 1;
+                eprintln(format("tess: cannot read {}: {}", file, error.message));
+            }
+        }
+        i = i + 1;
+    }
+    if (errors > 0) {
+        return 1;
+    }
+    if (check_flag && changed > 0) {
+        return 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// documentation driver
+// ---------------------------------------------------------------------------
+
+struct DocOutput {
+    var file: String,
+    var module: String,
+    var text: String,
+}
+
+fn run_doc(paths: [String], format: String, output: String, json: Bool) -> Int {
+    var html = false;
+    var doc_format = format;
+    if (doc_format == "") {
+        doc_format = "md";
+    }
+    if (doc_format == "html") {
+        html = true;
+    } else if (doc_format != "md" && doc_format != "markdown") {
+        eprintln("tess: unknown doc format `" + doc_format + "`");
+        return 2;
+    }
+    let files = collect_tess_files(paths);
+    if (files.len() == 0) {
+        eprintln("tess: no `.tess` files found");
+        return 2;
+    }
+    var rendered: [DocOutput] = [];
+    var errors = 0;
+    var i = 0;
+    while (i < files.len()) {
+        let file = files[i];
+        let module = strip_tess_suffix(path::basename(file));
+        match (fs::read_text(file)) {
+            case ok(source) => {
+                let result = doc_generate(source, module, html);
+                if (!result.success) {
+                    errors = errors + 1;
+                    print_diagnostics(file, result.diagnostics, json, false);
+                } else {
+                    rendered.push(DocOutput {
+                        file: file,
+                        module: module,
+                        text: result.text,
+                    });
+                }
+            }
+            case err(error) => {
+                errors = errors + 1;
+                eprintln(format("tess: cannot read {}: {}", file, error.message));
+            }
+        }
+        i = i + 1;
+    }
+    if (errors > 0) {
+        return 1;
+    }
+    let extension = cg_pick_str(html, "html", "md");
+    if (output != "") {
+        i = 0;
+        while (i < rendered.len()) {
+            let target = path::join(output, rendered[i].module + "." + extension);
+            match (fs::write_text(target, rendered[i].text)) {
+                case ok(_) => {
+                    print("wrote " + target + "\n");
+                }
+                case err(error) => {
+                    eprintln(format("tess: cannot write {}: {}", target, error.message));
+                    errors = errors + 1;
+                }
+            }
+            i = i + 1;
+        }
+        if (errors > 0) {
+            return 2;
+        }
+        return 0;
+    }
+    i = 0;
+    while (i < rendered.len()) {
+        print(rendered[i].text + "\n");
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn usage() -> Unit {
+    print("usage: tess <check|build|run|test|fmt|doc|dap> [options] <file...>\n");
+    print("  check [--diagnostics=json|human] [--syntax-only] [--diag-digest] <file-or-directory...>\n");
+    print("  build [--emit-llvm] [--debug] [--json-errors] [-o output] <file>\n");
+    print("  run   [--debug] [--json-errors] [-o output] <file> [-- program-args...]\n");
+    print("  test  [--format=tap|json] [--emit-llvm] <file-or-directory...>\n");
+    print("  fmt   [--check] <file-or-directory...>\n");
+    print("  doc   [--format=md|html] [-o dir] <file-or-directory...>\n");
+    print("  dap   [<file.tess>] [-- program-args...]\n");
+    return;
+}
+
+fn single_source(files: [String], mode: String) -> String {
+    if (files.len() != 1) {
+        eprintln("tess: " + mode + " expects exactly one source file");
+        return "";
+    }
+    if (!fs::exists(files[0])) {
+        eprintln("tess: path not found: " + files[0]);
+        return "";
+    }
+    return files[0];
 }
 
 fn main() -> Unit {
@@ -292,8 +723,12 @@ fn main() -> Unit {
     var digest = false;
     var syntax_only = false;
     var emit_llvm = false;
+    var debug = false;
+    var json_errors = false;
+    var check_flag = false;
     var mode = "check";
     var output = "";
+    var format = "";
     var files: [String] = [];
     var passthrough: [String] = [];
     var after_separator = false;
@@ -304,13 +739,13 @@ fn main() -> Unit {
             passthrough.push(arg);
         } else if (arg == "--") {
             after_separator = true;
-        } else if (arg == "--diagnostics=json") {
+        } else if (arg == "--diagnostics=json" || arg == "--diagnostics=jsonl") {
             json = true;
-        } else if (arg == "--diagnostics=human") {
+        } else if (arg == "--diagnostics=human" || arg == "--diagnostics=text") {
             json = false;
         } else if (arg == "--diagnostics") {
             i = i + 1;
-            if (i < args.len() && args[i] == "json") {
+            if (i < args.len() && (args[i] == "json" || args[i] == "jsonl")) {
                 json = true;
             }
         } else if (arg == "--diag-digest") {
@@ -319,18 +754,34 @@ fn main() -> Unit {
             syntax_only = true;
         } else if (arg == "--emit-llvm") {
             emit_llvm = true;
+        } else if (arg == "--debug") {
+            debug = true;
+        } else if (arg == "--json-errors") {
+            json_errors = true;
+        } else if (arg == "--check") {
+            check_flag = true;
+        } else if (arg == "--format") {
+            i = i + 1;
+            if (i < args.len()) {
+                format = args[i];
+            }
+        } else if (arg.starts_with("--format=")) {
+            format = strip_prefix(arg, "--format=");
         } else if (arg == "-o" || arg == "--output") {
             i = i + 1;
             if (i < args.len()) {
                 output = args[i];
             }
+        } else if (arg.starts_with("--output=")) {
+            output = strip_prefix(arg, "--output=");
         } else if (arg == "-h" || arg == "--help") {
             usage();
             return;
         } else if (arg == "-V" || arg == "--version") {
-            print("tess 0.1.0 (M7 bootstrap compiler with LLVM IR code generation)\n");
+            print("tess 0.1.0 (M4 toolchain)\n");
             return;
-        } else if (arg == "check" || arg == "build" || arg == "run") {
+        } else if (arg == "check" || arg == "build" || arg == "run"
+            || arg == "test" || arg == "fmt" || arg == "doc" || arg == "dap") {
             mode = arg;
         } else if (arg.starts_with("-")) {
             eprintln(format("tess: unknown option `{}`", arg));
@@ -343,31 +794,112 @@ fn main() -> Unit {
         i = i + 1;
     }
 
-    if (files.len() == 0) {
-        usage();
-        cli::exit(2);
-        return;
+    if (mode != "dap") {
+        if (files.len() == 0) {
+            eprintln("tess: missing input file or directory");
+            usage();
+            cli::exit(2);
+            return;
+        }
+        let missing = missing_path(files);
+        if (missing != "") {
+            eprintln("tess: path not found: " + missing);
+            cli::exit(2);
+            return;
+        }
     }
 
     if (mode == "build") {
-        let ok_build = build_file(files[0], output, emit_llvm, json, digest, true);
-        if (!ok_build) {
+        let path = single_source(files, "build");
+        if (path == "") {
+            cli::exit(2);
+            return;
+        }
+        let options = CgOptions {
+            debug: debug,
+            json_errors: json_errors,
+            source_file: path,
+            test_mode: false,
+        };
+        if (!build_file(path, output, emit_llvm, json, digest, true, options)) {
             cli::exit(1);
+            return;
         }
         return;
     }
 
     if (mode == "run") {
-        let code = run_file(files[0], output, passthrough, json, digest);
+        let path = single_source(files, "run");
+        if (path == "") {
+            cli::exit(2);
+            return;
+        }
+        let code = run_file(path, output, passthrough, json, digest);
+        cli::exit(code);
+        return;
+    }
+
+    if (mode == "test") {
+        var test_format = format;
+        if (test_format == "") {
+            test_format = "tap";
+        }
+        if (test_format != "tap" && test_format != "text"
+            && test_format != "json" && test_format != "jsonl") {
+            eprintln("tess: unknown test format `" + test_format + "`");
+            cli::exit(2);
+            return;
+        }
+        let code = run_test(files, test_format, json);
+        cli::exit(code);
+        return;
+    }
+
+    if (mode == "fmt") {
+        let code = run_fmt(files, check_flag, json);
+        cli::exit(code);
+        return;
+    }
+
+    if (mode == "doc") {
+        let code = run_doc(files, format, output, json);
+        cli::exit(code);
+        return;
+    }
+
+    if (mode == "dap") {
+        if (files.len() > 1) {
+            eprintln("tess: dap expects at most one source file");
+            cli::exit(2);
+            return;
+        }
+        var source = "";
+        var has_source = false;
+        if (files.len() == 1) {
+            if (!fs::exists(files[0])) {
+                eprintln("tess: not a source file: " + files[0]);
+                cli::exit(2);
+                return;
+            }
+            source = files[0];
+            has_source = true;
+        }
+        let code = dap_run(source, has_source, passthrough);
         cli::exit(code);
         return;
     }
 
     var had_error = false;
     var io_error = false;
+    let collected = collect_tess_files(files);
+    if (collected.len() == 0) {
+        eprintln("tess: no `.tess` files found");
+        cli::exit(2);
+        return;
+    }
     i = 0;
-    while (i < files.len()) {
-        let path = files[i];
+    while (i < collected.len()) {
+        let path = collected[i];
         match (fs::read_text(path)) {
             case ok(text) => {
                 let failed = check_text(path, text, json, digest, syntax_only);

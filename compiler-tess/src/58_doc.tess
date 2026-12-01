@@ -1,0 +1,715 @@
+/// Documentation generator for `tess doc`.
+///
+/// `///` lines immediately above a declaration document it; a blank or
+/// non-documentation line detaches the block. Declarations are grouped into a
+/// fixed section order, and every `impl` block is rendered as its own entry.
+
+struct DocMethod {
+    var name: String,
+    var line: Int,
+    var docs: [String],
+    var signature: String,
+}
+
+struct DocItem {
+    var section: String,
+    var name: String,
+    var line: Int,
+    var docs: [String],
+    var signature: String,
+    var methods: [DocMethod],
+}
+
+struct DocResult {
+    var success: Bool,
+    var text: String,
+    var diagnostics: [Diagnostic],
+}
+
+fn doc_section_order() -> [String] {
+    return [
+        "Structs",
+        "Enums",
+        "Traits",
+        "Implementations",
+        "Functions",
+        "Constants",
+        "Type aliases",
+        "Tests",
+        "Imports",
+    ];
+}
+
+fn doc_join(items: [String], sep: String) -> String {
+    var out = "";
+    var i = 0;
+    while (i < items.len()) {
+        if (i > 0) {
+            out = out + sep;
+        }
+        out = out + items[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn doc_strip_cr(text: String) -> String {
+    let chars = text.chars();
+    var out = "";
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] != "\r") {
+            out = out + chars[i];
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn doc_char_slice(text: String, start: Int) -> String {
+    let chars = text.chars();
+    var out = "";
+    var i = start;
+    while (i < chars.len()) {
+        out = out + chars[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn doc_line_text(line: String) -> String? {
+    let chars = line.chars();
+    var i = 0;
+    while (i < chars.len() && (chars[i] == " " || chars[i] == "\t")) {
+        i = i + 1;
+    }
+    let trimmed = doc_char_slice(line, i);
+    if (!trimmed.starts_with("///")) {
+        return none;
+    }
+    var rest = doc_char_slice(trimmed, 3);
+    if (rest.starts_with("/")) {
+        return none;
+    }
+    if (rest.starts_with(" ")) {
+        rest = doc_char_slice(rest, 1);
+    }
+    return some(rest);
+}
+
+fn doc_docs_above(lines: [String], start_line: Int) -> [String] {
+    var collected: [String] = [];
+    if (start_line <= 1) {
+        return collected;
+    }
+    var index = start_line - 2;
+    while (index >= 0 && index < lines.len()) {
+        match (doc_line_text(lines[index])) {
+            case some(text) => {
+                collected.push(text);
+            }
+            case none => {
+                break;
+            }
+        }
+        index = index - 1;
+    }
+    var ordered: [String] = [];
+    var i = collected.len() - 1;
+    while (i >= 0) {
+        ordered.push(collected[i]);
+        i = i - 1;
+    }
+    return ordered;
+}
+
+fn doc_visibility(lines: [String], line: Int) -> String {
+    if (line < 1 || line > lines.len()) {
+        return "(private)";
+    }
+    let text = lines[line - 1];
+    let chars = text.chars();
+    var i = 0;
+    while (i < chars.len() && (chars[i] == " " || chars[i] == "\t")) {
+        i = i + 1;
+    }
+    let trimmed = doc_char_slice(text, i);
+    if (trimmed.starts_with("pub ")) {
+        return "pub";
+    }
+    return "(private)";
+}
+
+fn doc_escape_test(description: String) -> String {
+    let chars = description.chars();
+    var out = "";
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] == "\\") {
+            out = out + "\\\\";
+        } else if (chars[i] == "\"") {
+            out = out + "\\\"";
+        } else {
+            out = out + chars[i];
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn doc_escape_html(text: String) -> String {
+    let chars = text.chars();
+    var out = "";
+    var i = 0;
+    while (i < chars.len()) {
+        let c = chars[i];
+        if (c == "&") {
+            out = out + "&amp;";
+        } else if (c == "<") {
+            out = out + "&lt;";
+        } else if (c == ">") {
+            out = out + "&gt;";
+        } else if (c == "\"") {
+            out = out + "&quot;";
+        } else {
+            out = out + c;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn doc_render_path(path: Path) -> String {
+    var out = "";
+    var i = 0;
+    while (i < path.segments.len()) {
+        if (i > 0) {
+            out = out + "::";
+        }
+        out = out + path.segments[i].name;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn doc_render_type(ty: TypeExpr) -> String {
+    match (ty.kind) {
+        case TPath(path, args) => {
+            let name = doc_render_path(path);
+            if (args.len() == 0) {
+                return name;
+            }
+            var rendered: [String] = [];
+            var i = 0;
+            while (i < args.len()) {
+                rendered.push(doc_render_type(args[i]));
+                i = i + 1;
+            }
+            return name + "<" + doc_join(rendered, ", ") + ">";
+        }
+        case TArray(elem) => {
+            return "[" + doc_render_type(elem) + "]";
+        }
+        case TArrayN(elem, len) => {
+            return "[" + doc_render_type(elem) + "; " + doc_render_expr(len) + "]";
+        }
+        case TRef(mutable, inner) => {
+            if (mutable) {
+                return "&var " + doc_render_type(inner);
+            }
+            return "&" + doc_render_type(inner);
+        }
+        case TFn(params, ret) => {
+            var rendered: [String] = [];
+            var i = 0;
+            while (i < params.len()) {
+                rendered.push(doc_render_type(params[i]));
+                i = i + 1;
+            }
+            return "fn(" + doc_join(rendered, ", ") + ") -> " + doc_render_type(ret);
+        }
+        case TUnit => {
+            return "Unit";
+        }
+        case TOption(inner) => {
+            return doc_render_type(inner) + "?";
+        }
+        case TError => {
+            return "<error>";
+        }
+    }
+}
+
+fn doc_render_expr(expr: Expr) -> String {
+    match (expr.kind) {
+        case EInt(text) => {
+            return text;
+        }
+        case EFloat(text) => {
+            return text;
+        }
+        case EBool(value) => {
+            if (value) {
+                return "true";
+            }
+            return "false";
+        }
+        case EPath(path) => {
+            return doc_render_path(path);
+        }
+        case EParen(inner) => {
+            return "(" + doc_render_expr(inner) + ")";
+        }
+        case EUnary(op, operand) => {
+            var text = op;
+            if (text == "&var") {
+                text = "&";
+            }
+            return text + doc_render_expr(operand);
+        }
+        case EBinary(op, left, right) => {
+            return doc_render_expr(left) + " " + op + " " + doc_render_expr(right);
+        }
+        default => {}
+    }
+    return "_";
+}
+
+fn doc_render_params(params: [Param]) -> String {
+    var rendered: [String] = [];
+    var i = 0;
+    while (i < params.len()) {
+        match (params[i].ty) {
+            case some(ty) => {
+                rendered.push(params[i].name.name + ": " + doc_render_type(ty));
+            }
+            case none => {
+                rendered.push(params[i].name.name);
+            }
+        }
+        i = i + 1;
+    }
+    return doc_join(rendered, ", ");
+}
+
+fn doc_render_generics(generics: [GenericParam]) -> String {
+    if (generics.len() == 0) {
+        return "";
+    }
+    var params: [String] = [];
+    var i = 0;
+    while (i < generics.len()) {
+        if (generics[i].bounds.len() == 0) {
+            params.push(generics[i].name.name);
+        } else {
+            var bounds: [String] = [];
+            var j = 0;
+            while (j < generics[i].bounds.len()) {
+                bounds.push(doc_render_path(generics[i].bounds[j]));
+                j = j + 1;
+            }
+            params.push(generics[i].name.name + ": " + doc_join(bounds, " + "));
+        }
+        i = i + 1;
+    }
+    return "<" + doc_join(params, ", ") + ">";
+}
+
+fn doc_render_where(preds: [WherePred]) -> String {
+    if (preds.len() == 0) {
+        return "";
+    }
+    var rendered: [String] = [];
+    var i = 0;
+    while (i < preds.len()) {
+        var bounds: [String] = [];
+        var j = 0;
+        while (j < preds[i].bounds.len()) {
+            bounds.push(doc_render_path(preds[i].bounds[j]));
+            j = j + 1;
+        }
+        rendered.push(preds[i].name.name + ": " + doc_join(bounds, " + "));
+        i = i + 1;
+    }
+    return " where " + doc_join(rendered, ", ");
+}
+
+fn doc_brace_comma(items: [String]) -> String {
+    if (items.len() == 0) {
+        return "{}";
+    }
+    return "{ " + doc_join(items, ", ") + " }";
+}
+
+fn doc_brace_semi(items: [String]) -> String {
+    if (items.len() == 0) {
+        return "{}";
+    }
+    return "{ " + doc_join(items, "; ") + " }";
+}
+
+fn doc_render_fn_decl(decl: FnDecl) -> String {
+    return "fn " + decl.name.name + doc_render_generics(decl.generics)
+        + "(" + doc_render_params(decl.params) + ") -> " + doc_render_type(decl.ret)
+        + doc_render_where(decl.where_preds);
+}
+
+fn doc_render_fn_sig(sig: FnSig) -> String {
+    return "fn " + sig.name.name + "(" + doc_render_params(sig.params) + ") -> "
+        + doc_render_type(sig.ret);
+}
+
+fn doc_render_struct(name: String, generics: [GenericParam], fields: [FieldDecl]) -> String {
+    var rendered: [String] = [];
+    var i = 0;
+    while (i < fields.len()) {
+        rendered.push(fields[i].name.name + ": " + doc_render_type(fields[i].ty));
+        i = i + 1;
+    }
+    return "struct " + name + doc_render_generics(generics) + " " + doc_brace_comma(rendered);
+}
+
+fn doc_render_enum(name: String, generics: [GenericParam], variants: [EnumVariant]) -> String {
+    var rendered: [String] = [];
+    var i = 0;
+    while (i < variants.len()) {
+        if (variants[i].payload.len() == 0) {
+            rendered.push(variants[i].name.name);
+        } else {
+            var payload: [String] = [];
+            var j = 0;
+            while (j < variants[i].payload.len()) {
+                payload.push(doc_render_type(variants[i].payload[j]));
+                j = j + 1;
+            }
+            rendered.push(variants[i].name.name + "(" + doc_join(payload, ", ") + ")");
+        }
+        i = i + 1;
+    }
+    return "enum " + name + doc_render_generics(generics) + " " + doc_brace_comma(rendered);
+}
+
+fn doc_render_trait(name: String, generics: [GenericParam], methods: [FnSig]) -> String {
+    var rendered: [String] = [];
+    var i = 0;
+    while (i < methods.len()) {
+        rendered.push(doc_render_fn_sig(methods[i]));
+        i = i + 1;
+    }
+    return "trait " + name + doc_render_generics(generics) + " " + doc_brace_semi(rendered);
+}
+
+fn doc_render_impl(trait_ty: TypeExpr?, self_ty: TypeExpr, methods: [FnDecl]) -> String {
+    var header = "";
+    match (trait_ty) {
+        case some(value) => {
+            header = "impl " + doc_render_type(value) + " for " + doc_render_type(self_ty);
+        }
+        case none => {
+            header = "impl " + doc_render_type(self_ty);
+        }
+    }
+    var rendered: [String] = [];
+    var i = 0;
+    while (i < methods.len()) {
+        rendered.push(doc_render_fn_decl(methods[i]));
+        i = i + 1;
+    }
+    return header + " " + doc_brace_semi(rendered);
+}
+
+fn doc_collect_items(decls: [Decl], lines: [String]) -> [DocItem] {
+    var items: [DocItem] = [];
+    var i = 0;
+    while (i < decls.len()) {
+        let decl = decls[i];
+        let docs = doc_docs_above(lines, decl.span.line);
+        match (decl.kind) {
+            case DImport(module) => {
+                let path = doc_render_path(module);
+                items.push(DocItem {
+                    section: "Imports",
+                    name: path,
+                    line: decl.span.line,
+                    docs: docs,
+                    signature: "import " + path,
+                    methods: [],
+                });
+            }
+            case DConst(name, ty, value) => {
+                items.push(DocItem {
+                    section: "Constants",
+                    name: name.name,
+                    line: decl.span.line,
+                    docs: docs,
+                    signature: "const " + name.name + ": " + doc_render_type(ty),
+                    methods: [],
+                });
+            }
+            case DAlias(name, ty) => {
+                items.push(DocItem {
+                    section: "Type aliases",
+                    name: name.name,
+                    line: decl.span.line,
+                    docs: docs,
+                    signature: "type " + name.name + " = " + doc_render_type(ty),
+                    methods: [],
+                });
+            }
+            case DStruct(name, generics, fields) => {
+                items.push(DocItem {
+                    section: "Structs",
+                    name: name.name,
+                    line: decl.span.line,
+                    docs: docs,
+                    signature: doc_render_struct(name.name, generics, fields),
+                    methods: [],
+                });
+            }
+            case DEnum(name, generics, variants) => {
+                items.push(DocItem {
+                    section: "Enums",
+                    name: name.name,
+                    line: decl.span.line,
+                    docs: docs,
+                    signature: doc_render_enum(name.name, generics, variants),
+                    methods: [],
+                });
+            }
+            case DTrait(name, generics, methods) => {
+                items.push(DocItem {
+                    section: "Traits",
+                    name: name.name,
+                    line: decl.span.line,
+                    docs: docs,
+                    signature: doc_render_trait(name.name, generics, methods),
+                    methods: [],
+                });
+            }
+            case DImpl(trait_ty, self_ty, methods) => {
+                var rendered_methods: [DocMethod] = [];
+                var j = 0;
+                while (j < methods.len()) {
+                    rendered_methods.push(DocMethod {
+                        name: methods[j].name.name,
+                        line: methods[j].span.line,
+                        docs: doc_docs_above(lines, methods[j].span.line),
+                        signature: doc_render_fn_decl(methods[j]),
+                    });
+                    j = j + 1;
+                }
+                items.push(DocItem {
+                    section: "Implementations",
+                    name: doc_render_type(self_ty),
+                    line: decl.span.line,
+                    docs: docs,
+                    signature: doc_render_impl(trait_ty, self_ty, methods),
+                    methods: rendered_methods,
+                });
+            }
+            case DFn(decl_fn) => {
+                items.push(DocItem {
+                    section: "Functions",
+                    name: decl_fn.name.name,
+                    line: decl.span.line,
+                    docs: docs,
+                    signature: doc_render_fn_decl(decl_fn),
+                    methods: [],
+                });
+            }
+            case DTest(test_decl) => {
+                let escaped = doc_escape_test(test_decl.description);
+                items.push(DocItem {
+                    section: "Tests",
+                    name: "\"" + escaped + "\"",
+                    line: decl.span.line,
+                    docs: docs,
+                    signature: "test \"" + escaped + "\"",
+                    methods: [],
+                });
+            }
+        }
+        i = i + 1;
+    }
+    return items;
+}
+
+fn doc_markdown_docs(out: String, docs: [String]) -> String {
+    if (docs.len() == 0) {
+        return out;
+    }
+    var text = out + "\n";
+    var i = 0;
+    while (i < docs.len()) {
+        text = text + docs[i] + "\n";
+        i = i + 1;
+    }
+    return text;
+}
+
+fn doc_markdown_code(out: String, signature: String) -> String {
+    return out + "\n```tess\n" + signature + "\n```\n";
+}
+
+fn doc_render_markdown(module: String, items: [DocItem], lines: [String]) -> String {
+    var out = "# " + module + "\n\n";
+    out = out + "Generated by tess doc.\n";
+    let order = doc_section_order();
+    var s = 0;
+    while (s < order.len()) {
+        let section = order[s];
+        var any = false;
+        var i = 0;
+        while (i < items.len()) {
+            if (items[i].section == section) {
+                any = true;
+            }
+            i = i + 1;
+        }
+        if (any) {
+            out = out + "\n## " + section + "\n";
+            i = 0;
+            while (i < items.len()) {
+                let item = items[i];
+                if (item.section == section) {
+                    var heading = item.name;
+                    if (section == "Implementations") {
+                        heading = "impl " + item.name;
+                    }
+                    out = out + "\n### " + heading + "\n";
+                    out = out + doc_visibility(lines, item.line) + "\n";
+                    out = doc_markdown_docs(out, item.docs);
+                    out = doc_markdown_code(out, item.signature);
+                    var j = 0;
+                    while (j < item.methods.len()) {
+                        let method = item.methods[j];
+                        out = out + "\n#### " + method.name + "\n";
+                        out = out + doc_visibility(lines, method.line) + "\n";
+                        out = doc_markdown_docs(out, method.docs);
+                        out = doc_markdown_code(out, method.signature);
+                        j = j + 1;
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        s = s + 1;
+    }
+    while (out.ends_with("\n")) {
+        let chars = out.chars();
+        var trimmed = "";
+        var k = 0;
+        while (k < chars.len() - 1) {
+            trimmed = trimmed + chars[k];
+            k = k + 1;
+        }
+        out = trimmed;
+    }
+    return out + "\n";
+}
+
+fn doc_html_docs(out: String, docs: [String]) -> String {
+    if (docs.len() == 0) {
+        return out;
+    }
+    return out + "<p>" + doc_escape_html(doc_join(docs, "\n")) + "</p>\n";
+}
+
+fn doc_html_code(out: String, signature: String) -> String {
+    return out + "<pre><code class=\"language-tess\">" + doc_escape_html(signature)
+        + "</code></pre>\n";
+}
+
+fn doc_render_html(module: String, items: [DocItem], lines: [String]) -> String {
+    let escaped_module = doc_escape_html(module);
+    var out = "<!DOCTYPE html>\n<html>\n<head>\n";
+    out = out + "<meta charset=\"utf-8\">\n";
+    out = out + "<title>" + escaped_module + "</title>\n";
+    out = out + "</head>\n<body>\n";
+    out = out + "<h1>" + escaped_module + "</h1>\n";
+    out = out + "<p>Generated by tess doc.</p>\n";
+    let order = doc_section_order();
+    var s = 0;
+    while (s < order.len()) {
+        let section = order[s];
+        var any = false;
+        var i = 0;
+        while (i < items.len()) {
+            if (items[i].section == section) {
+                any = true;
+            }
+            i = i + 1;
+        }
+        if (any) {
+            out = out + "<h2>" + section + "</h2>\n";
+            i = 0;
+            while (i < items.len()) {
+                let item = items[i];
+                if (item.section == section) {
+                    var heading = item.name;
+                    if (section == "Implementations") {
+                        heading = "impl " + item.name;
+                    }
+                    out = out + "<h3>" + doc_escape_html(heading) + "</h3>\n";
+                    out = out + "<p>" + doc_visibility(lines, item.line) + "</p>\n";
+                    out = doc_html_docs(out, item.docs);
+                    out = doc_html_code(out, item.signature);
+                    var j = 0;
+                    while (j < item.methods.len()) {
+                        let method = item.methods[j];
+                        out = out + "<h4>" + doc_escape_html(method.name) + "</h4>\n";
+                        out = out + "<p>" + doc_visibility(lines, method.line) + "</p>\n";
+                        out = doc_html_docs(out, method.docs);
+                        out = doc_html_code(out, method.signature);
+                        j = j + 1;
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        s = s + 1;
+    }
+    out = out + "</body>\n</html>\n";
+    return out;
+}
+
+fn doc_generate(source: String, module: String, html: Bool) -> DocResult {
+    var lexer = Lexer::new(source);
+    lexer.run();
+    if (lexer.diagnostics.len() > 0) {
+        return DocResult {
+            success: false,
+            text: "",
+            diagnostics: sort_diagnostics(lexer.diagnostics),
+        };
+    }
+    var parser = Parser::new(lexer.tokens, lexer.diagnostics);
+    parser.parse_program();
+    if (parser.diagnostics.len() > 0) {
+        return DocResult {
+            success: false,
+            text: "",
+            diagnostics: sort_diagnostics(parser.diagnostics),
+        };
+    }
+    var ast_parser = AstParser::new(lexer.tokens);
+    let program = ast_parser.parse_program();
+    if (ast_parser.failed) {
+        return DocResult { success: false, text: "", diagnostics: [] };
+    }
+    let raw_lines = source.split("\n");
+    var lines: [String] = [];
+    var i = 0;
+    while (i < raw_lines.len()) {
+        lines.push(doc_strip_cr(raw_lines[i]));
+        i = i + 1;
+    }
+    let items = doc_collect_items(program.decls, lines);
+    var text = "";
+    if (html) {
+        text = doc_render_html(module, items, lines);
+    } else {
+        text = doc_render_markdown(module, items, lines);
+    }
+    return DocResult { success: true, text: text, diagnostics: [] };
+}

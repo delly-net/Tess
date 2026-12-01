@@ -40,6 +40,23 @@ struct CgConstDecl {
     var value: Expr,
 }
 
+/// Toolchain-level code generation options (M4/M7 parity).
+struct CgOptions {
+    var debug: Bool,
+    var json_errors: Bool,
+    var source_file: String,
+    var test_mode: Bool,
+}
+
+fn cg_options_default() -> CgOptions {
+    return CgOptions {
+        debug: false,
+        json_errors: false,
+        source_file: "",
+        test_mode: false,
+    };
+}
+
 struct Cg {
     var sema: SemaOutput,
     var fn_decls: [FnDecl],
@@ -65,6 +82,22 @@ struct Cg {
     var compiling: [String],
     var diagnostics: [Diagnostic],
     var failed: Bool,
+    var test_mode: Bool,
+    var debug: Bool,
+    var json_errors: Bool,
+    var source_file: String,
+    var frame_active: Bool,
+    var frame_name: String,
+    var frame_line: Int,
+    var meta: String,
+    var meta_seq: Int,
+    var dbg_file: Int,
+    var dbg_cu: Int,
+    var dbg_unit: Int,
+    var dbg_sub: Int,
+    var dbg_loc: Int,
+    var dbg_flag_dwarf: Int,
+    var dbg_flag_version: Int,
 }
 
 // ---------------------------------------------------------------------------
@@ -580,7 +613,7 @@ fn cg_path_name(path: Path) -> String {
 // Construction / lookup over the collected program
 // ---------------------------------------------------------------------------
 
-fn cg_new(program: Program, sema: SemaOutput) -> Cg {
+fn cg_new(program: Program, sema: SemaOutput, options: CgOptions) -> Cg {
     var fn_decls: [FnDecl] = [];
     var method_decls: [CgMethodDecl] = [];
     var tests: [TestDecl] = [];
@@ -651,6 +684,22 @@ fn cg_new(program: Program, sema: SemaOutput) -> Cg {
         compiling: compiling,
         diagnostics: diagnostics,
         failed: false,
+        test_mode: options.test_mode,
+        debug: options.debug,
+        json_errors: options.json_errors,
+        source_file: options.source_file,
+        frame_active: false,
+        frame_name: "",
+        frame_line: 0,
+        meta: "",
+        meta_seq: 0,
+        dbg_file: 0,
+        dbg_cu: 0,
+        dbg_unit: 0,
+        dbg_sub: 0,
+        dbg_loc: 0,
+        dbg_flag_dwarf: 0,
+        dbg_flag_version: 0,
     };
 }
 
@@ -953,14 +1002,137 @@ fn cg_cbr(self: &var Self, cond: String, then_label: String, else_label: String)
 }
 
 fn cg_ret_void(self: &var Self) -> Unit {
+    if (self.frame_active) {
+        self.cg_emit("call void @tess_frame_pop()");
+    }
     self.cg_emit("ret void");
     self.terminated = true;
     return;
 }
 
 fn cg_ret_value(self: &var Self, ty: Ty, repr: String) -> Unit {
+    if (self.frame_active) {
+        self.cg_emit("call void @tess_frame_pop()");
+    }
     self.cg_emit("ret " + cg_llvm_ty(ty) + " " + repr);
     self.terminated = true;
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Debug info / structured panic instrumentation
+// ---------------------------------------------------------------------------
+
+fn cg_meta_id(self: &var Self) -> Int {
+    let id = self.meta_seq;
+    self.meta_seq = self.meta_seq + 1;
+    return id;
+}
+
+fn cg_init_debug(self: &var Self) -> Unit {
+    if (!self.debug) {
+        return;
+    }
+    var source = self.source_file;
+    if (source == "") {
+        source = "<input>";
+    }
+    var file_name = path::basename(source);
+    var directory = path::dirname(source);
+    if (file_name == "") {
+        file_name = source;
+    }
+    if (directory == "") {
+        directory = ".";
+    }
+    self.dbg_file = self.cg_meta_id();
+    self.dbg_cu = self.cg_meta_id();
+    self.dbg_unit = self.cg_meta_id();
+    self.dbg_flag_dwarf = self.cg_meta_id();
+    self.dbg_flag_version = self.cg_meta_id();
+    var text = "";
+    text = text + "!" + self.dbg_file.to_string() + " = !DIFile(filename: \""
+        + cg_escape_ir(file_name) + "\", directory: \"" + cg_escape_ir(directory) + "\")\n";
+    text = text + "!" + self.dbg_unit.to_string() + " = !DISubroutineType(types: !{null})\n";
+    text = text + "!" + self.dbg_cu.to_string()
+        + " = distinct !DICompileUnit(language: DW_LANG_C99, file: !"
+        + self.dbg_file.to_string() + ", producer: \"tess\", isOptimized: false,"
+        + " runtimeVersion: 0, emissionKind: FullDebug)\n";
+    text = text + "!" + self.dbg_flag_dwarf.to_string()
+        + " = !{i32 7, !\"Dwarf Version\", i32 4}\n";
+    text = text + "!" + self.dbg_flag_version.to_string()
+        + " = !{i32 2, !\"Debug Info Version\", i32 3}\n";
+    text = text + "!llvm.module.flags = !{!" + self.dbg_flag_dwarf.to_string()
+        + ", !" + self.dbg_flag_version.to_string() + "}\n";
+    text = text + "!llvm.dbg.cu = !{!" + self.dbg_cu.to_string() + "}\n";
+    self.meta = self.meta + text;
+    return;
+}
+
+/// Start debug metadata for a function; returns the `!dbg` suffix for the
+/// function definition line and emits an entry line marker.
+fn cg_begin_debug(self: &var Self, name: String, key: String, span: Span) -> String {
+    if (!self.debug) {
+        return "";
+    }
+    var line = span.line;
+    if (line < 1) {
+        line = 1;
+    }
+    var col = span.col;
+    if (col < 1) {
+        col = 1;
+    }
+    let sub = self.cg_meta_id();
+    let loc = self.cg_meta_id();
+    self.dbg_sub = sub;
+    self.dbg_loc = loc;
+    var text = "";
+    text = text + "!" + sub.to_string() + " = distinct !DISubprogram(name: \""
+        + cg_escape_ir(name) + "\", linkageName: \"" + cg_escape_ir(key)
+        + "\", scope: !" + self.dbg_file.to_string() + ", file: !"
+        + self.dbg_file.to_string() + ", line: " + line.to_string() + ", type: !"
+        + self.dbg_unit.to_string() + ", scopeLine: " + line.to_string()
+        + ", spFlags: DISPFlagDefinition, unit: !" + self.dbg_cu.to_string() + ")\n";
+    text = text + "!" + loc.to_string() + " = !DILocation(line: " + line.to_string()
+        + ", column: " + col.to_string() + ", scope: !" + sub.to_string() + ")\n";
+    self.meta = self.meta + text;
+    self.entry = self.entry + "  %dbg." + sub.to_string() + " = add i32 0, 0, !dbg !"
+        + loc.to_string() + "\n";
+    return " !dbg !" + sub.to_string();
+}
+
+fn cg_raw_string_global(self: &var Self, text: String, prefix: String) -> String {
+    self.global_seq = self.global_seq + 1;
+    let name = "@." + prefix + "." + self.global_seq.to_string();
+    let len = text.len() + 1;
+    self.globals = self.globals + name + " = private unnamed_addr constant ["
+        + len.to_string() + " x i8] c\"" + cg_escape_ir(text) + "\\00\"\n";
+    return name;
+}
+
+fn cg_source_file_global(self: &var Self) -> String {
+    var source = self.source_file;
+    if (source == "") {
+        source = "<input>";
+    }
+    return self.cg_raw_string_global(source, "src");
+}
+
+fn cg_emit_set_loc(self: &var Self, span: Span) -> Unit {
+    let file = self.cg_source_file_global();
+    self.cg_emit("call void @tess_set_loc(ptr " + file + ", i32 " + span.line.to_string()
+        + ", i32 " + span.col.to_string() + ")");
+    return;
+}
+
+fn cg_begin_frame(self: &var Self, name: String, line: Int) -> Unit {
+    self.frame_active = true;
+    self.frame_name = name;
+    self.frame_line = line;
+    let global = self.cg_raw_string_global(name, "frame");
+    self.cg_emit("call void @tess_frame_push(ptr " + global + ", i32 "
+        + line.to_string() + ")");
     return;
 }
 
@@ -1233,6 +1405,7 @@ fn cg_runtime_decls(self: &Self) -> String {
     out = out + "declare i32 @tess_fs_write_text(ptr, i64, ptr, i64)\n";
     out = out + "declare i32 @tess_fs_copy(ptr, i64, ptr, i64)\n";
     out = out + "declare i32 @tess_fs_exists(ptr, i64)\n";
+    out = out + "declare i32 @tess_fs_is_dir(ptr, i64)\n";
     out = out + "declare i64 @tess_test_index(i32, ptr)\n";
     out = out + "declare void @tess_set_loc(ptr, i32, i32)\n";
     out = out + "declare void @tess_set_json_errors(i32)\n";
@@ -1247,6 +1420,16 @@ fn cg_runtime_decls(self: &Self) -> String {
     out = out + "declare i32 @tess_io_write(i64, ptr)\n";
     out = out + "declare i32 @tess_io_flush(i64)\n";
     out = out + "declare ptr @tess_process_run(ptr, i64, ptr)\n";
+    out = out + "declare i64 @tess_proc_spawn(ptr, i64, ptr)\n";
+    out = out + "declare ptr @tess_proc_read_chunk(i64, i64, ptr)\n";
+    out = out + "declare i32 @tess_proc_write_str(i64, ptr)\n";
+    out = out + "declare void @tess_proc_close_stdin(i64)\n";
+    out = out + "declare i64 @tess_proc_wait(i64)\n";
+    out = out + "declare i32 @tess_stdio_poll(i64, i32)\n";
+    out = out + "declare ptr @tess_stdin_read_chunk(i64, ptr)\n";
+    out = out + "declare i32 @tess_stdout_write_str(ptr)\n";
+    out = out + "declare ptr @tess_str_byte_slice(ptr, i64, i64)\n";
+    out = out + "declare i64 @tess_str_byte_find(ptr, ptr)\n";
     out = out + "declare ptr @tess_path_join(ptr, ptr)\n";
     out = out + "declare ptr @tess_path_basename(ptr)\n";
     out = out + "declare ptr @tess_path_dirname(ptr)\n";
@@ -1389,10 +1572,20 @@ fn cg_compile_body(
     let saved_ret = self.fn_ret;
     let saved_subst = self.subst;
     let saved_self = self.cur_self;
+    let saved_frame_active = self.frame_active;
+    let saved_frame_name = self.frame_name;
+    let saved_frame_line = self.frame_line;
+    let saved_dbg_sub = self.dbg_sub;
+    let saved_dbg_loc = self.dbg_loc;
 
     self.body = "";
     self.entry = "";
     self.terminated = false;
+    self.frame_active = false;
+    self.frame_name = "";
+    self.frame_line = 0;
+    self.dbg_sub = 0;
+    self.dbg_loc = 0;
     let empty_locals: [CgLocal] = [];
     self.locals = empty_locals;
     self.depth = 0;
@@ -1418,7 +1611,9 @@ fn cg_compile_body(
     }
     sig = sig + ")";
 
-    var header = "define " + sig + " {\nentry:\n";
+    let dbg_suffix = self.cg_begin_debug(decl.name.name, key, decl.span);
+    var header = "define " + sig + dbg_suffix + " {\nentry:\n";
+    self.cg_begin_frame(decl.name.name, decl.span.line);
 
     i = 0;
     while (i < info.params.len()) {
@@ -1453,6 +1648,11 @@ fn cg_compile_body(
     self.fn_ret = saved_ret;
     self.subst = saved_subst;
     self.cur_self = saved_self;
+    self.frame_active = saved_frame_active;
+    self.frame_name = saved_frame_name;
+    self.frame_line = saved_frame_line;
+    self.dbg_sub = saved_dbg_sub;
+    self.dbg_loc = saved_dbg_loc;
     return;
 }
 
@@ -1921,6 +2121,105 @@ fn cg_jump(self: &var Self, is_break: Bool, span: Span) -> Unit {
 // main wrapper / module assembly
 // ---------------------------------------------------------------------------
 
+fn cg_json_flag_line(self: &Self) -> String {
+    if (self.json_errors) {
+        return "  call void @tess_set_json_errors(i32 1)\n";
+    }
+    return "";
+}
+
+fn cg_compile_test(self: &var Self, item: TestDecl, index: Int) -> Unit {
+    let saved_body = self.body;
+    let saved_entry = self.entry;
+    let saved_terminated = self.terminated;
+    let saved_locals = self.locals;
+    let saved_depth = self.depth;
+    let saved_loops = self.loops;
+    let saved_ret = self.fn_ret;
+    let saved_subst = self.subst;
+    let saved_self = self.cur_self;
+    let saved_frame_active = self.frame_active;
+    let saved_frame_name = self.frame_name;
+    let saved_frame_line = self.frame_line;
+    let saved_dbg_sub = self.dbg_sub;
+    let saved_dbg_loc = self.dbg_loc;
+
+    self.body = "";
+    self.entry = "";
+    self.terminated = false;
+    let empty_locals: [CgLocal] = [];
+    self.locals = empty_locals;
+    self.depth = 0;
+    let empty_loops: [CgLoop] = [];
+    self.loops = empty_loops;
+    self.fn_ret = Ty::TUnit;
+    let empty_subst: [SubstEntry] = [];
+    self.subst = empty_subst;
+    self.cur_self = Ty::TErr;
+    self.frame_active = false;
+    self.frame_name = "";
+    self.frame_line = 0;
+    self.dbg_sub = 0;
+    self.dbg_loc = 0;
+
+    let key = "tess_test_" + index.to_string();
+    let dbg_suffix = self.cg_begin_debug("test " + item.description, key, item.span);
+    var header = "define void @" + key + "()" + dbg_suffix + " {\nentry:\n";
+    self.cg_begin_frame(item.description, item.span.line);
+    self.cg_compile_block(item.body);
+    if (!self.terminated) {
+        self.cg_default_return();
+    }
+    self.defines = self.defines + header + self.entry + self.body + "}\n\n";
+
+    self.body = saved_body;
+    self.entry = saved_entry;
+    self.terminated = saved_terminated;
+    self.locals = saved_locals;
+    self.depth = saved_depth;
+    self.loops = saved_loops;
+    self.fn_ret = saved_ret;
+    self.subst = saved_subst;
+    self.cur_self = saved_self;
+    self.frame_active = saved_frame_active;
+    self.frame_name = saved_frame_name;
+    self.frame_line = saved_frame_line;
+    self.dbg_sub = saved_dbg_sub;
+    self.dbg_loc = saved_dbg_loc;
+    return;
+}
+
+fn cg_emit_test_main(self: &var Self, count: Int) -> Unit {
+    var wrapper = "";
+    wrapper = wrapper + "define i32 @main(i32 %argc, ptr %argv) {\n";
+    wrapper = wrapper + "entry:\n";
+    wrapper = wrapper + "  call void @tess_set_args(i32 %argc, ptr %argv)\n";
+    wrapper = wrapper + self.cg_json_flag_line();
+    wrapper = wrapper + "  %test.index = call i64 @tess_test_index(i32 %argc, ptr %argv)\n";
+    var cases = "";
+    var i = 0;
+    while (i < count) {
+        if (i > 0) {
+            cases = cases + " ";
+        }
+        cases = cases + "i64 " + i.to_string() + ", label %test.case." + i.to_string();
+        i = i + 1;
+    }
+    wrapper = wrapper + "  switch i64 %test.index, label %test.default [ " + cases + " ]\n";
+    i = 0;
+    while (i < count) {
+        wrapper = wrapper + "test.case." + i.to_string() + ":\n";
+        wrapper = wrapper + "  call void @tess_test_" + i.to_string() + "()\n";
+        wrapper = wrapper + "  ret i32 0\n";
+        i = i + 1;
+    }
+    wrapper = wrapper + "test.default:\n";
+    wrapper = wrapper + "  ret i32 2\n";
+    wrapper = wrapper + "}\n";
+    self.defines = self.defines + wrapper;
+    return;
+}
+
 fn cg_emit_main(self: &var Self) -> Unit {
     var main_ret = Ty::TUnit;
     match (self.cg_find_fn_info("main")) {
@@ -1941,6 +2240,7 @@ fn cg_emit_main(self: &var Self) -> Unit {
         wrapper = wrapper + "define i32 @main(i32 %argc, ptr %argv) {\n";
         wrapper = wrapper + "entry:\n";
         wrapper = wrapper + "  call void @tess_set_args(i32 %argc, ptr %argv)\n";
+        wrapper = wrapper + self.cg_json_flag_line();
         wrapper = wrapper + "  call void @tess_fn_main()\n";
         wrapper = wrapper + "  call void @tess_exit(i32 0)\n";
         wrapper = wrapper + "  unreachable\n";
@@ -1990,6 +2290,7 @@ fn cg_emit_main(self: &var Self) -> Unit {
 }
 
 fn cg_generate(self: &var Self) -> String {
+    self.cg_init_debug();
     var i = 0;
     while (i < self.fn_decls.len()) {
         if (generics_of(self.fn_decls[i].generics).len() == 0) {
@@ -1997,7 +2298,16 @@ fn cg_generate(self: &var Self) -> String {
         }
         i = i + 1;
     }
-    self.cg_emit_main();
+    if (self.test_mode) {
+        i = 0;
+        while (i < self.tests.len()) {
+            self.cg_compile_test(self.tests[i], i);
+            i = i + 1;
+        }
+        self.cg_emit_test_main(self.tests.len());
+    } else {
+        self.cg_emit_main();
+    }
 
     var out = "";
     out = out + "; ModuleID = 'tess'\n";
@@ -2006,6 +2316,9 @@ fn cg_generate(self: &var Self) -> String {
     out = out + self.globals;
     out = out + "\n";
     out = out + self.defines;
+    if (self.debug) {
+        out = out + "\n" + self.meta;
+    }
     return out;
 }
 
@@ -2017,12 +2330,16 @@ struct CgOutput {
     var failed: Bool,
 }
 
-fn cg_compile_program(program: Program, sema: SemaOutput) -> CgOutput {
-    var cg = cg_new(program, sema);
+fn cg_compile_program_with(program: Program, sema: SemaOutput, options: CgOptions) -> CgOutput {
+    var cg = cg_new(program, sema, options);
     let ir = cg.cg_generate();
     return CgOutput {
         ir: ir,
         diagnostics: cg.diagnostics,
         failed: cg.failed,
     };
+}
+
+fn cg_compile_program(program: Program, sema: SemaOutput) -> CgOutput {
+    return cg_compile_program_with(program, sema, cg_options_default());
 }

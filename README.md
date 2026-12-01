@@ -42,3 +42,10 @@ compiler-tess/verify.sh
 - 覆盖 Int/Bool/String、函数、控制流、`struct` + `impl`、`enum`/`match`、`Option`/`Result`/`?`、动态数组（COW 值语义）、泛型单态化与最小标准库（`std::cli`/`std::fs`/`std::process`/`std::path`）。
 - 代码生成复用 M6 记录的表达式类型表（按 span 查询），并按调用点实参类型做泛型单态化。
 - 端到端语料位于 `compiler/tests/fixtures/run/m7/`，由 `compiler/tests/m7.rs` 覆盖；无 clang 时跳过。
+
+## M8：自举工具链
+
+- `compiler-tess/` 补齐参考实现 M3/M4 的工具链条目：`tess test`（TAP/JSON、子进程隔离）、`tess fmt`（token 级、`--check`）、`tess doc`（`///` → Markdown/HTML）、`tess dap`（代理 `lldb-dap` 并改写 `launch`）。
+- `check/test/fmt/doc` 支持目录递归；`build/run` 新增 `--debug`（DWARF 行表）与 `--json-errors`（含位置/帧栈的 JSON Lines panic）。
+- `runtime.c` 新增 `is_dir`、字节串切片/查找与进程管道原语（`tess_proc_*`/`tess_stdio_poll`），并同步注册到参考实现以支持自举源码构建。
+- 端到端验收位于 `compiler/tests/m8.rs`；无 clang 或 `lldb-dap` 时对应用例跳过。

@@ -6,6 +6,18 @@ struct Token {
     var col: Int,
     var end_line: Int,
     var end_col: Int,
+    var start: Int,
+    var end: Int,
+}
+
+/// A comment preserved for the source formatter (`tess fmt`).
+struct Comment {
+    var text: String,
+    var line: Int,
+    var end_line: Int,
+    var start: Int,
+    var end: Int,
+    var is_block: Bool,
 }
 
 /// A syntax-level diagnostic. Only `code` and the span take part in the

@@ -9,4 +9,4 @@ root="$(dirname "$here")"
 "$here/build.sh"
 
 cd "$root/compiler"
-cargo test --test m5 --test m6 --test m7
+cargo test --test m5 --test m6 --test m7 --test m8

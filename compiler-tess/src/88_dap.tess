@@ -1,0 +1,317 @@
+/// `tess dap` — Debug Adapter Protocol proxy.
+///
+/// Builds the program with DWARF metadata when a source file is supplied and
+/// proxies the Content-Length framed DAP stream to LLVM's `lldb-dap`. Launch
+/// requests are rewritten to point at the freshly built binary.
+
+struct DapFrame {
+    var status: String,
+    var body: String,
+    var rest: String,
+}
+
+struct DapDrain {
+    var rest: String,
+    var success: Bool,
+}
+
+fn dap_trim_cr(text: String) -> String {
+    if (text.ends_with("\r")) {
+        let chars = text.chars();
+        var out = "";
+        var i = 0;
+        while (i < chars.len() - 1) {
+            out = out + chars[i];
+            i = i + 1;
+        }
+        return out;
+    }
+    return text;
+}
+
+fn dap_parse_content_length(header: String) -> Int {
+    let lines = header.split("\n");
+    var i = 0;
+    while (i < lines.len()) {
+        let line = dap_trim_cr(lines[i]);
+        let lower = line.to_lower();
+        if (lower.starts_with("content-length")) {
+            let colon = string::byte_find(line, ":");
+            if (colon >= 0) {
+                let value = string::byte_slice(line, colon + 1, line.len()).trim();
+                match (value.parse_int()) {
+                    case some(number) => {
+                        return number;
+                    }
+                    case none => {}
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn dap_next_frame(buffer: String) -> DapFrame {
+    var header_end = string::byte_find(buffer, "\r\n\r\n");
+    var skip = 4;
+    if (header_end < 0) {
+        header_end = string::byte_find(buffer, "\n\n");
+        skip = 2;
+    }
+    if (header_end < 0) {
+        return DapFrame { status: "more", body: "", rest: buffer };
+    }
+    let header = string::byte_slice(buffer, 0, header_end);
+    let length = dap_parse_content_length(header);
+    if (length < 0) {
+        return DapFrame { status: "bad", body: "", rest: "" };
+    }
+    let body_start = header_end + skip;
+    let body_end = body_start + length;
+    if (buffer.len() < body_end) {
+        return DapFrame { status: "more", body: "", rest: buffer };
+    }
+    return DapFrame {
+        status: "ok",
+        body: string::byte_slice(buffer, body_start, body_end),
+        rest: string::byte_slice(buffer, body_end, buffer.len()),
+    };
+}
+
+fn dap_is_launch(body: String) -> Bool {
+    let command_at = string::byte_find(body, "\"command\"");
+    if (command_at < 0) {
+        return false;
+    }
+    let rest = string::byte_slice(body, command_at + 9, body.len());
+    let colon = string::byte_find(rest, ":");
+    if (colon < 0) {
+        return false;
+    }
+    let value = string::byte_slice(rest, colon + 1, rest.len()).trim();
+    return value.starts_with("\"launch\"");
+}
+
+fn dap_rewrite_launch(body: String, program: String, args: [String]) -> String {
+    if (!dap_is_launch(body)) {
+        return body;
+    }
+    let open = string::byte_find(body, "{");
+    if (open < 0) {
+        return body;
+    }
+    var injection = "";
+    if (string::byte_find(body, "\"program\"") < 0) {
+        injection = injection + "\"program\":" + json_quoted(program) + ",";
+    }
+    if (args.len() > 0 && string::byte_find(body, "\"args\"") < 0) {
+        injection = injection + "\"args\":[";
+        var i = 0;
+        while (i < args.len()) {
+            if (i > 0) {
+                injection = injection + ",";
+            }
+            injection = injection + json_quoted(args[i]);
+            i = i + 1;
+        }
+        injection = injection + "],";
+    }
+    if (injection == "") {
+        return body;
+    }
+    return string::byte_slice(body, 0, open + 1) + injection
+        + string::byte_slice(body, open + 1, body.len());
+}
+
+fn dap_write_frame(handle: Int, body: String) -> Bool {
+    let frame = "Content-Length: " + body.len().to_string() + "\r\n\r\n" + body;
+    return process::write(handle, frame) == 0;
+}
+
+fn dap_drain(buffer: String, has_program: Bool, program: String, args: [String], handle: Int) -> DapDrain {
+    var rest = buffer;
+    while (true) {
+        let frame = dap_next_frame(rest);
+        if (frame.status == "more") {
+            return DapDrain { rest: rest, success: true };
+        }
+        if (frame.status == "bad") {
+            return DapDrain { rest: "", success: false };
+        }
+        var body = frame.body;
+        if (has_program) {
+            body = dap_rewrite_launch(body, program, args);
+        }
+        if (!dap_write_frame(handle, body)) {
+            return DapDrain { rest: "", success: false };
+        }
+        rest = frame.rest;
+    }
+    return DapDrain { rest: rest, success: true };
+}
+
+fn dap_find_lldb() -> String {
+    let configured = tool_env("TESS_LLDB_DAP");
+    if (configured != "" && fs::exists(configured)) {
+        return configured;
+    }
+    var windows = false;
+    match (cli::env("OS")) {
+        case some(value) => {
+            if (value.contains("Windows")) {
+                windows = true;
+            }
+        }
+        case none => {}
+    }
+    var names: [String] = [];
+    if (windows) {
+        names.push("lldb-dap.exe");
+        names.push("lldb-dap");
+    } else {
+        names.push("lldb-dap");
+        names.push("lldb-dap.exe");
+    }
+    var prefixes: [String] = [];
+    let configured_prefix = tool_env("TESS_LLVM_PREFIX");
+    if (configured_prefix != "") {
+        prefixes.push(configured_prefix);
+    }
+    let llvm_prefix = tool_env("LLVM_SYS_231_PREFIX");
+    if (llvm_prefix != "") {
+        prefixes.push(llvm_prefix);
+    }
+    if (windows) {
+        prefixes.push("C:\\Program Files\\LLVM");
+    }
+    var p = 0;
+    while (p < prefixes.len()) {
+        var n = 0;
+        while (n < names.len()) {
+            let candidate = path::join(path::join(prefixes[p], "bin"), names[n]);
+            if (fs::exists(candidate)) {
+                return candidate;
+            }
+            n = n + 1;
+        }
+        p = p + 1;
+    }
+    let path_env = tool_env("PATH");
+    if (path_env != "") {
+        var separator = ":";
+        if (windows) {
+            separator = ";";
+        }
+        let dirs = path_env.split(separator);
+        var d = 0;
+        while (d < dirs.len()) {
+            var dir = dirs[d];
+            if (dir.starts_with("\"") && dir.ends_with("\"") && dir.len() >= 2) {
+                dir = string::byte_slice(dir, 1, dir.len() - 1);
+            }
+            if (dir != "") {
+                var n = 0;
+                while (n < names.len()) {
+                    let candidate = path::join(dir, names[n]);
+                    if (fs::exists(candidate)) {
+                        return candidate;
+                    }
+                    n = n + 1;
+                }
+            }
+            d = d + 1;
+        }
+    }
+    return "";
+}
+
+fn dap_program_path() -> String {
+    return with_exe(path::join(temp_dir(), "tess_dap_program"));
+}
+
+fn dap_build_debug(source: String, output: String) -> Bool {
+    let options = CgOptions {
+        debug: true,
+        json_errors: false,
+        source_file: source,
+        test_mode: false,
+    };
+    return build_file(source, output, false, false, false, false, options);
+}
+
+fn dap_proxy(lldb: String, has_program: Bool, program: String, program_args: [String]) -> Int {
+    var no_args: [String] = [];
+    let handle = process::spawn(lldb, no_args);
+    if (handle == 0) {
+        eprintln("tess: cannot start " + lldb);
+        return 2;
+    }
+    var buffer = "";
+    var stdin_open = true;
+    var out_eof = false;
+    var exited = false;
+    while (true) {
+        let mask = process::poll(handle, 100);
+        if ((mask & 2) != 0) {
+            let chunk = process::read(handle, 65536);
+            if (chunk.len() == 0) {
+                out_eof = true;
+            } else {
+                process::stdout_write(chunk);
+            }
+        }
+        if ((mask & 1) != 0 && stdin_open) {
+            let chunk = process::stdin_read(65536);
+            if (chunk.len() == 0) {
+                stdin_open = false;
+                process::close_stdin(handle);
+            } else {
+                buffer = buffer + chunk;
+                let drained = dap_drain(buffer, has_program, program, program_args, handle);
+                buffer = drained.rest;
+                if (!drained.success) {
+                    process::close_stdin(handle);
+                    stdin_open = false;
+                }
+            }
+        }
+        if ((mask & 4) != 0) {
+            exited = true;
+        }
+        if (exited && out_eof) {
+            break;
+        }
+        if (!stdin_open && exited && out_eof) {
+            break;
+        }
+    }
+    return process::wait(handle);
+}
+
+fn dap_run(source: String, has_source: Bool, program_args: [String]) -> Int {
+    let lldb = dap_find_lldb();
+    if (lldb == "") {
+        eprintln("tess: lldb-dap not found; install LLVM or set TESS_LLDB_DAP");
+        return 2;
+    }
+    var program = "";
+    if (has_source) {
+        program = dap_program_path();
+        if (!dap_build_debug(source, program)) {
+            return 1;
+        }
+    }
+    let code = dap_proxy(lldb, has_source, program, program_args);
+    if (has_source) {
+        match (fs::remove(program)) {
+            case ok(_) => {}
+            case err(_) => {}
+        }
+        match (fs::remove(program + ".ll")) {
+            case ok(_) => {}
+            case err(_) => {}
+        }
+    }
+    return code;
+}

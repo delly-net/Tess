@@ -1,0 +1,623 @@
+/// Canonical source formatter (`tess fmt`).
+///
+/// Token driven like `compiler/src/fmt.rs`: whitespace is rewritten around the
+/// merged token/comment stream while every token's source text is copied
+/// byte-for-byte, so formatting never changes semantics. The output is
+/// deterministic and idempotent.
+
+struct FmtItem {
+    var start: Int,
+    var is_comment: Bool,
+    var index: Int,
+}
+
+struct FmtGenerics {
+    var open: [Bool],
+    var close: [Bool],
+}
+
+struct FmtResult {
+    var success: Bool,
+    var text: String,
+    var diagnostics: [Diagnostic],
+}
+
+struct Fmt {
+    var chars: [String],
+    var toks: [Token],
+    var comments: [Comment],
+    var items: [FmtItem],
+    var generic_open: [Bool],
+    var generic_close: [Bool],
+    var out: [String],
+    var indent: Int,
+    var line_start: Bool,
+    var delims: [String],
+    var generic_depth: Int,
+    var pending: String,
+    var prev_kind: String,
+    var prev_unary: Bool,
+    var prev_generic_open: Bool,
+    var prev_end_line: Int,
+    var prev_is_open_brace: Bool,
+    var has_prev: Bool,
+    var after_inline_comment: Bool,
+    var collapse_next: Bool,
+}
+
+fn fmt_kind_at(toks: [Token], index: Int) -> String {
+    if (index < 0 || index >= toks.len()) {
+        return "";
+    }
+    return toks[index].kind;
+}
+
+fn fmt_tight_before(kind: String) -> Bool {
+    return kind == "," || kind == ";" || kind == ")" || kind == "]" || kind == "}"
+        || kind == "." || kind == ".." || kind == "::" || kind == "?" || kind == ":";
+}
+
+fn fmt_continuation(kind: String) -> Bool {
+    return kind == "else" || kind == ";" || kind == "," || kind == ")"
+        || kind == "]" || kind == "." || kind == ".." || kind == "?"
+        || kind == "::" || kind == "+" || kind == "-" || kind == "*"
+        || kind == "/" || kind == "%" || kind == "==" || kind == "!="
+        || kind == "<" || kind == "<=" || kind == ">" || kind == ">="
+        || kind == "&&" || kind == "||" || kind == "&" || kind == "|"
+        || kind == "^" || kind == "<<" || kind == ">>" || kind == "="
+        || kind == "+=" || kind == "-=" || kind == "*=" || kind == "/="
+        || kind == "%=" || kind == "->" || kind == "=>" || kind == "as"
+        || kind == "as!";
+}
+
+fn fmt_unary_predecessor(kind: String) -> Bool {
+    return kind == "(" || kind == "[" || kind == "{" || kind == ","
+        || kind == ";" || kind == ":" || kind == "return" || kind == "case"
+        || kind == "in" || kind == "let" || kind == "var" || kind == "else"
+        || kind == "if" || kind == "while" || kind == "for" || kind == "match"
+        || kind == "where" || kind == "=>" || kind == "->" || kind == "="
+        || kind == "+=" || kind == "-=" || kind == "*=" || kind == "/="
+        || kind == "%=" || kind == "+" || kind == "-" || kind == "*"
+        || kind == "/" || kind == "%" || kind == "==" || kind == "!="
+        || kind == "<" || kind == "<=" || kind == ">" || kind == ">="
+        || kind == "&&" || kind == "||" || kind == "&" || kind == "|"
+        || kind == "^" || kind == "<<" || kind == ">>" || kind == "!"
+        || kind == "~" || kind == "as" || kind == "as!";
+}
+
+fn fmt_compute_unary(cur: String, prev: String) -> Bool {
+    if (cur == "!" || cur == "~") {
+        return true;
+    }
+    if (cur == "-" || cur == "&") {
+        if (prev == "") {
+            return true;
+        }
+        return fmt_unary_predecessor(prev);
+    }
+    return false;
+}
+
+fn fmt_follower_ok(kind: String) -> Bool {
+    if (kind == "") {
+        return true;
+    }
+    return kind == ")" || kind == "]" || kind == "}" || kind == ","
+        || kind == ";" || kind == "=" || kind == "{" || kind == "->"
+        || kind == "where" || kind == "?" || kind == ">" || kind == ">>"
+        || kind == "+" || kind == ":" || kind == "::" || kind == "("
+        || kind == "as" || kind == "&";
+}
+
+fn fmt_match_generic(toks: [Token], start: Int) -> Int {
+    var depth = 1;
+    var brackets = 0;
+    var i = start + 1;
+    while (i < toks.len()) {
+        let kind = toks[i].kind;
+        if (kind == "<") {
+            depth = depth + 1;
+        } else if (kind == ">") {
+            depth = depth - 1;
+            if (depth == 0) {
+                if (fmt_follower_ok(fmt_kind_at(toks, i + 1))) {
+                    return i;
+                }
+                return -1;
+            }
+            if (depth < 0) {
+                return -1;
+            }
+        } else if (kind == ">>") {
+            depth = depth - 2;
+            if (depth <= 0) {
+                if (fmt_follower_ok(fmt_kind_at(toks, i + 1))) {
+                    return i;
+                }
+                return -1;
+            }
+        } else if (kind == "[") {
+            brackets = brackets + 1;
+        } else if (kind == "]") {
+            if (brackets == 0) {
+                return -1;
+            }
+            brackets = brackets - 1;
+        } else if (kind == "ident" || kind == "int" || kind == ","
+            || kind == "::" || kind == ":" || kind == "?" || kind == "&"
+            || kind == "+" || kind == "self" || kind == "fn" || kind == "->"
+            || kind == "(" || kind == ")") {
+        } else if (kind == ";" && brackets > 0) {
+        } else {
+            return -1;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn fmt_compute_generics(toks: [Token]) -> FmtGenerics {
+    var open: [Bool] = [];
+    var close: [Bool] = [];
+    var i = 0;
+    while (i < toks.len()) {
+        open.push(false);
+        close.push(false);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < toks.len()) {
+        if (toks[i].kind == "<") {
+            let prev = fmt_kind_at(toks, i - 1);
+            if (prev == "ident" || prev == "self") {
+                let end = fmt_match_generic(toks, i);
+                if (end >= 0) {
+                    open.set(i, true);
+                    close.set(end, true);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return FmtGenerics { open: open, close: close };
+}
+
+impl Fmt {
+    fn last_out(self: &Self) -> String {
+        if (self.out.len() == 0) {
+            return "";
+        }
+        return self.out[self.out.len() - 1];
+    }
+
+    fn start_line(self: &var Self) -> Unit {
+        if (self.line_start) {
+            var i = 0;
+            while (i < self.indent) {
+                self.out.push(" ");
+                self.out.push(" ");
+                self.out.push(" ");
+                self.out.push(" ");
+                i = i + 1;
+            }
+            self.line_start = false;
+        }
+        return;
+    }
+
+    fn push_text(self: &var Self, text: String) -> Unit {
+        self.start_line();
+        let chars = text.chars();
+        var i = 0;
+        while (i < chars.len()) {
+            self.out.push(chars[i]);
+            i = i + 1;
+        }
+        return;
+    }
+
+    fn space(self: &var Self) -> Unit {
+        if (!self.line_start) {
+            let last = self.last_out();
+            if (last != " " && last != "\n") {
+                self.out.push(" ");
+            }
+        }
+        return;
+    }
+
+    fn newline(self: &var Self) -> Unit {
+        while (self.out.len() > 0 && self.last_out() == " ") {
+            self.out.pop();
+        }
+        if (self.out.len() > 0 && self.last_out() != "\n") {
+            self.out.push("\n");
+        }
+        self.line_start = true;
+        return;
+    }
+
+    fn ends_with_newline(self: &Self) -> Bool {
+        return self.out.len() > 0 && self.last_out() == "\n";
+    }
+
+    fn ends_with_two_newlines(self: &Self) -> Bool {
+        if (self.out.len() < 2) {
+            return false;
+        }
+        return self.out[self.out.len() - 1] == "\n"
+            && self.out[self.out.len() - 2] == "\n";
+    }
+
+    fn blank_line(self: &var Self) -> Unit {
+        self.newline();
+        if (self.out.len() > 0 && !self.ends_with_two_newlines()) {
+            self.out.push("\n");
+        }
+        self.line_start = true;
+        return;
+    }
+
+    fn delim_last(self: &Self) -> String {
+        if (self.delims.len() == 0) {
+            return "";
+        }
+        return self.delims[self.delims.len() - 1];
+    }
+
+    fn maybe_blank(self: &var Self, start: Int) -> Unit {
+        let delim = self.delim_last();
+        if (self.has_prev && start > self.prev_end_line + 1
+            && self.generic_depth == 0
+            && (delim == "" || delim == "brace")
+            && !self.prev_is_open_brace) {
+            self.blank_line();
+        }
+        return;
+    }
+
+    fn token_text(self: &Self, index: Int) -> String {
+        let tok = self.toks[index];
+        var text = "";
+        var i = tok.start;
+        while (i < tok.end && i < self.chars.len()) {
+            text = text + self.chars[i];
+            i = i + 1;
+        }
+        return text;
+    }
+
+    fn item_token_kind(self: &Self, item: Int) -> String {
+        if (item < 0 || item >= self.items.len()) {
+            return "";
+        }
+        let value = self.items[item];
+        if (value.is_comment) {
+            return "";
+        }
+        return self.toks[value.index].kind;
+    }
+
+    fn is_empty_block(self: &Self, index: Int) -> Bool {
+        return self.item_token_kind(index + 1) == "}";
+    }
+
+    fn next_item_same_line(self: &Self, index: Int, end_line: Int) -> Bool {
+        if (index + 1 >= self.items.len()) {
+            return false;
+        }
+        let next = self.items[index + 1];
+        if (next.is_comment) {
+            return self.comments[next.index].line == end_line;
+        }
+        return self.toks[next.index].line == end_line;
+    }
+
+    fn needs_space(self: &Self, cur: String, gen_open: Bool, gen_close: Bool) -> Bool {
+        if (gen_open || gen_close || self.prev_generic_open) {
+            return false;
+        }
+        if (fmt_tight_before(cur)) {
+            return false;
+        }
+        let prev = self.prev_kind;
+        if (prev == "") {
+            return false;
+        }
+        if (prev == "(" || prev == "[" || prev == "." || prev == ".." || prev == "::") {
+            return false;
+        }
+        if (self.prev_unary) {
+            return false;
+        }
+        if (cur == "(") {
+            if (prev == "ident" || prev == ")" || prev == "]" || prev == "?"
+                || prev == ">" || prev == "fn" || prev == "some" || prev == "ok"
+                || prev == "err" || prev == "self") {
+                return false;
+            }
+            return true;
+        }
+        if (cur == "[") {
+            if (prev == "ident" || prev == ")" || prev == "]" || prev == "?"
+                || prev == ">") {
+                return false;
+            }
+            return true;
+        }
+        return true;
+    }
+
+    fn emit_token(self: &var Self, item: Int, ti: Int) -> Unit {
+        let tok = self.toks[ti];
+        let cur = tok.kind;
+        let gen_open = self.generic_open[ti];
+        let gen_close = self.generic_close[ti];
+        let collapsing = self.collapse_next && cur == "}";
+
+        if (cur == "}") {
+            self.delims.pop();
+            if (!collapsing && self.indent > 0) {
+                self.indent = self.indent - 1;
+            }
+        }
+
+        var should_break = false;
+        if (self.pending != "none") {
+            if (self.pending == "brace_close" && fmt_continuation(cur)) {
+                should_break = false;
+            } else {
+                should_break = true;
+            }
+        }
+        if (cur == "}" && !collapsing) {
+            should_break = true;
+        }
+        if (collapsing) {
+            should_break = false;
+        }
+
+        if (should_break && !self.line_start) {
+            self.newline();
+        }
+
+        if (self.line_start && cur != "}" && self.pending != "brace_open") {
+            self.maybe_blank(tok.line);
+        }
+
+        if (!self.line_start) {
+            if (self.after_inline_comment) {
+                self.after_inline_comment = false;
+                if (!fmt_tight_before(cur)) {
+                    self.space();
+                }
+            } else if (self.needs_space(cur, gen_open, gen_close)) {
+                self.space();
+            }
+        }
+
+        let text = self.token_text(ti);
+        self.push_text(text);
+
+        if (gen_open) {
+            self.generic_depth = self.generic_depth + 1;
+        }
+        if (gen_close) {
+            var closing = 1;
+            if (cur == ">>") {
+                closing = 2;
+            }
+            if (self.generic_depth >= closing) {
+                self.generic_depth = self.generic_depth - closing;
+            } else {
+                self.generic_depth = 0;
+            }
+        }
+
+        self.prev_unary = fmt_compute_unary(cur, self.prev_kind);
+
+        if (cur == "(") {
+            self.delims.push("paren");
+            self.pending = "none";
+        } else if (cur == "[") {
+            self.delims.push("bracket");
+            self.pending = "none";
+        } else if (cur == "{") {
+            self.delims.push("brace");
+            if (self.is_empty_block(item)) {
+                self.collapse_next = true;
+                self.pending = "none";
+            } else {
+                self.indent = self.indent + 1;
+                self.pending = "brace_open";
+            }
+        } else if (cur == ")" || cur == "]") {
+            self.delims.pop();
+            self.pending = "none";
+        } else if (cur == "}") {
+            self.collapse_next = false;
+            self.pending = "brace_close";
+        } else if (cur == ";") {
+            let delim = self.delim_last();
+            if (self.generic_depth == 0 && (delim == "" || delim == "brace")) {
+                self.pending = "semi";
+            } else {
+                self.pending = "none";
+            }
+        } else if (cur == ",") {
+            let delim = self.delim_last();
+            if (self.generic_depth == 0 && delim == "brace") {
+                self.pending = "comma";
+            } else {
+                self.pending = "none";
+            }
+        } else {
+            self.pending = "none";
+        }
+
+        self.prev_kind = cur;
+        self.prev_generic_open = gen_open;
+        self.prev_is_open_brace = cur == "{";
+        self.prev_end_line = tok.end_line;
+        self.has_prev = true;
+        return;
+    }
+
+    fn own_line_comment(self: &var Self, comment: Comment) -> Unit {
+        if (!self.line_start) {
+            self.newline();
+        }
+        self.maybe_blank(comment.line);
+        self.push_text(comment.text);
+        self.newline();
+        self.pending = "comment_after";
+        return;
+    }
+
+    fn emit_comment(self: &var Self, item: Int, ci: Int) -> Unit {
+        let comment = self.comments[ci];
+        let same_line = self.has_prev && comment.line == self.prev_end_line;
+        if (comment.is_block) {
+            let next_same_line = self.next_item_same_line(item, comment.end_line);
+            if (same_line && !self.line_start && self.pending != "none") {
+                self.space();
+                self.push_text(comment.text);
+                self.pending = "comment_after";
+            } else if (same_line && !self.line_start && next_same_line
+                && self.pending == "none") {
+                self.space();
+                self.push_text(comment.text);
+                self.after_inline_comment = true;
+            } else {
+                self.own_line_comment(comment);
+            }
+        } else if (same_line && !self.line_start) {
+            self.space();
+            self.push_text(comment.text);
+            self.newline();
+            self.pending = "comment_after";
+        } else {
+            self.own_line_comment(comment);
+        }
+        self.prev_is_open_brace = false;
+        self.prev_end_line = comment.end_line;
+        self.has_prev = true;
+        return;
+    }
+
+    fn run(self: &var Self) -> String {
+        var i = 0;
+        while (i < self.items.len()) {
+            let item = self.items[i];
+            if (item.is_comment) {
+                self.emit_comment(i, item.index);
+            } else {
+                self.emit_token(i, item.index);
+            }
+            i = i + 1;
+        }
+        while (self.out.len() > 0) {
+            let last = self.last_out();
+            if (last != " " && last != "\n") {
+                break;
+            }
+            self.out.pop();
+        }
+        if (self.out.len() > 0) {
+            self.out.push("\n");
+        }
+        var text = "";
+        i = 0;
+        while (i < self.out.len()) {
+            text = text + self.out[i];
+            i = i + 1;
+        }
+        return text;
+    }
+}
+
+fn fmt_new(lexer: Lexer) -> Fmt {
+    var toks: [Token] = [];
+    var i = 0;
+    while (i < lexer.tokens.len()) {
+        if (lexer.tokens[i].kind != "eof") {
+            toks.push(lexer.tokens[i]);
+        }
+        i = i + 1;
+    }
+    let generics = fmt_compute_generics(toks);
+    var items: [FmtItem] = [];
+    i = 0;
+    while (i < toks.len()) {
+        items.push(FmtItem { start: toks[i].start, is_comment: false, index: i });
+        i = i + 1;
+    }
+    i = 0;
+    while (i < lexer.comments.len()) {
+        items.push(FmtItem {
+            start: lexer.comments[i].start,
+            is_comment: true,
+            index: i,
+        });
+        i = i + 1;
+    }
+    var a = 1;
+    while (a < items.len()) {
+        let key = items[a];
+        var b = a;
+        while (b > 0 && items[b - 1].start > key.start) {
+            items.set(b, items[b - 1]);
+            b = b - 1;
+        }
+        items.set(b, key);
+        a = a + 1;
+    }
+    var out: [String] = [];
+    var delims: [String] = [];
+    return Fmt {
+        chars: lexer.chars,
+        toks: toks,
+        comments: lexer.comments,
+        items: items,
+        generic_open: generics.open,
+        generic_close: generics.close,
+        out: out,
+        indent: 0,
+        line_start: true,
+        delims: delims,
+        generic_depth: 0,
+        pending: "none",
+        prev_kind: "",
+        prev_unary: false,
+        prev_generic_open: false,
+        prev_end_line: 0,
+        prev_is_open_brace: false,
+        has_prev: false,
+        after_inline_comment: false,
+        collapse_next: false,
+    };
+}
+
+fn format_source(source: String) -> FmtResult {
+    var lexer = Lexer::new(source);
+    lexer.run();
+    if (lexer.diagnostics.len() > 0) {
+        return FmtResult {
+            success: false,
+            text: "",
+            diagnostics: sort_diagnostics(lexer.diagnostics),
+        };
+    }
+    var parser = Parser::new(lexer.tokens, lexer.diagnostics);
+    parser.parse_program();
+    if (parser.diagnostics.len() > 0) {
+        return FmtResult {
+            success: false,
+            text: "",
+            diagnostics: sort_diagnostics(parser.diagnostics),
+        };
+    }
+    var formatter = fmt_new(lexer);
+    let text = formatter.run();
+    return FmtResult { success: true, text: text, diagnostics: [] };
+}

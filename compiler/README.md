@@ -38,6 +38,7 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
   - **`tess fmt`**：token 级规范格式化（保留注释与空行、幂等），`--check` 仅检查；词法/语法有错时拒绝改写。
   - **`tess doc`**：读取 `///` 文档注释生成 Markdown/HTML API 文档。
   - **标准库补全（CLI 子集）**：`std::cli::env`、`std::io::{read_line,stdin,stdout,stderr,write,flush}`、`std::fs::{remove,list_dir}`、`std::process::run + Output`、`String::{split,parse_int}`、`[T]::{slice,contains,sort}`、`std::path::{join,basename,dirname,extension}`。
+  - **自举工具链原语**：为 `compiler-tess` 的目录递归与 DAP 代理补充 `std::fs::is_dir`、`std::string::{byte_slice,byte_find}`、`std::process::{spawn,poll,read,write,wait,close_stdin,stdin_read,stdout_write}`，对应 `runtime.c` 的字节级字符串操作与进程管道原语。
 - 零第三方依赖的约束在 M2 被放宽：引入 `inkwell 0.11` / `llvm-sys 231`（LLVM 23.1）。
 
 ## 环境要求

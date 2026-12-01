@@ -214,12 +214,19 @@ fn bootstrap_builds_without_external_runtime() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(target.exists(), "expected executable at {}", target.display());
+    assert!(
+        target.exists(),
+        "expected executable at {}",
+        target.display()
+    );
 
     let run = Command::new(&target)
         .output()
         .expect("run binary built with embedded runtime");
-    assert!(run.status.success(), "binary built with embedded runtime failed");
+    assert!(
+        run.status.success(),
+        "binary built with embedded runtime failed"
+    );
     assert_eq!(
         normalize(&String::from_utf8_lossy(&run.stdout)),
         "Hello, Tess!"

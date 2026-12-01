@@ -29,7 +29,9 @@ struct Lexer {
     var line: Int,
     var column: Int,
     var tokens: [Token],
+    var comments: [Comment],
     var diagnostics: [Diagnostic],
+    var cur_start: Int,
 }
 
 impl Lexer {
@@ -40,7 +42,9 @@ impl Lexer {
             line: 1,
             column: 1,
             tokens: [],
+            comments: [],
             diagnostics: [],
+            cur_start: 0,
         };
     }
 
@@ -100,6 +104,8 @@ impl Lexer {
             col: sc,
             end_line: self.line,
             end_col: self.column,
+            start: self.cur_start,
+            end: self.index,
         };
         self.tokens.push(token);
         return;
@@ -121,6 +127,7 @@ impl Lexer {
     fn run(self: &var Self) -> Unit {
         while (true) {
             self.skip_trivia();
+            self.cur_start = self.index;
             let sl = self.line;
             let sc = self.column;
             let ch = self.peek();
@@ -152,13 +159,37 @@ impl Lexer {
                 continue;
             }
             if (ch == "/" && self.peek_at(1) == "/") {
+                let start = self.index;
+                let line = self.line;
                 while (self.peek() != "" && self.peek() != "\n") {
                     self.bump();
                 }
+                let text = self.slice_range(start, self.index);
+                self.comments.push(Comment {
+                    text: text,
+                    line: line,
+                    end_line: line,
+                    start: start,
+                    end: self.index,
+                    is_block: false,
+                });
                 continue;
             }
             if (ch == "/" && self.peek_at(1) == "*") {
+                let start = self.index;
+                let line = self.line;
                 self.skip_block_comment();
+                if (self.index > start) {
+                    let text = self.slice_range(start, self.index);
+                    self.comments.push(Comment {
+                        text: text,
+                        line: line,
+                        end_line: self.line,
+                        start: start,
+                        end: self.index,
+                        is_block: true,
+                    });
+                }
                 continue;
             }
             return;

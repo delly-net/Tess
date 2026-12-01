@@ -42,11 +42,14 @@ cat \
     "$here/src/40_parser.tess" \
     "$here/src/45_ast_parser.tess" \
     "$here/src/50_json.tess" \
+    "$here/src/55_fmt.tess" \
+    "$here/src/58_doc.tess" \
     "$here/src/60_ty.tess" \
     "$here/src/70_sema.tess" \
     "$here/src/80_codegen.tess" \
     "$here/src/82_codegen_expr.tess" \
     "$here/src/85_runtime_src.tess" \
+    "$here/src/88_dap.tess" \
     "$here/src/90_main.tess" \
     > "$here/build/tessc_tess.tess"
 

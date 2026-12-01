@@ -1115,6 +1115,7 @@ fn cg_panic(self: &var Self, args: [Expr], span: Span) -> CgVal {
         return cg_unit();
     }
     let value = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+    self.cg_emit_set_loc(span);
     self.cg_emit("call void @tess_panic(ptr " + value.repr + ")");
     self.cg_emit("unreachable");
     self.terminated = true;
@@ -1136,6 +1137,7 @@ fn cg_assert(self: &var Self, args: [Expr], span: Span) -> CgVal {
     if (args.len() == 2) {
         message = self.cg_coerce(self.cg_expr(args[1]), Ty::TString, args[1].span).repr;
     }
+    self.cg_emit_set_loc(span);
     self.cg_emit("call void @tess_panic(ptr " + message + ")");
     self.cg_emit("unreachable");
     self.terminated = true;
@@ -1636,6 +1638,14 @@ fn cg_std_call(self: &var Self, full: String, args: [Expr], span: Span) -> CgVal
         self.cg_emit(raw + " = call i32 @tess_fs_exists(ptr " + data + ", i64 " + len + ")");
         return cg_val(Ty::TBool, self.cg_bool_of_i32(raw));
     }
+    if (full == "std::fs::is_dir") {
+        let path = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+        let data = self.cg_string_data(path);
+        let len = self.cg_string_len_value(path);
+        let raw = self.cg_reg("fs.is_dir");
+        self.cg_emit(raw + " = call i32 @tess_fs_is_dir(ptr " + data + ", i64 " + len + ")");
+        return cg_val(Ty::TBool, self.cg_bool_of_i32(raw));
+    }
     if (full == "std::fs::remove") {
         let result_ty = self.cg_ty_of_span(span);
         let path = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
@@ -1656,6 +1666,90 @@ fn cg_std_call(self: &var Self, full: String, args: [Expr], span: Span) -> CgVal
     }
     if (full == "std::process::run") {
         return self.cg_process_run(args, span);
+    }
+    if (full == "std::process::spawn") {
+        let program = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+        let program_data = self.cg_string_data(program);
+        let program_len = self.cg_string_len_value(program);
+        let arg_ty = self.cg_ty_of(args[1]);
+        let arg_value = self.cg_coerce(self.cg_expr(args[1]), arg_ty, args[1].span);
+        let tmp = self.cg_reg("proc.spawn");
+        self.cg_emit(tmp + " = call i64 @tess_proc_spawn(ptr " + program_data
+            + ", i64 " + program_len + ", ptr " + arg_value.repr + ")");
+        return cg_val(Ty::TInt("Int64"), tmp);
+    }
+    if (full == "std::process::poll") {
+        let handle = self.cg_coerce(self.cg_expr(args[0]), Ty::TInt("Int64"), args[0].span);
+        let timeout = self.cg_coerce(self.cg_expr(args[1]), Ty::TInt("Int64"), args[1].span);
+        let timeout32 = self.cg_reg("proc.poll.timeout");
+        self.cg_emit(timeout32 + " = trunc i64 " + timeout.repr + " to i32");
+        let tmp = self.cg_reg("proc.poll");
+        self.cg_emit(tmp + " = call i32 @tess_stdio_poll(i64 " + handle.repr
+            + ", i32 " + timeout32 + ")");
+        let wide = self.cg_reg("proc.poll.wide");
+        self.cg_emit(wide + " = sext i32 " + tmp + " to i64");
+        return cg_val(Ty::TInt("Int64"), wide);
+    }
+    if (full == "std::process::read") {
+        let handle = self.cg_coerce(self.cg_expr(args[0]), Ty::TInt("Int64"), args[0].span);
+        let max_bytes = self.cg_coerce(self.cg_expr(args[1]), Ty::TInt("Int64"), args[1].span);
+        let tmp = self.cg_reg("proc.read");
+        self.cg_emit(tmp + " = call ptr @tess_proc_read_chunk(i64 " + handle.repr
+            + ", i64 " + max_bytes.repr + ", ptr null)");
+        return cg_val(Ty::TString, tmp);
+    }
+    if (full == "std::process::write") {
+        let handle = self.cg_coerce(self.cg_expr(args[0]), Ty::TInt("Int64"), args[0].span);
+        let data = self.cg_coerce(self.cg_expr(args[1]), Ty::TString, args[1].span);
+        let tmp = self.cg_reg("proc.write");
+        self.cg_emit(tmp + " = call i32 @tess_proc_write_str(i64 " + handle.repr
+            + ", ptr " + data.repr + ")");
+        let wide = self.cg_reg("proc.write.wide");
+        self.cg_emit(wide + " = sext i32 " + tmp + " to i64");
+        return cg_val(Ty::TInt("Int64"), wide);
+    }
+    if (full == "std::process::wait") {
+        let handle = self.cg_coerce(self.cg_expr(args[0]), Ty::TInt("Int64"), args[0].span);
+        let tmp = self.cg_reg("proc.wait");
+        self.cg_emit(tmp + " = call i64 @tess_proc_wait(i64 " + handle.repr + ")");
+        return cg_val(Ty::TInt("Int64"), tmp);
+    }
+    if (full == "std::process::close_stdin") {
+        let handle = self.cg_coerce(self.cg_expr(args[0]), Ty::TInt("Int64"), args[0].span);
+        self.cg_emit("call void @tess_proc_close_stdin(i64 " + handle.repr + ")");
+        return cg_unit();
+    }
+    if (full == "std::process::stdin_read") {
+        let max_bytes = self.cg_coerce(self.cg_expr(args[0]), Ty::TInt("Int64"), args[0].span);
+        let tmp = self.cg_reg("proc.stdin");
+        self.cg_emit(tmp + " = call ptr @tess_stdin_read_chunk(i64 " + max_bytes.repr
+            + ", ptr null)");
+        return cg_val(Ty::TString, tmp);
+    }
+    if (full == "std::process::stdout_write") {
+        let data = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+        let tmp = self.cg_reg("proc.stdout");
+        self.cg_emit(tmp + " = call i32 @tess_stdout_write_str(ptr " + data.repr + ")");
+        let wide = self.cg_reg("proc.stdout.wide");
+        self.cg_emit(wide + " = sext i32 " + tmp + " to i64");
+        return cg_val(Ty::TInt("Int64"), wide);
+    }
+    if (full == "std::string::byte_slice") {
+        let text = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+        let start = self.cg_coerce(self.cg_expr(args[1]), Ty::TInt("Int64"), args[1].span);
+        let end = self.cg_coerce(self.cg_expr(args[2]), Ty::TInt("Int64"), args[2].span);
+        let tmp = self.cg_reg("str.slice");
+        self.cg_emit(tmp + " = call ptr @tess_str_byte_slice(ptr " + text.repr
+            + ", i64 " + start.repr + ", i64 " + end.repr + ")");
+        return cg_val(Ty::TString, tmp);
+    }
+    if (full == "std::string::byte_find") {
+        let text = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
+        let needle = self.cg_coerce(self.cg_expr(args[1]), Ty::TString, args[1].span);
+        let tmp = self.cg_reg("str.find");
+        self.cg_emit(tmp + " = call i64 @tess_str_byte_find(ptr " + text.repr
+            + ", ptr " + needle.repr + ")");
+        return cg_val(Ty::TInt("Int64"), tmp);
     }
     if (full == "std::path::join") {
         let a = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);

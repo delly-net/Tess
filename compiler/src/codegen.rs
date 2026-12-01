@@ -985,6 +985,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
 
         // M4: standard library primitives (§8 CLI subset).
         self.declare_runtime_fn("tess_cli_env", Some(ptr), &[ptr]);
+        self.declare_runtime_fn("tess_fs_is_dir", Some(i32_ty), &[ptr, i64_ty]);
         self.declare_runtime_fn("tess_fs_remove", Some(i32_ty), &[ptr, i64_ty]);
         self.declare_runtime_fn("tess_fs_list_dir", Some(ptr), &[ptr, i64_ty]);
         self.declare_runtime_fn("tess_io_read_line", Some(ptr), &[ptr]);
@@ -992,6 +993,16 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         self.declare_runtime_fn("tess_io_write", Some(i32_ty), &[i64_ty, ptr]);
         self.declare_runtime_fn("tess_io_flush", Some(i32_ty), &[i64_ty]);
         self.declare_runtime_fn("tess_process_run", Some(ptr), &[ptr, i64_ty, ptr]);
+        self.declare_runtime_fn("tess_proc_spawn", Some(i64_ty), &[ptr, i64_ty, ptr]);
+        self.declare_runtime_fn("tess_proc_read_chunk", Some(ptr), &[i64_ty, i64_ty, ptr]);
+        self.declare_runtime_fn("tess_proc_write_str", Some(i32_ty), &[i64_ty, ptr]);
+        self.declare_runtime_fn("tess_proc_close_stdin", None, &[i64_ty]);
+        self.declare_runtime_fn("tess_proc_wait", Some(i64_ty), &[i64_ty]);
+        self.declare_runtime_fn("tess_stdio_poll", Some(i32_ty), &[i64_ty, i32_ty]);
+        self.declare_runtime_fn("tess_stdin_read_chunk", Some(ptr), &[i64_ty, ptr]);
+        self.declare_runtime_fn("tess_stdout_write_str", Some(i32_ty), &[ptr]);
+        self.declare_runtime_fn("tess_str_byte_slice", Some(ptr), &[ptr, i64_ty, i64_ty]);
+        self.declare_runtime_fn("tess_str_byte_find", Some(i64_ty), &[ptr, ptr]);
         self.declare_runtime_fn("tess_path_join", Some(ptr), &[ptr, ptr]);
         self.declare_runtime_fn("tess_path_basename", Some(ptr), &[ptr]);
         self.declare_runtime_fn("tess_path_dirname", Some(ptr), &[ptr]);
@@ -4498,6 +4509,24 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     .expect("exists bool");
                 Ok(CValue::boolean(nonzero))
             }
+            "std::fs::is_dir" => {
+                let path = self.compile_expr(&args[0], Some(&Ty::String))?;
+                let (data, len) = self.string_data_len(&path);
+                let is_dir = self
+                    .call_runtime_value("tess_fs_is_dir", &[data.into(), len.into()])
+                    .expect("fs is_dir");
+                self.release_temp(path);
+                let nonzero = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::NE,
+                        is_dir.into_int_value(),
+                        self.context.i32_type().const_zero(),
+                        "is_dir",
+                    )
+                    .expect("is_dir bool");
+                Ok(CValue::boolean(nonzero))
+            }
             "std::cli::env" => {
                 let name = self.compile_expr(&args[0], Some(&Ty::String))?;
                 let name = self.coerce(name, &Ty::String, args[0].span)?;
@@ -4563,6 +4592,167 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             }
             "std::fs::list_dir" => self.compile_fs_list_dir(args, span),
             "std::process::run" => self.compile_process_run(args, span),
+            "std::process::spawn" => {
+                let program = self.compile_expr(&args[0], Some(&Ty::String))?;
+                let program = self.coerce(program, &Ty::String, args[0].span)?;
+                let (data, len) = self.string_data_len(&program);
+                let array_ty = Ty::Array(Box::new(Ty::String));
+                let argv = self.compile_expr(&args[1], Some(&array_ty))?;
+                let argv = self.coerce(argv, &array_ty, args[1].span)?;
+                let value = self
+                    .call_runtime_value("tess_proc_spawn", &[data.into(), len.into(), argv.basic()])
+                    .expect("proc spawn")
+                    .into_int_value();
+                self.release_temp(program);
+                self.release_temp(argv);
+                Ok(CValue::int(IntTy::I64, value))
+            }
+            "std::process::poll" => {
+                let handle_ty = Ty::Int(IntTy::I64);
+                let handle = self.compile_expr(&args[0], Some(&handle_ty))?;
+                let handle = self.coerce(handle, &handle_ty, args[0].span)?;
+                let timeout_value = self.compile_expr(&args[1], Some(&handle_ty))?;
+                let timeout_value = self.coerce(timeout_value, &handle_ty, args[1].span)?;
+                let i32_ty = self.context.i32_type();
+                let timeout = self
+                    .builder
+                    .build_int_truncate(
+                        timeout_value.basic().into_int_value(),
+                        i32_ty,
+                        "poll.timeout",
+                    )
+                    .expect("poll timeout");
+                let value = self
+                    .call_runtime_value("tess_stdio_poll", &[handle.basic(), timeout.into()])
+                    .expect("stdio poll")
+                    .into_int_value();
+                let wide = self
+                    .builder
+                    .build_int_s_extend(value, self.context.i64_type(), "poll.wide")
+                    .expect("poll wide");
+                self.release_temp(handle);
+                self.release_temp(timeout_value);
+                Ok(CValue::int(IntTy::I64, wide))
+            }
+            "std::process::read" => {
+                let handle_ty = Ty::Int(IntTy::I64);
+                let handle = self.compile_expr(&args[0], Some(&handle_ty))?;
+                let handle = self.coerce(handle, &handle_ty, args[0].span)?;
+                let max = self.compile_expr(&args[1], Some(&handle_ty))?;
+                let max = self.coerce(max, &handle_ty, args[1].span)?;
+                let result = self
+                    .call_runtime_value(
+                        "tess_proc_read_chunk",
+                        &[
+                            handle.basic(),
+                            max.basic(),
+                            self.ptr_type().const_null().into(),
+                        ],
+                    )
+                    .expect("proc read")
+                    .into_pointer_value();
+                self.release_temp(handle);
+                self.release_temp(max);
+                Ok(CValue::string(result, true))
+            }
+            "std::process::write" => {
+                let handle_ty = Ty::Int(IntTy::I64);
+                let handle = self.compile_expr(&args[0], Some(&handle_ty))?;
+                let handle = self.coerce(handle, &handle_ty, args[0].span)?;
+                let data = self.compile_expr(&args[1], Some(&Ty::String))?;
+                let data = self.coerce(data, &Ty::String, args[1].span)?;
+                let code = self
+                    .call_runtime_value("tess_proc_write_str", &[handle.basic(), data.basic()])
+                    .expect("proc write")
+                    .into_int_value();
+                let wide = self
+                    .builder
+                    .build_int_s_extend(code, self.context.i64_type(), "proc.write.wide")
+                    .expect("proc write wide");
+                self.release_temp(handle);
+                self.release_temp(data);
+                Ok(CValue::int(IntTy::I64, wide))
+            }
+            "std::process::wait" => {
+                let handle_ty = Ty::Int(IntTy::I64);
+                let handle = self.compile_expr(&args[0], Some(&handle_ty))?;
+                let handle = self.coerce(handle, &handle_ty, args[0].span)?;
+                let code = self
+                    .call_runtime_value("tess_proc_wait", &[handle.basic()])
+                    .expect("proc wait")
+                    .into_int_value();
+                self.release_temp(handle);
+                Ok(CValue::int(IntTy::I64, code))
+            }
+            "std::process::close_stdin" => {
+                let handle_ty = Ty::Int(IntTy::I64);
+                let handle = self.compile_expr(&args[0], Some(&handle_ty))?;
+                let handle = self.coerce(handle, &handle_ty, args[0].span)?;
+                self.call_runtime_void("tess_proc_close_stdin", &[handle.basic()]);
+                self.release_temp(handle);
+                Ok(CValue::unit())
+            }
+            "std::process::stdin_read" => {
+                let handle_ty = Ty::Int(IntTy::I64);
+                let max = self.compile_expr(&args[0], Some(&handle_ty))?;
+                let max = self.coerce(max, &handle_ty, args[0].span)?;
+                let result = self
+                    .call_runtime_value(
+                        "tess_stdin_read_chunk",
+                        &[max.basic(), self.ptr_type().const_null().into()],
+                    )
+                    .expect("stdin read")
+                    .into_pointer_value();
+                self.release_temp(max);
+                Ok(CValue::string(result, true))
+            }
+            "std::process::stdout_write" => {
+                let data = self.compile_expr(&args[0], Some(&Ty::String))?;
+                let data = self.coerce(data, &Ty::String, args[0].span)?;
+                let code = self
+                    .call_runtime_value("tess_stdout_write_str", &[data.basic()])
+                    .expect("stdout write")
+                    .into_int_value();
+                let wide = self
+                    .builder
+                    .build_int_s_extend(code, self.context.i64_type(), "stdout.write.wide")
+                    .expect("stdout write wide");
+                self.release_temp(data);
+                Ok(CValue::int(IntTy::I64, wide))
+            }
+            "std::string::byte_slice" => {
+                let text = self.compile_expr(&args[0], Some(&Ty::String))?;
+                let text = self.coerce(text, &Ty::String, args[0].span)?;
+                let index_ty = Ty::Int(IntTy::I64);
+                let start = self.compile_expr(&args[1], Some(&index_ty))?;
+                let start = self.coerce(start, &index_ty, args[1].span)?;
+                let end = self.compile_expr(&args[2], Some(&index_ty))?;
+                let end = self.coerce(end, &index_ty, args[2].span)?;
+                let result = self
+                    .call_runtime_value(
+                        "tess_str_byte_slice",
+                        &[text.basic(), start.basic(), end.basic()],
+                    )
+                    .expect("byte slice")
+                    .into_pointer_value();
+                self.release_temp(text);
+                self.release_temp(start);
+                self.release_temp(end);
+                Ok(CValue::string(result, true))
+            }
+            "std::string::byte_find" => {
+                let text = self.compile_expr(&args[0], Some(&Ty::String))?;
+                let text = self.coerce(text, &Ty::String, args[0].span)?;
+                let needle = self.compile_expr(&args[1], Some(&Ty::String))?;
+                let needle = self.coerce(needle, &Ty::String, args[1].span)?;
+                let result = self
+                    .call_runtime_value("tess_str_byte_find", &[text.basic(), needle.basic()])
+                    .expect("byte find")
+                    .into_int_value();
+                self.release_temp(text);
+                self.release_temp(needle);
+                Ok(CValue::int(IntTy::I64, result))
+            }
             "std::path::join" => {
                 let a = self.compile_expr(&args[0], Some(&Ty::String))?;
                 let a = self.coerce(a, &Ty::String, args[0].span)?;

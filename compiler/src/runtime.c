@@ -16,9 +16,16 @@
 #include <time.h>
 
 #ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
 #include <process.h>
+#include <windows.h>
 #define TESS_GETPID _getpid
 #else
+#include <errno.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #define TESS_GETPID getpid
@@ -702,6 +709,22 @@ int32_t tess_fs_exists(const char *path_data, int64_t path_len) {
     }
     fclose(file);
     return 1;
+}
+
+int32_t tess_fs_is_dir(const char *path_data, int64_t path_len) {
+    char *path = tess_dup_path(path_data, path_len);
+    if (path == NULL) {
+        return 0;
+    }
+#ifdef _WIN32
+    DWORD attrs = GetFileAttributesA(path);
+    int result = (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) ? 1 : 0;
+#else
+    struct stat info;
+    int result = (stat(path, &info) == 0 && S_ISDIR(info.st_mode)) ? 1 : 0;
+#endif
+    free(path);
+    return result;
 }
 
 void tess_report_error(TessStr *message) {
@@ -1410,4 +1433,502 @@ void tess_array_sort(TessArray *array, int64_t elem_size, int32_t kind) {
         }
         memcpy(data + (j + 1) * elem_size, temp, (size_t)elem_size);
     }
+}
+
+/* ------------------------------------------------------------------------- */
+/* M4/M7 toolchain: byte-oriented string helpers and process pipes for `tess  */
+/* dap`. DAP frames are byte framed (Content-Length), so slicing must be      */
+/* byte based rather than Unicode-scalar based.                              */
+/* ------------------------------------------------------------------------- */
+
+TessStr *tess_str_byte_slice(TessStr *text, int64_t start, int64_t end) {
+    int64_t len = text == NULL ? 0 : text->len;
+    if (start < 0) {
+        start = 0;
+    }
+    if (end > len) {
+        end = len;
+    }
+    if (end < start) {
+        end = start;
+    }
+    return tess_str_new(text == NULL ? NULL : text->data + start, end - start);
+}
+
+int64_t tess_str_byte_find(TessStr *text, TessStr *needle) {
+    if (text == NULL || needle == NULL || needle->len <= 0 || needle->len > text->len) {
+        return -1;
+    }
+    int64_t limit = text->len - needle->len;
+    for (int64_t i = 0; i <= limit; i++) {
+        if (memcmp(text->data + i, needle->data, (size_t)needle->len) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+typedef struct TessProc {
+#ifdef _WIN32
+    HANDLE process;
+    HANDLE in_write;
+    HANDLE out_read;
+#else
+    pid_t pid;
+    int in_fd;
+    int out_fd;
+    int exited;
+    int status;
+#endif
+} TessProc;
+
+#ifdef _WIN32
+static char *tess_dup_n(const char *data, int64_t len) {
+    char *out = (char *)malloc((size_t)len + 1);
+    if (out == NULL) {
+        return NULL;
+    }
+    if (len > 0) {
+        memcpy(out, data, (size_t)len);
+    }
+    out[len] = '\0';
+    return out;
+}
+#endif
+
+static void tess_binary_stdio(void) {
+#ifdef _WIN32
+    static int done = 0;
+    if (!done) {
+        _setmode(_fileno(stdin), _O_BINARY);
+        _setmode(_fileno(stdout), _O_BINARY);
+        done = 1;
+    }
+#endif
+}
+
+int64_t tess_proc_spawn(const char *program_data, int64_t program_len, TessArray *args) {
+#ifdef _WIN32
+    if (program_data == NULL || program_len <= 0) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "missing program");
+        return 0;
+    }
+    tess_binary_stdio();
+    size_t cap = 4096;
+    size_t used = 0;
+    char *command = (char *)malloc(cap);
+    if (command == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "out of memory");
+        return 0;
+    }
+    command[0] = '\0';
+    if (!tess_append_text(command, cap, &used, program_data, program_len, '"')) {
+        free(command);
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "command too long");
+        return 0;
+    }
+    if (args != NULL && args->data != NULL) {
+        TessStr **items = (TessStr **)args->data;
+        for (int64_t i = 0; i < args->len; i++) {
+            TessStr *arg = items[i];
+            if (arg == NULL) {
+                continue;
+            }
+            if (!tess_append_text(command, cap, &used, arg->data, arg->len, '"')) {
+                free(command);
+                snprintf(tess_error_buffer, sizeof(tess_error_buffer), "command too long");
+                return 0;
+            }
+        }
+    }
+    command[used] = '\0';
+
+    SECURITY_ATTRIBUTES attrs;
+    memset(&attrs, 0, sizeof(attrs));
+    attrs.nLength = sizeof(attrs);
+    attrs.bInheritHandle = TRUE;
+    HANDLE in_read = NULL, in_write = NULL, out_read = NULL, out_write = NULL;
+    if (!CreatePipe(&in_read, &in_write, &attrs, 0)) {
+        free(command);
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "cannot create stdin pipe");
+        return 0;
+    }
+    if (!CreatePipe(&out_read, &out_write, &attrs, 0)) {
+        CloseHandle(in_read);
+        CloseHandle(in_write);
+        free(command);
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "cannot create stdout pipe");
+        return 0;
+    }
+    SetHandleInformation(in_write, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA startup;
+    memset(&startup, 0, sizeof(startup));
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = in_read;
+    startup.hStdOutput = out_write;
+    startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION info;
+    memset(&info, 0, sizeof(info));
+    if (!CreateProcessA(NULL, command, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &info)) {
+        CloseHandle(in_read);
+        CloseHandle(in_write);
+        CloseHandle(out_read);
+        CloseHandle(out_write);
+        free(command);
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "cannot start process");
+        return 0;
+    }
+    CloseHandle(info.hThread);
+    CloseHandle(in_read);
+    CloseHandle(out_write);
+    free(command);
+    TessProc *proc = (TessProc *)malloc(sizeof(TessProc));
+    if (proc == NULL) {
+        TerminateProcess(info.hProcess, 1);
+        CloseHandle(info.hProcess);
+        CloseHandle(in_write);
+        CloseHandle(out_read);
+        return 0;
+    }
+    proc->process = info.hProcess;
+    proc->in_write = in_write;
+    proc->out_read = out_read;
+    return (int64_t)(intptr_t)proc;
+#else
+    if (program_data == NULL || program_len <= 0) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "missing program");
+        return 0;
+    }
+    int in_pipe[2];
+    int out_pipe[2];
+    if (pipe(in_pipe) != 0) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "cannot create stdin pipe");
+        return 0;
+    }
+    if (pipe(out_pipe) != 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "cannot create stdout pipe");
+        return 0;
+    }
+    char *program = tess_dup_n(program_data, program_len);
+    if (program == NULL) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        return 0;
+    }
+    int64_t arg_count = args == NULL ? 0 : args->len;
+    char **argv = (char **)calloc((size_t)arg_count + 2, sizeof(char *));
+    if (argv == NULL) {
+        free(program);
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        return 0;
+    }
+    argv[0] = program;
+    for (int64_t i = 0; i < arg_count; i++) {
+        TessStr *arg = ((TessStr **)args->data)[i];
+        argv[i + 1] = tess_dup_n(arg == NULL ? "" : arg->data, arg == NULL ? 0 : arg->len);
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(in_pipe[0], 0);
+        dup2(out_pipe[1], 1);
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        execvp(program, argv);
+        _exit(127);
+    }
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    free(program);
+    for (int64_t i = 0; i < arg_count; i++) {
+        free(argv[i + 1]);
+    }
+    free(argv);
+    if (pid < 0) {
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "cannot start process");
+        return 0;
+    }
+    TessProc *proc = (TessProc *)malloc(sizeof(TessProc));
+    if (proc == NULL) {
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        return 0;
+    }
+    proc->pid = pid;
+    proc->in_fd = in_pipe[1];
+    proc->out_fd = out_pipe[0];
+    proc->exited = 0;
+    proc->status = 0;
+    return (int64_t)(intptr_t)proc;
+#endif
+}
+
+TessStr *tess_proc_read_chunk(int64_t handle, int64_t max, int64_t *out_len) {
+    TessProc *proc = (TessProc *)(intptr_t)handle;
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if (proc == NULL) {
+        return tess_str_new(NULL, 0);
+    }
+    if (max <= 0 || max > 65536) {
+        max = 65536;
+    }
+    char *buffer = (char *)malloc((size_t)max);
+    if (buffer == NULL) {
+        return tess_str_new(NULL, 0);
+    }
+    int64_t got = 0;
+#ifdef _WIN32
+    DWORD read_bytes = 0;
+    if (ReadFile(proc->out_read, buffer, (DWORD)max, &read_bytes, NULL)) {
+        got = (int64_t)read_bytes;
+    }
+#else
+    ssize_t read_bytes;
+    do {
+        read_bytes = read(proc->out_fd, buffer, (size_t)max);
+    } while (read_bytes < 0 && errno == EINTR);
+    if (read_bytes > 0) {
+        got = (int64_t)read_bytes;
+    }
+#endif
+    TessStr *result = tess_str_new(buffer, got);
+    free(buffer);
+    if (out_len != NULL) {
+        *out_len = got;
+    }
+    return result;
+}
+
+int32_t tess_proc_write_str(int64_t handle, TessStr *data) {
+    TessProc *proc = (TessProc *)(intptr_t)handle;
+    if (proc == NULL || data == NULL || data->len <= 0) {
+        return 0;
+    }
+    int64_t written = 0;
+#ifdef _WIN32
+    while (written < data->len) {
+        DWORD chunk = 0;
+        if (!WriteFile(proc->in_write, data->data + written,
+                       (DWORD)(data->len - written), &chunk, NULL)) {
+            return -1;
+        }
+        if (chunk == 0) {
+            return -1;
+        }
+        written += (int64_t)chunk;
+    }
+#else
+    while (written < data->len) {
+        ssize_t chunk = write(proc->in_fd, data->data + written,
+                              (size_t)(data->len - written));
+        if (chunk < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        written += (int64_t)chunk;
+    }
+#endif
+    return 0;
+}
+
+void tess_proc_close_stdin(int64_t handle) {
+    TessProc *proc = (TessProc *)(intptr_t)handle;
+    if (proc == NULL) {
+        return;
+    }
+#ifdef _WIN32
+    if (proc->in_write != NULL) {
+        CloseHandle(proc->in_write);
+        proc->in_write = NULL;
+    }
+#else
+    if (proc->in_fd >= 0) {
+        close(proc->in_fd);
+        proc->in_fd = -1;
+    }
+#endif
+}
+
+int32_t tess_stdio_poll(int64_t handle, int32_t timeout_ms) {
+    TessProc *proc = (TessProc *)(intptr_t)handle;
+    if (proc == NULL) {
+        return 0;
+    }
+    tess_binary_stdio();
+    int mask = 0;
+#ifdef _WIN32
+    HANDLE stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD timeout = timeout_ms < 0 ? 0 : (DWORD)timeout_ms;
+    DWORD result = WaitForSingleObject(proc->process, timeout);
+    if (result == WAIT_OBJECT_0) {
+        mask |= 4;
+    }
+    /* Anonymous pipe handles are not waitable objects; poll the pipe. */
+    DWORD available = 0;
+    if (PeekNamedPipe(proc->out_read, NULL, 0, NULL, &available, NULL)) {
+        if (available > 0) {
+            mask |= 2;
+        }
+    } else {
+        mask |= 2;
+    }
+    DWORD stdin_type = GetFileType(stdin_handle);
+    if (stdin_type == FILE_TYPE_DISK || stdin_type == FILE_TYPE_CHAR) {
+        if (stdin_type == FILE_TYPE_DISK
+            || WaitForSingleObject(stdin_handle, 0) == WAIT_OBJECT_0) {
+            mask |= 1;
+        }
+    } else if (stdin_type == FILE_TYPE_PIPE) {
+        DWORD available = 0;
+        if (PeekNamedPipe(stdin_handle, NULL, 0, NULL, &available, NULL)) {
+            if (available > 0) {
+                mask |= 1;
+            }
+        } else {
+            /* Broken pipe: report readable so the next read yields EOF. */
+            mask |= 1;
+        }
+    }
+#else
+    fd_set readfds;
+    FD_ZERO(&readfds);
+    FD_SET(0, &readfds);
+    FD_SET(proc->out_fd, &readfds);
+    int max_fd = proc->out_fd > 0 ? proc->out_fd : 0;
+    struct timeval timeout;
+    timeout.tv_sec = timeout_ms / 1000;
+    timeout.tv_usec = (timeout_ms % 1000) * 1000;
+    int ready = select(max_fd + 1, &readfds, NULL, NULL,
+                       timeout_ms < 0 ? NULL : &timeout);
+    if (ready > 0) {
+        if (FD_ISSET(0, &readfds)) {
+            mask |= 1;
+        }
+        if (FD_ISSET(proc->out_fd, &readfds)) {
+            mask |= 2;
+        }
+    }
+    if (!proc->exited) {
+        int status = 0;
+        pid_t waited = waitpid(proc->pid, &status, WNOHANG);
+        if (waited == proc->pid) {
+            proc->exited = 1;
+            proc->status = status;
+        }
+    }
+    if (proc->exited) {
+        mask |= 4;
+    }
+#endif
+    return mask;
+}
+
+TessStr *tess_stdin_read_chunk(int64_t max, int64_t *out_len) {
+    tess_binary_stdio();
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if (max <= 0 || max > 65536) {
+        max = 65536;
+    }
+    char *buffer = (char *)malloc((size_t)max);
+    if (buffer == NULL) {
+        return tess_str_new(NULL, 0);
+    }
+    int64_t got = 0;
+#ifdef _WIN32
+    DWORD read_bytes = 0;
+    HANDLE stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
+    if (ReadFile(stdin_handle, buffer, (DWORD)max, &read_bytes, NULL)) {
+        got = (int64_t)read_bytes;
+    } else {
+        DWORD mode = 0;
+        if (GetConsoleMode(stdin_handle, &mode) && ReadConsoleA(stdin_handle, buffer,
+                (DWORD)max, &read_bytes, NULL)) {
+            got = (int64_t)read_bytes;
+        }
+    }
+#else
+    ssize_t read_bytes;
+    do {
+        read_bytes = read(0, buffer, (size_t)max);
+    } while (read_bytes < 0 && errno == EINTR);
+    if (read_bytes > 0) {
+        got = (int64_t)read_bytes;
+    }
+#endif
+    TessStr *result = tess_str_new(buffer, got);
+    free(buffer);
+    if (out_len != NULL) {
+        *out_len = got;
+    }
+    return result;
+}
+
+int32_t tess_stdout_write_str(TessStr *data) {
+    tess_binary_stdio();
+    if (data == NULL || data->len <= 0) {
+        return 0;
+    }
+    if (fwrite(data->data, 1, (size_t)data->len, stdout) != (size_t)data->len) {
+        return -1;
+    }
+    fflush(stdout);
+    return 0;
+}
+
+int64_t tess_proc_wait(int64_t handle) {
+    TessProc *proc = (TessProc *)(intptr_t)handle;
+    if (proc == NULL) {
+        return 1;
+    }
+    int64_t code = 1;
+#ifdef _WIN32
+    WaitForSingleObject(proc->process, INFINITE);
+    DWORD status = 1;
+    GetExitCodeProcess(proc->process, &status);
+    code = (int64_t)status;
+    if (proc->in_write != NULL) {
+        CloseHandle(proc->in_write);
+    }
+    if (proc->out_read != NULL) {
+        CloseHandle(proc->out_read);
+    }
+    CloseHandle(proc->process);
+#else
+    int status = 0;
+    if (proc->exited) {
+        status = proc->status;
+    } else {
+        waitpid(proc->pid, &status, 0);
+    }
+    if (WIFEXITED(status)) {
+        code = WEXITSTATUS(status);
+    }
+    if (proc->in_fd >= 0) {
+        close(proc->in_fd);
+    }
+    if (proc->out_fd >= 0) {
+        close(proc->out_fd);
+    }
+#endif
+    free(proc);
+    return code;
 }

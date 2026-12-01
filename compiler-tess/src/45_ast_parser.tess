@@ -107,6 +107,8 @@ impl AstParser {
                 col: token.col,
                 end_line: token.line,
                 end_col: token.col,
+                start: token.start,
+                end: token.start + 1,
             };
             let second = Token {
                 kind: ">",
@@ -115,6 +117,8 @@ impl AstParser {
                 col: token.col,
                 end_line: token.end_line,
                 end_col: token.end_col,
+                start: token.start + 1,
+                end: token.end,
             };
             self.tokens.set(self.pos, first);
             self.insert_token(self.pos + 1, second);

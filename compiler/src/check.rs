@@ -586,6 +586,10 @@ impl Checker {
             simple_fn(vec![string.clone()], bool_ty.clone()),
         );
         fs.insert(
+            "is_dir".to_string(),
+            simple_fn(vec![string.clone()], bool_ty.clone()),
+        );
+        fs.insert(
             "remove".to_string(),
             simple_fn(vec![string.clone()], result_unit.clone()),
         );
@@ -622,9 +626,41 @@ impl Checker {
         process.insert(
             "run".to_string(),
             simple_fn(
-                vec![string.clone(), string_array],
+                vec![string.clone(), string_array.clone()],
                 Ty::Result(Box::new(output), Box::new(error.clone())),
             ),
+        );
+        process.insert(
+            "spawn".to_string(),
+            simple_fn(vec![string.clone(), string_array.clone()], int.clone()),
+        );
+        process.insert(
+            "poll".to_string(),
+            simple_fn(vec![int.clone(), int.clone()], int.clone()),
+        );
+        process.insert(
+            "read".to_string(),
+            simple_fn(vec![int.clone(), int.clone()], string.clone()),
+        );
+        process.insert(
+            "write".to_string(),
+            simple_fn(vec![int.clone(), string.clone()], int.clone()),
+        );
+        process.insert(
+            "wait".to_string(),
+            simple_fn(vec![int.clone()], int.clone()),
+        );
+        process.insert(
+            "close_stdin".to_string(),
+            simple_fn(vec![int.clone()], unit.clone()),
+        );
+        process.insert(
+            "stdin_read".to_string(),
+            simple_fn(vec![int.clone()], string.clone()),
+        );
+        process.insert(
+            "stdout_write".to_string(),
+            simple_fn(vec![string.clone()], int.clone()),
         );
         self.modules.insert("std::process".to_string(), process);
 
@@ -647,8 +683,19 @@ impl Checker {
         );
         self.modules.insert("std::path".to_string(), path);
 
-        self.modules
-            .insert("std::string".to_string(), HashMap::new());
+        let mut string_mod = HashMap::new();
+        string_mod.insert(
+            "byte_slice".to_string(),
+            simple_fn(
+                vec![string.clone(), int.clone(), int.clone()],
+                string.clone(),
+            ),
+        );
+        string_mod.insert(
+            "byte_find".to_string(),
+            simple_fn(vec![string.clone(), string.clone()], int.clone()),
+        );
+        self.modules.insert("std::string".to_string(), string_mod);
         self.modules.insert("std::vec".to_string(), HashMap::new());
         self.modules.insert("std::map".to_string(), HashMap::new());
     }
