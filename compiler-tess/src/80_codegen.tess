@@ -1593,6 +1593,32 @@ fn cg_runtime_decls(self: &Self) -> String {
     out = out + "declare i32 @tess_array_contains_ptr(ptr, ptr)\n";
     out = out + "declare void @tess_array_sort(ptr, i64, i32)\n";
     out = out + "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n";
+    // P0-2 checked arithmetic: `{ iN, i1 } @llvm.<s|u>add|sub|mul.with.overflow.iN(iN, iN)`.
+    // All widths are declared up front; unused declarations are harmless.
+    out = out + "declare { i8, i1 } @llvm.sadd.with.overflow.i8(i8, i8)\n";
+    out = out + "declare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)\n";
+    out = out + "declare { i8, i1 } @llvm.ssub.with.overflow.i8(i8, i8)\n";
+    out = out + "declare { i8, i1 } @llvm.usub.with.overflow.i8(i8, i8)\n";
+    out = out + "declare { i8, i1 } @llvm.smul.with.overflow.i8(i8, i8)\n";
+    out = out + "declare { i8, i1 } @llvm.umul.with.overflow.i8(i8, i8)\n";
+    out = out + "declare { i16, i1 } @llvm.sadd.with.overflow.i16(i16, i16)\n";
+    out = out + "declare { i16, i1 } @llvm.uadd.with.overflow.i16(i16, i16)\n";
+    out = out + "declare { i16, i1 } @llvm.ssub.with.overflow.i16(i16, i16)\n";
+    out = out + "declare { i16, i1 } @llvm.usub.with.overflow.i16(i16, i16)\n";
+    out = out + "declare { i16, i1 } @llvm.smul.with.overflow.i16(i16, i16)\n";
+    out = out + "declare { i16, i1 } @llvm.umul.with.overflow.i16(i16, i16)\n";
+    out = out + "declare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)\n";
+    out = out + "declare { i32, i1 } @llvm.uadd.with.overflow.i32(i32, i32)\n";
+    out = out + "declare { i32, i1 } @llvm.ssub.with.overflow.i32(i32, i32)\n";
+    out = out + "declare { i32, i1 } @llvm.usub.with.overflow.i32(i32, i32)\n";
+    out = out + "declare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)\n";
+    out = out + "declare { i32, i1 } @llvm.umul.with.overflow.i32(i32, i32)\n";
+    out = out + "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\n";
+    out = out + "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)\n";
+    out = out + "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\n";
+    out = out + "declare { i64, i1 } @llvm.usub.with.overflow.i64(i64, i64)\n";
+    out = out + "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n";
+    out = out + "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\n";
     return out;
 }
 

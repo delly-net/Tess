@@ -59,7 +59,7 @@ compiler-tess/
 
 前置：Rust 参考实现已构建（`compiler/target/debug/tessc.exe`），本机有 clang 与 `compiler/src/runtime.c`；Windows 下还需 LLVM 自带的 `llvm-rc.exe`（可用 `TESS_LLVM_RC` 指定）用于嵌入图标与版本信息。
 
-`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.1.0.0`）。
+`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.2.1.0`）。
 
 ```bash
 # 仓库根目录

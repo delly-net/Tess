@@ -181,8 +181,9 @@ fn cg_index_access(self: &var Self, target: Expr, index_expr: Expr) -> CgVal {
         return cg_val(Ty::TErr, "null");
     }
     let object = self.cg_expr(target);
-    let data = self.cg_array_data(object.repr);
     let index_value = self.cg_coerce(self.cg_expr(index_expr), Ty::TInt("Int64"), index_expr.span);
+    self.cg_check_bounds(object.repr, index_value.repr, index_expr.span);
+    let data = self.cg_array_data(object.repr);
     let ptr = self.cg_reg("index.ptr");
     self.cg_emit(ptr + " = getelementptr " + cg_llvm_ty(elem_ty) + ", ptr " + data
         + ", i64 " + index_value.repr);
@@ -334,6 +335,201 @@ fn cg_binary(self: &var Self, left: Expr, op: String, right: Expr, span: Span) -
     return self.cg_binary_values(left_value, right_value, op, span);
 }
 
+fn cg_int_min_text(self: &Self, name: String) -> String {
+    if (name == "Int8") {
+        return "-128";
+    }
+    if (name == "Int16") {
+        return "-32768";
+    }
+    if (name == "Int32") {
+        return "-2147483648";
+    }
+    return "-9223372036854775808";
+}
+
+fn cg_int_max_text(self: &Self, name: String) -> String {
+    if (name == "Int8") {
+        return "127";
+    }
+    if (name == "Int16") {
+        return "32767";
+    }
+    if (name == "Int32") {
+        return "2147483647";
+    }
+    return "9223372036854775807";
+}
+
+fn cg_uint_max_text(self: &Self, bits: Int) -> String {
+    if (bits == 8) {
+        return "255";
+    }
+    if (bits == 16) {
+        return "65535";
+    }
+    if (bits == 32) {
+        return "4294967295";
+    }
+    return "18446744073709551615";
+}
+
+/// Emit `llvm.<s|u><op>.with.overflow.iN`, branch on the overflow bit and panic.
+fn cg_checked_arith(
+    self: &var Self,
+    left: CgVal,
+    right: CgVal,
+    name: String,
+    op: String,
+    span: Span,
+) -> CgVal {
+    let ty_text = cg_int_llvm(name);
+    let bits = cg_int_bits(name);
+    let prefix = cg_pick_str(cg_int_signed(name), "s", "u");
+    let intrinsic = "@llvm." + prefix + op + ".with.overflow.i" + bits.to_string();
+    let aggregate_ty = "{ " + ty_text + ", i1 }";
+    let call = self.cg_reg("checked");
+    self.cg_emit(call + " = call " + aggregate_ty + " " + intrinsic + "(" + ty_text + " "
+        + left.repr + ", " + ty_text + " " + right.repr + ")");
+    let value = self.cg_reg("arith");
+    self.cg_emit(value + " = extractvalue " + aggregate_ty + " " + call + ", 0");
+    let overflow = self.cg_reg("arith.ovf");
+    self.cg_emit(overflow + " = extractvalue " + aggregate_ty + " " + call + ", 1");
+    let ok_label = self.cg_new_label("arith.ok");
+    let panic_label = self.cg_new_label("arith.overflow");
+    self.cg_cbr(overflow, panic_label, ok_label);
+    self.cg_emit_label(panic_label);
+    self.cg_emit_set_loc(span);
+    self.cg_emit("call void @tess_panic_overflow()");
+    self.cg_emit("unreachable");
+    self.terminated = true;
+    self.cg_emit_label(ok_label);
+    return cg_val(left.ty, value);
+}
+
+/// Check the divisor for zero and (for signed types) `MIN / -1`, then divide.
+fn cg_checked_div(
+    self: &var Self,
+    left: CgVal,
+    right: CgVal,
+    name: String,
+    op: String,
+    span: Span,
+) -> CgVal {
+    let ty_text = cg_int_llvm(name);
+    let signed = cg_int_signed(name);
+
+    let is_zero = self.cg_reg("div.iszero");
+    self.cg_emit(is_zero + " = icmp eq " + ty_text + " " + right.repr + ", 0");
+    let safe_label = self.cg_new_label("div.ok");
+    let zero_label = self.cg_new_label("div.zero");
+    self.cg_cbr(is_zero, zero_label, safe_label);
+    self.cg_emit_label(zero_label);
+    self.cg_emit_set_loc(span);
+    self.cg_emit("call void @tess_panic_div_zero()");
+    self.cg_emit("unreachable");
+    self.terminated = true;
+    self.cg_emit_label(safe_label);
+
+    if (signed) {
+        let at_min = self.cg_reg("div.atmin");
+        self.cg_emit(at_min + " = icmp eq " + ty_text + " " + left.repr + ", "
+            + self.cg_int_min_text(name));
+        let at_minus_one = self.cg_reg("div.atminus1");
+        self.cg_emit(at_minus_one + " = icmp eq " + ty_text + " " + right.repr + ", -1");
+        let overflow = self.cg_reg("div.ovf");
+        self.cg_emit(overflow + " = and i1 " + at_min + ", " + at_minus_one);
+        let div_ok = self.cg_new_label("div.safe");
+        let overflow_label = self.cg_new_label("div.overflow");
+        self.cg_cbr(overflow, overflow_label, div_ok);
+        self.cg_emit_label(overflow_label);
+        self.cg_emit_set_loc(span);
+        self.cg_emit("call void @tess_panic_overflow()");
+        self.cg_emit("unreachable");
+        self.terminated = true;
+        self.cg_emit_label(div_ok);
+    }
+
+    var instruction = "udiv";
+    if (op == "/" && signed) {
+        instruction = "sdiv";
+    } else if (op == "/") {
+        instruction = "udiv";
+    } else if (signed) {
+        instruction = "srem";
+    } else {
+        instruction = "urem";
+    }
+    let tmp = self.cg_reg("div");
+    self.cg_emit(tmp + " = " + instruction + " " + ty_text + " " + left.repr
+        + ", " + right.repr);
+    return cg_val(left.ty, tmp);
+}
+
+/// Branch to `tess_panic_bounds(index, len)` unless `0 <= index < len`.
+fn cg_check_bounds(self: &var Self, object: String, index: String, span: Span) -> Unit {
+    let len = self.cg_array_len(object);
+    let below = self.cg_reg("idx.neg");
+    self.cg_emit(below + " = icmp slt i64 " + index + ", 0");
+    let above = self.cg_reg("idx.over");
+    self.cg_emit(above + " = icmp sge i64 " + index + ", " + len);
+    let bad = self.cg_reg("idx.bad");
+    self.cg_emit(bad + " = or i1 " + below + ", " + above);
+    let ok_label = self.cg_new_label("idx.ok");
+    let panic_label = self.cg_new_label("idx.panic");
+    self.cg_cbr(bad, panic_label, ok_label);
+    self.cg_emit_label(panic_label);
+    self.cg_emit_set_loc(span);
+    self.cg_emit("call void @tess_panic_bounds(i64 " + index + ", i64 " + len + ")");
+    self.cg_emit("unreachable");
+    self.terminated = true;
+    self.cg_emit_label(ok_label);
+    return;
+}
+
+/// Reject narrowing casts whose source value falls outside the target range.
+fn cg_check_cast_range(
+    self: &var Self,
+    value: CgVal,
+    from: String,
+    to: String,
+    span: Span,
+) -> Unit {
+    let source_ty = cg_int_llvm(from);
+    let signed = cg_int_signed(from);
+    var min = "0";
+    if (cg_int_signed(from) && cg_int_signed(to)) {
+        min = self.cg_int_min_text(to);
+    }
+    var max = "";
+    if (cg_int_signed(to)) {
+        max = self.cg_int_max_text(to);
+    } else {
+        max = self.cg_uint_max_text(cg_int_bits(to));
+    }
+
+    let below = self.cg_reg("cast.below");
+    let below_pred = cg_pick_str(signed, "slt", "ult");
+    self.cg_emit(below + " = icmp " + below_pred + " " + source_ty + " " + value.repr
+        + ", " + min);
+    let above = self.cg_reg("cast.above");
+    let above_pred = cg_pick_str(signed, "sgt", "ugt");
+    self.cg_emit(above + " = icmp " + above_pred + " " + source_ty + " " + value.repr
+        + ", " + max);
+    let bad = self.cg_reg("cast.bad");
+    self.cg_emit(bad + " = or i1 " + below + ", " + above);
+    let ok_label = self.cg_new_label("cast.ok");
+    let panic_label = self.cg_new_label("cast.overflow");
+    self.cg_cbr(bad, panic_label, ok_label);
+    self.cg_emit_label(panic_label);
+    self.cg_emit_set_loc(span);
+    self.cg_emit("call void @tess_panic_overflow()");
+    self.cg_emit("unreachable");
+    self.terminated = true;
+    self.cg_emit_label(ok_label);
+    return;
+}
+
 fn cg_binary_values(self: &var Self, left: CgVal, right: CgVal, op: String, span: Span) -> CgVal {
     if (op == "+" && cg_ty_eq(left.ty, Ty::TString) && cg_ty_eq(right.ty, Ty::TString)) {
         let tmp = self.cg_reg("concat");
@@ -351,35 +547,16 @@ fn cg_binary_values(self: &var Self, left: CgVal, right: CgVal, op: String, span
             let ty_text = cg_int_llvm(name);
             let signed = cg_int_signed(name);
             if (op == "+") {
-                let tmp = self.cg_reg("add");
-                self.cg_emit(tmp + " = add " + ty_text + " " + left.repr + ", " + right.repr);
-                return cg_val(left.ty, tmp);
+                return self.cg_checked_arith(left, right, name, "add", span);
             }
             if (op == "-") {
-                let tmp = self.cg_reg("sub");
-                self.cg_emit(tmp + " = sub " + ty_text + " " + left.repr + ", " + right.repr);
-                return cg_val(left.ty, tmp);
+                return self.cg_checked_arith(left, right, name, "sub", span);
             }
             if (op == "*") {
-                let tmp = self.cg_reg("mul");
-                self.cg_emit(tmp + " = mul " + ty_text + " " + left.repr + ", " + right.repr);
-                return cg_val(left.ty, tmp);
+                return self.cg_checked_arith(left, right, name, "mul", span);
             }
             if (op == "/" || op == "%") {
-                var instruction = "udiv";
-                if (op == "/" && signed) {
-                    instruction = "sdiv";
-                } else if (op == "/") {
-                    instruction = "udiv";
-                } else if (signed) {
-                    instruction = "srem";
-                } else {
-                    instruction = "urem";
-                }
-                let tmp = self.cg_reg("div");
-                self.cg_emit(tmp + " = " + instruction + " " + ty_text + " " + left.repr
-                    + ", " + right.repr);
-                return cg_val(left.ty, tmp);
+                return self.cg_checked_div(left, right, name, op, span);
             }
             if (op == "&" || op == "|" || op == "^") {
                 var instruction = "and";
@@ -520,7 +697,7 @@ fn cg_unary(self: &var Self, op: String, operand: Expr, span: Span) -> CgVal {
     return cg_unit();
 }
 
-fn cg_cast(self: &var Self, inner: Expr, span: Span) -> CgVal {
+fn cg_cast(self: &var Self, inner: Expr, unchecked: Bool, span: Span) -> CgVal {
     let destination = self.cg_ty_of_span(span);
     let value = self.cg_expr(inner);
     match (value.ty) {
@@ -531,6 +708,9 @@ fn cg_cast(self: &var Self, inner: Expr, span: Span) -> CgVal {
                     let to_bits = cg_int_bits(to);
                     if (from == to) {
                         return value;
+                    }
+                    if (to_bits < from_bits && !unchecked) {
+                        self.cg_check_cast_range(value, from, to, span);
                     }
                     if (to_bits < from_bits) {
                         let tmp = self.cg_reg("cast");
@@ -1279,8 +1459,9 @@ fn cg_array_method(self: &var Self, receiver: Expr, method: String, args: [Expr]
         return cg_unit();
     }
     if (method == "set") {
-        self.cg_ensure_array_unique(array.repr, elem_ty);
         let index = self.cg_coerce(self.cg_expr(args[0]), Ty::TInt("Int64"), args[0].span);
+        self.cg_check_bounds(array.repr, index.repr, args[0].span);
+        self.cg_ensure_array_unique(array.repr, elem_ty);
         let value = self.cg_coerce(self.cg_expr(args[1]), elem_ty, args[1].span);
         let owned = self.cg_own(value);
         let data = self.cg_array_data(array.repr);
@@ -2232,7 +2413,7 @@ fn cg_expr(self: &var Self, expr: Expr) -> CgVal {
             return self.cg_binary(left, op, right, expr.span);
         }
         case ECast(inner, ty, unchecked) => {
-            return self.cg_cast(inner, expr.span);
+            return self.cg_cast(inner, unchecked, expr.span);
         }
         case ETry(inner) => {
             return self.cg_try(inner, expr.span);
