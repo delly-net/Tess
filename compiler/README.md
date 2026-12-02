@@ -48,7 +48,7 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
   - 官方 Windows 安装包只提供 `LLVM-C.dll` + `LLVM-C.lib`（没有 `llvm-config` 或静态库），因此本项目使用 `no-llvm-linking`，由 `build.rs` 显式链接 `LLVM-C.lib`，并在构建时把 `LLVM-C.dll` 复制到 `target/<profile>`、`deps`、`examples` 目录。
   - 可通过 `TESS_LLVM_PREFIX` 或 `LLVM_SYS_231_PREFIX` 指定 LLVM 安装前缀。
   - `tessc build/run` 需要 `clang`：优先 `TESS_CLANG`，其次 LLVM 前缀下的 `bin/clang.exe`，最后从 `PATH` 查找。
-  - Windows（MSVC 目标）构建会把 `design/icon/tess.ico` 与版本信息（产品名 `Tess Language`、作者 `delly-net`、版本 `0.2.3.0`）嵌入 `tessc.exe` 与 `tess.exe`：`build.rs` 生成 `.rc`，调用 LLVM 自带的 `bin/llvm-rc.exe` 编译为 `.res` 后交给链接器。非 Windows 或非 MSVC 目标跳过资源嵌入。
+  - Windows（MSVC 目标）构建会把 `design/icon/tess.ico` 与版本信息（产品名 `Tess Language`、作者 `delly-net`、版本 `0.2.4.0`）嵌入 `tessc.exe` 与 `tess.exe`：`build.rs` 生成 `.rc`，调用 LLVM 自带的 `bin/llvm-rc.exe` 编译为 `.res` 后交给链接器。非 Windows 或非 MSVC 目标跳过资源嵌入。
 
 ## 构建与运行
 

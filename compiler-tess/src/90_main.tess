@@ -153,6 +153,28 @@ fn temp_dir() -> String {
     return dir;
 }
 
+fn run_temp_target(path: String) -> String {
+    let stem = strip_tess_suffix(path::basename(path));
+    let base = path::join(temp_dir(), "tess-run-" + stem);
+    var candidate = with_exe(base);
+    var n: Int = 0;
+    while (fs::exists(candidate) || fs::exists(ll_output_path(candidate))) {
+        n = n + 1;
+        candidate = with_exe(base + "-" + n.to_string());
+    }
+    return candidate;
+}
+
+fn remove_if_exists(path: String) -> Unit {
+    if (fs::exists(path)) {
+        match (fs::remove(path)) {
+            case ok(_) => {}
+            case err(_) => {}
+        }
+    }
+    return;
+}
+
 fn find_clang_path() -> String {
     let configured = tool_env("TESS_CLANG");
     if (configured != "" && fs::exists(configured)) {
@@ -341,27 +363,52 @@ fn to_exe_path(path: String) -> String {
     return out;
 }
 
-fn run_file(path: String, output: String, passthrough: [String], json: Bool, digest: Bool) -> Int {
+fn run_file(
+    path: String,
+    output: String,
+    passthrough: [String],
+    debug: Bool,
+    json_errors: Bool,
+    json: Bool,
+    digest: Bool,
+) -> Int {
     var target = output;
+    var cleanup = true;
     if (target == "") {
-        target = default_output(path);
+        target = run_temp_target(path);
+    } else {
+        cleanup = false;
+        target = with_exe(target);
     }
-    target = with_exe(target);
-    if (!build_file(path, target, false, false, json, digest, false, cg_options_default())) {
+    let options = CgOptions {
+        debug: debug,
+        json_errors: json_errors,
+        source_file: path,
+        test_mode: false,
+    };
+    if (!build_file(path, target, false, false, json, digest, false, options)) {
+        if (cleanup) {
+            remove_if_exists(target);
+            remove_if_exists(ll_output_path(target));
+        }
         return 1;
     }
+    var code = 1;
     match (process::run(to_exe_path(target), passthrough)) {
         case ok(result) => {
             print(strip_cr(result.stdout));
             eprint(strip_cr(result.stderr));
-            return result.code;
+            code = result.code;
         }
         case err(error) => {
             eprintln(format("tess: cannot run {}: {}", target, error.message));
-            return 1;
         }
     }
-    return 1;
+    if (cleanup) {
+        remove_if_exists(target);
+        remove_if_exists(ll_output_path(target));
+    }
+    return code;
 }
 
 // ---------------------------------------------------------------------------
@@ -732,6 +779,8 @@ fn usage() -> Unit {
     print("    --emit-llvm           also write <output-stem>.ll, then link the executable\n");
     print("    --llvm-only           write <output-stem>.ll only; do not link\n");
     print("  run   [--debug] [--json-errors] [-o output] <file> [-- program-args...]\n");
+    print("    builds in TEMP and removes the executable and .ll after the program exits;\n");
+    print("    -o keeps the executable and .ll at the given path\n");
     print("  test  [--format=tap|json] [--emit-llvm] <file-or-directory...>\n");
     print("  fmt   [--check] <file-or-directory...>\n");
     print("  doc   [--format=md|html] [-o dir] <file-or-directory...>\n");
@@ -815,7 +864,7 @@ fn main() -> Unit {
             usage();
             return;
         } else if (arg == "-V" || arg == "--version") {
-            print("tess 0.2.3.0 (M4 toolchain)\n");
+            print("tess 0.2.4.0 (M4 toolchain)\n");
             return;
         } else if (arg == "check" || arg == "build" || arg == "run"
             || arg == "test" || arg == "fmt" || arg == "doc" || arg == "dap") {
@@ -871,7 +920,7 @@ fn main() -> Unit {
             cli::exit(2);
             return;
         }
-        let code = run_file(path, output, passthrough, json, digest);
+        let code = run_file(path, output, passthrough, debug, json_errors, json, digest);
         cli::exit(code);
         return;
     }

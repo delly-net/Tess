@@ -14,11 +14,11 @@
   - `match` 穷尽性（E6001）；
   - 泛型/trait 基础校验：实参数量、简单泛型实例化与 `where`/trait bound 满足性（E4010、E5003）。
 - **代码生成（M7）**：在 Tess 中直接拼接 **LLVM IR 文本**（不做 inkwell 绑定），覆盖 Int/Bool/String、函数、`let`/赋值、`if`/`while`/`for`（区间与数组）、`break`/`continue`/`return`、算术/比较/短路逻辑/整数转换、`print`/`format`/`panic`/`assert`、`struct` 与 `impl` 方法、`enum`/`Option`/`Result`/`?`、`match`（标签/字面量/载荷绑定）、动态数组（含 COW 值语义、`push`/`pop`/`get`/`set`/`len`/`contains`/`slice`/`sort`）、泛型单态化，以及最小标准库（`std::cli`、`std::fs`、`std::process`、`std::path`、`Error`/`Output`）。
-- **工具链**：`tess build` 生成 `.ll` 并调用 `clang` 与 `compiler/src/runtime.c` 链接为原生可执行文件；`tess run` 构建并执行、透传退出码与参数；`tess check/test/fmt/doc` 支持目录递归收集 `.tess`。
+- **工具链**：`tess build` 生成 `.ll` 并调用 `clang` 与 `compiler/src/runtime.c` 链接为原生可执行文件；`tess run` 构建并执行、透传退出码与参数，并把 `--debug`/`--json-errors` 传给代码生成；`tess run` 默认在 `TEMP` 构建（`tess-run-<stem>[-n].exe` + `.ll`），运行后清理，显式 `-o` 时保留产物；`tess check/test/fmt/doc` 支持目录递归收集 `.tess`。
 - **测试运行器**：`tess test` 把内建 `test` 块编译为独立函数，以子进程 + 序号隔离执行；默认 TAP，`--format=json|jsonl` 输出 JSON Lines；全部通过退出 0、否则 1。
 - **格式化**：`tess fmt` 为 token 级规范格式化（保留注释与至多一个空行、幂等），`--check` 仅报告将变更文件并以 1 退出；输出与参考实现 golden 一致。
 - **文档生成**：`tess doc` 从 `///` 注释生成 Markdown/HTML（`--format=html`），`-o <dir>` 写文件；覆盖 struct/enum/trait/fn/const/type/test/import 与 impl 方法。
-- **调试与结构化 panic**：`build --debug` 在文本 IR 中生成编译单元、函数 `DISubprogram` 与 `DILocation`，clang 以 `-O0 -g -gdwarf-4` 产出 `.debug_info`/`.debug_line`；`--json-errors` 让运行期 panic 输出含位置与 Tess 帧栈的 JSON Lines。
+- **调试与结构化 panic**：`build --debug` 与 `run --debug` 在文本 IR 中生成编译单元、函数 `DISubprogram` 与 `DILocation`，clang 以 `-O0 -g -gdwarf-4` 产出 `.debug_info`/`.debug_line`；`build/run --json-errors` 让运行期 panic 输出含位置与 Tess 帧栈的 JSON Lines。
 - **DAP**：`tess dap [<file>] [-- args...]` 用 `--debug` 构建产物并代理 `lldb-dap` 的 Content-Length 帧；给出源文件时改写 `launch` 注入 `program`/`args`。`lldb-dap` 缺失时返回 2。
 - **诊断**：按 `(line, column, code)` 稳定排序；支持人类可读与 §7.3 JSON Lines（`code/severity/message/span/notes/fixes`）。
 - **自举**：源码由 Tess 编写，用 Rust 参考实现 `tessc` 构建为原生可执行文件 `tess`；`tess` 以完整管线检查自身拼接源码（零诊断），并能独立编译测试语料。
@@ -59,7 +59,7 @@ compiler-tess/
 
 前置：Rust 参考实现已构建（`compiler/target/debug/tessc.exe`），本机有 clang 与 `compiler/src/runtime.c`；Windows 下还需 LLVM 自带的 `llvm-rc.exe`（可用 `TESS_LLVM_RC` 指定）用于嵌入图标与版本信息。
 
-`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.2.3.0`）。
+`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.2.4.0`）。
 
 ```bash
 # 仓库根目录
@@ -80,6 +80,10 @@ compiler-tess/build/tess.exe --diag-digest path/to/file.tess
 # 编译为原生可执行文件并运行
 compiler-tess/build/tess.exe build -o out/app path/to/main.tess
 compiler-tess/build/tess.exe run path/to/main.tess -- arg1 arg2
+
+# run 透传调试/结构化 panic；默认临时产物运行后清理，-o 保留产物
+compiler-tess/build/tess.exe run --debug -o out/app path/to/main.tess
+compiler-tess/build/tess.exe run --json-errors path/to/main.tess
 
 # 同时写出 LLVM IR（out/app.ll）并继续链接可执行文件（与 tessc 一致）
 compiler-tess/build/tess.exe build --emit-llvm -o out/app path/to/main.tess
@@ -114,7 +118,7 @@ compiler-tess/build/tess.exe dap path/to/main.tess -- arg1 arg2
 - `compiler/tests/m5.rs`：对 `compiler/tests/fixtures/**/*.tess` 全部**语法**语料，比较参考实现 `check_source` 与 `tess --syntax-only` 的 `(code, start.line, start.column, end.line, end.column)`；要求自举源码在纯语法管线零诊断。
 - `compiler/tests/m6.rs`：对 `compiler/tests/fixtures/semantics/{ok,err}/**` 语义语料，比较参考实现 `check_source_full` 与 `tess` 默认管线的同一摘要；要求自举源码在完整管线零诊断，并校验 `--syntax-only` 不产生 E3xxx–E6xxx。
 - `compiler/tests/m7.rs`：用 Rust 参考实现构建自举编译器，再用它对 `compiler/tests/fixtures/run/m7/**` 执行 `build` / `run`，断言 stdout、退出码、`--emit-llvm` 同时产出 `.ll` 与可执行文件、`--llvm-only` 只产出 `.ll`，以及构建失败诊断（无 clang 时跳过）。
-- `compiler/tests/m8.rs`：覆盖工具链：`test` TAP/JSON 与失败隔离、`fmt` golden/幂等/`--check`、`doc` Markdown/HTML/`-o`、目录递归、`--json-errors` 结构化 panic、`--debug` DWARF（IR `!DILocation` + 二进制 `.debug_info`/`.debug_line`）与 `dap` `initialize` 握手（无 clang/lldb-dap 时跳过）。
+- `compiler/tests/m8.rs`：覆盖工具链：`test` TAP/JSON 与失败隔离、`fmt` golden/幂等/`--check`、`doc` Markdown/HTML/`-o`、目录递归、`--json-errors` 结构化 panic、`--debug` DWARF（IR `!DILocation` + 二进制 `.debug_info`/`.debug_line`）、`run` 透传 `--debug`/`--json-errors` 与默认 TEMP 隔离清理，以及 `dap` `initialize` 握手（无 clang/lldb-dap 时跳过）。
 
 比较口径：**错误码 + 行列区间一致**；诊断消息文本允许差异，因此本编译器只保证语义等价，不承诺逐字节复刻参考实现文案。
 

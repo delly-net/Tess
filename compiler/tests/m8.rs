@@ -324,6 +324,83 @@ fn bootstrap_debug_emits_dwarf_line_tables() {
     assert!(text.contains(".debug_line"), "{text}");
 }
 
+#[test]
+fn bootstrap_run_passes_debug_and_json_errors() {
+    let Some(exe) = bootstrap() else { return };
+
+    // `--json-errors` must reach the generated program, and the isolated build
+    // must not leave artifacts next to the source.
+    let panic_source = fixture("run/err/panic.tess");
+    let (code, stdout, stderr) = run(
+        exe,
+        &[
+            std::ffi::OsStr::new("run"),
+            std::ffi::OsStr::new("--json-errors"),
+            panic_source.as_os_str(),
+        ],
+    );
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stderr.contains("\"code\":\"R1003\""), "{stderr}");
+    assert!(stderr.contains("\"stack\""), "{stderr}");
+    assert!(stderr.contains("\"line\":2"), "{stderr}");
+    assert!(!fixture("run/err/panic.exe").exists());
+    assert!(!fixture("run/err/panic.ll").exists());
+    assert!(!fixture("run/err/panic").exists());
+
+    // Default run output is discarded: nothing lands in the source directory.
+    let hello_source = fixture("types/ok/hello.tess");
+    let (code, stdout, stderr) = run(
+        exe,
+        &[std::ffi::OsStr::new("run"), hello_source.as_os_str()],
+    );
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("Hello, Tess!"), "{stdout}");
+    assert!(!fixture("types/ok/hello.exe").exists());
+    assert!(!fixture("types/ok/hello.ll").exists());
+    assert!(!fixture("types/ok/hello").exists());
+
+    // `--debug` must reach codegen; `-o` keeps the artifacts for inspection.
+    let dir = temp_dir("run-debug");
+    let target = dir.join("debug.exe");
+    let (code, stdout, stderr) = run(
+        exe,
+        &[
+            std::ffi::OsStr::new("run"),
+            std::ffi::OsStr::new("--debug"),
+            std::ffi::OsStr::new("-o"),
+            target.as_os_str(),
+            hello_source.as_os_str(),
+        ],
+    );
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(target.exists(), "run -o must keep the executable");
+    let ll = fs::read_to_string(target.with_extension("ll")).expect("read run IR");
+    assert!(ll.contains("!llvm.dbg.cu"), "missing compile unit");
+    assert!(ll.contains("!DILocation"), "missing debug locations");
+
+    let Some(clang) = tessc::codegen::find_clang() else {
+        return;
+    };
+    let objdump = clang.parent().map(|parent| {
+        parent.join(if cfg!(windows) {
+            "llvm-objdump.exe"
+        } else {
+            "llvm-objdump"
+        })
+    });
+    let Some(objdump) = objdump.filter(|path| path.is_file()) else {
+        return;
+    };
+    let sections = Command::new(objdump)
+        .arg("--section-headers")
+        .arg(&target)
+        .output()
+        .expect("run llvm-objdump");
+    let text = normalize(&String::from_utf8_lossy(&sections.stdout));
+    assert!(text.contains(".debug_info"), "{text}");
+    assert!(text.contains(".debug_line"), "{text}");
+}
+
 fn build_fixture(compiler: &Path, relative: &str, label: &str) -> PathBuf {
     let dir = temp_dir(label);
     let target = dir.join(if cfg!(windows) { "std-io.exe" } else { "std-io" });
