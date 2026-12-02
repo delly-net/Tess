@@ -140,7 +140,7 @@ compiler-tess/verify.sh
 | `tess check <file\|dir>` | 词法、语法与语义检查。`--syntax-only` 停在语法阶段；`--diagnostics=json` 输出 JSON Lines。 |
 | `tess build <file>` | 经 LLVM IR 与 `clang` 编译为原生可执行文件。支持 `-o`、`--emit-llvm`、`--debug`、`--json-errors`、`--link-arg`。 |
 | `tess run <file> [-- args...]` | 构建并运行，透传参数与程序退出码。 |
-| `tess test <file\|dir>` | 在独立子进程中运行 `test` 块。默认 TAP；`--format=json` 输出 JSON Lines。 |
+| `tess test <file\|dir>` | 在独立子进程中运行 `test` 块。默认 TAP；`--format=json` 输出 JSON Lines；`--emit-llvm` 额外写出生成的 `.ll`。 |
 | `tess fmt <file\|dir>` | token 级规范格式化；`--check` 仅报告将被修改的文件。 |
 | `tess doc <file\|dir>` | 从 `///` 注释生成 Markdown 或 HTML API 文档（`--format=html`、`-o <dir>`）。 |
 | `tess dap <file> [-- args...]` | 构建带调试信息的产物，代理 `lldb-dap` 并注入 `launch` 配置。 |
@@ -154,7 +154,7 @@ Tess/
 ├── compiler/                    # Rust 参考编译器（crate `tessc`，二进制 `tessc` / `tess`）
 │   ├── src/                     # 词法、语法、AST、语义检查、LLVM 代码生成、CLI
 │   ├── src/runtime.c            # C 运行时：字符串、数组、标准库原语
-│   └── tests/                   # fixtures 与集成测试（M0–M8）
+│   └── tests/                   # fixtures 与集成测试（M0–M9）
 ├── compiler-tess/               # 用 Tess 编写的自举编译器
 │   ├── src/*.tess               # Prelude、词法、语法、AST、语义、代码生成、工具链
 │   ├── build.sh                 # 拼接源码并用 `tessc` 构建
@@ -162,6 +162,7 @@ Tess/
 ├── design/
 │   ├── grammar/Tess基础语法规范.md   # 语言规范
 │   ├── plan/v0.2升级计划.md          # v0.2 升级计划
+│   ├── plan/v0.3升级计划.md          # v0.3 动态库升级计划
 │   └── icon/tess.png             # 项目 logo
 ├── demo/hello/                  # Hello-world 示例与生成产物
 ├── output/                      # 生成的文档
@@ -197,14 +198,14 @@ fn main() -> Unit {
 
 | 领域 | 当前已支持 |
 | --- | --- |
-| **核心类型** | `Int8/16/32/64`、`UInt8/16/32/64`（`Int` 默认 `Int64`）、`Bool`、`String`、`Option`、`Result`；结构体/枚举可组合出复合类型。 |
-| **声明** | 函数（含递归）、`let`/`var`、`const`、`type` 别名、`struct` + `impl`、`enum`、`trait`（静态派发）、泛型函数与泛型类型的单态化。 |
+| **核心类型** | `Int8/16/32/64`、`UInt8/16/32/64`（`Int` 默认 `Int64`）、`Bool`、`Float32`/`Float64`、`Char`、`String`、`Option`、`Result`；结构体/枚举可组合出复合类型。 |
+| **声明** | 函数（含递归）、`let`/`var`、`const`、`type` 别名、`struct` + `impl`、`enum`、`trait`（静态派发）、泛型函数与泛型类型的单态化、非捕获 lambda、`unsafe` 块。 |
 | **控制流** | `if`/`else if`/`else`、`while`、`for`（区间与数组）、`break`、`continue`、`return`、带穷尽性检查的 `match`。 |
 | **错误处理** | `Option`、`Result`、`?` 传播、`unwrap`/`is_some`/`is_none`/`is_ok`/`is_err`/`unwrap_err`。 |
 | **集合** | 定长与动态数组，`len`、`is_empty`、`get`、`push`、`set`、`pop`、`slice`、`contains`、`sort`；COW 值语义。 |
 | **字符串** | ARC 值语义、拼接、`len`、`contains`、`starts_with`、`ends_with`、`trim`、`to_upper`、`to_lower`、`to_string`、`chars`、`split`、`parse_int`。 |
 | **标准库** | `std::cli`、`std::fs`、`std::io`、`std::process`、`std::path`（面向 CLI 的子集）。 |
-| **工具链** | `check`、`build`、`run`、`test`、`fmt`、`doc`、`dap`；目录递归；调试信息；结构化 panic 报告。 |
+| **工具链** | `check`、`build`、`run`、`test`、`fmt`、`doc`、`dap`；目录递归；按需输出 LLVM IR（`--emit-llvm`）；调试信息；结构化 panic 报告。 |
 | **诊断** | `E1xxx`–`E6xxx` 编译诊断与 `R1xxx` 运行期 panic，支持人类可读与 JSON Lines。 |
 
 ## 里程碑与路线图
@@ -221,6 +222,9 @@ fn main() -> Unit {
 | **M7** | 自举 LLVM IR 后端与原生可执行文件。 | ✅ |
 | **M8** | 自举工具链：`test`、`fmt`、`doc`、`dap`、调试信息、JSON 错误。 | ✅ |
 | **v0.2** | 运行时正确性、行为对齐与语义/体验改进（[计划](design/plan/v0.2升级计划.md)）。 | 🚧 |
+| **v0.3** | 动态库与类型安全动态模块：稳定 C ABI、`tess.toml` 导出清单、生成的头文件/ABI 契约（[计划](design/plan/v0.3升级计划.md)）。 | 📋 |
+
+状态说明：✅ 已完成 · 🚧 进行中 · 📋 规划中。
 
 ### M5 — 性能与自举前端
 
@@ -284,6 +288,7 @@ Tess 使用稳定分段的错误码：
 - [参考编译器](compiler/README.md) —— 构建说明、CLI 参考、支持范围与测试。
 - [自举编译器](compiler-tess/README.md) —— 自举细节、一致性验收与限制。
 - [v0.2 升级计划](design/plan/v0.2升级计划.md) —— 进行中的运行时正确性、行为对齐与体验改进。
+- [v0.3 升级计划](design/plan/v0.3升级计划.md) —— 稳定 C ABI 导出、生成头文件/ABI 契约与类型安全的动态模块加载（规划中）。
 - [Hello-world 示例](demo/hello/hello.tess) —— 最小的可执行程序。
 
 ## 已知限制
@@ -292,6 +297,7 @@ Tess 使用稳定分段的错误码：
 - **单文件即单模块。** 尚不支持多文件模块解析与跨模块可见性（`E3002`）。
 - **部分语言特性支持有限。** `unsafe` 块与非捕获 lambda 已支持；捕获外层变量的 lambda 仍以 `E4008` 拒绝，`std::map` 与 `std::json` 尚未实现。浮点数与字符字面量（含算术、比较、转换与格式化）已支持。
 - **复合字段递归回收但保留边界。** 存放在 `struct`/`enum` 字段中的 String/数组（含嵌套 struct/enum 与 enum/Option/Result 载荷）会在复制时 retain、在作用域退出/重赋值/字段替换时 release；数组元素本身为 struct/enum 时的字段、以及数组 16 字节对象外壳仍不递归释放。
+- **暂不支持共享库与动态模块。** 工具链目前只产出原生可执行文件；[v0.3 计划](design/plan/v0.3升级计划.md) 定义了 C ABI、导出清单与动态模块契约。
 - **自举编译器实现的是核心语义子集。** trait bound 合并与作用域内借用活跃性已与参考实现对齐，trait 继承/关联类型推导仍不在范围内，详见[其限制](compiler-tess/README.md#限制)。
 
 ## 参与贡献

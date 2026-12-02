@@ -140,7 +140,7 @@ compiler-tess/verify.sh
 | `tess check <file\|dir>` | Lexical, syntax, and semantic checking. `--syntax-only` stops after parsing; `--diagnostics=json` emits JSON Lines. |
 | `tess build <file>` | Compile to a native executable via LLVM IR and `clang`. Supports `-o`, `--emit-llvm`, `--debug`, `--json-errors`, and `--link-arg`. |
 | `tess run <file> [-- args...]` | Build and run, forwarding arguments and the program exit code. |
-| `tess test <file\|dir>` | Run `test` blocks in isolated subprocesses. TAP by default; `--format=json` emits JSON Lines. |
+| `tess test <file\|dir>` | Run `test` blocks in isolated subprocesses. TAP by default; `--format=json` emits JSON Lines; `--emit-llvm` also writes the generated `.ll`. |
 | `tess fmt <file\|dir>` | Token-level canonical formatting; `--check` reports files that would change. |
 | `tess doc <file\|dir>` | Generate Markdown or HTML API docs from `///` comments (`--format=html`, `-o <dir>`). |
 | `tess dap <file> [-- args...]` | Build with debug information and proxy `lldb-dap` with an injected `launch` configuration. |
@@ -154,7 +154,7 @@ Tess/
 ├── compiler/                    # Rust reference compiler (crate `tessc`, binary `tessc` / `tess`)
 │   ├── src/                     # Lexer, parser, AST, semantic checks, LLVM codegen, CLI
 │   ├── src/runtime.c            # C runtime: strings, arrays, stdlib primitives
-│   └── tests/                   # Fixtures and integration tests (M0–M8)
+│   └── tests/                   # Fixtures and integration tests (M0–M9)
 ├── compiler-tess/               # Self-hosted compiler written in Tess
 │   ├── src/*.tess               # Prelude, lexer, parser, AST, semantics, codegen, toolchain
 │   ├── build.sh                 # Concatenate sources and build with `tessc`
@@ -162,6 +162,7 @@ Tess/
 ├── design/
 │   ├── grammar/Tess基础语法规范.md   # Language specification
 │   ├── plan/v0.2升级计划.md          # v0.2 upgrade plan
+│   ├── plan/v0.3升级计划.md          # v0.3 dynamic-library upgrade plan
 │   └── icon/tess.png             # Project logo
 ├── demo/hello/                  # Hello-world sample and generated artifacts
 ├── output/                      # Generated documentation
@@ -197,14 +198,14 @@ Note the explicit `return;`, mandatory semicolons, explicit parameter types, and
 
 | Area | Supported today |
 | --- | --- |
-| **Core types** | `Int8/16/32/64`, `UInt8/16/32/64` (`Int` defaults to `Int64`), `Bool`, `String`, tuples via structs/enums, `Option`, `Result`. |
-| **Declarations** | Functions (including recursion), `let`/`var`, `const`, `type` aliases, `struct` + `impl`, `enum`, `trait` (static dispatch), generic functions/types with monomorphization. |
+| **Core types** | `Int8/16/32/64`, `UInt8/16/32/64` (`Int` defaults to `Int64`), `Bool`, `Float32`/`Float64`, `Char`, `String`, tuples via structs/enums, `Option`, `Result`. |
+| **Declarations** | Functions (including recursion), `let`/`var`, `const`, `type` aliases, `struct` + `impl`, `enum`, `trait` (static dispatch), generic functions/types with monomorphization, non-capturing lambdas, and `unsafe` blocks. |
 | **Control flow** | `if`/`else if`/`else`, `while`, `for` over ranges and arrays, `break`, `continue`, `return`, `match` with exhaustiveness checking. |
 | **Error handling** | `Option`, `Result`, `?` propagation, `unwrap`/`is_some`/`is_none`/`is_ok`/`is_err`/`unwrap_err`. |
 | **Collections** | Fixed and dynamic arrays, `len`, `is_empty`, `get`, `push`, `set`, `pop`, `slice`, `contains`, `sort`; COW value semantics. |
 | **Strings** | ARC value semantics, concatenation, `len`, `contains`, `starts_with`, `ends_with`, `trim`, `to_upper`, `to_lower`, `to_string`, `chars`, `split`, `parse_int`. |
 | **Standard library** | `std::cli`, `std::fs`, `std::io`, `std::process`, `std::path` (CLI-oriented subset). |
-| **Toolchain** | `check`, `build`, `run`, `test`, `fmt`, `doc`, `dap`; directory recursion; debug info; structured panic reports. |
+| **Toolchain** | `check`, `build`, `run`, `test`, `fmt`, `doc`, `dap`; directory recursion; optional LLVM IR output (`--emit-llvm`); debug info; structured panic reports. |
 | **Diagnostics** | `E1xxx`–`E6xxx` compile diagnostics and `R1xxx` runtime panics, human-readable and JSON Lines. |
 
 ## Milestones & Roadmap
@@ -221,6 +222,9 @@ Note the explicit `return;`, mandatory semicolons, explicit parameter types, and
 | **M7** | Bootstrap LLVM IR backend and native executables. | ✅ |
 | **M8** | Bootstrap toolchain: `test`, `fmt`, `doc`, `dap`, debug info, JSON errors. | ✅ |
 | **v0.2** | Runtime correctness, behavior alignment, and semantics/UX improvements ([plan](design/plan/v0.2升级计划.md)). | 🚧 |
+| **v0.3** | Dynamic libraries and type-safe dynamic modules: stable C ABI, `tess.toml` export manifest, and generated headers/ABI contracts ([plan](design/plan/v0.3升级计划.md)). | 📋 |
+
+Status: ✅ shipped · 🚧 in progress · 📋 planned.
 
 ### M5 — Performance and Bootstrap Frontend
 
@@ -284,6 +288,7 @@ Every diagnostic carries a 1-based line/column span. Diagnostics are sorted dete
 - [Reference compiler](compiler/README.md) — build instructions, CLI reference, supported subset, and tests.
 - [Bootstrap compiler](compiler-tess/README.md) — self-hosting details, consistency acceptance, and limitations.
 - [v0.2 upgrade plan](design/plan/v0.2升级计划.md) — runtime correctness, behavior alignment, and UX work in progress.
+- [v0.3 upgrade plan](design/plan/v0.3升级计划.md) — stable C ABI exports, generated headers/ABI contracts, and type-safe dynamic module loading (planned).
 - [Hello-world demo](demo/hello/hello.tess) — smallest executable program.
 
 ## Known Limitations
@@ -292,6 +297,7 @@ Every diagnostic carries a 1-based line/column span. Diagnostics are sorted dete
 - **One file is one module.** Multi-file module resolution and cross-module visibility (`E3002`) are not yet supported.
 - **Some language features have limited support.** `unsafe` blocks and non-capturing lambdas are supported; lambdas that capture outer variables are rejected with `E4008`, and `std::map`/`std::json` are not implemented. Float and character literals (including arithmetic, comparisons, casts, and formatting) are supported.
 - **Composite fields are recursively reclaimed with one boundary.** String/array references stored in `struct`/`enum` fields (including nested structs/enums and enum/Option/Result payloads) are retained on copy and released at scope exit, reassignment, or field replacement. Arrays whose *elements* are struct/enum values, and the 16-byte array object shell, are still not recursively released.
+- **No shared libraries or dynamic modules yet.** The toolchain emits native executables only; the [v0.3 plan](design/plan/v0.3升级计划.md) defines the C ABI, export manifest, and dynamic-module contract.
 - **The bootstrap compiler implements a core semantic subset.** Trait-bound merging and scoped borrow liveness match the reference, while full trait inheritance/associated-type inference remains out of scope; see [its limitations](compiler-tess/README.md#限制) for details.
 
 ## Contributing
