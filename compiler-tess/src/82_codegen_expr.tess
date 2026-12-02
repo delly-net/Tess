@@ -293,6 +293,17 @@ fn cg_values_equal(self: &var Self, left: CgVal, right: CgVal) -> String {
             self.cg_emit(tmp + " = icmp eq i1 " + left.repr + ", " + right.repr);
             return tmp;
         }
+        case TChar => {
+            let tmp = self.cg_reg("eq");
+            self.cg_emit(tmp + " = icmp eq i32 " + left.repr + ", " + right.repr);
+            return tmp;
+        }
+        case TFloat(_) => {
+            let tmp = self.cg_reg("feq");
+            self.cg_emit(tmp + " = fcmp oeq " + cg_llvm_ty(left.ty) + " " + left.repr
+                + ", " + right.repr);
+            return tmp;
+        }
         case TString => {
             let raw = self.cg_reg("str.eq");
             self.cg_emit(raw + " = call i32 @tess_str_eq(ptr " + left.repr + ", ptr "
@@ -530,6 +541,25 @@ fn cg_check_cast_range(
     return;
 }
 
+/// LLVM textual IR accepts `double 2.5`/`1.0e9`; strip the Tess `f32`/`f64`
+/// suffix and digit separators before emitting the constant.
+fn cg_float_text(self: &Self, raw: String) -> String {
+    let chars = raw.chars();
+    var end = chars.len();
+    if (raw.ends_with("f32") || raw.ends_with("f64")) {
+        end = end - 3;
+    }
+    var out = "";
+    var i = 0;
+    while (i < end) {
+        if (chars[i] != "_") {
+            out = out + chars[i];
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
 fn cg_binary_values(self: &var Self, left: CgVal, right: CgVal, op: String, span: Span) -> CgVal {
     if (op == "+" && cg_ty_eq(left.ty, Ty::TString) && cg_ty_eq(right.ty, Ty::TString)) {
         let tmp = self.cg_reg("concat");
@@ -633,6 +663,62 @@ fn cg_binary_values(self: &var Self, left: CgVal, right: CgVal, op: String, span
                 return cg_val(Ty::TBool, tmp);
             }
         }
+        case TFloat(_) => {
+            let ty_text = cg_llvm_ty(left.ty);
+            if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
+                var instruction = "fadd";
+                if (op == "-") {
+                    instruction = "fsub";
+                } else if (op == "*") {
+                    instruction = "fmul";
+                } else if (op == "/") {
+                    instruction = "fdiv";
+                } else if (op == "%") {
+                    instruction = "frem";
+                }
+                let tmp = self.cg_reg("fop");
+                self.cg_emit(tmp + " = " + instruction + " " + ty_text + " " + left.repr
+                    + ", " + right.repr);
+                return cg_val(left.ty, tmp);
+            }
+            if (op == "==" || op == "!=") {
+                let predicate = cg_pick_str(op == "==", "oeq", "one");
+                let tmp = self.cg_reg("fcmp");
+                self.cg_emit(tmp + " = fcmp " + predicate + " " + ty_text + " " + left.repr
+                    + ", " + right.repr);
+                return cg_val(Ty::TBool, tmp);
+            }
+            if (op == "<" || op == "<=" || op == ">" || op == ">=") {
+                var predicate = "olt";
+                if (op == "<=") {
+                    predicate = "ole";
+                } else if (op == ">") {
+                    predicate = "ogt";
+                } else if (op == ">=") {
+                    predicate = "oge";
+                }
+                let tmp = self.cg_reg("fcmp");
+                self.cg_emit(tmp + " = fcmp " + predicate + " " + ty_text + " " + left.repr
+                    + ", " + right.repr);
+                return cg_val(Ty::TBool, tmp);
+            }
+        }
+        case TChar => {
+            if (op == "==" || op == "!=") {
+                let predicate = cg_pick_str(op == "==", "eq", "ne");
+                let tmp = self.cg_reg("cmp");
+                self.cg_emit(tmp + " = icmp " + predicate + " i32 " + left.repr + ", "
+                    + right.repr);
+                return cg_val(Ty::TBool, tmp);
+            }
+            if (op == "<" || op == "<=" || op == ">" || op == ">=") {
+                let predicate = self.cg_int_compare(op, true);
+                let tmp = self.cg_reg("cmp");
+                self.cg_emit(tmp + " = icmp " + predicate + " i32 " + left.repr + ", "
+                    + right.repr);
+                return cg_val(Ty::TBool, tmp);
+            }
+        }
         default => {}
     }
     self.cg_unsupported("operator `" + op + "` on this type", span);
@@ -689,6 +775,14 @@ fn cg_unary(self: &var Self, op: String, operand: Expr, span: Span) -> CgVal {
             default => {}
         }
         let value = self.cg_expr(operand);
+        match (value.ty) {
+            case TFloat(_) => {
+                let tmp = self.cg_reg("fneg");
+                self.cg_emit(tmp + " = fneg " + cg_llvm_ty(value.ty) + " " + value.repr);
+                return cg_val(value.ty, tmp);
+            }
+            default => {}
+        }
         let tmp = self.cg_reg("neg");
         self.cg_emit(tmp + " = sub " + cg_llvm_ty(value.ty) + " 0, " + value.repr);
         return cg_val(value.ty, tmp);
@@ -724,13 +818,200 @@ fn cg_cast(self: &var Self, inner: Expr, unchecked: Bool, span: Span) -> CgVal {
                         + " to " + cg_int_llvm(to));
                     return cg_val(destination, tmp);
                 }
+                case TFloat(_) => {
+                    let op = cg_pick_str(cg_int_signed(from), "sitofp", "uitofp");
+                    let tmp = self.cg_reg("cast");
+                    self.cg_emit(tmp + " = " + op + " " + cg_int_llvm(from) + " " + value.repr
+                        + " to " + cg_llvm_ty(destination));
+                    return cg_val(destination, tmp);
+                }
+                case TChar => {
+                    if (!unchecked) {
+                        self.cg_check_int_to_char(value, from, span);
+                    }
+                    let from_bits = cg_int_bits(from);
+                    if (from_bits < 32) {
+                        let tmp = self.cg_reg("cast");
+                        self.cg_emit(tmp + " = zext " + cg_int_llvm(from) + " " + value.repr
+                            + " to i32");
+                        return cg_val(destination, tmp);
+                    }
+                    if (from_bits > 32) {
+                        let tmp = self.cg_reg("cast");
+                        self.cg_emit(tmp + " = trunc " + cg_int_llvm(from) + " " + value.repr
+                            + " to i32");
+                        return cg_val(destination, tmp);
+                    }
+                    return cg_val(destination, value.repr);
+                }
+                default => {}
+            }
+        }
+        case TChar => {
+            match (destination) {
+                case TChar => {
+                    return value;
+                }
+                case TInt(to) => {
+                    let to_bits = cg_int_bits(to);
+                    if (to_bits < 32 && !unchecked) {
+                        self.cg_check_unsigned_upper(value.repr, to_bits, span);
+                    }
+                    if (to_bits < 32) {
+                        let tmp = self.cg_reg("cast");
+                        self.cg_emit(tmp + " = trunc i32 " + value.repr + " to "
+                            + cg_int_llvm(to));
+                        return cg_val(destination, tmp);
+                    }
+                    if (to_bits > 32) {
+                        let tmp = self.cg_reg("cast");
+                        self.cg_emit(tmp + " = zext i32 " + value.repr + " to "
+                            + cg_int_llvm(to));
+                        return cg_val(destination, tmp);
+                    }
+                    return cg_val(destination, value.repr);
+                }
+                default => {}
+            }
+        }
+        case TFloat(from) => {
+            match (destination) {
+                case TFloat(to) => {
+                    if (from == to) {
+                        return value;
+                    }
+                    let narrowing = from == "Float64" && to == "Float32";
+                    if (narrowing && !unchecked) {
+                        self.cg_check_float_narrow(value.repr, span);
+                    }
+                    let op = cg_pick_str(narrowing, "fptrunc", "fpext");
+                    let tmp = self.cg_reg("cast");
+                    self.cg_emit(tmp + " = " + op + " " + cg_llvm_ty(value.ty) + " " + value.repr
+                        + " to " + cg_llvm_ty(destination));
+                    return cg_val(destination, tmp);
+                }
+                case TInt(to) => {
+                    if (!unchecked) {
+                        self.cg_check_float_to_int(value.repr, from, to, span);
+                    }
+                    let op = cg_pick_str(cg_int_signed(to), "fptosi", "fptoui");
+                    let tmp = self.cg_reg("cast");
+                    self.cg_emit(tmp + " = " + op + " " + cg_llvm_ty(value.ty) + " " + value.repr
+                        + " to " + cg_int_llvm(to));
+                    return cg_val(destination, tmp);
+                }
                 default => {}
             }
         }
         default => {}
     }
-    self.cg_unsupported("casts between non-integer types", span);
+    self.cg_unsupported("casts between non-numeric types", span);
     return value;
+}
+
+/// Branch to `tess_panic_overflow` (R1001) when `bad` is true.
+fn cg_guard_overflow(self: &var Self, bad: String, span: Span) -> Unit {
+    let ok_label = self.cg_new_label("cast.ok");
+    let panic_label = self.cg_new_label("cast.overflow");
+    self.cg_cbr(bad, panic_label, ok_label);
+    self.cg_emit_label(panic_label);
+    self.cg_emit_set_loc(span);
+    self.cg_emit("call void @tess_panic_overflow()");
+    self.cg_emit("unreachable");
+    self.terminated = true;
+    self.cg_emit_label(ok_label);
+    return;
+}
+
+fn cg_check_unsigned_upper(self: &var Self, repr: String, bits: Int, span: Span) -> Unit {
+    let max = self.cg_uint_max_text(bits);
+    let above = self.cg_reg("cast.above");
+    self.cg_emit(above + " = icmp ugt i32 " + repr + ", " + max);
+    self.cg_guard_overflow(above, span);
+    return;
+}
+
+fn cg_check_int_to_char(self: &var Self, value: CgVal, from: String, span: Span) -> Unit {
+    let ty_text = cg_int_llvm(from);
+    let bits = cg_int_bits(from);
+    // Narrow sources can never exceed the Unicode scalar range.
+    var above = "";
+    if (bits >= 32) {
+        above = self.cg_reg("char.above");
+        self.cg_emit(above + " = icmp ugt " + ty_text + " " + value.repr + ", 1114111");
+    }
+    var bad = above;
+    if (cg_int_signed(from)) {
+        let below = self.cg_reg("char.below");
+        self.cg_emit(below + " = icmp slt " + ty_text + " " + value.repr + ", 0");
+        if (above == "") {
+            bad = below;
+        } else {
+            let range = self.cg_reg("char.range");
+            self.cg_emit(range + " = or i1 " + below + ", " + above);
+            bad = range;
+        }
+    }
+    if (bad == "") {
+        return;
+    }
+    self.cg_guard_overflow(bad, span);
+    return;
+}
+
+fn cg_check_float_narrow(self: &var Self, repr: String, span: Span) -> Unit {
+    let above = self.cg_reg("narrow.above");
+    self.cg_emit(above + " = fcmp ogt double " + repr + ", 3.4028234663852886e38");
+    let below = self.cg_reg("narrow.below");
+    self.cg_emit(below + " = fcmp olt double " + repr + ", -3.4028234663852886e38");
+    let bad = self.cg_reg("narrow.range");
+    self.cg_emit(bad + " = or i1 " + above + ", " + below);
+    self.cg_guard_overflow(bad, span);
+    return;
+}
+
+fn cg_float_bound(self: &Self, bits: Int, signed: Bool, upper: Bool) -> String {
+    if (signed) {
+        if (bits == 8) {
+            if (upper) { return "128.0"; }
+            return "-128.0";
+        }
+        if (bits == 16) {
+            if (upper) { return "32768.0"; }
+            return "-32768.0";
+        }
+        if (bits == 32) {
+            if (upper) { return "2147483648.0"; }
+            return "-2147483648.0";
+        }
+        if (upper) { return "9223372036854775808.0"; }
+        return "-9223372036854775808.0";
+    }
+    if (upper) {
+        if (bits == 8) { return "256.0"; }
+        if (bits == 16) { return "65536.0"; }
+        if (bits == 32) { return "4294967296.0"; }
+        return "18446744073709551616.0";
+    }
+    return "0.0";
+}
+
+fn cg_check_float_to_int(self: &var Self, repr: String, from: String, to: String, span: Span) -> Unit {
+    let ty_text = cg_llvm_ty(Ty::TFloat(from));
+    let bits = cg_int_bits(to);
+    let signed = cg_int_signed(to);
+    let lower_text = self.cg_float_bound(bits, signed, false);
+    let upper_text = self.cg_float_bound(bits, signed, true);
+    let lower = self.cg_reg("f2i.lower");
+    self.cg_emit(lower + " = fcmp oge " + ty_text + " " + repr + ", " + lower_text);
+    let upper = self.cg_reg("f2i.upper");
+    self.cg_emit(upper + " = fcmp olt " + ty_text + " " + repr + ", " + upper_text);
+    let in_range = self.cg_reg("f2i.range");
+    self.cg_emit(in_range + " = and i1 " + lower + ", " + upper);
+    let bad = self.cg_reg("f2i.bad");
+    self.cg_emit(bad + " = xor i1 " + in_range + ", true");
+    self.cg_guard_overflow(bad, span);
+    return;
 }
 
 fn cg_try(self: &var Self, inner: Expr, span: Span) -> CgVal {
@@ -1107,6 +1388,9 @@ fn cg_method_call(self: &var Self, receiver: Expr, method: Ident, args: [Expr], 
         case TBool => {
             return self.cg_primitive_method(receiver, recv_ty, method.name, args, span);
         }
+        case TChar => {
+            return self.cg_primitive_method(receiver, recv_ty, method.name, args, span);
+        }
         case TStruct(_, _) => {
             return self.cg_user_method(receiver, recv_ty, method.name, args, span);
         }
@@ -1304,6 +1588,18 @@ fn cg_format_argument(self: &var Self, argument: Expr) -> String {
             self.cg_emit(tmp + " = call ptr @tess_bool_to_str(i32 " + wide + ")");
             return tmp;
         }
+        case TFloat(name) => {
+            let runtime = cg_pick_str(name == "Float32", "tess_f32_to_str", "tess_f64_to_str");
+            let tmp = self.cg_reg("floatstr");
+            self.cg_emit(tmp + " = call ptr @" + runtime + "(" + cg_llvm_ty(value.ty) + " "
+                + value.repr + ")");
+            return tmp;
+        }
+        case TChar => {
+            let tmp = self.cg_reg("charstr");
+            self.cg_emit(tmp + " = call ptr @tess_char_to_str(i32 " + value.repr + ")");
+            return tmp;
+        }
         default => {}
     }
     self.cg_fail("E4001", "cannot format this value", argument.span);
@@ -1432,6 +1728,18 @@ fn cg_primitive_method(self: &var Self, receiver: Expr, recv_ty: Ty, method: Str
                 let wide = self.cg_bool_to_i32(value.repr);
                 let tmp = self.cg_reg("boolstr");
                 self.cg_emit(tmp + " = call ptr @tess_bool_to_str(i32 " + wide + ")");
+                return cg_owned_val(Ty::TString, tmp);
+            }
+            case TFloat(name) => {
+                let runtime = cg_pick_str(name == "Float32", "tess_f32_to_str", "tess_f64_to_str");
+                let tmp = self.cg_reg("floatstr");
+                self.cg_emit(tmp + " = call ptr @" + runtime + "(" + cg_llvm_ty(recv_ty) + " "
+                    + value.repr + ")");
+                return cg_owned_val(Ty::TString, tmp);
+            }
+            case TChar => {
+                let tmp = self.cg_reg("charstr");
+                self.cg_emit(tmp + " = call ptr @tess_char_to_str(i32 " + value.repr + ")");
                 return cg_owned_val(Ty::TString, tmp);
             }
             default => {}
@@ -2422,16 +2730,18 @@ fn cg_expr(self: &var Self, expr: Expr) -> CgVal {
             let ty = self.cg_ty_of(expr);
             return cg_val(ty, value.to_string());
         }
-        case EFloat(_) => {
-            self.cg_unsupported("floating-point literals", expr.span);
-            return cg_unit();
+        case EFloat(text) => {
+            let ty = self.cg_ty_of(expr);
+            return cg_val(ty, self.cg_float_text(text));
         }
         case EStr(text) => {
             return cg_owned_val(Ty::TString, self.cg_global_string(text));
         }
-        case EChar(_) => {
-            self.cg_unsupported("character literals", expr.span);
-            return cg_unit();
+        case EChar(text) => {
+            let literal = self.cg_global_cstr(text);
+            let tmp = self.cg_reg("char.code");
+            self.cg_emit(tmp + " = call i32 @tess_char_code(ptr " + literal + ")");
+            return cg_val(Ty::TChar, tmp);
         }
         case EBool(value) => {
             if (value) {

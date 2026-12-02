@@ -38,10 +38,10 @@ use inkwell::types::{
     BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, IntType, StructType,
 };
 use inkwell::values::{
-    BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue,
-    ValueKind,
+    BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, IntValue,
+    PointerValue, ValueKind,
 };
-use inkwell::{AddressSpace, IntPredicate};
+use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
 
 use crate::ast::{
     AssignOp, BinaryOp, Block, ConstDecl, Decl, EnumDecl, Expr, ExprKind, FieldInit, FnDecl,
@@ -91,6 +91,22 @@ impl<'ctx> CValue<'ctx> {
         }
     }
 
+    fn float(ty: FloatTy, value: FloatValue<'ctx>) -> Self {
+        Self {
+            ty: Ty::Float(ty),
+            val: Some(value.into()),
+            owned: false,
+        }
+    }
+
+    fn char(value: IntValue<'ctx>) -> Self {
+        Self {
+            ty: Ty::Char,
+            val: Some(value.into()),
+            owned: false,
+        }
+    }
+
     fn string(value: PointerValue<'ctx>, owned: bool) -> Self {
         Self {
             ty: Ty::String,
@@ -130,6 +146,10 @@ impl<'ctx> CValue<'ctx> {
 
     fn int_value(&self) -> IntValue<'ctx> {
         self.basic().into_int_value()
+    }
+
+    fn float_value(&self) -> FloatValue<'ctx> {
+        self.basic().into_float_value()
     }
 
     fn pointer(&self) -> PointerValue<'ctx> {
@@ -958,6 +978,8 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         let ptr = self.ptr_type().as_basic_type_enum();
         let i64_ty = self.context.i64_type().as_basic_type_enum();
         let i32_ty = self.context.i32_type().as_basic_type_enum();
+        let f64_ty = self.context.f64_type().as_basic_type_enum();
+        let f32_ty = self.context.f32_type().as_basic_type_enum();
 
         self.declare_runtime_fn("tess_str_new", Some(ptr), &[ptr, i64_ty]);
         self.declare_runtime_fn("tess_str_retain", Some(ptr), &[ptr]);
@@ -976,6 +998,10 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         self.declare_runtime_fn("tess_str_chars", Some(ptr), &[ptr]);
         self.declare_runtime_fn("tess_i64_to_str", Some(ptr), &[i64_ty]);
         self.declare_runtime_fn("tess_bool_to_str", Some(ptr), &[i32_ty]);
+        self.declare_runtime_fn("tess_f64_to_str", Some(ptr), &[f64_ty]);
+        self.declare_runtime_fn("tess_f32_to_str", Some(ptr), &[f32_ty]);
+        self.declare_runtime_fn("tess_char_to_str", Some(ptr), &[i32_ty]);
+        self.declare_runtime_fn("tess_char_code", Some(i32_ty), &[ptr]);
         self.declare_runtime_fn("tess_print", None, &[ptr]);
         self.declare_runtime_fn("tess_eprint", None, &[ptr]);
         self.declare_runtime_fn("tess_eprintln", None, &[ptr]);
@@ -2252,9 +2278,11 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
     fn compile_expr(&mut self, expr: &Expr, hint: Option<&Ty>) -> GResult<CValue<'ctx>> {
         match &expr.kind {
             ExprKind::Int(raw) => self.compile_int_literal(raw, hint, expr.span),
-            ExprKind::Float(_) => unsupported("floating-point literals", expr.span),
+            ExprKind::Float(raw) => self.compile_float_literal(raw, hint, expr),
             ExprKind::Str(text) => Ok(self.emit_string_literal(text)),
-            ExprKind::Char(_) => unsupported("character literals", expr.span),
+            ExprKind::Char(value) => Ok(CValue::char(
+                self.context.i32_type().const_int(*value as u64, false),
+            )),
             ExprKind::Bool(value) => {
                 let raw = if *value { 1 } else { 0 };
                 let value = self.context.bool_type().const_int(raw, false);
@@ -2337,6 +2365,41 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         }
         let int_ty = self.int_type(ty);
         Ok(CValue::int(ty, int_ty.const_int(value as u64, false)))
+    }
+
+    fn compile_float_literal(
+        &mut self,
+        raw: &str,
+        hint: Option<&Ty>,
+        expr: &Expr,
+    ) -> GResult<CValue<'ctx>> {
+        let (value, suffix) = parse_float_literal(raw).ok_or_else(|| {
+            Diagnostic::error(
+                "E1004",
+                format!("invalid floating-point literal `{raw}`"),
+                expr.span,
+            )
+        })?;
+        let ty = match suffix {
+            Some(ty) => ty,
+            None => match hint {
+                Some(Ty::Float(ty)) => *ty,
+                _ => match self.ty_of(expr) {
+                    Ok(Ty::Float(ty)) => ty,
+                    _ => FloatTy::F64,
+                },
+            },
+        };
+        match ty {
+            FloatTy::F32 => Ok(CValue::float(
+                ty,
+                self.context.f32_type().const_float(value),
+            )),
+            FloatTy::F64 => Ok(CValue::float(
+                ty,
+                self.context.f64_type().const_float(value),
+            )),
+        }
     }
 
     fn compile_none_literal(&mut self, expr: &Expr) -> GResult<CValue<'ctx>> {
@@ -2765,6 +2828,24 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     .expect("bool to string");
                 Ok(CValue::string(string.into_pointer_value(), true))
             }
+            Ty::Float(FloatTy::F32) => {
+                let string = self
+                    .call_runtime_value("tess_f32_to_str", &[value.float_value().into()])
+                    .expect("float to string");
+                Ok(CValue::string(string.into_pointer_value(), true))
+            }
+            Ty::Float(FloatTy::F64) => {
+                let string = self
+                    .call_runtime_value("tess_f64_to_str", &[value.float_value().into()])
+                    .expect("float to string");
+                Ok(CValue::string(string.into_pointer_value(), true))
+            }
+            Ty::Char => {
+                let string = self
+                    .call_runtime_value("tess_char_to_str", &[value.int_value().into()])
+                    .expect("char to string");
+                Ok(CValue::string(string.into_pointer_value(), true))
+            }
             _ => error_at("E4001", "cannot format this value", argument.span),
         }
     }
@@ -2857,8 +2938,15 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     }
                 }
                 let value = self.compile_expr(operand, None)?;
+                if let Ty::Float(ty) = value.ty {
+                    let negated = self
+                        .builder
+                        .build_float_neg(value.float_value(), "fneg")
+                        .expect("float negate");
+                    return Ok(CValue::float(ty, negated));
+                }
                 let Ty::Int(ty) = value.ty else {
-                    return error_at("E4008", "unary `-` requires an integer", operand.span);
+                    return error_at("E4008", "unary `-` requires a numeric operand", operand.span);
                 };
                 let zero = self.int_type(ty).const_zero();
                 self.checked_int_op(CValue::int(ty, zero), value, ty, CheckedOp::Sub, span)
@@ -2943,6 +3031,19 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
 
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                if let Ty::Float(ty) = left.ty {
+                    let (lv, rv) = (left.float_value(), right.float_value());
+                    let result = match op {
+                        BinaryOp::Add => self.builder.build_float_add(lv, rv, "fadd"),
+                        BinaryOp::Sub => self.builder.build_float_sub(lv, rv, "fsub"),
+                        BinaryOp::Mul => self.builder.build_float_mul(lv, rv, "fmul"),
+                        BinaryOp::Div => self.builder.build_float_div(lv, rv, "fdiv"),
+                        BinaryOp::Rem => self.builder.build_float_rem(lv, rv, "frem"),
+                        _ => unreachable!(),
+                    }
+                    .expect("float arithmetic");
+                    return Ok(CValue::float(ty, result));
+                }
                 let Ty::Int(ty) = left.ty else {
                     return error_at("E4008", "arithmetic requires integer operands", span);
                 };
@@ -2968,6 +3069,21 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                         .builder
                         .build_int_compare(predicate, left.int_value(), right.int_value(), "cmp")
                         .expect("compare"),
+                    Ty::Float(_) => {
+                        let predicate = if matches!(op, BinaryOp::Eq) {
+                            FloatPredicate::OEQ
+                        } else {
+                            FloatPredicate::ONE
+                        };
+                        self.builder
+                            .build_float_compare(
+                                predicate,
+                                left.float_value(),
+                                right.float_value(),
+                                "fcmp",
+                            )
+                            .expect("float compare")
+                    }
                     Ty::String => {
                         let equal = self
                             .call_runtime_value("tess_str_eq", &[left.basic(), right.basic()])
@@ -3005,6 +3121,39 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                         .builder
                         .build_int_compare(predicate, left.int_value(), right.int_value(), "cmp")
                         .expect("compare");
+                    Ok(CValue::boolean(result))
+                }
+                Ty::Char => {
+                    let predicate = match op {
+                        BinaryOp::Lt => IntPredicate::SLT,
+                        BinaryOp::Le => IntPredicate::SLE,
+                        BinaryOp::Gt => IntPredicate::SGT,
+                        BinaryOp::Ge => IntPredicate::SGE,
+                        _ => unreachable!(),
+                    };
+                    let result = self
+                        .builder
+                        .build_int_compare(predicate, left.int_value(), right.int_value(), "cmp")
+                        .expect("compare");
+                    Ok(CValue::boolean(result))
+                }
+                Ty::Float(_) => {
+                    let predicate = match op {
+                        BinaryOp::Lt => FloatPredicate::OLT,
+                        BinaryOp::Le => FloatPredicate::OLE,
+                        BinaryOp::Gt => FloatPredicate::OGT,
+                        BinaryOp::Ge => FloatPredicate::OGE,
+                        _ => unreachable!(),
+                    };
+                    let result = self
+                        .builder
+                        .build_float_compare(
+                            predicate,
+                            left.float_value(),
+                            right.float_value(),
+                            "fcmp",
+                        )
+                        .expect("float compare");
                     Ok(CValue::boolean(result))
                 }
                 Ty::String => {
@@ -3283,35 +3432,259 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         // literal such as `300 as UInt8` must be materialised at its natural
         // type first so the narrowing check can detect the overflow.
         let value = self.compile_expr(inner, None)?;
-        let (Ty::Int(from), Ty::Int(to)) = (value.ty.clone(), destination) else {
-            return unsupported("casts between non-integer types", span);
-        };
-        if from == to {
-            return Ok(value);
+        match (value.ty.clone(), destination) {
+            (Ty::Int(from), Ty::Int(to)) => {
+                if from == to {
+                    return Ok(value);
+                }
+                let from_bits = self.int_type(from).get_bit_width();
+                let to_bits = self.int_type(to).get_bit_width();
+                let destination_ty = self.int_type(to);
+                if to_bits < from_bits && !unchecked {
+                    self.check_range(value.int_value(), from, to, span)?;
+                }
+                let casted = if to_bits < from_bits {
+                    self.builder
+                        .build_int_truncate(value.int_value(), destination_ty, "cast")
+                } else if to_bits > from_bits && from.is_signed() {
+                    self.builder
+                        .build_int_s_extend(value.int_value(), destination_ty, "cast")
+                } else if to_bits > from_bits {
+                    self.builder
+                        .build_int_z_extend(value.int_value(), destination_ty, "cast")
+                } else {
+                    Ok(value.int_value())
+                }
+                .expect("cast");
+                Ok(CValue::int(to, casted))
+            }
+            (Ty::Char, Ty::Int(to)) => {
+                // A `Char` is an unsigned 32-bit scalar value.
+                let destination_ty = self.int_type(to);
+                let to_bits = destination_ty.get_bit_width();
+                if to_bits < 32 && !unchecked {
+                    self.check_unsigned_upper(value.int_value(), to_bits, span)?;
+                }
+                let casted = if to_bits < 32 {
+                    self.builder
+                        .build_int_truncate(value.int_value(), destination_ty, "cast")
+                } else if to_bits > 32 {
+                    self.builder
+                        .build_int_z_extend(value.int_value(), destination_ty, "cast")
+                } else {
+                    Ok(value.int_value())
+                }
+                .expect("char to int");
+                Ok(CValue::int(to, casted))
+            }
+            (Ty::Int(from), Ty::Char) => {
+                let destination_ty = self.context.i32_type();
+                if !unchecked {
+                    self.check_int_to_char(value.int_value(), from, span)?;
+                }
+                let from_bits = self.int_type(from).get_bit_width();
+                let casted = if from_bits < 32 {
+                    self.builder
+                        .build_int_z_extend(value.int_value(), destination_ty, "cast")
+                } else if from_bits > 32 {
+                    self.builder
+                        .build_int_truncate(value.int_value(), destination_ty, "cast")
+                } else {
+                    Ok(value.int_value())
+                }
+                .expect("int to char");
+                Ok(CValue::char(casted))
+            }
+            (Ty::Char, Ty::Char) => Ok(value),
+            (Ty::Int(from), Ty::Float(to)) => {
+                let destination_ty = match to {
+                    FloatTy::F32 => self.context.f32_type(),
+                    FloatTy::F64 => self.context.f64_type(),
+                };
+                let casted = if from.is_signed() {
+                    self.builder
+                        .build_signed_int_to_float(value.int_value(), destination_ty, "cast")
+                } else {
+                    self.builder
+                        .build_unsigned_int_to_float(value.int_value(), destination_ty, "cast")
+                }
+                .expect("int to float");
+                Ok(CValue::float(to, casted))
+            }
+            (Ty::Float(from), Ty::Float(to)) => {
+                if from == to {
+                    return Ok(value);
+                }
+                let destination_ty = match to {
+                    FloatTy::F32 => self.context.f32_type(),
+                    FloatTy::F64 => self.context.f64_type(),
+                };
+                let narrowing = matches!((from, to), (FloatTy::F64, FloatTy::F32));
+                if narrowing && !unchecked {
+                    self.check_float_narrow(value.float_value(), span)?;
+                }
+                let casted = if narrowing {
+                    self.builder
+                        .build_float_trunc(value.float_value(), destination_ty, "cast")
+                } else {
+                    self.builder
+                        .build_float_ext(value.float_value(), destination_ty, "cast")
+                }
+                .expect("float to float");
+                Ok(CValue::float(to, casted))
+            }
+            (Ty::Float(from), Ty::Int(to)) => {
+                let destination_ty = self.int_type(to);
+                if !unchecked {
+                    self.check_float_to_int(value.float_value(), from, to, span)?;
+                }
+                let casted = if to.is_signed() {
+                    self.builder
+                        .build_float_to_signed_int(value.float_value(), destination_ty, "cast")
+                } else {
+                    self.builder
+                        .build_float_to_unsigned_int(value.float_value(), destination_ty, "cast")
+                }
+                .expect("float to int");
+                Ok(CValue::int(to, casted))
+            }
+            (from, to) => unsupported(
+                &format!("casts from `{from}` to `{to}`"),
+                span,
+            ),
         }
+    }
 
-        let from_bits = self.int_type(from).get_bit_width();
-        let to_bits = self.int_type(to).get_bit_width();
-        let destination_ty = self.int_type(to);
+    /// Emit `panic[R1001]` when `bad` is true, continuing on the false branch.
+    fn guard_overflow(&mut self, bad: IntValue<'ctx>, span: Span, label: &str) -> GResult<()> {
+        let ok_bb = self.append_block(&format!("{label}.ok"));
+        let panic_bb = self.append_block(&format!("{label}.overflow"));
+        self.builder
+            .build_conditional_branch(bad, panic_bb, ok_bb)
+            .expect("branch on overflow guard");
+        self.builder.position_at_end(panic_bb);
+        self.emit_set_loc(span);
+        self.call_runtime_void("tess_panic_overflow", &[]);
+        self.builder.build_unreachable().expect("unreachable");
+        self.builder.position_at_end(ok_bb);
+        Ok(())
+    }
 
-        if to_bits < from_bits && !unchecked {
-            self.check_range(value.int_value(), from, to, span)?;
-        }
+    /// Reject an unsigned value that does not fit into `to_bits`.
+    fn check_unsigned_upper(
+        &mut self,
+        value: IntValue<'ctx>,
+        to_bits: u32,
+        span: Span,
+    ) -> GResult<()> {
+        let source_ty = value.get_type();
+        let max = self.const_int_value(source_ty, (1i128 << to_bits) - 1);
+        let above = self
+            .builder
+            .build_int_compare(IntPredicate::UGT, value, max, "above")
+            .expect("unsigned upper bound");
+        self.guard_overflow(above, span, "cast")
+    }
 
-        let casted = if to_bits < from_bits {
+    /// `Int as Char` must stay within the Unicode scalar range.
+    fn check_int_to_char(
+        &mut self,
+        value: IntValue<'ctx>,
+        from: IntTy,
+        span: Span,
+    ) -> GResult<()> {
+        let source_ty = self.int_type(from);
+        let max = self.const_int_value(source_ty, 0x10FFFF);
+        let above = self
+            .builder
+            .build_int_compare(IntPredicate::UGT, value, max, "char.above")
+            .expect("char upper bound");
+        let bad = if from.is_signed() {
+            let below = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::SLT,
+                    value,
+                    source_ty.const_zero(),
+                    "char.below",
+                )
+                .expect("char lower bound");
             self.builder
-                .build_int_truncate(value.int_value(), destination_ty, "cast")
-        } else if to_bits > from_bits && from.is_signed() {
-            self.builder
-                .build_int_s_extend(value.int_value(), destination_ty, "cast")
-        } else if to_bits > from_bits {
-            self.builder
-                .build_int_z_extend(value.int_value(), destination_ty, "cast")
+                .build_or(below, above, "char.range")
+                .expect("char range")
         } else {
-            Ok(value.int_value())
-        }
-        .expect("cast");
-        Ok(CValue::int(to, casted))
+            above
+        };
+        self.guard_overflow(bad, span, "cast")
+    }
+
+    /// `Float64 as Float32` must not overflow the narrower representation.
+    fn check_float_narrow(&mut self, value: FloatValue<'ctx>, span: Span) -> GResult<()> {
+        let max_value = self.context.f64_type().const_float(f32::MAX as f64);
+        let min_value = self.context.f64_type().const_float(-(f32::MAX as f64));
+        let above = self
+            .builder
+            .build_float_compare(FloatPredicate::OGT, value, max_value, "narrow.above")
+            .expect("float narrow upper");
+        let below = self
+            .builder
+            .build_float_compare(FloatPredicate::OLT, value, min_value, "narrow.below")
+            .expect("float narrow lower");
+        let bad = self
+            .builder
+            .build_or(above, below, "narrow.range")
+            .expect("float narrow range");
+        self.guard_overflow(bad, span, "cast")
+    }
+
+    /// `Float as Int` rejects NaN and out-of-range values (R1001).
+    fn check_float_to_int(
+        &mut self,
+        value: FloatValue<'ctx>,
+        from: FloatTy,
+        to: IntTy,
+        span: Span,
+    ) -> GResult<()> {
+        let float_ty = match from {
+            FloatTy::F32 => self.context.f32_type(),
+            FloatTy::F64 => self.context.f64_type(),
+        };
+        let bits = self.int_type(to).get_bit_width();
+        let (lo, hi) = if to.is_signed() {
+            (
+                -(2f64.powi(bits as i32 - 1)),
+                2f64.powi(bits as i32 - 1),
+            )
+        } else {
+            (0.0, 2f64.powi(bits as i32))
+        };
+        let lower = self
+            .builder
+            .build_float_compare(
+                FloatPredicate::OGE,
+                value,
+                float_ty.const_float(lo),
+                "f2i.lower",
+            )
+            .expect("float to int lower");
+        let upper = self
+            .builder
+            .build_float_compare(
+                FloatPredicate::OLT,
+                value,
+                float_ty.const_float(hi),
+                "f2i.upper",
+            )
+            .expect("float to int upper");
+        let in_range = self
+            .builder
+            .build_and(lower, upper, "f2i.range")
+            .expect("float to int range");
+        let bad = self
+            .builder
+            .build_not(in_range, "f2i.bad")
+            .expect("float to int bad");
+        self.guard_overflow(bad, span, "cast")
     }
 
     fn check_range(
@@ -3694,6 +4067,15 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 .builder
                 .build_int_compare(IntPredicate::EQ, left.int_value(), right.int_value(), "eq")
                 .expect("literal compare")),
+            (Ty::Float(_), Ty::Float(_)) => Ok(self
+                .builder
+                .build_float_compare(
+                    FloatPredicate::OEQ,
+                    left.float_value(),
+                    right.float_value(),
+                    "feq",
+                )
+                .expect("float literal compare")),
             (Ty::String, Ty::String) => {
                 let equal = self
                     .call_runtime_value("tess_str_eq", &[left.basic(), right.basic()])
@@ -3722,7 +4104,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             Ty::String => {
                 return self.compile_string_method(receiver, &receiver_ty, method, args, span)
             }
-            Ty::Int(_) | Ty::Bool => {
+            Ty::Int(_) | Ty::Bool | Ty::Float(_) | Ty::Char => {
                 return self.compile_primitive_method(receiver, &base, method, args, span)
             }
             Ty::Array(_) | Ty::ArrayN(_, _) => {
@@ -3920,6 +4302,24 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 let result = self
                     .call_runtime_value("tess_bool_to_str", &[widened.into()])
                     .expect("bool to string");
+                Ok(CValue::string(result.into_pointer_value(), true))
+            }
+            (Ty::Float(FloatTy::F32), "to_string") if args.is_empty() => {
+                let result = self
+                    .call_runtime_value("tess_f32_to_str", &[value.float_value().into()])
+                    .expect("float to string");
+                Ok(CValue::string(result.into_pointer_value(), true))
+            }
+            (Ty::Float(FloatTy::F64), "to_string") if args.is_empty() => {
+                let result = self
+                    .call_runtime_value("tess_f64_to_str", &[value.float_value().into()])
+                    .expect("float to string");
+                Ok(CValue::string(result.into_pointer_value(), true))
+            }
+            (Ty::Char, "to_string") if args.is_empty() => {
+                let result = self
+                    .call_runtime_value("tess_char_to_str", &[value.int_value().into()])
+                    .expect("char to string");
                 Ok(CValue::string(result.into_pointer_value(), true))
             }
             (Ty::Int(_), "abs") if args.is_empty() => Ok(value),
@@ -6977,6 +7377,24 @@ fn parse_format_template(template: &str) -> Vec<FormatPart> {
         parts.push(FormatPart::Text(text));
     }
     parts
+}
+
+fn parse_float_literal(raw: &str) -> Option<(f64, Option<FloatTy>)> {
+    let text = raw.trim();
+    let (body, suffix) = if let Some(stripped) = text.strip_suffix("f32") {
+        (stripped, Some(FloatTy::F32))
+    } else if let Some(stripped) = text.strip_suffix("f64") {
+        (stripped, Some(FloatTy::F64))
+    } else {
+        (text, None)
+    };
+    let cleaned: String = body.chars().filter(|ch| *ch != '_').collect();
+    let parsed: f64 = cleaned.parse().ok()?;
+    let value = match suffix {
+        Some(FloatTy::F32) => parsed as f32 as f64,
+        _ => parsed,
+    };
+    Some((value, suffix))
 }
 
 fn parse_int_literal(raw: &str) -> Option<(i128, Option<IntTy>)> {

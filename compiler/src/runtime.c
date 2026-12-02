@@ -340,6 +340,162 @@ TessStr *tess_bool_to_str(int32_t value) {
     return tess_str_new("false", 5);
 }
 
+/* Shortest-ish `%g` formatting shared by both float widths. The two compilers
+ * call the same runtime, so their output is identical by construction. */
+static TessStr *tess_float_to_str(double value, int digits) {
+    char buffer[64];
+    int written = snprintf(buffer, sizeof(buffer), "%.*g", digits, value);
+    if (written < 0) {
+        return tess_str_new(NULL, 0);
+    }
+    if ((size_t)written >= sizeof(buffer)) {
+        written = (int)(sizeof(buffer) - 1);
+    }
+    return tess_str_new(buffer, (int64_t)written);
+}
+
+TessStr *tess_f64_to_str(double value) {
+    return tess_float_to_str(value, 15);
+}
+
+TessStr *tess_f32_to_str(float value) {
+    return tess_float_to_str((double)value, 7);
+}
+
+/* Encode one Unicode scalar value as UTF-8. Returns the byte length. */
+static int tess_utf8_encode(uint32_t code, char *out) {
+    if (code <= 0x7Fu) {
+        out[0] = (char)code;
+        return 1;
+    }
+    if (code <= 0x7FFu) {
+        out[0] = (char)(0xC0u | (code >> 6));
+        out[1] = (char)(0x80u | (code & 0x3Fu));
+        return 2;
+    }
+    if (code <= 0xFFFFu) {
+        out[0] = (char)(0xE0u | (code >> 12));
+        out[1] = (char)(0x80u | ((code >> 6) & 0x3Fu));
+        out[2] = (char)(0x80u | (code & 0x3Fu));
+        return 3;
+    }
+    out[0] = (char)(0xF0u | (code >> 18));
+    out[1] = (char)(0x80u | ((code >> 12) & 0x3Fu));
+    out[2] = (char)(0x80u | ((code >> 6) & 0x3Fu));
+    out[3] = (char)(0x80u | (code & 0x3Fu));
+    return 4;
+}
+
+TessStr *tess_char_to_str(int32_t value) {
+    uint32_t code = (uint32_t)value;
+    if (code > 0x10FFFFu || (code >= 0xD800u && code <= 0xDFFFu)) {
+        code = 0xFFFDu;
+    }
+    char buffer[4];
+    int len = tess_utf8_encode(code, buffer);
+    return tess_str_new(buffer, (int64_t)len);
+}
+
+/* Decode the first UTF-8 scalar in `text`. Invalid input yields U+FFFD. */
+static uint32_t tess_utf8_decode_first(const unsigned char *text) {
+    if (text == NULL || text[0] == 0) {
+        return 0xFFFDu;
+    }
+    unsigned char b0 = text[0];
+    if ((b0 & 0x80u) == 0) {
+        return b0;
+    }
+    uint32_t code = 0xFFFDu;
+    int extra = 0;
+    if ((b0 & 0xE0u) == 0xC0u) {
+        code = b0 & 0x1Fu;
+        extra = 1;
+    } else if ((b0 & 0xF0u) == 0xE0u) {
+        code = b0 & 0x0Fu;
+        extra = 2;
+    } else if ((b0 & 0xF8u) == 0xF0u) {
+        code = b0 & 0x07u;
+        extra = 3;
+    } else {
+        return 0xFFFDu;
+    }
+    for (int i = 1; i <= extra; i++) {
+        unsigned char b = text[i];
+        if ((b & 0xC0u) != 0x80u) {
+            return 0xFFFDu;
+        }
+        code = (code << 6) | (b & 0x3Fu);
+    }
+    return code;
+}
+
+static int tess_hex_digit(unsigned char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+/* Character-literal payload (raw text between the single quotes) to codepoint.
+ * Handles the simple escapes plus `\u{...}`; otherwise decodes one UTF-8
+ * scalar. The bootstrap lexer stores the raw literal text. */
+int32_t tess_char_code(const char *text) {
+    if (text == NULL || text[0] == 0) {
+        return 0xFFFD;
+    }
+    const unsigned char *raw = (const unsigned char *)text;
+    if (raw[0] == '\\' && raw[1] != 0) {
+        unsigned char escape = raw[1];
+        switch (escape) {
+        case 'n':
+            return 10;
+        case 'r':
+            return 13;
+        case 't':
+            return 9;
+        case '0':
+            return 0;
+        case '\\':
+            return 92;
+        case '\'':
+            return 39;
+        case '"':
+            return 34;
+        case 'u': {
+            if (raw[2] != '{') {
+                return 0xFFFD;
+            }
+            uint32_t code = 0;
+            int any = 0;
+            int i = 3;
+            while (raw[i] != 0 && raw[i] != '}') {
+                int digit = tess_hex_digit(raw[i]);
+                if (digit < 0) {
+                    return 0xFFFD;
+                }
+                code = code * 16u + (uint32_t)digit;
+                any = 1;
+                i++;
+            }
+            if (!any || raw[i] != '}' || code > 0x10FFFFu
+                || (code >= 0xD800u && code <= 0xDFFFu)) {
+                return 0xFFFD;
+            }
+            return (int32_t)code;
+        }
+        default:
+            return 0xFFFD;
+        }
+    }
+    return (int32_t)tess_utf8_decode_first(raw);
+}
+
 void tess_print(TessStr *s) {
     if (s != NULL && s->len > 0) {
         fwrite(s->data, 1, (size_t)s->len, stdout);

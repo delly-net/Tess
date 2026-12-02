@@ -225,7 +225,7 @@ fn build_produces_a_runnable_executable() {
 
 #[test]
 fn unsupported_features_report_e4008() {
-    let source = "fn main() -> Unit {\n    let x = 1.5;\n    return;\n}\n";
+    let source = "fn main() -> Unit {\n    let f = fn(x: Int) -> Int { return x; };\n    return;\n}\n";
     let outcome = tessc::check_source(source);
     assert!(
         outcome.diagnostics.is_empty(),
@@ -233,10 +233,24 @@ fn unsupported_features_report_e4008() {
         outcome.diagnostics
     );
     let error = tessc::codegen::generate_llvm(&outcome.program, "unsupported")
-        .expect_err("floating-point literals are not supported");
+        .expect_err("lambdas are not code-generated yet");
     assert!(
         error.iter().any(|diagnostic| diagnostic.code == "E4008"),
         "expected E4008, got {error:?}"
+    );
+}
+
+#[test]
+fn float_and_char_literals_run() {
+    if !clang_available() {
+        eprintln!("skipping: clang not found");
+        return;
+    }
+    let (code, stdout, stderr) = run_fixture("run/m7/float_char.tess");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(
+        stdout,
+        "sum=8 ratio=2.25 neg=-3.5 ch=A next=B code=65\n1.5 A\nmatch=A\n"
     );
 }
 

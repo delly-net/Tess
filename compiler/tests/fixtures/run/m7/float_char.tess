@@ -1,0 +1,34 @@
+fn main() -> Unit {
+    let a: Float64 = 3.5;
+    let b = 2.0;
+    let sum = a * b + 1.0;
+    let ratio = 9.0 / 4.0;
+    let negative = -a;
+    let ch = 'A';
+    let next = 66 as Char;
+    let wide: Float32 = 1.5f32;
+    print(format(
+        "sum={} ratio={} neg={} ch={} next={} code={}\n",
+        sum,
+        ratio,
+        negative,
+        ch,
+        next,
+        ch as Int
+    ));
+    print(format("{} {}\n", wide.to_string(), ch.to_string()));
+    match (ch) {
+        case 'A' => {
+            print("match=A\n");
+        }
+        default => {
+            print("match=other\n");
+        }
+    }
+    assert(sum == 8.0, "sum");
+    assert(ratio > 2.0, "ratio");
+    assert(ch < 'Z', "cmp");
+    assert((ch as Int) == 65, "code");
+    assert(next == 'B', "int to char");
+    return;
+}

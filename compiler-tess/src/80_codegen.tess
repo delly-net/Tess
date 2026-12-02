@@ -1259,6 +1259,17 @@ fn cg_global_string(self: &var Self, text: String) -> String {
     return value;
 }
 
+/// Emit a raw NUL-terminated C string constant and return its symbol. Used by
+/// character literals, whose payload is decoded by `@tess_char_code`.
+fn cg_global_cstr(self: &var Self, text: String) -> String {
+    self.global_seq = self.global_seq + 1;
+    let name = "@.cstr." + self.global_seq.to_string();
+    let len = text.len() + 1;
+    self.globals = self.globals + name + " = private unnamed_addr constant ["
+        + len.to_string() + " x i8] c\"" + cg_escape_ir(text) + "\\00\"\n";
+    return name;
+}
+
 fn cg_zero(self: &Self, ty: Ty) -> String {
     match (ty) {
         case TBool => {
@@ -1858,6 +1869,10 @@ fn cg_runtime_decls(self: &Self) -> String {
     out = out + "declare ptr @tess_str_chars(ptr)\n";
     out = out + "declare ptr @tess_i64_to_str(i64)\n";
     out = out + "declare ptr @tess_bool_to_str(i32)\n";
+    out = out + "declare ptr @tess_f64_to_str(double)\n";
+    out = out + "declare ptr @tess_f32_to_str(float)\n";
+    out = out + "declare ptr @tess_char_to_str(i32)\n";
+    out = out + "declare i32 @tess_char_code(ptr)\n";
     out = out + "declare void @tess_print(ptr)\n";
     out = out + "declare void @tess_eprint(ptr)\n";
     out = out + "declare void @tess_eprintln(ptr)\n";

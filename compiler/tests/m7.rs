@@ -151,6 +151,10 @@ fn bootstrap_compiles_and_runs_language_subset() {
         ("run/m7/arc_strings.tess", "30001\n"),
         ("run/m7/arc_arrays.tess", "10050095000\n"),
         ("run/m7/arc_nested.tess", "50092802\n"),
+        (
+            "run/m7/float_char.tess",
+            "sum=8 ratio=2.25 neg=-3.5 ch=A next=B code=65\n1.5 A\nmatch=A\n",
+        ),
     ];
 
     for (relative, expected) in cases {

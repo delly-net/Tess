@@ -48,7 +48,7 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
   - 官方 Windows 安装包只提供 `LLVM-C.dll` + `LLVM-C.lib`（没有 `llvm-config` 或静态库），因此本项目使用 `no-llvm-linking`，由 `build.rs` 显式链接 `LLVM-C.lib`，并在构建时把 `LLVM-C.dll` 复制到 `target/<profile>`、`deps`、`examples` 目录。
   - 可通过 `TESS_LLVM_PREFIX` 或 `LLVM_SYS_231_PREFIX` 指定 LLVM 安装前缀。
   - `tessc build/run` 需要 `clang`：优先 `TESS_CLANG`，其次 LLVM 前缀下的 `bin/clang.exe`，最后从 `PATH` 查找。
-  - Windows（MSVC 目标）构建会把 `design/icon/tess.ico` 与版本信息（产品名 `Tess Language`、作者 `delly-net`、版本 `0.2.9.0`）嵌入 `tessc.exe` 与 `tess.exe`：`build.rs` 生成 `.rc`，调用 LLVM 自带的 `bin/llvm-rc.exe` 编译为 `.res` 后交给链接器。非 Windows 或非 MSVC 目标跳过资源嵌入。
+  - Windows（MSVC 目标）构建会把 `design/icon/tess.ico` 与版本信息（产品名 `Tess Language`、作者 `delly-net`、版本 `0.2.10.0`）嵌入 `tessc.exe` 与 `tess.exe`：`build.rs` 生成 `.rc`，调用 LLVM 自带的 `bin/llvm-rc.exe` 编译为 `.res` 后交给链接器。非 Windows 或非 MSVC 目标跳过资源嵌入。
 
 ## 构建与运行
 
@@ -197,9 +197,9 @@ JSON Lines 字段与规范 §7.3 一致：`code`、`severity`、`message`、`spa
 - **内存回收**：String 使用 ARC；M5 起动态数组使用引用计数缓冲 + COW，数组局部变量退出作用域/重赋值时释放缓冲（`push` 按容量翻倍复用缓冲，摊还 O(1)），`[String]` 缓冲归零时递归释放元素；String 局部变量重赋值时释放旧值（先 retain 新值，`s = s` 安全）。数组对象壳（16 字节）以及数组元素为 struct/enum 时的字段仍不递归释放（由进程生命周期回收）；struct/enum 字段本身（含嵌套与 enum 载荷）已递归回收。完整逃逸分析由 LLVM 承担。详见下节 M5 说明。不会产生悬垂或双重释放。
 - 泛型单态化按调用点具体类型懒生成；`impl<T>` 的泛型参数由接收者类型实参绑定（泛型 impl 语法受 M1 支持范围限制）。
 - M1 的类型推导限制同样作用于 M3：无法从上下文推断类型实参的裸泛型变体（如 `Maybe::No` 无载荷且无注释）会报 E4003/E4001，需显式标注或构造带载荷的值。
-- `format` 目前要求字面量模板；`{}` 占位符数量必须与参数一致，参数支持 String/Int/Bool。
+- `format` 目前要求字面量模板；`{}` 占位符数量必须与参数一致，参数支持 String/Int/Bool/Float/Char。
 - 标准库实现 §8 的 CLI 关键子集（见 M4 说明）；`std::map`、`std::json` 仍未实现并以 `E4008` 拒绝。
-- 浮点数、字符字面量、lambda、`unsafe` 块代码生成仍以 `E4008` 拒绝。
+- 浮点数与字符字面量已支持代码生成：`Float32`/`Float64` 字面量、浮点算术与比较、`Char` 字面量与比较、`as` 数值转换（含浮点↔整数、整数↔字符的越界检查）、`format` 与 `to_string` 的浮点/字符格式化。lambda 与 `unsafe` 块代码生成仍以 `E4008` 拒绝。
 - 整数溢出、除零、`as` 收窄越界与数组越界通过运行时 `panic[R1001]/panic[R1003]` 报告，退出码 1。
 - Windows 下 stdout 为文本模式，`\n` 可能输出为 `\r\n`。
 - `main` 支持 `fn main() -> Unit` 与 `fn main() -> Result<Unit, Error>`。
@@ -228,4 +228,4 @@ cargo test
 | --- | --- |
 | M4 ✅ | DWARF、panic 结构化报告、DAP、`tess fmt`/`doc`、标准库补全 |
 | M5 ✅ | 动态数组 COW 与缓冲回收、`String +`/`chars()`、`compiler-tess` 前端自举；内联/逃逸由 LLVM `-O2` 承担 |
-| 后续 | `std::map`/`std::json`、浮点/字符/lambda/`unsafe` 代码生成 |
+| 后续 | `std::map`/`std::json`、lambda/`unsafe` 代码生成 |

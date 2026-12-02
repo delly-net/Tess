@@ -290,7 +290,7 @@ Every diagnostic carries a 1-based line/column span. Diagnostics are sorted dete
 
 - **Borrow checking is conservative.** It covers assignment-target mutability, `&var` validity, conflicting borrows within a single call, references only as function parameters (storing a borrow in a local binding is rejected), and liveness of stored borrows across statements within their scope. Control-flow-sensitive analysis is not implemented.
 - **One file is one module.** Multi-file module resolution and cross-module visibility (`E3002`) are not yet supported.
-- **Some language features are not code-generated yet.** Floats, character literals, lambdas, and `unsafe` blocks are rejected with `E4008`; `std::map` and `std::json` are not implemented.
+- **Some language features are not code-generated yet.** Lambdas and `unsafe` blocks are rejected with `E4008`; `std::map` and `std::json` are not implemented. Float and character literals (including arithmetic, comparisons, casts, and formatting) are supported.
 - **Composite fields are recursively reclaimed with one boundary.** String/array references stored in `struct`/`enum` fields (including nested structs/enums and enum/Option/Result payloads) are retained on copy and released at scope exit, reassignment, or field replacement. Arrays whose *elements* are struct/enum values, and the 16-byte array object shell, are still not recursively released.
 - **The bootstrap compiler implements a core semantic subset.** Trait-bound merging and scoped borrow liveness match the reference, while full trait inheritance/associated-type inference remains out of scope; see [its limitations](compiler-tess/README.md#限制) for details.
 

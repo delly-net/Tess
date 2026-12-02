@@ -206,6 +206,12 @@ fn runtime_safety_matches_reference() {
             "call void @tess_panic_overflow()",
             "",
         ),
+        (
+            "run/err/float_cast_overflow.tess",
+            "R1001",
+            "fptosi",
+            "call void @tess_panic_overflow()",
+        ),
     ];
 
     for (relative, expected_code, ir_marker, ir_marker2) in cases {

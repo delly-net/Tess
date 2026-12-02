@@ -445,6 +445,7 @@ impl Lexer {
 
     fn lex_char(self: &var Self, sl: Int, sc: Int) -> Unit {
         self.bump();
+        let content_start = self.index;
         var has_value = false;
         var had_escape_error = false;
         let first = self.peek();
@@ -461,6 +462,7 @@ impl Lexer {
             has_value = true;
             self.bump();
         }
+        let content_end = self.index;
 
         var closed = false;
         if (self.peek() == "'") {
@@ -490,7 +492,7 @@ impl Lexer {
                 sc,
             );
         }
-        self.push_token("char", "", sl, sc);
+        self.push_token("char", self.slice_range(content_start, content_end), sl, sc);
         return;
     }
 
