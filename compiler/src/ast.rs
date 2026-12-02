@@ -102,8 +102,61 @@ impl Decl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportDecl {
     pub visibility: Visibility,
-    pub module: Path,
+    pub source: ImportSource,
+    /// Internal explicit alias used when the module loader lowers a built-in
+    /// standard library import into a per-module unique alias. Source-level
+    /// imports always leave this as `None` (the alias is the last path
+    /// segment), and `import <module> as <alias>;` is rejected by `E2001`.
+    pub alias: Option<Ident>,
     pub span: Span,
+}
+
+impl ImportDecl {
+    pub fn module_path(&self) -> Option<&Path> {
+        match &self.source {
+            ImportSource::Module(path) => Some(path),
+            ImportSource::File(_) => None,
+        }
+    }
+
+    /// The name this import binds in the importing module's namespace.
+    pub fn alias_name(&self) -> Option<&Ident> {
+        if let Some(alias) = &self.alias {
+            return Some(alias);
+        }
+        match &self.source {
+            ImportSource::Module(path) => path.segments.last(),
+            ImportSource::File(file) => Some(&file.alias),
+        }
+    }
+
+    /// Full `a::b` module path for built-in standard library dispatch.
+    pub fn module_full(&self) -> Option<String> {
+        self.module_path().map(|path| {
+            path.segments
+                .iter()
+                .map(|segment| segment.name.as_str())
+                .collect::<Vec<_>>()
+                .join("::")
+        })
+    }
+}
+
+/// Where an `import` declaration takes its definitions from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportSource {
+    /// Existing `import std::fs;` / `import plugin::name;` form.
+    Module(Path),
+    /// v0.4 `import "relative/path.tess" as alias;` form.
+    File(FileImport),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileImport {
+    /// Raw decoded string literal contents (as written, before validation).
+    pub path: String,
+    pub path_span: Span,
+    pub alias: Ident,
 }
 
 #[derive(Debug, Clone, PartialEq)]

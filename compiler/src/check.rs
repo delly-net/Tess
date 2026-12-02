@@ -133,6 +133,7 @@ struct FnInfo {
     params: Vec<ParamInfo>,
     ret: Ty,
     span: Span,
+    visibility: Visibility,
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +141,8 @@ struct MethodDef {
     name: String,
     info: FnInfo,
     self_ty: Ty,
+    visibility: Visibility,
+    trait_impl: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -428,6 +431,9 @@ struct Checker {
     diagnostics: Vec<Diagnostic>,
     infer: Infer,
     ctx: Option<FnCtx>,
+    /// Canonical module key of the declaration currently being checked
+    /// ("" for the root module), used for cross-module `pub` checks.
+    current_module: String,
     /// Every expression type encountered during checking, resolved on exit.
     recorded: Vec<(Span, Ty)>,
 }
@@ -449,6 +455,7 @@ impl Checker {
             diagnostics: Vec::new(),
             infer: Infer::new(),
             ctx: None,
+            current_module: String::new(),
             recorded: Vec::new(),
         };
         checker.install_prelude();
@@ -523,6 +530,8 @@ impl Checker {
             trait_name: None,
             methods: vec![MethodDef {
                 name: "new".to_string(),
+                visibility: Visibility::Public,
+                trait_impl: false,
                 info: FnInfo {
                     generics: vec![],
                     bounds: HashMap::new(),
@@ -532,6 +541,7 @@ impl Checker {
                     }],
                     ret: error_ty.clone(),
                     span: Span::default(),
+                    visibility: Visibility::Public,
                 },
                 self_ty: error_ty,
             }],
@@ -719,15 +729,17 @@ impl Checker {
     fn collect(&mut self, program: &Program) {
         for decl in &program.decls {
             if let Decl::Import(import) = decl {
-                if let Some(last) = import.module.segments.last() {
-                    let full = import
-                        .module
-                        .segments
-                        .iter()
-                        .map(|s| s.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join("::");
-                    self.imports.insert(last.name.clone(), full);
+                if matches!(import.visibility, Visibility::Public) {
+                    self.error(
+                        "E3005",
+                        "re-exporting imports is not supported in v0.4",
+                        import.span,
+                    );
+                }
+                if let Some(full) = import.module_full() {
+                    if let Some(alias) = import.alias_name() {
+                        self.imports.insert(alias.name.clone(), full);
+                    }
                 }
             }
         }
@@ -735,6 +747,7 @@ impl Checker {
         for decl in &program.decls {
             match decl {
                 Decl::Struct(item) => {
+                    self.current_module = module_owner(&item.name.name);
                     let generics = generics_of(&item.generics);
                     self.register_type(&item.name, generics, TypeKind::Struct);
                 }
@@ -834,6 +847,8 @@ impl Checker {
                             name: sig.name.name.clone(),
                             info,
                             self_ty: self_ty.clone(),
+                            visibility: Visibility::Public,
+                            trait_impl: true,
                         });
                     }
                     self.traits.insert(name, TraitInfo { methods });
@@ -878,16 +893,22 @@ impl Checker {
                     self.consts.insert(name, ty);
                 }
                 Decl::Impl(item) => {
+                    if let Some(name) = type_path_name(&item.self_ty) {
+                        self.current_module = module_owner(&name);
+                    }
                     let self_ty = self.resolve_type(&item.self_ty, &[], None);
                     let self_name = self.type_name_of(&self_ty);
                     let trait_name = item.trait_ty.as_ref().and_then(type_path_name);
                     let mut methods = Vec::new();
+                    let trait_impl = trait_name.is_some();
                     for method in &item.methods {
                         let info = self.build_fn_info(method, Some(&self_ty));
                         methods.push(MethodDef {
                             name: method.name.name.clone(),
                             info,
                             self_ty: self_ty.clone(),
+                            visibility: method.visibility,
+                            trait_impl,
                         });
                     }
                     self.impls.push(ImplInfo {
@@ -1144,6 +1165,7 @@ impl Checker {
             params,
             ret,
             span: decl.span,
+            visibility: decl.visibility,
         }
     }
 
@@ -1173,6 +1195,7 @@ impl Checker {
             params,
             ret,
             span: sig.span,
+            visibility: Visibility::Public,
         }
     }
 
@@ -1184,6 +1207,7 @@ impl Checker {
         for decl in &program.decls {
             match decl {
                 Decl::Const(item) => {
+                    self.current_module = module_owner(&item.name.name);
                     let start = self.infer.len();
                     let declared = self
                         .consts
@@ -1205,11 +1229,15 @@ impl Checker {
                     self.finalize(start);
                 }
                 Decl::Fn(item) => {
+                    self.current_module = module_owner(&item.name.name);
                     if let Some(info) = self.functions.get(&item.name.name).cloned() {
                         self.check_fn(&info, &item.body, None);
                     }
                 }
                 Decl::Impl(item) => {
+                    if let Some(name) = type_path_name(&item.self_ty) {
+                        self.current_module = module_owner(&name);
+                    }
                     let self_ty = self.resolve_type(&item.self_ty, &[], None);
                     let self_name = self.type_name_of(&self_ty);
                     let trait_name = item.trait_ty.as_ref().and_then(type_path_name);
@@ -1240,16 +1268,19 @@ impl Checker {
                     }
                 }
                 Decl::Test(item) => {
+                    self.current_module = String::new();
                     let info = FnInfo {
                         generics: vec![],
                         bounds: HashMap::new(),
                         params: vec![],
                         ret: Ty::Unit,
                         span: item.span,
+                        visibility: Visibility::Public,
                     };
                     self.check_fn(&info, &item.body, None);
                 }
                 Decl::Struct(item) => {
+                    self.current_module = module_owner(&item.name.name);
                     let generics = generics_of(&item.generics);
                     if let Some(info) = self.structs.get(&item.name.name).cloned() {
                         for field in &item.fields {
@@ -2096,6 +2127,7 @@ impl Checker {
         }
 
         if let Some(info) = self.find_assoc_fn(first, segments.last().unwrap().name.as_str()) {
+            self.check_assoc_visible(first, &info, path.span);
             return fn_ty(&info);
         }
         self.error(
@@ -2272,6 +2304,7 @@ impl Checker {
         }
 
         if let Some(info) = self.find_assoc_fn(&first, segments.last().unwrap().name.as_str()) {
+            self.check_assoc_visible(&first, &info, path.span);
             return self.call_fn(&info, args, span);
         }
         self.error(
@@ -2350,6 +2383,18 @@ impl Checker {
             }
         }
         None
+    }
+
+    fn check_assoc_visible(&mut self, type_name: &str, info: &FnInfo, span: Span) {
+        if matches!(info.visibility, Visibility::Private)
+            && module_owner(type_name) != self.current_module
+        {
+            self.error(
+                "E3002",
+                format!("associated function on `{type_name}` is private"),
+                span,
+            );
+        }
     }
 
     fn find_method(&self, type_name: &str, method: &str) -> Option<MethodDef> {
@@ -2432,6 +2477,16 @@ impl Checker {
             );
             return Ty::Error;
         };
+        if !def.trait_impl
+            && matches!(def.visibility, Visibility::Private)
+            && module_owner(name) != self.current_module
+        {
+            self.error(
+                "E3002",
+                format!("method `{}` is private in `{name}`", method.name),
+                method.span,
+            );
+        }
         let (params, ret, _map) = self.instantiate_fn(&def.info);
         if params.is_empty() {
             self.error(
@@ -2714,7 +2769,15 @@ impl Checker {
                     );
                     return Ty::Error;
                 };
-                let _ = field_info.visibility;
+                if matches!(field_info.visibility, Visibility::Private)
+                    && module_owner(&name) != self.current_module
+                {
+                    self.error(
+                        "E3002",
+                        format!("field `{}` is private in `{name}`", field.name),
+                        field.span,
+                    );
+                }
                 subst_generics(&field_info.ty, &info.generics, &targs)
             }
             Ty::Enum(name, _) => {
@@ -2769,7 +2832,15 @@ impl Checker {
                 self.infer_expr(&init.value);
                 continue;
             };
-            let _ = field_info.visibility;
+            if matches!(field_info.visibility, Visibility::Private)
+                && module_owner(&name) != self.current_module
+            {
+                self.error(
+                    "E3002",
+                    format!("field `{}` is private in `{name}`", init.name.name),
+                    init.name.span,
+                );
+            }
             let expected = subst_generics(&field_info.ty, &info.generics, &targs);
             let actual = self.infer_expr(&init.value);
             self.expect(&expected, &actual, init.value.span);
@@ -3373,6 +3444,13 @@ impl Checker {
 // Free helpers
 // ---------------------------------------------------------------------------
 
+/// Canonical module key encoded in a lowered declaration name (`math::add`).
+fn module_owner(name: &str) -> String {
+    name.split_once("::")
+        .map(|(key, _)| key.to_string())
+        .unwrap_or_default()
+}
+
 fn simple_fn(params: Vec<Ty>, ret: Ty) -> FnInfo {
     let params = params
         .into_iter()
@@ -3388,6 +3466,7 @@ fn simple_fn(params: Vec<Ty>, ret: Ty) -> FnInfo {
         params,
         ret,
         span: Span::default(),
+        visibility: Visibility::Public,
     }
 }
 

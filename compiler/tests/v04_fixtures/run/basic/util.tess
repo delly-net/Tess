@@ -1,0 +1,3 @@
+pub fn greet(name: String) -> Unit {
+    print("hello, " + name + "\n");
+}

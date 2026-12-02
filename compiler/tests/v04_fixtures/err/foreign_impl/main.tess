@@ -1,0 +1,8 @@
+import "model.tess" as model;
+impl model::Point {
+    pub fn bad(self: &Self) -> Int {
+        return self.x;
+    }
+}
+fn main() -> Unit {
+}

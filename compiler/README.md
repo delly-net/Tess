@@ -1,4 +1,4 @@
-# tessc — Tess 编译器（M0 前端 + M1 语义检查 + M2 原生代码生成 + M3 完整语言 + M4 工具链 + M5 性能与自举）
+# tessc — Tess 编译器（M0–M17：前端、语义、代码生成、工具链、自举、v0.3 动态库、v0.4 文件引入）
 
 Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/grammar/Tess基础语法规范.md)）的 Rust 参考实现。当前完成 **M0 前端骨架**、**M1 语义检查**、**M2 原生代码生成**、**M3 完整语言（含最小标准库与 `tess test`）**、**M4 工具链** 与 **M5 性能与前端自举**：
 
@@ -221,6 +221,7 @@ cargo test
 - M4 用例同时覆盖 DWARF（IR `!DILocation` + 二进制 `.debug_info`）、结构化 panic（位置/栈/JSON）与 DAP `initialize` 握手（无 `lldb-dap` 时跳过）。
 - M5 用例覆盖 COW 值语义/重赋值/迭代安全/字符串缓冲回收，以及 `compiler-tess` 的构建、全语料诊断一致性、JSONL 形状与自举自检。
 - CLI 集成测试校验退出码、JSON Lines 输出与 `--syntax-only`。
+- `m13.rs`–`m15.rs` 覆盖文件导入解析、路径/环/别名诊断、跨模块类型与运行输出、符号改写与 IR 确定性；`m17.rs` 覆盖标准库根解析、歧义、内置优先、CLI 覆盖环境变量与逻辑路径。
 - `m10.rs` 校验头文件/清单黄金文件、确定性、`abi verify/diff` 与 E9001–E9006 负例；`m11.rs` 在检测到 `clang` 时构建 cdylib、编译并运行 C 消费夹具（含 panic 边界与 10⁴ 次字符串往返），并用 `llvm-readobj` 检查导出符号集合。
 
 ## v0.3 M10–M11：动态库（C ABI）
@@ -246,6 +247,25 @@ cargo run -- abi diff old.json new.json
 - panic 在导出边界被捕获为状态 1；守卫可能跳过部分 ARC 清理（泄漏而非悬挂）。
 - M12（`import plugin::...`、加载器、`R11xx`、`std::dynlib`）尚未实现。
 
+## v0.4 M13–M17：文件引入与标准库目录
+
+- **文件引入**：`import "相对路径.tess" as 别名;`。路径相对引用文件所在目录，只接受 `/`、必须以 `.tess` 结尾、禁止绝对路径；规范化后去重，环报 `E3007`，别名冲突报 `E3008`，重导出报 `E3005`。
+- **模块图与降级**：`src/module.rs` 以偏移基址解析每个模块，解析别名与 `pub` 可见性后把 AST 规范名化为单一 Program（非根模块类型/函数带模块键），复用既有检查器与代码生成器；诊断按偏移回映射到源文件。
+- **可见性**：跨模块仅 `pub` 声明可访问（`E3002`），含字段与方法；公开签名暴露私有类型报 `E3010`；为其他模块类型写 `impl` 报 `E3011`。
+- **符号**：根模块保持 `tess_fn_*` / `tess_m_*`；非根函数为 `tess_m<id>_fn_*`，方法为 `tess_m<id>_m_*`。
+- **标准库目录**：`--stdlib-dir <dir>`（可重复，必须绝对路径，出现即替代 `TESS_STDLIB`）或 `TESS_STDLIB`（`;` 分隔）；`import std::<name>;` 在内置模块之外解析 `<根>/<name>.tess`，0 命中报 `E3005`、多根命中报 `E3009`，内置模块永远优先。`tess stdlib [std::<name>]` 打印根与解析结果（退出码 0/1/2）。
+- **工具链**：`check/build/run/test/dap/abi --lib` 图感知；`fmt/doc/--syntax-only` 保持单文件口径。
+
+```bash
+# 检查多文件程序
+cargo run -- check tests/v04_fixtures/ok/basic/main.tess
+# 运行并解析标准库根
+cargo run -- run --stdlib-dir D:/tess/std tests/v04_fixtures/stdlib/main/ok.tess
+# 查看当前环境解析到什么
+cargo run -- stdlib
+cargo run -- stdlib std::math
+```
+
 ## 后续里程碑
 
 | 阶段 | 范围 |
@@ -255,4 +275,6 @@ cargo run -- abi diff old.json new.json
 | M10 ✅ | `tess.toml` 契约、E9001–E9006、`tess_abi.h` / `<name>.h` / `.tessabi.json` 生成、`check --lib`、`abi verify/diff` |
 | M11 ✅ | cdylib 代码生成、导出包装、可见性、共享链接、panic 边界、句柄释放、C/Python 消费与符号检查 |
 | M12 📋 | L2 动态模块：插件清单、合成模块、蹦床、加载器、R11xx、`std::dynlib` |
+| M13–M15 ✅ | 文件引入语法、模块图加载、跨模块名称解析/可见性/类型身份、图感知代码生成与工具链 |
+| M17 ✅ | 标准库目录查找、`E3009`、`tess stdlib` |
 | 后续 | `std::map`/`std::json`；闭包捕获（非捕获 lambda 与 `unsafe` 已支持） |

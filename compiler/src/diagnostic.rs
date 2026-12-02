@@ -65,6 +65,20 @@ impl Diagnostic {
         self
     }
 
+    pub fn with_fix(
+        mut self,
+        kind: impl Into<String>,
+        span: Span,
+        text: impl Into<String>,
+    ) -> Self {
+        self.fixes.push(Fix {
+            kind: kind.into(),
+            span,
+            text: text.into(),
+        });
+        self
+    }
+
     /// Renders the diagnostic for a terminal, including a source excerpt.
     pub fn render_human(&self, file: &str, source: &str) -> String {
         let mut out = String::new();

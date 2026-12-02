@@ -1,0 +1,7 @@
+pub fn greet(name: String) -> Unit {
+    print("hello, " + name + "\n");
+}
+
+fn hidden() -> Unit {
+    print("hidden\n");
+}

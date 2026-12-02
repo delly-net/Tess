@@ -205,6 +205,7 @@ Note the explicit `return;`, mandatory semicolons, explicit parameter types, and
 | --- | --- |
 | **Core types** | `Int8/16/32/64`, `UInt8/16/32/64` (`Int` defaults to `Int64`), `Bool`, `Float32`/`Float64`, `Char`, `String`, tuples via structs/enums, `Option`, `Result`. |
 | **Declarations** | Functions (including recursion), `let`/`var`, `const`, `type` aliases, `struct` + `impl`, `enum`, `trait` (static dispatch), generic functions/types with monomorphization, non-capturing lambdas, and `unsafe` blocks. |
+| **Modules (v0.4)** | Relative-path file imports (`import "util.tess" as util;`), `pub` visibility, a static module graph, module-keyed type identity and symbols, and configurable standard library roots (`--stdlib-dir`, `TESS_STDLIB`, `tess stdlib`). Implemented in the Rust reference compiler; the bootstrap compiler still compiles single files. |
 | **Control flow** | `if`/`else if`/`else`, `while`, `for` over ranges and arrays, `break`, `continue`, `return`, `match` with exhaustiveness checking. |
 | **Error handling** | `Option`, `Result`, `?` propagation, `unwrap`/`is_some`/`is_none`/`is_ok`/`is_err`/`unwrap_err`. |
 | **Collections** | Fixed and dynamic arrays, `len`, `is_empty`, `get`, `push`, `set`, `pop`, `slice`, `contains`, `sort`; COW value semantics. |
@@ -228,7 +229,7 @@ Note the explicit `return;`, mandatory semicolons, explicit parameter types, and
 | **M8** | Bootstrap toolchain: `test`, `fmt`, `doc`, `dap`, debug info, JSON errors. | ✅ |
 | **v0.2** | Runtime correctness, behavior alignment, and semantics/UX improvements ([plan](design/plan/v0.2升级计划.md)). | 🚧 |
 | **v0.3** | Dynamic libraries and type-safe dynamic modules: stable C ABI, `tess.toml` export manifest, and generated headers/ABI contracts. M10–M11 (contract, validation, cdylib artifacts) shipped; M12 (plugin loading) planned ([plan](design/plan/v0.3升级计划.md)). | 🚧 |
-| **v0.4** | File imports: explicit relative-path module imports, `pub` visibility, static module graph, and cross-module type identity ([plan](design/plan/v0.4升级计划.md)). | 📋 |
+| **v0.4** | File imports: explicit relative-path module imports, `pub` visibility, static module graph, cross-module type identity, and configurable standard library roots. M13–M17 are implemented in the Rust reference compiler (`tessc`); mirroring them in `compiler-tess` is still in progress ([plan](design/plan/v0.4升级计划.md)). | 🚧 |
 
 Status: ✅ shipped · 🚧 in progress · 📋 planned.
 
@@ -267,6 +268,7 @@ Status: ✅ shipped · 🚧 in progress · 📋 planned.
 - Its sources are plain `.tess` files concatenated by [`build.sh`](compiler-tess/build.sh) and compiled by the Rust reference compiler into a native `tess` executable.
 - [`verify.sh`](compiler-tess/verify.sh) builds the bootstrap compiler and runs the M5–M8 consistency and self-hosting tests.
 - The consistency contract compares **error codes and line/column spans** with the reference implementation; diagnostic message wording may differ.
+- v0.4 file imports and configurable standard library roots are implemented in the Rust reference compiler only; the bootstrap compiler remains single-file until M13–M17 are mirrored.
 - `compiler/src/runtime.c` is embedded into the bootstrap compiler, so the resulting `tess` executable can be distributed and used on its own.
 
 ## Diagnostics
@@ -295,13 +297,13 @@ Every diagnostic carries a 1-based line/column span. Diagnostics are sorted dete
 - [Bootstrap compiler](compiler-tess/README.md) — self-hosting details, consistency acceptance, and limitations.
 - [v0.2 upgrade plan](design/plan/v0.2升级计划.md) — runtime correctness, behavior alignment, and UX work in progress.
 - [v0.3 upgrade plan](design/plan/v0.3升级计划.md) — stable C ABI exports, generated headers/ABI contracts (M10–M11 shipped), and type-safe dynamic module loading (M12, planned).
-- [v0.4 upgrade plan](design/plan/v0.4升级计划.md) — explicit relative-path file imports, `pub` visibility, and a static multi-file module graph.
+- [v0.4 upgrade plan](design/plan/v0.4升级计划.md) — explicit relative-path file imports, `pub` visibility, a static multi-file module graph, and configurable standard library roots (implemented in `tessc`; bootstrap parity pending).
 - [Hello-world demo](demo/hello/hello.tess) — smallest executable program.
 
 ## Known Limitations
 
 - **Borrow checking is conservative.** It covers assignment-target mutability, `&var` validity, conflicting borrows within a single call, references only as function parameters (storing a borrow in a local binding is rejected), and liveness of stored borrows across statements within their scope. Control-flow-sensitive analysis is not implemented.
-- **One file is one module.** Multi-file module resolution and cross-module visibility are planned for v0.4: relative-path imports (`import "util.tess" as util;`), `pub` visibility (`E3002`), and a static module graph ([plan](design/plan/v0.4升级计划.md)). Until it ships, the compiler still accepts a single root file only.
+- **Multi-file modules are supported by `tessc`; the bootstrap compiler is still single-file.** The Rust reference compiler loads a static module graph: relative-path imports (`import "util.tess" as util;`), `pub` visibility (`E3002`), cycle/alias diagnostics (`E3007`/`E3008`), module-keyed types and symbols, and `E3010`/`E3011`. `--stdlib-dir <dir>` (repeatable, absolute) or `TESS_STDLIB` (semicolon-separated) resolves `import std::<name>;` from `<root>/<name>.tess`; `tess stdlib [std::<name>]` reports the resolution. `compiler-tess` currently still compiles a single root file; mirroring v0.4 is pending ([plan](design/plan/v0.4升级计划.md)).
 - **Some language features have limited support.** `unsafe` blocks and non-capturing lambdas are supported; lambdas that capture outer variables are rejected with `E4008`, and `std::map`/`std::json` are not implemented. Float and character literals (including arithmetic, comparisons, casts, and formatting) are supported.
 - **Composite fields are recursively reclaimed with one boundary.** String/array references stored in `struct`/`enum` fields (including nested structs/enums and enum/Option/Result payloads) are retained on copy and released at scope exit, reassignment, or field replacement. Arrays whose *elements* are struct/enum values, and the 16-byte array object shell, are still not recursively released.
 - **C ABI shared libraries are available; dynamic module loading is not yet.** `tess build --lib` emits a cdylib plus a deterministic `<name>.h` and `<name>.tessabi.json`; exports are restricted to the FFI-safe subset (scalars, `&String`, `&[T]`, `&Struct`, `String`, `[T]`, `Result<T, Error>`), inputs are copied at the boundary, and outputs are library-owned. M12 (`import plugin::...`, the loader, `R11xx`, and `std::dynlib`) remains planned in the [v0.3 plan](design/plan/v0.3升级计划.md).

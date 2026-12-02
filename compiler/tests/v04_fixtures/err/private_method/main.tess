@@ -1,0 +1,5 @@
+import "model.tess" as model;
+fn main() -> Unit {
+    let s: model::Secret = model::make();
+    print(format("{}", s.hidden()));
+}

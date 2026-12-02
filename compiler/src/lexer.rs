@@ -25,10 +25,29 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
     (tokens, diagnostics)
 }
 
+/// Lex a source file whose character offsets start at `offset_base`.
+///
+/// The module loader parses every file in a program with a disjoint offset
+/// base so spans from different files never collide inside the merged program
+/// (the expression type table is keyed by offsets). Line and column numbers
+/// still start at 1 for the file, so diagnostics can be rendered directly
+/// after subtracting `offset_base`.
+pub fn lex_with_offset(source: &str, offset_base: usize) -> (Vec<Token>, Vec<Diagnostic>) {
+    let (tokens, _comments, diagnostics) = lex_trivia_with_offset(source, offset_base);
+    (tokens, diagnostics)
+}
+
 /// Like [`lex`], but also returns the comments that were skipped as trivia.
 pub fn lex_with_trivia(source: &str) -> (Vec<Token>, Vec<Comment>, Vec<Diagnostic>) {
+    lex_trivia_with_offset(source, 0)
+}
+
+fn lex_trivia_with_offset(
+    source: &str,
+    offset_base: usize,
+) -> (Vec<Token>, Vec<Comment>, Vec<Diagnostic>) {
     let chars: Vec<char> = source.chars().collect();
-    let mut lexer = Lexer::new(chars);
+    let mut lexer = Lexer::new(chars, offset_base);
     lexer.run();
     (lexer.tokens, lexer.comments, lexer.diagnostics)
 }
@@ -36,6 +55,7 @@ pub fn lex_with_trivia(source: &str) -> (Vec<Token>, Vec<Comment>, Vec<Diagnosti
 struct Lexer {
     chars: Vec<char>,
     index: usize,
+    offset_base: usize,
     line: u32,
     column: u32,
     tokens: Vec<Token>,
@@ -44,10 +64,11 @@ struct Lexer {
 }
 
 impl Lexer {
-    fn new(chars: Vec<char>) -> Self {
+    fn new(chars: Vec<char>, offset_base: usize) -> Self {
         Self {
             chars,
             index: 0,
+            offset_base,
             line: 1,
             column: 1,
             tokens: Vec::new(),
@@ -65,7 +86,7 @@ impl Lexer {
     }
 
     fn pos(&self) -> Pos {
-        Pos::new(self.index, self.line, self.column)
+        Pos::new(self.index + self.offset_base, self.line, self.column)
     }
 
     fn bump(&mut self) -> Option<char> {
@@ -137,7 +158,9 @@ impl Lexer {
                         }
                         self.bump();
                     }
-                    let text: String = self.chars[start.offset..self.index].iter().collect();
+                    let text: String = self.chars[start.offset - self.offset_base..self.index]
+                        .iter()
+                        .collect();
                     let is_doc = text.starts_with("///") && !text.starts_with("////");
                     self.comments.push(Comment {
                         span: span_between(start, self.pos()),
@@ -190,7 +213,10 @@ impl Lexer {
 
     fn record_block_comment(&mut self, start: Pos) {
         let end = self.pos();
-        let text: String = self.chars[start.offset..end.offset].iter().collect();
+        let text: String = self.chars
+            [start.offset - self.offset_base..end.offset - self.offset_base]
+            .iter()
+            .collect();
         let is_doc = text.starts_with("/**");
         self.comments.push(Comment {
             span: span_between(start, end),
@@ -208,7 +234,9 @@ impl Lexer {
                 break;
             }
         }
-        let text: String = self.chars[start.offset..self.index].iter().collect();
+        let text: String = self.chars[start.offset - self.offset_base..self.index]
+            .iter()
+            .collect();
         let span = span_between(start, self.pos());
 
         if text == "_" {
@@ -684,7 +712,9 @@ impl Lexer {
     }
 
     fn slice(&self, start: Pos) -> String {
-        self.chars[start.offset..self.index].iter().collect()
+        self.chars[start.offset - self.offset_base..self.index]
+            .iter()
+            .collect()
     }
 }
 

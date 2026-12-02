@@ -14,9 +14,10 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::check;
 use crate::codegen::{self, CodegenOptions};
 use crate::diagnostic::Severity;
-use crate::{check_source_typed, has_errors};
+use crate::module::{self, StdlibRoots};
 
 #[derive(Debug, Default, Clone)]
 pub struct DapOptions {
@@ -24,6 +25,8 @@ pub struct DapOptions {
     pub source: Option<PathBuf>,
     /// Program arguments injected into `launch` requests.
     pub program_args: Vec<String>,
+    /// v0.4 standard library roots used to resolve `std::<name>` imports.
+    pub stdlib_roots: StdlibRoots,
 }
 
 /// Run the DAP adapter. Returns the adapter's exit code.
@@ -35,7 +38,7 @@ pub fn run(options: &DapOptions) -> Result<u8, String> {
     let mut temp_dir: Option<PathBuf> = None;
     let mut launch = None;
     if let Some(source) = &options.source {
-        let (program, source_file) = match build_debug_binary(source) {
+        let (program, source_file) = match build_debug_binary(source, &options.stdlib_roots) {
             Ok(value) => value,
             Err(DapBuildError::Compile) => return Ok(1),
             Err(DapBuildError::Tool(message)) => return Err(message),
@@ -68,15 +71,37 @@ enum DapBuildError {
     Tool(String),
 }
 
-fn build_debug_binary(source: &Path) -> Result<(PathBuf, PathBuf), DapBuildError> {
-    let display = source.to_string_lossy().to_string();
-    let text = fs::read_to_string(source)
-        .map_err(|err| DapBuildError::Tool(format!("cannot read {display}: {err}")))?;
-    let (outcome, table) = check_source_typed(&text);
-    if has_errors(&outcome) {
-        for diagnostic in &outcome.diagnostics {
-            if matches!(diagnostic.severity, Severity::Error) {
-                eprint!("{}", diagnostic.render_human(&display, &text));
+fn build_debug_binary(
+    source: &Path,
+    roots: &StdlibRoots,
+) -> Result<(PathBuf, PathBuf), DapBuildError> {
+    let loaded = module::load_graph(source, roots).map_err(DapBuildError::Tool)?;
+    let mut diagnostics = loaded.diagnostics.clone();
+    let mut table = crate::check::TypeTable::default();
+    if !diagnostics
+        .iter()
+        .any(|entry| matches!(entry.diagnostic.severity, Severity::Error))
+    {
+        let (semantic, typed) = check::check_program_typed(&loaded.graph.lowered);
+        table = typed;
+        diagnostics.extend(
+            semantic
+                .into_iter()
+                .map(|diagnostic| loaded.graph.map_lowered_diagnostic(diagnostic)),
+        );
+    }
+    if diagnostics
+        .iter()
+        .any(|entry| matches!(entry.diagnostic.severity, Severity::Error))
+    {
+        for unit in &loaded.graph.units {
+            for entry in diagnostics.iter().filter(|entry| entry.unit == unit.id) {
+                if matches!(entry.diagnostic.severity, Severity::Error) {
+                    eprint!(
+                        "{}",
+                        entry.diagnostic.render_human(&unit.display, &unit.source)
+                    );
+                }
             }
         }
         return Err(DapBuildError::Compile);
@@ -99,11 +124,12 @@ fn build_debug_binary(source: &Path) -> Result<(PathBuf, PathBuf), DapBuildError
     let codegen_options = CodegenOptions {
         debug: true,
         json_errors: false,
-        source_file: display.clone(),
+        source_file: source.to_string_lossy().to_string(),
+        module_ids: loaded.graph.module_ids.clone(),
         ..CodegenOptions::default()
     };
     codegen::build_executable_typed_with(
-        &outcome.program,
+        &loaded.graph.lowered,
         &table,
         source,
         &executable,
@@ -112,8 +138,17 @@ fn build_debug_binary(source: &Path) -> Result<(PathBuf, PathBuf), DapBuildError
     )
     .map_err(|error| match error {
         codegen::BuildError::Diagnostics(diagnostics) => {
-            for diagnostic in &diagnostics {
-                eprint!("{}", diagnostic.render_human(&display, &text));
+            let mapped: Vec<_> = diagnostics
+                .into_iter()
+                .map(|diagnostic| loaded.graph.map_lowered_diagnostic(diagnostic))
+                .collect();
+            for unit in &loaded.graph.units {
+                for entry in mapped.iter().filter(|entry| entry.unit == unit.id) {
+                    eprint!(
+                        "{}",
+                        entry.diagnostic.render_human(&unit.display, &unit.source)
+                    );
+                }
             }
             DapBuildError::Compile
         }

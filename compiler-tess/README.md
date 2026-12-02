@@ -158,7 +158,7 @@ compiler-tess/verify.sh
 
 - 语义检查为**核心子集**：trait bound 覆盖内联/`where` 合并与实参满足性校验，但不做 trait 继承/关联类型推导；借用检查跟踪存储借用的作用域活跃性（存入局部变量报 E5003，活跃期内冲突报 E5001），不做控制流敏感或结构深层逃逸分析；类型别名循环在使用点以 E3004 检测（不做声明期立即检测）。
 - `match` 穷尽性按 enum/Option/Result/Bool/default 判定；`int`/`String` 等非枚举匹配必须带 `default`（与参考实现一致）。
-- 单文件即单模块；E3002 跨模块私有访问尚无多文件模块解析支撑。
+- 单文件即单模块：v0.4 文件引入（`import "相对路径.tess" as 别名;`）与标准库目录查找目前仅在 Rust 参考实现落地，自举编译器在 M13–M17 镜像完成前仍只接受单个根文件；E3002 跨模块私有访问同理。
 - 代码生成**实现 String/数组 ARC 回收**（v0.2 P0-1）：`let` 绑定、按值传参/返回、字段读写插入 `tess_str_retain`（数组为 `tess_array_clone`）；作用域退出、重赋值、`return`/`break`/`continue` 插入 `tess_str_release` / `tess_array_release`；`for ... in` 快照与表达式语句临时数组调用 `tess_array_release_temp`。普通赋值先 retain/clone 新值再释放旧值，`s = s`、`a = a` 安全。struct/enum 字段中的 String/数组与嵌套 struct/enum 会随复制递归 retain/clone、随作用域退出/重赋值/字段替换递归 release（含 enum/Option/Result 载荷）；数组元素本身为 struct/enum 时其字段仍不递归回收（与参考实现一致的已知约束）。数组 16 字节对象外壳与参考实现一样不随局部作用域释放，但共享缓冲会按引用计数回收。
 - 数组 `push` 与参考实现一致：调用共享运行时的 `tess_array_buf_reserve`，容量不足时按 `max(需要长度, cap×2)` 分配新缓冲并搬移存活元素（空数组初始容量 4），后续 `push` 复用该缓冲；生成程序与自举编译器自身均为摊还 O(1)、缓冲占用 O(n)，避免每次 `push` 精确扩容并整份拷贝导致的内存膨胀。
 - 整数溢出不注入 `panic[R1xxx]`，直接使用 LLVM 原生 `add`/`sub`/`mul`；整数转换不做收窄越界检查。

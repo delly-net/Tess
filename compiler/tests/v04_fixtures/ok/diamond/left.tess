@@ -1,0 +1,2 @@
+import "shared.tess" as s;
+pub fn left() -> Int { return s::value() + 1; }

@@ -1,0 +1,4 @@
+import std::dup;
+fn main() -> Unit {
+    print(format("{}", dup::d()));
+}

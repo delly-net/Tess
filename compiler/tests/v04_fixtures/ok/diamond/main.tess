@@ -1,0 +1,3 @@
+import "left.tess" as l;
+import "right.tess" as r;
+fn main() -> Unit { print(format("{} {}\n", l::left(), r::right())); }

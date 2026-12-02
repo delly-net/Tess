@@ -1,5 +1,6 @@
 //! Command-line driver shared by the `tessc` and `tess` binaries.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use crate::abi;
 use crate::check::TypeTable;
 use crate::codegen::{self, BuildError, CodegenOptions};
 use crate::diagnostic::Severity;
-use crate::{check_source, check_source_typed, dap, doc, fmt, json};
+use crate::{check_source, dap, doc, fmt, json, module};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -35,6 +36,7 @@ enum Subcommand {
     Doc,
     Dap,
     Abi,
+    Stdlib,
 }
 
 impl Subcommand {
@@ -48,6 +50,7 @@ impl Subcommand {
             "doc" => Subcommand::Doc,
             "dap" => Subcommand::Dap,
             "abi" => Subcommand::Abi,
+            "stdlib" => Subcommand::Stdlib,
             _ => return None,
         })
     }
@@ -62,6 +65,7 @@ impl Subcommand {
             Subcommand::Doc => "doc",
             Subcommand::Dap => "dap",
             Subcommand::Abi => "abi",
+            Subcommand::Stdlib => "stdlib",
         }
     }
 }
@@ -98,6 +102,7 @@ struct Options {
     format: Option<String>,
     link_args: Vec<String>,
     program_args: Vec<String>,
+    stdlib_dirs: Vec<String>,
 }
 
 fn run(args: &[String]) -> Result<u8, String> {
@@ -122,7 +127,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M11)");
+                println!("tessc {VERSION} (M0-M17)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -182,6 +187,18 @@ fn run(args: &[String]) -> Result<u8, String> {
             _ if arg.starts_with("--output=") => {
                 options.output = Some(PathBuf::from(&arg["--output=".len()..]));
             }
+            "--stdlib-dir" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing value for `--stdlib-dir`".to_string())?;
+                options.stdlib_dirs.push(value.clone());
+            }
+            _ if arg.starts_with("--stdlib-dir=") => {
+                options
+                    .stdlib_dirs
+                    .push(arg["--stdlib-dir=".len()..].to_string());
+            }
             "--link-arg" => {
                 index += 1;
                 let value = args
@@ -215,7 +232,8 @@ fn run(args: &[String]) -> Result<u8, String> {
 
     let command = command.unwrap_or(Subcommand::Check);
     let lib_build = options.lib && matches!(command, Subcommand::Check | Subcommand::Build);
-    if paths.is_empty() && command != Subcommand::Dap && !lib_build {
+    if paths.is_empty() && command != Subcommand::Dap && command != Subcommand::Stdlib && !lib_build
+    {
         return Err(format!(
             "missing input file or directory (usage: tessc {} <path>...)",
             command.name()
@@ -231,7 +249,117 @@ fn run(args: &[String]) -> Result<u8, String> {
         Subcommand::Doc => run_doc(&paths, &options),
         Subcommand::Dap => run_dap(&paths, &options),
         Subcommand::Abi => run_abi(&paths, &options),
+        Subcommand::Stdlib => run_stdlib(&paths, &options),
     }
+}
+
+struct CheckedProgram {
+    loaded: module::Loaded,
+    table: TypeTable,
+}
+
+fn stdlib_roots(options: &Options) -> Result<module::StdlibRoots, String> {
+    let env_value = if options.stdlib_dirs.is_empty() {
+        env::var("TESS_STDLIB").ok()
+    } else {
+        None
+    };
+    module::prepare_stdlib_roots(&options.stdlib_dirs, env_value)
+}
+
+fn has_diagnostic_error(diagnostics: &[module::ModuleDiagnostic]) -> bool {
+    diagnostics
+        .iter()
+        .any(|entry| matches!(entry.diagnostic.severity, Severity::Error))
+}
+
+fn dedup_module_diagnostics(
+    diagnostics: Vec<module::ModuleDiagnostic>,
+) -> Vec<module::ModuleDiagnostic> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for entry in diagnostics {
+        let d = &entry.diagnostic;
+        let key = (
+            entry.unit,
+            d.span.start.line,
+            d.span.start.column,
+            d.span.end.line,
+            d.span.end.column,
+            d.code,
+            d.message.clone(),
+        );
+        if seen.insert(key) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+fn print_module_diagnostics(
+    diagnostics: &[module::ModuleDiagnostic],
+    graph: &module::ModuleGraph,
+    json: bool,
+) -> usize {
+    let mut errors = 0usize;
+    for unit in &graph.units {
+        for entry in diagnostics.iter().filter(|entry| entry.unit == unit.id) {
+            if matches!(entry.diagnostic.severity, Severity::Error) {
+                errors += 1;
+            }
+            if json {
+                println!("{}", entry.diagnostic.to_json(&unit.display));
+            } else {
+                print!(
+                    "{}",
+                    entry.diagnostic.render_human(&unit.display, &unit.source)
+                );
+            }
+        }
+    }
+    errors
+}
+
+/// Load a graph, run the checker over the lowered program, and map every
+/// diagnostic back to its source file.
+fn analyze_loaded(
+    loaded: module::Loaded,
+) -> (module::Loaded, TypeTable, Vec<module::ModuleDiagnostic>) {
+    let mut diagnostics = dedup_module_diagnostics(loaded.diagnostics.clone());
+    let mut table = TypeTable::default();
+    if !has_diagnostic_error(&diagnostics) {
+        let (semantic, typed) = crate::check::check_program_typed(&loaded.graph.lowered);
+        table = typed;
+        let mut mapped: Vec<module::ModuleDiagnostic> = semantic
+            .into_iter()
+            .map(|diagnostic| loaded.graph.map_lowered_diagnostic(diagnostic))
+            .collect();
+        diagnostics.append(&mut mapped);
+        diagnostics = dedup_module_diagnostics(diagnostics);
+        diagnostics.sort_by_key(|entry| {
+            (
+                entry.unit,
+                entry.diagnostic.span.start.line,
+                entry.diagnostic.span.start.column,
+                entry.diagnostic.code,
+            )
+        });
+    }
+    (loaded, table, diagnostics)
+}
+
+fn load_and_check(
+    path: &Path,
+    options: &Options,
+    roots: &module::StdlibRoots,
+) -> Result<Option<CheckedProgram>, String> {
+    let loaded = module::load_graph(path, roots)?;
+    let (loaded, table, diagnostics) = analyze_loaded(loaded);
+    let errors = print_module_diagnostics(&diagnostics, &loaded.graph, options.json);
+    if errors > 0 {
+        return Ok(None);
+    }
+    Ok(Some(CheckedProgram { loaded, table }))
 }
 
 fn run_check(paths: &[String], options: &Options) -> Result<u8, String> {
@@ -243,7 +371,16 @@ fn run_check(paths: &[String], options: &Options) -> Result<u8, String> {
         return Err("no `.tess` files found".to_string());
     }
 
+    let roots = if options.syntax_only {
+        module::StdlibRoots::default()
+    } else {
+        stdlib_roots(options)?
+    };
+
     let mut error_count = 0usize;
+    let mut printed: std::collections::HashSet<(String, u32, u32, u32, u32, &'static str, String)> =
+        std::collections::HashSet::new();
+
     for file in &files {
         let display = file.to_string_lossy().to_string();
         let source = match fs::read_to_string(file) {
@@ -255,12 +392,45 @@ fn run_check(paths: &[String], options: &Options) -> Result<u8, String> {
             }
         };
 
-        let outcome = if options.syntax_only {
-            check_source(&source)
-        } else {
-            check_source_typed(&source).0
+        if options.syntax_only {
+            let outcome = check_source(&source);
+            error_count += print_diagnostics(&outcome.diagnostics, &display, &source, options.json);
+            continue;
+        }
+
+        let loaded = match module::load_graph(file, &roots) {
+            Ok(loaded) => loaded,
+            Err(message) => {
+                eprintln!("tessc: {message}");
+                error_count += 1;
+                continue;
+            }
         };
-        error_count += print_diagnostics(&outcome.diagnostics, &display, &source, options.json);
+        let (loaded, _table, diagnostics) = analyze_loaded(loaded);
+        for entry in diagnostics {
+            let d = &entry.diagnostic;
+            let unit = loaded.graph.unit(entry.unit);
+            let key = (
+                unit.display.clone(),
+                d.span.start.line,
+                d.span.start.column,
+                d.span.end.line,
+                d.span.end.column,
+                d.code,
+                d.message.clone(),
+            );
+            if !printed.insert(key) {
+                continue;
+            }
+            if matches!(d.severity, Severity::Error) {
+                error_count += 1;
+            }
+            if options.json {
+                println!("{}", d.to_json(&unit.display));
+            } else {
+                print!("{}", d.render_human(&unit.display, &unit.source));
+            }
+        }
     }
 
     if !options.json {
@@ -279,7 +449,8 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
         return run_build_lib(options);
     }
     let source_path = single_source(paths)?;
-    let Some((program, table)) = parse_and_check(&source_path, options)? else {
+    let roots = stdlib_roots(options)?;
+    let Some(checked) = load_and_check(&source_path, options, &roots)? else {
         return Ok(1);
     };
 
@@ -288,22 +459,50 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
         .clone()
         .unwrap_or_else(|| default_output(&source_path));
 
+    if options.llvm_only {
+        let module_name = output
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("program");
+        let ir = codegen::generate_llvm_typed_with(
+            &checked.loaded.graph.lowered,
+            module_name,
+            &checked.table,
+            &codegen_options(options, &source_path, &checked.loaded.graph.module_ids),
+        )
+        .map_err(|diagnostics| {
+            let mapped = diagnostics
+                .into_iter()
+                .map(|diagnostic| checked.loaded.graph.map_lowered_diagnostic(diagnostic))
+                .collect::<Vec<_>>();
+            print_module_diagnostics(&mapped, &checked.loaded.graph, options.json);
+            "code generation failed".to_string()
+        })?;
+        let ll_path = output.with_extension("ll");
+        fs::write(&ll_path, ir)
+            .map_err(|err| format!("cannot write {}: {err}", ll_path.display()))?;
+        println!("emitted {}", ll_path.display());
+        return Ok(0);
+    }
+
     match codegen::build_executable_typed_with(
-        &program,
-        &table,
+        &checked.loaded.graph.lowered,
+        &checked.table,
         &source_path,
         &output,
         options.emit_llvm,
-        &codegen_options(options, &source_path),
+        &codegen_options(options, &source_path, &checked.loaded.graph.module_ids),
     ) {
         Ok(output) => {
             println!("built {}", output.display());
             Ok(0)
         }
         Err(BuildError::Diagnostics(diagnostics)) => {
-            let source = fs::read_to_string(&source_path).unwrap_or_default();
-            let display = source_path.to_string_lossy().to_string();
-            print_diagnostics(&diagnostics, &display, &source, options.json);
+            let mapped = diagnostics
+                .into_iter()
+                .map(|diagnostic| checked.loaded.graph.map_lowered_diagnostic(diagnostic))
+                .collect::<Vec<_>>();
+            print_module_diagnostics(&mapped, &checked.loaded.graph, options.json);
             Ok(1)
         }
         Err(BuildError::Message(message)) => Err(message),
@@ -312,7 +511,8 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
 
 fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
     let source_path = single_source(paths)?;
-    let Some((program, table)) = parse_and_check(&source_path, options)? else {
+    let roots = stdlib_roots(options)?;
+    let Some(checked) = load_and_check(&source_path, options, &roots)? else {
         return Ok(1);
     };
 
@@ -330,20 +530,22 @@ fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
     });
 
     let build_result = codegen::build_executable_typed_with(
-        &program,
-        &table,
+        &checked.loaded.graph.lowered,
+        &checked.table,
         &source_path,
         &executable,
         options.emit_llvm,
-        &codegen_options(options, &source_path),
+        &codegen_options(options, &source_path, &checked.loaded.graph.module_ids),
     );
     if let Err(error) = build_result {
         let _ = fs::remove_dir_all(&temp_dir);
         return match error {
             BuildError::Diagnostics(diagnostics) => {
-                let source = fs::read_to_string(&source_path).unwrap_or_default();
-                let display = source_path.to_string_lossy().to_string();
-                print_diagnostics(&diagnostics, &display, &source, options.json);
+                let mapped = diagnostics
+                    .into_iter()
+                    .map(|diagnostic| checked.loaded.graph.map_lowered_diagnostic(diagnostic))
+                    .collect::<Vec<_>>();
+                print_module_diagnostics(&mapped, &checked.loaded.graph, options.json);
                 Ok(1)
             }
             BuildError::Message(message) => Err(message),
@@ -365,7 +567,7 @@ fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
 
 struct TestSuite {
     file: PathBuf,
-    program: crate::ast::Program,
+    loaded: Option<module::Loaded>,
     table: TypeTable,
     names: Vec<String>,
 }
@@ -376,6 +578,7 @@ fn run_test(paths: &[String], options: &Options) -> Result<u8, String> {
     if files.is_empty() {
         return Err("no `.tess` files found".to_string());
     }
+    let roots = stdlib_roots(options)?;
 
     let mut suites: Vec<TestSuite> = Vec::new();
     let mut reported_failures = 0usize;
@@ -383,25 +586,28 @@ fn run_test(paths: &[String], options: &Options) -> Result<u8, String> {
 
     for file in &files {
         let display = file.to_string_lossy().to_string();
-        let source =
-            fs::read_to_string(file).map_err(|err| format!("cannot read {display}: {err}"))?;
-        let (outcome, table) = check_source_typed(&source);
-        let errors = print_diagnostics(&outcome.diagnostics, &display, &source, options.json);
+        let loaded = match module::load_graph(file, &roots) {
+            Ok(loaded) => loaded,
+            Err(message) => return Err(message),
+        };
+        let (loaded, table, diagnostics) = analyze_loaded(loaded);
+        let errors = print_module_diagnostics(&diagnostics, &loaded.graph, options.json);
         if errors > 0 {
             reported_failures += 1;
             if matches!(test_format, TestFormat::Tap) {
                 total_tests += 1;
                 suites.push(TestSuite {
                     file: file.clone(),
-                    program: outcome.program,
+                    loaded: None,
                     table: TypeTable::default(),
                     names: vec![format!("{display}: compile error")],
                 });
             }
             continue;
         }
-        let names: Vec<String> = outcome
-            .program
+        let names: Vec<String> = loaded
+            .graph
+            .lowered
             .decls
             .iter()
             .filter_map(|decl| match decl {
@@ -413,7 +619,7 @@ fn run_test(paths: &[String], options: &Options) -> Result<u8, String> {
         if !names.is_empty() {
             suites.push(TestSuite {
                 file: file.clone(),
-                program: outcome.program,
+                loaded: Some(loaded),
                 table,
                 names,
             });
@@ -428,6 +634,13 @@ fn run_test(paths: &[String], options: &Options) -> Result<u8, String> {
     let mut index = 0usize;
     let mut failed = reported_failures;
     for suite in &suites {
+        let Some(loaded) = &suite.loaded else {
+            for name in &suite.names {
+                index += 1;
+                emit_test_line(test_format, &suite.file, index, name, false, 1);
+            }
+            continue;
+        };
         if suite.table.is_empty() {
             for name in &suite.names {
                 index += 1;
@@ -445,20 +658,22 @@ fn run_test(paths: &[String], options: &Options) -> Result<u8, String> {
             .map_err(|err| format!("cannot create {}: {err}", temp_dir.display()))?;
         let executable = temp_dir.join(if cfg!(windows) { "tests.exe" } else { "tests" });
         let build = codegen::build_test_executable_with(
-            &suite.program,
+            &loaded.graph.lowered,
             &suite.table,
             &suite.file,
             &executable,
             options.emit_llvm,
-            &codegen_options(options, &suite.file),
+            &codegen_options(options, &suite.file, &loaded.graph.module_ids),
         );
         if let Err(error) = build {
             let _ = fs::remove_dir_all(&temp_dir);
             match error {
                 BuildError::Diagnostics(diagnostics) => {
-                    let source = fs::read_to_string(&suite.file).unwrap_or_default();
-                    let display = suite.file.to_string_lossy().to_string();
-                    print_diagnostics(&diagnostics, &display, &source, options.json);
+                    let mapped = diagnostics
+                        .into_iter()
+                        .map(|diagnostic| loaded.graph.map_lowered_diagnostic(diagnostic))
+                        .collect::<Vec<_>>();
+                    print_module_diagnostics(&mapped, &loaded.graph, options.json);
                 }
                 BuildError::Message(message) => return Err(message),
             }
@@ -525,31 +740,67 @@ fn emit_test_line(
     }
 }
 
-fn parse_and_check(
-    path: &Path,
+fn codegen_options(
     options: &Options,
-) -> Result<Option<(crate::ast::Program, TypeTable)>, String> {
-    let display = path.to_string_lossy().to_string();
-    let source = fs::read_to_string(path).map_err(|err| format!("cannot read {display}: {err}"))?;
-    let (outcome, table) = if options.syntax_only {
-        (check_source(&source), TypeTable::default())
-    } else {
-        check_source_typed(&source)
-    };
-    let errors = print_diagnostics(&outcome.diagnostics, &display, &source, options.json);
-    if errors > 0 {
-        return Ok(None);
-    }
-    Ok(Some((outcome.program, table)))
-}
-
-fn codegen_options(options: &Options, source_path: &Path) -> CodegenOptions {
+    source_path: &Path,
+    module_ids: &HashMap<String, u32>,
+) -> CodegenOptions {
     CodegenOptions {
         debug: options.debug,
         json_errors: options.json_errors,
         source_file: source_path.to_string_lossy().to_string(),
         link_args: options.link_args.clone(),
         cdylib: false,
+        module_ids: module_ids.clone(),
+    }
+}
+
+fn run_stdlib(paths: &[String], options: &Options) -> Result<u8, String> {
+    let roots = stdlib_roots(options)?;
+    if paths.is_empty() {
+        println!("stdlib roots ({}):", roots.dirs.len());
+        let label = match roots.source {
+            module::StdlibRootSource::Cli => "--stdlib-dir",
+            module::StdlibRootSource::Env => "TESS_STDLIB",
+            module::StdlibRootSource::None => "none",
+        };
+        for (index, dir) in roots.dirs.iter().enumerate() {
+            println!("{}  {}  [{label}]", index + 1, dir.display());
+        }
+        return Ok(0);
+    }
+    if paths.len() != 1 {
+        return Err("stdlib expects at most one `std::<name>` query".to_string());
+    }
+    let query = &paths[0];
+    let Some(name) = query.strip_prefix("std::") else {
+        return Err(format!("expected `std::<name>`, found `{query}`"));
+    };
+    if name.is_empty() || name.contains("::") {
+        return Err(format!("expected `std::<name>`, found `{query}`"));
+    }
+    match module::resolve_stdlib(name, &roots) {
+        module::StdlibResolution::Builtin => {
+            println!("{query} -> builtin");
+            Ok(0)
+        }
+        module::StdlibResolution::File(path) => {
+            println!("{query} -> {}", path.display());
+            Ok(0)
+        }
+        module::StdlibResolution::Missing => {
+            println!("{query} -> missing");
+            Ok(1)
+        }
+        module::StdlibResolution::Ambiguous(hits) => {
+            let list = hits
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("{query} -> ambiguous: {list}");
+            Ok(1)
+        }
     }
 }
 
@@ -665,6 +916,7 @@ fn run_dap(paths: &[String], options: &Options) -> Result<u8, String> {
     dap::run(&dap::DapOptions {
         source,
         program_args: options.program_args.clone(),
+        stdlib_roots: stdlib_roots(options)?,
     })
 }
 
@@ -680,6 +932,7 @@ struct LibProject {
     source: String,
     program: crate::ast::Program,
     table: TypeTable,
+    module_ids: HashMap<String, u32>,
     exports: Vec<abi::ExportInfo>,
     structs: Vec<abi::StructLayout>,
 }
@@ -737,6 +990,7 @@ fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagno
                 source: String::new(),
                 program: empty,
                 table: TypeTable::default(),
+                module_ids: HashMap::new(),
                 exports: Vec::new(),
                 structs: Vec::new(),
             },
@@ -770,6 +1024,7 @@ fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagno
                 source: String::new(),
                 program: empty,
                 table: TypeTable::default(),
+                module_ids: HashMap::new(),
                 exports: Vec::new(),
                 structs: Vec::new(),
             },
@@ -780,15 +1035,43 @@ fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagno
     let source_display = source_path.to_string_lossy().to_string();
     let source = fs::read_to_string(&source_path)
         .map_err(|err| format!("cannot read {source_display}: {err}"))?;
-    let (outcome, table) = crate::check_source_typed(&source);
-    for diagnostic in &outcome.diagnostics {
+    let roots = stdlib_roots(options)?;
+    let loaded = module::load_graph(&source_path, &roots)?;
+    let mut module_diagnostics = loaded.diagnostics.clone();
+    for entry in &module_diagnostics {
+        let unit = loaded.graph.unit(entry.unit);
         diagnostics.push(abi::AbiDiagnostic {
-            diagnostic: diagnostic.clone(),
-            file: source_display.clone(),
-            source: source.clone(),
+            diagnostic: entry.diagnostic.clone(),
+            file: unit.display.clone(),
+            source: unit.source.clone(),
         });
     }
-    if crate::has_errors(&outcome) {
+    let load_errors = module_diagnostics
+        .iter()
+        .any(|entry| matches!(entry.diagnostic.severity, Severity::Error));
+    let mut table = TypeTable::default();
+    if !load_errors {
+        let (semantic, typed) = crate::check::check_program_typed(&loaded.graph.lowered);
+        table = typed;
+        module_diagnostics = semantic
+            .into_iter()
+            .map(|diagnostic| loaded.graph.map_lowered_diagnostic(diagnostic))
+            .collect();
+        for entry in &module_diagnostics {
+            let unit = loaded.graph.unit(entry.unit);
+            diagnostics.push(abi::AbiDiagnostic {
+                diagnostic: entry.diagnostic.clone(),
+                file: unit.display.clone(),
+                source: unit.source.clone(),
+            });
+        }
+    }
+    // Manifest diagnostics are reported by `validate_lib` / the caller; only
+    // source/load/check errors suppress signature validation here.
+    let analysis_errors = module_diagnostics
+        .iter()
+        .any(|entry| matches!(entry.diagnostic.severity, Severity::Error));
+    if analysis_errors {
         return Ok((
             LibProject {
                 manifest_path,
@@ -796,8 +1079,9 @@ fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagno
                 manifest,
                 source_path,
                 source,
-                program: outcome.program,
+                program: loaded.graph.lowered,
                 table,
+                module_ids: loaded.graph.module_ids,
                 exports: Vec::new(),
                 structs: Vec::new(),
             },
@@ -807,7 +1091,7 @@ fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagno
 
     let (exports, structs, mut signature_diagnostics) = abi::validate_lib(
         &manifest,
-        &outcome.program,
+        &loaded.graph.lowered,
         &manifest_display,
         &manifest_source,
         &source_display,
@@ -822,8 +1106,9 @@ fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagno
             manifest,
             source_path,
             source,
-            program: outcome.program,
+            program: loaded.graph.lowered,
             table,
+            module_ids: loaded.graph.module_ids,
             exports,
             structs,
         },
@@ -912,6 +1197,7 @@ fn run_build_lib(options: &Options) -> Result<u8, String> {
         source_file: project.source_path.to_string_lossy().to_string(),
         link_args: options.link_args.clone(),
         cdylib: true,
+        module_ids: project.module_ids.clone(),
     };
 
     if options.llvm_only {
@@ -1107,7 +1393,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M11)
+        "tessc {VERSION} — Tess compiler (M0-M17)
          
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...

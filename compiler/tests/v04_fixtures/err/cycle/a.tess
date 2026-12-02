@@ -1,0 +1,2 @@
+import "b.tess" as b;
+pub fn a() -> Int { return 1; }

@@ -1,10 +1,10 @@
 [package]
 name = "tessc"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 build = "build.rs"
 default-run = "tessc"
-description = "Tess compiler (M0-M11: frontend, codegen, toolchain, bootstrap, v0.3 C ABI dynamic libraries)"
+description = "Tess compiler (M0-M17: frontend, codegen, toolchain, bootstrap, v0.3 C ABI dynamic libraries, v0.4 file imports)"
 license = "MIT"
 
 [lib]

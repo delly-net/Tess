@@ -1,0 +1,8 @@
+pub struct Secret {
+    pub value: Int,
+    hidden: Int,
+}
+
+pub fn make() -> Secret {
+    return Secret { value: 1, hidden: 2 };
+}

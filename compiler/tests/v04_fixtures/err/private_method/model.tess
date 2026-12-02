@@ -1,0 +1,13 @@
+pub struct Secret {
+    pub value: Int,
+}
+
+impl Secret {
+    fn hidden(self: &Secret) -> Int {
+        return self.value;
+    }
+}
+
+pub fn make() -> Secret {
+    return Secret { value: 1 };
+}

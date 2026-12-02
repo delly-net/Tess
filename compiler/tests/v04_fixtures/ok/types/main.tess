@@ -1,0 +1,17 @@
+import "model.tess" as model;
+
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+fn main() -> Unit {
+    let sum: Int = model::add(1, 2);
+    let p: model::Point = model::Point { x: 3, y: 4 };
+    let q: Point = Point { x: 7, y: 8 };
+    let red: model::Color = model::Color::Red;
+    let blue: model::Color = model::Color::Blue(9);
+    let d: model::Coord = 5;
+    let n: Int = p.norm();
+    print(format("{} {} {} {}\n", sum + model::MAX + n, q.x, d, 1));
+}

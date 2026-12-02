@@ -1,0 +1,3 @@
+pub fn report(v: Int) -> Unit {
+    print(format("stats {}\n", v));
+}

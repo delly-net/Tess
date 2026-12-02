@@ -1,0 +1,4 @@
+import std::stats;
+fn main() -> Unit {
+    stats::report(3);
+}

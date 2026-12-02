@@ -173,12 +173,38 @@ impl Parser {
 
     fn parse_import(&mut self, visibility: Visibility) -> Option<ImportDecl> {
         let start = self.bump().span; // import
+        if self.check(TokenKind::StrLit) {
+            let path_token = self.bump();
+            let path = path_token.text;
+            let path_span = path_token.span;
+            if self.eat(TokenKind::KwAs).is_none() {
+                let found = self.found();
+                self.error(
+                    "E2002",
+                    format!("expected `as` after file import path, found {found}"),
+                );
+            }
+            let alias = self.expect_ident("expected identifier after `as`")?;
+            self.expect_semi();
+            let span = start.merge(self.prev_span());
+            return Some(ImportDecl {
+                visibility,
+                source: ImportSource::File(FileImport {
+                    path,
+                    path_span,
+                    alias,
+                }),
+                alias: None,
+                span,
+            });
+        }
         let module = self.parse_path()?;
         self.expect_semi();
         let span = start.merge(self.prev_span());
         Some(ImportDecl {
             visibility,
-            module,
+            source: ImportSource::Module(module),
+            alias: None,
             span,
         })
     }

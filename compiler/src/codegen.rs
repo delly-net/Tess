@@ -308,6 +308,11 @@ pub struct CodegenOptions {
     pub link_args: Vec<String>,
     /// M11: emit a shared library (no `main`) with hidden internal symbols.
     pub cdylib: bool,
+    /// v0.4: module key -> module id. Canonical names (`math::add`) of
+    /// non-root modules receive the `tess_m<id>_fn_` / `tess_m<id>_m_`
+    /// symbol prefixes; the root module is absent and keeps the existing
+    /// `tess_fn_` / `tess_m_` names.
+    pub module_ids: HashMap<String, u32>,
 }
 
 /// Generate LLVM IR text for a program whose types are already known.
@@ -1137,15 +1142,10 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         for decl in &self.program.decls {
             match decl {
                 Decl::Import(import) => {
-                    let full = import
-                        .module
-                        .segments
-                        .iter()
-                        .map(|segment| segment.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join("::");
-                    if let Some(alias) = import.module.segments.last() {
-                        self.imports.insert(alias.name.clone(), full);
+                    if let Some(full) = import.module_full() {
+                        if let Some(alias) = import.alias_name() {
+                            self.imports.insert(alias.name.clone(), full);
+                        }
                     }
                 }
                 Decl::Struct(item) => {
@@ -1322,22 +1322,42 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         Ok(())
     }
 
+    /// LLVM symbol for a top-level function. Root-module names keep the
+    /// historical `tess_fn_<name>`; canonical `key::name` names from the
+    /// module loader become `tess_m<id>_fn_<name>`.
+    fn function_symbol(&self, name: &str) -> String {
+        if let Some((key, rest)) = name.split_once("::") {
+            if let Some(id) = self.options.module_ids.get(key) {
+                return format!("tess_m{id}_fn_{rest}");
+            }
+        }
+        format!("tess_fn_{name}")
+    }
+
+    /// LLVM symbol for a method. Root-module types keep `tess_m_<type>_<method>`;
+    /// non-root types become `tess_m<id>_m_<sanitized-type>_<method>`.
+    fn method_symbol(&self, type_name: &str, method: &str) -> String {
+        if let Some((key, _)) = type_name.split_once("::") {
+            if let Some(id) = self.options.module_ids.get(key) {
+                return format!("tess_m{id}_m_{}_{method}", sanitize_symbol(type_name));
+            }
+        }
+        format!("tess_m_{type_name}_{method}")
+    }
+
     fn ensure_function(
         &mut self,
         function: &'p FnDecl,
         subst: &HashMap<String, Ty>,
     ) -> GResult<FunctionValue<'ctx>> {
-        let key = if function.generics.is_none() {
-            format!("tess_fn_{}", function.name.name)
-        } else {
-            let mut key = format!("tess_fn_{}", function.name.name);
+        let mut key = self.function_symbol(&function.name.name);
+        if function.generics.is_some() {
             for generic in generics_of(function.generics.as_ref()) {
                 let ty = subst.get(&generic).cloned().unwrap_or(Ty::Generic(generic));
                 key.push('_');
                 key.push_str(&ty_key(&ty));
             }
-            key
-        };
+        }
 
         if let Some(value) = self.functions.get(&key) {
             return Ok(*value);
@@ -1469,7 +1489,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         self_ty: &Ty,
     ) -> GResult<FunctionValue<'ctx>> {
         let type_name = self_ty_name(self_ty).unwrap_or("Self");
-        let mut key = format!("tess_m_{}_{}", type_name, method.decl.name.name);
+        let mut key = self.method_symbol(type_name, &method.decl.name.name);
         for generic in method_generics(method, self_ty) {
             let ty = subst.get(&generic).cloned().unwrap_or(Ty::Generic(generic));
             key.push('_');
@@ -7677,6 +7697,22 @@ fn self_ty_name(ty: &Ty) -> Option<&str> {
         Ty::Ref { inner, .. } => self_ty_name(inner),
         _ => None,
     }
+}
+
+/// Turn a canonical type name into an LLVM-symbol-safe fragment.
+fn sanitize_symbol(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    while out.contains("__") {
+        out = out.replace("__", "_");
+    }
+    out.trim_matches('_').to_string()
 }
 
 fn type_path_name(ty: &TypeExpr) -> Option<String> {

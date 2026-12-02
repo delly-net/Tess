@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Build the bootstrap compiler and run the M5-M11 consistency / self-hosting
-# tests, plus the v0.3 M10/M11 ABI artifact parity and consumer checks.
+# tests, plus the v0.3 M10/M11 ABI artifact parity and consumer checks. The
+# v0.4 M13-M17 module-graph tests exercise the Rust reference compiler; the
+# bootstrap mirror of file imports is still pending.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,7 +11,7 @@ root="$(dirname "$here")"
 "$here/build.sh"
 
 cd "$root/compiler"
-cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m11
+cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m11 --test m13 --test m14 --test m15 --test m17
 
 # M10/M11: the Rust reference compiler and the bootstrap compiler must emit
 # byte-identical headers and manifests for the same input. Artifacts are

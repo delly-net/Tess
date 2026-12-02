@@ -1,0 +1,7 @@
+import "util.tess" as util;
+import std::fs;
+
+/// Says hello.
+pub fn hello() -> Unit {
+    util::greet("x");
+}

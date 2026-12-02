@@ -1,0 +1,4 @@
+pub fn twice(v: Int) -> Int { return v * 2; }
+test "imported test must not run" {
+    assert(false, "imported test ran");
+}

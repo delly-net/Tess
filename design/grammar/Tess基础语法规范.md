@@ -247,7 +247,8 @@ Tess 文法被设计为 **LL(1) 可解析**（个别构造最多再看一个 tok
 
 ```ebnf
 program        = { import_decl | top_decl } ;
-import_decl    = "import" module_path ";" ;
+import_decl    = "import" ( module_path
+                          | string_literal "as" ident ) ";" ;
 module_path    = ident { "::" ident } ;
 top_decl       = [ "pub" ] ( const_decl | type_decl | struct_decl
                            | enum_decl | trait_decl | impl_decl
@@ -255,7 +256,9 @@ top_decl       = [ "pub" ] ( const_decl | type_decl | struct_decl
 ```
 
 - `import std::fs;` 后使用 `fs::copy(...)`（模块名取路径最后一段）。
-- 同一模块内符号直接引用；跨模块必须 `import`，且被引符号须 `pub`。
+- 文件引入固定写法：`import "相对路径.tess" as 别名;`。路径相对**引用文件所在目录**，只接受 `/`，必须以 `.tess` 结尾，禁止绝对路径与反斜杠；规范化后相同路径只加载一次，环报 `E3007`。
+- 同一模块内符号直接引用；跨模块必须 `import`，且被引符号须 `pub`；别名在文件内唯一（`E3008`），不支持重导出（`E3005`）。
+- 非根模块的顶层名使用模块键限定（如 `math::Point`），根模块保留裸名；导入模块的 `test` 不导出、不运行。
 - 顶层**不允许** `let`/`var`/任意语句；仅声明。
 
 ### 4.2 常量与类型别名
@@ -754,6 +757,7 @@ pub fn append_all(target: &var [String], items: [String]) -> Unit {
 | R1xxx | 运行期错误 | R1001 整数溢出、R1002 越界、R1003 panic |
 
 - 错误码稳定且唯一，文档与诊断信息共用同一编号。
+- v0.4 名称解析扩展：`E3002`（私有符号）、`E3005`（文件/标准库导入无法解析、重导出）、`E3007`（循环导入）、`E3008`（别名冲突）、`E3009`（标准库模块多根歧义）、`E3010`（公开声明暴露私有类型）、`E3011`（为其他模块类型实现）。
 
 ### 7.2 诊断格式（人类可读）
 
@@ -864,6 +868,7 @@ test "option unwrap" {
 
 设计约束：
 
+- v0.4 标准库文件模块：`import std::<name>;` 在 `<name>` 非内置模块时从显式标准库根加载 `<根>/<name>.tess`。根只来自 `--stdlib-dir <dir>`（可重复、绝对路径，出现即替代 `TESS_STDLIB`）或 `TESS_STDLIB`（`;` 分隔）；0 个命中报 `E3005`，多个根命中报 `E3009`；内置模块（`cli/fs/io/process/path/string/vec/map`）永远优先。标准库模块的显示路径固定为 `std/<name>.tess`。
 - 标准库 API 全部使用显式类型、`Result`/`Option` 错误模型，无隐式转换。
 - 所有字符串处理以 UTF-8 字节语义为基础；`len()` 返回字节数，字符数用 `chars().len()`。
 - 标准库实现可部分用 Tess 自举（见 §11），初期用 Rust 实现。
@@ -1090,6 +1095,9 @@ fn main() -> Unit {
 | **M3 完整语言** | struct/enum/match/泛型单态化/trait/Option/Result/`?`；测试运行 | §9.4–9.6 可运行；`tess test` 输出 TAP/JSON |
 | **M4 工具链** | DWARF、panic 结构化报告、DAP、`tess fmt`、`tess doc`、标准库补全 | 可下断点单步；JSON 诊断 schema 稳定；fmt 幂等 |
 | **M5 性能与自举** | 内联、逃逸分析、COW 优化；用 Tess 重写编译器前端并自举 | 基准达标；自举产物与参考实现输出一致 |
+| **M13–M15（v0.4）** | 文件引入语法、模块图、跨模块名称解析/可见性/类型身份、图感知代码生成与工具链 | 相对路径导入双端可检查/构建/运行；E3002/E3005/E3007/E3008/E3010/E3011 一致 |
+| **M17（v0.4）** | 标准库目录查找：`--stdlib-dir`/`TESS_STDLIB`、`E3009`、`tess stdlib` | 内置优先；未配置根行为不变；多根歧义报错；逻辑路径确定性 |
+| **M16（v0.4）** | 规范、README、版本同步至 0.4.0 / 0.4.0.0 | 文档与实现一致；无生成物入库 |
 
 ### 11.3 度量指标
 

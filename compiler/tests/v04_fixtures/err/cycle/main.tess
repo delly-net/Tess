@@ -1,0 +1,2 @@
+import "a.tess" as a;
+fn main() -> Unit { print(format("{}", a::a())); }

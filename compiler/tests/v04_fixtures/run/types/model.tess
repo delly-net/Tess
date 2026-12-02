@@ -1,0 +1,10 @@
+pub const BASE: Int = 40;
+
+pub struct Config {
+    pub name: String = default_name(),
+    pub size: Int = 2,
+}
+
+fn default_name() -> String { return "mod"; }
+
+pub fn scale(v: Int) -> Int { return v * 2; }

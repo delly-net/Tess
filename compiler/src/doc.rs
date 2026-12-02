@@ -12,8 +12,8 @@
 //! signature and its own `///` documentation comment.
 
 use crate::ast::{
-    self, Decl, EnumDecl, FnDecl, FnSig, Generics, ImplDecl, Param, Path, StructDecl, TraitDecl,
-    TypeExpr, TypeExprKind, Visibility, WhereClause,
+    self, Decl, EnumDecl, FnDecl, FnSig, Generics, ImplDecl, ImportSource, Param, Path, StructDecl,
+    TraitDecl, TypeExpr, TypeExprKind, Visibility, WhereClause,
 };
 use crate::diagnostic::{Diagnostic, Severity};
 
@@ -131,14 +131,26 @@ fn collect_items(decls: &[Decl], lines: &[&str]) -> Vec<DocItem> {
     for decl in decls {
         let docs = docs_above(lines, decl.span().start.line);
         match decl {
-            Decl::Import(d) => items.push(DocItem {
-                section: Section::Imports,
-                name: render_path(&d.module),
-                visibility: d.visibility,
-                docs,
-                signature: format!("import {}", render_path(&d.module)),
-                methods: Vec::new(),
-            }),
+            Decl::Import(d) => {
+                let (name, signature) = match &d.source {
+                    ImportSource::Module(path) => {
+                        let path = render_path(path);
+                        (path.clone(), format!("import {path}"))
+                    }
+                    ImportSource::File(file) => (
+                        file.alias.name.clone(),
+                        format!("import \"{}\" as {}", file.path, file.alias.name),
+                    ),
+                };
+                items.push(DocItem {
+                    section: Section::Imports,
+                    name,
+                    visibility: d.visibility,
+                    docs,
+                    signature,
+                    methods: Vec::new(),
+                });
+            }
             Decl::Const(d) => items.push(DocItem {
                 section: Section::Constants,
                 name: d.name.name.clone(),

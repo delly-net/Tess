@@ -1,0 +1,5 @@
+import "model.tess" as model;
+fn main() -> Unit {
+    let c: model::Config = model::Config { size: 3 };
+    print(format("{} {} {}\n", c.name, c.size, model::scale(model::BASE)));
+}

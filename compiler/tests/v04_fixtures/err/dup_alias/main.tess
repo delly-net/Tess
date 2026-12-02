@@ -1,0 +1,4 @@
+import "a.tess" as m;
+import "b.tess" as m;
+fn main() -> Unit {
+}

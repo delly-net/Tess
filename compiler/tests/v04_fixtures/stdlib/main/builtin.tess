@@ -1,0 +1,7 @@
+import std::fs;
+fn main() -> Unit {
+    match (fs::exists("this-path-does-not-exist-tess")) {
+        case true => { print("ok true\n"); }
+        case false => { print("ok false\n"); }
+    }
+}

@@ -1,0 +1,2 @@
+import "shared.tess" as s;
+pub fn right() -> Int { return s::value() + 2; }

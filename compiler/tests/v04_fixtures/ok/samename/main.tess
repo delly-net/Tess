@@ -1,0 +1,3 @@
+import "lib.tess" as lib;
+fn value() -> Int { return 1; }
+fn main() -> Unit { print(format("{} {}\n", value(), lib::value())); }

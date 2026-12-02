@@ -1,0 +1,23 @@
+pub const MAX: Int = 10;
+
+pub struct Point {
+    pub x: Int,
+    pub y: Int,
+}
+
+pub type Coord = Int;
+
+pub enum Color {
+    Red,
+    Blue(Int),
+}
+
+impl Point {
+    pub fn norm(self: &Point) -> Int {
+        return self.x + self.y;
+    }
+}
+
+pub fn add(a: Int, b: Int) -> Int {
+    return a + b;
+}

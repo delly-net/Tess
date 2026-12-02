@@ -1,0 +1,6 @@
+import "lib.tess" as lib;
+test "root test runs" {
+    assert(lib::twice(2) == 4, "twice");
+}
+fn main() -> Unit {
+}
