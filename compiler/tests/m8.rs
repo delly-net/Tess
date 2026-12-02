@@ -293,21 +293,13 @@ fn bootstrap_debug_emits_dwarf_line_tables() {
         ],
     );
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
-    let ll = fs::read_to_string(format!("{}.ll", target.display())).expect("read emitted IR");
+    assert!(
+        target.exists(),
+        "--emit-llvm must also link the executable in a single build"
+    );
+    let ll = fs::read_to_string(target.with_extension("ll")).expect("read emitted IR");
     assert!(ll.contains("!llvm.dbg.cu"), "missing compile unit");
     assert!(ll.contains("!DILocation"), "missing debug locations");
-
-    let (code, stdout, stderr) = run(
-        exe,
-        &[
-            std::ffi::OsStr::new("build"),
-            debug,
-            output,
-            target.as_os_str(),
-            source.as_os_str(),
-        ],
-    );
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
 
     let Some(clang) = tessc::codegen::find_clang() else {
         return;

@@ -170,7 +170,7 @@ fn emit_ir(bootstrap: &Path, relative: &str, label: &str) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let ll_path = PathBuf::from(format!("{}.ll", target.display()));
+    let ll_path = target.with_extension("ll");
     fs::read_to_string(&ll_path).expect("read emitted IR")
 }
 

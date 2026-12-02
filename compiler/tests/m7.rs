@@ -181,7 +181,11 @@ fn bootstrap_emits_llvm_ir() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let ll_path = PathBuf::from(format!("{}.ll", target.display()));
+    assert!(
+        target.exists(),
+        "--emit-llvm must also link the executable, not only emit the IR"
+    );
+    let ll_path = target.with_extension("ll");
     let text = fs::read_to_string(&ll_path).expect("read emitted LLVM IR");
     assert!(text.contains("define i32 @main"), "main wrapper missing");
     assert!(
@@ -205,7 +209,7 @@ fn bootstrap_emits_arc_release_calls() {
         let target = dir.join(if cfg!(windows) { "arcur.exe" } else { "arcur" });
         let output = Command::new(&executable)
             .arg("build")
-            .arg("--emit-llvm")
+            .arg("--llvm-only")
             .arg("-o")
             .arg(&target)
             .arg(fixture(relative))
@@ -214,11 +218,15 @@ fn bootstrap_emits_arc_release_calls() {
             .expect("emit llvm for ARC fixture");
         assert!(
             output.status.success(),
-            "emit-llvm failed for {relative}:\n{}{}",
+            "--llvm-only failed for {relative}:\n{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        let ll_path = PathBuf::from(format!("{}.ll", target.display()));
+        assert!(
+            !target.exists(),
+            "--llvm-only must not link an executable for {relative}"
+        );
+        let ll_path = target.with_extension("ll");
         let text = fs::read_to_string(&ll_path).expect("read emitted LLVM IR");
         assert!(
             text.contains(needle),

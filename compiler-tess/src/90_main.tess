@@ -104,6 +104,34 @@ fn default_output(path: String) -> String {
     return with_exe(strip_tess_suffix(path));
 }
 
+fn ll_output_path(target: String) -> String {
+    let chars = target.chars();
+    var last_sep = -1;
+    var last_dot = -1;
+    var i = 0;
+    while (i < chars.len()) {
+        let ch = chars[i];
+        if (ch == "/" || ch == "\\") {
+            last_sep = i;
+            last_dot = -1;
+        } else if (ch == ".") {
+            last_dot = i;
+        }
+        i = i + 1;
+    }
+    var limit = chars.len();
+    if (last_dot > last_sep) {
+        limit = last_dot;
+    }
+    var out = "";
+    i = 0;
+    while (i < limit) {
+        out = out + chars[i];
+        i = i + 1;
+    }
+    return out + ".ll";
+}
+
 fn tool_env(name: String) -> String {
     match (cli::env(name)) {
         case some(value) => {
@@ -212,6 +240,7 @@ fn build_file(
     path: String,
     output: String,
     emit_llvm: Bool,
+    llvm_only: Bool,
     json: Bool,
     digest: Bool,
     announce: Bool,
@@ -226,9 +255,9 @@ fn build_file(
         case ok(source) => {
             match (analyze_source(path, source, json, digest, options)) {
                 case some(generated) => {
-                    let ll_path = target + ".ll";
+                    let ll_path = ll_output_path(target);
                     fs::write_text(ll_path, generated.ir);
-                    if (emit_llvm) {
+                    if (llvm_only) {
                         print("emitted " + ll_path + "\n");
                         return true;
                     }
@@ -256,6 +285,9 @@ fn build_file(
                             if (result.code != 0) {
                                 eprintln(result.stderr);
                                 return false;
+                            }
+                            if (emit_llvm) {
+                                print("emitted " + ll_path + "\n");
                             }
                             if (announce) {
                                 print("built " + target + "\n");
@@ -315,7 +347,7 @@ fn run_file(path: String, output: String, passthrough: [String], json: Bool, dig
         target = default_output(path);
     }
     target = with_exe(target);
-    if (!build_file(path, target, false, json, digest, false, cg_options_default())) {
+    if (!build_file(path, target, false, false, json, digest, false, cg_options_default())) {
         return 1;
     }
     match (process::run(to_exe_path(target), passthrough)) {
@@ -425,7 +457,7 @@ fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, jso
         source_file: suite.file,
         test_mode: true,
     };
-    if (!build_file(suite.file, exe, false, json, false, false, options)) {
+    if (!build_file(suite.file, exe, false, false, json, false, false, options)) {
         var x = 0;
         while (x < suite.names.len()) {
             next = next + 1;
@@ -696,7 +728,9 @@ fn run_doc(paths: [String], format: String, output: String, json: Bool) -> Int {
 fn usage() -> Unit {
     print("usage: tess <check|build|run|test|fmt|doc|dap> [options] <file...>\n");
     print("  check [--diagnostics=json|human] [--syntax-only] [--diag-digest] <file-or-directory...>\n");
-    print("  build [--emit-llvm] [--debug] [--json-errors] [-o output] <file>\n");
+    print("  build [--emit-llvm] [--llvm-only] [--debug] [--json-errors] [-o output] <file>\n");
+    print("    --emit-llvm           also write <output-stem>.ll, then link the executable\n");
+    print("    --llvm-only           write <output-stem>.ll only; do not link\n");
     print("  run   [--debug] [--json-errors] [-o output] <file> [-- program-args...]\n");
     print("  test  [--format=tap|json] [--emit-llvm] <file-or-directory...>\n");
     print("  fmt   [--check] <file-or-directory...>\n");
@@ -723,6 +757,7 @@ fn main() -> Unit {
     var digest = false;
     var syntax_only = false;
     var emit_llvm = false;
+    var llvm_only = false;
     var debug = false;
     var json_errors = false;
     var check_flag = false;
@@ -754,6 +789,8 @@ fn main() -> Unit {
             syntax_only = true;
         } else if (arg == "--emit-llvm") {
             emit_llvm = true;
+        } else if (arg == "--llvm-only") {
+            llvm_only = true;
         } else if (arg == "--debug") {
             debug = true;
         } else if (arg == "--json-errors") {
@@ -778,7 +815,7 @@ fn main() -> Unit {
             usage();
             return;
         } else if (arg == "-V" || arg == "--version") {
-            print("tess 0.2.2.0 (M4 toolchain)\n");
+            print("tess 0.2.3.0 (M4 toolchain)\n");
             return;
         } else if (arg == "check" || arg == "build" || arg == "run"
             || arg == "test" || arg == "fmt" || arg == "doc" || arg == "dap") {
@@ -821,7 +858,7 @@ fn main() -> Unit {
             source_file: path,
             test_mode: false,
         };
-        if (!build_file(path, output, emit_llvm, json, digest, true, options)) {
+        if (!build_file(path, output, emit_llvm, llvm_only, json, digest, true, options)) {
             cli::exit(1);
             return;
         }

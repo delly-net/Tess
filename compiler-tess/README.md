@@ -59,7 +59,7 @@ compiler-tess/
 
 前置：Rust 参考实现已构建（`compiler/target/debug/tessc.exe`），本机有 clang 与 `compiler/src/runtime.c`；Windows 下还需 LLVM 自带的 `llvm-rc.exe`（可用 `TESS_LLVM_RC` 指定）用于嵌入图标与版本信息。
 
-`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.2.2.0`）。
+`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.2.3.0`）。
 
 ```bash
 # 仓库根目录
@@ -81,8 +81,11 @@ compiler-tess/build/tess.exe --diag-digest path/to/file.tess
 compiler-tess/build/tess.exe build -o out/app path/to/main.tess
 compiler-tess/build/tess.exe run path/to/main.tess -- arg1 arg2
 
-# 仅输出 LLVM IR
+# 同时写出 LLVM IR（out/app.ll）并继续链接可执行文件（与 tessc 一致）
 compiler-tess/build/tess.exe build --emit-llvm -o out/app path/to/main.tess
+
+# 仅输出 LLVM IR（out/app.ll），不链接
+compiler-tess/build/tess.exe build --llvm-only -o out/app path/to/main.tess
 
 # 调试与结构化 panic
 compiler-tess/build/tess.exe build --debug --emit-llvm -o out/app path/to/main.tess
@@ -110,7 +113,7 @@ compiler-tess/build/tess.exe dap path/to/main.tess -- arg1 arg2
 
 - `compiler/tests/m5.rs`：对 `compiler/tests/fixtures/**/*.tess` 全部**语法**语料，比较参考实现 `check_source` 与 `tess --syntax-only` 的 `(code, start.line, start.column, end.line, end.column)`；要求自举源码在纯语法管线零诊断。
 - `compiler/tests/m6.rs`：对 `compiler/tests/fixtures/semantics/{ok,err}/**` 语义语料，比较参考实现 `check_source_full` 与 `tess` 默认管线的同一摘要；要求自举源码在完整管线零诊断，并校验 `--syntax-only` 不产生 E3xxx–E6xxx。
-- `compiler/tests/m7.rs`：用 Rust 参考实现构建自举编译器，再用它对 `compiler/tests/fixtures/run/m7/**` 执行 `build` / `run`，断言 stdout、退出码、`--emit-llvm` 产物与构建失败诊断（无 clang 时跳过）。
+- `compiler/tests/m7.rs`：用 Rust 参考实现构建自举编译器，再用它对 `compiler/tests/fixtures/run/m7/**` 执行 `build` / `run`，断言 stdout、退出码、`--emit-llvm` 同时产出 `.ll` 与可执行文件、`--llvm-only` 只产出 `.ll`，以及构建失败诊断（无 clang 时跳过）。
 - `compiler/tests/m8.rs`：覆盖工具链：`test` TAP/JSON 与失败隔离、`fmt` golden/幂等/`--check`、`doc` Markdown/HTML/`-o`、目录递归、`--json-errors` 结构化 panic、`--debug` DWARF（IR `!DILocation` + 二进制 `.debug_info`/`.debug_line`）与 `dap` `initialize` 握手（无 clang/lldb-dap 时跳过）。
 
 比较口径：**错误码 + 行列区间一致**；诊断消息文本允许差异，因此本编译器只保证语义等价，不承诺逐字节复刻参考实现文案。
