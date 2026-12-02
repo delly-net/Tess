@@ -133,6 +133,72 @@ fn bootstrap_test_runner_reports_tap_and_json() {
 }
 
 #[test]
+fn bootstrap_test_emit_llvm_keeps_ir() {
+    let Some(exe) = bootstrap() else { return };
+    let ok = fixture("test/ok.tess");
+    let emit = std::ffi::OsStr::new("--emit-llvm");
+    let (code, stdout, stderr) = run(
+        exe,
+        &[std::ffi::OsStr::new("test"), emit, ok.as_os_str()],
+    );
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("TAP version 13"), "{stdout}");
+    assert!(stdout.contains("ok 1 - adds"), "{stdout}");
+    assert!(
+        !stdout.contains("emitted"),
+        "emitted must go to stderr so the TAP stream stays clean: {stdout}"
+    );
+    let ll_path = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("emitted "))
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .expect("stderr should report the emitted IR path");
+    assert!(ll_path.exists(), "emitted IR must be kept: {}", ll_path.display());
+    let ir = fs::read_to_string(&ll_path).expect("read emitted test IR");
+    assert!(ir.contains("define"), "unexpected IR: {ir}");
+    let _ = fs::remove_file(&ll_path);
+}
+
+#[test]
+fn bootstrap_test_concurrent_suites_do_not_collide() {
+    let Some(exe) = bootstrap() else { return };
+    let dir = temp_dir("test-concurrent");
+    let first_source = dir.join("suite_a.tess");
+    let second_source = dir.join("suite_b.tess");
+    fs::copy(fixture("test/ok.tess"), &first_source).expect("copy first suite");
+    fs::copy(fixture("test/ok.tess"), &second_source).expect("copy second suite");
+
+    let spawn_suite = |source: &Path| {
+        Command::new(exe)
+            .arg("test")
+            .arg(source)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tess test")
+    };
+    let first = spawn_suite(&first_source);
+    let second = spawn_suite(&second_source);
+    let first_output = first.wait_with_output().expect("wait first suite");
+    let second_output = second.wait_with_output().expect("wait second suite");
+
+    for (label, output) in [("first", &first_output), ("second", &second_output)] {
+        let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
+        let stderr = normalize(&String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{label} suite failed\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(stdout.contains("TAP version 13"), "{label}: {stdout}");
+        assert!(stdout.contains("ok 1 - adds"), "{label}: {stdout}");
+        assert!(stdout.contains("ok 2 - negates"), "{label}: {stdout}");
+    }
+}
+
+#[test]
 fn bootstrap_fmt_matches_golden_and_is_idempotent() {
     let Some(exe) = bootstrap() else { return };
     let dir = temp_dir("fmt");

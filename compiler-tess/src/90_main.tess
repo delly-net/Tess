@@ -165,6 +165,18 @@ fn run_temp_target(path: String) -> String {
     return candidate;
 }
 
+fn test_temp_target(path: String) -> String {
+    let stem = strip_tess_suffix(path::basename(path));
+    let base = path::join(temp_dir(), "tess-test-" + stem);
+    var candidate = with_exe(base);
+    var n: Int = 0;
+    while (fs::exists(candidate) || fs::exists(ll_output_path(candidate))) {
+        n = n + 1;
+        candidate = with_exe(base + "-" + n.to_string());
+    }
+    return candidate;
+}
+
 fn remove_if_exists(path: String) -> Unit {
     if (fs::exists(path)) {
         match (fs::remove(path)) {
@@ -491,7 +503,7 @@ fn emit_test_line(format: String, file: String, index: Int, name: String, passed
     return;
 }
 
-fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, json: Bool) -> Int {
+fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, json: Bool, emit_llvm: Bool) -> Int {
     var next = index;
     var failures = failed;
     if (!suite.checked) {
@@ -504,7 +516,7 @@ fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, jso
         }
         return failures;
     }
-    let exe = path::join(temp_dir(), "tess_test_run" + exe_suffix());
+    let exe = test_temp_target(suite.file);
     let options = CgOptions {
         debug: false,
         json_errors: false,
@@ -512,6 +524,8 @@ fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, jso
         test_mode: true,
     };
     if (!build_file(suite.file, exe, false, false, json, false, false, options, [])) {
+        remove_if_exists(exe);
+        remove_if_exists(ll_output_path(exe));
         var x = 0;
         while (x < suite.names.len()) {
             next = next + 1;
@@ -520,6 +534,9 @@ fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, jso
             x = x + 1;
         }
         return failures;
+    }
+    if (emit_llvm) {
+        eprintln("emitted " + ll_output_path(exe));
     }
     var case_index = 0;
     while (case_index < suite.names.len()) {
@@ -551,14 +568,14 @@ fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, jso
         emit_test_line(format, suite.file, next, suite.names[case_index], passed, code);
         case_index = case_index + 1;
     }
-    match (fs::remove(exe)) {
-        case ok(_) => {}
-        case err(_) => {}
+    remove_if_exists(exe);
+    if (!emit_llvm) {
+        remove_if_exists(ll_output_path(exe));
     }
     return failures;
 }
 
-fn run_test(paths: [String], format: String, json: Bool) -> Int {
+fn run_test(paths: [String], format: String, json: Bool, emit_llvm: Bool) -> Int {
     let files = collect_tess_files(paths);
     var suites: [TestSuite] = [];
     var total = 0;
@@ -629,7 +646,7 @@ fn run_test(paths: [String], format: String, json: Bool) -> Int {
     var index = 0;
     var k = 0;
     while (k < suites.len()) {
-        failed = run_test_suite(suites[k], format, index, failed, json);
+        failed = run_test_suite(suites[k], format, index, failed, json, emit_llvm);
         index = index + suites[k].names.len();
         k = k + 1;
     }
@@ -790,6 +807,8 @@ fn usage() -> Unit {
     print("    builds in TEMP and removes the executable and .ll after the program exits;\n");
     print("    -o keeps the executable and .ll at the given path\n");
     print("  test  [--format=tap|json] [--emit-llvm] <file-or-directory...>\n");
+    print("    build each suite in TEMP (tess-test-<stem>[-n]) and remove its exe and .ll;\n");
+    print("    --emit-llvm keeps the .ll and reports its path on stderr\n");
     print("  fmt   [--check] <file-or-directory...>\n");
     print("  doc   [--format=md|html] [-o dir] <file-or-directory...>\n");
     print("  dap   [<file.tess>] [-- program-args...]\n");
@@ -880,7 +899,7 @@ fn main() -> Unit {
             usage();
             return;
         } else if (arg == "-V" || arg == "--version") {
-            print("tess 0.2.5.0 (M4 toolchain)\n");
+            print("tess 0.2.6.0 (M4 toolchain)\n");
             return;
         } else if (arg == "check" || arg == "build" || arg == "run"
             || arg == "test" || arg == "fmt" || arg == "doc" || arg == "dap") {
@@ -952,7 +971,7 @@ fn main() -> Unit {
             cli::exit(2);
             return;
         }
-        let code = run_test(files, test_format, json);
+        let code = run_test(files, test_format, json, emit_llvm);
         cli::exit(code);
         return;
     }

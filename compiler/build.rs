@@ -216,7 +216,7 @@ fn find_llvm_rc(prefix: &Path) -> Option<PathBuf> {
 
 /// Windows resources use four numeric components; pad the Cargo version.
 fn version_quadruple() -> String {
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.5".to_string());
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.6".to_string());
     let mut parts: Vec<String> = version.split('.').map(str::to_string).collect();
     parts.truncate(4);
     while parts.len() < 4 {
