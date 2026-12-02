@@ -167,6 +167,7 @@ Tess/
 │   ├── grammar/Tess基础语法规范.md   # Language specification
 │   ├── plan/v0.2升级计划.md          # v0.2 upgrade plan
 │   ├── plan/v0.3升级计划.md          # v0.3 dynamic-library upgrade plan
+│   ├── plan/v0.4升级计划.md          # v0.4 file-import upgrade plan
 │   └── icon/tess.png             # Project logo
 ├── demo/hello/                  # Hello-world sample and generated artifacts
 ├── output/                      # Generated documentation
@@ -227,6 +228,7 @@ Note the explicit `return;`, mandatory semicolons, explicit parameter types, and
 | **M8** | Bootstrap toolchain: `test`, `fmt`, `doc`, `dap`, debug info, JSON errors. | ✅ |
 | **v0.2** | Runtime correctness, behavior alignment, and semantics/UX improvements ([plan](design/plan/v0.2升级计划.md)). | 🚧 |
 | **v0.3** | Dynamic libraries and type-safe dynamic modules: stable C ABI, `tess.toml` export manifest, and generated headers/ABI contracts. M10–M11 (contract, validation, cdylib artifacts) shipped; M12 (plugin loading) planned ([plan](design/plan/v0.3升级计划.md)). | 🚧 |
+| **v0.4** | File imports: explicit relative-path module imports, `pub` visibility, static module graph, and cross-module type identity ([plan](design/plan/v0.4升级计划.md)). | 📋 |
 
 Status: ✅ shipped · 🚧 in progress · 📋 planned.
 
@@ -293,12 +295,13 @@ Every diagnostic carries a 1-based line/column span. Diagnostics are sorted dete
 - [Bootstrap compiler](compiler-tess/README.md) — self-hosting details, consistency acceptance, and limitations.
 - [v0.2 upgrade plan](design/plan/v0.2升级计划.md) — runtime correctness, behavior alignment, and UX work in progress.
 - [v0.3 upgrade plan](design/plan/v0.3升级计划.md) — stable C ABI exports, generated headers/ABI contracts (M10–M11 shipped), and type-safe dynamic module loading (M12, planned).
+- [v0.4 upgrade plan](design/plan/v0.4升级计划.md) — explicit relative-path file imports, `pub` visibility, and a static multi-file module graph.
 - [Hello-world demo](demo/hello/hello.tess) — smallest executable program.
 
 ## Known Limitations
 
 - **Borrow checking is conservative.** It covers assignment-target mutability, `&var` validity, conflicting borrows within a single call, references only as function parameters (storing a borrow in a local binding is rejected), and liveness of stored borrows across statements within their scope. Control-flow-sensitive analysis is not implemented.
-- **One file is one module.** Multi-file module resolution and cross-module visibility (`E3002`) are not yet supported.
+- **One file is one module.** Multi-file module resolution and cross-module visibility are planned for v0.4: relative-path imports (`import "util.tess" as util;`), `pub` visibility (`E3002`), and a static module graph ([plan](design/plan/v0.4升级计划.md)). Until it ships, the compiler still accepts a single root file only.
 - **Some language features have limited support.** `unsafe` blocks and non-capturing lambdas are supported; lambdas that capture outer variables are rejected with `E4008`, and `std::map`/`std::json` are not implemented. Float and character literals (including arithmetic, comparisons, casts, and formatting) are supported.
 - **Composite fields are recursively reclaimed with one boundary.** String/array references stored in `struct`/`enum` fields (including nested structs/enums and enum/Option/Result payloads) are retained on copy and released at scope exit, reassignment, or field replacement. Arrays whose *elements* are struct/enum values, and the 16-byte array object shell, are still not recursively released.
 - **C ABI shared libraries are available; dynamic module loading is not yet.** `tess build --lib` emits a cdylib plus a deterministic `<name>.h` and `<name>.tessabi.json`; exports are restricted to the FFI-safe subset (scalars, `&String`, `&[T]`, `&Struct`, `String`, `[T]`, `Result<T, Error>`), inputs are copied at the boundary, and outputs are library-owned. M12 (`import plugin::...`, the loader, `R11xx`, and `std::dynlib`) remains planned in the [v0.3 plan](design/plan/v0.3升级计划.md).
