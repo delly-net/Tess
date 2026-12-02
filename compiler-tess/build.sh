@@ -27,6 +27,23 @@ if [[ -z "$python" ]]; then
 fi
 "$python" "$here/gen_runtime_src.py"
 
+# The compiler version comes from the build information in compiler/Cargo.toml
+# (CARGO_PKG_VERSION for the Rust reference compiler). `--version` reads the
+# generated fragment; the Windows VERSIONINFO resource must match it.
+"$python" "$here/gen_version_src.py"
+
+cargo_version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$root/compiler/Cargo.toml" | head -n1)"
+resource_version="$(sed -n 's/.*VALUE "ProductVersion", "\([^"]*\)".*/\1/p' "$here/resources/tess.rc" | head -n1)"
+expected_version="$cargo_version"
+case "$expected_version" in
+    *.*.*.*) ;;
+    *.*.*) expected_version="$expected_version.0" ;;
+esac
+if [[ "$resource_version" != "$expected_version" ]]; then
+    echo "resources/tess.rc ProductVersion ($resource_version) does not match compiler/Cargo.toml ($cargo_version); update the four VERSIONINFO fields" >&2
+    exit 2
+fi
+
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) exe="$here/build/tess.exe" ;;
     *) exe="$here/build/tess" ;;
@@ -79,6 +96,7 @@ cat \
     "$here/src/70_sema.tess" \
     "$here/src/80_codegen.tess" \
     "$here/src/82_codegen_expr.tess" \
+    "$here/src/84_version.tess" \
     "$here/src/85_runtime_src.tess" \
     "$here/src/88_dap.tess" \
     "$here/src/90_main.tess" \

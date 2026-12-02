@@ -26,7 +26,8 @@ fn strip_prefix(text: String, prefix: String) -> String {
     return out;
 }
 
-fn check_text(path: String, source: String, json: Bool, digest: Bool, syntax_only: Bool) -> Bool {
+/// Print this file's diagnostics and return how many were reported.
+fn check_text(path: String, source: String, json: Bool, digest: Bool, syntax_only: Bool) -> Int {
     var lexer = Lexer::new(source);
     lexer.run();
     var parser = Parser::new(lexer.tokens, lexer.diagnostics);
@@ -46,7 +47,7 @@ fn check_text(path: String, source: String, json: Bool, digest: Bool, syntax_onl
     }
     let sorted = sort_diagnostics(diags);
     print_diagnostics(path, sorted, json, digest);
-    return sorted.len() > 0;
+    return sorted.len();
 }
 
 fn print_diagnostics(path: String, sorted: [Diagnostic], json: Bool, digest: Bool) -> Unit {
@@ -797,21 +798,47 @@ fn run_doc(paths: [String], format: String, output: String, json: Bool) -> Int {
 }
 
 fn usage() -> Unit {
-    print("usage: tess <check|build|run|test|fmt|doc|dap> [options] <file...>\n");
-    print("  check [--diagnostics=json|human] [--syntax-only] [--diag-digest] <file-or-directory...>\n");
-    print("  build [--emit-llvm] [--llvm-only] [--debug] [--json-errors] [--link-arg arg] [-o output] <file>\n");
-    print("    --emit-llvm           also write <output-stem>.ll, then link the executable\n");
-    print("    --llvm-only           write <output-stem>.ll only; do not link\n");
-    print("    --link-arg <arg>      forward <arg> to clang when linking; repeatable\n");
-    print("  run   [--debug] [--json-errors] [--link-arg arg] [-o output] <file> [-- program-args...]\n");
-    print("    builds in TEMP and removes the executable and .ll after the program exits;\n");
-    print("    -o keeps the executable and .ll at the given path\n");
-    print("  test  [--format=tap|json] [--emit-llvm] <file-or-directory...>\n");
-    print("    build each suite in TEMP (tess-test-<stem>[-n]) and remove its exe and .ll;\n");
-    print("    --emit-llvm keeps the .ll and reports its path on stderr\n");
-    print("  fmt   [--check] <file-or-directory...>\n");
-    print("  doc   [--format=md|html] [-o dir] <file-or-directory...>\n");
-    print("  dap   [<file.tess>] [-- program-args...]\n");
+    print("tess " + compiler_version() + " — Tess bootstrap compiler (M4: toolchain)\n");
+    print("\n");
+    print("Usage:\n");
+    print("  tess <check|build|run|test|fmt|doc|dap> [options] <file...>\n");
+    print("\n");
+    print("Commands:\n");
+    print("  check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...\n");
+    print("  build [-o <output>] [--link-arg <arg>]... [--emit-llvm] [--llvm-only] [--debug] [--json-errors] <file.tess>\n");
+    print("  run   [-o <output>] [--link-arg <arg>]... [--debug] [--json-errors] <file.tess> [-- <program args>...]\n");
+    print("  test  [--format=tap|json] [--emit-llvm] <file-or-directory>...\n");
+    print("  fmt   [--check] <file-or-directory>...\n");
+    print("  doc   [--format=md|html] [-o <dir>] <file-or-directory>...\n");
+    print("  dap   [<file.tess>] [-- <program args>...]\n");
+    print("\n");
+    print("Options:\n");
+    print("  -h, --help              Print this help\n");
+    print("  -V, --version           Print version\n");
+    print("  --diagnostics=json      Emit diagnostics as JSON Lines (§7.3)\n");
+    print("  --diagnostics=human     Emit human-readable diagnostics (default)\n");
+    print("  --syntax-only           Only lex and parse (skip M1 semantic checks)\n");
+    print("  -o, --output <path>     Output path for `build` or output directory for `doc`\n");
+    print("  --link-arg <arg>        Extra argument for the `clang` link step (repeatable)\n");
+    print("  --emit-llvm             Also write the generated LLVM IR (`.ll`)\n");
+    print("  --debug                 Emit DWARF line tables and compile at -O0\n");
+    print("  --json-errors           Report runtime panics as JSON Lines (§7.3)\n");
+    print("  --check                 `fmt`: report files that would change, exit 1\n");
+    print("  --format=tap|json       Test report format (default tap)\n");
+    print("  --format=md|html        Documentation format for `doc` (default md)\n");
+    print("  --llvm-only             `build`: write `<output-stem>.ll` only; do not link (bootstrap only)\n");
+    print("  --diag-digest           Internal: print one `<code> <line> <col> <end_line> <end_col>`\n");
+    print("                          line per diagnostic for the M5/M6 consistency tests;\n");
+    print("                          not intended for normal use (bootstrap only)\n");
+    print("\n");
+    print("Notes:\n");
+    print("  `check` ends with `checked N file(s): no errors` (stdout) or\n");
+    print("  `checked N file(s): N error(s)` (stderr); JSONL and `--diag-digest` omit it.\n");
+    print("  `build --emit-llvm` writes <output-stem>.ll and then links the executable.\n");
+    print("  `run` also accepts `-o`: it builds in TEMP and removes the executable and\n");
+    print("  .ll after the program exits, while `-o` keeps them at the given path.\n");
+    print("  `test` builds each suite in TEMP (tess-test-<stem>[-n]) and removes its exe\n");
+    print("  and .ll; --emit-llvm keeps the .ll and reports its path on stderr.\n");
     return;
 }
 
@@ -899,7 +926,7 @@ fn main() -> Unit {
             usage();
             return;
         } else if (arg == "-V" || arg == "--version") {
-            print("tess 0.2.7.0 (M4 toolchain)\n");
+            print("tess " + compiler_version() + " (M4 toolchain)\n");
             return;
         } else if (arg == "check" || arg == "build" || arg == "run"
             || arg == "test" || arg == "fmt" || arg == "doc" || arg == "dap") {
@@ -1010,7 +1037,7 @@ fn main() -> Unit {
         return;
     }
 
-    var had_error = false;
+    var errors = 0;
     var io_error = false;
     let collected = collect_tess_files(files);
     if (collected.len() == 0) {
@@ -1023,24 +1050,33 @@ fn main() -> Unit {
         let path = collected[i];
         match (fs::read_text(path)) {
             case ok(text) => {
-                let failed = check_text(path, text, json, digest, syntax_only);
-                if (failed) {
-                    had_error = true;
-                }
+                errors = errors + check_text(path, text, json, digest, syntax_only);
             }
             case err(e) => {
                 eprintln(format("tess: cannot read {}: {}", path, e.message));
+                errors = errors + 1;
                 io_error = true;
             }
         }
         i = i + 1;
     }
 
+    // Summary line aligned with `tessc check`: stdout when clean, stderr when
+    // not, and suppressed for machine-consumed output (JSONL / digest).
+    if (!json && !digest) {
+        let file_count = collected.len().to_string();
+        if (errors == 0) {
+            print("checked " + file_count + " file(s): no errors\n");
+        } else {
+            eprintln("checked " + file_count + " file(s): " + errors.to_string() + " error(s)");
+        }
+    }
+
     if (io_error) {
         cli::exit(2);
         return;
     }
-    if (had_error) {
+    if (errors > 0) {
         cli::exit(1);
         return;
     }

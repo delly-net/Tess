@@ -30,6 +30,8 @@ compiler-tess/
 ├── README.md
 ├── build.sh                 # 拼接源码并用 tessc 构建
 ├── verify.sh                # 构建 + M5/M6/M7/M8 一致性测试
+├── gen_runtime_src.py       # 由 compiler/src/runtime.c 生成内嵌 runtime 片段
+├── gen_version_src.py       # 由 compiler/Cargo.toml 生成版本片段
 ├── resources/
 │   └── tess.rc              # 图标 + VERSIONINFO（llvm-rc 编译后经 --link-arg 链接）
 ├── build/                   # 生成物（不纳入版本控制）
@@ -48,6 +50,7 @@ compiler-tess/
     ├── 70_sema.tess         # 名称解析、类型检查、可变性/借用、穷尽性 + 表达式类型表
     ├── 80_codegen.tess      # LLVM IR 文本构造、布局、函数/方法/语句、main 包装
     ├── 82_codegen_expr.tess # 表达式/模式降级、内建与标准库分发
+    ├── 84_version.tess      # 生成物：CLI 版本号（来自 compiler/Cargo.toml）
     ├── 85_runtime_src.tess  # 生成物：内嵌的 compiler/src/runtime.c
     ├── 88_dap.tess          # DAP 帧解析、launch 改写与 lldb-dap 代理
     └── 90_main.tess         # CLI 入口（check/build/run/test/fmt/doc/dap）
@@ -59,7 +62,7 @@ compiler-tess/
 
 前置：Rust 参考实现已构建（`compiler/target/debug/tessc.exe`），本机有 clang 与 `compiler/src/runtime.c`；Windows 下还需 LLVM 自带的 `llvm-rc.exe`（可用 `TESS_LLVM_RC` 指定）用于嵌入图标与版本信息。
 
-`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.2.7.0`）。
+`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.2.8.0`）。版本号唯一来源是 `compiler/Cargo.toml` 的 `package.version`（即参考实现的 `CARGO_PKG_VERSION`）：`build.sh` 调用 `gen_version_src.py` 补零为四段生成 `src/84_version.tess`，`tess --version` 与 `--help` 头部从该片段读取；`build.sh` 还会校验 `resources/tess.rc` 的 `ProductVersion` 与之一致，不一致即退出 2。
 
 ```bash
 # 仓库根目录
@@ -74,8 +77,13 @@ compiler-tess/build/tess.exe check --syntax-only path/to/file.tess
 # JSON Lines（§7.3）
 compiler-tess/build/tess.exe --diagnostics=json path/to/file.tess
 
-# 供一致性比较的摘要：每行 `code line col end_line end_col`
+# 内部用途（M5/M6 一致性测试），非面向常规使用：
+# 每个诊断输出一行 `code line col end_line end_col`
 compiler-tess/build/tess.exe --diag-digest path/to/file.tess
+
+# 版本与帮助（版本号来自 compiler/Cargo.toml）
+compiler-tess/build/tess.exe --version
+compiler-tess/build/tess.exe --help
 
 # 编译为原生可执行文件并运行
 compiler-tess/build/tess.exe build -o out/app path/to/main.tess
@@ -114,7 +122,7 @@ compiler-tess/build/tess.exe doc --format=html path/to/file.tess
 compiler-tess/build/tess.exe dap path/to/main.tess -- arg1 arg2
 ```
 
-`check/test/fmt/doc` 接受文件或目录；目录递归收集 `.tess`（显式给出的非 `.tess` 文件也会被检查）。退出码：成功 0、编译诊断或测试失败 1、参数/IO/工具链错误 2。
+`check/test/fmt/doc` 接受文件或目录；目录递归收集 `.tess`（显式给出的非 `.tess` 文件也会被检查）。`check` 结束时打印与 `tessc` 一致的摘要：无错误 `checked N file(s): no errors` 写 stdout，有错误 `checked N file(s): N error(s)` 写 stderr；`--diagnostics=json` 与 `--diag-digest` 为机器消费模式，不打印摘要。退出码：成功 0、编译诊断或测试失败 1、参数/IO/工具链错误 2。
 
 运行时 `runtime.c` 按以下顺序定位：`TESS_RUNTIME_C` 环境变量 → 相对当前目录的 `compiler/src/runtime.c` 与 `src/runtime.c` → 若都找不到，则把编译器内嵌的 `compiler/src/runtime.c` 副本自动写到 `TEMP`（或 `TMP`）下的 `tess_runtime.c` 并链接；因此 `tess.exe` 可单文件分发。内嵌副本由 `build.sh` 调用 `gen_runtime_src.py` 生成到 `src/85_runtime_src.tess`，`runtime.c` 变更后重跑 `build.sh` 即可同步。clang 默认从 `TESS_CLANG` 或 `C:\Program Files\LLVM\bin\clang.exe` 定位。
 
