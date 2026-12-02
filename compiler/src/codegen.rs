@@ -45,7 +45,7 @@ use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
 
 use crate::ast::{
     AssignOp, BinaryOp, Block, ConstDecl, Decl, EnumDecl, Expr, ExprKind, FieldInit, FnDecl,
-    ForStmt, ImplDecl, MatchStmt, Pattern, PatternKind, Program, Stmt, StructDecl, TestDecl,
+    ForStmt, ImplDecl, MatchStmt, Param, Pattern, PatternKind, Program, Stmt, StructDecl, TestDecl,
     TraitDecl, TypeAliasDecl, TypeExpr, TypeExprKind, UnaryOp,
 };
 use crate::check::TypeTable;
@@ -717,6 +717,11 @@ struct Generator<'ctx, 'p> {
     fn_sigs: HashMap<String, FnSig>,
     runtime: HashMap<String, FunctionValue<'ctx>>,
     compiling: HashSet<String>,
+    lambda_seq: usize,
+    /// Names visible outside the lambda currently being compiled. Only set
+    /// while lowering a lambda body; an undefined name that matches one of
+    /// these is rejected as an unsupported capture instead of `E3001`.
+    lambda_captures: Option<HashSet<String>>,
 
     scopes: Vec<Scope<'ctx>>,
     loops: Vec<LoopInfo<'ctx>>,
@@ -766,6 +771,8 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             fn_sigs: HashMap::new(),
             runtime: HashMap::new(),
             compiling: HashSet::new(),
+            lambda_seq: 0,
+            lambda_captures: None,
             scopes: Vec::new(),
             loops: Vec::new(),
             current_fn: None,
@@ -1165,7 +1172,16 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         if !self.compiling.insert(key.clone()) {
             return Ok(value);
         }
-        self.compile_function_body(function, value, &params, &ret, &saved, &function.name.name)?;
+        self.compile_function_body(
+            &function.params,
+            &function.body,
+            function.span,
+            value,
+            &params,
+            &ret,
+            &saved,
+            &function.name.name,
+        )?;
         self.compiling.remove(&key);
         Ok(value)
     }
@@ -1173,7 +1189,9 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
     #[allow(clippy::too_many_arguments)]
     fn compile_function_body(
         &mut self,
-        function: &'p FnDecl,
+        params_ast: &[Param],
+        body: &Block,
+        span: Span,
         value: FunctionValue<'ctx>,
         params: &[Ty],
         ret: &Ty,
@@ -1201,13 +1219,13 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             .to_str()
             .unwrap_or(display_name)
             .to_string();
-        if let Some(subprogram) = self.begin_debug_function(display_name, &linkage, function.span) {
+        if let Some(subprogram) = self.begin_debug_function(display_name, &linkage, span) {
             value.set_subprogram(subprogram);
         }
-        self.emit_debug_location(function.span);
-        self.emit_frame_push(display_name, function.span.start.line);
+        self.emit_debug_location(span);
+        self.emit_frame_push(display_name, span.start.line);
 
-        for (index, (param, ty)) in function.params.iter().zip(params.iter()).enumerate() {
+        for (index, (param, ty)) in params_ast.iter().zip(params.iter()).enumerate() {
             let raw = value.get_nth_param(index as u32).expect("parameter value");
             let value = if *ty == Ty::String {
                 self.call_runtime_value("tess_str_retain", &[raw])
@@ -1229,7 +1247,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             );
         }
 
-        self.compile_block(&function.body)?;
+        self.compile_block(body)?;
 
         if !self.is_terminated() {
             self.emit_release_scope(0);
@@ -1295,8 +1313,16 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         }
         let saved_self = self.self_ty.replace(self_ty.clone());
         let display_name = format!("{type_name}.{}", method.decl.name.name);
-        let result =
-            self.compile_function_body(method.decl, value, &params, &ret, &saved, &display_name);
+        let result = self.compile_function_body(
+            &method.decl.params,
+            &method.decl.body,
+            method.decl.span,
+            value,
+            &params,
+            &ret,
+            &saved,
+            &display_name,
+        );
         self.self_ty = saved_self;
         self.compiling.remove(&key);
         result?;
@@ -1314,6 +1340,64 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 .llvm_value_type(ret)
                 .expect("supported return type")
                 .fn_type(&params, false),
+        }
+    }
+
+    /// Lower a lambda to a private function and return its function pointer.
+    ///
+    /// Only non-capturing lambdas are supported: the body is compiled with the
+    /// enclosing scopes cleared, and a reference to an outer local is reported
+    /// as `E4008` (see `lambda_captures`).
+    fn compile_lambda(
+        &mut self,
+        params_ast: &[Param],
+        body: &Block,
+        span: Span,
+    ) -> GResult<CValue<'ctx>> {
+        let ty = self.ty_of_span(span)?;
+        let Ty::Fn(param_tys, ret_ty) = ty.clone() else {
+            return unsupported("lambdas without a function type", span);
+        };
+        let name = format!("tess_lambda_{}", self.lambda_seq);
+        self.lambda_seq += 1;
+        let fn_ty = self.function_type(&param_tys, &ret_ty);
+        let value = self.module.add_function(&name, fn_ty, None);
+
+        let mut outer_names = HashSet::new();
+        for scope in &self.scopes {
+            outer_names.extend(scope.vars.keys().cloned());
+        }
+        let saved_captures = self.lambda_captures.replace(outer_names);
+        let result = self.compile_function_body(
+            params_ast,
+            body,
+            span,
+            value,
+            &param_tys,
+            &ret_ty,
+            &HashMap::new(),
+            "lambda",
+        );
+        self.lambda_captures = saved_captures;
+        result?;
+
+        Ok(CValue::raw(
+            Ty::Fn(param_tys, ret_ty),
+            value.as_global_value().as_pointer_value().into(),
+        ))
+    }
+
+    fn is_lambda_capture(&self, name: &str) -> bool {
+        self.lambda_captures
+            .as_ref()
+            .is_some_and(|names| names.contains(name))
+    }
+
+    fn capture_error<T>(&self, name: &str, span: Span) -> GResult<T> {
+        if self.is_lambda_capture(name) {
+            unsupported("lambdas that capture outer variables", span)
+        } else {
+            error_at("E3001", format!("undefined name `{name}`"), span)
         }
     }
 
@@ -2315,7 +2399,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             ExprKind::Array(elems) => self.compile_array(elems, expr),
             ExprKind::ArrayRepeat { elem, len } => self.compile_array_repeat(elem, len, expr),
             ExprKind::StructLiteral { ty, fields } => self.compile_struct_literal(ty, fields, expr),
-            ExprKind::Lambda { .. } => unsupported("lambdas", expr.span),
+            ExprKind::Lambda { params, body, .. } => self.compile_lambda(params, body, expr.span),
             ExprKind::Paren(inner) => self.compile_expr(inner, hint),
             ExprKind::UnsafeBlock(block) => {
                 self.compile_block(block)?;
@@ -2327,6 +2411,9 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
 
     fn compile_self(&mut self, expr: &Expr) -> GResult<CValue<'ctx>> {
         let Some(slot) = self.lookup_var("self") else {
+            if self.is_lambda_capture("self") {
+                return unsupported("lambdas that capture outer variables", expr.span);
+            }
             return error_at("E3001", "`self` is not available here", expr.span);
         };
         let loaded = self
@@ -2428,7 +2515,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 let ty = self.ty_of(expr)?;
                 return self.compile_expr(&constant.value, Some(&ty));
             }
-            return error_at("E3001", format!("undefined name `{name}`"), path.span);
+            return self.capture_error(name, path.span);
         }
 
         if path.segments.len() == 2 {
@@ -2452,7 +2539,8 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
 
     fn compile_call(&mut self, callee: &Expr, args: &[Expr], span: Span) -> GResult<CValue<'ctx>> {
         let ExprKind::Path(path) = &callee.kind else {
-            return unsupported("indirect calls", span);
+            let value = self.compile_expr(callee, None)?;
+            return self.call_fn_pointer(value, args, span);
         };
         let segments: Vec<String> = path
             .segments
@@ -2492,6 +2580,16 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 _ => {}
             }
 
+            if let Some(slot) = self.lookup_var(name) {
+                let ty = subst_ty(&slot.ty, &self.subst);
+                if matches!(ty, Ty::Fn(_, _)) {
+                    let value = self.compile_expr(callee, None)?;
+                    return self.call_fn_pointer(value, args, span);
+                }
+            }
+            if self.is_lambda_capture(name) {
+                return unsupported("lambdas that capture outer variables", span);
+            }
             let Some(function) = self.functions_decl.get(name).copied() else {
                 return error_at("E3001", format!("undefined function `{name}`"), span);
             };
@@ -2616,6 +2714,52 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         self.call_result(call, &ret)
     }
 
+    /// Call a `Ty::Fn` value (local binding, parameter, lambda or returned
+    /// function) through its function pointer.
+    fn call_fn_pointer(
+        &mut self,
+        callee: CValue<'ctx>,
+        args: &[Expr],
+        span: Span,
+    ) -> GResult<CValue<'ctx>> {
+        let ty = subst_ty(&callee.ty, &self.subst);
+        let Ty::Fn(params, ret) = ty else {
+            return error_at("E4009", "expression is not callable", span);
+        };
+        if params.len() != args.len() {
+            return error_at(
+                "E4002",
+                format!(
+                    "function value expects {} argument(s), found {}",
+                    params.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+
+        let mut values = Vec::with_capacity(args.len());
+        for (arg, expected) in args.iter().zip(params.iter()) {
+            let value = self.compile_expr(arg, Some(expected))?;
+            let value = self.coerce(value, expected, arg.span)?;
+            values.push(self.ensure_owned(value));
+        }
+
+        let fn_ty = self.function_type(&params, &ret);
+        let meta: Vec<BasicMetadataValueEnum<'ctx>> =
+            values.iter().map(|value| value.basic().into()).collect();
+        let call = self
+            .builder
+            .build_indirect_call(fn_ty, callee.pointer(), &meta, "indirect")
+            .expect("build indirect call");
+
+        for value in values {
+            self.release_call_arg(value);
+        }
+
+        self.call_result(call, &ret)
+    }
+
     fn call_result(
         &mut self,
         call: inkwell::values::CallSiteValue<'ctx>,
@@ -2627,6 +2771,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 Ty::Bool => Ok(CValue::boolean(value.into_int_value())),
                 Ty::Int(ty) => Ok(CValue::int(*ty, value.into_int_value())),
                 Ty::Unit => Ok(CValue::unit()),
+                Ty::Fn(_, _) => Ok(CValue::raw(ret.clone(), value)),
                 _ => Ok(CValue::owned_composite(
                     ret.clone(),
                     value.into_pointer_value(),

@@ -155,6 +155,7 @@ fn bootstrap_compiles_and_runs_language_subset() {
             "run/m7/float_char.tess",
             "sum=8 ratio=2.25 neg=-3.5 ch=A next=B code=65\n1.5 A\nmatch=A\n",
         ),
+        ("run/m7/lambda_unsafe.tess", "42\n10\n42\n11\nunsafe\n"),
     ];
 
     for (relative, expected) in cases {
@@ -341,5 +342,23 @@ fn bootstrap_reports_build_errors() {
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("error[E"),
         "expected a diagnostic on stderr"
+    );
+
+    let capture = Command::new(&executable)
+        .arg("build")
+        .arg("-o")
+        .arg(&target)
+        .arg(fixture("run/m7/err/lambda_capture.tess"))
+        .env("TESS_RUNTIME_C", runtime_path())
+        .output()
+        .expect("build lambda capture fixture");
+    assert!(
+        !capture.status.success(),
+        "capturing lambdas must fail to build"
+    );
+    assert!(
+        String::from_utf8_lossy(&capture.stderr).contains("E4008"),
+        "expected E4008 for a capturing lambda, got: {}",
+        String::from_utf8_lossy(&capture.stderr)
     );
 }

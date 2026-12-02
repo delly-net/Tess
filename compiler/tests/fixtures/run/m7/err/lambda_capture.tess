@@ -1,0 +1,8 @@
+fn main() -> Unit {
+    let offset = 1;
+    let f = fn(x: Int) -> Int {
+        return x + offset;
+    };
+    print(format("{}\n", f(1).to_string()));
+    return;
+}

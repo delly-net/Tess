@@ -80,6 +80,9 @@ struct Cg {
     var cur_self: Ty,
     var emitted: [String],
     var compiling: [String],
+    var lambda_seq: Int,
+    var lambda_captures: [String],
+    var in_lambda: Bool,
     var diagnostics: [Diagnostic],
     var failed: Bool,
     var test_mode: Bool,
@@ -675,6 +678,7 @@ fn cg_new(program: Program, sema: SemaOutput, options: CgOptions) -> Cg {
     var compiling: [String] = [];
     var diagnostics: [Diagnostic] = [];
     var subst: [SubstEntry] = [];
+    var lambda_captures: [String] = [];
     return Cg {
         sema: sema,
         fn_decls: fn_decls,
@@ -698,6 +702,9 @@ fn cg_new(program: Program, sema: SemaOutput, options: CgOptions) -> Cg {
         cur_self: Ty::TErr,
         emitted: emitted,
         compiling: compiling,
+        lambda_seq: 0,
+        lambda_captures: lambda_captures,
+        in_lambda: false,
         diagnostics: diagnostics,
         failed: false,
         test_mode: options.test_mode,

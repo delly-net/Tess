@@ -48,7 +48,7 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
   - 官方 Windows 安装包只提供 `LLVM-C.dll` + `LLVM-C.lib`（没有 `llvm-config` 或静态库），因此本项目使用 `no-llvm-linking`，由 `build.rs` 显式链接 `LLVM-C.lib`，并在构建时把 `LLVM-C.dll` 复制到 `target/<profile>`、`deps`、`examples` 目录。
   - 可通过 `TESS_LLVM_PREFIX` 或 `LLVM_SYS_231_PREFIX` 指定 LLVM 安装前缀。
   - `tessc build/run` 需要 `clang`：优先 `TESS_CLANG`，其次 LLVM 前缀下的 `bin/clang.exe`，最后从 `PATH` 查找。
-  - Windows（MSVC 目标）构建会把 `design/icon/tess.ico` 与版本信息（产品名 `Tess Language`、作者 `delly-net`、版本 `0.2.10.0`）嵌入 `tessc.exe` 与 `tess.exe`：`build.rs` 生成 `.rc`，调用 LLVM 自带的 `bin/llvm-rc.exe` 编译为 `.res` 后交给链接器。非 Windows 或非 MSVC 目标跳过资源嵌入。
+  - Windows（MSVC 目标）构建会把 `design/icon/tess.ico` 与版本信息（产品名 `Tess Language`、作者 `delly-net`、版本 `0.2.11.0`）嵌入 `tessc.exe` 与 `tess.exe`：`build.rs` 生成 `.rc`，调用 LLVM 自带的 `bin/llvm-rc.exe` 编译为 `.res` 后交给链接器。非 Windows 或非 MSVC 目标跳过资源嵌入。
 
 ## 构建与运行
 
@@ -199,7 +199,7 @@ JSON Lines 字段与规范 §7.3 一致：`code`、`severity`、`message`、`spa
 - M1 的类型推导限制同样作用于 M3：无法从上下文推断类型实参的裸泛型变体（如 `Maybe::No` 无载荷且无注释）会报 E4003/E4001，需显式标注或构造带载荷的值。
 - `format` 目前要求字面量模板；`{}` 占位符数量必须与参数一致，参数支持 String/Int/Bool/Float/Char。
 - 标准库实现 §8 的 CLI 关键子集（见 M4 说明）；`std::map`、`std::json` 仍未实现并以 `E4008` 拒绝。
-- 浮点数与字符字面量已支持代码生成：`Float32`/`Float64` 字面量、浮点算术与比较、`Char` 字面量与比较、`as` 数值转换（含浮点↔整数、整数↔字符的越界检查）、`format` 与 `to_string` 的浮点/字符格式化。lambda 与 `unsafe` 块代码生成仍以 `E4008` 拒绝。
+- 浮点数与字符字面量已支持代码生成：`Float32`/`Float64` 字面量、浮点算术与比较、`Char` 字面量与比较、`as` 数值转换（含浮点↔整数、整数↔字符的越界检查）、`format` 与 `to_string` 的浮点/字符格式化。`unsafe` 块与**非捕获 lambda** 已支持代码生成（函数类型值可作为参数、返回值与局部变量并间接调用）；引用外层变量的 lambda 仍以 `E4008` 拒绝。
 - 整数溢出、除零、`as` 收窄越界与数组越界通过运行时 `panic[R1001]/panic[R1003]` 报告，退出码 1。
 - Windows 下 stdout 为文本模式，`\n` 可能输出为 `\r\n`。
 - `main` 支持 `fn main() -> Unit` 与 `fn main() -> Result<Unit, Error>`。
@@ -228,4 +228,4 @@ cargo test
 | --- | --- |
 | M4 ✅ | DWARF、panic 结构化报告、DAP、`tess fmt`/`doc`、标准库补全 |
 | M5 ✅ | 动态数组 COW 与缓冲回收、`String +`/`chars()`、`compiler-tess` 前端自举；内联/逃逸由 LLVM `-O2` 承担 |
-| 后续 | `std::map`/`std::json`、lambda/`unsafe` 代码生成 |
+| 后续 | `std::map`/`std::json`；闭包捕获（非捕获 lambda 与 `unsafe` 已支持） |

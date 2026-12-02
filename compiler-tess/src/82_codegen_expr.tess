@@ -1205,7 +1205,101 @@ fn cg_call(self: &var Self, callee: Expr, args: [Expr], span: Span) -> CgVal {
         }
         default => {}
     }
-    self.cg_unsupported("indirect calls", span);
+    let value = self.cg_expr(callee);
+    return self.cg_call_indirect(value, args, span);
+}
+
+fn cg_call_indirect(self: &var Self, callee: CgVal, args: [Expr], span: Span) -> CgVal {
+    match (callee.ty) {
+        case TFn(params, ret) => {
+            if (params.len() != args.len()) {
+                self.cg_fail(
+                    "E4002",
+                    "function value expects " + params.len().to_string()
+                        + " argument(s), found " + args.len().to_string(),
+                    span,
+                );
+                return cg_unit();
+            }
+            var arg_text = "";
+            var i = 0;
+            while (i < params.len() && i < args.len()) {
+                let value = self.cg_coerce(self.cg_expr(args[i]), params[i], args[i].span);
+                let owned = self.cg_own(value);
+                if (i > 0) {
+                    arg_text = arg_text + ", ";
+                }
+                arg_text = arg_text + cg_llvm_ty(params[i]) + " " + owned.repr;
+                i = i + 1;
+            }
+            if (cg_ty_eq(ret, Ty::TUnit)) {
+                self.cg_emit("call void " + callee.repr + "(" + arg_text + ")");
+                return cg_unit();
+            }
+            let tmp = self.cg_reg("call.fn");
+            self.cg_emit(tmp + " = call " + cg_llvm_ty(ret) + " " + callee.repr
+                + "(" + arg_text + ")");
+            return cg_owned_val(ret, tmp);
+        }
+        default => {}
+    }
+    self.cg_unsupported("this call target", span);
+    return cg_unit();
+}
+
+fn cg_compile_lambda(self: &var Self, params: [Param], ret: TypeExpr, body: Block, span: Span) -> CgVal {
+    let ty = self.cg_ty_of_span(span);
+    match (ty) {
+        case TFn(param_tys, ret_ty) => {
+            let key = "tess_lambda_" + self.lambda_seq.to_string();
+            self.lambda_seq = self.lambda_seq + 1;
+            var param_infos: [ParamInfo] = [];
+            var i = 0;
+            while (i < params.len() && i < param_tys.len()) {
+                param_infos.push(ParamInfo { name: params[i].name.name, ty: param_tys[i] });
+                i = i + 1;
+            }
+            let no_generics: [GenericParam] = [];
+            let no_where: [WherePred] = [];
+            let no_map: [SubstEntry] = [];
+            let decl = FnDecl {
+                name: Ident { name: "lambda", span: span },
+                generics: no_generics,
+                params: params,
+                ret: ret,
+                where_preds: no_where,
+                body: body,
+                span: span,
+            };
+            let info = FnInfo {
+                name: "lambda",
+                generics: [],
+                bounds: [],
+                params: param_infos,
+                ret: ret_ty,
+                span: span,
+            };
+
+            let saved_captures = self.lambda_captures;
+            let saved_in_lambda = self.in_lambda;
+            var names: [String] = [];
+            var j = 0;
+            while (j < self.locals.len()) {
+                if (self.locals[j].depth <= self.depth) {
+                    names.push(self.locals[j].name);
+                }
+                j = j + 1;
+            }
+            self.lambda_captures = names;
+            self.in_lambda = true;
+            self.cg_compile_body(decl, info, key, no_map, false);
+            self.lambda_captures = saved_captures;
+            self.in_lambda = saved_in_lambda;
+            return cg_val(ty, "@" + key);
+        }
+        default => {}
+    }
+    self.cg_unsupported("lambdas without a function type", span);
     return cg_unit();
 }
 
@@ -1243,6 +1337,16 @@ fn cg_call_path(self: &var Self, path: Path, args: [Expr], span: Span) -> CgVal 
             }
             return self.cg_construct_variant(ty, tag, [self.cg_own(value)]);
         }
+        let index = self.cg_lookup(name);
+        if (index >= 0) {
+            match (self.locals[index].ty) {
+                case TFn(_, _) => {
+                    let value = self.cg_load_local(self.locals[index], name);
+                    return self.cg_call_indirect(value, args, span);
+                }
+                default => {}
+            }
+        }
         match (self.cg_find_fn_decl(name)) {
             case some(decl) => {
                 match (self.cg_find_fn_info(name)) {
@@ -1253,6 +1357,10 @@ fn cg_call_path(self: &var Self, path: Path, args: [Expr], span: Span) -> CgVal 
                 }
             }
             case none => {}
+        }
+        if (self.in_lambda && contains_str(self.lambda_captures, name)) {
+            self.cg_unsupported("lambdas that capture outer variables", span);
+            return cg_unit();
         }
         self.cg_fail("E3001", "undefined function `" + name + "`", span);
         return cg_unit();
@@ -2761,6 +2869,10 @@ fn cg_expr(self: &var Self, expr: Expr) -> CgVal {
             if (index >= 0) {
                 return self.cg_load_local(self.locals[index], "self");
             }
+            if (self.in_lambda && contains_str(self.lambda_captures, "self")) {
+                self.cg_unsupported("lambdas that capture outer variables", expr.span);
+                return cg_unit();
+            }
             self.cg_fail("E3001", "`self` is not available here", expr.span);
             return cg_unit();
         }
@@ -2800,9 +2912,8 @@ fn cg_expr(self: &var Self, expr: Expr) -> CgVal {
         case EStruct(path, fields) => {
             return self.cg_struct_literal(expr, fields);
         }
-        case ELambda(_, _, _) => {
-            self.cg_unsupported("lambdas", expr.span);
-            return cg_unit();
+        case ELambda(params, ret, body) => {
+            return self.cg_compile_lambda(params, ret, body, expr.span);
         }
         case EParen(inner) => {
             return self.cg_expr(inner);
@@ -2835,6 +2946,10 @@ fn cg_expr_path(self: &var Self, path: Path, expr: Expr) -> CgVal {
         let tag = self.cg_variant_tag(ty, name);
         if (tag >= 0) {
             return self.cg_construct_variant(ty, tag, []);
+        }
+        if (self.in_lambda && contains_str(self.lambda_captures, name)) {
+            self.cg_unsupported("lambdas that capture outer variables", path.span);
+            return cg_unit();
         }
         self.cg_fail("E3001", "undefined name `" + name + "`", path.span);
         return cg_unit();

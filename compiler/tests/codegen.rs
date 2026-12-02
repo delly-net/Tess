@@ -224,8 +224,8 @@ fn build_produces_a_runnable_executable() {
 }
 
 #[test]
-fn unsupported_features_report_e4008() {
-    let source = "fn main() -> Unit {\n    let f = fn(x: Int) -> Int { return x; };\n    return;\n}\n";
+fn capturing_lambdas_report_e4008() {
+    let source = "fn main() -> Unit {\n    let x = 1;\n    let f = fn(y: Int) -> Int { return x + y; };\n    print(format(\"{}\\n\", f(1).to_string()));\n    return;\n}\n";
     let outcome = tessc::check_source(source);
     assert!(
         outcome.diagnostics.is_empty(),
@@ -233,11 +233,22 @@ fn unsupported_features_report_e4008() {
         outcome.diagnostics
     );
     let error = tessc::codegen::generate_llvm(&outcome.program, "unsupported")
-        .expect_err("lambdas are not code-generated yet");
+        .expect_err("capturing lambdas are not code-generated yet");
     assert!(
         error.iter().any(|diagnostic| diagnostic.code == "E4008"),
         "expected E4008, got {error:?}"
     );
+}
+
+#[test]
+fn lambda_and_unsafe_run() {
+    if !clang_available() {
+        eprintln!("skipping: clang not found");
+        return;
+    }
+    let (code, stdout, stderr) = run_fixture("run/m7/lambda_unsafe.tess");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout, "42\n10\n42\n11\nunsafe\n");
 }
 
 #[test]
