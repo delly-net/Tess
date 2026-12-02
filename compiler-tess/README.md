@@ -124,7 +124,7 @@ compiler-tess/verify.sh
 - 语义检查为**核心子集**：不实现完整 trait bound 推导、跨语句借用活跃性分析、类型别名循环展开等 M1 边角；这些情形可能比参考实现少报或简化。
 - `match` 穷尽性按 enum/Option/Result/Bool/default 判定；`int`/`String` 等非枚举匹配必须带 `default`（与参考实现一致）。
 - 单文件即单模块；E3002 跨模块私有访问尚无多文件模块解析支撑。
-- 代码生成**不做 ARC 释放**：String/数组在作用域退出、`return`、`break`/`continue` 时不回收，程序行为正确但会泄漏内存；数组通过 `tess_array_clone` 保持 COW 值语义。嵌套在 struct/enum 字段中的数组不做递归释放（与参考实现一致的已知约束）。
+- 代码生成**实现 String/数组 ARC 回收**（v0.2 P0-1）：`let` 绑定、按值传参/返回、字段读写插入 `tess_str_retain`（数组为 `tess_array_clone`）；作用域退出、重赋值、`return`/`break`/`continue` 插入 `tess_str_release` / `tess_array_release`；`for ... in` 快照与表达式语句临时数组调用 `tess_array_release_temp`。普通赋值先 retain/clone 新值再释放旧值，`s = s`、`a = a` 安全。嵌套在 struct/enum 字段中的数组仍不做递归释放（与参考实现一致的已知约束）；数组 16 字节对象外壳与参考实现一样不随局部作用域释放，但共享缓冲会按引用计数回收。
 - 数组 `push` 与参考实现一致：调用共享运行时的 `tess_array_buf_reserve`，容量不足时按 `max(需要长度, cap×2)` 分配新缓冲并搬移存活元素（空数组初始容量 4），后续 `push` 复用该缓冲；生成程序与自举编译器自身均为摊还 O(1)、缓冲占用 O(n)，避免每次 `push` 精确扩容并整份拷贝导致的内存膨胀。
 - 整数溢出不注入 `panic[R1xxx]`，直接使用 LLVM 原生 `add`/`sub`/`mul`；整数转换不做收窄越界检查。
 - 浮点/字符字面量、lambda、`unsafe` 块、`std::map`/`std::json` 仍以 `E4008` 拒绝。

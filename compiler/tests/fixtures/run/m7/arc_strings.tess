@@ -1,0 +1,12 @@
+// ARC regression: reassigning a String in a long loop must release the old
+// value instead of leaking every intermediate string.
+fn main() -> Unit {
+    var s = "x";
+    var i = 0;
+    while (i < 30000) {
+        s = s + "x";
+        i = i + 1;
+    }
+    print(format("{}\n", s.len()));
+    return;
+}

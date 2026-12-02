@@ -1,0 +1,22 @@
+// ARC regression: arrays constructed and reassigned inside a long loop must
+// release the previous buffer at scope exit / reassignment.
+fn main() -> Unit {
+    var total = 0;
+    var i = 0;
+    while (i < 100000) {
+        var xs: [Int] = [i, i + 1];
+        xs.push(i + 2);
+        total = total + xs[0] + xs[2];
+        i = i + 1;
+    }
+
+    var ys: [Int] = [];
+    i = 0;
+    while (i < 10000) {
+        ys = [i];
+        total = total + ys[0];
+        i = i + 1;
+    }
+    print(format("{}\n", total));
+    return;
+}

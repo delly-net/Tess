@@ -27,6 +27,7 @@ declare ptr @tess_alloc(i64)
 declare void @tess_free(ptr)
 declare ptr @tess_array_clone(ptr, i64)
 declare ptr @tess_array_buf_new(i64, i64, i32)
+declare ptr @tess_array_buf_reserve(ptr, i64, i64, i64, i32)
 declare void @tess_array_ensure_unique(ptr, i64, i32)
 declare void @tess_array_release(ptr)
 declare void @tess_array_release_temp(ptr)
@@ -85,6 +86,7 @@ entry:
   call void @tess_frame_push(ptr @.frame.1, i32 1)
   %str.1 = call ptr @tess_str_new(ptr @.str.2, i64 12)
   call void @tess_print(ptr %str.1)
+  call void @tess_str_release(ptr %str.1)
   call void @tess_frame_pop()
   ret void
 }

@@ -122,6 +122,39 @@ fn cg_val(ty: Ty, repr: String) -> CgVal {
     return CgVal { ty: ty, repr: repr, owned: false };
 }
 
+/// A value that owns one reference-counted ref (String rc or array buffer rc).
+/// Whoever receives it is responsible for releasing it.
+fn cg_owned_val(ty: Ty, repr: String) -> CgVal {
+    return CgVal { ty: ty, repr: repr, owned: true };
+}
+
+/// Reference-counted types: only these participate in ARC release.
+fn cg_arc_ty(ty: Ty) -> Bool {
+    match (ty) {
+        case TString => {
+            return true;
+        }
+        case TArray(_) => {
+            return true;
+        }
+        case TArrayN(_, _) => {
+            return true;
+        }
+        default => {}
+    }
+    return false;
+}
+
+fn cg_truncate_locals(items: [CgLocal], len: Int) -> [CgLocal] {
+    var out: [CgLocal] = [];
+    var i = 0;
+    while (i < len && i < items.len()) {
+        out.push(items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
 fn cg_unit() -> CgVal {
     return CgVal { ty: Ty::TUnit, repr: "", owned: false };
 }
@@ -1241,10 +1274,20 @@ fn cg_load_local(self: &var Self, slot: CgLocal, label: String) -> CgVal {
 // Ownership / coercion
 // ---------------------------------------------------------------------------
 
-/// Clone composites so binding/assignment keeps value semantics. Strings are
-/// immutable and shared; ARC release is intentionally omitted (leaks only).
+/// Bring a value into an owned slot. Fresh values (`owned == true`) are moved
+/// as-is; borrowed values are retained (String) or cloned (arrays/composites)
+/// so binding/assignment keeps value semantics. The result must be released by
+/// whoever ends up owning it (local scope exit, return, argument transfer...).
 fn cg_own(self: &var Self, value: CgVal) -> CgVal {
+    if (value.owned) {
+        return value;
+    }
     match (value.ty) {
+        case TString => {
+            let tmp = self.cg_reg("copy.str");
+            self.cg_emit(tmp + " = call ptr @tess_str_retain(ptr " + value.repr + ")");
+            return cg_owned_val(value.ty, tmp);
+        }
         case TArray(elem) => {
             let elem_size = cg_value_size(elem);
             if (elem_size < 1) {
@@ -1253,7 +1296,7 @@ fn cg_own(self: &var Self, value: CgVal) -> CgVal {
             let tmp = self.cg_reg("copy.array");
             self.cg_emit(tmp + " = call ptr @tess_array_clone(ptr " + value.repr
                 + ", i64 " + elem_size.to_string() + ")");
-            return cg_val(value.ty, tmp);
+            return cg_owned_val(value.ty, tmp);
         }
         case TArrayN(elem, _) => {
             let elem_size = cg_value_size(elem);
@@ -1263,7 +1306,7 @@ fn cg_own(self: &var Self, value: CgVal) -> CgVal {
             let tmp = self.cg_reg("copy.array");
             self.cg_emit(tmp + " = call ptr @tess_array_clone(ptr " + value.repr
                 + ", i64 " + elem_size.to_string() + ")");
-            return cg_val(value.ty, tmp);
+            return cg_owned_val(value.ty, tmp);
         }
         case TStruct(_, _) => {
             let size = self.cg_object_size(value.ty);
@@ -1271,7 +1314,7 @@ fn cg_own(self: &var Self, value: CgVal) -> CgVal {
             self.cg_emit(dest + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
             self.cg_emit("call void @llvm.memcpy.p0.p0.i64(ptr " + dest + ", ptr "
                 + value.repr + ", i64 " + size.to_string() + ", i1 false)");
-            return cg_val(value.ty, dest);
+            return cg_owned_val(value.ty, dest);
         }
         case TEnum(_, _) => {
             let size = self.cg_object_size(value.ty);
@@ -1279,7 +1322,7 @@ fn cg_own(self: &var Self, value: CgVal) -> CgVal {
             self.cg_emit(dest + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
             self.cg_emit("call void @llvm.memcpy.p0.p0.i64(ptr " + dest + ", ptr "
                 + value.repr + ", i64 " + size.to_string() + ", i1 false)");
-            return cg_val(value.ty, dest);
+            return cg_owned_val(value.ty, dest);
         }
         case TOption(_) => {
             let size = self.cg_object_size(value.ty);
@@ -1287,7 +1330,7 @@ fn cg_own(self: &var Self, value: CgVal) -> CgVal {
             self.cg_emit(dest + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
             self.cg_emit("call void @llvm.memcpy.p0.p0.i64(ptr " + dest + ", ptr "
                 + value.repr + ", i64 " + size.to_string() + ", i1 false)");
-            return cg_val(value.ty, dest);
+            return cg_owned_val(value.ty, dest);
         }
         case TResult(_, _) => {
             let size = self.cg_object_size(value.ty);
@@ -1295,11 +1338,118 @@ fn cg_own(self: &var Self, value: CgVal) -> CgVal {
             self.cg_emit(dest + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
             self.cg_emit("call void @llvm.memcpy.p0.p0.i64(ptr " + dest + ", ptr "
                 + value.repr + ", i64 " + size.to_string() + ", i1 false)");
-            return cg_val(value.ty, dest);
+            return cg_owned_val(value.ty, dest);
         }
         default => {}
     }
     return value;
+}
+
+// ---------------------------------------------------------------------------
+// ARC release helpers (scope exit / reassignment / early exit / temporaries)
+// ---------------------------------------------------------------------------
+
+/// Release the reference held by one local binding slot (String or array).
+fn cg_release_slot(self: &var Self, slot: CgLocal) -> Unit {
+    if (!cg_arc_ty(slot.ty)) {
+        return;
+    }
+    let loaded = self.cg_reg("drop");
+    self.cg_emit(loaded + " = load " + cg_llvm_ty(slot.ty) + ", ptr " + slot.ptr);
+    match (slot.ty) {
+        case TString => {
+            self.cg_emit("call void @tess_str_release(ptr " + loaded + ")");
+        }
+        case TArray(_) => {
+            self.cg_emit("call void @tess_array_release(ptr " + loaded + ")");
+        }
+        case TArrayN(_, _) => {
+            self.cg_emit("call void @tess_array_release(ptr " + loaded + ")");
+        }
+        default => {}
+    }
+    return;
+}
+
+/// Release every local declared at or after `start`, in reverse declaration
+/// order (mirrors nested scope exits).
+fn cg_release_locals_from(self: &var Self, start: Int) -> Unit {
+    var i = self.locals.len();
+    while (i > start) {
+        i = i - 1;
+        self.cg_release_slot(self.locals[i]);
+    }
+    return;
+}
+
+/// Release locals whose scope depth is strictly deeper than `depth`.
+fn cg_release_locals_above(self: &var Self, depth: Int) -> Unit {
+    var i = self.locals.len();
+    while (i > 0) {
+        i = i - 1;
+        if (self.locals[i].depth > depth) {
+            self.cg_release_slot(self.locals[i]);
+        }
+    }
+    return;
+}
+
+/// Release every live local (used on `return` and at function exit).
+fn cg_release_all_locals(self: &var Self) -> Unit {
+    self.cg_release_locals_from(0);
+    return;
+}
+
+/// Release a local-style reference (decrements the buffer, keeps the shell).
+fn cg_release_repr(self: &var Self, ty: Ty, repr: String) -> Unit {
+    match (ty) {
+        case TString => {
+            self.cg_emit("call void @tess_str_release(ptr " + repr + ")");
+        }
+        case TArray(_) => {
+            self.cg_emit("call void @tess_array_release(ptr " + repr + ")");
+        }
+        case TArrayN(_, _) => {
+            self.cg_emit("call void @tess_array_release(ptr " + repr + ")");
+        }
+        default => {}
+    }
+    return;
+}
+
+/// Whether the assignment target is a plain local binding (not a field or
+/// element), where replacing the stored value must release the old one.
+fn cg_is_simple_local(self: &Self, target: Expr) -> Bool {
+    match (target.kind) {
+        case EPath(path) => {
+            if (path.segments.len() == 1) {
+                return self.cg_lookup(path.segments[0].name) >= 0;
+            }
+        }
+        default => {}
+    }
+    return false;
+}
+
+/// Release a temporary value the caller still owns. Borrowed values and
+/// non-ARC values are ignored.
+fn cg_release_temp(self: &var Self, value: CgVal) -> Unit {
+    if (!value.owned || !cg_arc_ty(value.ty)) {
+        return;
+    }
+    match (value.ty) {
+        case TString => {
+            self.cg_emit("call void @tess_str_release(ptr " + value.repr + ")");
+        }
+        case TArray(_) => {
+            self.cg_emit("call void @tess_array_release_temp(ptr " + value.repr + ")");
+        }
+        case TArrayN(_, _) => {
+            self.cg_emit("call void @tess_array_release_temp(ptr " + value.repr + ")");
+        }
+        default => {}
+    }
+    return;
 }
 
 fn cg_coerce(self: &var Self, value: CgVal, to: Ty, span: Span) -> CgVal {
@@ -1635,6 +1785,7 @@ fn cg_compile_body(
     self.cg_compile_block(decl.body);
 
     if (!self.terminated) {
+        self.cg_release_all_locals();
         self.cg_default_return();
     }
 
@@ -1669,6 +1820,7 @@ fn cg_decl_self_ty(self: &Self, info: FnInfo) -> Ty {
 // ---------------------------------------------------------------------------
 
 fn cg_compile_block(self: &var Self, block: Block) -> Unit {
+    let scope_start = self.locals.len();
     self.depth = self.depth + 1;
     var i = 0;
     while (i < block.stmts.len()) {
@@ -1676,7 +1828,11 @@ fn cg_compile_block(self: &var Self, block: Block) -> Unit {
         self.cg_stmt(block.stmts[i]);
         i = i + 1;
     }
+    if (!self.terminated) {
+        self.cg_release_locals_from(scope_start);
+    }
     self.depth = self.depth - 1;
+    self.locals = cg_truncate_locals(self.locals, scope_start);
     return;
 }
 
@@ -1695,7 +1851,8 @@ fn cg_stmt(self: &var Self, stmt: Stmt) -> Unit {
             self.cg_bind_local(name.name, owned.ty, slot, mutable);
         }
         case SExpr(expr) => {
-            self.cg_expr(expr);
+            let value = self.cg_expr(expr);
+            self.cg_release_temp(value);
         }
         case SAssign(target, op, value_expr) => {
             self.cg_assign(target, op, value_expr, stmt.span);
@@ -1734,10 +1891,18 @@ fn cg_assign(self: &var Self, target: Expr, op: String, value_expr: Expr, span: 
     if (place.ptr == "") {
         return;
     }
+    let simple_local = self.cg_is_simple_local(target);
     if (op == "=") {
         let value = self.cg_expr(value_expr);
         let coerced = self.cg_coerce(value, place.ty, value_expr.span);
+        // Own the new value before releasing the old one: `s = s` / `a = a`
+        // must keep the source alive while it is retained/cloned.
         let owned = self.cg_own(coerced);
+        if (simple_local && cg_arc_ty(place.ty)) {
+            let old = self.cg_reg("reassign.old");
+            self.cg_emit(old + " = load " + cg_llvm_ty(place.ty) + ", ptr " + place.ptr);
+            self.cg_release_repr(place.ty, old);
+        }
         self.cg_emit("store " + cg_llvm_ty(place.ty) + " " + owned.repr
             + ", ptr " + place.ptr);
         return;
@@ -1748,6 +1913,9 @@ fn cg_assign(self: &var Self, target: Expr, op: String, value_expr: Expr, span: 
     let coerced = self.cg_coerce(value, place.ty, value_expr.span);
     let binary = self.cg_assign_binary(op);
     let result = self.cg_binary_values(cg_val(place.ty, old), coerced, binary, span);
+    if (simple_local && cg_arc_ty(place.ty)) {
+        self.cg_release_repr(place.ty, old);
+    }
     self.cg_emit("store " + cg_llvm_ty(place.ty) + " " + result.repr
         + ", ptr " + place.ptr);
     return;
@@ -1968,6 +2136,7 @@ fn cg_for(self: &var Self, var_ident: Ident, iter: Expr, range_end: Expr?, body:
 }
 
 fn cg_range_for(self: &var Self, var_ident: Ident, start_expr: Expr, end_expr: Expr, body: Block) -> Unit {
+    let locals_start = self.locals.len();
     let start = self.cg_coerce(self.cg_expr(start_expr), Ty::TInt("Int64"), start_expr.span);
     let end = self.cg_coerce(self.cg_expr(end_expr), Ty::TInt("Int64"), end_expr.span);
     let index_slot = self.cg_alloca(Ty::TInt("Int64"), "range.index");
@@ -2005,6 +2174,9 @@ fn cg_range_for(self: &var Self, var_ident: Ident, start_expr: Expr, end_expr: E
     self.cg_pop_loop();
     self.depth = saved_depth;
     if (!self.terminated) {
+        // Release the loop binding before the next iteration (break paths
+        // already released it via `cg_jump`).
+        self.cg_release_locals_above(saved_depth);
         self.cg_br(inc_label);
     }
 
@@ -2017,10 +2189,12 @@ fn cg_range_for(self: &var Self, var_ident: Ident, start_expr: Expr, end_expr: E
     self.cg_br(cond_label);
 
     self.cg_emit_label(end_label);
+    self.locals = cg_truncate_locals(self.locals, locals_start);
     return;
 }
 
 fn cg_iter_for(self: &var Self, var_ident: Ident, iter_expr: Expr, body: Block) -> Unit {
+    let locals_start = self.locals.len();
     let array_ty = cg_auto_deref(self.cg_ty_of(iter_expr));
     let elem_ty = self.cg_array_elem(array_ty);
     let array = self.cg_expr(iter_expr);
@@ -2072,6 +2246,9 @@ fn cg_iter_for(self: &var Self, var_ident: Ident, iter_expr: Expr, body: Block) 
     self.cg_pop_loop();
     self.depth = saved_depth;
     if (!self.terminated) {
+        // Release the loop binding before the next iteration (break paths
+        // already released it via `cg_jump`).
+        self.cg_release_locals_above(saved_depth);
         self.cg_br(inc_label);
     }
 
@@ -2084,6 +2261,11 @@ fn cg_iter_for(self: &var Self, var_ident: Ident, iter_expr: Expr, body: Block) 
     self.cg_br(cond_label);
 
     self.cg_emit_label(end_label);
+    // The snapshot object is uniquely owned by the loop; the source value is
+    // released only when it was a temporary we still own.
+    self.cg_emit("call void @tess_array_release_temp(ptr " + object + ")");
+    self.cg_release_temp(array);
+    self.locals = cg_truncate_locals(self.locals, locals_start);
     return;
 }
 
@@ -2093,13 +2275,17 @@ fn cg_return(self: &var Self, value: Expr?) -> Unit {
             if (!cg_ty_eq(self.fn_ret, Ty::TUnit)) {
                 let val = self.cg_expr(expr);
                 let coerced = self.cg_coerce(val, self.fn_ret, expr.span);
+                // Own the result (retain/clone borrowed values) so it survives
+                // the scope teardown that follows.
                 let owned = self.cg_own(coerced);
+                self.cg_release_all_locals();
                 self.cg_ret_value(self.fn_ret, owned.repr);
                 return;
             }
         }
         case none => {}
     }
+    self.cg_release_all_locals();
     self.cg_ret_void();
     return;
 }
@@ -2110,6 +2296,7 @@ fn cg_jump(self: &var Self, is_break: Bool, span: Span) -> Unit {
         return;
     }
     let info = self.cg_current_loop();
+    self.cg_release_locals_above(info.scope_depth);
     if (is_break) {
         self.cg_br(info.break_label);
     } else {
@@ -2169,6 +2356,7 @@ fn cg_compile_test(self: &var Self, item: TestDecl, index: Int) -> Unit {
     self.cg_begin_frame(item.description, item.span.line);
     self.cg_compile_block(item.body);
     if (!self.terminated) {
+        self.cg_release_all_locals();
         self.cg_default_return();
     }
     self.defines = self.defines + header + self.entry + self.body + "}\n\n";

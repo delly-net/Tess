@@ -70,7 +70,7 @@ fn cg_construct_variant(self: &var Self, ty: Ty, tag: Int, values: [CgVal]) -> C
             i = i + 1;
         }
     }
-    return cg_val(ty, object);
+    return cg_owned_val(ty, object);
 }
 
 fn cg_enum_tag(self: &var Self, object: String, ty: Ty) -> String {
@@ -149,7 +149,7 @@ fn cg_struct_literal(self: &var Self, expr: Expr, fields_init: [FieldInit]) -> C
         }
         i = i + 1;
     }
-    return cg_val(ty, object);
+    return cg_owned_val(ty, object);
 }
 
 fn cg_field_access(self: &var Self, receiver: Expr, field: Ident) -> CgVal {
@@ -191,21 +191,27 @@ fn cg_index_access(self: &var Self, target: Expr, index_expr: Expr) -> CgVal {
     return cg_val(elem_ty, loaded);
 }
 
-fn cg_alloc_array(self: &var Self, elem_ty: Ty, len: String) -> String {
+fn cg_alloc_array(self: &var Self, elem_ty: Ty, len: Int) -> String {
     let object = self.cg_reg("array.obj");
     self.cg_emit(object + " = call ptr @tess_alloc(i64 16)");
     let len_ptr = self.cg_reg("array.len.slot");
     self.cg_emit(len_ptr + " = getelementptr " + cg_array_llvm() + ", ptr " + object
         + ", i32 0, i32 0");
-    self.cg_emit("store i64 " + len + ", ptr " + len_ptr);
+    self.cg_emit("store i64 " + len.to_string() + ", ptr " + len_ptr);
     let size = cg_value_size(elem_ty);
     var size_use = size;
     if (size_use < 1) {
         size_use = 1;
     }
+    // Grant at least the runtime's initial capacity (4) so a following `push`
+    // reuses the buffer instead of leaking the exact-size one on growth.
+    var cap = len;
+    if (cap < 4) {
+        cap = 4;
+    }
     let is_string = cg_pick_int(cg_ty_eq(elem_ty, Ty::TString), 1, 0);
     let data = self.cg_reg("array.data.new");
-    self.cg_emit(data + " = call ptr @tess_array_buf_new(i64 " + len + ", i64 "
+    self.cg_emit(data + " = call ptr @tess_array_buf_new(i64 " + cap.to_string() + ", i64 "
         + size_use.to_string() + ", i32 " + is_string.to_string() + ")");
     let data_ptr = self.cg_reg("array.data.slot");
     self.cg_emit(data_ptr + " = getelementptr " + cg_array_llvm() + ", ptr " + object
@@ -217,7 +223,7 @@ fn cg_alloc_array(self: &var Self, elem_ty: Ty, len: String) -> String {
 fn cg_compile_array(self: &var Self, expr: Expr, elems: [Expr]) -> CgVal {
     let ty = self.cg_ty_of(expr);
     let elem_ty = self.cg_array_elem(ty);
-    let len = elems.len().to_string();
+    let len = elems.len();
     let object = self.cg_alloc_array(elem_ty, len);
     let data = self.cg_array_data(object);
     var i = 0;
@@ -230,7 +236,7 @@ fn cg_compile_array(self: &var Self, expr: Expr, elems: [Expr]) -> CgVal {
         self.cg_emit("store " + cg_llvm_ty(elem_ty) + " " + owned.repr + ", ptr " + ptr);
         i = i + 1;
     }
-    return cg_val(ty, object);
+    return cg_owned_val(ty, object);
 }
 
 fn cg_compile_array_repeat(self: &var Self, expr: Expr, elem: Expr, len: Expr) -> CgVal {
@@ -254,7 +260,7 @@ fn cg_compile_array_repeat(self: &var Self, expr: Expr, elem: Expr, len: Expr) -
         self.cg_unsupported("non-literal array repetition", len.span);
         return cg_val(ty, "null");
     }
-    let object = self.cg_alloc_array(elem_ty, count.to_string());
+    let object = self.cg_alloc_array(elem_ty, count);
     let data = self.cg_array_data(object);
     let value = self.cg_coerce(self.cg_expr(elem), elem_ty, elem.span);
     let owned = self.cg_own(value);
@@ -266,7 +272,7 @@ fn cg_compile_array_repeat(self: &var Self, expr: Expr, elem: Expr, len: Expr) -
         self.cg_emit("store " + cg_llvm_ty(elem_ty) + " " + owned.repr + ", ptr " + ptr);
         i = i + 1;
     }
-    return cg_val(ty, object);
+    return cg_owned_val(ty, object);
 }
 
 // ---------------------------------------------------------------------------
@@ -333,7 +339,11 @@ fn cg_binary_values(self: &var Self, left: CgVal, right: CgVal, op: String, span
         let tmp = self.cg_reg("concat");
         self.cg_emit(tmp + " = call ptr @tess_str_concat(ptr " + left.repr + ", ptr "
             + right.repr + ")");
-        return cg_val(Ty::TString, tmp);
+        // Concatenation does not take ownership of its operands; release the
+        // ones we own (e.g. string literals re-created each loop iteration).
+        self.cg_release_temp(left);
+        self.cg_release_temp(right);
+        return cg_owned_val(Ty::TString, tmp);
     }
 
     match (left.ty) {
@@ -425,6 +435,8 @@ fn cg_binary_values(self: &var Self, left: CgVal, right: CgVal, op: String, span
                 self.cg_emit(raw + " = call i32 @tess_str_eq(ptr " + left.repr + ", ptr "
                     + right.repr + ")");
                 let truth = self.cg_bool_of_i32(raw);
+                self.cg_release_temp(left);
+                self.cg_release_temp(right);
                 if (op == "==") {
                     return cg_val(Ty::TBool, truth);
                 }
@@ -439,6 +451,8 @@ fn cg_binary_values(self: &var Self, left: CgVal, right: CgVal, op: String, span
                 let predicate = self.cg_int_compare(op, true);
                 let tmp = self.cg_reg("str.order");
                 self.cg_emit(tmp + " = icmp " + predicate + " i32 " + raw + ", 0");
+                self.cg_release_temp(left);
+                self.cg_release_temp(right);
                 return cg_val(Ty::TBool, tmp);
             }
         }
@@ -566,17 +580,21 @@ fn cg_try(self: &var Self, inner: Expr, span: Span) -> CgVal {
     self.cg_emit_label(bad_label);
     if (branch_kind == "option") {
         let early = self.cg_construct_variant(self.fn_ret, 1, []);
+        self.cg_release_all_locals();
         self.cg_ret_value(self.fn_ret, early.repr);
     } else {
         let err_field = self.cg_enum_field(value.repr, inner_ty, 1, 0);
         let owned = self.cg_own(err_field);
         let early = self.cg_construct_variant(self.fn_ret, 1, [owned]);
+        self.cg_release_all_locals();
         self.cg_ret_value(self.fn_ret, early.repr);
     }
 
     self.cg_emit_label(ok_label);
     let good = self.cg_enum_field(value.repr, inner_ty, 0, 0);
-    return self.cg_own(good);
+    let reached = self.cg_own(good);
+    self.cg_release_temp(value);
+    return reached;
 }
 
 // ---------------------------------------------------------------------------
@@ -716,7 +734,7 @@ fn cg_call_function(self: &var Self, decl: FnDecl, info: FnInfo, args: [Expr], s
     }
     let tmp = self.cg_reg("call");
     self.cg_emit(tmp + " = call " + cg_llvm_ty(ret) + " @" + key + "(" + arg_text + ")");
-    return cg_val(ret, tmp);
+    return cg_owned_val(ret, tmp);
 }
 
 fn cg_call(self: &var Self, callee: Expr, args: [Expr], span: Span) -> CgVal {
@@ -861,7 +879,7 @@ fn cg_call_assoc_method(self: &var Self, type_name: String, decl: FnDecl, args: 
             }
             let tmp = self.cg_reg("call");
             self.cg_emit(tmp + " = call " + cg_llvm_ty(ret) + " @" + key + "(" + arg_text + ")");
-            return cg_val(ret, tmp);
+            return cg_owned_val(ret, tmp);
         }
         case none => {}
     }
@@ -971,7 +989,7 @@ fn cg_user_method(self: &var Self, receiver: Expr, recv_ty: Ty, method: String, 
                     let tmp = self.cg_reg("method");
                     self.cg_emit(tmp + " = call " + cg_llvm_ty(ret) + " @" + key + "("
                         + arg_text + ")");
-                    return cg_val(ret, tmp);
+                    return cg_owned_val(ret, tmp);
                 }
                 case none => {}
             }
@@ -1017,6 +1035,9 @@ fn cg_print(self: &var Self, name: String, args: [Expr], span: Span) -> CgVal {
         runtime = "tess_eprintln";
     }
     self.cg_emit("call void @" + runtime + "(ptr " + value.repr + ")");
+    // Release temporary strings such as `print(format(...))`; borrowed locals
+    // are ignored by the ownership flag.
+    self.cg_release_temp(value);
     return cg_unit();
 }
 
@@ -1073,7 +1094,7 @@ fn cg_format(self: &var Self, args: [Expr], span: Span) -> CgVal {
     if (result == "") {
         result = self.cg_global_string("");
     }
-    return cg_val(Ty::TString, result);
+    return cg_owned_val(Ty::TString, result);
 }
 
 fn cg_concat(self: &var Self, left: String, right: String) -> String {
@@ -1186,7 +1207,7 @@ fn cg_string_method(self: &var Self, receiver: Expr, method: String, args: [Expr
         }
         let tmp = self.cg_reg("str.case");
         self.cg_emit(tmp + " = call ptr @" + runtime + "(ptr " + target.repr + ")");
-        return cg_val(Ty::TString, tmp);
+        return cg_owned_val(Ty::TString, tmp);
     }
     if (method == "to_string") {
         return target;
@@ -1196,12 +1217,12 @@ fn cg_string_method(self: &var Self, receiver: Expr, method: String, args: [Expr
         let tmp = self.cg_reg("str.split");
         self.cg_emit(tmp + " = call ptr @tess_str_split(ptr " + target.repr + ", ptr "
             + arg.repr + ")");
-        return cg_val(Ty::TArray(Ty::TString), tmp);
+        return cg_owned_val(Ty::TArray(Ty::TString), tmp);
     }
     if (method == "chars") {
         let tmp = self.cg_reg("str.chars");
         self.cg_emit(tmp + " = call ptr @tess_str_chars(ptr " + target.repr + ")");
-        return cg_val(Ty::TArray(Ty::TString), tmp);
+        return cg_owned_val(Ty::TArray(Ty::TString), tmp);
     }
     if (method == "parse_int") {
         let out = self.cg_alloca(Ty::TInt("Int64"), "parse.out");
@@ -1211,7 +1232,7 @@ fn cg_string_method(self: &var Self, receiver: Expr, method: String, args: [Expr
         let is_ok = self.cg_reg("parse.is_ok");
         self.cg_emit(is_ok + " = icmp ne i32 " + ok_flag + ", 0");
         let ty = self.cg_ty_of_span(span);
-        return self.cg_option_from_flag(ty, is_ok, out, Ty::TInt("Int64"));
+        return self.cg_option_from_flag(ty, is_ok, out, Ty::TInt("Int64"), false);
     }
     self.cg_unsupported("String method `" + method + "`", span);
     return cg_unit();
@@ -1225,13 +1246,13 @@ fn cg_primitive_method(self: &var Self, receiver: Expr, recv_ty: Ty, method: Str
                 let wide = self.cg_coerce(value, Ty::TInt("Int64"), receiver.span);
                 let tmp = self.cg_reg("intstr");
                 self.cg_emit(tmp + " = call ptr @tess_i64_to_str(i64 " + wide.repr + ")");
-                return cg_val(Ty::TString, tmp);
+                return cg_owned_val(Ty::TString, tmp);
             }
             case TBool => {
                 let wide = self.cg_bool_to_i32(value.repr);
                 let tmp = self.cg_reg("boolstr");
                 self.cg_emit(tmp + " = call ptr @tess_bool_to_str(i32 " + wide + ")");
-                return cg_val(Ty::TString, tmp);
+                return cg_owned_val(Ty::TString, tmp);
             }
             default => {}
         }
@@ -1289,7 +1310,7 @@ fn cg_array_method(self: &var Self, receiver: Expr, method: String, args: [Expr]
         self.cg_emit("store " + cg_llvm_ty(elem_ty) + " " + loaded + ", ptr " + slot);
         self.cg_br(end_label);
         self.cg_emit_label(end_label);
-        return self.cg_option_from_flag(ty, in_range, slot, elem_ty);
+        return self.cg_option_from_flag(ty, in_range, slot, elem_ty, false);
     }
     if (method == "pop") {
         let length = self.cg_array_len(array.repr);
@@ -1317,7 +1338,7 @@ fn cg_array_method(self: &var Self, receiver: Expr, method: String, args: [Expr]
         self.cg_emit("store i64 " + last + ", ptr " + len_ptr);
         self.cg_br(end_label);
         self.cg_emit_label(end_label);
-        return self.cg_option_from_flag(ty, has, slot, elem_ty);
+        return self.cg_option_from_flag(ty, has, slot, elem_ty, false);
     }
     if (method == "contains") {
         let value = self.cg_coerce(self.cg_expr(args[0]), elem_ty, args[0].span);
@@ -1357,7 +1378,7 @@ fn cg_array_method(self: &var Self, receiver: Expr, method: String, args: [Expr]
         self.cg_emit(tmp + " = call ptr @tess_array_slice(ptr " + array.repr + ", i64 "
             + start.repr + ", i64 " + end.repr + ", i64 " + size_use.to_string()
             + ", i32 " + is_string.to_string() + ")");
-        return cg_val(array_ty, tmp);
+        return cg_owned_val(array_ty, tmp);
     }
     if (method == "sort") {
         let size = cg_value_size(elem_ty);
@@ -1424,7 +1445,7 @@ fn cg_array_push(self: &var Self, array: CgVal, elem_ty: Ty, value_expr: Expr) -
     return;
 }
 
-fn cg_option_from_flag(self: &var Self, ty: Ty, flag: String, slot: String, inner: Ty) -> CgVal {
+fn cg_option_from_flag(self: &var Self, ty: Ty, flag: String, slot: String, inner: Ty, owned_inner: Bool) -> CgVal {
     let slot_result = self.cg_alloca(ty, "option.result");
     let some_label = self.cg_new_label("option.some");
     let none_label = self.cg_new_label("option.none");
@@ -1433,7 +1454,13 @@ fn cg_option_from_flag(self: &var Self, ty: Ty, flag: String, slot: String, inne
     self.cg_emit_label(some_label);
     let loaded = self.cg_reg("option.value");
     self.cg_emit(loaded + " = load " + cg_llvm_ty(inner) + ", ptr " + slot);
-    let some_value = self.cg_construct_variant(ty, 0, [cg_val(inner, loaded)]);
+    var payload = cg_val(inner, loaded);
+    if (!owned_inner) {
+        // Borrowed payload (array element): retain/clone so the Option stays
+        // valid after the source is released at its scope exit.
+        payload = self.cg_own(payload);
+    }
+    let some_value = self.cg_construct_variant(ty, 0, [payload]);
     self.cg_emit("store ptr " + some_value.repr + ", ptr " + slot_result);
     self.cg_br(end_label);
     self.cg_emit_label(none_label);
@@ -1443,7 +1470,7 @@ fn cg_option_from_flag(self: &var Self, ty: Ty, flag: String, slot: String, inne
     self.cg_emit_label(end_label);
     let result = self.cg_reg("option.out");
     self.cg_emit(result + " = load ptr, ptr " + slot_result);
-    return cg_val(ty, result);
+    return cg_owned_val(ty, result);
 }
 
 fn cg_option_result_method(self: &var Self, receiver: Expr, method: String, args: [Expr], span: Span) -> CgVal {
@@ -1594,7 +1621,7 @@ fn cg_std_call(self: &var Self, full: String, args: [Expr], span: Span) -> CgVal
     if (full == "std::cli::args") {
         let tmp = self.cg_reg("cli.args");
         self.cg_emit(tmp + " = call ptr @tess_cli_args()");
-        return cg_val(Ty::TArray(Ty::TString), tmp);
+        return cg_owned_val(Ty::TArray(Ty::TString), tmp);
     }
     if (full == "std::cli::exit") {
         let code = self.cg_coerce(self.cg_expr(args[0]), Ty::TInt("Int64"), args[0].span);
@@ -1687,7 +1714,7 @@ fn cg_std_call(self: &var Self, full: String, args: [Expr], span: Span) -> CgVal
         let tmp = self.cg_reg("proc.read");
         self.cg_emit(tmp + " = call ptr @tess_proc_read_chunk(i64 " + handle.repr
             + ", i64 " + max_bytes.repr + ", ptr null)");
-        return cg_val(Ty::TString, tmp);
+        return cg_owned_val(Ty::TString, tmp);
     }
     if (full == "std::process::write") {
         let handle = self.cg_coerce(self.cg_expr(args[0]), Ty::TInt("Int64"), args[0].span);
@@ -1715,7 +1742,7 @@ fn cg_std_call(self: &var Self, full: String, args: [Expr], span: Span) -> CgVal
         let tmp = self.cg_reg("proc.stdin");
         self.cg_emit(tmp + " = call ptr @tess_stdin_read_chunk(i64 " + max_bytes.repr
             + ", ptr null)");
-        return cg_val(Ty::TString, tmp);
+        return cg_owned_val(Ty::TString, tmp);
     }
     if (full == "std::process::stdout_write") {
         let data = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
@@ -1732,7 +1759,7 @@ fn cg_std_call(self: &var Self, full: String, args: [Expr], span: Span) -> CgVal
         let tmp = self.cg_reg("str.slice");
         self.cg_emit(tmp + " = call ptr @tess_str_byte_slice(ptr " + text.repr
             + ", i64 " + start.repr + ", i64 " + end.repr + ")");
-        return cg_val(Ty::TString, tmp);
+        return cg_owned_val(Ty::TString, tmp);
     }
     if (full == "std::string::byte_find") {
         let text = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
@@ -1747,7 +1774,7 @@ fn cg_std_call(self: &var Self, full: String, args: [Expr], span: Span) -> CgVal
         let b = self.cg_coerce(self.cg_expr(args[1]), Ty::TString, args[1].span);
         let tmp = self.cg_reg("path.join");
         self.cg_emit(tmp + " = call ptr @tess_path_join(ptr " + a.repr + ", ptr " + b.repr + ")");
-        return cg_val(Ty::TString, tmp);
+        return cg_owned_val(Ty::TString, tmp);
     }
     if (full == "std::path::basename" || full == "std::path::dirname") {
         let path = self.cg_coerce(self.cg_expr(args[0]), Ty::TString, args[0].span);
@@ -1755,7 +1782,7 @@ fn cg_std_call(self: &var Self, full: String, args: [Expr], span: Span) -> CgVal
             "tess_path_dirname");
         let tmp = self.cg_reg("path.part");
         self.cg_emit(tmp + " = call ptr @" + runtime + "(ptr " + path.repr + ")");
-        return cg_val(Ty::TString, tmp);
+        return cg_owned_val(Ty::TString, tmp);
     }
     if (full == "std::path::extension") {
         let ty = self.cg_ty_of_span(span);
@@ -1773,7 +1800,7 @@ fn cg_option_from_null(self: &var Self, ty: Ty, pointer: String, inner_ty: Ty) -
     self.cg_emit(is_some + " = icmp ne ptr " + pointer + ", null");
     let slot = self.cg_alloca(inner_ty, "option.ptr");
     self.cg_emit("store ptr " + pointer + ", ptr " + slot);
-    return self.cg_option_from_flag(ty, is_some, slot, inner_ty);
+    return self.cg_option_from_flag(ty, is_some, slot, inner_ty, true);
 }
 
 fn cg_finish_pointer_result(self: &var Self, result_ty: Ty, pointer: String, ok_ty: Ty, prefix: String) -> CgVal {
@@ -2072,6 +2099,7 @@ fn cg_match(self: &var Self, scrutinee_expr: Expr, arms: [MatchArm]) -> Unit {
         self.cg_emit_conditions(plan.conditions, scrutinee, body_label, next_label);
 
         self.cg_emit_label(body_label);
+        let bind_start = self.locals.len();
         self.depth = self.depth + 1;
         var b = 0;
         while (b < plan.bindings.len()) {
@@ -2085,7 +2113,11 @@ fn cg_match(self: &var Self, scrutinee_expr: Expr, arms: [MatchArm]) -> Unit {
             b = b + 1;
         }
         self.cg_compile_block(arm.body);
+        if (!self.terminated) {
+            self.cg_release_locals_from(bind_start);
+        }
         self.depth = self.depth - 1;
+        self.locals = cg_truncate_locals(self.locals, bind_start);
         if (!self.terminated) {
             self.cg_br(end_label);
         }
@@ -2096,6 +2128,7 @@ fn cg_match(self: &var Self, scrutinee_expr: Expr, arms: [MatchArm]) -> Unit {
         self.cg_br(end_label);
     }
     self.cg_emit_label(end_label);
+    self.cg_release_temp(scrutinee);
     return;
 }
 
@@ -2118,6 +2151,7 @@ fn cg_emit_conditions(self: &var Self, conditions: [CgCondition], scrutinee: CgV
             let value = self.cg_resolve_path(scrutinee, condition.path);
             let literal = self.cg_expr(condition.literal);
             let equal = self.cg_values_equal(value, literal);
+            self.cg_release_temp(literal);
             self.cg_cbr(equal, ok_label, fail_label);
         }
         self.cg_emit_label(ok_label);
@@ -2149,7 +2183,7 @@ fn cg_expr(self: &var Self, expr: Expr) -> CgVal {
             return cg_unit();
         }
         case EStr(text) => {
-            return cg_val(Ty::TString, self.cg_global_string(text));
+            return cg_owned_val(Ty::TString, self.cg_global_string(text));
         }
         case EChar(_) => {
             self.cg_unsupported("character literals", expr.span);

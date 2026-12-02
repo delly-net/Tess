@@ -148,6 +148,8 @@ fn bootstrap_compiles_and_runs_language_subset() {
         ("run/m7/recursive_enum.tess", "6"),
         ("run/m7/cow_array.tess", "0,99,111\n4,5\n1 42\n54\n"),
         ("run/m7/cow_strings.tess", "2 3 a z\nabc\naq\ny\n"),
+        ("run/m7/arc_strings.tess", "30001\n"),
+        ("run/m7/arc_arrays.tess", "10050095000\n"),
     ];
 
     for (relative, expected) in cases {
@@ -187,6 +189,42 @@ fn bootstrap_emits_llvm_ir() {
         "add not generated"
     );
     assert!(text.contains("@tess_print"), "runtime print call missing");
+}
+
+#[test]
+fn bootstrap_emits_arc_release_calls() {
+    let Some(executable) = build_bootstrap() else {
+        return;
+    };
+    let dir = temp_dir("arc-ir");
+    let cases: &[(&str, &str)] = &[
+        ("run/m7/arc_strings.tess", "@tess_str_release"),
+        ("run/m7/arc_arrays.tess", "@tess_array_release"),
+    ];
+    for (relative, needle) in cases {
+        let target = dir.join(if cfg!(windows) { "arcur.exe" } else { "arcur" });
+        let output = Command::new(&executable)
+            .arg("build")
+            .arg("--emit-llvm")
+            .arg("-o")
+            .arg(&target)
+            .arg(fixture(relative))
+            .env("TESS_RUNTIME_C", runtime_path())
+            .output()
+            .expect("emit llvm for ARC fixture");
+        assert!(
+            output.status.success(),
+            "emit-llvm failed for {relative}:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let ll_path = PathBuf::from(format!("{}.ll", target.display()));
+        let text = fs::read_to_string(&ll_path).expect("read emitted LLVM IR");
+        assert!(
+            text.contains(needle),
+            "{relative} IR is missing {needle}"
+        );
+    }
 }
 
 #[test]
