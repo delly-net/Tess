@@ -9,6 +9,7 @@
  */
 
 #include <errno.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -594,7 +595,121 @@ static const char *tess_src_file_name(void) {
     return tess_src_file == NULL ? "" : tess_src_file;
 }
 
+/* -------------------------------------------------------------------------
+ * M11: dynamic-library (cdylib) boundary. Compiled only with TESS_CDYLIB so
+ * executable builds keep their existing panic semantics (report and exit).
+ * ---------------------------------------------------------------------- */
+
+#ifdef TESS_CDYLIB
+static jmp_buf tess_ffi_jmp;
+static int tess_ffi_active = 0;
+static TessStr *tess_ffi_error = NULL;
+typedef TessStr TessString;
+
+jmp_buf *tess_ffi_jmp_buffer(void) {
+    return &tess_ffi_jmp;
+}
+
+void tess_ffi_guard_arm(void) {
+    tess_ffi_active = 1;
+}
+
+void tess_ffi_guard_disarm(void) {
+    tess_ffi_active = 0;
+}
+
+static size_t tess_ffi_escape(char *out, size_t at, const char *data, int64_t len) {
+    for (int64_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)data[i];
+        switch (ch) {
+        case '"':
+            out[at++] = '\\';
+            out[at++] = '"';
+            break;
+        case '\\':
+            out[at++] = '\\';
+            out[at++] = '\\';
+            break;
+        case '\n':
+            out[at++] = '\\';
+            out[at++] = 'n';
+            break;
+        case '\r':
+            out[at++] = '\\';
+            out[at++] = 'r';
+            break;
+        case '\t':
+            out[at++] = '\\';
+            out[at++] = 't';
+            break;
+        default:
+            if (ch < 0x20) {
+                static const char hex[] = "0123456789abcdef";
+                out[at++] = '\\';
+                out[at++] = 'u';
+                out[at++] = '0';
+                out[at++] = '0';
+                out[at++] = hex[(ch >> 4) & 0xF];
+                out[at++] = hex[ch & 0xF];
+            } else {
+                out[at++] = (char)ch;
+            }
+            break;
+        }
+    }
+    return at;
+}
+
+/* `code_literal` is JSON for the code: `9002` or `"R1003"`. */
+static void tess_ffi_store_error(const char *code_literal, const char *message, int64_t len) {
+    if (tess_ffi_error != NULL) {
+        tess_str_release(tess_ffi_error);
+        tess_ffi_error = NULL;
+    }
+    size_t cap = 64 + (size_t)len * 6 + 1;
+    char *buffer = (char *)malloc(cap);
+    if (buffer == NULL) {
+        return;
+    }
+    size_t at = 0;
+    at += (size_t)snprintf(buffer + at, cap - at, "{\"code\":%s,\"message\":\"", code_literal);
+    at = tess_ffi_escape(buffer, at, message == NULL ? "" : message, message == NULL ? 0 : len);
+    buffer[at++] = '"';
+    buffer[at++] = '}';
+    buffer[at] = '\0';
+    tess_ffi_error = tess_str_new(buffer, (int64_t)at);
+    free(buffer);
+}
+
+void tess_ffi_set_error(int32_t code, const char *message, int64_t len) {
+    char code_literal[32];
+    snprintf(code_literal, sizeof(code_literal), "%d", (int)code);
+    tess_ffi_store_error(code_literal, message, len);
+}
+
+void tess_ffi_set_error_from_handle(int32_t code, TessString *message) {
+    if (message == NULL) {
+        tess_ffi_set_error(code, "", 0);
+        return;
+    }
+    tess_ffi_set_error(code, message->data, message->len);
+}
+
+void tess_ffi_set_invalid(const char *message) {
+    tess_ffi_store_error("9002", message, (int64_t)strlen(message));
+}
+#endif
+
 static void tess_report_panic(const char *code, const char *message, int64_t len) {
+#ifdef TESS_CDYLIB
+    if (tess_ffi_active) {
+        tess_ffi_active = 0;
+        char code_literal[32];
+        snprintf(code_literal, sizeof(code_literal), "\"%s\"", code);
+        tess_ffi_store_error(code_literal, message, len);
+        longjmp(tess_ffi_jmp, 1);
+    }
+#endif
     fflush(stdout);
     if (tess_json_errors) {
         const char *file = tess_src_file_name();
@@ -682,6 +797,88 @@ void tess_exit(int32_t code) {
     tess_flush();
     exit(code);
 }
+
+/* -------------------------------------------------------------------------
+ * M11: public C ABI symbols. Only compiled into cdylibs (`TESS_CDYLIB`).
+ * `tess_abi_version` and `tess_abi_info` are generated per library in
+ * `abi_info.c`; the remaining helpers live here.
+ * ---------------------------------------------------------------------- */
+
+#ifdef TESS_CDYLIB
+typedef struct TessStrView {
+    const unsigned char *data;
+    int64_t len;
+} TessStrView;
+
+typedef struct TessSliceView {
+    const void *data;
+    int64_t len;
+} TessSliceView;
+
+#if defined(_WIN32)
+#define TESS_ABI_EXPORT __declspec(dllexport)
+#else
+#define TESS_ABI_EXPORT __attribute__((visibility("default")))
+#endif
+
+TESS_ABI_EXPORT TessStrView tess_abi_last_error(void) {
+    TessStrView view;
+    if (tess_ffi_error == NULL) {
+        view.data = (const unsigned char *)"";
+        view.len = 0;
+    } else {
+        view.data = (const unsigned char *)tess_ffi_error->data;
+        view.len = tess_ffi_error->len;
+    }
+    return view;
+}
+
+TESS_ABI_EXPORT TessStrView tess_abi_string_view(const TessString *s) {
+    TessStrView view;
+    if (s == NULL) {
+        view.data = NULL;
+        view.len = 0;
+    } else {
+        view.data = (const unsigned char *)s->data;
+        view.len = s->len;
+    }
+    return view;
+}
+
+TESS_ABI_EXPORT void tess_abi_string_release(TessString *s) {
+    tess_str_release(s);
+}
+
+TESS_ABI_EXPORT TessSliceView tess_abi_array_view(const TessArray *a) {
+    TessSliceView view;
+    if (a == NULL) {
+        view.data = NULL;
+        view.len = 0;
+    } else {
+        view.data = a->data;
+        view.len = a->len;
+    }
+    return view;
+}
+
+TESS_ABI_EXPORT void tess_abi_array_release(TessArray *a) {
+    tess_array_release(a);
+}
+
+/* Copy a borrowed C slice into a Tess array owned by this library. */
+TessArray *tess_array_from_view(const void *data, int64_t len, int64_t elem_size, int32_t is_string) {
+    TessArray *array = (TessArray *)malloc(sizeof(TessArray));
+    if (array == NULL) {
+        return NULL;
+    }
+    array->len = len < 0 ? 0 : len;
+    array->data = tess_array_buf_new(array->len, elem_size, is_string);
+    if (array->data != NULL && data != NULL && array->len > 0) {
+        memcpy(array->data, data, (size_t)array->len * (size_t)elem_size);
+    }
+    return array;
+}
+#endif
 
 /* -------------------------------------------------------------------------
  * M3: allocation, standard library and test-runner helpers.

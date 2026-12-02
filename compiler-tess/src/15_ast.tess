@@ -245,6 +245,7 @@ struct FnSig {
 
 struct FnDecl {
     var name: Ident,
+    var is_pub: Bool,
     var generics: [GenericParam],
     var params: [Param],
     var ret: TypeExpr,

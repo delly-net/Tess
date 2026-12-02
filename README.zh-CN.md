@@ -139,6 +139,10 @@ compiler-tess/verify.sh
 | --- | --- |
 | `tess check <file\|dir>` | 词法、语法与语义检查。`--syntax-only` 停在语法阶段；`--diagnostics=json` 输出 JSON Lines。 |
 | `tess build <file>` | 经 LLVM IR 与 `clang` 编译为原生可执行文件。支持 `-o`、`--emit-llvm`、`--debug`、`--json-errors`、`--link-arg`。 |
+| `tess check --lib [--manifest <path>]` | 校验 `tess.toml` 导出清单与 FFI 安全签名，不产出代码。 |
+| `tess build --lib [--manifest <path>] [-o <dir>]` | 构建 C ABI 共享库（`.dll`/`.so`/`.dylib`），并生成 `<name>.h` 与 `<name>.tessabi.json` 契约。 |
+| `tess abi verify <file.tessabi.json>` | 校验生成清单的 schema、ABI 版本与 FNV-1a 内容哈希。 |
+| `tess abi diff <a.json> <b.json>` | 输出两份 ABI 清单之间新增、删除或变更的导出。 |
 | `tess run <file> [-- args...]` | 构建并运行，透传参数与程序退出码。 |
 | `tess test <file\|dir>` | 在独立子进程中运行 `test` 块。默认 TAP；`--format=json` 输出 JSON Lines；`--emit-llvm` 额外写出生成的 `.ll`。 |
 | `tess fmt <file\|dir>` | token 级规范格式化；`--check` 仅报告将被修改的文件。 |
@@ -154,7 +158,7 @@ Tess/
 ├── compiler/                    # Rust 参考编译器（crate `tessc`，二进制 `tessc` / `tess`）
 │   ├── src/                     # 词法、语法、AST、语义检查、LLVM 代码生成、CLI
 │   ├── src/runtime.c            # C 运行时：字符串、数组、标准库原语
-│   └── tests/                   # fixtures 与集成测试（M0–M9）
+│   └── tests/                   # fixtures 与集成测试（M0–M11）
 ├── compiler-tess/               # 用 Tess 编写的自举编译器
 │   ├── src/*.tess               # Prelude、词法、语法、AST、语义、代码生成、工具链
 │   ├── build.sh                 # 拼接源码并用 `tessc` 构建
@@ -222,7 +226,7 @@ fn main() -> Unit {
 | **M7** | 自举 LLVM IR 后端与原生可执行文件。 | ✅ |
 | **M8** | 自举工具链：`test`、`fmt`、`doc`、`dap`、调试信息、JSON 错误。 | ✅ |
 | **v0.2** | 运行时正确性、行为对齐与语义/体验改进（[计划](design/plan/v0.2升级计划.md)）。 | 🚧 |
-| **v0.3** | 动态库与类型安全动态模块：稳定 C ABI、`tess.toml` 导出清单、生成的头文件/ABI 契约（[计划](design/plan/v0.3升级计划.md)）。 | 📋 |
+| **v0.3** | 动态库与类型安全动态模块：稳定 C ABI、`tess.toml` 导出清单、生成的头文件/ABI 契约。M10–M11（契约、校验、cdylib 产物）已完成；M12（插件加载）规划中（[计划](design/plan/v0.3升级计划.md)）。 | 🚧 |
 
 状态说明：✅ 已完成 · 🚧 进行中 · 📋 规划中。
 
@@ -288,7 +292,7 @@ Tess 使用稳定分段的错误码：
 - [参考编译器](compiler/README.md) —— 构建说明、CLI 参考、支持范围与测试。
 - [自举编译器](compiler-tess/README.md) —— 自举细节、一致性验收与限制。
 - [v0.2 升级计划](design/plan/v0.2升级计划.md) —— 进行中的运行时正确性、行为对齐与体验改进。
-- [v0.3 升级计划](design/plan/v0.3升级计划.md) —— 稳定 C ABI 导出、生成头文件/ABI 契约与类型安全的动态模块加载（规划中）。
+- [v0.3 升级计划](design/plan/v0.3升级计划.md) —— 稳定 C ABI 导出、生成头文件/ABI 契约（M10–M11 已完成）与类型安全的动态模块加载（M12，规划中）。
 - [Hello-world 示例](demo/hello/hello.tess) —— 最小的可执行程序。
 
 ## 已知限制
@@ -297,7 +301,7 @@ Tess 使用稳定分段的错误码：
 - **单文件即单模块。** 尚不支持多文件模块解析与跨模块可见性（`E3002`）。
 - **部分语言特性支持有限。** `unsafe` 块与非捕获 lambda 已支持；捕获外层变量的 lambda 仍以 `E4008` 拒绝，`std::map` 与 `std::json` 尚未实现。浮点数与字符字面量（含算术、比较、转换与格式化）已支持。
 - **复合字段递归回收但保留边界。** 存放在 `struct`/`enum` 字段中的 String/数组（含嵌套 struct/enum 与 enum/Option/Result 载荷）会在复制时 retain、在作用域退出/重赋值/字段替换时 release；数组元素本身为 struct/enum 时的字段、以及数组 16 字节对象外壳仍不递归释放。
-- **暂不支持共享库与动态模块。** 工具链目前只产出原生可执行文件；[v0.3 计划](design/plan/v0.3升级计划.md) 定义了 C ABI、导出清单与动态模块契约。
+- **已支持 C ABI 共享库，尚未支持动态模块加载。** `tess build --lib` 产出 cdylib 与确定性的 `<name>.h`、`<name>.tessabi.json`；导出仅限 FFI 安全子集（标量、`&String`、`&[T]`、`&Struct`、`String`、`[T]`、`Result<T, Error>`），输入在边界复制、输出由库持有。M12（`import plugin::...`、加载器、`R11xx`、`std::dynlib`）仍在 [v0.3 计划](design/plan/v0.3升级计划.md) 中规划。
 - **自举编译器实现的是核心语义子集。** trait bound 合并与作用域内借用活跃性已与参考实现对齐，trait 继承/关联类型推导仍不在范围内，详见[其限制](compiler-tess/README.md#限制)。
 
 ## 参与贡献

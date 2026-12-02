@@ -405,6 +405,7 @@ fn run_file(
         json_errors: json_errors,
         source_file: path,
         test_mode: false,
+        lib_mode: false,
     };
     if (!build_file(path, target, false, false, json, digest, false, options, link_args)) {
         if (cleanup) {
@@ -523,6 +524,7 @@ fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, jso
         json_errors: false,
         source_file: suite.file,
         test_mode: true,
+        lib_mode: false,
     };
     if (!build_file(suite.file, exe, false, false, json, false, false, options, [])) {
         remove_if_exists(exe);
@@ -798,10 +800,10 @@ fn run_doc(paths: [String], format: String, output: String, json: Bool) -> Int {
 }
 
 fn usage() -> Unit {
-    print("tess " + compiler_version() + " — Tess bootstrap compiler (M4: toolchain)\n");
+    print("tess " + compiler_version() + " — Tess bootstrap compiler (M0-M11)\n");
     print("\n");
     print("Usage:\n");
-    print("  tess <check|build|run|test|fmt|doc|dap> [options] <file...>\n");
+    print("  tess <check|build|run|test|fmt|doc|dap|abi> [options] <file...>\n");
     print("\n");
     print("Commands:\n");
     print("  check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...\n");
@@ -811,6 +813,7 @@ fn usage() -> Unit {
     print("  fmt   [--check] <file-or-directory>...\n");
     print("  doc   [--format=md|html] [-o <dir>] <file-or-directory>...\n");
     print("  dap   [<file.tess>] [-- <program args>...]\n");
+    print("  abi   verify <file.tessabi.json> | diff <a.json> <b.json>\n");
     print("\n");
     print("Options:\n");
     print("  -h, --help              Print this help\n");
@@ -826,6 +829,8 @@ fn usage() -> Unit {
     print("  --check                 `fmt`: report files that would change, exit 1\n");
     print("  --format=tap|json       Test report format (default tap)\n");
     print("  --format=md|html        Documentation format for `doc` (default md)\n");
+    print("  --lib                   Build/check a cdylib from `tess.toml`\n");
+    print("  --manifest <path>       Manifest path for `--lib` (default tess.toml)\n");
     print("  --llvm-only             `build`: write `<output-stem>.ll` only; do not link (bootstrap only)\n");
     print("  --diag-digest           Internal: print one `<code> <line> <col> <end_line> <end_col>`\n");
     print("                          line per diagnostic for the M5/M6 consistency tests;\n");
@@ -864,6 +869,9 @@ fn main() -> Unit {
     var debug = false;
     var json_errors = false;
     var check_flag = false;
+    var lib_flag = false;
+    var manifest = "";
+    var library = "";
     var mode = "check";
     var output = "";
     var format = "";
@@ -901,6 +909,22 @@ fn main() -> Unit {
             json_errors = true;
         } else if (arg == "--check") {
             check_flag = true;
+        } else if (arg == "--lib") {
+            lib_flag = true;
+        } else if (arg == "--manifest") {
+            i = i + 1;
+            if (i < args.len()) {
+                manifest = args[i];
+            }
+        } else if (arg.starts_with("--manifest=")) {
+            manifest = strip_prefix(arg, "--manifest=");
+        } else if (arg == "--library") {
+            i = i + 1;
+            if (i < args.len()) {
+                library = args[i];
+            }
+        } else if (arg.starts_with("--library=")) {
+            library = strip_prefix(arg, "--library=");
         } else if (arg == "--format") {
             i = i + 1;
             if (i < args.len()) {
@@ -926,10 +950,11 @@ fn main() -> Unit {
             usage();
             return;
         } else if (arg == "-V" || arg == "--version") {
-            print("tess " + compiler_version() + " (M4 toolchain)\n");
+            print("tess " + compiler_version() + " (M0-M11 toolchain)\n");
             return;
         } else if (arg == "check" || arg == "build" || arg == "run"
-            || arg == "test" || arg == "fmt" || arg == "doc" || arg == "dap") {
+            || arg == "test" || arg == "fmt" || arg == "doc" || arg == "dap"
+            || arg == "abi") {
             mode = arg;
         } else if (arg.starts_with("-")) {
             eprintln(format("tess: unknown option `{}`", arg));
@@ -942,7 +967,14 @@ fn main() -> Unit {
         i = i + 1;
     }
 
-    if (mode != "dap") {
+    let lib_mode = lib_flag && (mode == "check" || mode == "build");
+    if (mode == "abi") {
+        if (files.len() < 1) {
+            eprintln("tess: usage: abi verify <file.tessabi.json> | diff <a.json> <b.json>");
+            cli::exit(2);
+            return;
+        }
+    } else if (mode != "dap" && !lib_mode) {
         if (files.len() == 0) {
             eprintln("tess: missing input file or directory");
             usage();
@@ -957,6 +989,48 @@ fn main() -> Unit {
         }
     }
 
+    let manifest_path = cg_pick_str(manifest == "", "tess.toml", manifest);
+
+    if (mode == "abi") {
+        let action = files[0];
+        if (action == "verify") {
+            if (files.len() < 2) {
+                eprintln("tess: usage: abi verify <file.tessabi.json>");
+                cli::exit(2);
+                return;
+            }
+            if (library != "") {
+                eprintln("tess: abi verify: `--library` cross-checks require the M12 loader; only manifest verification is available in v0.3 M10");
+                cli::exit(2);
+                return;
+            }
+            cli::exit(abi_verify_command(files[1]));
+            return;
+        }
+        if (action == "diff") {
+            if (files.len() < 3) {
+                eprintln("tess: usage: abi diff <a.json> <b.json>");
+                cli::exit(2);
+                return;
+            }
+            cli::exit(abi_diff_command(files[1], files[2]));
+            return;
+        }
+        eprintln("tess: unknown abi action `" + action + "` (expected `verify` or `diff`)");
+        cli::exit(2);
+        return;
+    }
+
+    if (mode == "check" && lib_flag) {
+        cli::exit(abi_check_command(manifest_path, json, digest));
+        return;
+    }
+
+    if (mode == "build" && lib_flag) {
+        cli::exit(abi_build_command(manifest_path, output, emit_llvm, llvm_only, json, digest, link_args));
+        return;
+    }
+
     if (mode == "build") {
         let path = single_source(files, "build");
         if (path == "") {
@@ -968,6 +1042,7 @@ fn main() -> Unit {
             json_errors: json_errors,
             source_file: path,
             test_mode: false,
+            lib_mode: false,
         };
         if (!build_file(path, output, emit_llvm, llvm_only, json, digest, true, options, link_args)) {
             cli::exit(1);

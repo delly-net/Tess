@@ -154,7 +154,7 @@ impl AstParser {
     }
 
     fn parse_top_decl(self: &var Self) -> Decl? {
-        self.eat("pub");
+        let is_pub = self.eat("pub");
         let kind = self.peek_kind();
         if (kind == "import") {
             return self.parse_import();
@@ -178,7 +178,7 @@ impl AstParser {
             return self.parse_impl();
         }
         if (kind == "fn") {
-            match (self.parse_fn_decl()) {
+            match (self.parse_fn_decl(is_pub)) {
                 case some(decl) => {
                     let span = decl.span;
                     return some(Decl { kind: DeclKind::DFn(decl), span: span });
@@ -417,9 +417,9 @@ impl AstParser {
         while (!self.check("}") && !self.at_eof()) {
             let before = self.pos;
             if (self.check("fn") || self.check("pub")) {
-                self.eat("pub");
+                let is_pub = self.eat("pub");
                 if (self.check("fn")) {
-                    match (self.parse_fn_decl()) {
+                    match (self.parse_fn_decl(is_pub)) {
                         case some(method) => {
                             methods.push(method);
                         }
@@ -445,7 +445,7 @@ impl AstParser {
         });
     }
 
-    fn parse_fn_decl(self: &var Self) -> FnDecl? {
+    fn parse_fn_decl(self: &var Self, is_pub: Bool) -> FnDecl? {
         let start = self.cur_span();
         self.bump();
         let name = self.expect_ident()?;
@@ -463,6 +463,7 @@ impl AstParser {
         let span = span_merge(start, self.prev_span());
         let decl = FnDecl {
             name: name,
+            is_pub: is_pub,
             generics: generics,
             params: params,
             ret: ret,

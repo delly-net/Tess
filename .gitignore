@@ -5,3 +5,4 @@ compiler/target/
 compiler-tess/build/
 demo/**/*.exe
 output/
+dist/

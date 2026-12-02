@@ -1,0 +1,18 @@
+pub struct Point {
+    x: Int,
+    y: Int,
+}
+
+/// Sum the coordinates through a borrowed struct pointer.
+pub fn sum(p: &Point) -> Int {
+    return p.x + p.y;
+}
+
+/// Sum a borrowed slice of integers.
+pub fn sum_slice(xs: &[Int]) -> Int {
+    var total = 0;
+    for (x in xs) {
+        total = total + x;
+    }
+    return total;
+}

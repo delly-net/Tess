@@ -236,6 +236,7 @@ fn dap_build_debug(source: String, output: String) -> Bool {
         json_errors: false,
         source_file: source,
         test_mode: false,
+        lib_mode: false,
     };
     return build_file(source, output, false, false, false, false, false, options, []);
 }

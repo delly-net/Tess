@@ -139,6 +139,10 @@ compiler-tess/verify.sh
 | --- | --- |
 | `tess check <file\|dir>` | Lexical, syntax, and semantic checking. `--syntax-only` stops after parsing; `--diagnostics=json` emits JSON Lines. |
 | `tess build <file>` | Compile to a native executable via LLVM IR and `clang`. Supports `-o`, `--emit-llvm`, `--debug`, `--json-errors`, and `--link-arg`. |
+| `tess check --lib [--manifest <path>]` | Validate a `tess.toml` export manifest and FFI-safe signatures without producing code. |
+| `tess build --lib [--manifest <path>] [-o <dir>]` | Build a C ABI shared library (`.dll`/`.so`/`.dylib`) plus the generated `<name>.h` and `<name>.tessabi.json` contract. |
+| `tess abi verify <file.tessabi.json>` | Validate the schema, ABI version, and FNV-1a content hash of a generated manifest. |
+| `tess abi diff <a.json> <b.json>` | Report added, removed, or changed exports between two ABI manifests. |
 | `tess run <file> [-- args...]` | Build and run, forwarding arguments and the program exit code. |
 | `tess test <file\|dir>` | Run `test` blocks in isolated subprocesses. TAP by default; `--format=json` emits JSON Lines; `--emit-llvm` also writes the generated `.ll`. |
 | `tess fmt <file\|dir>` | Token-level canonical formatting; `--check` reports files that would change. |
@@ -154,7 +158,7 @@ Tess/
 ├── compiler/                    # Rust reference compiler (crate `tessc`, binary `tessc` / `tess`)
 │   ├── src/                     # Lexer, parser, AST, semantic checks, LLVM codegen, CLI
 │   ├── src/runtime.c            # C runtime: strings, arrays, stdlib primitives
-│   └── tests/                   # Fixtures and integration tests (M0–M9)
+│   └── tests/                   # Fixtures and integration tests (M0–M11)
 ├── compiler-tess/               # Self-hosted compiler written in Tess
 │   ├── src/*.tess               # Prelude, lexer, parser, AST, semantics, codegen, toolchain
 │   ├── build.sh                 # Concatenate sources and build with `tessc`
@@ -222,7 +226,7 @@ Note the explicit `return;`, mandatory semicolons, explicit parameter types, and
 | **M7** | Bootstrap LLVM IR backend and native executables. | ✅ |
 | **M8** | Bootstrap toolchain: `test`, `fmt`, `doc`, `dap`, debug info, JSON errors. | ✅ |
 | **v0.2** | Runtime correctness, behavior alignment, and semantics/UX improvements ([plan](design/plan/v0.2升级计划.md)). | 🚧 |
-| **v0.3** | Dynamic libraries and type-safe dynamic modules: stable C ABI, `tess.toml` export manifest, and generated headers/ABI contracts ([plan](design/plan/v0.3升级计划.md)). | 📋 |
+| **v0.3** | Dynamic libraries and type-safe dynamic modules: stable C ABI, `tess.toml` export manifest, and generated headers/ABI contracts. M10–M11 (contract, validation, cdylib artifacts) shipped; M12 (plugin loading) planned ([plan](design/plan/v0.3升级计划.md)). | 🚧 |
 
 Status: ✅ shipped · 🚧 in progress · 📋 planned.
 
@@ -288,7 +292,7 @@ Every diagnostic carries a 1-based line/column span. Diagnostics are sorted dete
 - [Reference compiler](compiler/README.md) — build instructions, CLI reference, supported subset, and tests.
 - [Bootstrap compiler](compiler-tess/README.md) — self-hosting details, consistency acceptance, and limitations.
 - [v0.2 upgrade plan](design/plan/v0.2升级计划.md) — runtime correctness, behavior alignment, and UX work in progress.
-- [v0.3 upgrade plan](design/plan/v0.3升级计划.md) — stable C ABI exports, generated headers/ABI contracts, and type-safe dynamic module loading (planned).
+- [v0.3 upgrade plan](design/plan/v0.3升级计划.md) — stable C ABI exports, generated headers/ABI contracts (M10–M11 shipped), and type-safe dynamic module loading (M12, planned).
 - [Hello-world demo](demo/hello/hello.tess) — smallest executable program.
 
 ## Known Limitations
@@ -297,7 +301,7 @@ Every diagnostic carries a 1-based line/column span. Diagnostics are sorted dete
 - **One file is one module.** Multi-file module resolution and cross-module visibility (`E3002`) are not yet supported.
 - **Some language features have limited support.** `unsafe` blocks and non-capturing lambdas are supported; lambdas that capture outer variables are rejected with `E4008`, and `std::map`/`std::json` are not implemented. Float and character literals (including arithmetic, comparisons, casts, and formatting) are supported.
 - **Composite fields are recursively reclaimed with one boundary.** String/array references stored in `struct`/`enum` fields (including nested structs/enums and enum/Option/Result payloads) are retained on copy and released at scope exit, reassignment, or field replacement. Arrays whose *elements* are struct/enum values, and the 16-byte array object shell, are still not recursively released.
-- **No shared libraries or dynamic modules yet.** The toolchain emits native executables only; the [v0.3 plan](design/plan/v0.3升级计划.md) defines the C ABI, export manifest, and dynamic-module contract.
+- **C ABI shared libraries are available; dynamic module loading is not yet.** `tess build --lib` emits a cdylib plus a deterministic `<name>.h` and `<name>.tessabi.json`; exports are restricted to the FFI-safe subset (scalars, `&String`, `&[T]`, `&Struct`, `String`, `[T]`, `Result<T, Error>`), inputs are copied at the boundary, and outputs are library-owned. M12 (`import plugin::...`, the loader, `R11xx`, and `std::dynlib`) remains planned in the [v0.3 plan](design/plan/v0.3升级计划.md).
 - **The bootstrap compiler implements a core semantic subset.** Trait-bound merging and scoped borrow liveness match the reference, while full trait inheritance/associated-type inference remains out of scope; see [its limitations](compiler-tess/README.md#限制) for details.
 
 ## Contributing

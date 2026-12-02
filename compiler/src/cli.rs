@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use crate::abi;
 use crate::check::TypeTable;
 use crate::codegen::{self, BuildError, CodegenOptions};
 use crate::diagnostic::Severity;
@@ -33,6 +34,7 @@ enum Subcommand {
     Fmt,
     Doc,
     Dap,
+    Abi,
 }
 
 impl Subcommand {
@@ -45,6 +47,7 @@ impl Subcommand {
             "fmt" => Subcommand::Fmt,
             "doc" => Subcommand::Doc,
             "dap" => Subcommand::Dap,
+            "abi" => Subcommand::Abi,
             _ => return None,
         })
     }
@@ -58,6 +61,7 @@ impl Subcommand {
             Subcommand::Fmt => "fmt",
             Subcommand::Doc => "doc",
             Subcommand::Dap => "dap",
+            Subcommand::Abi => "abi",
         }
     }
 }
@@ -83,9 +87,13 @@ struct Options {
     json: bool,
     syntax_only: bool,
     emit_llvm: bool,
+    llvm_only: bool,
     debug: bool,
     json_errors: bool,
     check: bool,
+    lib: bool,
+    manifest: Option<PathBuf>,
+    library: Option<PathBuf>,
     output: Option<PathBuf>,
     format: Option<String>,
     link_args: Vec<String>,
@@ -114,7 +122,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M4)");
+                println!("tessc {VERSION} (M0-M11)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -129,9 +137,31 @@ fn run(args: &[String]) -> Result<u8, String> {
             }
             "--syntax-only" => options.syntax_only = true,
             "--emit-llvm" => options.emit_llvm = true,
+            "--llvm-only" => options.llvm_only = true,
             "--debug" => options.debug = true,
             "--json-errors" => options.json_errors = true,
             "--check" => options.check = true,
+            "--lib" => options.lib = true,
+            "--manifest" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing value for `--manifest`".to_string())?;
+                options.manifest = Some(PathBuf::from(value));
+            }
+            _ if arg.starts_with("--manifest=") => {
+                options.manifest = Some(PathBuf::from(&arg["--manifest=".len()..]));
+            }
+            "--library" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing value for `--library`".to_string())?;
+                options.library = Some(PathBuf::from(value));
+            }
+            _ if arg.starts_with("--library=") => {
+                options.library = Some(PathBuf::from(&arg["--library=".len()..]));
+            }
             "--format" => {
                 index += 1;
                 let value = args
@@ -184,7 +214,8 @@ fn run(args: &[String]) -> Result<u8, String> {
     }
 
     let command = command.unwrap_or(Subcommand::Check);
-    if paths.is_empty() && command != Subcommand::Dap {
+    let lib_build = options.lib && matches!(command, Subcommand::Check | Subcommand::Build);
+    if paths.is_empty() && command != Subcommand::Dap && !lib_build {
         return Err(format!(
             "missing input file or directory (usage: tessc {} <path>...)",
             command.name()
@@ -199,10 +230,14 @@ fn run(args: &[String]) -> Result<u8, String> {
         Subcommand::Fmt => run_fmt(&paths, &options),
         Subcommand::Doc => run_doc(&paths, &options),
         Subcommand::Dap => run_dap(&paths, &options),
+        Subcommand::Abi => run_abi(&paths, &options),
     }
 }
 
 fn run_check(paths: &[String], options: &Options) -> Result<u8, String> {
+    if options.lib {
+        return run_check_lib(options);
+    }
     let files = collect_tess_files(paths)?;
     if files.is_empty() {
         return Err("no `.tess` files found".to_string());
@@ -240,6 +275,9 @@ fn run_check(paths: &[String], options: &Options) -> Result<u8, String> {
 }
 
 fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
+    if options.lib {
+        return run_build_lib(options);
+    }
     let source_path = single_source(paths)?;
     let Some((program, table)) = parse_and_check(&source_path, options)? else {
         return Ok(1);
@@ -511,6 +549,7 @@ fn codegen_options(options: &Options, source_path: &Path) -> CodegenOptions {
         json_errors: options.json_errors,
         source_file: source_path.to_string_lossy().to_string(),
         link_args: options.link_args.clone(),
+        cdylib: false,
     }
 }
 
@@ -629,6 +668,358 @@ fn run_dap(paths: &[String], options: &Options) -> Result<u8, String> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// M10/M11: dynamic-library commands
+// ---------------------------------------------------------------------------
+
+struct LibProject {
+    manifest_path: PathBuf,
+    manifest_dir: PathBuf,
+    manifest: abi::Manifest,
+    source_path: PathBuf,
+    source: String,
+    program: crate::ast::Program,
+    table: TypeTable,
+    exports: Vec<abi::ExportInfo>,
+    structs: Vec<abi::StructLayout>,
+}
+
+fn default_manifest(options: &Options) -> PathBuf {
+    options
+        .manifest
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("tess.toml"))
+}
+
+fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagnostic>), String> {
+    let manifest_path = default_manifest(options);
+    let manifest_display = manifest_path.to_string_lossy().to_string();
+    if !manifest_path.is_file() {
+        return Err(format!(
+            "manifest not found: {manifest_display} (pass --manifest <path>)"
+        ));
+    }
+    let manifest_source = fs::read_to_string(&manifest_path)
+        .map_err(|err| format!("cannot read {manifest_display}: {err}"))?;
+    let (manifest, mut diagnostics) = abi::parse_manifest(&manifest_source, &manifest_display);
+    let manifest = manifest.unwrap_or(abi::Manifest {
+        package_name: None,
+        package_version: None,
+        lib: None,
+        plugins: Vec::new(),
+    });
+    let manifest_dir = manifest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let Some(lib) = manifest.lib.clone() else {
+        diagnostics.push(abi::AbiDiagnostic {
+            diagnostic: crate::diagnostic::Diagnostic::error(
+                "E9006",
+                "missing `[lib]` section",
+                crate::span::Span::default(),
+            ),
+            file: manifest_display,
+            source: manifest_source,
+        });
+        let empty = crate::ast::Program {
+            decls: Vec::new(),
+            span: crate::span::Span::default(),
+        };
+        return Ok((
+            LibProject {
+                manifest_path,
+                manifest_dir: manifest_dir.clone(),
+                manifest,
+                source_path: manifest_dir.join("missing.tess"),
+                source: String::new(),
+                program: empty,
+                table: TypeTable::default(),
+                exports: Vec::new(),
+                structs: Vec::new(),
+            },
+            diagnostics,
+        ));
+    };
+
+    let Some(source_path) = abi::root_path(&manifest_dir, &lib) else {
+        diagnostics.push(abi::AbiDiagnostic {
+            diagnostic: crate::diagnostic::Diagnostic::error(
+                "E9006",
+                format!(
+                    "`[lib] root` not found: {}",
+                    lib.root.clone().unwrap_or_default()
+                ),
+                crate::span::Span::default(),
+            ),
+            file: manifest_display,
+            source: manifest_source,
+        });
+        let empty = crate::ast::Program {
+            decls: Vec::new(),
+            span: crate::span::Span::default(),
+        };
+        return Ok((
+            LibProject {
+                manifest_path,
+                manifest_dir: manifest_dir.clone(),
+                manifest,
+                source_path: manifest_dir.join("missing.tess"),
+                source: String::new(),
+                program: empty,
+                table: TypeTable::default(),
+                exports: Vec::new(),
+                structs: Vec::new(),
+            },
+            diagnostics,
+        ));
+    };
+
+    let source_display = source_path.to_string_lossy().to_string();
+    let source = fs::read_to_string(&source_path)
+        .map_err(|err| format!("cannot read {source_display}: {err}"))?;
+    let (outcome, table) = crate::check_source_typed(&source);
+    for diagnostic in &outcome.diagnostics {
+        diagnostics.push(abi::AbiDiagnostic {
+            diagnostic: diagnostic.clone(),
+            file: source_display.clone(),
+            source: source.clone(),
+        });
+    }
+    if crate::has_errors(&outcome) {
+        return Ok((
+            LibProject {
+                manifest_path,
+                manifest_dir,
+                manifest,
+                source_path,
+                source,
+                program: outcome.program,
+                table,
+                exports: Vec::new(),
+                structs: Vec::new(),
+            },
+            diagnostics,
+        ));
+    }
+
+    let (exports, structs, mut signature_diagnostics) = abi::validate_lib(
+        &manifest,
+        &outcome.program,
+        &manifest_display,
+        &manifest_source,
+        &source_display,
+        &source,
+    );
+    diagnostics.append(&mut signature_diagnostics);
+
+    Ok((
+        LibProject {
+            manifest_path,
+            manifest_dir,
+            manifest,
+            source_path,
+            source,
+            program: outcome.program,
+            table,
+            exports,
+            structs,
+        },
+        diagnostics,
+    ))
+}
+
+fn print_abi_diagnostics(diagnostics: &[abi::AbiDiagnostic], json: bool) -> usize {
+    let mut errors = 0usize;
+    for diagnostic in diagnostics {
+        if matches!(diagnostic.diagnostic.severity, Severity::Error) {
+            errors += 1;
+        }
+        print_diagnostics(
+            std::slice::from_ref(&diagnostic.diagnostic),
+            &diagnostic.file,
+            &diagnostic.source,
+            json,
+        );
+    }
+    errors
+}
+
+fn run_check_lib(options: &Options) -> Result<u8, String> {
+    let (project, diagnostics) = load_lib_project(options)?;
+    let errors = print_abi_diagnostics(&diagnostics, options.json);
+    let _ = project.manifest_path;
+    if errors > 0 {
+        return Ok(1);
+    }
+    if !options.json {
+        println!("checked 1 lib file(s): no errors");
+    }
+    Ok(0)
+}
+
+fn library_extension() -> &'static str {
+    if cfg!(windows) {
+        "dll"
+    } else if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    }
+}
+
+fn run_build_lib(options: &Options) -> Result<u8, String> {
+    let (project, diagnostics) = load_lib_project(options)?;
+    let errors = print_abi_diagnostics(&diagnostics, options.json);
+    if errors > 0 {
+        return Ok(1);
+    }
+
+    let artifacts = abi::generate_artifacts(
+        &project.manifest,
+        project.exports.clone(),
+        project.structs.clone(),
+    );
+    let dist_root = options
+        .output
+        .clone()
+        .unwrap_or_else(|| project.manifest_dir.join("dist"));
+    let lib_dir = dist_root.join(&artifacts.package_name);
+    fs::create_dir_all(&lib_dir)
+        .map_err(|err| format!("cannot create {}: {err}", lib_dir.display()))?;
+
+    let abi_header_path = dist_root.join("tess_abi.h");
+    let header_path = lib_dir.join(&artifacts.header_file_name);
+    let manifest_json_path = lib_dir.join(&artifacts.manifest_file_name);
+    fs::write(&abi_header_path, &artifacts.abi_header)
+        .map_err(|err| format!("cannot write {}: {err}", abi_header_path.display()))?;
+    fs::write(&header_path, &artifacts.header)
+        .map_err(|err| format!("cannot write {}: {err}", header_path.display()))?;
+    fs::write(&manifest_json_path, &artifacts.manifest_json)
+        .map_err(|err| format!("cannot write {}: {err}", manifest_json_path.display()))?;
+
+    let lib_path = lib_dir.join(format!(
+        "{}.{}",
+        artifacts.package_name,
+        library_extension()
+    ));
+
+    let codegen_options = CodegenOptions {
+        debug: options.debug,
+        json_errors: options.json_errors,
+        source_file: project.source_path.to_string_lossy().to_string(),
+        link_args: options.link_args.clone(),
+        cdylib: true,
+    };
+
+    if options.llvm_only {
+        let ir = codegen::generate_library_ir(
+            &project.program,
+            &artifacts.package_name,
+            &project.table,
+            &codegen_options,
+        )
+        .map_err(|diagnostics| {
+            let source = &project.source;
+            let display = project.source_path.to_string_lossy().to_string();
+            print_diagnostics(&diagnostics, &display, source, options.json);
+            "code generation failed".to_string()
+        })?;
+        let ll_path = lib_path.with_extension("ll");
+        fs::write(&ll_path, ir)
+            .map_err(|err| format!("cannot write {}: {err}", ll_path.display()))?;
+        println!("emitted {}", ll_path.display());
+        return Ok(0);
+    }
+
+    match codegen::build_shared_library_typed_with(
+        &project.program,
+        &project.table,
+        &project.source_path,
+        &lib_path,
+        options.emit_llvm,
+        &codegen_options,
+        &artifacts.export_c,
+        &artifacts.info_c,
+    ) {
+        Ok(output) => {
+            println!("built {}", output.display());
+            println!("emitted {}", header_path.display());
+            println!("emitted {}", manifest_json_path.display());
+            Ok(0)
+        }
+        Err(BuildError::Diagnostics(diagnostics)) => {
+            print_diagnostics(
+                &diagnostics,
+                &project.source_path.to_string_lossy(),
+                &project.source,
+                options.json,
+            );
+            Ok(1)
+        }
+        Err(BuildError::Message(message)) => Err(message),
+    }
+}
+
+fn run_abi(paths: &[String], options: &Options) -> Result<u8, String> {
+    let Some(action) = paths.first() else {
+        return Err("usage: tessc abi <verify|diff> <file>...".to_string());
+    };
+    match action.as_str() {
+        "verify" => {
+            let Some(file) = paths.get(1) else {
+                return Err("usage: tessc abi verify <file.tessabi.json>".to_string());
+            };
+            if options.library.is_some() {
+                eprintln!(
+                    "tessc: abi verify: `--library` cross-checks require the M12 loader; only manifest verification is available in v0.3 M10"
+                );
+                return Ok(2);
+            }
+            let text =
+                fs::read_to_string(file).map_err(|err| format!("cannot read {file}: {err}"))?;
+            let outcome = abi::verify_manifest_json(&text);
+            if outcome.ok {
+                println!("{}", outcome.message);
+                Ok(0)
+            } else {
+                eprintln!("abi verify: {}", outcome.message);
+                Ok(1)
+            }
+        }
+        "diff" => {
+            if paths.len() != 3 {
+                return Err("usage: tessc abi diff <a.json> <b.json>".to_string());
+            }
+            let left = fs::read_to_string(&paths[1])
+                .map_err(|err| format!("cannot read {}: {err}", paths[1]))?;
+            let right = fs::read_to_string(&paths[2])
+                .map_err(|err| format!("cannot read {}: {err}", paths[2]))?;
+            match abi::diff_manifests(&left, &right) {
+                Ok(outcome) if outcome.differences.is_empty() => {
+                    println!("no differences");
+                    Ok(0)
+                }
+                Ok(outcome) => {
+                    for difference in outcome.differences {
+                        println!("{difference}");
+                    }
+                    Ok(1)
+                }
+                Err(message) => {
+                    eprintln!("abi diff: {message}");
+                    Ok(2)
+                }
+            }
+        }
+        other => Err(format!(
+            "unknown abi action `{other}` (expected `verify` or `diff`)"
+        )),
+    }
+}
+
 fn single_source(paths: &[String]) -> Result<PathBuf, String> {
     if paths.len() != 1 {
         return Err("build/run expect exactly one source file".to_string());
@@ -716,7 +1107,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M4: toolchain)
+        "tessc {VERSION} — Tess compiler (M0-M11)
          
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
@@ -726,7 +1117,11 @@ fn print_help() {
            tessc fmt [--check] <file-or-directory>...
            tessc doc [--format=md|html] [-o <dir>] <file-or-directory>...
            tessc dap [<file.tess>] [-- <program args>...]
-         
+           tessc check --lib [--manifest <path>]
+           tessc build --lib [--manifest <path>] [-o <dir>] [--emit-llvm] [--llvm-only]
+           tessc abi verify <file.tessabi.json> [--library <path>]
+           tessc abi diff <a.json> <b.json>
+
          Options:
            -h, --help              Print this help
            -V, --version           Print version
@@ -741,6 +1136,10 @@ fn print_help() {
            --check                 `fmt`: report files that would change, exit 1
            --format=tap|json       Test report format (default tap)
            --format=md|html        Documentation format for `doc` (default md)
+           --lib                    Build/check a cdylib from `tess.toml`
+           --manifest <path>        Manifest path for `--lib` (default `tess.toml`)
+           --llvm-only              `build --lib`: write the `.ll` only
+           --library <path>         `abi verify`: cross-check a loaded library (M12)
 "
     );
 }

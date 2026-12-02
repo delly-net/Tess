@@ -221,6 +221,30 @@ cargo test
 - M4 用例同时覆盖 DWARF（IR `!DILocation` + 二进制 `.debug_info`）、结构化 panic（位置/栈/JSON）与 DAP `initialize` 握手（无 `lldb-dap` 时跳过）。
 - M5 用例覆盖 COW 值语义/重赋值/迭代安全/字符串缓冲回收，以及 `compiler-tess` 的构建、全语料诊断一致性、JSONL 形状与自举自检。
 - CLI 集成测试校验退出码、JSON Lines 输出与 `--syntax-only`。
+- `m10.rs` 校验头文件/清单黄金文件、确定性、`abi verify/diff` 与 E9001–E9006 负例；`m11.rs` 在检测到 `clang` 时构建 cdylib、编译并运行 C 消费夹具（含 panic 边界与 10⁴ 次字符串往返），并用 `llvm-readobj` 检查导出符号集合。
+
+## v0.3 M10–M11：动态库（C ABI）
+
+以仓库根目录的 `tess.toml` 为唯一导出事实源（严格 TOML 子集，不新增关键字）：
+
+```bash
+# 校验清单与 FFI 安全签名（E9001–E9006），不产代码
+cargo run -- check --lib --manifest path/to/tess.toml
+
+# 生成 dist/<name>/<name>.h、<name>.tessabi.json 与 cdylib
+cargo run -- build --lib --manifest path/to/tess.toml -o dist
+
+# 校验契约 / 对比版本
+cargo run -- abi verify dist/math/math.tessabi.json
+cargo run -- abi diff old.json new.json
+```
+
+- 导出仅限受限 FFI 子集：标量、`&String`、`&[T]`、`&Struct`/`&var Struct`、`String`、`[T]`、`Result<T, Error>`。
+- 输入视图在包装内复制为 Tess 值；输出句柄由库持有，经同库的 `tess_abi_*_release` 释放。
+- 所有导出统一返回 `TessStatus`（0 成功 / 1 panic / 2 参数非法 / 3 Tess 错误 / 4 内部错误）。
+- 生成物确定：导出按名称排序、JSON 键顺序固定、FNV-1a 64 内容哈希、无时间戳；Rust 与自举端逐字节一致。
+- panic 在导出边界被捕获为状态 1；守卫可能跳过部分 ARC 清理（泄漏而非悬挂）。
+- M12（`import plugin::...`、加载器、`R11xx`、`std::dynlib`）尚未实现。
 
 ## 后续里程碑
 
@@ -228,4 +252,7 @@ cargo test
 | --- | --- |
 | M4 ✅ | DWARF、panic 结构化报告、DAP、`tess fmt`/`doc`、标准库补全 |
 | M5 ✅ | 动态数组 COW 与缓冲回收、`String +`/`chars()`、`compiler-tess` 前端自举；内联/逃逸由 LLVM `-O2` 承担 |
+| M10 ✅ | `tess.toml` 契约、E9001–E9006、`tess_abi.h` / `<name>.h` / `.tessabi.json` 生成、`check --lib`、`abi verify/diff` |
+| M11 ✅ | cdylib 代码生成、导出包装、可见性、共享链接、panic 边界、句柄释放、C/Python 消费与符号检查 |
+| M12 📋 | L2 动态模块：插件清单、合成模块、蹦床、加载器、R11xx、`std::dynlib` |
 | 后续 | `std::map`/`std::json`；闭包捕获（非捕获 lambda 与 `unsafe` 已支持） |

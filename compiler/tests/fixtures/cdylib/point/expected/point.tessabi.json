@@ -1,0 +1,76 @@
+{
+  "schema": "tess-abi/1",
+  "abiVersion": 1,
+  "library": {
+    "name": "point",
+    "version": "0.3.0",
+    "target": "x86_64-pc-windows-msvc",
+    "kind": "cdylib"
+  },
+  "runtime": {
+    "layout": "tess-rt/1",
+    "isolation": "per-library"
+  },
+  "exports": [
+    {
+      "symbol": "tess_point_sum",
+      "tessName": "sum",
+      "params": [
+        {
+          "name": "p",
+          "type": "&Point",
+          "abi": "const Point *"
+        }
+      ],
+      "ret": {
+        "type": "Int64",
+        "abi": "int64_t",
+        "ownership": "value"
+      },
+      "error": "tess-status/1"
+    },
+    {
+      "symbol": "tess_point_sum_slice",
+      "tessName": "sum_slice",
+      "params": [
+        {
+          "name": "xs",
+          "type": "&[Int64]",
+          "abi": "TessSliceView"
+        }
+      ],
+      "ret": {
+        "type": "Int64",
+        "abi": "int64_t",
+        "ownership": "value"
+      },
+      "error": "tess-status/1"
+    }
+  ],
+  "structs": [
+    {
+      "name": "Point",
+      "size": 16,
+      "align": 8,
+      "fields": [
+        {
+          "name": "x",
+          "type": "Int64",
+          "abi": "int64_t",
+          "offset": 0,
+          "size": 8,
+          "align": 8
+        },
+        {
+          "name": "y",
+          "type": "Int64",
+          "abi": "int64_t",
+          "offset": 8,
+          "size": 8,
+          "align": 8
+        }
+      ]
+    }
+  ],
+  "hash": "fnv1a64:8c8d3f1ec46886f0"
+}

@@ -20,6 +20,9 @@
 //! - M5: copy-on-write dynamic arrays with buffer reclamation, `String +`
 //!   concatenation / `chars()`, and the Tess bootstrap frontend under
 //!   `compiler-tess/` (verified by `tests/m5.rs`).
+//! - M10/M11 (v0.3): `tess.toml` export contracts, FFI-safe signature checks,
+//!   deterministic `tess_abi.h` / `<name>.h` / `<name>.tessabi.json`
+//!   generation, and cdylib code generation with a C ABI (see `abi`).
 
 // The LLVM C API is linked dynamically. The official Windows LLVM package
 // ships only `LLVM-C.dll` + `LLVM-C.lib`, so build.rs adds the library search
@@ -99,6 +102,7 @@ mod llvm_target_wrappers {
     }
 }
 
+pub mod abi;
 pub mod ast;
 pub mod check;
 pub mod cli;

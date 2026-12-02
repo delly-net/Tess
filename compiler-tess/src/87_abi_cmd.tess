@@ -1,0 +1,531 @@
+// M10/M11 commands: `check --lib`, `build --lib`, `abi verify|diff`.
+// Kept in a separate fragment so the core ABI module stays readable.
+
+struct AbiSource {
+    var program: Program,
+    var sema: SemaOutput,
+}
+
+fn abi_analyze_source(path: String, source: String, json: Bool, digest: Bool) -> AbiSource? {
+    var lexer = Lexer::new(source);
+    lexer.run();
+    var parser = Parser::new(lexer.tokens, lexer.diagnostics);
+    parser.parse_program();
+    if (parser.diagnostics.len() > 0) {
+        print_diagnostics(path, sort_diagnostics(parser.diagnostics), json, digest);
+        return none;
+    }
+    var ast_parser = AstParser::new(lexer.tokens);
+    let program = ast_parser.parse_program();
+    if (ast_parser.failed) {
+        eprintln("tess: cannot analyse " + path);
+        return none;
+    }
+    let sema = check_program_semantics_typed(program);
+    if (sema.diagnostics.len() > 0) {
+        print_diagnostics(path, sort_diagnostics(sema.diagnostics), json, digest);
+        return none;
+    }
+    return some(AbiSource { program: program, sema: sema });
+}
+
+fn abi_collect_used(exports: [AbiExport]) -> [String] {
+    var used: [String] = [];
+    var i = 0;
+    while (i < exports.len()) {
+        var p = 0;
+        while (p < exports[i].params.len()) {
+            let ty = exports[i].params[p].ty;
+            if (ty.kind == "structref" && !abi_contains(used, ty.name)) {
+                used.push(ty.name);
+            }
+            p = p + 1;
+        }
+        let ret = exports[i].ret;
+        if (ret.kind == "structref" && !abi_contains(used, ret.name)) {
+            used.push(ret.name);
+        }
+        if (ret.kind == "result" && ret.inner_kind == "structref"
+            && !abi_contains(used, ret.inner_name)) {
+            used.push(ret.inner_name);
+        }
+        i = i + 1;
+    }
+    return used;
+}
+
+fn abi_structural_diags(manifest: AbiManifest) -> [Diagnostic] {
+    var diags: [Diagnostic] = [];
+    if (!manifest.has_lib) {
+        diags.push(abi_error("E9006", "missing `[lib]` section", 1, 1));
+    }
+    if (manifest.kind != "cdylib") {
+        diags.push(abi_error("E9006", "`[lib] kind` must be `cdylib`, found `" + manifest.kind + "`", 0, 0));
+    }
+    if (manifest.abi != "c") {
+        diags.push(abi_error("E9006", "`[lib] abi` must be `c`", 0, 0));
+    }
+    if (!manifest.has_abi_version || manifest.abi_version <= 0) {
+        diags.push(abi_error("E9006", "`[lib] abi-version` must be a positive integer", 0, 0));
+    }
+    if (manifest.root == "") {
+        diags.push(abi_error("E9006", "`[lib] root` is required", 0, 0));
+    }
+    if (!abi_valid_package(manifest.package_name)) {
+        diags.push(abi_error("E9004", "`[package] name` must match `[a-z][a-z0-9_]*`", 0, 0));
+    }
+    return diags;
+}
+
+fn abi_load_project(manifest_path: String, json: Bool, digest: Bool) -> AbiProject? {
+    var manifest_source = "";
+    match (fs::read_text(manifest_path)) {
+        case ok(text) => {
+            manifest_source = text;
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot read {}: {}", manifest_path, error.message));
+            return none;
+        }
+    }
+    var manifest_diags: [Diagnostic] = [];
+    let manifest = abi_parse_manifest(manifest_source, &var manifest_diags);
+    let structural = abi_structural_diags(manifest);
+    var si = 0;
+    while (si < structural.len()) {
+        manifest_diags.push(structural[si]);
+        si = si + 1;
+    }
+    manifest_diags = sort_diagnostics(manifest_diags);
+    if (manifest_diags.len() > 0) {
+        print_diagnostics(manifest_path, manifest_diags, json, digest);
+        return none;
+    }
+    let dir = path::dirname(manifest_path);
+    var root_path = manifest.root;
+    if (dir != "" && dir != ".") {
+        root_path = path::join(dir, manifest.root);
+    }
+    var source = "";
+    match (fs::read_text(root_path)) {
+        case ok(text) => {
+            source = text;
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot read {}: {}", root_path, error.message));
+            return none;
+        }
+    }
+    match (abi_analyze_source(root_path, source, json, digest)) {
+        case some(analysis) => {
+            var diags: [Diagnostic] = [];
+            var manifest_diags: [Diagnostic] = [];
+            let exports = abi_build_exports(manifest, analysis.program, &var diags, &var manifest_diags);
+            let used = abi_collect_used(exports);
+            let structs = abi_layout_structs(analysis.program, used, &var diags);
+            if (manifest_diags.len() > 0) {
+                print_diagnostics(manifest_path, sort_diagnostics(manifest_diags), json, digest);
+            }
+            if (diags.len() > 0) {
+                print_diagnostics(root_path, sort_diagnostics(diags), json, digest);
+                return none;
+            }
+            if (manifest_diags.len() > 0) {
+                return none;
+            }
+            return some(AbiProject {
+                manifest: manifest,
+                program: analysis.program,
+                sema: analysis.sema,
+                exports: exports,
+                structs: structs,
+            });
+        }
+        case none => {
+            return none;
+        }
+    }
+}
+
+fn abi_check_command(manifest_path: String, json: Bool, digest: Bool) -> Int {
+    if (!fs::exists(manifest_path)) {
+        eprintln("tess: manifest not found: " + manifest_path + " (pass --manifest <path>)");
+        return 2;
+    }
+    match (abi_load_project(manifest_path, json, digest)) {
+        case some(_project) => {
+            if (!json && !digest) {
+                print("checked 1 lib file(s): no errors\n");
+            }
+            return 0;
+        }
+        case none => {
+            return 1;
+        }
+    }
+}
+
+fn abi_mkdir(dir: String) -> Unit {
+    if (fs::is_dir(dir) || dir == "") {
+        return;
+    }
+    var win_args: [String] = [];
+    win_args.push("/c");
+    win_args.push("mkdir");
+    win_args.push(dir);
+    match (process::run("cmd", win_args)) {
+        case ok(_) => {
+            if (fs::is_dir(dir)) {
+                return;
+            }
+        }
+        case err(_) => {}
+    }
+    var unix_args: [String] = [];
+    unix_args.push("-p");
+    unix_args.push(dir);
+    match (process::run("mkdir", unix_args)) {
+        case ok(_) => {}
+        case err(_) => {}
+    }
+    return;
+}
+
+fn abi_write(path: String, text: String) -> Bool {
+    match (fs::write_text(path, text)) {
+        case ok(_) => {
+            return true;
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot write {}: {}", path, error.message));
+            return false;
+        }
+    }
+}
+
+fn abi_replace_ext(path: String, ext: String) -> String {
+    let chars = path.chars();
+    var dot = -1;
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] == ".") {
+            dot = i;
+        }
+        i = i + 1;
+    }
+    if (dot < 0) {
+        return path + "." + ext;
+    }
+    return string::byte_slice(path, 0, dot) + "." + ext;
+}
+
+fn abi_link_shared(
+    clang: String,
+    lib_path: String,
+    ll_path: String,
+    exports_path: String,
+    info_path: String,
+    runtime: String,
+    link_args: [String],
+    attempt: Int,
+) -> Bool {
+    var args: [String] = [];
+    args.push("-O2");
+    args.push("-Wno-override-module");
+    args.push("-shared");
+    if (attempt == 1) {
+        args.push("-fPIC");
+    }
+    if (attempt == 0) {
+        args.push("-Wl,/implib:" + abi_replace_ext(lib_path, "lib"));
+    } else {
+        args.push("-Wl,--out-implib," + abi_replace_ext(lib_path, "lib"));
+    }
+    args.push("-DTESS_CDYLIB");
+    args.push("-o");
+    args.push(lib_path);
+    args.push(ll_path);
+    args.push(exports_path);
+    args.push(info_path);
+    args.push(runtime);
+    var i = 0;
+    while (i < link_args.len()) {
+        args.push(link_args[i]);
+        i = i + 1;
+    }
+    match (process::run(clang, args)) {
+        case ok(result) => {
+            if (result.code == 0) {
+                return true;
+            }
+            if (attempt == 0) {
+                return false;
+            }
+            eprintln(result.stderr);
+            return false;
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot run clang `{}`: {}", clang, error.message));
+            return false;
+        }
+    }
+}
+
+fn abi_library_ext() -> String {
+    return "dll";
+}
+
+fn abi_build_command(
+    manifest_path: String,
+    output: String,
+    emit_llvm: Bool,
+    llvm_only: Bool,
+    json: Bool,
+    digest: Bool,
+    link_args: [String],
+) -> Int {
+    if (!fs::exists(manifest_path)) {
+        eprintln("tess: manifest not found: " + manifest_path + " (pass --manifest <path>)");
+        return 2;
+    }
+    match (abi_load_project(manifest_path, json, digest)) {
+        case none => {
+            return 1;
+        }
+        case some(project) => {
+            let artifacts = abi_generate(project.manifest, project.exports, project.structs);
+            let dir = path::dirname(manifest_path);
+            var dist = output;
+            if (dist == "") {
+                dist = "dist";
+                if (dir != "" && dir != ".") {
+                    dist = path::join(dir, "dist");
+                }
+            }
+            let lib_dir = path::join(dist, artifacts.package);
+            abi_mkdir(lib_dir);
+            let abi_header_path = path::join(dist, "tess_abi.h");
+            let header_path = path::join(lib_dir, artifacts.package + ".h");
+            let json_path = path::join(lib_dir, artifacts.package + ".tessabi.json");
+            if (!abi_write(abi_header_path, artifacts.abi_header)) {
+                return 2;
+            }
+            if (!abi_write(header_path, artifacts.header)) {
+                return 2;
+            }
+            if (!abi_write(json_path, artifacts.manifest_json)) {
+                return 2;
+            }
+            let export_path = path::join(lib_dir, "exports.c");
+            let info_path = path::join(lib_dir, "abi_info.c");
+            if (!abi_write(export_path, artifacts.export_c)) {
+                return 2;
+            }
+            if (!abi_write(info_path, artifacts.info_c)) {
+                return 2;
+            }
+            let options = CgOptions {
+                debug: false,
+                json_errors: false,
+                source_file: manifest_path,
+                test_mode: false,
+                lib_mode: true,
+            };
+            let generated = cg_compile_program_with(project.program, project.sema, options);
+            if (generated.failed) {
+                print_diagnostics(manifest_path, sort_diagnostics(generated.diagnostics), json, digest);
+                return 1;
+            }
+            let ll_path = path::join(lib_dir, artifacts.package + ".ll");
+            if (!abi_write(ll_path, generated.ir)) {
+                return 2;
+            }
+            let lib_path = path::join(lib_dir, artifacts.package + "." + abi_library_ext());
+            if (llvm_only) {
+                print("emitted " + ll_path + "\n");
+                return 0;
+            }
+            let runtime = find_runtime_path(lib_path);
+            if (runtime == "") {
+                eprintln("tess: cannot generate runtime.c; set TESS_RUNTIME_C");
+                return 2;
+            }
+            let clang = find_clang_path();
+            var linked = abi_link_shared(clang, lib_path, ll_path, export_path, info_path, runtime, link_args, 0);
+            if (!linked) {
+                linked = abi_link_shared(clang, lib_path, ll_path, export_path, info_path, runtime, link_args, 1);
+            }
+            if (!linked) {
+                return 1;
+            }
+            if (emit_llvm) {
+                print("emitted " + ll_path + "\n");
+            }
+            print("built " + lib_path + "\n");
+            print("emitted " + header_path + "\n");
+            print("emitted " + json_path + "\n");
+            return 0;
+        }
+    }
+}
+
+fn abi_hash_from_line(line: String) -> String {
+    let chars = line.chars();
+    var k = 0;
+    while (k + 8 < chars.len()) {
+        if (chars[k] == "\"" && chars[k + 1] == "h" && chars[k + 2] == "a"
+            && chars[k + 3] == "s" && chars[k + 4] == "h") {
+            var start = k + 6;
+            while (start < chars.len() && chars[start] != "\"") {
+                start = start + 1;
+            }
+            start = start + 1;
+            var end = start;
+            while (end < chars.len() && chars[end] != "\"") {
+                end = end + 1;
+            }
+            if (start <= end && end < chars.len()) {
+                return string::byte_slice(line, start, end);
+            }
+        }
+        k = k + 1;
+    }
+    return "";
+}
+
+fn abi_verify_command(file: String) -> Int {
+    var text = "";
+    match (fs::read_text(file)) {
+        case ok(content) => {
+            text = content;
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot read {}: {}", file, error.message));
+            return 2;
+        }
+    }
+    if (!text.contains("\"schema\": \"tess-abi/1\"")) {
+        eprintln("abi verify: schema mismatch: expected `tess-abi/1`");
+        return 1;
+    }
+    if (!text.contains("\"layout\": \"tess-rt/1\"")) {
+        eprintln("abi verify: runtime layout mismatch: expected `tess-rt/1`");
+        return 1;
+    }
+    let lines = text.split("\n");
+    var hash_value = "";
+    var hash_index = -1;
+    var i = 0;
+    while (i < lines.len()) {
+        if (lines[i].contains("\"hash\":")) {
+            hash_index = i;
+            hash_value = abi_hash_from_line(lines[i]);
+        }
+        i = i + 1;
+    }
+    if (hash_index < 0 || hash_value == "") {
+        eprintln("abi verify: missing `hash`");
+        return 1;
+    }
+    var body = "";
+    i = 0;
+    var first = true;
+    while (i < lines.len()) {
+        if (i != hash_index) {
+            var line = lines[i];
+            if (i == hash_index - 1 && line.ends_with(",")) {
+                line = string::byte_slice(line, 0, line.len() - 1);
+            }
+            if (!first) {
+                body = body + "\n";
+            }
+            body = body + line;
+            first = false;
+        }
+        i = i + 1;
+    }
+    let computed = abi_hash(body);
+    if (computed != hash_value) {
+        eprintln("abi verify: hash mismatch: recorded `" + hash_value + "`, computed `" + computed + "`");
+        return 1;
+    }
+    print("ok: schema=tess-abi/1 abiVersion=1 hash=" + hash_value + "\n");
+    return 0;
+}
+
+fn abi_export_names(text: String) -> [String] {
+    let lines = text.split("\n");
+    var names: [String] = [];
+    var i = 0;
+    while (i < lines.len()) {
+        let line = lines[i];
+        if (line.contains("\"tessName\":")) {
+            let chars = line.chars();
+            var k = 0;
+            while (k + 11 < chars.len()) {
+                if (chars[k] == "\"" && chars[k + 1] == "t" && chars[k + 2] == "e"
+                    && chars[k + 3] == "s" && chars[k + 4] == "s" && chars[k + 5] == "N"
+                    && chars[k + 6] == "a" && chars[k + 7] == "m" && chars[k + 8] == "e") {
+                    var start = k + 10;
+                    while (start < chars.len() && chars[start] != "\"") {
+                        start = start + 1;
+                    }
+                    start = start + 1;
+                    var end = start;
+                    while (end < chars.len() && chars[end] != "\"") {
+                        end = end + 1;
+                    }
+                    if (start <= end && end < chars.len()) {
+                        names.push(string::byte_slice(line, start, end));
+                    }
+                }
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return names;
+}
+
+fn abi_diff_command(left: String, right: String) -> Int {
+    var left_text = "";
+    var right_text = "";
+    match (fs::read_text(left)) {
+        case ok(text) => { left_text = text; }
+        case err(error) => {
+            eprintln(format("tess: cannot read {}: {}", left, error.message));
+            return 2;
+        }
+    }
+    match (fs::read_text(right)) {
+        case ok(text) => { right_text = text; }
+        case err(error) => {
+            eprintln(format("tess: cannot read {}: {}", right, error.message));
+            return 2;
+        }
+    }
+    let left_names = abi_export_names(left_text);
+    let right_names = abi_export_names(right_text);
+    var differences = 0;
+    var i = 0;
+    while (i < left_names.len()) {
+        if (!abi_contains(right_names, left_names[i])) {
+            print("removed export `" + left_names[i] + "`\n");
+            differences = differences + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < right_names.len()) {
+        if (!abi_contains(left_names, right_names[i])) {
+            print("added export `" + right_names[i] + "`\n");
+            differences = differences + 1;
+        }
+        i = i + 1;
+    }
+    if (differences == 0) {
+        print("no differences\n");
+        return 0;
+    }
+    return 1;
+}

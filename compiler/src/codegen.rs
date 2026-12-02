@@ -41,7 +41,7 @@ use inkwell::values::{
     BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, IntValue,
     PointerValue, ValueKind,
 };
-use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
+use inkwell::{AddressSpace, FloatPredicate, GlobalVisibility, IntPredicate};
 
 use crate::ast::{
     AssignOp, BinaryOp, Block, ConstDecl, Decl, EnumDecl, Expr, ExprKind, FieldInit, FnDecl,
@@ -306,6 +306,8 @@ pub struct CodegenOptions {
     /// Extra arguments forwarded verbatim to the `clang` link step (e.g. a
     /// Windows `.res` file produced from an icon/version resource script).
     pub link_args: Vec<String>,
+    /// M11: emit a shared library (no `main`) with hidden internal symbols.
+    pub cdylib: bool,
 }
 
 /// Generate LLVM IR text for a program whose types are already known.
@@ -421,6 +423,190 @@ pub fn build_executable_typed(
             ..CodegenOptions::default()
         },
     )
+}
+
+/// M11: generate IR for a cdylib (no `main`, hidden internal symbols).
+pub fn generate_library_ir(
+    program: &Program,
+    module_name: &str,
+    table: &TypeTable,
+    options: &CodegenOptions,
+) -> Result<String, Vec<Diagnostic>> {
+    let mut options = options.clone();
+    options.cdylib = true;
+    generate_llvm_typed_with(program, module_name, table, &options)
+}
+
+/// M11: build a shared library plus its generated C wrappers.
+pub fn build_shared_library_typed_with(
+    program: &Program,
+    table: &TypeTable,
+    source_path: &Path,
+    output: &Path,
+    emit_llvm: bool,
+    options: &CodegenOptions,
+    export_c: &str,
+    info_c: &str,
+) -> Result<PathBuf, BuildError> {
+    let module_name = module_name(source_path);
+    let ir = generate_library_ir(program, &module_name, table, options)
+        .map_err(BuildError::Diagnostics)?;
+    link_shared_with_clang(&ir, output, emit_llvm, options, export_c, info_c)
+}
+
+fn link_shared_with_clang(
+    ir: &str,
+    output: &Path,
+    emit_llvm: bool,
+    options: &CodegenOptions,
+    export_c: &str,
+    info_c: &str,
+) -> Result<PathBuf, BuildError> {
+    if emit_llvm {
+        let ll_path = output.with_extension("ll");
+        fs::write(&ll_path, ir).map_err(|err| {
+            BuildError::Message(format!("cannot write {}: {err}", ll_path.display()))
+        })?;
+    }
+
+    let clang = find_clang().ok_or_else(|| {
+        BuildError::Message(
+            "clang not found; install LLVM 23.1 or set TESS_CLANG to clang.exe".to_string(),
+        )
+    })?;
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = env::temp_dir().join(format!("tess-lib-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&temp_dir).map_err(|err| {
+        BuildError::Message(format!("cannot create {}: {err}", temp_dir.display()))
+    })?;
+
+    let ll_path = temp_dir.join("program.ll");
+    let runtime_path = temp_dir.join("runtime.c");
+    let exports_path = temp_dir.join("exports.c");
+    let info_path = temp_dir.join("abi_info.c");
+    fs::write(&ll_path, ir)
+        .map_err(|err| BuildError::Message(format!("cannot write {}: {err}", ll_path.display())))?;
+    fs::write(&runtime_path, include_str!("runtime.c")).map_err(|err| {
+        BuildError::Message(format!("cannot write {}: {err}", runtime_path.display()))
+    })?;
+    fs::write(&exports_path, export_c).map_err(|err| {
+        BuildError::Message(format!("cannot write {}: {err}", exports_path.display()))
+    })?;
+    fs::write(&info_path, info_c).map_err(|err| {
+        BuildError::Message(format!("cannot write {}: {err}", info_path.display()))
+    })?;
+
+    let output_abs = if output.is_absolute() {
+        output.to_path_buf()
+    } else {
+        env::current_dir()
+            .map(|dir| dir.join(output))
+            .unwrap_or_else(|_| output.to_path_buf())
+    };
+
+    let import_lib = if cfg!(windows) {
+        Some(output_abs.with_extension("lib"))
+    } else {
+        None
+    };
+
+    let attempt = run_clang_shared(
+        &clang,
+        &output_abs,
+        &ll_path,
+        &runtime_path,
+        &exports_path,
+        &info_path,
+        options.debug,
+        &options.link_args,
+        import_lib.as_deref(),
+        false,
+    );
+    let attempt = match attempt {
+        Ok(()) => Ok(()),
+        Err(first) => run_clang_shared(
+            &clang,
+            &output_abs,
+            &ll_path,
+            &runtime_path,
+            &exports_path,
+            &info_path,
+            options.debug,
+            &options.link_args,
+            import_lib.as_deref(),
+            true,
+        )
+        .map_err(|second| BuildError::Message(format!("{first}\n{second}"))),
+    };
+
+    if attempt.is_ok() {
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+    attempt.map(|_| output_abs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_clang_shared(
+    clang: &Path,
+    output: &Path,
+    ll_path: &Path,
+    runtime_path: &Path,
+    exports_path: &Path,
+    info_path: &Path,
+    debug: bool,
+    link_args: &[String],
+    import_lib: Option<&Path>,
+    gnu_implib: bool,
+) -> Result<(), String> {
+    let mut command = Command::new(clang);
+    if debug {
+        command.arg("-O0").arg("-g").arg("-gdwarf-4");
+    } else {
+        command.arg("-O2");
+    }
+    command.arg("-Wno-override-module");
+    if cfg!(target_os = "windows") {
+        command.arg("-shared");
+        if let Some(import_lib) = import_lib {
+            if gnu_implib {
+                command.arg(format!("-Wl,--out-implib,{}", import_lib.display()));
+            } else {
+                command.arg(format!("-Wl,/implib:{}", import_lib.display()));
+            }
+        }
+    } else if cfg!(target_os = "macos") {
+        command.arg("-dynamiclib").arg("-fPIC");
+    } else {
+        command.arg("-shared").arg("-fPIC");
+    }
+    if !cfg!(target_os = "windows") {
+        command.arg("-fvisibility=hidden");
+    }
+    command.arg("-DTESS_CDYLIB");
+    command.arg("-o").arg(output);
+    command.arg(ll_path);
+    command.arg(exports_path);
+    command.arg(info_path);
+    command.arg(runtime_path);
+    for arg in link_args {
+        command.arg(arg);
+    }
+    let result = command
+        .output()
+        .map_err(|err| format!("failed to run {}: {err}", clang.display()))?;
+    if result.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "clang failed ({}):\n{}{}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    ))
 }
 
 /// Like [`build_executable_typed`], with M4 code generation options.
@@ -790,7 +976,16 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             self.init_debug_info();
         }
         self.define_program_functions()?;
-        if self.test_mode {
+        if self.options.cdylib {
+            // M11: shared libraries export only the generated C wrappers.
+            // Internal Tess functions stay in the module but are not visible
+            // to loaders on ELF/macOS.
+            for function in self.functions.values() {
+                function
+                    .as_global_value()
+                    .set_visibility(GlobalVisibility::Hidden);
+            }
+        } else if self.test_mode {
             self.emit_test_runner()?;
         } else {
             self.emit_main_wrapper()?;
@@ -3091,7 +3286,11 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     return Ok(CValue::float(ty, negated));
                 }
                 let Ty::Int(ty) = value.ty else {
-                    return error_at("E4008", "unary `-` requires a numeric operand", operand.span);
+                    return error_at(
+                        "E4008",
+                        "unary `-` requires a numeric operand",
+                        operand.span,
+                    );
                 };
                 let zero = self.int_type(ty).const_zero();
                 self.checked_int_op(CValue::int(ty, zero), value, ty, CheckedOp::Sub, span)
@@ -3647,11 +3846,17 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     FloatTy::F64 => self.context.f64_type(),
                 };
                 let casted = if from.is_signed() {
-                    self.builder
-                        .build_signed_int_to_float(value.int_value(), destination_ty, "cast")
+                    self.builder.build_signed_int_to_float(
+                        value.int_value(),
+                        destination_ty,
+                        "cast",
+                    )
                 } else {
-                    self.builder
-                        .build_unsigned_int_to_float(value.int_value(), destination_ty, "cast")
+                    self.builder.build_unsigned_int_to_float(
+                        value.int_value(),
+                        destination_ty,
+                        "cast",
+                    )
                 }
                 .expect("int to float");
                 Ok(CValue::float(to, casted))
@@ -3684,19 +3889,22 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     self.check_float_to_int(value.float_value(), from, to, span)?;
                 }
                 let casted = if to.is_signed() {
-                    self.builder
-                        .build_float_to_signed_int(value.float_value(), destination_ty, "cast")
+                    self.builder.build_float_to_signed_int(
+                        value.float_value(),
+                        destination_ty,
+                        "cast",
+                    )
                 } else {
-                    self.builder
-                        .build_float_to_unsigned_int(value.float_value(), destination_ty, "cast")
+                    self.builder.build_float_to_unsigned_int(
+                        value.float_value(),
+                        destination_ty,
+                        "cast",
+                    )
                 }
                 .expect("float to int");
                 Ok(CValue::int(to, casted))
             }
-            (from, to) => unsupported(
-                &format!("casts from `{from}` to `{to}`"),
-                span,
-            ),
+            (from, to) => unsupported(&format!("casts from `{from}` to `{to}`"), span),
         }
     }
 
@@ -3732,12 +3940,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
     }
 
     /// `Int as Char` must stay within the Unicode scalar range.
-    fn check_int_to_char(
-        &mut self,
-        value: IntValue<'ctx>,
-        from: IntTy,
-        span: Span,
-    ) -> GResult<()> {
+    fn check_int_to_char(&mut self, value: IntValue<'ctx>, from: IntTy, span: Span) -> GResult<()> {
         let source_ty = self.int_type(from);
         let max = self.const_int_value(source_ty, 0x10FFFF);
         let above = self
@@ -3796,10 +3999,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         };
         let bits = self.int_type(to).get_bit_width();
         let (lo, hi) = if to.is_signed() {
-            (
-                -(2f64.powi(bits as i32 - 1)),
-                2f64.powi(bits as i32 - 1),
-            )
+            (-(2f64.powi(bits as i32 - 1)), 2f64.powi(bits as i32 - 1))
         } else {
             (0.0, 2f64.powi(bits as i32))
         };

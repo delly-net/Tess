@@ -126,6 +126,21 @@ compiler-tess/build/tess.exe dap path/to/main.tess -- arg1 arg2
 
 运行时 `runtime.c` 按以下顺序定位：`TESS_RUNTIME_C` 环境变量 → 相对当前目录的 `compiler/src/runtime.c` 与 `src/runtime.c` → 若都找不到，则把编译器内嵌的 `compiler/src/runtime.c` 副本自动写到 `TEMP`（或 `TMP`）下的 `tess_runtime.c` 并链接；因此 `tess.exe` 可单文件分发。内嵌副本由 `build.sh` 调用 `gen_runtime_src.py` 生成到 `src/85_runtime_src.tess`，`runtime.c` 变更后重跑 `build.sh` 即可同步。clang 默认从 `TESS_CLANG` 或 `C:\Program Files\LLVM\bin\clang.exe` 定位。
 
+## v0.3 M10–M11：动态库
+
+`87_abi.tess` 实现与参考端一致的严格 TOML 子集解析、FFI 校验、确定性头文件/`.tessabi.json` 生成与 FNV-1a 哈希；`87_abi_cmd.tess` 提供 `check --lib`、`build --lib`、`abi verify|diff`。
+
+```bash
+compiler-tess/build/tess.exe check  --lib --manifest path/to/tess.toml
+compiler-tess/build/tess.exe build  --lib --manifest path/to/tess.toml -o dist
+compiler-tess/build/tess.exe abi verify dist/math/math.tessabi.json
+compiler-tess/build/tess.exe abi diff old.json new.json
+```
+
+- `build --lib` 以 `lib_mode` 生成隐藏可见性的内部符号、不生成 `main`，并链接生成的 C 包装（`exports.c`）、`abi_info.c` 与内嵌 `runtime.c`（`-DTESS_CDYLIB`）。
+- 同一 `math` 夹具生成的头文件与清单与 Rust 参考端**逐字节一致**；`verify.sh` 对 E9001–E9006 比较两端错误码集合并运行 C 消费夹具。
+- M12 的插件加载仍为规划项。
+
 ## 一致性验收
 
 - `compiler/tests/m5.rs`：对 `compiler/tests/fixtures/**/*.tess` 全部**语法**语料，比较参考实现 `check_source` 与 `tess --syntax-only` 的 `(code, start.line, start.column, end.line, end.column)`；要求自举源码在纯语法管线零诊断。

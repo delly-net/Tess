@@ -46,6 +46,7 @@ struct CgOptions {
     var json_errors: Bool,
     var source_file: String,
     var test_mode: Bool,
+    var lib_mode: Bool,
 }
 
 fn cg_options_default() -> CgOptions {
@@ -54,6 +55,7 @@ fn cg_options_default() -> CgOptions {
         json_errors: false,
         source_file: "",
         test_mode: false,
+        lib_mode: false,
     };
 }
 
@@ -86,6 +88,7 @@ struct Cg {
     var diagnostics: [Diagnostic],
     var failed: Bool,
     var test_mode: Bool,
+    var lib_mode: Bool,
     var debug: Bool,
     var json_errors: Bool,
     var source_file: String,
@@ -708,6 +711,7 @@ fn cg_new(program: Program, sema: SemaOutput, options: CgOptions) -> Cg {
         diagnostics: diagnostics,
         failed: false,
         test_mode: options.test_mode,
+        lib_mode: options.lib_mode,
         debug: options.debug,
         json_errors: options.json_errors,
         source_file: options.source_file,
@@ -2137,7 +2141,8 @@ fn cg_compile_body(
     sig = sig + ")";
 
     let dbg_suffix = self.cg_begin_debug(decl.name.name, key, decl.span);
-    var header = "define " + sig + dbg_suffix + " {\nentry:\n";
+    let visibility = cg_pick_str(self.lib_mode, "hidden ", "");
+    var header = "define " + visibility + sig + dbg_suffix + " {\nentry:\n";
     self.cg_begin_frame(decl.name.name, decl.span.line);
 
     i = 0;
@@ -2862,7 +2867,10 @@ fn cg_generate(self: &var Self) -> String {
         }
         i = i + 1;
     }
-    if (self.test_mode) {
+    if (self.lib_mode) {
+        // M11: cdylib has no `main`; the exported entry points are generated
+        // as C wrappers by 87_abi.tess.
+    } else if (self.test_mode) {
         i = 0;
         while (i < self.tests.len()) {
             self.cg_compile_test(self.tests[i], i);

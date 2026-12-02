@@ -1,0 +1,18 @@
+[package]
+name = "math"
+version = "0.3.0"
+
+[lib]
+kind = "cdylib"
+root = "src/math.tess"
+abi = "c"
+abi-version = 1
+
+[lib.exports]
+add = { symbol = "tess_math_add" }
+greet = { symbol = "tess_math_greet" }
+always_ok = { symbol = "tess_math_always_ok" }
+always_err = { symbol = "tess_math_always_err" }
+noop = { symbol = "tess_math_noop" }
+version = { symbol = "tess_math_version" }
+boom = { symbol = "tess_math_boom" }

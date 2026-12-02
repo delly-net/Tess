@@ -1,0 +1,1880 @@
+/// M10/M11 for the bootstrap compiler: `tess.toml` manifest parsing, FFI
+/// validation and deterministic generation of `tess_abi.h`, `<name>.h`,
+/// `<name>.tessabi.json`, plus the C wrappers used for cdylib builds.
+///
+/// This mirrors `compiler/src/abi.rs`. The generated header and manifest are
+/// byte-identical to the Rust reference compiler's output for the same input.
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+struct AbiTy {
+    var kind: String,
+    var name: String,
+    var mutable: Bool,
+    var inner_kind: String,
+    var inner_name: String,
+}
+
+struct AbiParam {
+    var name: String,
+    var ty: AbiTy,
+    var tess_type: String,
+    var abi: String,
+}
+
+struct AbiExportEntry {
+    var name: String,
+    var symbol: String,
+    var line: Int,
+    var col: Int,
+}
+
+struct AbiPlugin {
+    var alias: String,
+    var abi: String,
+    var path: String,
+    var mode: String,
+    var line: Int,
+}
+
+struct AbiManifest {
+    var package_name: String,
+    var package_version: String,
+    var has_lib: Bool,
+    var kind: String,
+    var root: String,
+    var abi: String,
+    var abi_version: Int,
+    var has_abi_version: Bool,
+    var exports: [AbiExportEntry],
+    var plugins: [AbiPlugin],
+}
+
+struct AbiExport {
+    var name: String,
+    var symbol: String,
+    var params: [AbiParam],
+    var ret: AbiTy,
+    var line: Int,
+    var col: Int,
+}
+
+struct AbiStructField {
+    var name: String,
+    var ty: String,
+    var abi: String,
+    var offset: Int,
+    var size: Int,
+    var align: Int,
+}
+
+struct AbiStruct {
+    var name: String,
+    var size: Int,
+    var align: Int,
+    var fields: [AbiStructField],
+}
+
+struct AbiStructInfo {
+    var name: String,
+    var fields: [AbiFieldDecl],
+}
+
+struct AbiFieldDecl {
+    var name: String,
+    var ty: TypeExpr,
+    var span: Span,
+}
+
+struct AbiAliasInfo {
+    var name: String,
+    var ty: TypeExpr,
+}
+
+struct AbiLayout {
+    var size: Int,
+    var align: Int,
+}
+
+struct AbiSliceInfo {
+    var size: Int,
+    var is_string: Int,
+}
+
+struct AbiTomlEntry {
+    var table: String,
+    var key: String,
+    var value: String,
+    var line: Int,
+    var col: Int,
+}
+
+struct AbiArtifacts {
+    var package: String,
+    var abi_version: Int,
+    var hash: String,
+    var abi_header: String,
+    var header: String,
+    var manifest_json: String,
+    var export_c: String,
+    var info_c: String,
+}
+
+struct AbiProject {
+    var manifest: AbiManifest,
+    var program: Program,
+    var sema: SemaOutput,
+    var exports: [AbiExport],
+    var structs: [AbiStruct],
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn abi_strip_cr(text: String) -> String {
+    let chars = text.chars();
+    var out = "";
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] != "\r") {
+            out = out + chars[i];
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn abi_error(code: String, message: String, line: Int, col: Int) -> Diagnostic {
+    return Diagnostic {
+        code: code,
+        message: message,
+        line: line,
+        col: col,
+        end_line: line,
+        end_col: col + 1,
+    };
+}
+
+fn abi_error_span(code: String, message: String, span: Span) -> Diagnostic {
+    return Diagnostic {
+        code: code,
+        message: message,
+        line: span.line,
+        col: span.col,
+        end_line: span.end_line,
+        end_col: span.end_col,
+    };
+}
+
+fn abi_unquote(text: String) -> String {
+    let chars = text.chars();
+    if (chars.len() < 2) {
+        return text;
+    }
+    var out = "";
+    var i = 1;
+    while (i < chars.len() - 1) {
+        if (chars[i] == "\\" && i + 1 < chars.len() - 1) {
+            let next = chars[i + 1];
+            if (next == "n") {
+                out = out + "\n";
+            } else if (next == "t") {
+                out = out + "\t";
+            } else if (next == "r") {
+                out = out + "\r";
+            } else if (next == "\"") {
+                out = out + "\"";
+            } else if (next == "\\") {
+                out = out + "\\";
+            } else {
+                out = out + next;
+            }
+            i = i + 2;
+        } else {
+            out = out + chars[i];
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn abi_is_integer(text: String) -> Bool {
+    let chars = text.chars();
+    if (chars.len() == 0) {
+        return false;
+    }
+    var i = 0;
+    if (chars[0] == "-") {
+        i = 1;
+    }
+    if (i >= chars.len()) {
+        return false;
+    }
+    while (i < chars.len()) {
+        if (!"0123456789".contains(chars[i])) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn abi_valid_key(key: String) -> Bool {
+    let chars = key.chars();
+    if (chars.len() == 0) {
+        return false;
+    }
+    var i = 0;
+    while (i < chars.len()) {
+        let c = chars[i];
+        if (!is_alnum_char(c) && c != "-") {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn abi_valid_package(name: String) -> Bool {
+    let chars = name.chars();
+    if (chars.len() == 0) {
+        return false;
+    }
+    if (!"abcdefghijklmnopqrstuvwxyz".contains(chars[0])) {
+        return false;
+    }
+    var i = 1;
+    while (i < chars.len()) {
+        let c = chars[i];
+        if (!"abcdefghijklmnopqrstuvwxyz0123456789_".contains(c)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn abi_valid_symbol(name: String) -> Bool {
+    let chars = name.chars();
+    if (chars.len() == 0) {
+        return false;
+    }
+    let first = chars[0];
+    if (!is_alpha_char(first)) {
+        return false;
+    }
+    var i = 1;
+    while (i < chars.len()) {
+        if (!is_alnum_char(chars[i])) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn abi_contains(items: [String], value: String) -> Bool {
+    var i = 0;
+    while (i < items.len()) {
+        if (items[i] == value) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn abi_contains_var(items: &var [String], value: String) -> Bool {
+    var i = 0;
+    while (i < items.len()) {
+        if (items[i] == value) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn abi_upper(text: String) -> String {
+    let chars = text.chars();
+    var out = "";
+    var i = 0;
+    while (i < chars.len()) {
+        out = out + chars[i].to_upper();
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Strict TOML subset parser
+// ---------------------------------------------------------------------------
+
+fn abi_strip_comment(line: String) -> String {
+    let chars = line.chars();
+    var in_string = false;
+    var i = 0;
+    while (i < chars.len()) {
+        let c = chars[i];
+        if (c == "\"") {
+            in_string = !in_string;
+        } else if (c == "#" && !in_string) {
+            return string::byte_slice(line, 0, i);
+        }
+        i = i + 1;
+    }
+    return line;
+}
+
+fn abi_find_entry(entries: [AbiTomlEntry], table: String, key: String) -> AbiTomlEntry? {
+    var i = 0;
+    while (i < entries.len()) {
+        if (entries[i].table == table && entries[i].key == key) {
+            return some(entries[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+fn abi_parse_manifest(text: String, diags: &var [Diagnostic]) -> AbiManifest {
+    let lines = abi_strip_cr(text).split("\n");
+    var entries: [AbiTomlEntry] = [];
+    var seen_tables: [String] = [];
+    var tables: [String] = [];
+    var table_lines: [Int] = [];
+    var current = "";
+    var i = 0;
+    while (i < lines.len()) {
+        let line_no = i + 1;
+        let raw = abi_strip_comment(lines[i]);
+        let line = raw.trim();
+        if (line == "") {
+            i = i + 1;
+            continue;
+        }
+        let chars = raw.chars();
+        if (line.starts_with("[[")) {
+            diags.push(abi_error("E9004", "array-of-tables (`[[...]]`) is not supported", line_no, 1));
+            i = i + 1;
+            continue;
+        }
+        if (line.starts_with("[")) {
+            // Table header.
+            var close = -1;
+            var k = 0;
+            while (k < chars.len()) {
+                if (chars[k] == "]") {
+                    close = k;
+                    break;
+                }
+                k = k + 1;
+            }
+            if (close < 0) {
+                diags.push(abi_error("E9004", "unterminated table header", line_no, 1));
+                i = i + 1;
+                continue;
+            }
+            let start = abi_first_nonspace(chars);
+            let name = string::byte_slice(raw, start + 1, close).trim();
+            if (name == "") {
+                diags.push(abi_error("E9004", "empty table name", line_no, start + 1));
+            } else if (abi_contains(seen_tables, name)) {
+                diags.push(abi_error("E9004", "duplicate table `[" + name + "]`", line_no, start + 1));
+            } else {
+                seen_tables.push(name);
+                tables.push(name);
+                table_lines.push(line_no);
+                current = name;
+            }
+            i = i + 1;
+            continue;
+        }
+
+        // key = value
+        var eq = -1;
+        var in_string = false;
+        var k = 0;
+        while (k < chars.len()) {
+            let c = chars[k];
+            if (c == "\"") {
+                in_string = !in_string;
+            } else if (c == "=" && !in_string) {
+                eq = k;
+                break;
+            }
+            k = k + 1;
+        }
+        if (eq < 0) {
+            diags.push(abi_error("E9004", "expected `key = value`", line_no, abi_first_nonspace(chars) + 1));
+            i = i + 1;
+            continue;
+        }
+        let key = string::byte_slice(raw, 0, eq).trim();
+        let vstart = abi_value_start(chars, eq);
+        if (vstart < 0) {
+            diags.push(abi_error("E9004", "missing value", line_no, eq + 2));
+            i = i + 1;
+            continue;
+        }
+        let value = string::byte_slice(raw, vstart, chars.len()).trim();
+        if (!abi_valid_key(key)) {
+            diags.push(abi_error("E9004", "invalid key `" + key + "`", line_no, 1));
+        } else if (value == "") {
+            diags.push(abi_error("E9004", "missing value", line_no, vstart + 1));
+        } else if (!abi_value_valid(value)) {
+            diags.push(abi_error("E9004", "unsupported value `" + value + "` (only strings, integers, booleans, arrays and inline tables)", line_no, vstart + 1));
+        } else {
+            var duplicate = false;
+            var e = 0;
+            while (e < entries.len()) {
+                if (entries[e].table == current && entries[e].key == key) {
+                    duplicate = true;
+                }
+                e = e + 1;
+            }
+            if (duplicate) {
+                diags.push(abi_error("E9004", "duplicate key `" + key + "` in `[" + current + "]`", line_no, 1));
+            } else {
+                entries.push(AbiTomlEntry {
+                    table: current,
+                    key: key,
+                    value: value,
+                    line: line_no,
+                    col: eq + 2,
+                });
+            }
+        }
+        i = i + 1;
+    }
+
+    // Unknown tables (except `dependencies`).
+    var t = 0;
+    while (t < tables.len()) {
+        let name = tables[t];
+        var known = name == "package" || name == "lib" || name == "lib.exports";
+        if (name.starts_with("plugins.")) {
+            known = true;
+        }
+        if (name == "dependencies") {
+            known = true;
+        }
+        if (!known) {
+            diags.push(abi_error("E9004", "unknown table `[" + name + "]`", table_lines[t], 1));
+        }
+        t = t + 1;
+    }
+
+    var package_name = "";
+    var package_version = "";
+    match (abi_find_entry(entries, "package", "name")) {
+        case some(e) => {
+            if (e.value.starts_with("\"")) {
+                package_name = abi_unquote(e.value);
+            }
+        }
+        case none => {}
+    }
+    match (abi_find_entry(entries, "package", "version")) {
+        case some(e) => {
+            if (e.value.starts_with("\"")) {
+                package_version = abi_unquote(e.value);
+            }
+        }
+        case none => {}
+    }
+
+    var has_lib = false;
+    var kind = "";
+    var root = "";
+    var abi_name = "";
+    var abi_version = 0;
+    var has_abi_version = false;
+    t = 0;
+    while (t < tables.len()) {
+        if (tables[t] == "lib") {
+            has_lib = true;
+        }
+        t = t + 1;
+    }
+    match (abi_find_entry(entries, "lib", "kind")) {
+        case some(e) => { kind = abi_unquote(e.value); }
+        case none => {}
+    }
+    match (abi_find_entry(entries, "lib", "root")) {
+        case some(e) => { root = abi_unquote(e.value); }
+        case none => {}
+    }
+    match (abi_find_entry(entries, "lib", "abi")) {
+        case some(e) => { abi_name = abi_unquote(e.value); }
+        case none => {}
+    }
+    match (abi_find_entry(entries, "lib", "abi-version")) {
+        case some(e) => {
+            has_abi_version = true;
+            match (e.value.parse_int()) {
+                case some(v) => { abi_version = v; }
+                case none => {}
+            }
+        }
+        case none => {}
+    }
+
+    var export_entries: [AbiExportEntry] = [];
+    t = 0;
+    while (t < entries.len()) {
+        if (entries[t].table == "lib.exports") {
+            export_entries.push(AbiExportEntry {
+                name: entries[t].key,
+                symbol: abi_inline_symbol(entries[t].value),
+                line: entries[t].line,
+                col: entries[t].col,
+            });
+        }
+        t = t + 1;
+    }
+
+    // Plugin sections.
+    var plugins: [AbiPlugin] = [];
+    t = 0;
+    while (t < tables.len()) {
+        let name = tables[t];
+        if (name.starts_with("plugins.")) {
+            let alias = string::byte_slice(name, 8, name.len()).trim();
+            plugins.push(AbiPlugin {
+                alias: alias,
+                abi: "",
+                path: "",
+                mode: "",
+                line: table_lines[t],
+            });
+        }
+        t = t + 1;
+    }
+    t = 0;
+    while (t < plugins.len()) {
+        let table_name = "plugins." + plugins[t].alias;
+        match (abi_find_entry(entries, table_name, "abi")) {
+            case some(e) => { plugins[t].abi = abi_unquote(e.value); }
+            case none => {}
+        }
+        match (abi_find_entry(entries, table_name, "path")) {
+            case some(e) => { plugins[t].path = abi_unquote(e.value); }
+            case none => {}
+        }
+        match (abi_find_entry(entries, table_name, "mode")) {
+            case some(e) => { plugins[t].mode = abi_unquote(e.value); }
+            case none => {}
+        }
+        t = t + 1;
+    }
+
+    // Plugin structural rules (M12 owns loading; v0.3 validates the contract).
+    var p = 0;
+    while (p < plugins.len()) {
+        if (plugins[p].mode != "" && plugins[p].mode != "lazy") {
+            diags.push(abi_error("E9005",
+                "plugin `" + plugins[p].alias + "` has unsupported mode `"
+                    + plugins[p].mode + "`; v0.3 only supports `lazy`",
+                plugins[p].line, 1));
+        }
+        if (plugins[p].abi == "") {
+            diags.push(abi_error("E9005",
+                "plugin `" + plugins[p].alias + "` is missing `abi` (a `.tessabi.json` path)",
+                plugins[p].line, 1));
+        } else if (!plugins[p].abi.ends_with(".tessabi.json")) {
+            diags.push(abi_error("E9005",
+                "plugin `" + plugins[p].alias + "` `abi` must point to a `.tessabi.json` file",
+                plugins[p].line, 1));
+        }
+        if (plugins[p].path != ""
+            && (plugins[p].path.starts_with("/") || plugins[p].path.starts_with("\\")
+                || plugins[p].path.contains(".."))) {
+            diags.push(abi_error("E9005",
+                "plugin `" + plugins[p].alias + "` path must be relative and must not escape its directory",
+                plugins[p].line, 1));
+        }
+        p = p + 1;
+    }
+
+    return AbiManifest {
+        package_name: package_name,
+        package_version: package_version,
+        has_lib: has_lib,
+        kind: kind,
+        root: root,
+        abi: abi_name,
+        abi_version: abi_version,
+        has_abi_version: has_abi_version,
+        exports: export_entries,
+        plugins: plugins,
+    };
+}
+
+fn abi_first_nonspace(chars: [String]) -> Int {
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] != " " && chars[i] != "\t") {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn abi_value_start(chars: [String], eq: Int) -> Int {
+    var i = eq + 1;
+    while (i < chars.len() && (chars[i] == " " || chars[i] == "\t")) {
+        i = i + 1;
+    }
+    if (i >= chars.len()) {
+        return -1;
+    }
+    return i;
+}
+
+fn abi_value_valid(value: String) -> Bool {
+    if (value.starts_with("\"")) {
+        return value.len() >= 2 && value.ends_with("\"");
+    }
+    if (value.starts_with("{")) {
+        return value.ends_with("}");
+    }
+    if (value.starts_with("[")) {
+        return value.ends_with("]");
+    }
+    if (value == "true" || value == "false") {
+        return true;
+    }
+    return abi_is_integer(value);
+}
+
+fn abi_inline_symbol(raw: String) -> String {
+    let chars = raw.chars();
+    var i = 0;
+    while (i + 6 <= chars.len()) {
+        if (chars[i] == "s" && chars[i + 1] == "y" && chars[i + 2] == "m"
+            && chars[i + 3] == "b" && chars[i + 4] == "o" && chars[i + 5] == "l") {
+            var j = i + 6;
+            while (j < chars.len() && chars[j] != "=") {
+                j = j + 1;
+            }
+            if (j >= chars.len()) {
+                return "";
+            }
+            var k = j + 1;
+            while (k < chars.len() && chars[k] != "\"") {
+                k = k + 1;
+            }
+            if (k >= chars.len()) {
+                return "";
+            }
+            var end = k + 1;
+            while (end < chars.len() && chars[end] != "\"") {
+                end = end + 1;
+            }
+            if (end >= chars.len()) {
+                return "";
+            }
+            return string::byte_slice(raw, k + 1, end);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// FFI type resolution
+// ---------------------------------------------------------------------------
+
+fn abi_ty(kind: String, name: String, mutable: Bool, inner_kind: String, inner_name: String) -> AbiTy {
+    return AbiTy {
+        kind: kind,
+        name: name,
+        mutable: mutable,
+        inner_kind: inner_kind,
+        inner_name: inner_name,
+    };
+}
+
+fn abi_ty_error() -> AbiTy {
+    return abi_ty("error", "", false, "", "");
+}
+
+fn abi_ty_failed() -> AbiTy {
+    return abi_ty("failed", "", false, "", "");
+}
+
+fn abi_ty_text(ty: AbiTy) -> String {
+    if (ty.kind == "unit") { return "Unit"; }
+    if (ty.kind == "error") { return "Error"; }
+    if (ty.kind == "bool") { return "Bool"; }
+    if (ty.kind == "char") { return "Char"; }
+    if (ty.kind == "int") { return ty.name; }
+    if (ty.kind == "float") { return ty.name; }
+    if (ty.kind == "strref") { return "&String"; }
+    if (ty.kind == "slice") { return "&[" + abi_ty_text(abi_ty(ty.inner_kind, ty.inner_name, false, "", "")) + "]"; }
+    if (ty.kind == "structref") {
+        if (ty.mutable) { return "&var " + ty.name; }
+        return "&" + ty.name;
+    }
+    if (ty.kind == "stro") { return "String"; }
+    if (ty.kind == "array") { return "[" + abi_ty_text(abi_ty(ty.inner_kind, ty.inner_name, false, "", "")) + "]"; }
+    if (ty.kind == "result") {
+        return "Result<" + abi_ty_text(abi_ty(ty.inner_kind, ty.inner_name, false, "", "")) + ", Error>";
+    }
+    return "Unit";
+}
+
+fn abi_int_c(name: String) -> String {
+    if (name == "Int8") { return "int8_t"; }
+    if (name == "Int16") { return "int16_t"; }
+    if (name == "Int32") { return "int32_t"; }
+    if (name == "Int64") { return "int64_t"; }
+    if (name == "UInt8") { return "uint8_t"; }
+    if (name == "UInt16") { return "uint16_t"; }
+    if (name == "UInt32") { return "uint32_t"; }
+    if (name == "UInt64") { return "uint64_t"; }
+    return "int64_t";
+}
+
+fn abi_ty_abi(ty: AbiTy) -> String {
+    if (ty.kind == "unit" || ty.kind == "error") { return "void"; }
+    if (ty.kind == "bool") { return "uint8_t"; }
+    if (ty.kind == "char") { return "uint32_t"; }
+    if (ty.kind == "int") { return abi_int_c(ty.name); }
+    if (ty.kind == "float") {
+        if (ty.name == "Float32") { return "float"; }
+        return "double";
+    }
+    if (ty.kind == "strref") { return "TessStrView"; }
+    if (ty.kind == "slice") { return "TessSliceView"; }
+    if (ty.kind == "structref") {
+        if (ty.mutable) { return ty.name + " *"; }
+        return "const " + ty.name + " *";
+    }
+    if (ty.kind == "stro") { return "TessString*"; }
+    if (ty.kind == "array") { return "TessArray*"; }
+    return "TessStatus";
+}
+
+fn abi_ty_internal(ty: AbiTy) -> String {
+    if (ty.kind == "unit" || ty.kind == "error") { return "void"; }
+    if (ty.kind == "bool") { return "_Bool"; }
+    if (ty.kind == "char") { return "uint32_t"; }
+    if (ty.kind == "int") { return abi_int_c(ty.name); }
+    if (ty.kind == "float") {
+        if (ty.name == "Float32") { return "float"; }
+        return "double";
+    }
+    if (ty.kind == "strref") { return "TessString*"; }
+    if (ty.kind == "stro") { return "TessString*"; }
+    if (ty.kind == "slice") { return "TessArray*"; }
+    if (ty.kind == "array") { return "TessArray*"; }
+    if (ty.kind == "structref") { return ty.name + "*"; }
+    return "void*";
+}
+
+fn abi_is_scalar(ty: AbiTy) -> Bool {
+    return ty.kind == "bool" || ty.kind == "char" || ty.kind == "int" || ty.kind == "float";
+}
+
+fn abi_int_name(name: String) -> Bool {
+    return name == "Int8" || name == "Int16" || name == "Int32" || name == "Int64"
+        || name == "UInt8" || name == "UInt16" || name == "UInt32" || name == "UInt64";
+}
+
+fn abi_check_param(ty: AbiTy) -> String {
+    if (ty.kind == "unit") { return "Unit cannot be a parameter"; }
+    if (ty.kind == "error") { return "`Error` is not allowed as a parameter"; }
+    if (abi_is_scalar(ty)) { return ""; }
+    if (ty.kind == "strref") { return ""; }
+    if (ty.kind == "slice") {
+        if (ty.inner_kind == "bool" || ty.inner_kind == "char"
+            || ty.inner_kind == "int" || ty.inner_kind == "float") {
+            return "";
+        }
+        return "slice elements must be scalars";
+    }
+    if (ty.kind == "structref") { return ""; }
+    if (ty.kind == "stro") { return "pass `&String` instead of `String` by value"; }
+    if (ty.kind == "array") { return "pass `&[T]` instead of `[T]` by value"; }
+    if (ty.kind == "result") { return "`Result` is not allowed as a parameter"; }
+    return "unsupported type";
+}
+
+fn abi_check_ret(ty: AbiTy) -> String {
+    if (ty.kind == "unit" || abi_is_scalar(ty) || ty.kind == "stro") {
+        return "";
+    }
+    if (ty.kind == "error") { return "`Error` must be wrapped in `Result<T, Error>`"; }
+    if (ty.kind == "array") {
+        if (ty.inner_kind == "bool" || ty.inner_kind == "char"
+            || ty.inner_kind == "int" || ty.inner_kind == "float") {
+            return "";
+        }
+        return "array elements must be scalars";
+    }
+    if (ty.kind == "result") {
+        let inner = abi_ty(ty.inner_kind, ty.inner_name, false, "", "");
+        if (inner.kind == "unit" || abi_is_scalar(inner) || inner.kind == "stro") {
+            return "";
+        }
+        if (inner.kind == "array") {
+            if (inner.inner_kind == "bool" || inner.inner_kind == "char"
+                || inner.inner_kind == "int" || inner.inner_kind == "float") {
+                return "";
+            }
+        }
+        return "`Result` payload is not FFI-safe";
+    }
+    if (ty.kind == "strref" || ty.kind == "slice") {
+        return "references cannot be returned; return `String` or `[T]` instead";
+    }
+    if (ty.kind == "structref") {
+        return "returning a struct pointer is not supported in v0.3";
+    }
+    return "unsupported return type";
+}
+
+fn abi_find_struct_infos(program: Program) -> [AbiStructInfo] {
+    var out: [AbiStructInfo] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DStruct(name, generics, fields) => {
+                var decls: [AbiFieldDecl] = [];
+                var j = 0;
+                while (j < fields.len()) {
+                    decls.push(AbiFieldDecl {
+                        name: fields[j].name.name,
+                        ty: fields[j].ty,
+                        span: fields[j].span,
+                    });
+                    j = j + 1;
+                }
+                out.push(AbiStructInfo { name: name.name, fields: decls });
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn abi_find_aliases(program: Program) -> [AbiAliasInfo] {
+    var out: [AbiAliasInfo] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DAlias(name, ty) => {
+                out.push(AbiAliasInfo { name: name.name, ty: ty });
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn abi_has_struct(structs: [AbiStructInfo], name: String) -> Bool {
+    var i = 0;
+    while (i < structs.len()) {
+        if (structs[i].name == name) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn abi_find_alias(aliases: [AbiAliasInfo], name: String) -> TypeExpr? {
+    var i = 0;
+    while (i < aliases.len()) {
+        if (aliases[i].name == name) {
+            return some(aliases[i].ty);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+fn abi_resolve_ty(
+    expr: TypeExpr,
+    structs: [AbiStructInfo],
+    aliases: [AbiAliasInfo],
+    used: &var [String],
+    diags: &var [Diagnostic],
+) -> AbiTy {
+    match (expr.kind) {
+        case TUnit => {
+            return abi_ty("unit", "", false, "", "");
+        }
+        case TOption(_) => {
+            diags.push(abi_error_span("E9002", "`Option` is not supported in export signatures", expr.span));
+            return abi_ty_failed();
+        }
+        case TRef(mutable, inner) => {
+            let inner_ty = abi_resolve_ty(inner, structs, aliases, used, diags);
+            if (inner_ty.kind == "stro") {
+                return abi_ty("strref", "", false, "", "");
+            }
+            if (inner_ty.kind == "array") {
+                return abi_ty("slice", "", false, inner_ty.inner_kind, inner_ty.inner_name);
+            }
+            if (inner_ty.kind == "structref") {
+                return abi_ty("structref", inner_ty.name, mutable, "", "");
+            }
+            diags.push(abi_error_span("E9002",
+                "references are only supported for `String`, arrays and structs; found `&"
+                    + abi_ty_text(inner_ty) + "`", expr.span));
+            return abi_ty_failed();
+        }
+        case TArray(inner) => {
+            let inner_ty = abi_resolve_ty(inner, structs, aliases, used, diags);
+            return abi_ty("array", "", false, inner_ty.kind, inner_ty.name);
+        }
+        case TArrayN(_, _) => {
+            diags.push(abi_error_span("E9002", "fixed-size arrays are not supported in export signatures", expr.span));
+            return abi_ty_failed();
+        }
+        case TFn(_, _) => {
+            diags.push(abi_error_span("E9002", "function values are not supported in export signatures", expr.span));
+            return abi_ty_failed();
+        }
+        case TPath(path, args) => {
+            var name = "";
+            if (path.segments.len() > 0) {
+                name = path.segments[path.segments.len() - 1].name;
+            }
+            if (args.len() == 0) {
+                match (abi_find_alias(aliases, name)) {
+                    case some(alias) => {
+                        return abi_resolve_ty(alias, structs, aliases, used, diags);
+                    }
+                    case none => {}
+                }
+                if (name == "Unit") { return abi_ty("unit", "", false, "", ""); }
+                if (name == "Bool") { return abi_ty("bool", "", false, "", ""); }
+                if (name == "Char") { return abi_ty("char", "", false, "", ""); }
+                if (name == "String") { return abi_ty("stro", "", false, "", ""); }
+                if (name == "Int" || name == "Int64") { return abi_ty("int", "Int64", false, "", ""); }
+                if (abi_int_name(name)) { return abi_ty("int", name, false, "", ""); }
+                if (name == "Float32") { return abi_ty("float", "Float32", false, "", ""); }
+                if (name == "Float64") { return abi_ty("float", "Float64", false, "", ""); }
+                if (name == "Error") { return abi_ty("error", "", false, "", ""); }
+                if (abi_has_struct(structs, name)) {
+                    if (!abi_contains_var(used, name)) {
+                        used.push(name);
+                    }
+                    return abi_ty("structref", name, false, "", "");
+                }
+                diags.push(abi_error_span("E9002", "FFI-unsafe type `" + name + "` in export signature", expr.span));
+                return abi_ty_failed();
+            }
+            if (name == "Result" && args.len() == 2) {
+                let ok_ty = abi_resolve_ty(args[0], structs, aliases, used, diags);
+                let err_ty = abi_resolve_ty(args[1], structs, aliases, used, diags);
+                if (err_ty.kind != "error") {
+                    diags.push(abi_error_span("E9002", "`Result` error type must be the built-in `Error`", expr.span));
+                    return abi_ty_failed();
+                }
+                return abi_ty("result", "", false, ok_ty.kind, ok_ty.name);
+            }
+            if (name == "Option") {
+                diags.push(abi_error_span("E9002", "`Option` is not supported in export signatures", expr.span));
+                return abi_ty_failed();
+            }
+            diags.push(abi_error_span("E9002",
+                "generic or compound type `" + name + "` is not supported in export signatures", expr.span));
+            return abi_ty_failed();
+        }
+        case TError => {
+            return abi_ty_failed();
+        }
+    }
+}
+
+fn abi_find_fn(program: Program, name: String) -> FnDecl? {
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DFn(decl) => {
+                if (decl.name.name == name) {
+                    return some(decl);
+                }
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+fn abi_build_exports(
+    manifest: AbiManifest,
+    program: Program,
+    diags: &var [Diagnostic],
+    manifest_diags: &var [Diagnostic],
+) -> [AbiExport] {
+    let structs = abi_find_struct_infos(program);
+    let aliases = abi_find_aliases(program);
+    var used: [String] = [];
+    var exports: [AbiExport] = [];
+    var symbols: [String] = [];
+    var i = 0;
+    while (i < manifest.exports.len()) {
+        let entry = manifest.exports[i];
+        match (abi_find_fn(program, entry.name)) {
+            case some(decl) => {
+                if (!decl.is_pub) {
+                    diags.push(abi_error_span("E9001",
+                        "export target `" + entry.name + "` must be `pub`", decl.name.span));
+                    i = i + 1;
+                    continue;
+                }
+                if (decl.generics.len() > 0 || decl.where_preds.len() > 0) {
+                    diags.push(abi_error_span("E9001",
+                        "export target `" + entry.name + "` must not be generic", decl.name.span));
+                    i = i + 1;
+                    continue;
+                }
+                var params: [AbiParam] = [];
+                var p = 0;
+                while (p < decl.params.len()) {
+                    match (decl.params[p].ty) {
+                        case some(ty_expr) => {
+                            let resolved = abi_resolve_ty(ty_expr, structs, aliases, &var used, diags);
+                            if (resolved.kind == "failed") {
+                                p = p + 1;
+                                continue;
+                            }
+                            let problem = abi_check_param(resolved);
+                            if (problem != "") {
+                                diags.push(abi_error_span("E9002",
+                                    "FFI-unsafe type `" + abi_ty_text(resolved)
+                                        + "` in exported function `" + entry.name + "`: " + problem,
+                                    ty_expr.span));
+                            } else {
+                                params.push(AbiParam {
+                                    name: decl.params[p].name.name,
+                                    ty: resolved,
+                                    tess_type: abi_ty_text(resolved),
+                                    abi: abi_ty_abi(resolved),
+                                });
+                            }
+                        }
+                        case none => {
+                            diags.push(abi_error_span("E9002",
+                                "exported parameters must have an explicit type", decl.params[p].span));
+                        }
+                    }
+                    p = p + 1;
+                }
+                let ret = abi_resolve_ty(decl.ret, structs, aliases, &var used, diags);
+                var ret_problem = abi_check_ret(ret);
+                if (ret.kind == "failed") {
+                    ret_problem = "";
+                }
+                if (ret_problem != "") {
+                    diags.push(abi_error_span("E9002",
+                        "FFI-unsafe return type `" + abi_ty_text(ret)
+                            + "` in exported function `" + entry.name + "`: " + ret_problem,
+                        decl.ret.span));
+                }
+                var symbol = entry.symbol;
+                if (symbol == "") {
+                    symbol = "tess_" + manifest.package_name + "_" + entry.name;
+                }
+                if (!abi_valid_symbol(symbol)) {
+                    manifest_diags.push(abi_error("E9003",
+                        "invalid export symbol `" + symbol + "` (expected `[A-Za-z_][A-Za-z0-9_]*`)",
+                        entry.line, entry.col));
+                } else if (symbol.starts_with("tess_abi_")) {
+                    manifest_diags.push(abi_error("E9003",
+                        "export symbol `" + symbol + "` uses the reserved `tess_abi_` prefix",
+                        entry.line, entry.col));
+                } else if (abi_contains(symbols, symbol)) {
+                    manifest_diags.push(abi_error("E9003",
+                        "duplicate export symbol `" + symbol + "`", entry.line, entry.col));
+                } else {
+                    symbols.push(symbol);
+                }
+                exports.push(AbiExport {
+                    name: entry.name,
+                    symbol: symbol,
+                    params: params,
+                    ret: ret,
+                    line: entry.line,
+                    col: entry.col,
+                });
+            }
+            case none => {
+                diags.push(abi_error("E9001",
+                    "export target `" + entry.name + "` is not a free function in the root module",
+                    entry.line, entry.col));
+            }
+        }
+        i = i + 1;
+    }
+    return abi_sort_exports(exports);
+}
+
+fn abi_sort_exports(items: [AbiExport]) -> [AbiExport] {
+    var out = items;
+    var i = 1;
+    while (i < out.len()) {
+        let current = out[i];
+        var j = i - 1;
+        while (j >= 0 && current.name < out[j].name) {
+            out.set(j + 1, out[j]);
+            j = j - 1;
+        }
+        out.set(j + 1, current);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Struct layout
+// ---------------------------------------------------------------------------
+
+fn abi_layout_structs(program: Program, used: [String], diags: &var [Diagnostic]) -> [AbiStruct] {
+    let infos = abi_find_struct_infos(program);
+    let aliases = abi_find_aliases(program);
+    var out: [AbiStruct] = [];
+    var i = 0;
+    while (i < used.len()) {
+        var info_index = -1;
+        var j = 0;
+        while (j < infos.len()) {
+            if (infos[j].name == used[i]) {
+                info_index = j;
+            }
+            j = j + 1;
+        }
+        if (info_index >= 0) {
+            let info = infos[info_index];
+            var fields: [AbiStructField] = [];
+            var offset = 0;
+            var max_align = 1;
+            var bad = false;
+            var f = 0;
+            while (f < info.fields.len()) {
+                var inner_used: [String] = [];
+                let ty = abi_resolve_ty(info.fields[f].ty, infos, aliases, &var inner_used, diags);
+                if (!abi_is_scalar(ty)) {
+                    diags.push(abi_error_span("E9002",
+                        "FFI-unsafe field `" + info.fields[f].name + "` in struct `"
+                            + info.name + "`: only scalar fields are allowed",
+                        info.fields[f].span));
+                    bad = true;
+                } else {
+                    let layout = abi_scalar_layout(ty);
+                    offset = abi_align_up(offset, layout.align);
+                    fields.push(AbiStructField {
+                        name: info.fields[f].name,
+                        ty: abi_ty_text(ty),
+                        abi: abi_ty_abi(ty),
+                        offset: offset,
+                        size: layout.size,
+                        align: layout.align,
+                    });
+                    offset = offset + layout.size;
+                    if (layout.align > max_align) {
+                        max_align = layout.align;
+                    }
+                }
+                f = f + 1;
+            }
+            if (fields.len() == 0) {
+                diags.push(abi_error_span("E9002",
+                    "empty struct `" + info.name + "` cannot cross the FFI boundary",
+                    span_new(1, 1, 1, 1)));
+            } else if (!bad) {
+                var size = abi_align_up(offset, max_align);
+                out.push(AbiStruct {
+                    name: info.name,
+                    size: size,
+                    align: max_align,
+                    fields: fields,
+                });
+            }
+        }
+        i = i + 1;
+    }
+    return abi_sort_structs(out);
+}
+
+fn abi_sort_structs(items: [AbiStruct]) -> [AbiStruct] {
+    var out = items;
+    var i = 1;
+    while (i < out.len()) {
+        let current = out[i];
+        var j = i - 1;
+        while (j >= 0 && current.name < out[j].name) {
+            out.set(j + 1, out[j]);
+            j = j - 1;
+        }
+        out.set(j + 1, current);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn abi_scalar_layout(ty: AbiTy) -> AbiLayout {
+    if (ty.kind == "bool") { return AbiLayout { size: 1, align: 1 }; }
+    if (ty.kind == "char") { return AbiLayout { size: 4, align: 4 }; }
+    if (ty.kind == "int") {
+        if (ty.name == "Int8" || ty.name == "UInt8") { return AbiLayout { size: 1, align: 1 }; }
+        if (ty.name == "Int16" || ty.name == "UInt16") { return AbiLayout { size: 2, align: 2 }; }
+        if (ty.name == "Int32" || ty.name == "UInt32") { return AbiLayout { size: 4, align: 4 }; }
+        return AbiLayout { size: 8, align: 8 };
+    }
+    if (ty.kind == "float") {
+        if (ty.name == "Float32") { return AbiLayout { size: 4, align: 4 }; }
+        return AbiLayout { size: 8, align: 8 };
+    }
+    return AbiLayout { size: 8, align: 8 };
+}
+
+fn abi_align_up(offset: Int, align: Int) -> Int {
+    if (align <= 1) {
+        return offset;
+    }
+    return (offset + align - 1) / align * align;
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic hash (FNV-1a 64) and hex
+// ---------------------------------------------------------------------------
+
+fn abi_ascii_code(c: String) -> Int {
+    if (c == "\n") { return 10; }
+    if (c == "\t") { return 9; }
+    let printable = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    let chars = printable.chars();
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] == c) {
+            return 32 + i;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn abi_wrapping_mul(a: Int, b: Int) -> Int {
+    var al: [Int] = [];
+    var bl: [Int] = [];
+    var x = a;
+    var y = b;
+    var i = 0;
+    while (i < 4) {
+        al.push(x & 0xFFFF);
+        bl.push(y & 0xFFFF);
+        x = x >> 16;
+        y = y >> 16;
+        i = i + 1;
+    }
+    var res: [Int] = [];
+    i = 0;
+    while (i < 8) {
+        res.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 4) {
+        var carry = 0;
+        var j = 0;
+        while (j < 4) {
+            let cur = res[i + j] + al[i] * bl[j] + carry;
+            res.set(i + j, cur & 0xFFFF);
+            carry = cur >> 16;
+            j = j + 1;
+        }
+        var k = i + 4;
+        while (carry > 0 && k < 8) {
+            let cur = res[k] + carry;
+            res.set(k, cur & 0xFFFF);
+            carry = cur >> 16;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return res[0] | (res[1] << 16) | (res[2] << 32) | (res[3] << 48);
+}
+
+fn abi_fnv1a64(text: String) -> Int {
+    var hash = -3750763034362895579;
+    let chars = text.chars();
+    var i = 0;
+    while (i < chars.len()) {
+        let byte = abi_ascii_code(chars[i]);
+        hash = hash ^ byte;
+        hash = abi_wrapping_mul(hash, 1099511628211);
+        i = i + 1;
+    }
+    return hash;
+}
+
+fn abi_hex16(value: Int) -> String {
+    let digits = "0123456789abcdef";
+    var out = "";
+    var i = 3;
+    while (i >= 0) {
+        let shift = i * 4;
+        let nibble = (value >> shift) & 0xF;
+        out = out + string::byte_slice(digits, nibble, nibble + 1);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn abi_hash(text: String) -> String {
+    let value = abi_fnv1a64(text);
+    var limbs: [Int] = [];
+    var i = 0;
+    while (i < 4) {
+        limbs.push((value >> (i * 16)) & 0xFFFF);
+        i = i + 1;
+    }
+    // Full 64-bit hash is emitted most-significant limb first.
+    return "fnv1a64:" + abi_hex16(limbs[3]) + abi_hex16(limbs[2])
+        + abi_hex16(limbs[1]) + abi_hex16(limbs[0]);
+}
+
+// ---------------------------------------------------------------------------
+// Artifact generation
+// ---------------------------------------------------------------------------
+
+fn abi_preamble() -> String {
+    var out = "";
+    out = out + "#ifndef TESS_ABI_H\n";
+    out = out + "#define TESS_ABI_H\n\n";
+    out = out + "#include <stdint.h>\n";
+    out = out + "#include <stddef.h>\n\n";
+    out = out + "#define TESS_ABI_VERSION 1\n\n";
+    out = out + "typedef int32_t TessStatus;\n";
+    out = out + "enum {\n";
+    out = out + "    TESS_OK           = 0,\n";
+    out = out + "    TESS_ERR_PANIC    = 1,\n";
+    out = out + "    TESS_ERR_INVALID  = 2,\n";
+    out = out + "    TESS_ERR_TESS     = 3,\n";
+    out = out + "    TESS_ERR_INTERNAL = 4\n";
+    out = out + "};\n\n";
+    out = out + "typedef struct TessStrView {\n";
+    out = out + "    const uint8_t *data;\n";
+    out = out + "    int64_t len;\n";
+    out = out + "} TessStrView;\n\n";
+    out = out + "typedef struct TessSliceView {\n";
+    out = out + "    const void *data;\n";
+    out = out + "    int64_t len;\n";
+    out = out + "} TessSliceView;\n\n";
+    out = out + "typedef struct TessString TessString;\n";
+    out = out + "typedef struct TessArray  TessArray;\n\n";
+    out = out + "uint32_t    tess_abi_version(void);\n";
+    out = out + "TessStrView tess_abi_info(void);\n";
+    out = out + "TessStrView tess_abi_last_error(void);\n\n";
+    out = out + "TessStrView tess_abi_string_view(const TessString *s);\n";
+    out = out + "void        tess_abi_string_release(TessString *s);\n";
+    out = out + "TessSliceView tess_abi_array_view(const TessArray *a);\n";
+    out = out + "void        tess_abi_array_release(TessArray *a);\n\n";
+    out = out + "#endif\n";
+    return out;
+}
+
+fn abi_has_out(ty: AbiTy) -> Bool {
+    if (ty.kind == "unit") {
+        return false;
+    }
+    if (ty.kind == "result" && ty.inner_kind == "unit") {
+        return false;
+    }
+    return true;
+}
+
+fn abi_out_abi(ty: AbiTy) -> String {
+    if (ty.kind == "result") {
+        return abi_ty_abi(abi_ty(ty.inner_kind, ty.inner_name, false, "", ""));
+    }
+    return abi_ty_abi(ty);
+}
+
+fn abi_header(package: String, abi_version: Int, hash: String, exports: [AbiExport], structs: [AbiStruct]) -> String {
+    let upper = abi_upper(package);
+    var out = "";
+    out = out + "#ifndef TESS_" + upper + "_H\n";
+    out = out + "#define TESS_" + upper + "_H\n\n";
+    out = out + "#include \"../tess_abi.h\"\n\n";
+    out = out + "/* abi-version: " + abi_version.to_string() + "; hash: " + hash + " */\n";
+    var s = 0;
+    while (s < structs.len()) {
+        out = out + "typedef struct " + upper + "_" + abi_upper(structs[s].name) + " {\n";
+        var f = 0;
+        while (f < structs[s].fields.len()) {
+            out = out + "    " + structs[s].fields[f].abi + " " + structs[s].fields[f].name + ";\n";
+            f = f + 1;
+        }
+        out = out + "} " + structs[s].name + ";\n\n";
+        s = s + 1;
+    }
+    var i = 0;
+    while (i < exports.len()) {
+        var params: [String] = [];
+        var p = 0;
+        while (p < exports[i].params.len()) {
+            params.push(exports[i].params[p].abi + " " + exports[i].params[p].name);
+            p = p + 1;
+        }
+        if (abi_has_out(exports[i].ret)) {
+            params.push(abi_out_abi(exports[i].ret) + " *out_ret");
+        }
+        var joined = "";
+        p = 0;
+        while (p < params.len()) {
+            if (p > 0) {
+                joined = joined + ", ";
+            }
+            joined = joined + params[p];
+            p = p + 1;
+        }
+        out = out + "TessStatus " + exports[i].symbol + "(" + joined + ");\n";
+        i = i + 1;
+    }
+    out = out + "\n#endif\n";
+    return out;
+}
+
+fn abi_json_body(manifest: AbiManifest, exports: [AbiExport], structs: [AbiStruct]) -> String {
+    var out = "";
+    out = out + "{\n";
+    out = out + "  \"schema\": \"tess-abi/1\",\n";
+    out = out + "  \"abiVersion\": " + manifest.abi_version.to_string() + ",\n";
+    out = out + "  \"library\": {\n";
+    out = out + "    \"name\": " + abi_json_string(manifest.package_name) + ",\n";
+    var version = manifest.package_version;
+    if (version == "") {
+        version = "0.0.0";
+    }
+    out = out + "    \"version\": " + abi_json_string(version) + ",\n";
+    out = out + "    \"target\": \"x86_64-pc-windows-msvc\",\n";
+    out = out + "    \"kind\": \"cdylib\"\n";
+    out = out + "  },\n";
+    out = out + "  \"runtime\": {\n";
+    out = out + "    \"layout\": \"tess-rt/1\",\n";
+    out = out + "    \"isolation\": \"per-library\"\n";
+    out = out + "  },\n";
+    if (exports.len() == 0) {
+        out = out + "  \"exports\": [],\n";
+    } else {
+        out = out + "  \"exports\": [\n";
+        var i = 0;
+        while (i < exports.len()) {
+            out = out + abi_export_json(exports[i]);
+            if (i + 1 < exports.len()) {
+                out = out + ",\n";
+            } else {
+                out = out + "\n";
+            }
+            i = i + 1;
+        }
+        out = out + "  ],\n";
+    }
+    if (structs.len() == 0) {
+        out = out + "  \"structs\": []\n";
+    } else {
+        out = out + "  \"structs\": [\n";
+        var s = 0;
+        while (s < structs.len()) {
+            out = out + abi_struct_json(structs[s]);
+            if (s + 1 < structs.len()) {
+                out = out + ",\n";
+            } else {
+                out = out + "\n";
+            }
+            s = s + 1;
+        }
+        out = out + "  ]\n";
+    }
+    out = out + "}";
+    return out;
+}
+
+fn abi_json_string(text: String) -> String {
+    return "\"" + json_escape(text) + "\"";
+}
+
+fn abi_export_json(export: AbiExport) -> String {
+    var out = "    {\n";
+    out = out + "      \"symbol\": " + abi_json_string(export.symbol) + ",\n";
+    out = out + "      \"tessName\": " + abi_json_string(export.name) + ",\n";
+    if (export.params.len() == 0) {
+        out = out + "      \"params\": [],\n";
+    } else {
+        out = out + "      \"params\": [\n";
+        var p = 0;
+        while (p < export.params.len()) {
+            out = out + "        {\n";
+            out = out + "          \"name\": " + abi_json_string(export.params[p].name) + ",\n";
+            out = out + "          \"type\": " + abi_json_string(export.params[p].tess_type) + ",\n";
+            out = out + "          \"abi\": " + abi_json_string(export.params[p].abi) + "\n";
+            out = out + "        }";
+            if (p + 1 < export.params.len()) {
+                out = out + ",\n";
+            } else {
+                out = out + "\n";
+            }
+            p = p + 1;
+        }
+        out = out + "      ],\n";
+    }
+    out = out + "      \"ret\": {\n";
+    out = out + "        \"type\": " + abi_json_string(abi_ty_text(export.ret)) + ",\n";
+    out = out + "        \"abi\": " + abi_json_string(abi_ty_abi(export.ret)) + ",\n";
+    out = out + "        \"ownership\": " + abi_json_string(abi_ownership(export.ret));
+    let release = abi_release(export.ret);
+    if (release != "") {
+        out = out + ",\n        \"release\": " + abi_json_string(release);
+    }
+    out = out + "\n      },\n";
+    out = out + "      \"error\": \"tess-status/1\"\n";
+    out = out + "    }";
+    return out;
+}
+
+fn abi_ownership(ty: AbiTy) -> String {
+    if (ty.kind == "stro" || ty.kind == "array") {
+        return "library-owned";
+    }
+    if (ty.kind == "result") {
+        if (ty.inner_kind == "stro" || ty.inner_kind == "array") {
+            return "library-owned";
+        }
+    }
+    return "value";
+}
+
+fn abi_release(ty: AbiTy) -> String {
+    if (ty.kind == "stro") { return "tess_abi_string_release"; }
+    if (ty.kind == "array") { return "tess_abi_array_release"; }
+    if (ty.kind == "result") {
+        if (ty.inner_kind == "stro") { return "tess_abi_string_release"; }
+        if (ty.inner_kind == "array") { return "tess_abi_array_release"; }
+    }
+    return "";
+}
+
+fn abi_struct_json(item: AbiStruct) -> String {
+    var out = "    {\n";
+    out = out + "      \"name\": " + abi_json_string(item.name) + ",\n";
+    out = out + "      \"size\": " + item.size.to_string() + ",\n";
+    out = out + "      \"align\": " + item.align.to_string() + ",\n";
+    if (item.fields.len() == 0) {
+        out = out + "      \"fields\": []\n";
+    } else {
+        out = out + "      \"fields\": [\n";
+        var f = 0;
+        while (f < item.fields.len()) {
+            out = out + "        {\n";
+            out = out + "          \"name\": " + abi_json_string(item.fields[f].name) + ",\n";
+            out = out + "          \"type\": " + abi_json_string(item.fields[f].ty) + ",\n";
+            out = out + "          \"abi\": " + abi_json_string(item.fields[f].abi) + ",\n";
+            out = out + "          \"offset\": " + item.fields[f].offset.to_string() + ",\n";
+            out = out + "          \"size\": " + item.fields[f].size.to_string() + ",\n";
+            out = out + "          \"align\": " + item.fields[f].align.to_string() + "\n";
+            out = out + "        }";
+            if (f + 1 < item.fields.len()) {
+                out = out + ",\n";
+            } else {
+                out = out + "\n";
+            }
+            f = f + 1;
+        }
+        out = out + "      ]\n";
+    }
+    out = out + "    }";
+    return out;
+}
+
+fn abi_generate(manifest: AbiManifest, exports: [AbiExport], structs: [AbiStruct]) -> AbiArtifacts {
+    let body = abi_json_body(manifest, exports, structs);
+    // Rust hashes the canonical serialization including the closing newline
+    // and brace. `body` ends with `\n}` already (empty structs) or `\n}`.
+    let hash = abi_hash(body);
+    let json = abi_json_body_with_hash(manifest, exports, structs, hash);
+    return AbiArtifacts {
+        package: manifest.package_name,
+        abi_version: manifest.abi_version,
+        hash: hash,
+        abi_header: abi_preamble(),
+        header: abi_header(manifest.package_name, manifest.abi_version, hash, exports, structs),
+        manifest_json: json,
+        export_c: abi_export_c(manifest.package_name, exports),
+        info_c: abi_info_c(manifest.abi_version, json),
+    };
+}
+
+fn abi_json_body_with_hash(
+    manifest: AbiManifest,
+    exports: [AbiExport],
+    structs: [AbiStruct],
+    hash: String,
+) -> String {
+    let body = abi_json_body(manifest, exports, structs);
+    // Insert `hash` before the final `}`.
+    let chars = body.chars();
+    let inner = string::byte_slice(body, 0, chars.len() - 1).trim();
+    return inner + ",\n  \"hash\": " + abi_json_string(hash) + "\n}";
+}
+
+// ---------------------------------------------------------------------------
+// M11: generated C wrappers
+// ---------------------------------------------------------------------------
+
+fn abi_slice_elem(ty: AbiTy) -> AbiSliceInfo {
+    let inner = abi_ty(ty.inner_kind, ty.inner_name, false, "", "");
+    if (inner.kind == "bool") { return AbiSliceInfo { size: 1, is_string: 0 }; }
+    if (inner.kind == "char") { return AbiSliceInfo { size: 4, is_string: 0 }; }
+    if (inner.kind == "int" || inner.kind == "float") {
+        let layout = abi_scalar_layout(inner);
+        return AbiSliceInfo { size: layout.size, is_string: 0 };
+    }
+    return AbiSliceInfo { size: 8, is_string: 0 };
+}
+
+fn abi_payload_value(ty: AbiTy) -> String {
+    let inner = abi_ty("", "", false, "", "");
+    if (ty.kind == "unit") { return "0"; }
+    if (ty.kind == "bool") { return "(*(_Bool *)((char *)raw + 8))"; }
+    if (ty.kind == "char") { return "(*(uint32_t *)((char *)raw + 8))"; }
+    if (ty.kind == "int") {
+        return "(*((" + abi_int_c(ty.name) + " *)((char *)raw + 8)))";
+    }
+    if (ty.kind == "float") {
+        if (ty.name == "Float32") { return "(*(float *)((char *)raw + 8))"; }
+        return "(*(double *)((char *)raw + 8))";
+    }
+    if (ty.kind == "stro") { return "(*(TessString **)((char *)raw + 8))"; }
+    if (ty.kind == "array") { return "(*(TessArray **)((char *)raw + 8))"; }
+    return "0";
+}
+
+fn abi_export_c(package: String, exports: [AbiExport]) -> String {
+    var out = "";
+    out = out + "/* Generated by the Tess compiler (v0.3 M11); do not edit. */\n";
+    out = out + "#include <stdint.h>\n";
+    out = out + "#include <stddef.h>\n";
+    out = out + "#include <setjmp.h>\n\n";
+    out = out + "typedef int32_t TessStatus;\n";
+    out = out + "typedef struct TessString TessString;\n";
+    out = out + "typedef struct TessArray TessArray;\n";
+    out = out + "typedef struct TessStrView { const uint8_t *data; int64_t len; } TessStrView;\n";
+    out = out + "typedef struct TessSliceView { const void *data; int64_t len; } TessSliceView;\n";
+    out = out + "typedef struct TessError { int64_t code; TessString *message; } TessError;\n\n";
+    out = out + "#if defined(_WIN32)\n";
+    out = out + "#define TESS_EXPORT __declspec(dllexport)\n";
+    out = out + "#else\n";
+    out = out + "#define TESS_EXPORT __attribute__((visibility(\"default\")))\n";
+    out = out + "#endif\n\n";
+    out = out + "extern TessString *tess_str_new(const char *, int64_t);\n";
+    out = out + "extern void tess_str_release(TessString *);\n";
+    out = out + "extern TessArray *tess_array_from_view(const void *, int64_t, int64_t, int32_t);\n";
+    out = out + "extern void tess_array_release(TessArray *);\n";
+    out = out + "extern jmp_buf *tess_ffi_jmp_buffer(void);\n";
+    out = out + "extern void tess_ffi_guard_arm(void);\n";
+    out = out + "extern void tess_ffi_guard_disarm(void);\n";
+    out = out + "extern void tess_ffi_set_error(int32_t, const char *, int64_t);\n";
+    out = out + "extern void tess_ffi_set_error_from_handle(int32_t, TessString *);\n";
+    out = out + "extern void tess_ffi_set_invalid(const char *);\n\n";
+    var i = 0;
+    while (i < exports.len()) {
+        var p = 0;
+        while (p < exports[i].params.len()) {
+            if (exports[i].params[p].ty.kind == "structref") {
+                out = out + "typedef struct " + exports[i].params[p].ty.name + " "
+                    + exports[i].params[p].ty.name + ";\n";
+            }
+            p = p + 1;
+        }
+        i = i + 1;
+    }
+    out = out + "\n";
+    i = 0;
+    while (i < exports.len()) {
+        var params: [String] = [];
+        var p = 0;
+        while (p < exports[i].params.len()) {
+            params.push(abi_ty_internal(exports[i].params[p].ty));
+            p = p + 1;
+        }
+        var joined = "";
+        p = 0;
+        while (p < params.len()) {
+            if (p > 0) {
+                joined = joined + ", ";
+            }
+            joined = joined + params[p];
+            p = p + 1;
+        }
+        var ret = abi_ty_internal(exports[i].ret);
+        if (exports[i].ret.kind == "result") {
+            ret = "void *";
+        }
+        out = out + "extern " + ret + " tess_fn_" + exports[i].name + "(" + joined + ");\n";
+        i = i + 1;
+    }
+    out = out + "\n";
+    i = 0;
+    while (i < exports.len()) {
+        let export = exports[i];
+        var params: [String] = [];
+        var p = 0;
+        while (p < export.params.len()) {
+            params.push(export.params[p].abi + " " + export.params[p].name);
+            p = p + 1;
+        }
+        if (abi_has_out(export.ret)) {
+            params.push(abi_out_abi(export.ret) + " *out_ret");
+        }
+        var joined = "";
+        p = 0;
+        while (p < params.len()) {
+            if (p > 0) {
+                joined = joined + ", ";
+            }
+            joined = joined + params[p];
+            p = p + 1;
+        }
+        out = out + "TESS_EXPORT TessStatus " + export.symbol + "(" + joined + ") {\n";
+        out = out + "    if (setjmp(*tess_ffi_jmp_buffer()) != 0) {\n";
+        out = out + "        return 1;\n";
+        out = out + "    }\n";
+        var call_args: [String] = [];
+        var releases: [String] = [];
+        p = 0;
+        while (p < export.params.len()) {
+            let param = export.params[p];
+            if (param.ty.kind == "bool") {
+                out = out + "    if (" + param.name + " > 1) { tess_ffi_set_invalid(\"Bool parameter must be 0 or 1\"); return 2; }\n";
+                call_args.push("(" + param.name + " != 0)");
+            } else if (param.ty.kind == "char") {
+                out = out + "    if (" + param.name + " > 0x10FFFFu) { tess_ffi_set_invalid(\"Char parameter is not a Unicode scalar\"); return 2; }\n";
+                call_args.push(param.name);
+            } else if (param.ty.kind == "int" || param.ty.kind == "float") {
+                call_args.push(param.name);
+            } else if (param.ty.kind == "strref") {
+                out = out + "    if (" + param.name + ".len < 0) { tess_ffi_set_invalid(\"string view length must be non-negative\"); return 2; }\n";
+                let copy = param.name + "_copy";
+                out = out + "    TessString *" + copy + " = tess_str_new((const char *)" + param.name + ".data, " + param.name + ".len);\n";
+                releases.push("tess_str_release(" + copy + ");");
+                call_args.push(copy);
+            } else if (param.ty.kind == "slice") {
+                let slice_info = abi_slice_elem(param.ty);
+                out = out + "    if (" + param.name + ".len < 0) { tess_ffi_set_invalid(\"slice length must be non-negative\"); return 2; }\n";
+                let copy = param.name + "_copy";
+                out = out + "    TessArray *" + copy + " = tess_array_from_view(" + param.name + ".data, "
+                    + param.name + ".len, " + slice_info.size.to_string() + ", "
+                    + slice_info.is_string.to_string() + ");\n";
+                releases.push("tess_array_release(" + copy + ");");
+                call_args.push(copy);
+            } else if (param.ty.kind == "structref") {
+                call_args.push("(" + param.ty.name + " *)(void *)" + param.name);
+            } else {
+                call_args.push(param.name);
+            }
+            p = p + 1;
+        }
+        var args = "";
+        p = 0;
+        while (p < call_args.len()) {
+            if (p > 0) {
+                args = args + ", ";
+            }
+            args = args + call_args[p];
+            p = p + 1;
+        }
+        let call = "tess_fn_" + export.name + "(" + args + ")";
+        out = out + "    tess_ffi_guard_arm();\n";
+        if (export.ret.kind == "unit") {
+            out = out + "    " + call + ";\n";
+            out = out + "    tess_ffi_guard_disarm();\n";
+            p = 0;
+            while (p < releases.len()) {
+                out = out + "    " + releases[p] + "\n";
+                p = p + 1;
+            }
+            out = out + "    return 0;\n";
+        } else if (export.ret.kind == "result") {
+            out = out + "    void *raw = " + call + ";\n";
+            out = out + "    int64_t tag = *(int64_t *)raw;\n";
+            out = out + "    if (tag != 0) {\n";
+            out = out + "        TessError *error = (TessError *)(*(void **)((char *)raw + 8));\n";
+            out = out + "        if (error != 0) {\n";
+            out = out + "            tess_ffi_set_error_from_handle((int32_t)error->code, error->message);\n";
+            out = out + "        }\n";
+            out = out + "        tess_ffi_guard_disarm();\n";
+            p = 0;
+            while (p < releases.len()) {
+                out = out + "        " + releases[p] + "\n";
+                p = p + 1;
+            }
+            out = out + "        return 3;\n";
+            out = out + "    }\n";
+            if (abi_has_out(export.ret)) {
+                let ok_ty = abi_ty(export.ret.inner_kind, export.ret.inner_name, false, "", "");
+                out = out + "    *out_ret = " + abi_payload_value(ok_ty) + ";\n";
+            }
+            out = out + "    tess_ffi_guard_disarm();\n";
+            p = 0;
+            while (p < releases.len()) {
+                out = out + "    " + releases[p] + "\n";
+                p = p + 1;
+            }
+            out = out + "    return 0;\n";
+        } else {
+            if (abi_has_out(export.ret)) {
+                out = out + "    *out_ret = " + call + ";\n";
+            } else {
+                out = out + "    (void)" + call + ";\n";
+            }
+            out = out + "    tess_ffi_guard_disarm();\n";
+            p = 0;
+            while (p < releases.len()) {
+                out = out + "    " + releases[p] + "\n";
+                p = p + 1;
+            }
+            out = out + "    return 0;\n";
+        }
+        out = out + "}\n\n";
+        i = i + 1;
+    }
+    out = out + "/* library: " + package + "; exports: " + exports.len().to_string() + " */\n";
+    return out;
+}
+
+fn abi_info_c(abi_version: Int, manifest_json: String) -> String {
+    var out = "";
+    out = out + "/* Generated by the Tess compiler (v0.3 M10); do not edit. */\n";
+    out = out + "#include <stdint.h>\n";
+    out = out + "#include <stddef.h>\n\n";
+    out = out + "typedef struct TessStrView { const uint8_t *data; int64_t len; } TessStrView;\n\n";
+    out = out + "#if defined(_WIN32)\n";
+    out = out + "#define TESS_EXPORT __declspec(dllexport)\n";
+    out = out + "#else\n";
+    out = out + "#define TESS_EXPORT __attribute__((visibility(\"default\")))\n";
+    out = out + "#endif\n\n";
+    out = out + "static const char TESS_ABI_INFO_JSON[] = \"" + json_escape(manifest_json) + "\";\n\n";
+    out = out + "TESS_EXPORT uint32_t tess_abi_version(void) { return " + abi_version.to_string() + "u; }\n";
+    out = out + "TESS_EXPORT TessStrView tess_abi_info(void) {\n";
+    out = out + "    TessStrView view;\n";
+    out = out + "    view.data = (const uint8_t *)TESS_ABI_INFO_JSON;\n";
+    out = out + "    view.len = (int64_t)(sizeof(TESS_ABI_INFO_JSON) - 1);\n";
+    out = out + "    return view;\n";
+    out = out + "}\n";
+    return out;
+}

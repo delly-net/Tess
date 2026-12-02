@@ -1,0 +1,10 @@
+[package]
+name = "string_by_value"
+version = "0.3.0"
+[lib]
+kind = "cdylib"
+root = "src/lib.tess"
+abi = "c"
+abi-version = 1
+[lib.exports]
+greet = {}

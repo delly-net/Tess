@@ -1,0 +1,13 @@
+[package]
+name = "point"
+version = "0.3.0"
+
+[lib]
+kind = "cdylib"
+root = "src/lib.tess"
+abi = "c"
+abi-version = 1
+
+[lib.exports]
+sum = { symbol = "tess_point_sum" }
+sum_slice = { symbol = "tess_point_sum_slice" }

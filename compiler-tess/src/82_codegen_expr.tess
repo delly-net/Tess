@@ -1264,6 +1264,7 @@ fn cg_compile_lambda(self: &var Self, params: [Param], ret: TypeExpr, body: Bloc
             let no_map: [SubstEntry] = [];
             let decl = FnDecl {
                 name: Ident { name: "lambda", span: span },
+                is_pub: false,
                 generics: no_generics,
                 params: params,
                 ret: ret,

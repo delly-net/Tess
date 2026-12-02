@@ -137,10 +137,7 @@ fn bootstrap_test_emit_llvm_keeps_ir() {
     let Some(exe) = bootstrap() else { return };
     let ok = fixture("test/ok.tess");
     let emit = std::ffi::OsStr::new("--emit-llvm");
-    let (code, stdout, stderr) = run(
-        exe,
-        &[std::ffi::OsStr::new("test"), emit, ok.as_os_str()],
-    );
+    let (code, stdout, stderr) = run(exe, &[std::ffi::OsStr::new("test"), emit, ok.as_os_str()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stdout.contains("TAP version 13"), "{stdout}");
     assert!(stdout.contains("ok 1 - adds"), "{stdout}");
@@ -155,7 +152,11 @@ fn bootstrap_test_emit_llvm_keeps_ir() {
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .expect("stderr should report the emitted IR path");
-    assert!(ll_path.exists(), "emitted IR must be kept: {}", ll_path.display());
+    assert!(
+        ll_path.exists(),
+        "emitted IR must be kept: {}",
+        ll_path.display()
+    );
     let ir = fs::read_to_string(&ll_path).expect("read emitted test IR");
     assert!(ir.contains("define"), "unexpected IR: {ir}");
     let _ = fs::remove_file(&ll_path);
@@ -469,7 +470,11 @@ fn bootstrap_run_passes_debug_and_json_errors() {
 
 fn build_fixture(compiler: &Path, relative: &str, label: &str) -> PathBuf {
     let dir = temp_dir(label);
-    let target = dir.join(if cfg!(windows) { "std-io.exe" } else { "std-io" });
+    let target = dir.join(if cfg!(windows) {
+        "std-io.exe"
+    } else {
+        "std-io"
+    });
     let mut command = Command::new(compiler);
     command
         .arg("build")
@@ -507,11 +512,11 @@ fn run_with_stdin(exe: &Path, input: &str) -> (i32, String, String) {
         .expect("spawn std::io fixture");
     {
         let mut stdin = child.stdin.take().expect("child stdin");
-        stdin.write_all(input.as_bytes()).expect("write fixture stdin");
+        stdin
+            .write_all(input.as_bytes())
+            .expect("write fixture stdin");
     }
-    let output = child
-        .wait_with_output()
-        .expect("wait for std::io fixture");
+    let output = child.wait_with_output().expect("wait for std::io fixture");
     (
         output.status.code().unwrap_or(-1),
         normalize(&String::from_utf8_lossy(&output.stdout)),

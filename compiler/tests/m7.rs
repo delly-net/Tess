@@ -235,10 +235,7 @@ fn bootstrap_emits_arc_release_calls() {
         );
         let ll_path = target.with_extension("ll");
         let text = fs::read_to_string(&ll_path).expect("read emitted LLVM IR");
-        assert!(
-            text.contains(needle),
-            "{relative} IR is missing {needle}"
-        );
+        assert!(text.contains(needle), "{relative} IR is missing {needle}");
     }
 }
 
