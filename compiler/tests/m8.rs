@@ -332,6 +332,74 @@ fn bootstrap_debug_emits_dwarf_line_tables() {
     assert!(text.contains(".debug_line"), "{text}");
 }
 
+fn build_fixture(compiler: &Path, relative: &str, label: &str) -> PathBuf {
+    let dir = temp_dir(label);
+    let target = dir.join(if cfg!(windows) { "std-io.exe" } else { "std-io" });
+    let mut command = Command::new(compiler);
+    command
+        .arg("build")
+        .arg("-o")
+        .arg(&target)
+        .arg(fixture(relative))
+        .env(
+            "TESS_RUNTIME_C",
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("runtime.c"),
+        );
+    if let Some(clang) = tessc::codegen::find_clang() {
+        command.env("TESS_CLANG", clang);
+    }
+    let output = command
+        .output()
+        .expect("build std::io fixture with compiler");
+    assert!(
+        output.status.success(),
+        "building {relative} with {} failed:\n{}{}",
+        compiler.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    target
+}
+
+fn run_with_stdin(exe: &Path, input: &str) -> (i32, String, String) {
+    let mut child = Command::new(exe)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn std::io fixture");
+    {
+        let mut stdin = child.stdin.take().expect("child stdin");
+        stdin.write_all(input.as_bytes()).expect("write fixture stdin");
+    }
+    let output = child
+        .wait_with_output()
+        .expect("wait for std::io fixture");
+    (
+        output.status.code().unwrap_or(-1),
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        normalize(&String::from_utf8_lossy(&output.stderr)),
+    )
+}
+
+#[test]
+fn bootstrap_std_io_matches_reference() {
+    let Some(bootstrap) = bootstrap() else { return };
+    let reference_compiler = Path::new(env!("CARGO_BIN_EXE_tessc"));
+    let reference = build_fixture(reference_compiler, "run/m8/std_io.tess", "std-io-reference");
+    let compiled = build_fixture(bootstrap, "run/m8/std_io.tess", "std-io-bootstrap");
+
+    let input = "hello io\n";
+    let expected = run_with_stdin(&reference, input);
+    let actual = run_with_stdin(&compiled, input);
+    assert_eq!(actual, expected, "std::io output mismatch");
+    assert_eq!(expected.0, 0, "stderr: {}", expected.2);
+    assert_eq!(expected.1, "handles 0 1 2\nio-out:hello io\n");
+    assert_eq!(expected.2, "io-err:hello io\n");
+}
+
 #[test]
 fn bootstrap_dap_completes_initialize_handshake() {
     let Some(exe) = bootstrap() else { return };

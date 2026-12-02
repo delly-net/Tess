@@ -1820,6 +1820,33 @@ fn cg_std_call(self: &var Self, full: String, args: [Expr], span: Span) -> CgVal
         let ty = self.cg_ty_of_span(span);
         return self.cg_option_from_null(ty, pointer, Ty::TString);
     }
+    if (full == "std::io::stdin" || full == "std::io::stdout" || full == "std::io::stderr") {
+        let result_ty = self.cg_ty_of_span(span);
+        let handle = cg_pick_int(full == "std::io::stdout", 1,
+            cg_pick_int(full == "std::io::stderr", 2, 0));
+        let tmp = self.cg_reg("io.handle");
+        self.cg_emit(tmp + " = call i64 @tess_io_std_handle(i32 " + handle.to_string() + ")");
+        return self.cg_construct_variant(result_ty, 0, [cg_val(Ty::TInt("Int64"), tmp)]);
+    }
+    if (full == "std::io::read_line") {
+        return self.cg_io_read_line(span);
+    }
+    if (full == "std::io::write") {
+        let result_ty = self.cg_ty_of_span(span);
+        let stream = self.cg_coerce(self.cg_expr(args[0]), Ty::TInt("Int64"), args[0].span);
+        let text = self.cg_coerce(self.cg_expr(args[1]), Ty::TString, args[1].span);
+        let code = self.cg_reg("io.write");
+        self.cg_emit(code + " = call i32 @tess_io_write(i64 " + stream.repr
+            + ", ptr " + text.repr + ")");
+        return self.cg_finish_unit_result(result_ty, code, "io.write");
+    }
+    if (full == "std::io::flush") {
+        let result_ty = self.cg_ty_of_span(span);
+        let stream = self.cg_coerce(self.cg_expr(args[0]), Ty::TInt("Int64"), args[0].span);
+        let code = self.cg_reg("io.flush");
+        self.cg_emit(code + " = call i32 @tess_io_flush(i64 " + stream.repr + ")");
+        return self.cg_finish_unit_result(result_ty, code, "io.flush");
+    }
     if (full == "std::fs::read_text") {
         return self.cg_fs_read_text(args, span);
     }
@@ -2032,6 +2059,42 @@ fn cg_finish_unit_result(self: &var Self, result_ty: Ty, code: String, prefix: S
 
     self.cg_emit_label(end_label);
     let result = self.cg_reg(prefix + ".out");
+    self.cg_emit(result + " = load ptr, ptr " + slot);
+    return cg_val(result_ty, result);
+}
+
+fn cg_io_read_line(self: &var Self, span: Span) -> CgVal {
+    let result_ty = self.cg_ty_of_span(span);
+    let out_len = self.cg_alloca(Ty::TInt("Int64"), "io.line_len");
+    let pointer = self.cg_reg("io.line");
+    self.cg_emit(pointer + " = call ptr @tess_io_read_line(ptr " + out_len + ")");
+
+    let slot = self.cg_alloca(result_ty, "io.line.slot");
+    let is_null = self.cg_reg("io.line.null");
+    self.cg_emit(is_null + " = icmp eq ptr " + pointer + ", null");
+    let ok_label = self.cg_new_label("io.line.ok");
+    let err_label = self.cg_new_label("io.line.err");
+    let end_label = self.cg_new_label("io.line.end");
+    self.cg_cbr(is_null, err_label, ok_label);
+
+    self.cg_emit_label(ok_label);
+    let length = self.cg_reg("io.line.len");
+    self.cg_emit(length + " = load i64, ptr " + out_len);
+    let text = self.cg_reg("io.line.text");
+    self.cg_emit(text + " = call ptr @tess_str_new(ptr " + pointer + ", i64 " + length + ")");
+    self.cg_emit("call void @tess_free(ptr " + pointer + ")");
+    let ok_value = self.cg_construct_variant(result_ty, 0, [cg_val(Ty::TString, text)]);
+    self.cg_emit("store ptr " + ok_value.repr + ", ptr " + slot);
+    self.cg_br(end_label);
+
+    self.cg_emit_label(err_label);
+    let error = self.cg_construct_last_error();
+    let err_value = self.cg_construct_variant(result_ty, 1, [error]);
+    self.cg_emit("store ptr " + err_value.repr + ", ptr " + slot);
+    self.cg_br(end_label);
+
+    self.cg_emit_label(end_label);
+    let result = self.cg_reg("io.line.out");
     self.cg_emit(result + " = load ptr, ptr " + slot);
     return cg_val(result_ty, result);
 }

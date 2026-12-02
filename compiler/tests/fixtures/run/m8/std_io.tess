@@ -1,0 +1,15 @@
+import std::io;
+
+fn main() -> Result<Unit, Error> {
+    let in_stream = io::stdin()?;
+    let out = io::stdout()?;
+    let err_stream = io::stderr()?;
+    print("handles " + in_stream.to_string() + " " + out.to_string() + " "
+        + err_stream.to_string() + "\n");
+    let line = io::read_line()?;
+    io::write(out, "io-out:" + line + "\n")?;
+    io::flush(out)?;
+    io::write(err_stream, "io-err:" + line + "\n")?;
+    io::flush(err_stream)?;
+    return ok(());
+}
