@@ -1,38 +1,38 @@
 /// One lexed token. `kind` is a stable textual tag shared with the parser.
-struct Token {
-    var kind: String,
-    var text: String,
-    var line: Int,
-    var col: Int,
-    var end_line: Int,
-    var end_col: Int,
-    var start: Int,
-    var end: Int,
+pub struct Token {
+    pub var kind: String,
+    pub var text: String,
+    pub var line: Int,
+    pub var col: Int,
+    pub var end_line: Int,
+    pub var end_col: Int,
+    pub var start: Int,
+    pub var end: Int,
 }
 
 /// A comment preserved for the source formatter (`tess fmt`).
-struct Comment {
-    var text: String,
-    var line: Int,
-    var end_line: Int,
-    var start: Int,
-    var end: Int,
-    var is_block: Bool,
+pub struct Comment {
+    pub var text: String,
+    pub var line: Int,
+    pub var end_line: Int,
+    pub var start: Int,
+    pub var end: Int,
+    pub var is_block: Bool,
 }
 
 /// A syntax-level diagnostic. Only `code` and the span take part in the
 /// bootstrap equivalence check; `message` is advisory.
-struct Diagnostic {
-    var code: String,
-    var message: String,
-    var line: Int,
-    var col: Int,
-    var end_line: Int,
-    var end_col: Int,
+pub struct Diagnostic {
+    pub var code: String,
+    pub var message: String,
+    pub var line: Int,
+    pub var col: Int,
+    pub var end_line: Int,
+    pub var end_col: Int,
 }
 
 /// Map identifier text to a keyword token kind (33 keywords, §附录 B).
-fn keyword_kind(text: String) -> String {
+pub fn keyword_kind(text: String) -> String {
     if (text == "import") { return "import"; }
     if (text == "pub") { return "pub"; }
     if (text == "const") { return "const"; }

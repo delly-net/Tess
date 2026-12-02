@@ -1,17 +1,38 @@
 /// Bootstrap compiler driver: check / build / run / test / fmt / doc / dap.
 
-struct TestSuite {
-    var file: String,
-    var program: Program,
-    var names: [String],
-    var checked: Bool,
+import "10_token.tess" as tok;
+import "15_ast.tess" as ast;
+import "20_diag.tess" as diagx;
+import "30_lexer.tess" as lex;
+import "40_parser.tess" as parse;
+import "45_ast_parser.tess" as aparse;
+import "46_modules.tess" as mods;
+import "50_json.tess" as jsonout;
+import "55_fmt.tess" as fmtx;
+import "58_doc.tess" as docx;
+import "70_sema.tess" as sema;
+import "80_codegen.tess" as cg;
+import "84_version.tess" as ver;
+import "85_runtime_src.tess" as rtsrc;
+import "87_abi.tess" as abi;
+import std::cli;
+import std::fs;
+import std::process;
+import std::path;
+import std::string;
+
+pub struct TestSuite {
+    pub var file: String,
+    pub var program: ast::Program,
+    pub var names: [String],
+    pub var checked: Bool,
 }
 
-fn json_quoted(text: String) -> String {
-    return "\"" + json_escape(text) + "\"";
+pub fn json_quoted(text: String) -> String {
+    return "\"" + jsonout::json_escape(text) + "\"";
 }
 
-fn strip_prefix(text: String, prefix: String) -> String {
+pub fn strip_prefix(text: String, prefix: String) -> String {
     if (!text.starts_with(prefix)) {
         return text;
     }
@@ -27,17 +48,17 @@ fn strip_prefix(text: String, prefix: String) -> String {
 }
 
 /// Print this file's diagnostics and return how many were reported.
-fn check_text(path: String, source: String, json: Bool, digest: Bool, syntax_only: Bool) -> Int {
-    var lexer = Lexer::new(source);
+pub fn check_text(path: String, source: String, json: Bool, digest: Bool, syntax_only: Bool) -> Int {
+    var lexer = lex::Lexer::new(source);
     lexer.run();
-    var parser = Parser::new(lexer.tokens, lexer.diagnostics);
+    var parser = parse::Parser::new(lexer.tokens, lexer.diagnostics);
     parser.parse_program();
     var diags = parser.diagnostics;
     if (diags.len() == 0 && !syntax_only) {
-        var ast_parser = AstParser::new(lexer.tokens);
+        var ast_parser = aparse::AstParser::new(lexer.tokens);
         let program = ast_parser.parse_program();
         if (!ast_parser.failed) {
-            let semantic = check_program_semantics(program);
+            let semantic = sema::check_program_semantics(program);
             var k = 0;
             while (k < semantic.len()) {
                 diags.push(semantic[k]);
@@ -45,28 +66,175 @@ fn check_text(path: String, source: String, json: Bool, digest: Bool, syntax_onl
             }
         }
     }
-    let sorted = sort_diagnostics(diags);
+    let sorted = diagx::sort_diagnostics(diags);
     print_diagnostics(path, sorted, json, digest);
     return sorted.len();
 }
 
-fn print_diagnostics(path: String, sorted: [Diagnostic], json: Bool, digest: Bool) -> Unit {
+// ---------------------------------------------------------------------------
+// Module-graph diagnostics (v0.4)
+// ---------------------------------------------------------------------------
+
+pub struct DiagEntry {
+    pub var unit: Int,
+    pub var diag: tok::Diagnostic,
+}
+
+pub fn roots_from_env(cli_dirs: [String]) -> mods::ModRootResult {
+    match (cli::env("TESS_STDLIB")) {
+        case some(value) => {
+            return mods::mod_prepare_roots(cli_dirs, value, true);
+        }
+        case none => {}
+    }
+    return mods::mod_prepare_roots(cli_dirs, "", false);
+}
+
+pub fn entries_from_mod(graph: mods::ModGraph, diags: [mods::ModDiag]) -> [DiagEntry] {
+    var out: [DiagEntry] = [];
     var i = 0;
-    while (i < sorted.len()) {
-        let diag = sorted[i];
+    while (i < diags.len()) {
+        let unit = diags[i].unit;
+        var mapped = diags[i].diag;
+        if (unit >= 0 && unit < graph.units.len()) {
+            mapped = mods::mod_unshift_diag(graph, unit, mapped);
+        }
+        out.push(DiagEntry { unit: unit, diag: mapped });
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn entries_from_raw(graph: mods::ModGraph, diags: [tok::Diagnostic]) -> [DiagEntry] {
+    var out: [DiagEntry] = [];
+    var i = 0;
+    while (i < diags.len()) {
+        let unit = mods::mod_unit_for_line(graph, diags[i].line);
+        let mapped = mods::mod_unshift_diag(graph, unit, diags[i]);
+        out.push(DiagEntry { unit: unit, diag: mapped });
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn entry_less(left: DiagEntry, right: DiagEntry) -> Bool {
+    if (left.unit != right.unit) {
+        return left.unit < right.unit;
+    }
+    if (left.diag.line != right.diag.line) {
+        return left.diag.line < right.diag.line;
+    }
+    if (left.diag.col != right.diag.col) {
+        return left.diag.col < right.diag.col;
+    }
+    return left.diag.code < right.diag.code;
+}
+
+pub fn sort_entries(items: [DiagEntry]) -> [DiagEntry] {
+    var out: [DiagEntry] = [];
+    var i = 0;
+    while (i < items.len()) {
+        out.push(items[i]);
+        var j = out.len() - 1;
+        while (j > 0 && entry_less(out[j], out[j - 1])) {
+            let tmp = out[j - 1];
+            out.set(j - 1, out[j]);
+            out.set(j, tmp);
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn concat_entries(left: [DiagEntry], right: [DiagEntry]) -> [DiagEntry] {
+    var out: [DiagEntry] = [];
+    var i = 0;
+    while (i < left.len()) {
+        out.push(left[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < right.len()) {
+        out.push(right[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn print_entries(graph: mods::ModGraph, entries: [DiagEntry], json: Bool, digest: Bool) -> Unit {
+    var i = 0;
+    while (i < entries.len()) {
+        let unit = entries[i].unit;
+        var display = "";
+        if (unit >= 0 && unit < graph.units.len()) {
+            display = graph.units[unit].display;
+        }
+        let diag = entries[i].diag;
         if (digest) {
-            print_diagnostic_digest(diag);
+            jsonout::print_diagnostic_digest(diag);
         } else if (json) {
-            print_diagnostic_json(path, diag);
+            jsonout::print_diagnostic_json(display, diag);
         } else {
-            print_diagnostic_human(path, diag);
+            jsonout::print_diagnostic_human(display, diag);
         }
         i = i + 1;
     }
     return;
 }
 
-fn strip_tess_suffix(path: String) -> String {
+/// Check one root file and its import graph. Returns the diagnostic count, or
+/// -1 when the root file itself cannot be read (CLI error, exit 2).
+pub fn check_file_graph(
+    path: String,
+    roots: mods::ModStdRoots,
+    json: Bool,
+    digest: Bool,
+    syntax_only: Bool,
+) -> Int {
+    if (syntax_only) {
+        match (fs::read_text(path)) {
+            case ok(source) => {
+                return check_text(path, source, json, digest, true);
+            }
+            case err(error) => {
+                eprintln(format("tess: cannot read {}: {}", path, error.message));
+                return -1;
+            }
+        }
+    }
+    let loaded = mods::mod_load_graph(path, roots);
+    if (loaded.root_error != "") {
+        eprintln("tess: " + loaded.root_error);
+        return -1;
+    }
+    var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
+    if (entries.len() == 0) {
+        let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
+        entries = entries_from_raw(loaded.graph, sema.diagnostics);
+    }
+    entries = sort_entries(entries);
+    print_entries(loaded.graph, entries, json, digest);
+    return entries.len();
+}
+
+pub fn print_diagnostics(path: String, sorted: [tok::Diagnostic], json: Bool, digest: Bool) -> Unit {
+    var i = 0;
+    while (i < sorted.len()) {
+        let diag = sorted[i];
+        if (digest) {
+            jsonout::print_diagnostic_digest(diag);
+        } else if (json) {
+            jsonout::print_diagnostic_json(path, diag);
+        } else {
+            jsonout::print_diagnostic_human(path, diag);
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+pub fn strip_tess_suffix(path: String) -> String {
     if (!path.ends_with(".tess")) {
         return path;
     }
@@ -81,7 +249,7 @@ fn strip_tess_suffix(path: String) -> String {
     return out;
 }
 
-fn exe_suffix() -> String {
+pub fn exe_suffix() -> String {
     match (cli::env("OS")) {
         case some(value) => {
             if (value.contains("Windows")) {
@@ -93,7 +261,7 @@ fn exe_suffix() -> String {
     return "";
 }
 
-fn with_exe(path: String) -> String {
+pub fn with_exe(path: String) -> String {
     let suffix = exe_suffix();
     if (suffix != "" && path.ends_with(suffix)) {
         return path;
@@ -101,11 +269,11 @@ fn with_exe(path: String) -> String {
     return path + suffix;
 }
 
-fn default_output(path: String) -> String {
+pub fn default_output(path: String) -> String {
     return with_exe(strip_tess_suffix(path));
 }
 
-fn ll_output_path(target: String) -> String {
+pub fn ll_output_path(target: String) -> String {
     let chars = target.chars();
     var last_sep = -1;
     var last_dot = -1;
@@ -133,7 +301,7 @@ fn ll_output_path(target: String) -> String {
     return out + ".ll";
 }
 
-fn tool_env(name: String) -> String {
+pub fn tool_env(name: String) -> String {
     match (cli::env(name)) {
         case some(value) => {
             return value;
@@ -143,7 +311,7 @@ fn tool_env(name: String) -> String {
     return "";
 }
 
-fn temp_dir() -> String {
+pub fn temp_dir() -> String {
     var dir = tool_env("TEMP");
     if (dir == "") {
         dir = tool_env("TMP");
@@ -154,7 +322,7 @@ fn temp_dir() -> String {
     return dir;
 }
 
-fn run_temp_target(path: String) -> String {
+pub fn run_temp_target(path: String) -> String {
     let stem = strip_tess_suffix(path::basename(path));
     let base = path::join(temp_dir(), "tess-run-" + stem);
     var candidate = with_exe(base);
@@ -166,7 +334,7 @@ fn run_temp_target(path: String) -> String {
     return candidate;
 }
 
-fn test_temp_target(path: String) -> String {
+pub fn test_temp_target(path: String) -> String {
     let stem = strip_tess_suffix(path::basename(path));
     let base = path::join(temp_dir(), "tess-test-" + stem);
     var candidate = with_exe(base);
@@ -178,7 +346,7 @@ fn test_temp_target(path: String) -> String {
     return candidate;
 }
 
-fn remove_if_exists(path: String) -> Unit {
+pub fn remove_if_exists(path: String) -> Unit {
     if (fs::exists(path)) {
         match (fs::remove(path)) {
             case ok(_) => {}
@@ -188,7 +356,7 @@ fn remove_if_exists(path: String) -> Unit {
     return;
 }
 
-fn find_clang_path() -> String {
+pub fn find_clang_path() -> String {
     let configured = tool_env("TESS_CLANG");
     if (configured != "" && fs::exists(configured)) {
         return configured;
@@ -200,8 +368,8 @@ fn find_clang_path() -> String {
     return "clang";
 }
 
-fn auto_generate_runtime(target: String) -> String {
-    let content = embedded_runtime_c();
+pub fn auto_generate_runtime(target: String) -> String {
+    let content = rtsrc::embedded_runtime_c();
     var dir = tool_env("TEMP");
     if (dir == "") {
         dir = tool_env("TMP");
@@ -227,7 +395,7 @@ fn auto_generate_runtime(target: String) -> String {
     return "";
 }
 
-fn find_runtime_path(target: String) -> String {
+pub fn find_runtime_path(target: String) -> String {
     let configured = tool_env("TESS_RUNTIME_C");
     if (configured != "" && fs::exists(configured)) {
         return configured;
@@ -243,35 +411,41 @@ fn find_runtime_path(target: String) -> String {
     return auto_generate_runtime(target);
 }
 
-fn analyze_source(path: String, source: String, json: Bool, digest: Bool, options: CgOptions) -> CgOutput? {
-    var lexer = Lexer::new(source);
-    lexer.run();
-    var parser = Parser::new(lexer.tokens, lexer.diagnostics);
-    parser.parse_program();
-    if (parser.diagnostics.len() > 0) {
-        print_diagnostics(path, sort_diagnostics(parser.diagnostics), json, digest);
+pub fn analyze_root(path: String, roots: mods::ModStdRoots, json: Bool, digest: Bool, options: cg::CgOptions) -> cg::CgOutput? {
+    let loaded = mods::mod_load_graph(path, roots);
+    if (loaded.root_error != "") {
+        eprintln("tess: " + loaded.root_error);
         return none;
     }
-    var ast_parser = AstParser::new(lexer.tokens);
-    let program = ast_parser.parse_program();
-    if (ast_parser.failed) {
-        eprintln(format("tess: cannot analyse {}", path));
+    var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
+    if (entries.len() > 0) {
+        print_entries(loaded.graph, sort_entries(entries), json, digest);
         return none;
     }
-    let sema = check_program_semantics_typed(program);
+    let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
     if (sema.diagnostics.len() > 0) {
-        print_diagnostics(path, sort_diagnostics(sema.diagnostics), json, digest);
+        print_entries(
+            loaded.graph,
+            sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
+            json,
+            digest,
+        );
         return none;
     }
-    let generated = cg_compile_program_with(program, sema, options);
+    let generated = cg::cg_compile_program_with(loaded.graph.lowered, sema, options);
     if (generated.failed) {
-        print_diagnostics(path, sort_diagnostics(generated.diagnostics), json, digest);
+        print_entries(
+            loaded.graph,
+            sort_entries(entries_from_raw(loaded.graph, generated.diagnostics)),
+            json,
+            digest,
+        );
         return none;
     }
     return some(generated);
 }
 
-fn build_file(
+pub fn build_file(
     path: String,
     output: String,
     emit_llvm: Bool,
@@ -279,17 +453,18 @@ fn build_file(
     json: Bool,
     digest: Bool,
     announce: Bool,
-    options: CgOptions,
+    options: cg::CgOptions,
     link_args: [String],
+    roots: mods::ModStdRoots,
 ) -> Bool {
     var target = output;
     if (target == "") {
         target = default_output(path);
     }
     target = with_exe(target);
-    match (fs::read_text(path)) {
-        case ok(source) => {
-            match (analyze_source(path, source, json, digest, options)) {
+    match (fs::exists(path)) {
+        case true => {
+            match (analyze_root(path, roots, json, digest, options)) {
                 case some(generated) => {
                     let ll_path = ll_output_path(target);
                     fs::write_text(ll_path, generated.ir);
@@ -346,15 +521,15 @@ fn build_file(
                 }
             }
         }
-        case err(error) => {
-            eprintln(format("tess: cannot read {}: {}", path, error.message));
+        case false => {
+            eprintln("tess: path not found: " + path);
             return false;
         }
     }
     return false;
 }
 
-fn strip_cr(text: String) -> String {
+pub fn strip_cr(text: String) -> String {
     let chars = text.chars();
     var out = "";
     var i = 0;
@@ -367,7 +542,7 @@ fn strip_cr(text: String) -> String {
     return out;
 }
 
-fn to_exe_path(path: String) -> String {
+pub fn to_exe_path(path: String) -> String {
     let chars = path.chars();
     var out = "";
     var i = 0;
@@ -382,7 +557,7 @@ fn to_exe_path(path: String) -> String {
     return out;
 }
 
-fn run_file(
+pub fn run_file(
     path: String,
     output: String,
     passthrough: [String],
@@ -391,6 +566,7 @@ fn run_file(
     json: Bool,
     digest: Bool,
     link_args: [String],
+    roots: mods::ModStdRoots,
 ) -> Int {
     var target = output;
     var cleanup = true;
@@ -400,14 +576,14 @@ fn run_file(
         cleanup = false;
         target = with_exe(target);
     }
-    let options = CgOptions {
+    let options = cg::CgOptions {
         debug: debug,
         json_errors: json_errors,
         source_file: path,
         test_mode: false,
         lib_mode: false,
     };
-    if (!build_file(path, target, false, false, json, digest, false, options, link_args)) {
+    if (!build_file(path, target, false, false, json, digest, false, options, link_args, roots)) {
         if (cleanup) {
             remove_if_exists(target);
             remove_if_exists(ll_output_path(target));
@@ -436,7 +612,7 @@ fn run_file(
 // File collection / directory recursion
 // ---------------------------------------------------------------------------
 
-fn collect_path(path: String, out: &var [String], from_dir: Bool) -> Unit {
+pub fn collect_path(path: String, out: &var [String], from_dir: Bool) -> Unit {
     if (fs::is_dir(path)) {
         match (fs::list_dir(path)) {
             case ok(entries) => {
@@ -458,11 +634,11 @@ fn collect_path(path: String, out: &var [String], from_dir: Bool) -> Unit {
     return;
 }
 
-fn path_present(path: String) -> Bool {
+pub fn path_present(path: String) -> Bool {
     return fs::exists(path) || fs::is_dir(path);
 }
 
-fn collect_tess_files(paths: [String]) -> [String] {
+pub fn collect_tess_files(paths: [String]) -> [String] {
     var out: [String] = [];
     var i = 0;
     while (i < paths.len()) {
@@ -473,7 +649,7 @@ fn collect_tess_files(paths: [String]) -> [String] {
     return out;
 }
 
-fn missing_path(paths: [String]) -> String {
+pub fn missing_path(paths: [String]) -> String {
     var i = 0;
     while (i < paths.len()) {
         if (!path_present(paths[i])) {
@@ -488,24 +664,24 @@ fn missing_path(paths: [String]) -> String {
 // test runner
 // ---------------------------------------------------------------------------
 
-fn test_format_is_json(format: String) -> Bool {
+pub fn test_format_is_json(format: String) -> Bool {
     return format == "json" || format == "jsonl";
 }
 
-fn emit_test_line(format: String, file: String, index: Int, name: String, passed: Bool, code: Int) -> Unit {
+pub fn emit_test_line(format: String, file: String, index: Int, name: String, passed: Bool, code: Int) -> Unit {
     if (test_format_is_json(format)) {
-        let status = cg_pick_str(passed, "ok", "failed");
+        let status = cg::cg_pick_str(passed, "ok", "failed");
         print("{\"file\":" + json_quoted(file) + ",\"index\":" + index.to_string()
             + ",\"name\":" + json_quoted(name) + ",\"status\":" + json_quoted(status)
             + ",\"exit\":" + code.to_string() + "}\n");
         return;
     }
-    let status = cg_pick_str(passed, "ok", "not ok");
+    let status = cg::cg_pick_str(passed, "ok", "not ok");
     print(status + " " + index.to_string() + " - " + name + "\n");
     return;
 }
 
-fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, json: Bool, emit_llvm: Bool) -> Int {
+pub fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, json: Bool, emit_llvm: Bool, roots: mods::ModStdRoots) -> Int {
     var next = index;
     var failures = failed;
     if (!suite.checked) {
@@ -519,14 +695,14 @@ fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, jso
         return failures;
     }
     let exe = test_temp_target(suite.file);
-    let options = CgOptions {
+    let options = cg::CgOptions {
         debug: false,
         json_errors: false,
         source_file: suite.file,
         test_mode: true,
         lib_mode: false,
     };
-    if (!build_file(suite.file, exe, false, false, json, false, false, options, [])) {
+    if (!build_file(suite.file, exe, false, false, json, false, false, options, [], roots)) {
         remove_if_exists(exe);
         remove_if_exists(ll_output_path(exe));
         var x = 0;
@@ -578,7 +754,7 @@ fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, jso
     return failures;
 }
 
-fn run_test(paths: [String], format: String, json: Bool, emit_llvm: Bool) -> Int {
+pub fn run_test(paths: [String], format: String, json: Bool, emit_llvm: Bool, roots: mods::ModStdRoots) -> Int {
     let files = collect_tess_files(paths);
     var suites: [TestSuite] = [];
     var total = 0;
@@ -588,45 +764,40 @@ fn run_test(paths: [String], format: String, json: Bool, emit_llvm: Bool) -> Int
         let file = files[i];
         var names: [String] = [];
         var program_ok = false;
-        var program = program_empty();
-        match (fs::read_text(file)) {
-            case ok(source) => {
-                var lexer = Lexer::new(source);
-                lexer.run();
-                var parser = Parser::new(lexer.tokens, lexer.diagnostics);
-                parser.parse_program();
-                var diags = parser.diagnostics;
-                if (diags.len() == 0) {
-                    var ast_parser = AstParser::new(lexer.tokens);
-                    program = ast_parser.parse_program();
-                    if (!ast_parser.failed) {
-                        let sema = check_program_semantics_typed(program);
-                        if (sema.diagnostics.len() == 0) {
-                            program_ok = true;
-                        } else {
-                            print_diagnostics(file, sort_diagnostics(sema.diagnostics), json, false);
-                        }
-                    }
-                }
-                if (!program_ok) {
-                    if (diags.len() > 0) {
-                        print_diagnostics(file, sort_diagnostics(diags), json, false);
-                    }
-                }
-                var d = 0;
-                while (d < program.decls.len()) {
-                    match (program.decls[d].kind) {
-                        case DTest(decl) => {
-                            names.push(decl.description);
-                        }
-                        default => {}
-                    }
-                    d = d + 1;
-                }
+        var program = ast::program_empty();
+        let loaded = mods::mod_load_graph(file, roots);
+        if (loaded.root_error != "") {
+            eprintln("tess: " + loaded.root_error);
+        } else if (loaded.diagnostics.len() > 0) {
+            print_entries(
+                loaded.graph,
+                sort_entries(entries_from_mod(loaded.graph, loaded.diagnostics)),
+                json,
+                false,
+            );
+        } else {
+            let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
+            if (sema.diagnostics.len() == 0) {
+                program = loaded.graph.lowered;
+                program_ok = true;
+            } else {
+                print_entries(
+                    loaded.graph,
+                    sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
+                    json,
+                    false,
+                );
             }
-            case err(error) => {
-                eprintln(format("tess: cannot read {}: {}", file, error.message));
+        }
+        var d = 0;
+        while (d < program.decls.len()) {
+            match (program.decls[d].kind) {
+                case DTest(decl) => {
+                    names.push(decl.description);
+                }
+                default => {}
             }
+            d = d + 1;
         }
         if (!program_ok) {
             names.push(file + ": compile error");
@@ -649,7 +820,7 @@ fn run_test(paths: [String], format: String, json: Bool, emit_llvm: Bool) -> Int
     var index = 0;
     var k = 0;
     while (k < suites.len()) {
-        failed = run_test_suite(suites[k], format, index, failed, json, emit_llvm);
+        failed = run_test_suite(suites[k], format, index, failed, json, emit_llvm, roots);
         index = index + suites[k].names.len();
         k = k + 1;
     }
@@ -663,7 +834,7 @@ fn run_test(paths: [String], format: String, json: Bool, emit_llvm: Bool) -> Int
 // formatter driver
 // ---------------------------------------------------------------------------
 
-fn run_fmt(paths: [String], check_flag: Bool, json: Bool) -> Int {
+pub fn run_fmt(paths: [String], check_flag: Bool, json: Bool) -> Int {
     let files = collect_tess_files(paths);
     if (files.len() == 0) {
         eprintln("tess: no `.tess` files found");
@@ -676,7 +847,7 @@ fn run_fmt(paths: [String], check_flag: Bool, json: Bool) -> Int {
         let file = files[i];
         match (fs::read_text(file)) {
             case ok(source) => {
-                let result = format_source(source);
+                let result = fmtx::format_source(source);
                 if (!result.success) {
                     errors = errors + 1;
                     print_diagnostics(file, result.diagnostics, json, false);
@@ -717,13 +888,13 @@ fn run_fmt(paths: [String], check_flag: Bool, json: Bool) -> Int {
 // documentation driver
 // ---------------------------------------------------------------------------
 
-struct DocOutput {
-    var file: String,
-    var module: String,
-    var text: String,
+pub struct DocOutput {
+    pub var file: String,
+    pub var module: String,
+    pub var text: String,
 }
 
-fn run_doc(paths: [String], format: String, output: String, json: Bool) -> Int {
+pub fn run_doc(paths: [String], format: String, output: String, json: Bool) -> Int {
     var html = false;
     var doc_format = format;
     if (doc_format == "") {
@@ -748,7 +919,7 @@ fn run_doc(paths: [String], format: String, output: String, json: Bool) -> Int {
         let module = strip_tess_suffix(path::basename(file));
         match (fs::read_text(file)) {
             case ok(source) => {
-                let result = doc_generate(source, module, html);
+                let result = docx::doc_generate(source, module, html);
                 if (!result.success) {
                     errors = errors + 1;
                     print_diagnostics(file, result.diagnostics, json, false);
@@ -770,7 +941,7 @@ fn run_doc(paths: [String], format: String, output: String, json: Bool) -> Int {
     if (errors > 0) {
         return 1;
     }
-    let extension = cg_pick_str(html, "html", "md");
+    let extension = cg::cg_pick_str(html, "html", "md");
     if (output != "") {
         i = 0;
         while (i < rendered.len()) {
@@ -799,8 +970,8 @@ fn run_doc(paths: [String], format: String, output: String, json: Bool) -> Int {
     return 0;
 }
 
-fn usage() -> Unit {
-    print("tess " + compiler_version() + " — Tess bootstrap compiler (M0-M11)\n");
+pub fn usage() -> Unit {
+    print("tess " + ver::compiler_version() + " — Tess bootstrap compiler (M0-M17)\n");
     print("\n");
     print("Usage:\n");
     print("  tess <check|build|run|test|fmt|doc|dap|abi> [options] <file...>\n");
@@ -814,6 +985,7 @@ fn usage() -> Unit {
     print("  doc   [--format=md|html] [-o <dir>] <file-or-directory>...\n");
     print("  dap   [<file.tess>] [-- <program args>...]\n");
     print("  abi   verify <file.tessabi.json> | diff <a.json> <b.json>\n");
+    print("  stdlib [std::<name>]   Print standard-library roots or resolve one module\n");
     print("\n");
     print("Options:\n");
     print("  -h, --help              Print this help\n");
@@ -832,6 +1004,7 @@ fn usage() -> Unit {
     print("  --lib                   Build/check a cdylib from `tess.toml`\n");
     print("  --manifest <path>       Manifest path for `--lib` (default tess.toml)\n");
     print("  --llvm-only             `build`: write `<output-stem>.ll` only; do not link (bootstrap only)\n");
+    print("  --stdlib-dir <dir>      Standard-library root (repeatable; absolute path only)\n");
     print("  --diag-digest           Internal: print one `<code> <line> <col> <end_line> <end_col>`\n");
     print("                          line per diagnostic for the M5/M6 consistency tests;\n");
     print("                          not intended for normal use (bootstrap only)\n");
@@ -847,7 +1020,57 @@ fn usage() -> Unit {
     return;
 }
 
-fn single_source(files: [String], mode: String) -> String {
+pub fn stdlib_command(roots: mods::ModStdRoots, args: [String]) -> Int {
+    if (args.len() > 1) {
+        eprintln("tess: usage: stdlib [std::<name>]");
+        return 2;
+    }
+    if (args.len() == 0) {
+        print("stdlib roots (" + roots.dirs.len().to_string() + "):\n");
+        var i = 0;
+        while (i < roots.dirs.len()) {
+            print((i + 1).to_string() + "  " + roots.dirs[i] + "\n");
+            i = i + 1;
+        }
+        return 0;
+    }
+    let query = args[0];
+    if (!query.starts_with("std::")) {
+        eprintln("tess: stdlib query must be `std::<name>`");
+        return 2;
+    }
+    let name = string::byte_slice(query, 5, query.chars().len());
+    if (name == "" || name.contains("::")) {
+        eprintln("tess: stdlib query must be `std::<name>`");
+        return 2;
+    }
+    if (mods::mod_is_builtin_std(name)) {
+        print(query + " -> builtin\n");
+        return 0;
+    }
+    let resolved = mods::mod_resolve_stdlib(name, roots);
+    if (resolved.status == 1) {
+        print(query + " -> " + resolved.path + "\n");
+        return 0;
+    }
+    if (resolved.status == 2) {
+        print(query + " -> missing\n");
+        return 1;
+    }
+    var line = query + " -> ambiguous: ";
+    var i = 0;
+    while (i < resolved.hits.len()) {
+        if (i > 0) {
+            line = line + ", ";
+        }
+        line = line + resolved.hits[i];
+        i = i + 1;
+    }
+    print(line + "\n");
+    return 1;
+}
+
+pub fn single_source(files: [String], mode: String) -> String {
     if (files.len() != 1) {
         eprintln("tess: " + mode + " expects exactly one source file");
         return "";
@@ -859,7 +1082,7 @@ fn single_source(files: [String], mode: String) -> String {
     return files[0];
 }
 
-fn main() -> Unit {
+pub fn main() -> Unit {
     let args = cli::args();
     var json = false;
     var digest = false;
@@ -878,6 +1101,7 @@ fn main() -> Unit {
     var files: [String] = [];
     var passthrough: [String] = [];
     var link_args: [String] = [];
+    var stdlib_dirs: [String] = [];
     var after_separator = false;
     var i = 1;
     while (i < args.len()) {
@@ -925,6 +1149,13 @@ fn main() -> Unit {
             }
         } else if (arg.starts_with("--library=")) {
             library = strip_prefix(arg, "--library=");
+        } else if (arg == "--stdlib-dir") {
+            i = i + 1;
+            if (i < args.len()) {
+                stdlib_dirs.push(args[i]);
+            }
+        } else if (arg.starts_with("--stdlib-dir=")) {
+            stdlib_dirs.push(strip_prefix(arg, "--stdlib-dir="));
         } else if (arg == "--format") {
             i = i + 1;
             if (i < args.len()) {
@@ -950,11 +1181,11 @@ fn main() -> Unit {
             usage();
             return;
         } else if (arg == "-V" || arg == "--version") {
-            print("tess " + compiler_version() + " (M0-M11 toolchain)\n");
+            print("tess " + ver::compiler_version() + " (M0-M17 toolchain)\n");
             return;
         } else if (arg == "check" || arg == "build" || arg == "run"
             || arg == "test" || arg == "fmt" || arg == "doc" || arg == "dap"
-            || arg == "abi") {
+            || arg == "abi" || arg == "stdlib") {
             mode = arg;
         } else if (arg.starts_with("-")) {
             eprintln(format("tess: unknown option `{}`", arg));
@@ -974,7 +1205,7 @@ fn main() -> Unit {
             cli::exit(2);
             return;
         }
-    } else if (mode != "dap" && !lib_mode) {
+    } else if (mode != "dap" && mode != "stdlib" && !lib_mode) {
         if (files.len() == 0) {
             eprintln("tess: missing input file or directory");
             usage();
@@ -989,7 +1220,28 @@ fn main() -> Unit {
         }
     }
 
-    let manifest_path = cg_pick_str(manifest == "", "tess.toml", manifest);
+    let manifest_path = cg::cg_pick_str(manifest == "", "tess.toml", manifest);
+
+    // M17: validate standard-library roots before any source file is read.
+    // `fmt`/`doc` accept but do not consume roots; `--syntax-only` never
+    // resolves `std::<name>` files.
+    var roots = mods::ModStdRoots { dirs: [], source: 0 };
+    let needs_roots = mode != "fmt" && mode != "doc" && mode != "abi"
+        && !(mode == "check" && syntax_only) && !lib_mode;
+    if (needs_roots) {
+        let root_result = roots_from_env(stdlib_dirs);
+        if (!root_result.valid) {
+            eprintln("tess: " + root_result.error);
+            cli::exit(2);
+            return;
+        }
+        roots = root_result.roots;
+    }
+
+    if (mode == "stdlib") {
+        cli::exit(stdlib_command(roots, files));
+        return;
+    }
 
     if (mode == "abi") {
         let action = files[0];
@@ -1037,14 +1289,14 @@ fn main() -> Unit {
             cli::exit(2);
             return;
         }
-        let options = CgOptions {
+        let options = cg::CgOptions {
             debug: debug,
             json_errors: json_errors,
             source_file: path,
             test_mode: false,
             lib_mode: false,
         };
-        if (!build_file(path, output, emit_llvm, llvm_only, json, digest, true, options, link_args)) {
+        if (!build_file(path, output, emit_llvm, llvm_only, json, digest, true, options, link_args, roots)) {
             cli::exit(1);
             return;
         }
@@ -1057,7 +1309,7 @@ fn main() -> Unit {
             cli::exit(2);
             return;
         }
-        let code = run_file(path, output, passthrough, debug, json_errors, json, digest, link_args);
+        let code = run_file(path, output, passthrough, debug, json_errors, json, digest, link_args, roots);
         cli::exit(code);
         return;
     }
@@ -1073,7 +1325,7 @@ fn main() -> Unit {
             cli::exit(2);
             return;
         }
-        let code = run_test(files, test_format, json, emit_llvm);
+        let code = run_test(files, test_format, json, emit_llvm, roots);
         cli::exit(code);
         return;
     }
@@ -1107,7 +1359,7 @@ fn main() -> Unit {
             source = files[0];
             has_source = true;
         }
-        let code = dap_run(source, has_source, passthrough);
+        let code = dap_run(source, has_source, passthrough, roots);
         cli::exit(code);
         return;
     }
@@ -1123,15 +1375,12 @@ fn main() -> Unit {
     i = 0;
     while (i < collected.len()) {
         let path = collected[i];
-        match (fs::read_text(path)) {
-            case ok(text) => {
-                errors = errors + check_text(path, text, json, digest, syntax_only);
-            }
-            case err(e) => {
-                eprintln(format("tess: cannot read {}: {}", path, e.message));
-                errors = errors + 1;
-                io_error = true;
-            }
+        let count = check_file_graph(path, roots, json, digest, syntax_only);
+        if (count < 0) {
+            errors = errors + 1;
+            io_error = true;
+        } else {
+            errors = errors + count;
         }
         i = i + 1;
     }
@@ -1156,4 +1405,867 @@ fn main() -> Unit {
         return;
     }
     return;
+}
+
+
+// ---------------------------------------------------------------------------
+// Merged from 87_abi_cmd.tess (kept in the driver module to avoid an import cycle:
+// it needs driver helpers and the driver needs its commands).
+// ---------------------------------------------------------------------------
+
+// M10/M11 commands: `check --lib`, `build --lib`, `abi verify|diff`.
+// Kept in a separate fragment so the core ABI module stays readable.
+
+pub struct AbiSource {
+    pub var program: ast::Program,
+    pub var sema: sema::SemaOutput,
+}
+
+pub fn abi_analyze_source(path: String, source: String, json: Bool, digest: Bool) -> AbiSource? {
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    var parser = parse::Parser::new(lexer.tokens, lexer.diagnostics);
+    parser.parse_program();
+    if (parser.diagnostics.len() > 0) {
+        print_diagnostics(path, diagx::sort_diagnostics(parser.diagnostics), json, digest);
+        return none;
+    }
+    var ast_parser = aparse::AstParser::new(lexer.tokens);
+    let program = ast_parser.parse_program();
+    if (ast_parser.failed) {
+        eprintln("tess: cannot analyse " + path);
+        return none;
+    }
+    let sema = sema::check_program_semantics_typed(program);
+    if (sema.diagnostics.len() > 0) {
+        print_diagnostics(path, diagx::sort_diagnostics(sema.diagnostics), json, digest);
+        return none;
+    }
+    return some(AbiSource { program: program, sema: sema });
+}
+
+pub fn abi_collect_used(exports: [abi::AbiExport]) -> [String] {
+    var used: [String] = [];
+    var i = 0;
+    while (i < exports.len()) {
+        var p = 0;
+        while (p < exports[i].params.len()) {
+            let ty = exports[i].params[p].ty;
+            if (ty.kind == "structref" && !abi::abi_contains(used, ty.name)) {
+                used.push(ty.name);
+            }
+            p = p + 1;
+        }
+        let ret = exports[i].ret;
+        if (ret.kind == "structref" && !abi::abi_contains(used, ret.name)) {
+            used.push(ret.name);
+        }
+        if (ret.kind == "result" && ret.inner_kind == "structref"
+            && !abi::abi_contains(used, ret.inner_name)) {
+            used.push(ret.inner_name);
+        }
+        i = i + 1;
+    }
+    return used;
+}
+
+pub fn abi_structural_diags(manifest: abi::AbiManifest) -> [tok::Diagnostic] {
+    var diags: [tok::Diagnostic] = [];
+    if (!manifest.has_lib) {
+        diags.push(abi::abi_error("E9006", "missing `[lib]` section", 1, 1));
+    }
+    if (manifest.kind != "cdylib") {
+        diags.push(abi::abi_error("E9006", "`[lib] kind` must be `cdylib`, found `" + manifest.kind + "`", 0, 0));
+    }
+    if (manifest.abi != "c") {
+        diags.push(abi::abi_error("E9006", "`[lib] abi` must be `c`", 0, 0));
+    }
+    if (!manifest.has_abi_version || manifest.abi_version <= 0) {
+        diags.push(abi::abi_error("E9006", "`[lib] abi-version` must be a positive integer", 0, 0));
+    }
+    if (manifest.root == "") {
+        diags.push(abi::abi_error("E9006", "`[lib] root` is required", 0, 0));
+    }
+    if (!abi::abi_valid_package(manifest.package_name)) {
+        diags.push(abi::abi_error("E9004", "`[package] name` must match `[a-z][a-z0-9_]*`", 0, 0));
+    }
+    return diags;
+}
+
+pub fn abi_load_project(manifest_path: String, json: Bool, digest: Bool) -> abi::AbiProject? {
+    var manifest_source = "";
+    match (fs::read_text(manifest_path)) {
+        case ok(text) => {
+            manifest_source = text;
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot read {}: {}", manifest_path, error.message));
+            return none;
+        }
+    }
+    var manifest_diags: [tok::Diagnostic] = [];
+    let manifest = abi::abi_parse_manifest(manifest_source, &var manifest_diags);
+    let structural = abi_structural_diags(manifest);
+    var si = 0;
+    while (si < structural.len()) {
+        manifest_diags.push(structural[si]);
+        si = si + 1;
+    }
+    manifest_diags = diagx::sort_diagnostics(manifest_diags);
+    if (manifest_diags.len() > 0) {
+        print_diagnostics(manifest_path, manifest_diags, json, digest);
+        return none;
+    }
+    let dir = path::dirname(manifest_path);
+    var root_path = manifest.root;
+    if (dir != "" && dir != ".") {
+        root_path = path::join(dir, manifest.root);
+    }
+    var source = "";
+    match (fs::read_text(root_path)) {
+        case ok(text) => {
+            source = text;
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot read {}: {}", root_path, error.message));
+            return none;
+        }
+    }
+    match (abi_analyze_source(root_path, source, json, digest)) {
+        case some(analysis) => {
+            var diags: [tok::Diagnostic] = [];
+            var manifest_diags: [tok::Diagnostic] = [];
+            let exports = abi::abi_build_exports(manifest, analysis.program, &var diags, &var manifest_diags);
+            let used = abi_collect_used(exports);
+            let structs = abi::abi_layout_structs(analysis.program, used, &var diags);
+            if (manifest_diags.len() > 0) {
+                print_diagnostics(manifest_path, diagx::sort_diagnostics(manifest_diags), json, digest);
+            }
+            if (diags.len() > 0) {
+                print_diagnostics(root_path, diagx::sort_diagnostics(diags), json, digest);
+                return none;
+            }
+            if (manifest_diags.len() > 0) {
+                return none;
+            }
+            return some(abi::AbiProject {
+                manifest: manifest,
+                program: analysis.program,
+                sema: analysis.sema,
+                exports: exports,
+                structs: structs,
+            });
+        }
+        case none => {
+            return none;
+        }
+    }
+}
+
+pub fn abi_check_command(manifest_path: String, json: Bool, digest: Bool) -> Int {
+    if (!fs::exists(manifest_path)) {
+        eprintln("tess: manifest not found: " + manifest_path + " (pass --manifest <path>)");
+        return 2;
+    }
+    match (abi_load_project(manifest_path, json, digest)) {
+        case some(_project) => {
+            if (!json && !digest) {
+                print("checked 1 lib file(s): no errors\n");
+            }
+            return 0;
+        }
+        case none => {
+            return 1;
+        }
+    }
+}
+
+pub fn abi_mkdir(dir: String) -> Unit {
+    if (fs::is_dir(dir) || dir == "") {
+        return;
+    }
+    var win_args: [String] = [];
+    win_args.push("/c");
+    win_args.push("mkdir");
+    win_args.push(dir);
+    match (process::run("cmd", win_args)) {
+        case ok(_) => {
+            if (fs::is_dir(dir)) {
+                return;
+            }
+        }
+        case err(_) => {}
+    }
+    var unix_args: [String] = [];
+    unix_args.push("-p");
+    unix_args.push(dir);
+    match (process::run("mkdir", unix_args)) {
+        case ok(_) => {}
+        case err(_) => {}
+    }
+    return;
+}
+
+pub fn abi_write(path: String, text: String) -> Bool {
+    match (fs::write_text(path, text)) {
+        case ok(_) => {
+            return true;
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot write {}: {}", path, error.message));
+            return false;
+        }
+    }
+}
+
+pub fn abi_replace_ext(path: String, ext: String) -> String {
+    let chars = path.chars();
+    var dot = -1;
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] == ".") {
+            dot = i;
+        }
+        i = i + 1;
+    }
+    if (dot < 0) {
+        return path + "." + ext;
+    }
+    return string::byte_slice(path, 0, dot) + "." + ext;
+}
+
+pub fn abi_link_shared(
+    clang: String,
+    lib_path: String,
+    ll_path: String,
+    exports_path: String,
+    info_path: String,
+    runtime: String,
+    link_args: [String],
+    attempt: Int,
+) -> Bool {
+    var args: [String] = [];
+    args.push("-O2");
+    args.push("-Wno-override-module");
+    args.push("-shared");
+    if (attempt == 1) {
+        args.push("-fPIC");
+    }
+    if (attempt == 0) {
+        args.push("-Wl,/implib:" + abi_replace_ext(lib_path, "lib"));
+    } else {
+        args.push("-Wl,--out-implib," + abi_replace_ext(lib_path, "lib"));
+    }
+    args.push("-DTESS_CDYLIB");
+    args.push("-o");
+    args.push(lib_path);
+    args.push(ll_path);
+    args.push(exports_path);
+    args.push(info_path);
+    args.push(runtime);
+    var i = 0;
+    while (i < link_args.len()) {
+        args.push(link_args[i]);
+        i = i + 1;
+    }
+    match (process::run(clang, args)) {
+        case ok(result) => {
+            if (result.code == 0) {
+                return true;
+            }
+            if (attempt == 0) {
+                return false;
+            }
+            eprintln(result.stderr);
+            return false;
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot run clang `{}`: {}", clang, error.message));
+            return false;
+        }
+    }
+}
+
+pub fn abi_library_ext() -> String {
+    return "dll";
+}
+
+pub fn abi_build_command(
+    manifest_path: String,
+    output: String,
+    emit_llvm: Bool,
+    llvm_only: Bool,
+    json: Bool,
+    digest: Bool,
+    link_args: [String],
+) -> Int {
+    if (!fs::exists(manifest_path)) {
+        eprintln("tess: manifest not found: " + manifest_path + " (pass --manifest <path>)");
+        return 2;
+    }
+    match (abi_load_project(manifest_path, json, digest)) {
+        case none => {
+            return 1;
+        }
+        case some(project) => {
+            let artifacts = abi::abi_generate(project.manifest, project.exports, project.structs);
+            let dir = path::dirname(manifest_path);
+            var dist = output;
+            if (dist == "") {
+                dist = "dist";
+                if (dir != "" && dir != ".") {
+                    dist = path::join(dir, "dist");
+                }
+            }
+            let lib_dir = path::join(dist, artifacts.package);
+            abi_mkdir(lib_dir);
+            let abi_header_path = path::join(dist, "tess_abi.h");
+            let header_path = path::join(lib_dir, artifacts.package + ".h");
+            let json_path = path::join(lib_dir, artifacts.package + ".tessabi.json");
+            if (!abi_write(abi_header_path, artifacts.abi_header)) {
+                return 2;
+            }
+            if (!abi_write(header_path, artifacts.header)) {
+                return 2;
+            }
+            if (!abi_write(json_path, artifacts.manifest_json)) {
+                return 2;
+            }
+            let export_path = path::join(lib_dir, "exports.c");
+            let info_path = path::join(lib_dir, "abi_info.c");
+            if (!abi_write(export_path, artifacts.export_c)) {
+                return 2;
+            }
+            if (!abi_write(info_path, artifacts.info_c)) {
+                return 2;
+            }
+            let options = cg::CgOptions {
+                debug: false,
+                json_errors: false,
+                source_file: manifest_path,
+                test_mode: false,
+                lib_mode: true,
+            };
+            let generated = cg::cg_compile_program_with(project.program, project.sema, options);
+            if (generated.failed) {
+                print_diagnostics(manifest_path, diagx::sort_diagnostics(generated.diagnostics), json, digest);
+                return 1;
+            }
+            let ll_path = path::join(lib_dir, artifacts.package + ".ll");
+            if (!abi_write(ll_path, generated.ir)) {
+                return 2;
+            }
+            let lib_path = path::join(lib_dir, artifacts.package + "." + abi_library_ext());
+            if (llvm_only) {
+                print("emitted " + ll_path + "\n");
+                return 0;
+            }
+            let runtime = find_runtime_path(lib_path);
+            if (runtime == "") {
+                eprintln("tess: cannot generate runtime.c; set TESS_RUNTIME_C");
+                return 2;
+            }
+            let clang = find_clang_path();
+            var linked = abi_link_shared(clang, lib_path, ll_path, export_path, info_path, runtime, link_args, 0);
+            if (!linked) {
+                linked = abi_link_shared(clang, lib_path, ll_path, export_path, info_path, runtime, link_args, 1);
+            }
+            if (!linked) {
+                return 1;
+            }
+            if (emit_llvm) {
+                print("emitted " + ll_path + "\n");
+            }
+            print("built " + lib_path + "\n");
+            print("emitted " + header_path + "\n");
+            print("emitted " + json_path + "\n");
+            return 0;
+        }
+    }
+}
+
+pub fn abi_hash_from_line(line: String) -> String {
+    let chars = line.chars();
+    var k = 0;
+    while (k + 8 < chars.len()) {
+        if (chars[k] == "\"" && chars[k + 1] == "h" && chars[k + 2] == "a"
+            && chars[k + 3] == "s" && chars[k + 4] == "h") {
+            var start = k + 6;
+            while (start < chars.len() && chars[start] != "\"") {
+                start = start + 1;
+            }
+            start = start + 1;
+            var end = start;
+            while (end < chars.len() && chars[end] != "\"") {
+                end = end + 1;
+            }
+            if (start <= end && end < chars.len()) {
+                return string::byte_slice(line, start, end);
+            }
+        }
+        k = k + 1;
+    }
+    return "";
+}
+
+pub fn abi_verify_command(file: String) -> Int {
+    var text = "";
+    match (fs::read_text(file)) {
+        case ok(content) => {
+            text = content;
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot read {}: {}", file, error.message));
+            return 2;
+        }
+    }
+    if (!text.contains("\"schema\": \"tess-abi/1\"")) {
+        eprintln("abi verify: schema mismatch: expected `tess-abi/1`");
+        return 1;
+    }
+    if (!text.contains("\"layout\": \"tess-rt/1\"")) {
+        eprintln("abi verify: runtime layout mismatch: expected `tess-rt/1`");
+        return 1;
+    }
+    let lines = text.split("\n");
+    var hash_value = "";
+    var hash_index = -1;
+    var i = 0;
+    while (i < lines.len()) {
+        if (lines[i].contains("\"hash\":")) {
+            hash_index = i;
+            hash_value = abi_hash_from_line(lines[i]);
+        }
+        i = i + 1;
+    }
+    if (hash_index < 0 || hash_value == "") {
+        eprintln("abi verify: missing `hash`");
+        return 1;
+    }
+    var body = "";
+    i = 0;
+    var first = true;
+    while (i < lines.len()) {
+        if (i != hash_index) {
+            var line = lines[i];
+            if (i == hash_index - 1 && line.ends_with(",")) {
+                line = string::byte_slice(line, 0, line.len() - 1);
+            }
+            if (!first) {
+                body = body + "\n";
+            }
+            body = body + line;
+            first = false;
+        }
+        i = i + 1;
+    }
+    let computed = abi::abi_hash(body);
+    if (computed != hash_value) {
+        eprintln("abi verify: hash mismatch: recorded `" + hash_value + "`, computed `" + computed + "`");
+        return 1;
+    }
+    print("ok: schema=tess-abi/1 abiVersion=1 hash=" + hash_value + "\n");
+    return 0;
+}
+
+pub fn abi_export_names(text: String) -> [String] {
+    let lines = text.split("\n");
+    var names: [String] = [];
+    var i = 0;
+    while (i < lines.len()) {
+        let line = lines[i];
+        if (line.contains("\"tessName\":")) {
+            let chars = line.chars();
+            var k = 0;
+            while (k + 11 < chars.len()) {
+                if (chars[k] == "\"" && chars[k + 1] == "t" && chars[k + 2] == "e"
+                    && chars[k + 3] == "s" && chars[k + 4] == "s" && chars[k + 5] == "N"
+                    && chars[k + 6] == "a" && chars[k + 7] == "m" && chars[k + 8] == "e") {
+                    var start = k + 10;
+                    while (start < chars.len() && chars[start] != "\"") {
+                        start = start + 1;
+                    }
+                    start = start + 1;
+                    var end = start;
+                    while (end < chars.len() && chars[end] != "\"") {
+                        end = end + 1;
+                    }
+                    if (start <= end && end < chars.len()) {
+                        names.push(string::byte_slice(line, start, end));
+                    }
+                }
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return names;
+}
+
+pub fn abi_diff_command(left: String, right: String) -> Int {
+    var left_text = "";
+    var right_text = "";
+    match (fs::read_text(left)) {
+        case ok(text) => { left_text = text; }
+        case err(error) => {
+            eprintln(format("tess: cannot read {}: {}", left, error.message));
+            return 2;
+        }
+    }
+    match (fs::read_text(right)) {
+        case ok(text) => { right_text = text; }
+        case err(error) => {
+            eprintln(format("tess: cannot read {}: {}", right, error.message));
+            return 2;
+        }
+    }
+    let left_names = abi_export_names(left_text);
+    let right_names = abi_export_names(right_text);
+    var differences = 0;
+    var i = 0;
+    while (i < left_names.len()) {
+        if (!abi::abi_contains(right_names, left_names[i])) {
+            print("removed export `" + left_names[i] + "`\n");
+            differences = differences + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < right_names.len()) {
+        if (!abi::abi_contains(left_names, right_names[i])) {
+            print("added export `" + right_names[i] + "`\n");
+            differences = differences + 1;
+        }
+        i = i + 1;
+    }
+    if (differences == 0) {
+        print("no differences\n");
+        return 0;
+    }
+    return 1;
+}
+
+
+// ---------------------------------------------------------------------------
+// Merged from 88_dap.tess (kept in the driver module to avoid an import cycle:
+// it needs driver helpers and the driver needs its commands).
+// ---------------------------------------------------------------------------
+
+/// `tess dap` — Debug Adapter Protocol proxy.
+///
+/// Builds the program with DWARF metadata when a source file is supplied and
+/// proxies the Content-Length framed DAP stream to LLVM's `lldb-dap`. Launch
+/// requests are rewritten to point at the freshly built binary.
+
+pub struct DapFrame {
+    pub var status: String,
+    pub var body: String,
+    pub var rest: String,
+}
+
+pub struct DapDrain {
+    pub var rest: String,
+    pub var success: Bool,
+}
+
+pub fn dap_trim_cr(text: String) -> String {
+    if (text.ends_with("\r")) {
+        let chars = text.chars();
+        var out = "";
+        var i = 0;
+        while (i < chars.len() - 1) {
+            out = out + chars[i];
+            i = i + 1;
+        }
+        return out;
+    }
+    return text;
+}
+
+pub fn dap_parse_content_length(header: String) -> Int {
+    let lines = header.split("\n");
+    var i = 0;
+    while (i < lines.len()) {
+        let line = dap_trim_cr(lines[i]);
+        let lower = line.to_lower();
+        if (lower.starts_with("content-length")) {
+            let colon = string::byte_find(line, ":");
+            if (colon >= 0) {
+                let value = string::byte_slice(line, colon + 1, line.len()).trim();
+                match (value.parse_int()) {
+                    case some(number) => {
+                        return number;
+                    }
+                    case none => {}
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn dap_next_frame(buffer: String) -> DapFrame {
+    var header_end = string::byte_find(buffer, "\r\n\r\n");
+    var skip = 4;
+    if (header_end < 0) {
+        header_end = string::byte_find(buffer, "\n\n");
+        skip = 2;
+    }
+    if (header_end < 0) {
+        return DapFrame { status: "more", body: "", rest: buffer };
+    }
+    let header = string::byte_slice(buffer, 0, header_end);
+    let length = dap_parse_content_length(header);
+    if (length < 0) {
+        return DapFrame { status: "bad", body: "", rest: "" };
+    }
+    let body_start = header_end + skip;
+    let body_end = body_start + length;
+    if (buffer.len() < body_end) {
+        return DapFrame { status: "more", body: "", rest: buffer };
+    }
+    return DapFrame {
+        status: "ok",
+        body: string::byte_slice(buffer, body_start, body_end),
+        rest: string::byte_slice(buffer, body_end, buffer.len()),
+    };
+}
+
+pub fn dap_is_launch(body: String) -> Bool {
+    let command_at = string::byte_find(body, "\"command\"");
+    if (command_at < 0) {
+        return false;
+    }
+    let rest = string::byte_slice(body, command_at + 9, body.len());
+    let colon = string::byte_find(rest, ":");
+    if (colon < 0) {
+        return false;
+    }
+    let value = string::byte_slice(rest, colon + 1, rest.len()).trim();
+    return value.starts_with("\"launch\"");
+}
+
+pub fn dap_rewrite_launch(body: String, program: String, args: [String]) -> String {
+    if (!dap_is_launch(body)) {
+        return body;
+    }
+    let open = string::byte_find(body, "{");
+    if (open < 0) {
+        return body;
+    }
+    var injection = "";
+    if (string::byte_find(body, "\"program\"") < 0) {
+        injection = injection + "\"program\":" + json_quoted(program) + ",";
+    }
+    if (args.len() > 0 && string::byte_find(body, "\"args\"") < 0) {
+        injection = injection + "\"args\":[";
+        var i = 0;
+        while (i < args.len()) {
+            if (i > 0) {
+                injection = injection + ",";
+            }
+            injection = injection + json_quoted(args[i]);
+            i = i + 1;
+        }
+        injection = injection + "],";
+    }
+    if (injection == "") {
+        return body;
+    }
+    return string::byte_slice(body, 0, open + 1) + injection
+        + string::byte_slice(body, open + 1, body.len());
+}
+
+pub fn dap_write_frame(handle: Int, body: String) -> Bool {
+    let frame = "Content-Length: " + body.len().to_string() + "\r\n\r\n" + body;
+    return process::write(handle, frame) == 0;
+}
+
+pub fn dap_drain(buffer: String, has_program: Bool, program: String, args: [String], handle: Int) -> DapDrain {
+    var rest = buffer;
+    while (true) {
+        let frame = dap_next_frame(rest);
+        if (frame.status == "more") {
+            return DapDrain { rest: rest, success: true };
+        }
+        if (frame.status == "bad") {
+            return DapDrain { rest: "", success: false };
+        }
+        var body = frame.body;
+        if (has_program) {
+            body = dap_rewrite_launch(body, program, args);
+        }
+        if (!dap_write_frame(handle, body)) {
+            return DapDrain { rest: "", success: false };
+        }
+        rest = frame.rest;
+    }
+    return DapDrain { rest: rest, success: true };
+}
+
+pub fn dap_find_lldb() -> String {
+    let configured = tool_env("TESS_LLDB_DAP");
+    if (configured != "" && fs::exists(configured)) {
+        return configured;
+    }
+    var windows = false;
+    match (cli::env("OS")) {
+        case some(value) => {
+            if (value.contains("Windows")) {
+                windows = true;
+            }
+        }
+        case none => {}
+    }
+    var names: [String] = [];
+    if (windows) {
+        names.push("lldb-dap.exe");
+        names.push("lldb-dap");
+    } else {
+        names.push("lldb-dap");
+        names.push("lldb-dap.exe");
+    }
+    var prefixes: [String] = [];
+    let configured_prefix = tool_env("TESS_LLVM_PREFIX");
+    if (configured_prefix != "") {
+        prefixes.push(configured_prefix);
+    }
+    let llvm_prefix = tool_env("LLVM_SYS_231_PREFIX");
+    if (llvm_prefix != "") {
+        prefixes.push(llvm_prefix);
+    }
+    if (windows) {
+        prefixes.push("C:\\Program Files\\LLVM");
+    }
+    var p = 0;
+    while (p < prefixes.len()) {
+        var n = 0;
+        while (n < names.len()) {
+            let candidate = path::join(path::join(prefixes[p], "bin"), names[n]);
+            if (fs::exists(candidate)) {
+                return candidate;
+            }
+            n = n + 1;
+        }
+        p = p + 1;
+    }
+    let path_env = tool_env("PATH");
+    if (path_env != "") {
+        var separator = ":";
+        if (windows) {
+            separator = ";";
+        }
+        let dirs = path_env.split(separator);
+        var d = 0;
+        while (d < dirs.len()) {
+            var dir = dirs[d];
+            if (dir.starts_with("\"") && dir.ends_with("\"") && dir.len() >= 2) {
+                dir = string::byte_slice(dir, 1, dir.len() - 1);
+            }
+            if (dir != "") {
+                var n = 0;
+                while (n < names.len()) {
+                    let candidate = path::join(dir, names[n]);
+                    if (fs::exists(candidate)) {
+                        return candidate;
+                    }
+                    n = n + 1;
+                }
+            }
+            d = d + 1;
+        }
+    }
+    return "";
+}
+
+pub fn dap_program_path() -> String {
+    return with_exe(path::join(temp_dir(), "tess_dap_program"));
+}
+
+pub fn dap_build_debug(source: String, output: String, roots: mods::ModStdRoots) -> Bool {
+    let options = cg::CgOptions {
+        debug: true,
+        json_errors: false,
+        source_file: source,
+        test_mode: false,
+        lib_mode: false,
+    };
+    return build_file(source, output, false, false, false, false, false, options, [], roots);
+}
+
+pub fn dap_proxy(lldb: String, has_program: Bool, program: String, program_args: [String]) -> Int {
+    var no_args: [String] = [];
+    let handle = process::spawn(lldb, no_args);
+    if (handle == 0) {
+        eprintln("tess: cannot start " + lldb);
+        return 2;
+    }
+    var buffer = "";
+    var stdin_open = true;
+    var out_eof = false;
+    var exited = false;
+    while (true) {
+        let mask = process::poll(handle, 100);
+        if ((mask & 2) != 0) {
+            let chunk = process::read(handle, 65536);
+            if (chunk.len() == 0) {
+                out_eof = true;
+            } else {
+                process::stdout_write(chunk);
+            }
+        }
+        if ((mask & 1) != 0 && stdin_open) {
+            let chunk = process::stdin_read(65536);
+            if (chunk.len() == 0) {
+                stdin_open = false;
+                process::close_stdin(handle);
+            } else {
+                buffer = buffer + chunk;
+                let drained = dap_drain(buffer, has_program, program, program_args, handle);
+                buffer = drained.rest;
+                if (!drained.success) {
+                    process::close_stdin(handle);
+                    stdin_open = false;
+                }
+            }
+        }
+        if ((mask & 4) != 0) {
+            exited = true;
+        }
+        if (exited && out_eof) {
+            break;
+        }
+        if (!stdin_open && exited && out_eof) {
+            break;
+        }
+    }
+    return process::wait(handle);
+}
+
+pub fn dap_run(source: String, has_source: Bool, program_args: [String], roots: mods::ModStdRoots) -> Int {
+    let lldb = dap_find_lldb();
+    if (lldb == "") {
+        eprintln("tess: lldb-dap not found; install LLVM or set TESS_LLDB_DAP");
+        return 2;
+    }
+    var program = "";
+    if (has_source) {
+        program = dap_program_path();
+        if (!dap_build_debug(source, program, roots)) {
+            return 1;
+        }
+    }
+    let code = dap_proxy(lldb, has_source, program, program_args);
+    if (has_source) {
+        match (fs::remove(program)) {
+            case ok(_) => {}
+            case err(_) => {}
+        }
+        match (fs::remove(program + ".ll")) {
+            case ok(_) => {}
+            case err(_) => {}
+        }
+    }
+    return code;
 }

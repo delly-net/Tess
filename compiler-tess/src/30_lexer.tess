@@ -1,6 +1,9 @@
 /// Decode a simple (non-`\u`) string escape into the character it denotes.
 /// `\u{...}` escapes are validated by `scan_escape` but left undecoded here.
-fn decode_simple_escape(ch: String) -> String {
+import "00_prelude.tess" as prelude;
+import "10_token.tess" as tok;
+
+pub fn decode_simple_escape(ch: String) -> String {
     if (ch == "n") {
         return "\n";
     }
@@ -23,23 +26,31 @@ fn decode_simple_escape(ch: String) -> String {
 }
 
 /// Bootstrap lexer: mirrors `compiler/src/lexer.rs` (§3).
-struct Lexer {
-    var chars: [String],
-    var index: Int,
-    var line: Int,
-    var column: Int,
-    var tokens: [Token],
-    var comments: [Comment],
-    var diagnostics: [Diagnostic],
-    var cur_start: Int,
+pub struct Lexer {
+    pub var chars: [String],
+    pub var index: Int,
+    pub var line: Int,
+    pub var column: Int,
+    pub var tokens: [tok::Token],
+    pub var comments: [tok::Comment],
+    pub var diagnostics: [tok::Diagnostic],
+    pub var cur_start: Int,
 }
 
 impl Lexer {
-    fn new(source: String) -> Lexer {
+    pub fn new(source: String) -> Lexer {
+        return Lexer::new_at(source, 1);
+    }
+
+    /// Lex `source` as if it began at `base_line`. Module graphs lex every
+    /// file with a disjoint line range so the merged type table never
+    /// confuses two files' spans; the loader subtracts the base again when
+    /// it prints a diagnostic.
+    pub fn new_at(source: String, base_line: Int) -> Lexer {
         return Lexer {
             chars: source.chars(),
             index: 0,
-            line: 1,
+            line: base_line,
             column: 1,
             tokens: [],
             comments: [],
@@ -48,14 +59,14 @@ impl Lexer {
         };
     }
 
-    fn peek(self: &Self) -> String {
+    pub fn peek(self: &Self) -> String {
         if (self.index < self.chars.len()) {
             return self.chars[self.index];
         }
         return "";
     }
 
-    fn peek_at(self: &Self, offset: Int) -> String {
+    pub fn peek_at(self: &Self, offset: Int) -> String {
         let at = self.index + offset;
         if (at < self.chars.len()) {
             return self.chars[at];
@@ -63,7 +74,7 @@ impl Lexer {
         return "";
     }
 
-    fn bump(self: &var Self) -> String {
+    pub fn bump(self: &var Self) -> String {
         if (self.index >= self.chars.len()) {
             return "";
         }
@@ -78,7 +89,7 @@ impl Lexer {
         return ch;
     }
 
-    fn eat(self: &var Self, expected: String) -> Bool {
+    pub fn eat(self: &var Self, expected: String) -> Bool {
         if (self.peek() == expected) {
             self.bump();
             return true;
@@ -86,7 +97,7 @@ impl Lexer {
         return false;
     }
 
-    fn slice_range(self: &Self, start: Int, end: Int) -> String {
+    pub fn slice_range(self: &Self, start: Int, end: Int) -> String {
         var text = "";
         var i = start;
         while (i < end) {
@@ -96,8 +107,8 @@ impl Lexer {
         return text;
     }
 
-    fn push_token(self: &var Self, kind: String, text: String, sl: Int, sc: Int) -> Unit {
-        let token = Token {
+    pub fn push_token(self: &var Self, kind: String, text: String, sl: Int, sc: Int) -> Unit {
+        let token = tok::Token {
             kind: kind,
             text: text,
             line: sl,
@@ -111,8 +122,8 @@ impl Lexer {
         return;
     }
 
-    fn add_error(self: &var Self, code: String, message: String, sl: Int, sc: Int) -> Unit {
-        let diag = Diagnostic {
+    pub fn add_error(self: &var Self, code: String, message: String, sl: Int, sc: Int) -> Unit {
+        let diag = tok::Diagnostic {
             code: code,
             message: message,
             line: sl,
@@ -124,7 +135,7 @@ impl Lexer {
         return;
     }
 
-    fn run(self: &var Self) -> Unit {
+    pub fn run(self: &var Self) -> Unit {
         while (true) {
             self.skip_trivia();
             self.cur_start = self.index;
@@ -137,9 +148,9 @@ impl Lexer {
             }
             if (ch == "r" && self.peek_at(1) == "\"") {
                 self.lex_raw_string(sl, sc);
-            } else if (is_alpha_char(ch)) {
+            } else if (prelude::is_alpha_char(ch)) {
                 self.lex_ident(sl, sc);
-            } else if (is_digit_char(ch)) {
+            } else if (prelude::is_digit_char(ch)) {
                 self.lex_number(sl, sc);
             } else if (ch == "\"") {
                 self.lex_string(sl, sc);
@@ -151,10 +162,10 @@ impl Lexer {
         }
     }
 
-    fn skip_trivia(self: &var Self) -> Unit {
+    pub fn skip_trivia(self: &var Self) -> Unit {
         while (true) {
             let ch = self.peek();
-            if (ch != "" && is_space_char(ch)) {
+            if (ch != "" && prelude::is_space_char(ch)) {
                 self.bump();
                 continue;
             }
@@ -165,7 +176,7 @@ impl Lexer {
                     self.bump();
                 }
                 let text = self.slice_range(start, self.index);
-                self.comments.push(Comment {
+                self.comments.push(tok::Comment {
                     text: text,
                     line: line,
                     end_line: line,
@@ -181,7 +192,7 @@ impl Lexer {
                 self.skip_block_comment();
                 if (self.index > start) {
                     let text = self.slice_range(start, self.index);
-                    self.comments.push(Comment {
+                    self.comments.push(tok::Comment {
                         text: text,
                         line: line,
                         end_line: self.line,
@@ -196,7 +207,7 @@ impl Lexer {
         }
     }
 
-    fn skip_block_comment(self: &var Self) -> Unit {
+    pub fn skip_block_comment(self: &var Self) -> Unit {
         let sl = self.line;
         let sc = self.column;
         self.bump();
@@ -224,9 +235,9 @@ impl Lexer {
         return;
     }
 
-    fn lex_ident(self: &var Self, sl: Int, sc: Int) -> Unit {
+    pub fn lex_ident(self: &var Self, sl: Int, sc: Int) -> Unit {
         let begin = self.index;
-        while (is_alnum_char(self.peek())) {
+        while (prelude::is_alnum_char(self.peek())) {
             self.bump();
         }
         let text = self.slice_range(begin, self.index);
@@ -239,22 +250,22 @@ impl Lexer {
             self.push_token("as!", "as!", sl, sc);
             return;
         }
-        self.push_token(keyword_kind(text), text, sl, sc);
+        self.push_token(tok::keyword_kind(text), text, sl, sc);
         return;
     }
 
-    fn scan_suffix(self: &var Self) -> String {
-        if (!is_alpha_char(self.peek())) {
+    pub fn scan_suffix(self: &var Self) -> String {
+        if (!prelude::is_alpha_char(self.peek())) {
             return "";
         }
         let begin = self.index;
-        while (is_alnum_char(self.peek())) {
+        while (prelude::is_alnum_char(self.peek())) {
             self.bump();
         }
         return self.slice_range(begin, self.index);
     }
 
-    fn lex_number(self: &var Self, sl: Int, sc: Int) -> Unit {
+    pub fn lex_number(self: &var Self, sl: Int, sc: Int) -> Unit {
         let begin = self.index;
         if (self.peek() == "0") {
             let next = self.peek_at(1);
@@ -274,10 +285,10 @@ impl Lexer {
                     let ch = self.peek();
                     if (ch == "_") {
                         self.bump();
-                    } else if (ch != "" && is_base_digit(ch, base)) {
+                    } else if (ch != "" && prelude::is_base_digit(ch, base)) {
                         digits = digits + 1;
                         self.bump();
-                    } else if (ch != "" && is_digit_char(ch)) {
+                    } else if (ch != "" && prelude::is_digit_char(ch)) {
                         let message = format("invalid digit `{}` for base {} integer literal", ch, base);
                         self.add_error("E1004", message, sl, sc);
                         self.bump();
@@ -289,7 +300,7 @@ impl Lexer {
                     self.add_error("E1004", "expected at least one digit after base prefix", sl, sc);
                 }
                 let suffix = self.scan_suffix();
-                if (suffix != "" && !is_int_suffix(suffix)) {
+                if (suffix != "" && !prelude::is_int_suffix(suffix)) {
                     let message = format("invalid integer literal suffix `{}`", suffix);
                     self.add_error("E1004", message, sl, sc);
                 }
@@ -298,15 +309,15 @@ impl Lexer {
             }
         }
 
-        while (is_digit_char(self.peek()) || self.peek() == "_") {
+        while (prelude::is_digit_char(self.peek()) || self.peek() == "_") {
             self.bump();
         }
 
         var is_float = false;
-        if (self.peek() == "." && is_digit_char(self.peek_at(1))) {
+        if (self.peek() == "." && prelude::is_digit_char(self.peek_at(1))) {
             is_float = true;
             self.bump();
-            while (is_digit_char(self.peek()) || self.peek() == "_") {
+            while (prelude::is_digit_char(self.peek()) || self.peek() == "_") {
                 self.bump();
             }
         }
@@ -320,7 +331,7 @@ impl Lexer {
             var digits = 0;
             while (true) {
                 let ch = self.peek();
-                if (is_digit_char(ch)) {
+                if (prelude::is_digit_char(ch)) {
                     digits = digits + 1;
                     self.bump();
                 } else if (ch == "_") {
@@ -338,9 +349,9 @@ impl Lexer {
         if (suffix != "") {
             var valid = false;
             if (is_float) {
-                valid = is_float_suffix(suffix);
+                valid = prelude::is_float_suffix(suffix);
             } else {
-                valid = is_int_suffix(suffix);
+                valid = prelude::is_int_suffix(suffix);
             }
             if (!valid) {
                 let message = format("invalid numeric literal suffix `{}`", suffix);
@@ -356,7 +367,7 @@ impl Lexer {
         return;
     }
 
-    fn lex_raw_string(self: &var Self, sl: Int, sc: Int) -> Unit {
+    pub fn lex_raw_string(self: &var Self, sl: Int, sc: Int) -> Unit {
         self.bump();
         self.bump();
         let content_start = self.index;
@@ -380,7 +391,7 @@ impl Lexer {
         return;
     }
 
-    fn scan_escape(self: &var Self, sl: Int, sc: Int) -> Bool {
+    pub fn scan_escape(self: &var Self, sl: Int, sc: Int) -> Bool {
         let ch = self.peek();
         if (ch == "") {
             return false;
@@ -410,7 +421,7 @@ impl Lexer {
         return false;
     }
 
-    fn lex_string(self: &var Self, sl: Int, sc: Int) -> Unit {
+    pub fn lex_string(self: &var Self, sl: Int, sc: Int) -> Unit {
         self.bump();
         var value = "";
         var terminated = false;
@@ -443,7 +454,7 @@ impl Lexer {
         return;
     }
 
-    fn lex_char(self: &var Self, sl: Int, sc: Int) -> Unit {
+    pub fn lex_char(self: &var Self, sl: Int, sc: Int) -> Unit {
         self.bump();
         let content_start = self.index;
         var has_value = false;
@@ -496,7 +507,7 @@ impl Lexer {
         return;
     }
 
-    fn lex_operator(self: &var Self, sl: Int, sc: Int) -> Unit {
+    pub fn lex_operator(self: &var Self, sl: Int, sc: Int) -> Unit {
         let begin = self.index;
         let ch = self.bump();
         var kind = "";

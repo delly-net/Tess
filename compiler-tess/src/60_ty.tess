@@ -1,7 +1,9 @@
 /// Semantic types and the unification table for the bootstrap checker.
 /// Mirrors `compiler/src/ty.rs` and the `Infer` table in `check.rs`.
 
-enum Ty {
+import "15_ast.tess" as ast;
+
+pub enum Ty {
     TUnit,
     TBool,
     TChar,
@@ -21,27 +23,27 @@ enum Ty {
     TErr,
 }
 
-fn ty_unit() -> Ty {
+pub fn ty_unit() -> Ty {
     return Ty::TUnit;
 }
 
-fn ty_bool() -> Ty {
+pub fn ty_bool() -> Ty {
     return Ty::TBool;
 }
 
-fn ty_string() -> Ty {
+pub fn ty_string() -> Ty {
     return Ty::TString;
 }
 
-fn ty_int_default() -> Ty {
+pub fn ty_int_default() -> Ty {
     return Ty::TInt("Int64");
 }
 
-fn ty_float_default() -> Ty {
+pub fn ty_float_default() -> Ty {
     return Ty::TFloat("Float64");
 }
 
-fn ty_is_integer(ty: Ty) -> Bool {
+pub fn ty_is_integer(ty: Ty) -> Bool {
     match (ty) {
         case TInt(_) => {
             return true;
@@ -52,7 +54,7 @@ fn ty_is_integer(ty: Ty) -> Bool {
     }
 }
 
-fn ty_is_float(ty: Ty) -> Bool {
+pub fn ty_is_float(ty: Ty) -> Bool {
     match (ty) {
         case TFloat(_) => {
             return true;
@@ -63,7 +65,7 @@ fn ty_is_float(ty: Ty) -> Bool {
     }
 }
 
-fn ty_is_error(ty: Ty) -> Bool {
+pub fn ty_is_error(ty: Ty) -> Bool {
     match (ty) {
         case TErr => {
             return true;
@@ -74,7 +76,7 @@ fn ty_is_error(ty: Ty) -> Bool {
     }
 }
 
-fn ty_display(ty: Ty) -> String {
+pub fn ty_display(ty: Ty) -> String {
     match (ty) {
         case TUnit => {
             return "Unit";
@@ -142,7 +144,7 @@ fn ty_display(ty: Ty) -> String {
     }
 }
 
-fn ty_named_display(name: String, args: [Ty]) -> String {
+pub fn ty_named_display(name: String, args: [Ty]) -> String {
     if (args.len() == 0) {
         return name;
     }
@@ -160,18 +162,18 @@ fn ty_named_display(name: String, args: [Ty]) -> String {
 
 /// Inference table: each variable may be linked to a type, an integer-literal
 /// kind (`int`), a float-literal kind (`float`), or plain.
-struct Infer {
-    var subst: [Ty?],
-    var kinds: [String],
-    var spans: [Span],
-    var must: [Bool],
+pub struct Infer {
+    pub var subst: [Ty?],
+    pub var kinds: [String],
+    pub var spans: [ast::Span],
+    pub var must: [Bool],
 }
 
 impl Infer {
-    fn new() -> Infer {
+    pub fn new() -> Infer {
         let subst: [Ty?] = [];
         let kinds: [String] = [];
-        let spans: [Span] = [];
+        let spans: [ast::Span] = [];
         let must: [Bool] = [];
         return Infer {
             subst: subst,
@@ -181,7 +183,7 @@ impl Infer {
         };
     }
 
-    fn fresh(self: &var Self, kind: String, span: Span, must: Bool) -> Ty {
+    pub fn fresh(self: &var Self, kind: String, span: ast::Span, must: Bool) -> Ty {
         let id = self.subst.len();
         self.subst.push(none);
         self.kinds.push(kind);
@@ -190,7 +192,7 @@ impl Infer {
         return Ty::TVar(id);
     }
 
-    fn shallow(self: &Self, ty: Ty) -> Ty {
+    pub fn shallow(self: &Self, ty: Ty) -> Ty {
         var current = ty;
         while (true) {
             match (current) {
@@ -212,7 +214,7 @@ impl Infer {
         return current;
     }
 
-    fn resolve(self: &Self, ty: Ty) -> Ty {
+    pub fn resolve(self: &Self, ty: Ty) -> Ty {
         let shallow = self.shallow(ty);
         match (shallow) {
             case TArray(inner) => {
@@ -251,7 +253,7 @@ impl Infer {
         }
     }
 
-    fn resolve_list(self: &Self, items: [Ty]) -> [Ty] {
+    pub fn resolve_list(self: &Self, items: [Ty]) -> [Ty] {
         var out: [Ty] = [];
         var i = 0;
         while (i < items.len()) {
@@ -261,7 +263,7 @@ impl Infer {
         return out;
     }
 
-    fn unresolved_kind(self: &Self, id: Int) -> String? {
+    pub fn unresolved_kind(self: &Self, id: Int) -> String? {
         match (self.shallow(Ty::TVar(id))) {
             case TVar(root) => {
                 return some(self.kinds[root]);
@@ -272,7 +274,7 @@ impl Infer {
         }
     }
 
-    fn occurs(self: &Self, probe: Int, ty: Ty) -> Bool {
+    pub fn occurs(self: &Self, probe: Int, ty: Ty) -> Bool {
         match (self.shallow(ty)) {
             case TVar(id) => {
                 return id == probe;
@@ -314,7 +316,7 @@ impl Infer {
         }
     }
 
-    fn occurs_list(self: &Self, probe: Int, items: [Ty]) -> Bool {
+    pub fn occurs_list(self: &Self, probe: Int, items: [Ty]) -> Bool {
         var i = 0;
         while (i < items.len()) {
             if (self.occurs(probe, items[i])) {
@@ -325,7 +327,7 @@ impl Infer {
         return false;
     }
 
-    fn merge_kinds(a: String, b: String) -> String? {
+    pub fn merge_kinds(a: String, b: String) -> String? {
         if (a == "plain") {
             return some(b);
         }
@@ -338,7 +340,7 @@ impl Infer {
         return none;
     }
 
-    fn link_vars(self: &var Self, x: Int, y: Int) -> Bool {
+    pub fn link_vars(self: &var Self, x: Int, y: Int) -> Bool {
         match (Infer::merge_kinds(self.kinds[x], self.kinds[y])) {
             case some(kind) => {
                 self.kinds.set(x, kind);
@@ -355,7 +357,7 @@ impl Infer {
         }
     }
 
-    fn bind(self: &var Self, target: Int, ty: Ty) -> Bool {
+    pub fn bind(self: &var Self, target: Int, ty: Ty) -> Bool {
         if (self.occurs(target, ty)) {
             return false;
         }
@@ -374,7 +376,7 @@ impl Infer {
         return true;
     }
 
-    fn unify(self: &var Self, a: Ty, b: Ty) -> Bool {
+    pub fn unify(self: &var Self, a: Ty, b: Ty) -> Bool {
         let left = self.shallow(a);
         let right = self.shallow(b);
         match (left) {
@@ -542,7 +544,7 @@ impl Infer {
         }
     }
 
-    fn unify_list(self: &var Self, a: [Ty], b: [Ty]) -> Bool {
+    pub fn unify_list(self: &var Self, a: [Ty], b: [Ty]) -> Bool {
         var i = 0;
         while (i < a.len()) {
             if (!self.unify(a[i], b[i])) {

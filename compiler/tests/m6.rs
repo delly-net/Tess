@@ -39,24 +39,14 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn bootstrap_sources() -> String {
-    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+/// v0.4: the bootstrap sources are a module graph; `90_main.tess` is its root.
+fn bootstrap_entry() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("repo root")
         .join("compiler-tess")
-        .join("src");
-    let mut files: Vec<PathBuf> = fs::read_dir(&src_dir)
-        .expect("read compiler-tess/src")
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|ext| ext == "tess"))
-        .collect();
-    files.sort();
-    let mut combined = String::new();
-    for file in files {
-        combined.push_str(&fs::read_to_string(&file).expect("read bootstrap source"));
-        combined.push('\n');
-    }
-    combined
+        .join("src")
+        .join("90_main.tess")
 }
 
 fn build_bootstrap() -> Option<(PathBuf, PathBuf)> {
@@ -65,14 +55,13 @@ fn build_bootstrap() -> Option<(PathBuf, PathBuf)> {
         return None;
     }
     let dir = temp_dir("bootstrap");
-    let combined_path = dir.join("tessc_tess.tess");
-    fs::write(&combined_path, bootstrap_sources()).expect("write combined source");
+    let entry = bootstrap_entry();
     let executable = dir.join(if cfg!(windows) { "tess.exe" } else { "tess" });
     let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
         .arg("build")
         .arg("-o")
         .arg(&executable)
-        .arg(&combined_path)
+        .arg(&entry)
         .output()
         .expect("build bootstrap frontend");
     assert!(
@@ -81,7 +70,7 @@ fn build_bootstrap() -> Option<(PathBuf, PathBuf)> {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    Some((executable, combined_path))
+    Some((executable, entry))
 }
 
 type Digest = (String, u32, u32, u32, u32);
@@ -179,11 +168,20 @@ fn bootstrap_matches_reference_on_semantic_corpus() {
     }
     assert!(errors_seen >= 20, "expected semantic error coverage");
 
-    // Self-bootstrap: the frontend must accept its own concatenated source
-    // with the full (syntactic + semantic) reference pipeline.
+    // Self-bootstrap: the frontend must accept its own module graph with the
+    // full (syntactic + semantic) reference pipeline.
+    let loaded = tessc::module::load_graph(&combined_path, &Default::default())
+        .expect("load bootstrap graph");
     assert!(
-        reference_digest(&combined_path).is_empty(),
-        "reference found diagnostics in bootstrap sources"
+        loaded.diagnostics.is_empty(),
+        "reference found graph diagnostics in bootstrap sources: {:?}",
+        loaded.diagnostics
+    );
+    let (semantic, _) = tessc::check::check_program_typed(&loaded.graph.lowered);
+    assert!(
+        semantic.is_empty(),
+        "reference found semantic diagnostics in bootstrap sources: {:?}",
+        semantic
     );
     assert!(
         bootstrap_digest(&executable, &combined_path, false).is_empty(),

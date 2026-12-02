@@ -1,0 +1,2094 @@
+/// v0.4 module graph (bootstrap mirror of `compiler/src/module.rs`).
+///
+/// Loading is depth-first over `import "relative/path.tess" as alias;` (and
+/// `import std::<name>;` resolved against explicitly configured roots). The
+/// graph is then *lowered* into a single `Program`: declarations in non-root
+/// modules are renamed to canonical `<module-key>::<name>` names, imported
+/// aliases are resolved, `pub` visibility is checked, and imported `test`
+/// blocks are dropped. The existing semantic checker and code generator run
+/// unchanged over the lowered program, so no separate cross-module resolver is
+/// needed.
+///
+/// Every file is lexed with a disjoint line range (`Lexer::new_at`) so the
+/// span-keyed type table and diagnostics never confuse two files. The loader
+/// subtracts the base again before a diagnostic is printed.
+
+// ---------------------------------------------------------------------------
+// Small string helpers
+// ---------------------------------------------------------------------------
+
+import "00_prelude.tess" as prelude;
+import "10_token.tess" as tok;
+import "15_ast.tess" as ast;
+import "30_lexer.tess" as lex;
+import "40_parser.tess" as parse;
+import "45_ast_parser.tess" as aparse;
+import std::fs;
+import std::path;
+import std::string;
+
+pub fn mod_is_builtin_std(name: String) -> Bool {
+    return name == "cli" || name == "fs" || name == "io" || name == "process"
+        || name == "path" || name == "string" || name == "vec" || name == "map";
+}
+
+pub fn mod_index_of(items: [String], value: String) -> Int {
+    var i = 0;
+    while (i < items.len()) {
+        if (items[i] == value) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn mod_contains(items: [String], value: String) -> Bool {
+    return mod_index_of(items, value) >= 0;
+}
+
+pub fn mod_count_lines(source: String) -> Int {
+    let chars = source.chars();
+    var count = 1;
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] == "\n") {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+pub fn mod_is_absolute(raw: String) -> Bool {
+    if (raw.starts_with("/") || raw.starts_with("\\")) {
+        return true;
+    }
+    let chars = raw.chars();
+    if (chars.len() >= 2 && chars[1] == ":" && prelude::is_alpha_char(chars[0])) {
+        return true;
+    }
+    return false;
+}
+
+pub fn mod_trim_end_sep(raw: String) -> String {
+    var value = raw;
+    while (value.chars().len() > 1
+        && (value.ends_with("/") || value.ends_with("\\"))) {
+        let chars = value.chars();
+        if (chars.len() == 3 && chars[1] == ":") {
+            return value;
+        }
+        value = string::byte_slice(value, 0, chars.len() - 1);
+    }
+    return value;
+}
+
+pub fn mod_collapse_underscores(text: String) -> String {
+    var value = text;
+    while (value.contains("__")) {
+        let parts = value.split("__");
+        var joined = "";
+        var i = 0;
+        while (i < parts.len()) {
+            if (i > 0) {
+                joined = joined + "_";
+            }
+            joined = joined + parts[i];
+            i = i + 1;
+        }
+        value = joined;
+    }
+    return value;
+}
+
+pub fn mod_trim_underscores(text: String) -> String {
+    let chars = text.chars();
+    var start = 0;
+    while (start < chars.len() && chars[start] == "_") {
+        start = start + 1;
+    }
+    var end = chars.len();
+    while (end > start && chars[end - 1] == "_") {
+        end = end - 1;
+    }
+    return string::byte_slice(text, start, end);
+}
+
+pub fn mod_basename(path: String) -> String {
+    let chars = path.chars();
+    var last = -1;
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] == "/") {
+            last = i;
+        }
+        i = i + 1;
+    }
+    return string::byte_slice(path, last + 1, chars.len());
+}
+
+pub fn mod_dirname(path: String) -> String {
+    let chars = path.chars();
+    var last = -1;
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] == "/") {
+            last = i;
+        }
+        i = i + 1;
+    }
+    if (last < 0) {
+        return "";
+    }
+    return string::byte_slice(path, 0, last);
+}
+
+pub fn mod_stem(identity: String) -> String {
+    let base = mod_basename(identity);
+    if (base.ends_with(".tess")) {
+        return string::byte_slice(base, 0, base.chars().len() - 5);
+    }
+    return base;
+}
+
+pub fn mod_strip_std_prefix(path: String) -> String {
+    if (path == "std") {
+        return "";
+    }
+    if (path.starts_with("std/")) {
+        return string::byte_slice(path, 4, path.chars().len());
+    }
+    return path;
+}
+
+pub fn mod_normalize_relative(raw: String) -> String {
+    let parts = raw.split("/");
+    var kept: [String] = [];
+    var i = 0;
+    while (i < parts.len()) {
+        let part = parts[i];
+        if (part != "" && part != ".") {
+            if (part == "..") {
+                var popped = false;
+                if (kept.len() > 0) {
+                    let last = kept[kept.len() - 1];
+                    if (last != "..") {
+                        kept.pop();
+                        popped = true;
+                    }
+                }
+                if (!popped) {
+                    kept.push("..");
+                }
+            } else {
+                kept.push(part);
+            }
+        }
+        i = i + 1;
+    }
+    var joined = "";
+    i = 0;
+    while (i < kept.len()) {
+        if (i > 0) {
+            joined = joined + "/";
+        }
+        joined = joined + kept[i];
+        i = i + 1;
+    }
+    return joined;
+}
+
+pub fn mod_join_relative(dir: String, raw: String) -> String {
+    if (dir == "") {
+        return mod_normalize_relative(raw);
+    }
+    return mod_normalize_relative(dir + "/" + raw);
+}
+
+pub fn mod_path_last(path: ast::Path) -> String {
+    if (path.segments.len() == 0) {
+        return "";
+    }
+    return path.segments[path.segments.len() - 1].name;
+}
+
+pub fn mod_type_path_last(ty: ast::TypeExpr) -> String {
+    match (ty.kind) {
+        case TPath(path, _) => {
+            return mod_path_last(path);
+        }
+        default => {
+            return "";
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path validation and keys
+// ---------------------------------------------------------------------------
+
+pub struct ModPathCheck {
+    pub var valid: Bool,
+    pub var normalized: String,
+    pub var message: String,
+}
+
+pub fn mod_path_error(message: String) -> ModPathCheck {
+    return ModPathCheck { valid: false, normalized: "", message: message };
+}
+
+pub fn mod_validate_path(raw: String) -> ModPathCheck {
+    if (raw == "") {
+        return mod_path_error("file import path must not be empty");
+    }
+    if (raw.starts_with("/") || raw.starts_with("\\")) {
+        return mod_path_error("absolute paths are not allowed in file imports");
+    }
+    let chars = raw.chars();
+    if (chars.len() >= 2 && chars[1] == ":" && prelude::is_alpha_char(chars[0])) {
+        return mod_path_error("absolute paths are not allowed in file imports");
+    }
+    if (raw.contains("\\")) {
+        return mod_path_error("file import paths must use `/`");
+    }
+    if (!raw.ends_with(".tess")) {
+        return mod_path_error("file import path must end with `.tess`");
+    }
+    let normalized = mod_normalize_relative(raw);
+    if (normalized == "") {
+        return mod_path_error("file import path must not be empty");
+    }
+    return ModPathCheck { valid: true, normalized: normalized, message: "" };
+}
+
+pub struct ModKeyResult {
+    pub var key: String,
+    pub var used: [String],
+}
+
+/// Appendix A module-key algorithm, mirrored verbatim from the reference
+/// implementation so both compilers derive the same canonical type names.
+pub fn mod_module_key(id: Int, identity: String, used: [String]) -> ModKeyResult {
+    if (id == 0) {
+        return ModKeyResult { key: "", used: used };
+    }
+    let stem = mod_stem(identity);
+    var key = "";
+    let chars = stem.chars();
+    var i = 0;
+    while (i < chars.len()) {
+        let c = chars[i];
+        if (prelude::is_alnum_char(c) || c == "_") {
+            key = key + c;
+        } else {
+            key = key + "_";
+        }
+        i = i + 1;
+    }
+    key = mod_collapse_underscores(key);
+    key = mod_trim_underscores(key);
+    if (key == "") {
+        key = "mod";
+    }
+    let key_chars = key.chars();
+    if (key_chars.len() > 0 && prelude::is_digit_char(key_chars[0])) {
+        key = "_" + key;
+    }
+    if (mod_contains(used, key)) {
+        key = key + "_" + id.to_string();
+        while (mod_contains(used, key)) {
+            key = key + "_";
+        }
+    }
+    used.push(key);
+    return ModKeyResult { key: key, used: used };
+}
+
+// ---------------------------------------------------------------------------
+// Standard library roots (M17)
+// ---------------------------------------------------------------------------
+
+pub struct ModStdRoots {
+    pub var dirs: [String],
+    pub var source: Int,
+}
+
+pub struct ModRootResult {
+    pub var valid: Bool,
+    pub var roots: ModStdRoots,
+    pub var error: String,
+}
+
+pub fn mod_prepare_roots(cli_dirs: [String], env_value: String, has_env: Bool) -> ModRootResult {
+    var raw: [String] = [];
+    var source = 0;
+    if (cli_dirs.len() > 0) {
+        raw = cli_dirs;
+        source = 1;
+    } else if (has_env) {
+        raw = env_value.split(";");
+        source = 2;
+    }
+    var dirs: [String] = [];
+    var i = 0;
+    while (i < raw.len()) {
+        let entry = raw[i];
+        if (entry != "") {
+            if (!mod_is_absolute(entry)) {
+                return ModRootResult {
+                    valid: false,
+                    roots: ModStdRoots { dirs: [], source: source },
+                    error: "stdlib root must be absolute: " + entry,
+                };
+            }
+            let trimmed = mod_trim_end_sep(entry);
+            if (trimmed == "" || !fs::is_dir(trimmed)) {
+                return ModRootResult {
+                    valid: false,
+                    roots: ModStdRoots { dirs: [], source: source },
+                    error: "stdlib root is not a directory: " + trimmed,
+                };
+            }
+            if (!mod_contains(dirs, trimmed)) {
+                dirs.push(trimmed);
+            }
+        }
+        i = i + 1;
+    }
+    return ModRootResult {
+        valid: true,
+        roots: ModStdRoots { dirs: dirs, source: source },
+        error: "",
+    };
+}
+
+pub struct ModStdRes {
+    pub var status: Int,
+    pub var path: String,
+    pub var hits: [String],
+}
+
+pub fn mod_resolve_stdlib(name: String, roots: ModStdRoots) -> ModStdRes {
+    var hits: [String] = [];
+    var i = 0;
+    while (i < roots.dirs.len()) {
+        let candidate = path::join(roots.dirs[i], name + ".tess");
+        if (fs::exists(candidate) && !fs::is_dir(candidate)) {
+            hits.push(candidate);
+        }
+        i = i + 1;
+    }
+    if (hits.len() == 0) {
+        return ModStdRes { status: 2, path: "", hits: hits };
+    }
+    if (hits.len() > 1) {
+        return ModStdRes { status: 3, path: "", hits: hits };
+    }
+    return ModStdRes { status: 1, path: hits[0], hits: hits };
+}
+
+// ---------------------------------------------------------------------------
+// Loader
+// ---------------------------------------------------------------------------
+
+pub struct ModImport {
+    pub var alias: String,
+    pub var kind: Int,
+    pub var module: Int,
+    pub var full: String,
+    pub var line: Int,
+    pub var col: Int,
+    pub var end_line: Int,
+    pub var end_col: Int,
+}
+
+pub struct ModUnit {
+    pub var id: Int,
+    pub var identity: String,
+    pub var physical: String,
+    pub var display: String,
+    pub var key: String,
+    pub var source: String,
+    pub var program: ast::Program,
+    pub var origin: Int,
+    pub var imports: [ModImport],
+    pub var stdlib_root: String,
+    pub var line_base: Int,
+    pub var line_count: Int,
+}
+
+pub struct ModDiag {
+    pub var unit: Int,
+    pub var diag: tok::Diagnostic,
+}
+
+pub struct ModGraph {
+    pub var units: [ModUnit],
+    pub var root: Int,
+    pub var lowered: ast::Program,
+}
+
+pub struct ModLoaded {
+    pub var graph: ModGraph,
+    pub var diagnostics: [ModDiag],
+    pub var root_error: String,
+}
+
+pub struct ModParse {
+    pub var program: ast::Program,
+    pub var diagnostics: [tok::Diagnostic],
+    pub var failed: Bool,
+}
+
+pub fn mod_parse_source(source: String, base_line: Int) -> ModParse {
+    var lexer = lex::Lexer::new_at(source, base_line);
+    lexer.run();
+    var parser = parse::Parser::new(lexer.tokens, lexer.diagnostics);
+    parser.parse_program();
+    var ast_parser = aparse::AstParser::new(lexer.tokens);
+    let program = ast_parser.parse_program();
+    return ModParse {
+        program: program,
+        diagnostics: parser.diagnostics,
+        failed: ast_parser.failed || parser.diagnostics.len() > 0,
+    };
+}
+
+pub struct ModLoader {
+    pub var roots: ModStdRoots,
+    pub var root_dir: String,
+    pub var units: [ModUnit],
+    pub var identities: [String],
+    pub var ids: [Int],
+    pub var stack: [String],
+    pub var diagnostics: [ModDiag],
+    pub var line_cursor: Int,
+}
+
+impl ModLoader {
+    pub fn new(roots: ModStdRoots, root_dir: String) -> ModLoader {
+        return ModLoader {
+            roots: roots,
+            root_dir: root_dir,
+            units: [],
+            identities: [],
+            ids: [],
+            stack: [],
+            diagnostics: [],
+            line_cursor: 1,
+        };
+    }
+
+    pub fn push_diag(
+        self: &var Self,
+        unit: Int,
+        code: String,
+        message: String,
+        line: Int,
+        col: Int,
+        end_line: Int,
+        end_col: Int,
+    ) -> Unit {
+        self.diagnostics.push(ModDiag {
+            unit: unit,
+            diag: tok::Diagnostic {
+                code: code,
+                message: message,
+                line: line,
+                col: col,
+                end_line: end_line,
+                end_col: end_col,
+            },
+        });
+        return;
+    }
+
+    pub fn visit(
+        self: &var Self,
+        identity: String,
+        physical: String,
+        display: String,
+        origin: Int,
+        stdlib_root: String,
+        importer: Int,
+        has_span: Bool,
+        sl: Int,
+        sc: Int,
+        el: Int,
+        ec: Int,
+    ) -> Int {
+        if (mod_contains(self.stack, identity)) {
+            if (importer >= 0 && has_span) {
+                self.push_diag(importer, "E3007", "import cycle detected", sl, sc, el, ec);
+            }
+            return -1;
+        }
+        let known = mod_index_of(self.identities, identity);
+        if (known >= 0) {
+            return self.ids[known];
+        }
+        var source = "";
+        match (fs::read_text(physical)) {
+            case ok(text) => {
+                source = text;
+            }
+            case err(_) => {
+                if (importer >= 0 && has_span) {
+                    self.push_diag(
+                        importer,
+                        "E3005",
+                        "file not found: `" + display + "`",
+                        sl,
+                        sc,
+                        el,
+                        ec,
+                    );
+                }
+                return -1;
+            }
+        }
+
+        let base = self.line_cursor;
+        let count = mod_count_lines(source);
+        self.line_cursor = base + count + 1;
+        let parsed = mod_parse_source(source, base);
+
+        let id = self.units.len();
+        self.units.push(ModUnit {
+            id: id,
+            identity: identity,
+            physical: physical,
+            display: display,
+            key: "",
+            source: source,
+            program: parsed.program,
+            origin: origin,
+            imports: [],
+            stdlib_root: stdlib_root,
+            line_base: base,
+            line_count: count,
+        });
+        self.identities.push(identity);
+        self.ids.push(id);
+        var k = 0;
+        while (k < parsed.diagnostics.len()) {
+            let diag = parsed.diagnostics[k];
+            self.diagnostics.push(ModDiag { unit: id, diag: diag });
+            k = k + 1;
+        }
+        if (parsed.failed) {
+            return id;
+        }
+
+        self.stack.push(identity);
+        var imports: [ModImport] = [];
+        var d = 0;
+        while (d < parsed.program.decls.len()) {
+            let decl = parsed.program.decls[d];
+            match (decl.kind) {
+                case DImportFile(file_import) => {
+                    if (decl.is_pub) {
+                        self.push_diag(
+                            id,
+                            "E3005",
+                            "re-exporting imports is not supported in v0.4",
+                            decl.span.line,
+                            decl.span.col,
+                            decl.span.end_line,
+                            decl.span.end_col,
+                        );
+                    } else {
+                        let checked = mod_validate_path(file_import.path);
+                        if (!checked.valid) {
+                            self.push_diag(
+                                id,
+                                "E3005",
+                                checked.message,
+                                file_import.path_span.line,
+                                file_import.path_span.col,
+                                file_import.path_span.end_line,
+                                file_import.path_span.end_col,
+                            );
+                        } else if (origin == 2) {
+                            let parent = mod_strip_std_prefix(mod_dirname(identity));
+                            let joined = mod_join_relative(parent, checked.normalized);
+                            if (joined == ".." || joined.starts_with("../")) {
+                                self.push_diag(
+                                    id,
+                                    "E3005",
+                                    "standard library file imports must stay inside their root",
+                                    file_import.path_span.line,
+                                    file_import.path_span.col,
+                                    file_import.path_span.end_line,
+                                    file_import.path_span.end_col,
+                                );
+                            } else {
+                                let logical = "std/" + joined;
+                                let child_physical = path::join(mod_dirname(physical), checked.normalized);
+                                let child = self.visit(
+                                    logical,
+                                    child_physical,
+                                    logical,
+                                    2,
+                                    stdlib_root,
+                                    id,
+                                    true,
+                                    file_import.path_span.line,
+                                    file_import.path_span.col,
+                                    file_import.path_span.end_line,
+                                    file_import.path_span.end_col,
+                                );
+                                if (child >= 0) {
+                                    imports.push(ModImport {
+                                        alias: file_import.alias.name,
+                                        kind: 1,
+                                        module: child,
+                                        full: "",
+                                        line: file_import.alias.span.line,
+                                        col: file_import.alias.span.col,
+                                        end_line: file_import.alias.span.end_line,
+                                        end_col: file_import.alias.span.end_col,
+                                    });
+                                }
+                            }
+                        } else {
+                            let dir = mod_dirname(identity);
+                            let child_identity = mod_join_relative(dir, checked.normalized);
+                            let child_physical = path::join(self.root_dir, child_identity);
+                            let child = self.visit(
+                                child_identity,
+                                child_physical,
+                                child_identity,
+                                1,
+                                "",
+                                id,
+                                true,
+                                file_import.path_span.line,
+                                file_import.path_span.col,
+                                file_import.path_span.end_line,
+                                file_import.path_span.end_col,
+                            );
+                            if (child >= 0) {
+                                imports.push(ModImport {
+                                    alias: file_import.alias.name,
+                                    kind: 1,
+                                    module: child,
+                                    full: "",
+                                    line: file_import.alias.span.line,
+                                    col: file_import.alias.span.col,
+                                    end_line: file_import.alias.span.end_line,
+                                    end_col: file_import.alias.span.end_col,
+                                });
+                            }
+                        }
+                    }
+                }
+                case DImport(path) => {
+                    let full = ast::path_text(path);
+                    let segments = path.segments;
+                    var is_std = false;
+                    if (segments.len() > 0 && segments[0].name == "std") {
+                        is_std = true;
+                    }
+                    if (is_std && segments.len() == 2) {
+                        let name = segments[1].name;
+                        if (mod_is_builtin_std(name)) {
+                            imports.push(ModImport {
+                                alias: name,
+                                kind: 0,
+                                module: -1,
+                                full: full,
+                                line: segments[segments.len() - 1].span.line,
+                                col: segments[segments.len() - 1].span.col,
+                                end_line: segments[segments.len() - 1].span.end_line,
+                                end_col: segments[segments.len() - 1].span.end_col,
+                            });
+                        } else {
+                            let resolved = mod_resolve_stdlib(name, self.roots);
+                            if (resolved.status == 0) {
+                                imports.push(ModImport {
+                                    alias: name,
+                                    kind: 0,
+                                    module: -1,
+                                    full: full,
+                                    line: segments[segments.len() - 1].span.line,
+                                    col: segments[segments.len() - 1].span.col,
+                                    end_line: segments[segments.len() - 1].span.end_line,
+                                    end_col: segments[segments.len() - 1].span.end_col,
+                                });
+                            } else if (resolved.status == 1) {
+                                let logical = "std/" + name + ".tess";
+                                let child = self.visit(
+                                    logical,
+                                    resolved.path,
+                                    logical,
+                                    2,
+                                    path::dirname(resolved.path),
+                                    id,
+                                    true,
+                                    path.span.line,
+                                    path.span.col,
+                                    path.span.end_line,
+                                    path.span.end_col,
+                                );
+                                if (child >= 0) {
+                                    imports.push(ModImport {
+                                        alias: name,
+                                        kind: 1,
+                                        module: child,
+                                        full: full,
+                                        line: segments[segments.len() - 1].span.line,
+                                        col: segments[segments.len() - 1].span.col,
+                                        end_line: segments[segments.len() - 1].span.end_line,
+                                        end_col: segments[segments.len() - 1].span.end_col,
+                                    });
+                                }
+                            } else if (resolved.status == 2) {
+                                var message = "standard library module `" + name
+                                    + "` not found in any standard library root";
+                                if (self.roots.dirs.len() == 0) {
+                                    message = message + " (no standard library root configured; pass `--stdlib-dir <dir>` or set `TESS_STDLIB`)";
+                                }
+                                self.push_diag(
+                                    id,
+                                    "E3005",
+                                    message,
+                                    path.span.line,
+                                    path.span.col,
+                                    path.span.end_line,
+                                    path.span.end_col,
+                                );
+                            } else {
+                                self.push_diag(
+                                    id,
+                                    "E3009",
+                                    "standard library module `" + name + "` is ambiguous across roots",
+                                    path.span.line,
+                                    path.span.col,
+                                    path.span.end_line,
+                                    path.span.end_col,
+                                );
+                            }
+                        }
+                    } else if (is_std && segments.len() > 2) {
+                        self.push_diag(
+                            id,
+                            "E3005",
+                            "standard library file modules only support `std::<name>`",
+                            path.span.line,
+                            path.span.col,
+                            path.span.end_line,
+                            path.span.end_col,
+                        );
+                    } else if (segments.len() > 0) {
+                        imports.push(ModImport {
+                            alias: segments[segments.len() - 1].name,
+                            kind: 0,
+                            module: -1,
+                            full: full,
+                            line: segments[segments.len() - 1].span.line,
+                            col: segments[segments.len() - 1].span.col,
+                            end_line: segments[segments.len() - 1].span.end_line,
+                            end_col: segments[segments.len() - 1].span.end_col,
+                        });
+                    }
+                }
+                default => {}
+            }
+            d = d + 1;
+        }
+        self.stack.pop();
+
+        // Alias conflicts: repeated alias, or clash with a top-level declaration.
+        var declared: [String] = [];
+        d = 0;
+        while (d < parsed.program.decls.len()) {
+            let name = mod_decl_name(parsed.program.decls[d]);
+            if (name != "" && !mod_contains(declared, name)) {
+                declared.push(name);
+            }
+            d = d + 1;
+        }
+        var seen: [String] = [];
+        var n = 0;
+        while (n < imports.len()) {
+            let current = imports[n];
+            if (mod_contains(seen, current.alias)) {
+                self.push_diag(
+                    id,
+                    "E3008",
+                    "duplicate import alias `" + current.alias + "`",
+                    current.line,
+                    current.col,
+                    current.end_line,
+                    current.end_col,
+                );
+            } else {
+                seen.push(current.alias);
+            }
+            if (mod_contains(declared, current.alias)) {
+                self.push_diag(
+                    id,
+                    "E3008",
+                    "import alias `" + current.alias + "` conflicts with a top-level declaration",
+                    current.line,
+                    current.col,
+                    current.end_line,
+                    current.end_col,
+                );
+            }
+            n = n + 1;
+        }
+
+        var updated = self.units[id];
+        updated.imports = imports;
+        self.units.set(id, updated);
+        return id;
+    }
+}
+
+pub fn mod_decl_name(decl: ast::Decl) -> String {
+    match (decl.kind) {
+        case DConst(name, _, _) => {
+            return name.name;
+        }
+        case DAlias(name, _) => {
+            return name.name;
+        }
+        case DStruct(name, _, _) => {
+            return name.name;
+        }
+        case DEnum(name, _, _) => {
+            return name.name;
+        }
+        case DTrait(name, _, _) => {
+            return name.name;
+        }
+        case DFn(decl) => {
+            return decl.name.name;
+        }
+        default => {
+            return "";
+        }
+    }
+}
+
+pub fn mod_is_type_decl(kind: ast::DeclKind) -> Bool {
+    match (kind) {
+        case DAlias(_, _) => {
+            return true;
+        }
+        case DStruct(_, _, _) => {
+            return true;
+        }
+        case DEnum(_, _, _) => {
+            return true;
+        }
+        case DTrait(_, _, _) => {
+            return true;
+        }
+        default => {
+            return false;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lowering: canonical names, alias resolution, visibility
+// ---------------------------------------------------------------------------
+
+pub struct ModNameMap {
+    pub var name: String,
+    pub var canonical: String,
+}
+
+pub struct ModVis {
+    pub var unit: Int,
+    pub var name: String,
+    pub var is_pub: Bool,
+}
+
+pub struct ModRewriter {
+    pub var unit: Int,
+    pub var is_root: Bool,
+    pub var key: String,
+    pub var local_types: [ModNameMap],
+    pub var local_values: [ModNameMap],
+    pub var private_types: [String],
+    pub var visibility: [ModVis],
+    pub var unit_keys: [String],
+    pub var unit_displays: [String],
+    pub var aliases: [ModImport],
+    pub var bound: [String],
+    pub var generics: [String],
+    pub var diagnostics: [ModDiag],
+}
+
+pub fn mod_map_lookup(items: [ModNameMap], name: String) -> String {
+    var i = items.len();
+    while (i > 0) {
+        i = i - 1;
+        if (items[i].name == name) {
+            return items[i].canonical;
+        }
+    }
+    return "";
+}
+
+pub fn mod_vis_lookup(items: [ModVis], unit: Int, name: String) -> Int {
+    var i = items.len();
+    while (i > 0) {
+        i = i - 1;
+        if (items[i].unit == unit && items[i].name == name) {
+            if (items[i].is_pub) {
+                return 1;
+            }
+            return 0;
+        }
+    }
+    return -1;
+}
+
+pub fn mod_is_prelude_type(name: String) -> Bool {
+    return name == "Int" || name == "I8" || name == "I16" || name == "I32"
+        || name == "I64" || name == "U8" || name == "U16" || name == "U32"
+        || name == "U64" || name == "Float" || name == "F32" || name == "F64"
+        || name == "Bool" || name == "String" || name == "Char" || name == "Unit"
+        || name == "Error" || name == "Output" || name == "Option" || name == "Result";
+}
+
+pub fn mod_canonical_name(unit: ModUnit, name: String) -> String {
+    if (unit.id == 0 || unit.key == "") {
+        return name;
+    }
+    return unit.key + "::" + name;
+}
+
+impl ModRewriter {
+    pub fn error(self: &var Self, code: String, message: String, span: ast::Span) -> Unit {
+        self.diagnostics.push(ModDiag {
+            unit: self.unit,
+            diag: tok::Diagnostic {
+                code: code,
+                message: message,
+                line: span.line,
+                col: span.col,
+                end_line: span.end_line,
+                end_col: span.end_col,
+            },
+        });
+        return;
+    }
+
+    pub fn canonical(self: &Self, name: String) -> String {
+        if (self.is_root) {
+            return name;
+        }
+        return self.key + "::" + name;
+    }
+
+    pub fn is_bound(self: &Self, name: String) -> Bool {
+        return mod_contains(self.bound, name);
+    }
+
+    pub fn is_generic(self: &Self, name: String) -> Bool {
+        return mod_contains(self.generics, name);
+    }
+
+    pub fn bind(self: &var Self, name: String) -> Unit {
+        if (!mod_contains(self.bound, name)) {
+            self.bound.push(name);
+        }
+        return;
+    }
+
+    pub fn bind_generics(self: &var Self, params: [ast::GenericParam]) -> Unit {
+        var i = 0;
+        while (i < params.len()) {
+            self.generics.push(params[i].name.name);
+            i = i + 1;
+        }
+        return;
+    }
+
+    pub fn unbind_generics(self: &var Self, params: [ast::GenericParam]) -> Unit {
+        var i = 0;
+        while (i < params.len()) {
+            if (self.generics.len() > 0) {
+                self.generics.pop();
+            }
+            i = i + 1;
+        }
+        return;
+    }
+
+    pub fn check_export_visible(
+        self: &var Self,
+        target: Int,
+        member: String,
+        span: ast::Span,
+    ) -> Unit {
+        let visible = mod_vis_lookup(self.visibility, target, member);
+        if (visible == 0) {
+            self.error(
+                "E3002",
+                "`" + member + "` is private in `" + self.unit_displays[target] + "`",
+                span,
+            );
+        }
+        return;
+    }
+
+    pub fn check_exposed_private(
+        self: &var Self,
+        name: String,
+        span: ast::Span,
+        ty: ast::TypeExpr,
+        params: [ast::Param],
+        check_params: Bool,
+    ) -> Unit {
+        if (self.private_types.len() == 0) {
+            return;
+        }
+        var exposed = mod_type_mentions(ty, self.private_types);
+        if (check_params) {
+            var i = 0;
+            while (i < params.len()) {
+                match (params[i].ty) {
+                    case some(param_ty) => {
+                        if (mod_type_mentions(param_ty, self.private_types)) {
+                            exposed = true;
+                        }
+                    }
+                    case none => {}
+                }
+                i = i + 1;
+            }
+        }
+        if (exposed) {
+            self.error(
+                "E3010",
+                "public declaration `" + name + "` exposes a private type",
+                span,
+            );
+        }
+        return;
+    }
+
+    // -- types ----------------------------------------------------------
+
+    pub fn rewrite_type(self: &var Self, ty: ast::TypeExpr) -> ast::TypeExpr {
+        match (ty.kind) {
+            case TPath(path, args) => {
+                let rewritten_path = self.rewrite_type_path(path);
+                var rewritten_args: [ast::TypeExpr] = [];
+                var i = 0;
+                while (i < args.len()) {
+                    rewritten_args.push(self.rewrite_type(args[i]));
+                    i = i + 1;
+                }
+                return ast::TypeExpr {
+                    kind: ast::TypeExprKind::TPath(rewritten_path, rewritten_args),
+                    span: ty.span,
+                };
+            }
+            case TArray(elem) => {
+                return ast::TypeExpr {
+                    kind: ast::TypeExprKind::TArray(self.rewrite_type(elem)),
+                    span: ty.span,
+                };
+            }
+            case TArrayN(elem, len) => {
+                return ast::TypeExpr {
+                    kind: ast::TypeExprKind::TArrayN(self.rewrite_type(elem), self.rewrite_expr(len)),
+                    span: ty.span,
+                };
+            }
+            case TRef(mutable, inner) => {
+                return ast::TypeExpr {
+                    kind: ast::TypeExprKind::TRef(mutable, self.rewrite_type(inner)),
+                    span: ty.span,
+                };
+            }
+            case TFn(params, ret) => {
+                var rewritten: [ast::TypeExpr] = [];
+                var i = 0;
+                while (i < params.len()) {
+                    rewritten.push(self.rewrite_type(params[i]));
+                    i = i + 1;
+                }
+                return ast::TypeExpr {
+                    kind: ast::TypeExprKind::TFn(rewritten, self.rewrite_type(ret)),
+                    span: ty.span,
+                };
+            }
+            case TOption(inner) => {
+                return ast::TypeExpr {
+                    kind: ast::TypeExprKind::TOption(self.rewrite_type(inner)),
+                    span: ty.span,
+                };
+            }
+            default => {
+                return ty;
+            }
+        }
+    }
+
+    pub fn rewrite_type_path(self: &var Self, path: ast::Path) -> ast::Path {
+        if (path.segments.len() == 0) {
+            return path;
+        }
+        let first = path.segments[0].name;
+        if (first == "Self" || mod_is_prelude_type(first) || self.is_generic(first)) {
+            return path;
+        }
+        if (path.segments.len() >= 2) {
+            let target = mod_find_import(self.aliases, first);
+            match (target) {
+                case some(target_import) => {
+                    if (target_import.kind == 1) {
+                        let member = path.segments[1].name;
+                        self.check_export_visible(target_import.module, member, path.span);
+                        let canonical = self.unit_keys[target_import.module] + "::" + member;
+                        var segments: [ast::Ident] = [];
+                        segments.push(ast::ident_new(canonical, path.segments[1].span));
+                        return ast::Path { segments: segments, span: path.span };
+                    }
+                    return path;
+                }
+                case none => {}
+            }
+        }
+        let local = mod_map_lookup(self.local_types, first);
+        if (local != "") {
+            var segments = path.segments;
+            segments.set(0, ast::ident_new(local, path.segments[0].span));
+            return ast::Path { segments: segments, span: path.span };
+        }
+        return path;
+    }
+
+    // -- expressions ------------------------------------------------------
+
+    pub fn rewrite_expr(self: &var Self, expr: ast::Expr) -> ast::Expr {
+        match (expr.kind) {
+            case EPath(path) => {
+                return ast::Expr {
+                    kind: ast::ExprKind::EPath(self.rewrite_value_path(path)),
+                    span: expr.span,
+                };
+            }
+            case ECall(callee, args) => {
+                var rewritten: [ast::Expr] = [];
+                var i = 0;
+                while (i < args.len()) {
+                    rewritten.push(self.rewrite_expr(args[i]));
+                    i = i + 1;
+                }
+                return ast::Expr {
+                    kind: ast::ExprKind::ECall(self.rewrite_expr(callee), rewritten),
+                    span: expr.span,
+                };
+            }
+            case EMethod(receiver, name, args) => {
+                var rewritten: [ast::Expr] = [];
+                var i = 0;
+                while (i < args.len()) {
+                    rewritten.push(self.rewrite_expr(args[i]));
+                    i = i + 1;
+                }
+                return ast::Expr {
+                    kind: ast::ExprKind::EMethod(self.rewrite_expr(receiver), name, rewritten),
+                    span: expr.span,
+                };
+            }
+            case EField(receiver, field) => {
+                return ast::Expr {
+                    kind: ast::ExprKind::EField(self.rewrite_expr(receiver), field),
+                    span: expr.span,
+                };
+            }
+            case EIndex(target, index) => {
+                return ast::Expr {
+                    kind: ast::ExprKind::EIndex(self.rewrite_expr(target), self.rewrite_expr(index)),
+                    span: expr.span,
+                };
+            }
+            case EUnary(op, operand) => {
+                return ast::Expr {
+                    kind: ast::ExprKind::EUnary(op, self.rewrite_expr(operand)),
+                    span: expr.span,
+                };
+            }
+            case EBinary(op, left, right) => {
+                return ast::Expr {
+                    kind: ast::ExprKind::EBinary(
+                        op,
+                        self.rewrite_expr(left),
+                        self.rewrite_expr(right),
+                    ),
+                    span: expr.span,
+                };
+            }
+            case ECast(inner, ty, unsafe_flag) => {
+                return ast::Expr {
+                    kind: ast::ExprKind::ECast(
+                        self.rewrite_expr(inner),
+                        self.rewrite_type(ty),
+                        unsafe_flag,
+                    ),
+                    span: expr.span,
+                };
+            }
+            case ETry(inner) => {
+                return ast::Expr {
+                    kind: ast::ExprKind::ETry(self.rewrite_expr(inner)),
+                    span: expr.span,
+                };
+            }
+            case EArray(items) => {
+                var rewritten: [ast::Expr] = [];
+                var i = 0;
+                while (i < items.len()) {
+                    rewritten.push(self.rewrite_expr(items[i]));
+                    i = i + 1;
+                }
+                return ast::Expr {
+                    kind: ast::ExprKind::EArray(rewritten),
+                    span: expr.span,
+                };
+            }
+            case EArrayRepeat(elem, count) => {
+                return ast::Expr {
+                    kind: ast::ExprKind::EArrayRepeat(
+                        self.rewrite_expr(elem),
+                        self.rewrite_expr(count),
+                    ),
+                    span: expr.span,
+                };
+            }
+            case EStruct(path, fields) => {
+                var rewritten: [ast::FieldInit] = [];
+                var i = 0;
+                while (i < fields.len()) {
+                    rewritten.push(ast::FieldInit {
+                        name: fields[i].name,
+                        value: self.rewrite_expr(fields[i].value),
+                    });
+                    i = i + 1;
+                }
+                return ast::Expr {
+                    kind: ast::ExprKind::EStruct(self.rewrite_type_path(path), rewritten),
+                    span: expr.span,
+                };
+            }
+            case ELambda(params, ret, body) => {
+                var rewritten_params: [ast::Param] = [];
+                var i = 0;
+                while (i < params.len()) {
+                    var param_ty: ast::TypeExpr? = none;
+                    match (params[i].ty) {
+                        case some(inner) => {
+                            param_ty = some(self.rewrite_type(inner));
+                        }
+                        case none => {}
+                    }
+                    rewritten_params.push(ast::Param {
+                        name: params[i].name,
+                        ty: param_ty,
+                        span: params[i].span,
+                    });
+                    self.bind(params[i].name.name);
+                    i = i + 1;
+                }
+                let rewritten_ret = self.rewrite_type(ret);
+                let rewritten_body = self.rewrite_block(body);
+                return ast::Expr {
+                    kind: ast::ExprKind::ELambda(rewritten_params, rewritten_ret, rewritten_body),
+                    span: expr.span,
+                };
+            }
+            case EParen(inner) => {
+                return ast::Expr {
+                    kind: ast::ExprKind::EParen(self.rewrite_expr(inner)),
+                    span: expr.span,
+                };
+            }
+            case EUnsafe(block) => {
+                return ast::Expr {
+                    kind: ast::ExprKind::EUnsafe(self.rewrite_block(block)),
+                    span: expr.span,
+                };
+            }
+            default => {
+                return expr;
+            }
+        }
+    }
+
+    pub fn rewrite_value_path(self: &var Self, path: ast::Path) -> ast::Path {
+        if (path.segments.len() == 0) {
+            return path;
+        }
+        let first = path.segments[0].name;
+        if (path.segments.len() == 1) {
+            if (self.is_bound(first)) {
+                return path;
+            }
+            let local = mod_map_lookup(self.local_values, first);
+            if (local != "") {
+                var segments = path.segments;
+                segments.set(0, ast::ident_new(local, path.segments[0].span));
+                return ast::Path { segments: segments, span: path.span };
+            }
+            return path;
+        }
+        let target = mod_find_import(self.aliases, first);
+        match (target) {
+            case some(target_import) => {
+                if (target_import.kind == 0) {
+                    return path;
+                }
+                let member = path.segments[1].name;
+                self.check_export_visible(target_import.module, member, path.span);
+                let canonical = self.unit_keys[target_import.module] + "::" + member;
+                if (path.segments.len() == 2) {
+                    var segments: [ast::Ident] = [];
+                    segments.push(ast::ident_new(canonical, path.segments[1].span));
+                    return ast::Path { segments: segments, span: path.span };
+                }
+                var segments: [ast::Ident] = [];
+                segments.push(ast::ident_new(canonical, path.segments[1].span));
+                var i = 2;
+                while (i < path.segments.len()) {
+                    segments.push(path.segments[i]);
+                    i = i + 1;
+                }
+                return ast::Path { segments: segments, span: path.span };
+            }
+            case none => {}
+        }
+        let local = mod_map_lookup(self.local_types, first);
+        if (local != "") {
+            var segments = path.segments;
+            segments.set(0, ast::ident_new(local, path.segments[0].span));
+            return ast::Path { segments: segments, span: path.span };
+        }
+        return path;
+    }
+
+    // -- statements -------------------------------------------------------
+
+    pub fn rewrite_block(self: &var Self, block: ast::Block) -> ast::Block {
+        var stmts: [ast::Stmt] = [];
+        var i = 0;
+        while (i < block.stmts.len()) {
+            stmts.push(self.rewrite_stmt(block.stmts[i]));
+            i = i + 1;
+        }
+        return ast::Block { stmts: stmts, span: block.span };
+    }
+
+    pub fn rewrite_stmt(self: &var Self, stmt: ast::Stmt) -> ast::Stmt {
+        match (stmt.kind) {
+            case SLet(mutable, name, ty, value) => {
+                var rewritten_ty: ast::TypeExpr? = none;
+                match (ty) {
+                    case some(inner) => {
+                        rewritten_ty = some(self.rewrite_type(inner));
+                    }
+                    case none => {}
+                }
+                let rewritten_value = self.rewrite_expr(value);
+                self.bind(name.name);
+                return ast::Stmt {
+                    kind: ast::StmtKind::SLet(mutable, name, rewritten_ty, rewritten_value),
+                    span: stmt.span,
+                };
+            }
+            case SExpr(expr) => {
+                return ast::Stmt { kind: ast::StmtKind::SExpr(self.rewrite_expr(expr)), span: stmt.span };
+            }
+            case SAssign(target, op, value) => {
+                return ast::Stmt {
+                    kind: ast::StmtKind::SAssign(
+                        self.rewrite_expr(target),
+                        op,
+                        self.rewrite_expr(value),
+                    ),
+                    span: stmt.span,
+                };
+            }
+            case SIf(item) => {
+                return ast::Stmt {
+                    kind: ast::StmtKind::SIf(self.rewrite_if(item)),
+                    span: stmt.span,
+                };
+            }
+            case SWhile(cond, body) => {
+                return ast::Stmt {
+                    kind: ast::StmtKind::SWhile(
+                        self.rewrite_expr(cond),
+                        self.rewrite_block(body),
+                    ),
+                    span: stmt.span,
+                };
+            }
+            case SFor(name, iter, range_end, body) => {
+                let rewritten_iter = self.rewrite_expr(iter);
+                var rewritten_end: ast::Expr? = none;
+                match (range_end) {
+                    case some(inner) => {
+                        rewritten_end = some(self.rewrite_expr(inner));
+                    }
+                    case none => {}
+                }
+                self.bind(name.name);
+                return ast::Stmt {
+                    kind: ast::StmtKind::SFor(
+                        name,
+                        rewritten_iter,
+                        rewritten_end,
+                        self.rewrite_block(body),
+                    ),
+                    span: stmt.span,
+                };
+            }
+            case SMatch(scrutinee, arms) => {
+                var rewritten: [ast::MatchArm] = [];
+                var i = 0;
+                while (i < arms.len()) {
+                    var pattern = arms[i].pattern;
+                    match (pattern) {
+                        case some(value) => {
+                            pattern = some(self.rewrite_pattern(value));
+                        }
+                        case none => {}
+                    }
+                    rewritten.push(ast::MatchArm {
+                        pattern: pattern,
+                        body: self.rewrite_block(arms[i].body),
+                        span: arms[i].span,
+                    });
+                    i = i + 1;
+                }
+                return ast::Stmt {
+                    kind: ast::StmtKind::SMatch(self.rewrite_expr(scrutinee), rewritten),
+                    span: stmt.span,
+                };
+            }
+            case SReturn(value) => {
+                match (value) {
+                    case some(inner) => {
+                        return ast::Stmt {
+                            kind: ast::StmtKind::SReturn(some(self.rewrite_expr(inner))),
+                            span: stmt.span,
+                        };
+                    }
+                    case none => {
+                        return stmt;
+                    }
+                }
+            }
+            case SBlock(block) => {
+                return ast::Stmt {
+                    kind: ast::StmtKind::SBlock(self.rewrite_block(block)),
+                    span: stmt.span,
+                };
+            }
+            default => {
+                return stmt;
+            }
+        }
+    }
+
+    pub fn rewrite_if(self: &var Self, item: ast::IfStmt) -> ast::IfStmt {
+        var els: ast::ElseBranch? = none;
+        match (item.else_branch) {
+            case some(branch) => {
+                match (branch) {
+                    case EElseIf(nested) => {
+                        els = some(ast::ElseBranch::EElseIf(self.rewrite_if(nested)));
+                    }
+                    case EElse(block) => {
+                        els = some(ast::ElseBranch::EElse(self.rewrite_block(block)));
+                    }
+                }
+            }
+            case none => {}
+        }
+        return ast::IfStmt {
+            cond: self.rewrite_expr(item.cond),
+            then_block: self.rewrite_block(item.then_block),
+            else_branch: els,
+            span: item.span,
+        };
+    }
+
+    pub fn rewrite_pattern(self: &var Self, pattern: ast::Pattern) -> ast::Pattern {
+        match (pattern.kind) {
+            case PLiteral(expr) => {
+                return ast::Pattern {
+                    kind: ast::PatternKind::PLiteral(self.rewrite_expr(expr)),
+                    span: pattern.span,
+                };
+            }
+            case PVariant(name, args) => {
+                var new_args: [ast::Pattern]? = none;
+                match (args) {
+                    case some(items) => {
+                        var rewritten: [ast::Pattern] = [];
+                        var i = 0;
+                        while (i < items.len()) {
+                            rewritten.push(self.rewrite_pattern(items[i]));
+                            i = i + 1;
+                        }
+                        new_args = some(rewritten);
+                    }
+                    case none => {
+                        if (name.name != "some" && name.name != "none"
+                            && name.name != "ok" && name.name != "err") {
+                            self.bind(name.name);
+                        }
+                    }
+                }
+                return ast::Pattern {
+                    kind: ast::PatternKind::PVariant(name, new_args),
+                    span: pattern.span,
+                };
+            }
+            default => {
+                return pattern;
+            }
+        }
+    }
+
+    // -- declarations -----------------------------------------------------
+
+    pub fn rewrite_decl(self: &var Self, decl: ast::Decl) -> ast::Decl? {
+        match (decl.kind) {
+            case DImportFile(_) => {
+                return none;
+            }
+            case DImport(_) => {
+                return some(decl);
+            }
+            case DTest(test_decl) => {
+                if (!self.is_root) {
+                    return none;
+                }
+                let body = self.rewrite_block(test_decl.body);
+                return some(ast::Decl {
+                    kind: ast::DeclKind::DTest(ast::TestDecl {
+                        description: test_decl.description,
+                        body: body,
+                        span: test_decl.span,
+                    }),
+                    is_pub: false,
+                    span: decl.span,
+                });
+            }
+            case DConst(name, ty, value) => {
+                let rewritten_ty = self.rewrite_type(ty);
+                let rewritten_value = self.rewrite_expr(value);
+                if (decl.is_pub) {
+                    self.check_exposed_private(name.name, name.span, rewritten_ty, [], false);
+                }
+                var new_name = name;
+                if (!self.is_root) {
+                    new_name = ast::ident_new(self.canonical(name.name), name.span);
+                }
+                return some(ast::Decl {
+                    kind: ast::DeclKind::DConst(new_name, rewritten_ty, rewritten_value),
+                    is_pub: decl.is_pub,
+                    span: decl.span,
+                });
+            }
+            case DAlias(name, ty) => {
+                let rewritten_ty = self.rewrite_type(ty);
+                if (decl.is_pub) {
+                    self.check_exposed_private(name.name, name.span, rewritten_ty, [], false);
+                }
+                var new_name = name;
+                if (!self.is_root) {
+                    new_name = ast::ident_new(self.canonical(name.name), name.span);
+                }
+                return some(ast::Decl {
+                    kind: ast::DeclKind::DAlias(new_name, rewritten_ty),
+                    is_pub: decl.is_pub,
+                    span: decl.span,
+                });
+            }
+            case DStruct(name, params, fields) => {
+                self.bind_generics(params);
+                var rewritten_fields: [ast::FieldDecl] = [];
+                var i = 0;
+                while (i < fields.len()) {
+                    var default_value: ast::Expr? = none;
+                    match (fields[i].default_value) {
+                        case some(value) => {
+                            default_value = some(self.rewrite_expr(value));
+                        }
+                        case none => {}
+                    }
+                    rewritten_fields.push(ast::FieldDecl {
+                        name: fields[i].name,
+                        ty: self.rewrite_type(fields[i].ty),
+                        mutable: fields[i].mutable,
+                        is_pub: fields[i].is_pub,
+                        default_value: default_value,
+                        span: fields[i].span,
+                    });
+                    i = i + 1;
+                }
+                self.unbind_generics(params);
+                var new_name = name;
+                if (!self.is_root) {
+                    new_name = ast::ident_new(self.canonical(name.name), name.span);
+                }
+                return some(ast::Decl {
+                    kind: ast::DeclKind::DStruct(new_name, params, rewritten_fields),
+                    is_pub: decl.is_pub,
+                    span: decl.span,
+                });
+            }
+            case DEnum(name, params, variants) => {
+                self.bind_generics(params);
+                var rewritten: [ast::EnumVariant] = [];
+                var i = 0;
+                while (i < variants.len()) {
+                    var payload: [ast::TypeExpr] = [];
+                    var j = 0;
+                    while (j < variants[i].payload.len()) {
+                        payload.push(self.rewrite_type(variants[i].payload[j]));
+                        j = j + 1;
+                    }
+                    rewritten.push(ast::EnumVariant {
+                        name: variants[i].name,
+                        payload: payload,
+                        span: variants[i].span,
+                    });
+                    i = i + 1;
+                }
+                self.unbind_generics(params);
+                var new_name = name;
+                if (!self.is_root) {
+                    new_name = ast::ident_new(self.canonical(name.name), name.span);
+                }
+                return some(ast::Decl {
+                    kind: ast::DeclKind::DEnum(new_name, params, rewritten),
+                    is_pub: decl.is_pub,
+                    span: decl.span,
+                });
+            }
+            case DTrait(name, params, methods) => {
+                self.bind_generics(params);
+                var rewritten: [ast::FnSig] = [];
+                var i = 0;
+                while (i < methods.len()) {
+                    rewritten.push(self.rewrite_fn_sig(methods[i]));
+                    i = i + 1;
+                }
+                self.unbind_generics(params);
+                var new_name = name;
+                if (!self.is_root) {
+                    new_name = ast::ident_new(self.canonical(name.name), name.span);
+                }
+                return some(ast::Decl {
+                    kind: ast::DeclKind::DTrait(new_name, params, rewritten),
+                    is_pub: decl.is_pub,
+                    span: decl.span,
+                });
+            }
+            case DImpl(trait_ty, self_ty, methods) => {
+                var rewritten_trait: ast::TypeExpr? = none;
+                match (trait_ty) {
+                    case some(ty) => {
+                        rewritten_trait = some(self.rewrite_type(ty));
+                    }
+                    case none => {}
+                }
+                let rewritten_self = self.rewrite_type(self_ty);
+                let self_name = mod_type_path_last(rewritten_self);
+                let prefix = mod_path_prefix(self_name);
+                if (prefix != "" && prefix != self.key) {
+                    self.error(
+                        "E3011",
+                        "cannot implement a type from another module (`" + self_name + "`)",
+                        rewritten_self.span,
+                    );
+                }
+                var rewritten_methods: [ast::FnDecl] = [];
+                var i = 0;
+                while (i < methods.len()) {
+                    rewritten_methods.push(self.rewrite_fn_decl(methods[i], true));
+                    i = i + 1;
+                }
+                return some(ast::Decl {
+                    kind: ast::DeclKind::DImpl(rewritten_trait, rewritten_self, rewritten_methods),
+                    is_pub: false,
+                    span: decl.span,
+                });
+            }
+            case DFn(decl) => {
+                let original_name = decl.name.name;
+                let name_span = decl.name.span;
+                let rewritten = self.rewrite_fn_decl(decl, false);
+                if (decl.is_pub) {
+                    self.check_exposed_private(
+                        original_name,
+                        name_span,
+                        rewritten.ret,
+                        rewritten.params,
+                        true,
+                    );
+                }
+                return some(ast::Decl {
+                    kind: ast::DeclKind::DFn(rewritten),
+                    is_pub: decl.is_pub,
+                    span: decl.span,
+                });
+            }
+        }
+    }
+
+    pub fn rewrite_fn_sig(self: &var Self, sig: ast::FnSig) -> ast::FnSig {
+        var params: [ast::Param] = [];
+        var i = 0;
+        while (i < sig.params.len()) {
+            var ty: ast::TypeExpr? = none;
+            match (sig.params[i].ty) {
+                case some(inner) => {
+                    ty = some(self.rewrite_type(inner));
+                }
+                case none => {}
+            }
+            params.push(ast::Param {
+                name: sig.params[i].name,
+                ty: ty,
+                span: sig.params[i].span,
+            });
+            i = i + 1;
+        }
+        return ast::FnSig {
+            name: sig.name,
+            params: params,
+            ret: self.rewrite_type(sig.ret),
+            span: sig.span,
+        };
+    }
+
+    pub fn rewrite_fn_decl(self: &var Self, decl: ast::FnDecl, is_method: Bool) -> ast::FnDecl {
+        var new_name = decl.name;
+        if (!self.is_root && !is_method) {
+            new_name = ast::ident_new(self.canonical(decl.name.name), decl.name.span);
+        }
+        self.bind_generics(decl.generics);
+        var params: [ast::Param] = [];
+        var i = 0;
+        while (i < decl.params.len()) {
+            var ty: ast::TypeExpr? = none;
+            match (decl.params[i].ty) {
+                case some(inner) => {
+                    ty = some(self.rewrite_type(inner));
+                }
+                case none => {}
+            }
+            params.push(ast::Param {
+                name: decl.params[i].name,
+                ty: ty,
+                span: decl.params[i].span,
+            });
+            self.bind(decl.params[i].name.name);
+            i = i + 1;
+        }
+        let ret = self.rewrite_type(decl.ret);
+        var where_preds: [ast::WherePred] = [];
+        i = 0;
+        while (i < decl.where_preds.len()) {
+            var bounds: [ast::Path] = [];
+            var j = 0;
+            while (j < decl.where_preds[i].bounds.len()) {
+                bounds.push(self.rewrite_type_path(decl.where_preds[i].bounds[j]));
+                j = j + 1;
+            }
+            where_preds.push(ast::WherePred {
+                name: decl.where_preds[i].name,
+                bounds: bounds,
+                span: decl.where_preds[i].span,
+            });
+            i = i + 1;
+        }
+        let body = self.rewrite_block(decl.body);
+        self.unbind_generics(decl.generics);
+        return ast::FnDecl {
+            name: new_name,
+            is_pub: decl.is_pub,
+            generics: decl.generics,
+            params: params,
+            ret: ret,
+            where_preds: where_preds,
+            body: body,
+            span: decl.span,
+        };
+    }
+}
+
+pub fn mod_find_import(items: [ModImport], alias: String) -> ModImport? {
+    var i = 0;
+    while (i < items.len()) {
+        if (items[i].alias == alias) {
+            return some(items[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+pub fn mod_path_prefix(name: String) -> String {
+    let chars = name.chars();
+    var i = 0;
+    while (i + 1 < chars.len()) {
+        if (chars[i] == ":" && chars[i + 1] == ":") {
+            return string::byte_slice(name, 0, i);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+pub fn mod_type_mentions(ty: ast::TypeExpr, names: [String]) -> Bool {
+    match (ty.kind) {
+        case TPath(path, args) => {
+            let last = mod_path_last(path);
+            if (mod_contains(names, last)) {
+                return true;
+            }
+            var i = 0;
+            while (i < args.len()) {
+                if (mod_type_mentions(args[i], names)) {
+                    return true;
+                }
+                i = i + 1;
+            }
+            return false;
+        }
+        case TArray(elem) => {
+            return mod_type_mentions(elem, names);
+        }
+        case TArrayN(elem, _) => {
+            return mod_type_mentions(elem, names);
+        }
+        case TRef(_, inner) => {
+            return mod_type_mentions(inner, names);
+        }
+        case TFn(params, ret) => {
+            var i = 0;
+            while (i < params.len()) {
+                if (mod_type_mentions(params[i], names)) {
+                    return true;
+                }
+                i = i + 1;
+            }
+            return mod_type_mentions(ret, names);
+        }
+        case TOption(inner) => {
+            return mod_type_mentions(inner, names);
+        }
+        default => {
+            return false;
+        }
+    }
+}
+
+pub fn mod_lower_unit(unit: ModUnit, visibility: [ModVis], unit_keys: [String],
+    unit_displays: [String]) -> ModRewriter {
+    var local_types: [ModNameMap] = [];
+    var local_values: [ModNameMap] = [];
+    var private_types: [String] = [];
+    var i = 0;
+    while (i < unit.program.decls.len()) {
+        let decl = unit.program.decls[i];
+        let name = mod_decl_name(decl);
+        if (name != "") {
+            let canonical = mod_canonical_name(unit, name);
+            if (mod_is_type_decl(decl.kind)) {
+                local_types.push(ModNameMap { name: name, canonical: canonical });
+                if (!decl.is_pub) {
+                    private_types.push(canonical);
+                }
+            } else if (!mod_is_import_kind(decl.kind)) {
+                local_values.push(ModNameMap { name: name, canonical: canonical });
+            }
+        }
+        i = i + 1;
+    }
+    return ModRewriter {
+        unit: unit.id,
+        is_root: unit.id == 0,
+        key: unit.key,
+        local_types: local_types,
+        local_values: local_values,
+        private_types: private_types,
+        visibility: visibility,
+        unit_keys: unit_keys,
+        unit_displays: unit_displays,
+        aliases: unit.imports,
+        bound: [],
+        generics: [],
+        diagnostics: [],
+    };
+}
+
+pub fn mod_is_import_kind(kind: ast::DeclKind) -> Bool {
+    match (kind) {
+        case DImport(_) => {
+            return true;
+        }
+        case DImportFile(_) => {
+            return true;
+        }
+        default => {
+            return false;
+        }
+    }
+}
+
+pub struct ModLowered {
+    pub var program: ast::Program,
+    pub var diagnostics: [ModDiag],
+}
+
+pub fn mod_lower(units: [ModUnit], root: Int) -> ModLowered {
+    var visibility: [ModVis] = [];
+    var unit_keys: [String] = [];
+    var unit_displays: [String] = [];
+    var u = 0;
+    while (u < units.len()) {
+        unit_keys.push(units[u].key);
+        unit_displays.push(units[u].display);
+        var i = 0;
+        while (i < units[u].program.decls.len()) {
+            let decl = units[u].program.decls[i];
+            let name = mod_decl_name(decl);
+            if (name != "") {
+                visibility.push(ModVis {
+                    unit: units[u].id,
+                    name: name,
+                    is_pub: decl.is_pub,
+                });
+            }
+            i = i + 1;
+        }
+        u = u + 1;
+    }
+    var decls: [ast::Decl] = [];
+    var diagnostics: [ModDiag] = [];
+    u = 0;
+    while (u < units.len()) {
+        var rewriter = mod_lower_unit(units[u], visibility, unit_keys, unit_displays);
+        var i = 0;
+        while (i < units[u].program.decls.len()) {
+            match (rewriter.rewrite_decl(units[u].program.decls[i])) {
+                case some(decl) => {
+                    decls.push(decl);
+                }
+                case none => {}
+            }
+            i = i + 1;
+        }
+        var d = 0;
+        while (d < rewriter.diagnostics.len()) {
+            diagnostics.push(rewriter.diagnostics[d]);
+            d = d + 1;
+        }
+        u = u + 1;
+    }
+    return ModLowered {
+        program: ast::Program { decls: decls },
+        diagnostics: diagnostics,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Public entry
+// ---------------------------------------------------------------------------
+
+pub fn mod_load_graph(root: String, roots: ModStdRoots) -> ModLoaded {
+    let root_dir = path::dirname(root);
+    var loader = ModLoader::new(roots, root_dir);
+    let root_id = loader.visit("<root>", root, root, 0, "", -1, false, 0, 0, 0, 0);
+    if (root_id < 0) {
+        return ModLoaded {
+            graph: ModGraph { units: [], root: 0, lowered: ast::program_empty() },
+            diagnostics: loader.diagnostics,
+            root_error: "cannot read " + root,
+        };
+    }
+
+    var used: [String] = [];
+    var u = 0;
+    while (u < loader.units.len()) {
+        var unit = loader.units[u];
+        let result = mod_module_key(unit.id, unit.identity, used);
+        unit.key = result.key;
+        used = result.used;
+        loader.units.set(u, unit);
+        u = u + 1;
+    }
+
+    let lowered = mod_lower(loader.units, root_id);
+    return ModLoaded {
+        graph: ModGraph {
+            units: loader.units,
+            root: root_id,
+            lowered: lowered.program,
+        },
+        diagnostics: concat_mod_diags(loader.diagnostics, lowered.diagnostics),
+        root_error: "",
+    };
+}
+
+pub fn concat_mod_diags(left: [ModDiag], right: [ModDiag]) -> [ModDiag] {
+    var out: [ModDiag] = [];
+    var i = 0;
+    while (i < left.len()) {
+        out.push(left[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < right.len()) {
+        out.push(right[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Find the module owning a (base-shifted) diagnostic line.
+pub fn mod_unit_for_line(graph: ModGraph, line: Int) -> Int {
+    var i = 0;
+    while (i < graph.units.len()) {
+        let unit = graph.units[i];
+        if (line >= unit.line_base && line < unit.line_base + unit.line_count + 1) {
+            return unit.id;
+        }
+        i = i + 1;
+    }
+    if (graph.root >= 0 && graph.root < graph.units.len()) {
+        return graph.root;
+    }
+    return 0;
+}
+
+pub fn mod_unshift_diag(graph: ModGraph, unit: Int, diag: tok::Diagnostic) -> tok::Diagnostic {
+    let base = graph.units[unit].line_base;
+    return tok::Diagnostic {
+        code: diag.code,
+        message: diag.message,
+        line: diag.line - (base - 1),
+        col: diag.col,
+        end_line: diag.end_line - (base - 1),
+        end_col: diag.end_col,
+    };
+}

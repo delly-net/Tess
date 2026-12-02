@@ -1,5 +1,7 @@
 /// Stable ordering: (line, column, code), matching the reference compiler.
-fn diag_before(left: Diagnostic, right: Diagnostic) -> Bool {
+import "10_token.tess" as tok;
+
+pub fn diag_before(left: tok::Diagnostic, right: tok::Diagnostic) -> Bool {
     if (left.line != right.line) {
         return left.line < right.line;
     }
@@ -9,7 +11,7 @@ fn diag_before(left: Diagnostic, right: Diagnostic) -> Bool {
     return left.code < right.code;
 }
 
-fn sort_diagnostics(items: [Diagnostic]) -> [Diagnostic] {
+pub fn sort_diagnostics(items: [tok::Diagnostic]) -> [tok::Diagnostic] {
     var out = items;
     var i = 1;
     while (i < out.len()) {
@@ -26,7 +28,7 @@ fn sort_diagnostics(items: [Diagnostic]) -> [Diagnostic] {
 }
 
 /// Exact diagnostic equality: same code, message and span.
-fn diag_same(left: Diagnostic, right: Diagnostic) -> Bool {
+pub fn diag_same(left: tok::Diagnostic, right: tok::Diagnostic) -> Bool {
     if (left.code != right.code) {
         return false;
     }
@@ -50,8 +52,8 @@ fn diag_same(left: Diagnostic, right: Diagnostic) -> Bool {
 
 /// Drop exact duplicates while preserving the first occurrence, matching the
 /// reference checker's semantic diagnostic `dedup`.
-fn dedup_diagnostics(items: [Diagnostic]) -> [Diagnostic] {
-    var out: [Diagnostic] = [];
+pub fn dedup_diagnostics(items: [tok::Diagnostic]) -> [tok::Diagnostic] {
+    var out: [tok::Diagnostic] = [];
     var i = 0;
     while (i < items.len()) {
         var seen = false;

@@ -4,155 +4,163 @@
 /// unification-based type inference, mutability/borrow basics and match
 /// exhaustiveness, producing E3xxx-E6xxx diagnostics with the same spans.
 
-struct FieldInfo {
-    var name: String,
-    var ty: Ty,
-    var mutable: Bool,
-    var has_default: Bool,
+import "10_token.tess" as tok;
+import "15_ast.tess" as ast;
+import "20_diag.tess" as diagx;
+import "60_ty.tess" as ty;
+import std::string;
+
+pub struct FieldInfo {
+    pub var name: String,
+    pub var ty: ty::Ty,
+    pub var mutable: Bool,
+    pub var has_default: Bool,
+    pub var is_pub: Bool,
 }
 
-struct StructInfo {
-    var name: String,
-    var generics: [String],
-    var fields: [FieldInfo],
+pub struct StructInfo {
+    pub var name: String,
+    pub var generics: [String],
+    pub var fields: [FieldInfo],
 }
 
-struct VariantInfo {
-    var name: String,
-    var fields: [Ty],
+pub struct VariantInfo {
+    pub var name: String,
+    pub var fields: [ty::Ty],
 }
 
-struct EnumInfo {
-    var name: String,
-    var generics: [String],
-    var variants: [VariantInfo],
+pub struct EnumInfo {
+    pub var name: String,
+    pub var generics: [String],
+    pub var variants: [VariantInfo],
 }
 
-struct ParamInfo {
-    var name: String,
-    var ty: Ty,
+pub struct ParamInfo {
+    pub var name: String,
+    pub var ty: ty::Ty,
 }
 
-struct BoundInfo {
-    var generic: String,
-    var bound: String,
+pub struct BoundInfo {
+    pub var generic: String,
+    pub var bound: String,
 }
 
-struct FnInfo {
-    var name: String,
-    var generics: [String],
-    var bounds: [BoundInfo],
-    var params: [ParamInfo],
-    var ret: Ty,
-    var span: Span,
+pub struct FnInfo {
+    pub var name: String,
+    pub var generics: [String],
+    pub var bounds: [BoundInfo],
+    pub var params: [ParamInfo],
+    pub var ret: ty::Ty,
+    pub var span: ast::Span,
 }
 
-struct MethodDef {
-    var name: String,
-    var info: FnInfo,
-    var self_ty: Ty,
+pub struct MethodDef {
+    pub var name: String,
+    pub var info: FnInfo,
+    pub var self_ty: ty::Ty,
+    pub var is_pub: Bool,
 }
 
-struct ImplInfo {
-    var self_name: String,
-    var trait_name: String?,
-    var methods: [MethodDef],
+pub struct ImplInfo {
+    pub var self_name: String,
+    pub var trait_name: String?,
+    pub var methods: [MethodDef],
 }
 
-struct TraitInfo {
-    var name: String,
-    var methods: [MethodDef],
+pub struct TraitInfo {
+    pub var name: String,
+    pub var methods: [MethodDef],
 }
 
-struct TypeKindEntry {
-    var name: String,
-    var kind: String,
-    var generics: [String],
+pub struct TypeKindEntry {
+    pub var name: String,
+    pub var kind: String,
+    pub var generics: [String],
 }
 
-struct AliasInfo {
-    var name: String,
-    var ty: TypeExpr,
+pub struct AliasInfo {
+    pub var name: String,
+    pub var ty: ast::TypeExpr,
 }
 
-struct ConstInfo {
-    var name: String,
-    var ty: Ty,
+pub struct ConstInfo {
+    pub var name: String,
+    pub var ty: ty::Ty,
 }
 
-struct ImportInfo {
-    var alias: String,
-    var full: String,
+pub struct ImportInfo {
+    pub var alias: String,
+    pub var full: String,
 }
 
-struct ModuleFn {
-    var name: String,
-    var info: FnInfo,
+pub struct ModuleFn {
+    pub var name: String,
+    pub var info: FnInfo,
 }
 
-struct ModuleInfo {
-    var name: String,
-    var functions: [ModuleFn],
+pub struct ModuleInfo {
+    pub var name: String,
+    pub var functions: [ModuleFn],
 }
 
-struct LocalVar {
-    var name: String,
-    var ty: Ty,
-    var mutable: Bool,
-    var depth: Int,
+pub struct LocalVar {
+    pub var name: String,
+    pub var ty: ty::Ty,
+    pub var mutable: Bool,
+    pub var depth: Int,
 }
 
-struct SubstEntry {
-    var name: String,
-    var ty: Ty,
+pub struct SubstEntry {
+    pub var name: String,
+    pub var ty: ty::Ty,
 }
 
 /// A borrow stored in a (spec-forbidden) local binding. It stays live until
 /// its scope exits so later borrows of the same place report E5001.
-struct ActiveBorrow {
-    var key: String,
-    var mutable: Bool,
-    var depth: Int,
+pub struct ActiveBorrow {
+    pub var key: String,
+    pub var mutable: Bool,
+    pub var depth: Int,
 }
 
-struct PlaceInfo {
-    var mutable: Bool,
-    var ty: Ty?,
+pub struct PlaceInfo {
+    pub var mutable: Bool,
+    pub var ty: ty::Ty?,
 }
 
 /// One expression's resolved type, keyed by its source span.
 ///
 /// Mirrors `check::TypeTable` in the Rust reference so code generation can
 /// look up the ABI type of every expression the checker visited.
-struct SpanTy {
-    var line: Int,
-    var col: Int,
-    var end_line: Int,
-    var end_col: Int,
-    var ty: Ty,
+pub struct SpanTy {
+    pub var line: Int,
+    pub var col: Int,
+    pub var end_line: Int,
+    pub var end_col: Int,
+    pub var ty: ty::Ty,
 }
 
-struct SemaOutput {
-    var diagnostics: [Diagnostic],
-    var table: [SpanTy],
-    var functions: [FnInfo],
-    var structs: [StructInfo],
-    var enums: [EnumInfo],
-    var impls: [ImplInfo],
-    var traits: [TraitInfo],
-    var type_kinds: [TypeKindEntry],
-    var aliases: [AliasInfo],
-    var consts: [ConstInfo],
-    var imports: [ImportInfo],
-    var modules: [ModuleInfo],
+pub struct SemaOutput {
+    pub var diagnostics: [tok::Diagnostic],
+    pub var table: [SpanTy],
+    pub var functions: [FnInfo],
+    pub var structs: [StructInfo],
+    pub var enums: [EnumInfo],
+    pub var impls: [ImplInfo],
+    pub var traits: [TraitInfo],
+    pub var type_kinds: [TypeKindEntry],
+    pub var aliases: [AliasInfo],
+    pub var consts: [ConstInfo],
+    pub var imports: [ImportInfo],
+    pub var modules: [ModuleInfo],
 }
 
-fn span_ty_same(entry: SpanTy, span: Span) -> Bool {
+pub fn span_ty_same(entry: SpanTy, span: ast::Span) -> Bool {
     return entry.line == span.line && entry.col == span.col
         && entry.end_line == span.end_line && entry.end_col == span.end_col;
 }
 
-fn table_get(table: [SpanTy], span: Span) -> Ty? {
+pub fn table_get(table: [SpanTy], span: ast::Span) -> ty::Ty? {
     var i = table.len();
     while (i > 0) {
         i = i - 1;
@@ -167,7 +175,7 @@ fn table_get(table: [SpanTy], span: Span) -> Ty? {
 // Free helpers
 // ---------------------------------------------------------------------------
 
-fn contains_str(items: [String], value: String) -> Bool {
+pub fn contains_str(items: [String], value: String) -> Bool {
     var i = 0;
     while (i < items.len()) {
         if (items[i] == value) {
@@ -178,7 +186,7 @@ fn contains_str(items: [String], value: String) -> Bool {
     return false;
 }
 
-fn find_subst(entries: [SubstEntry], name: String) -> Ty? {
+pub fn find_subst(entries: [SubstEntry], name: String) -> ty::Ty? {
     var i = 0;
     while (i < entries.len()) {
         if (entries[i].name == name) {
@@ -189,7 +197,7 @@ fn find_subst(entries: [SubstEntry], name: String) -> Ty? {
     return none;
 }
 
-fn generics_of(params: [GenericParam]) -> [String] {
+pub fn generics_of(params: [ast::GenericParam]) -> [String] {
     var out: [String] = [];
     var i = 0;
     while (i < params.len()) {
@@ -199,7 +207,7 @@ fn generics_of(params: [GenericParam]) -> [String] {
     return out;
 }
 
-fn bounds_of(params: [GenericParam], where_preds: [WherePred]) -> [BoundInfo] {
+pub fn bounds_of(params: [ast::GenericParam], where_preds: [ast::WherePred]) -> [BoundInfo] {
     var out: [BoundInfo] = [];
     var i = 0;
     while (i < params.len()) {
@@ -228,14 +236,14 @@ fn bounds_of(params: [GenericParam], where_preds: [WherePred]) -> [BoundInfo] {
     return out;
 }
 
-fn path_last_name(path: Path) -> String {
+pub fn path_last_name(path: ast::Path) -> String {
     if (path.segments.len() == 0) {
         return "";
     }
     return path.segments[path.segments.len() - 1].name;
 }
 
-fn type_path_name(ty: TypeExpr) -> String? {
+pub fn type_path_name(ty: ast::TypeExpr) -> String? {
     match (ty.kind) {
         case TPath(path, _) => {
             return some(path_last_name(path));
@@ -246,7 +254,7 @@ fn type_path_name(ty: TypeExpr) -> String? {
     }
 }
 
-fn is_reserved_type(name: String) -> Bool {
+pub fn is_reserved_type(name: String) -> Bool {
     return name == "Unit" || name == "Bool" || name == "Char" || name == "String"
         || name == "Int" || name == "Int8" || name == "Int16" || name == "Int32"
         || name == "Int64" || name == "UInt8" || name == "UInt16" || name == "UInt32"
@@ -254,68 +262,68 @@ fn is_reserved_type(name: String) -> Bool {
         || name == "Option" || name == "Result";
 }
 
-fn is_prelude_fn(name: String) -> Bool {
+pub fn is_prelude_fn(name: String) -> Bool {
     return name == "print" || name == "eprint" || name == "eprintln"
         || name == "panic" || name == "assert";
 }
 
-fn int_type_from_name(name: String) -> Ty? {
+pub fn int_type_from_name(name: String) -> ty::Ty? {
     if (name == "Int" || name == "Int64") {
-        return some(Ty::TInt("Int64"));
+        return some(ty::Ty::TInt("Int64"));
     }
     if (name == "Int8") {
-        return some(Ty::TInt("Int8"));
+        return some(ty::Ty::TInt("Int8"));
     }
     if (name == "Int16") {
-        return some(Ty::TInt("Int16"));
+        return some(ty::Ty::TInt("Int16"));
     }
     if (name == "Int32") {
-        return some(Ty::TInt("Int32"));
+        return some(ty::Ty::TInt("Int32"));
     }
     if (name == "UInt8") {
-        return some(Ty::TInt("UInt8"));
+        return some(ty::Ty::TInt("UInt8"));
     }
     if (name == "UInt16") {
-        return some(Ty::TInt("UInt16"));
+        return some(ty::Ty::TInt("UInt16"));
     }
     if (name == "UInt32") {
-        return some(Ty::TInt("UInt32"));
+        return some(ty::Ty::TInt("UInt32"));
     }
     if (name == "UInt64") {
-        return some(Ty::TInt("UInt64"));
+        return some(ty::Ty::TInt("UInt64"));
     }
     return none;
 }
 
-fn int_type_from_suffix(suffix: String) -> Ty? {
+pub fn int_type_from_suffix(suffix: String) -> ty::Ty? {
     if (suffix == "i8") {
-        return some(Ty::TInt("Int8"));
+        return some(ty::Ty::TInt("Int8"));
     }
     if (suffix == "i16") {
-        return some(Ty::TInt("Int16"));
+        return some(ty::Ty::TInt("Int16"));
     }
     if (suffix == "i32") {
-        return some(Ty::TInt("Int32"));
+        return some(ty::Ty::TInt("Int32"));
     }
     if (suffix == "i64") {
-        return some(Ty::TInt("Int64"));
+        return some(ty::Ty::TInt("Int64"));
     }
     if (suffix == "u8") {
-        return some(Ty::TInt("UInt8"));
+        return some(ty::Ty::TInt("UInt8"));
     }
     if (suffix == "u16") {
-        return some(Ty::TInt("UInt16"));
+        return some(ty::Ty::TInt("UInt16"));
     }
     if (suffix == "u32") {
-        return some(Ty::TInt("UInt32"));
+        return some(ty::Ty::TInt("UInt32"));
     }
     if (suffix == "u64") {
-        return some(Ty::TInt("UInt64"));
+        return some(ty::Ty::TInt("UInt64"));
     }
     return none;
 }
 
-fn cleaned_int_text(text: String) -> String {
+pub fn cleaned_int_text(text: String) -> String {
     let chars = text.chars();
     var out = "";
     var i = 0;
@@ -328,7 +336,7 @@ fn cleaned_int_text(text: String) -> String {
     return out;
 }
 
-fn int_suffix_len(text: String) -> Int {
+pub fn int_suffix_len(text: String) -> Int {
     if (text.ends_with("i8") || text.ends_with("i16") || text.ends_with("i32")
         || text.ends_with("i64") || text.ends_with("u8") || text.ends_with("u16")
         || text.ends_with("u32") || text.ends_with("u64")) {
@@ -337,7 +345,7 @@ fn int_suffix_len(text: String) -> Int {
     return 0;
 }
 
-fn take_chars(items: [String], count: Int) -> String {
+pub fn take_chars(items: [String], count: Int) -> String {
     var out = "";
     var i = 0;
     while (i < count && i < items.len()) {
@@ -347,7 +355,7 @@ fn take_chars(items: [String], count: Int) -> String {
     return out;
 }
 
-fn parse_int_literal(text: String) -> Int? {
+pub fn parse_int_literal(text: String) -> Int? {
     let cleaned = cleaned_int_text(text);
     let suffix_len = int_suffix_len(cleaned);
     let chars = cleaned.chars();
@@ -410,23 +418,23 @@ fn parse_int_literal(text: String) -> Int? {
     return some(value);
 }
 
-fn int_suffix_ty(text: String) -> Ty? {
+pub fn int_suffix_ty(text: String) -> ty::Ty? {
     let cleaned = cleaned_int_text(text);
     if (int_suffix_len(cleaned) == 0) {
         return none;
     }
-    if (cleaned.ends_with("i8")) { return some(Ty::TInt("Int8")); }
-    if (cleaned.ends_with("i16")) { return some(Ty::TInt("Int16")); }
-    if (cleaned.ends_with("i32")) { return some(Ty::TInt("Int32")); }
-    if (cleaned.ends_with("i64")) { return some(Ty::TInt("Int64")); }
-    if (cleaned.ends_with("u8")) { return some(Ty::TInt("UInt8")); }
-    if (cleaned.ends_with("u16")) { return some(Ty::TInt("UInt16")); }
-    if (cleaned.ends_with("u32")) { return some(Ty::TInt("UInt32")); }
-    if (cleaned.ends_with("u64")) { return some(Ty::TInt("UInt64")); }
+    if (cleaned.ends_with("i8")) { return some(ty::Ty::TInt("Int8")); }
+    if (cleaned.ends_with("i16")) { return some(ty::Ty::TInt("Int16")); }
+    if (cleaned.ends_with("i32")) { return some(ty::Ty::TInt("Int32")); }
+    if (cleaned.ends_with("i64")) { return some(ty::Ty::TInt("Int64")); }
+    if (cleaned.ends_with("u8")) { return some(ty::Ty::TInt("UInt8")); }
+    if (cleaned.ends_with("u16")) { return some(ty::Ty::TInt("UInt16")); }
+    if (cleaned.ends_with("u32")) { return some(ty::Ty::TInt("UInt32")); }
+    if (cleaned.ends_with("u64")) { return some(ty::Ty::TInt("UInt64")); }
     return none;
 }
 
-fn subst_named(ty: Ty, map: [SubstEntry]) -> Ty {
+pub fn subst_named(ty: ty::Ty, map: [SubstEntry]) -> ty::Ty {
     match (ty) {
         case TGeneric(name) => {
             match (find_subst(map, name)) {
@@ -439,46 +447,46 @@ fn subst_named(ty: Ty, map: [SubstEntry]) -> Ty {
             }
         }
         case TArray(inner) => {
-            return Ty::TArray(subst_named(inner, map));
+            return ty::Ty::TArray(subst_named(inner, map));
         }
         case TArrayN(inner, len) => {
-            return Ty::TArrayN(subst_named(inner, map), len);
+            return ty::Ty::TArrayN(subst_named(inner, map), len);
         }
         case TOption(inner) => {
-            return Ty::TOption(subst_named(inner, map));
+            return ty::Ty::TOption(subst_named(inner, map));
         }
         case TResult(ok_ty, err_ty) => {
-            return Ty::TResult(subst_named(ok_ty, map), subst_named(err_ty, map));
+            return ty::Ty::TResult(subst_named(ok_ty, map), subst_named(err_ty, map));
         }
         case TRef(mutable, inner) => {
-            return Ty::TRef(mutable, subst_named(inner, map));
+            return ty::Ty::TRef(mutable, subst_named(inner, map));
         }
         case TFn(params, ret) => {
-            var resolved: [Ty] = [];
+            var resolved: [ty::Ty] = [];
             var i = 0;
             while (i < params.len()) {
                 resolved.push(subst_named(params[i], map));
                 i = i + 1;
             }
-            return Ty::TFn(resolved, subst_named(ret, map));
+            return ty::Ty::TFn(resolved, subst_named(ret, map));
         }
         case TStruct(name, args) => {
-            var mapped: [Ty] = [];
+            var mapped: [ty::Ty] = [];
             var i = 0;
             while (i < args.len()) {
                 mapped.push(subst_named(args[i], map));
                 i = i + 1;
             }
-            return Ty::TStruct(name, mapped);
+            return ty::Ty::TStruct(name, mapped);
         }
         case TEnum(name, args) => {
-            var mapped: [Ty] = [];
+            var mapped: [ty::Ty] = [];
             var i = 0;
             while (i < args.len()) {
                 mapped.push(subst_named(args[i], map));
                 i = i + 1;
             }
-            return Ty::TEnum(name, mapped);
+            return ty::Ty::TEnum(name, mapped);
         }
         default => {
             return ty;
@@ -486,7 +494,7 @@ fn subst_named(ty: Ty, map: [SubstEntry]) -> Ty {
     }
 }
 
-fn subst_generics(ty: Ty, generics: [String], args: [Ty]) -> Ty {
+pub fn subst_generics(ty: ty::Ty, generics: [String], args: [ty::Ty]) -> ty::Ty {
     if (generics.len() == 0) {
         return ty;
     }
@@ -499,12 +507,12 @@ fn subst_generics(ty: Ty, generics: [String], args: [Ty]) -> Ty {
     return subst_named(ty, map);
 }
 
-fn subst_self(ty: Ty, self_ty: Ty) -> Ty {
+pub fn subst_self(ty: ty::Ty, self_ty: ty::Ty) -> ty::Ty {
     var map: [SubstEntry] = [SubstEntry { name: "Self", ty: self_ty }];
     return subst_named(ty, map);
 }
 
-fn ty_contains_ref(ty: Ty) -> Bool {
+pub fn ty_contains_ref(ty: ty::Ty) -> Bool {
     match (ty) {
         case TRef(_, _) => {
             return true;
@@ -545,7 +553,7 @@ fn ty_contains_ref(ty: Ty) -> Bool {
 
 /// True when `ty` stores a reference value. Function types are excluded: a
 /// `fn(&T)` signature mentions a borrow but does not store one.
-fn ty_has_ref_value(ty: Ty) -> Bool {
+pub fn ty_has_ref_value(ty: ty::Ty) -> Bool {
     match (ty) {
         case TRef(_, _) => {
             return true;
@@ -574,7 +582,7 @@ fn ty_has_ref_value(ty: Ty) -> Bool {
     }
 }
 
-fn ty_list_has_ref_value(items: [Ty]) -> Bool {
+pub fn ty_list_has_ref_value(items: [ty::Ty]) -> Bool {
     var i = 0;
     while (i < items.len()) {
         if (ty_has_ref_value(items[i])) {
@@ -585,7 +593,7 @@ fn ty_list_has_ref_value(items: [Ty]) -> Bool {
     return false;
 }
 
-fn ty_list_contains_ref(items: [Ty]) -> Bool {
+pub fn ty_list_contains_ref(items: [ty::Ty]) -> Bool {
     var i = 0;
     while (i < items.len()) {
         if (ty_contains_ref(items[i])) {
@@ -596,17 +604,17 @@ fn ty_list_contains_ref(items: [Ty]) -> Bool {
     return false;
 }
 
-fn fn_ty(info: FnInfo) -> Ty {
-    var params: [Ty] = [];
+pub fn fn_ty(info: FnInfo) -> ty::Ty {
+    var params: [ty::Ty] = [];
     var i = 0;
     while (i < info.params.len()) {
         params.push(info.params[i].ty);
         i = i + 1;
     }
-    return Ty::TFn(params, info.ret);
+    return ty::Ty::TFn(params, info.ret);
 }
 
-fn simple_fn(name: String, params: [Ty], ret: Ty) -> FnInfo {
+pub fn simple_fn(name: String, params: [ty::Ty], ret: ty::Ty) -> FnInfo {
     var infos: [ParamInfo] = [];
     var i = 0;
     while (i < params.len()) {
@@ -621,11 +629,11 @@ fn simple_fn(name: String, params: [Ty], ret: Ty) -> FnInfo {
         bounds: bounds,
         params: infos,
         ret: ret,
-        span: span_new(0, 0, 0, 0),
+        span: ast::span_new(0, 0, 0, 0),
     };
 }
 
-fn place_key(expr: Expr) -> String? {
+pub fn place_key(expr: ast::Expr) -> String? {
     match (expr.kind) {
         case EParen(inner) => {
             return place_key(inner);
@@ -634,7 +642,7 @@ fn place_key(expr: Expr) -> String? {
             return some("self");
         }
         case EPath(path) => {
-            return some(path_text(path));
+            return some(ast::path_text(path));
         }
         case EField(receiver, field) => {
             match (place_key(receiver)) {
@@ -666,40 +674,43 @@ fn place_key(expr: Expr) -> String? {
 // Checker
 // ---------------------------------------------------------------------------
 
-struct FnInstantiation {
-    var params: [Ty],
-    var ret: Ty,
-    var map: [SubstEntry],
+pub struct FnInstantiation {
+    pub var params: [ty::Ty],
+    pub var ret: ty::Ty,
+    pub var map: [SubstEntry],
 }
 
-struct Checker {
-    var diagnostics: [Diagnostic],
-    var infer: Infer,
-    var structs: [StructInfo],
-    var enums: [EnumInfo],
-    var traits: [TraitInfo],
-    var type_kinds: [TypeKindEntry],
-    var aliases: [AliasInfo],
-    var functions: [FnInfo],
-    var consts: [ConstInfo],
-    var impls: [ImplInfo],
-    var imports: [ImportInfo],
-    var modules: [ModuleInfo],
-    var return_ty: Ty,
-    var self_ty: Ty,
-    var has_self: Bool,
-    var generics: [String],
-    var bounds: [BoundInfo],
-    var locals: [LocalVar],
-    var scope_depth: Int,
-    var loop_depth: Int,
-    var recorded: [SpanTy],
-    var borrows: [ActiveBorrow],
+pub struct Checker {
+    pub var diagnostics: [tok::Diagnostic],
+    pub var infer: ty::Infer,
+    pub var structs: [StructInfo],
+    pub var enums: [EnumInfo],
+    pub var traits: [TraitInfo],
+    pub var type_kinds: [TypeKindEntry],
+    pub var aliases: [AliasInfo],
+    pub var functions: [FnInfo],
+    pub var consts: [ConstInfo],
+    pub var impls: [ImplInfo],
+    pub var imports: [ImportInfo],
+    pub var modules: [ModuleInfo],
+    pub var return_ty: ty::Ty,
+    pub var self_ty: ty::Ty,
+    pub var has_self: Bool,
+    pub var generics: [String],
+    pub var bounds: [BoundInfo],
+    pub var locals: [LocalVar],
+    pub var scope_depth: Int,
+    pub var loop_depth: Int,
+    pub var recorded: [SpanTy],
+    pub var borrows: [ActiveBorrow],
+    /// Canonical module key of the declaration currently being checked
+    /// (`""` for the root module). Used for v0.4 `pub` field/method checks.
+    pub var cur_module: String,
 }
 
 impl Checker {
-    fn new() -> Checker {
-        let diagnostics: [Diagnostic] = [];
+    pub fn new() -> Checker {
+        let diagnostics: [tok::Diagnostic] = [];
         let structs: [StructInfo] = [];
         let enums: [EnumInfo] = [];
         let traits: [TraitInfo] = [];
@@ -717,7 +728,7 @@ impl Checker {
         let borrows: [ActiveBorrow] = [];
         return Checker {
             diagnostics: diagnostics,
-            infer: Infer::new(),
+            infer: ty::Infer::new(),
             structs: structs,
             enums: enums,
             traits: traits,
@@ -728,8 +739,8 @@ impl Checker {
             impls: impls,
             imports: imports,
             modules: modules,
-            return_ty: Ty::TUnit,
-            self_ty: Ty::TErr,
+            return_ty: ty::Ty::TUnit,
+            self_ty: ty::Ty::TErr,
             has_self: false,
             generics: generics,
             bounds: bounds,
@@ -738,11 +749,12 @@ impl Checker {
             loop_depth: 0,
             recorded: recorded,
             borrows: borrows,
+            cur_module: "",
         };
     }
 
-    fn error(self: &var Self, code: String, message: String, span: Span) -> Unit {
-        self.diagnostics.push(Diagnostic {
+    pub fn error(self: &var Self, code: String, message: String, span: ast::Span) -> Unit {
+        self.diagnostics.push(tok::Diagnostic {
             code: code,
             message: message,
             line: span.line,
@@ -753,15 +765,15 @@ impl Checker {
         return;
     }
 
-    fn fresh(self: &var Self, kind: String, span: Span, must: Bool) -> Ty {
+    pub fn fresh(self: &var Self, kind: String, span: ast::Span, must: Bool) -> ty::Ty {
         return self.infer.fresh(kind, span, must);
     }
 
-    fn resolve(self: &Self, ty: Ty) -> Ty {
+    pub fn resolve(self: &Self, ty: ty::Ty) -> ty::Ty {
         return self.infer.resolve(ty);
     }
 
-    fn auto_deref(self: &Self, ty: Ty) -> Ty {
+    pub fn auto_deref(self: &Self, ty: ty::Ty) -> ty::Ty {
         var current = self.resolve(ty);
         while (true) {
             match (current) {
@@ -780,18 +792,20 @@ impl Checker {
     // Prelude
     // ----------------------------------------------------------------
 
-    fn install_prelude(self: &var Self) -> Unit {
+    pub fn install_prelude(self: &var Self) -> Unit {
         let error_field_code = FieldInfo {
             name: "code",
-            ty: Ty::TInt("Int64"),
+            ty: ty::Ty::TInt("Int64"),
             mutable: false,
             has_default: false,
+            is_pub: true,
         };
         let error_field_message = FieldInfo {
             name: "message",
-            ty: Ty::TString,
+            ty: ty::Ty::TString,
             mutable: false,
             has_default: false,
+            is_pub: true,
         };
         let error_fields: [FieldInfo] = [error_field_code, error_field_message];
         let error_generics: [String] = [];
@@ -808,21 +822,24 @@ impl Checker {
 
         let output_field_code = FieldInfo {
             name: "code",
-            ty: Ty::TInt("Int64"),
+            ty: ty::Ty::TInt("Int64"),
             mutable: false,
             has_default: false,
+            is_pub: true,
         };
         let output_field_stdout = FieldInfo {
             name: "stdout",
-            ty: Ty::TString,
+            ty: ty::Ty::TString,
             mutable: false,
             has_default: false,
+            is_pub: true,
         };
         let output_field_stderr = FieldInfo {
             name: "stderr",
-            ty: Ty::TString,
+            ty: ty::Ty::TString,
             mutable: false,
             has_default: false,
+            is_pub: true,
         };
         let output_fields: [FieldInfo] = [output_field_code, output_field_stdout, output_field_stderr];
         self.structs.push(StructInfo {
@@ -836,8 +853,8 @@ impl Checker {
             generics: error_generics,
         });
 
-        let error_ty = Ty::TStruct("Error", []);
-        let new_params: [ParamInfo] = [ParamInfo { name: "message", ty: Ty::TString }];
+        let error_ty = ty::Ty::TStruct("Error", []);
+        let new_params: [ParamInfo] = [ParamInfo { name: "message", ty: ty::Ty::TString }];
         let new_fn_bounds: [BoundInfo] = [];
         let new_fn_generics: [String] = [];
         let new_info = FnInfo {
@@ -846,12 +863,13 @@ impl Checker {
             bounds: new_fn_bounds,
             params: new_params,
             ret: error_ty,
-            span: span_new(0, 0, 0, 0),
+            span: ast::span_new(0, 0, 0, 0),
         };
         let new_methods: [MethodDef] = [MethodDef {
             name: "new",
             info: new_info,
             self_ty: error_ty,
+            is_pub: true,
         }];
         self.impls.push(ImplInfo {
             self_name: "Error",
@@ -859,35 +877,35 @@ impl Checker {
             methods: new_methods,
         });
 
-        let unit = Ty::TUnit;
-        let string_ty = Ty::TString;
-        let int_ty = Ty::TInt("Int64");
-        let string_array = Ty::TArray(Ty::TString);
+        let unit = ty::Ty::TUnit;
+        let string_ty = ty::Ty::TString;
+        let int_ty = ty::Ty::TInt("Int64");
+        let string_array = ty::Ty::TArray(ty::Ty::TString);
 
-        let print_params: [Ty] = [string_ty];
+        let print_params: [ty::Ty] = [string_ty];
         self.functions.push(simple_fn("print", print_params, unit));
-        let eprint_params: [Ty] = [string_ty];
+        let eprint_params: [ty::Ty] = [string_ty];
         self.functions.push(simple_fn("eprint", eprint_params, unit));
-        let eprintln_params: [Ty] = [string_ty];
+        let eprintln_params: [ty::Ty] = [string_ty];
         self.functions.push(simple_fn("eprintln", eprintln_params, unit));
-        let panic_params: [Ty] = [string_ty];
+        let panic_params: [ty::Ty] = [string_ty];
         self.functions.push(simple_fn("panic", panic_params, unit));
-        let assert_params: [Ty] = [Ty::TBool, string_ty];
+        let assert_params: [ty::Ty] = [ty::Ty::TBool, string_ty];
         self.functions.push(simple_fn("assert", assert_params, unit));
 
         // std::cli
         var cli_fns: [ModuleFn] = [];
-        let args_params: [Ty] = [];
+        let args_params: [ty::Ty] = [];
         cli_fns.push(ModuleFn {
             name: "args",
             info: simple_fn("args", args_params, string_array),
         });
-        let env_params: [Ty] = [string_ty];
+        let env_params: [ty::Ty] = [string_ty];
         cli_fns.push(ModuleFn {
             name: "env",
-            info: simple_fn("env", env_params, Ty::TOption(Ty::TString)),
+            info: simple_fn("env", env_params, ty::Ty::TOption(ty::Ty::TString)),
         });
-        let exit_params: [Ty] = [int_ty];
+        let exit_params: [ty::Ty] = [int_ty];
         cli_fns.push(ModuleFn {
             name: "exit",
             info: simple_fn("exit", exit_params, unit),
@@ -895,42 +913,42 @@ impl Checker {
         self.modules.push(ModuleInfo { name: "std::cli", functions: cli_fns });
 
         // std::fs
-        let error_value = Ty::TStruct("Error", []);
-        let result_unit = Ty::TResult(Ty::TUnit, error_value);
-        let result_string = Ty::TResult(Ty::TString, error_value);
-        let result_strings = Ty::TResult(Ty::TArray(Ty::TString), error_value);
+        let error_value = ty::Ty::TStruct("Error", []);
+        let result_unit = ty::Ty::TResult(ty::Ty::TUnit, error_value);
+        let result_string = ty::Ty::TResult(ty::Ty::TString, error_value);
+        let result_strings = ty::Ty::TResult(ty::Ty::TArray(ty::Ty::TString), error_value);
         var fs_fns: [ModuleFn] = [];
-        let read_params: [Ty] = [string_ty];
+        let read_params: [ty::Ty] = [string_ty];
         fs_fns.push(ModuleFn {
             name: "read_text",
             info: simple_fn("read_text", read_params, result_string),
         });
-        let write_params: [Ty] = [string_ty, string_ty];
+        let write_params: [ty::Ty] = [string_ty, string_ty];
         fs_fns.push(ModuleFn {
             name: "write_text",
             info: simple_fn("write_text", write_params, result_unit),
         });
-        let copy_params: [Ty] = [string_ty, string_ty];
+        let copy_params: [ty::Ty] = [string_ty, string_ty];
         fs_fns.push(ModuleFn {
             name: "copy",
             info: simple_fn("copy", copy_params, result_unit),
         });
-        let exists_params: [Ty] = [string_ty];
+        let exists_params: [ty::Ty] = [string_ty];
         fs_fns.push(ModuleFn {
             name: "exists",
-            info: simple_fn("exists", exists_params, Ty::TBool),
+            info: simple_fn("exists", exists_params, ty::Ty::TBool),
         });
-        let is_dir_params: [Ty] = [string_ty];
+        let is_dir_params: [ty::Ty] = [string_ty];
         fs_fns.push(ModuleFn {
             name: "is_dir",
-            info: simple_fn("is_dir", is_dir_params, Ty::TBool),
+            info: simple_fn("is_dir", is_dir_params, ty::Ty::TBool),
         });
-        let remove_params: [Ty] = [string_ty];
+        let remove_params: [ty::Ty] = [string_ty];
         fs_fns.push(ModuleFn {
             name: "remove",
             info: simple_fn("remove", remove_params, result_unit),
         });
-        let list_params: [Ty] = [string_ty];
+        let list_params: [ty::Ty] = [string_ty];
         fs_fns.push(ModuleFn {
             name: "list_dir",
             info: simple_fn("list_dir", list_params, result_strings),
@@ -938,34 +956,34 @@ impl Checker {
         self.modules.push(ModuleInfo { name: "std::fs", functions: fs_fns });
 
         // std::io
-        let result_int = Ty::TResult(Ty::TInt("Int64"), Ty::TStruct("Error", []));
+        let result_int = ty::Ty::TResult(ty::Ty::TInt("Int64"), ty::Ty::TStruct("Error", []));
         var io_fns: [ModuleFn] = [];
-        let read_line_params: [Ty] = [];
+        let read_line_params: [ty::Ty] = [];
         io_fns.push(ModuleFn {
             name: "read_line",
             info: simple_fn("read_line", read_line_params, result_string),
         });
-        let io0_params: [Ty] = [];
+        let io0_params: [ty::Ty] = [];
         io_fns.push(ModuleFn {
             name: "stdin",
             info: simple_fn("stdin", io0_params, result_int),
         });
-        let io1_params: [Ty] = [];
+        let io1_params: [ty::Ty] = [];
         io_fns.push(ModuleFn {
             name: "stdout",
             info: simple_fn("stdout", io1_params, result_int),
         });
-        let io2_params: [Ty] = [];
+        let io2_params: [ty::Ty] = [];
         io_fns.push(ModuleFn {
             name: "stderr",
             info: simple_fn("stderr", io2_params, result_int),
         });
-        let write_io_params: [Ty] = [int_ty, string_ty];
+        let write_io_params: [ty::Ty] = [int_ty, string_ty];
         io_fns.push(ModuleFn {
             name: "write",
             info: simple_fn("write", write_io_params, result_unit),
         });
-        let flush_params: [Ty] = [int_ty];
+        let flush_params: [ty::Ty] = [int_ty];
         io_fns.push(ModuleFn {
             name: "flush",
             info: simple_fn("flush", flush_params, result_unit),
@@ -974,88 +992,88 @@ impl Checker {
 
         // std::process
         var process_fns: [ModuleFn] = [];
-        let run_params: [Ty] = [string_ty, Ty::TArray(Ty::TString)];
-        let output_ty = Ty::TStruct("Output", []);
+        let run_params: [ty::Ty] = [string_ty, ty::Ty::TArray(ty::Ty::TString)];
+        let output_ty = ty::Ty::TStruct("Output", []);
         process_fns.push(ModuleFn {
             name: "run",
-            info: simple_fn("run", run_params, Ty::TResult(output_ty, Ty::TStruct("Error", []))),
+            info: simple_fn("run", run_params, ty::Ty::TResult(output_ty, ty::Ty::TStruct("Error", []))),
         });
-        let spawn_params: [Ty] = [string_ty, Ty::TArray(Ty::TString)];
+        let spawn_params: [ty::Ty] = [string_ty, ty::Ty::TArray(ty::Ty::TString)];
         process_fns.push(ModuleFn {
             name: "spawn",
-            info: simple_fn("spawn", spawn_params, Ty::TInt("Int64")),
+            info: simple_fn("spawn", spawn_params, ty::Ty::TInt("Int64")),
         });
-        let poll_params: [Ty] = [Ty::TInt("Int64"), Ty::TInt("Int64")];
+        let poll_params: [ty::Ty] = [ty::Ty::TInt("Int64"), ty::Ty::TInt("Int64")];
         process_fns.push(ModuleFn {
             name: "poll",
-            info: simple_fn("poll", poll_params, Ty::TInt("Int64")),
+            info: simple_fn("poll", poll_params, ty::Ty::TInt("Int64")),
         });
-        let proc_read_params: [Ty] = [Ty::TInt("Int64"), Ty::TInt("Int64")];
+        let proc_read_params: [ty::Ty] = [ty::Ty::TInt("Int64"), ty::Ty::TInt("Int64")];
         process_fns.push(ModuleFn {
             name: "read",
             info: simple_fn("read", proc_read_params, string_ty),
         });
-        let proc_write_params: [Ty] = [Ty::TInt("Int64"), string_ty];
+        let proc_write_params: [ty::Ty] = [ty::Ty::TInt("Int64"), string_ty];
         process_fns.push(ModuleFn {
             name: "write",
-            info: simple_fn("write", proc_write_params, Ty::TInt("Int64")),
+            info: simple_fn("write", proc_write_params, ty::Ty::TInt("Int64")),
         });
-        let wait_params: [Ty] = [Ty::TInt("Int64")];
+        let wait_params: [ty::Ty] = [ty::Ty::TInt("Int64")];
         process_fns.push(ModuleFn {
             name: "wait",
-            info: simple_fn("wait", wait_params, Ty::TInt("Int64")),
+            info: simple_fn("wait", wait_params, ty::Ty::TInt("Int64")),
         });
-        let close_params: [Ty] = [Ty::TInt("Int64")];
+        let close_params: [ty::Ty] = [ty::Ty::TInt("Int64")];
         process_fns.push(ModuleFn {
             name: "close_stdin",
-            info: simple_fn("close_stdin", close_params, Ty::TUnit),
+            info: simple_fn("close_stdin", close_params, ty::Ty::TUnit),
         });
-        let stdin_params: [Ty] = [Ty::TInt("Int64")];
+        let stdin_params: [ty::Ty] = [ty::Ty::TInt("Int64")];
         process_fns.push(ModuleFn {
             name: "stdin_read",
             info: simple_fn("stdin_read", stdin_params, string_ty),
         });
-        let stdout_params: [Ty] = [string_ty];
+        let stdout_params: [ty::Ty] = [string_ty];
         process_fns.push(ModuleFn {
             name: "stdout_write",
-            info: simple_fn("stdout_write", stdout_params, Ty::TInt("Int64")),
+            info: simple_fn("stdout_write", stdout_params, ty::Ty::TInt("Int64")),
         });
         self.modules.push(ModuleInfo { name: "std::process", functions: process_fns });
 
         // std::path
         var path_fns: [ModuleFn] = [];
-        let join_params: [Ty] = [string_ty, string_ty];
+        let join_params: [ty::Ty] = [string_ty, string_ty];
         path_fns.push(ModuleFn {
             name: "join",
             info: simple_fn("join", join_params, string_ty),
         });
-        let basename_params: [Ty] = [string_ty];
+        let basename_params: [ty::Ty] = [string_ty];
         path_fns.push(ModuleFn {
             name: "basename",
             info: simple_fn("basename", basename_params, string_ty),
         });
-        let dirname_params: [Ty] = [string_ty];
+        let dirname_params: [ty::Ty] = [string_ty];
         path_fns.push(ModuleFn {
             name: "dirname",
             info: simple_fn("dirname", dirname_params, string_ty),
         });
-        let extension_params: [Ty] = [string_ty];
+        let extension_params: [ty::Ty] = [string_ty];
         path_fns.push(ModuleFn {
             name: "extension",
-            info: simple_fn("extension", extension_params, Ty::TOption(Ty::TString)),
+            info: simple_fn("extension", extension_params, ty::Ty::TOption(ty::Ty::TString)),
         });
         self.modules.push(ModuleInfo { name: "std::path", functions: path_fns });
 
         var string_fns: [ModuleFn] = [];
-        let byte_slice_params: [Ty] = [string_ty, Ty::TInt("Int64"), Ty::TInt("Int64")];
+        let byte_slice_params: [ty::Ty] = [string_ty, ty::Ty::TInt("Int64"), ty::Ty::TInt("Int64")];
         string_fns.push(ModuleFn {
             name: "byte_slice",
             info: simple_fn("byte_slice", byte_slice_params, string_ty),
         });
-        let byte_find_params: [Ty] = [string_ty, string_ty];
+        let byte_find_params: [ty::Ty] = [string_ty, string_ty];
         string_fns.push(ModuleFn {
             name: "byte_find",
-            info: simple_fn("byte_find", byte_find_params, Ty::TInt("Int64")),
+            info: simple_fn("byte_find", byte_find_params, ty::Ty::TInt("Int64")),
         });
         self.modules.push(ModuleInfo { name: "std::string", functions: string_fns });
         let empty_vec: [ModuleFn] = [];
@@ -1069,7 +1087,7 @@ impl Checker {
     // Lookups
     // ----------------------------------------------------------------
 
-    fn find_struct(self: &Self, name: String) -> StructInfo? {
+    pub fn find_struct(self: &Self, name: String) -> StructInfo? {
         var i = 0;
         while (i < self.structs.len()) {
             if (self.structs[i].name == name) {
@@ -1080,7 +1098,7 @@ impl Checker {
         return none;
     }
 
-    fn find_enum(self: &Self, name: String) -> EnumInfo? {
+    pub fn find_enum(self: &Self, name: String) -> EnumInfo? {
         var i = 0;
         while (i < self.enums.len()) {
             if (self.enums[i].name == name) {
@@ -1091,7 +1109,7 @@ impl Checker {
         return none;
     }
 
-    fn find_type_kind(self: &Self, name: String) -> TypeKindEntry? {
+    pub fn find_type_kind(self: &Self, name: String) -> TypeKindEntry? {
         var i = 0;
         while (i < self.type_kinds.len()) {
             if (self.type_kinds[i].name == name) {
@@ -1102,7 +1120,7 @@ impl Checker {
         return none;
     }
 
-    fn find_alias(self: &Self, name: String) -> AliasInfo? {
+    pub fn find_alias(self: &Self, name: String) -> AliasInfo? {
         var i = 0;
         while (i < self.aliases.len()) {
             if (self.aliases[i].name == name) {
@@ -1113,7 +1131,7 @@ impl Checker {
         return none;
     }
 
-    fn find_fn(self: &Self, name: String) -> FnInfo? {
+    pub fn find_fn(self: &Self, name: String) -> FnInfo? {
         var i = 0;
         while (i < self.functions.len()) {
             if (self.functions[i].name == name) {
@@ -1124,7 +1142,7 @@ impl Checker {
         return none;
     }
 
-    fn find_const(self: &Self, name: String) -> ConstInfo? {
+    pub fn find_const(self: &Self, name: String) -> ConstInfo? {
         var i = 0;
         while (i < self.consts.len()) {
             if (self.consts[i].name == name) {
@@ -1135,7 +1153,7 @@ impl Checker {
         return none;
     }
 
-    fn find_import(self: &Self, alias: String) -> String? {
+    pub fn find_import(self: &Self, alias: String) -> String? {
         var i = 0;
         while (i < self.imports.len()) {
             if (self.imports[i].alias == alias) {
@@ -1146,7 +1164,7 @@ impl Checker {
         return none;
     }
 
-    fn find_module(self: &Self, name: String) -> ModuleInfo? {
+    pub fn find_module(self: &Self, name: String) -> ModuleInfo? {
         var i = 0;
         while (i < self.modules.len()) {
             if (self.modules[i].name == name) {
@@ -1157,7 +1175,7 @@ impl Checker {
         return none;
     }
 
-    fn find_module_fn(self: &Self, module_name: String, fn_name: String) -> FnInfo? {
+    pub fn find_module_fn(self: &Self, module_name: String, fn_name: String) -> FnInfo? {
         match (self.find_module(module_name)) {
             case some(module) => {
                 var i = 0;
@@ -1175,7 +1193,7 @@ impl Checker {
         }
     }
 
-    fn find_assoc_fn(self: &Self, type_name: String, method: String) -> FnInfo? {
+    pub fn find_assoc_fn(self: &Self, type_name: String, method: String) -> FnInfo? {
         var i = 0;
         while (i < self.impls.len()) {
             let info = self.impls[i];
@@ -1200,7 +1218,7 @@ impl Checker {
         return none;
     }
 
-    fn find_method(self: &Self, type_name: String, method: String) -> MethodDef? {
+    pub fn find_method(self: &Self, type_name: String, method: String) -> MethodDef? {
         var i = 0;
         while (i < self.impls.len()) {
             let info = self.impls[i];
@@ -1218,7 +1236,7 @@ impl Checker {
         return none;
     }
 
-    fn find_trait(self: &Self, name: String) -> TraitInfo? {
+    pub fn find_trait(self: &Self, name: String) -> TraitInfo? {
         var i = 0;
         while (i < self.traits.len()) {
             if (self.traits[i].name == name) {
@@ -1229,7 +1247,7 @@ impl Checker {
         return none;
     }
 
-    fn type_name_of(ty: Ty) -> String {
+    pub fn type_name_of(ty: ty::Ty) -> String {
         match (ty) {
             case TStruct(name, _) => {
                 return name;
@@ -1247,7 +1265,7 @@ impl Checker {
     // Collection
     // ----------------------------------------------------------------
 
-    fn register_type(self: &var Self, name: Ident, generics: [String], kind: String) -> Unit {
+    pub fn register_type(self: &var Self, name: ast::Ident, generics: [String], kind: String) -> Unit {
         let key = name.name;
         match (self.find_type_kind(key)) {
             case some(_) => {
@@ -1268,7 +1286,7 @@ impl Checker {
         return;
     }
 
-    fn register_alias(self: &var Self, name: Ident) -> Bool {
+    pub fn register_alias(self: &var Self, name: ast::Ident) -> Bool {
         let key = name.name;
         var duplicate = false;
         match (self.find_type_kind(key)) {
@@ -1289,7 +1307,7 @@ impl Checker {
         return true;
     }
 
-    fn collect(self: &var Self, program: Program) -> Unit {
+    pub fn collect(self: &var Self, program: ast::Program) -> Unit {
         // Imports and type declarations first.
         var i = 0;
         while (i < program.decls.len()) {
@@ -1297,7 +1315,7 @@ impl Checker {
                 case DImport(path) => {
                     let last = path_last_name(path);
                     if (last != "") {
-                        self.imports.push(ImportInfo { alias: last, full: path_text(path) });
+                        self.imports.push(ImportInfo { alias: last, full: ast::path_text(path) });
                     }
                 }
                 default => {}
@@ -1347,7 +1365,7 @@ impl Checker {
                     var j = 0;
                     while (j < fields.len()) {
                         let field = fields[j];
-                        let ty = self.resolve_type(field.ty, scope, Ty::TErr, false, 0);
+                        let ty = self.resolve_type(field.ty, scope, ty::Ty::TErr, false, 0);
                         if (ty_contains_ref(ty)) {
                             self.error(
                                 "E5003",
@@ -1365,6 +1383,7 @@ impl Checker {
                             ty: ty,
                             mutable: field.mutable,
                             has_default: has_default,
+                            is_pub: field.is_pub,
                         });
                         j = j + 1;
                     }
@@ -1390,10 +1409,10 @@ impl Checker {
                     var j = 0;
                     while (j < variants.len()) {
                         let variant = variants[j];
-                        var payload: [Ty] = [];
+                        var payload: [ty::Ty] = [];
                         var k = 0;
                         while (k < variant.payload.len()) {
-                            let ty = self.resolve_type(variant.payload[k], scope, Ty::TErr, false, 0);
+                            let ty = self.resolve_type(variant.payload[k], scope, ty::Ty::TErr, false, 0);
                             if (ty_contains_ref(ty)) {
                                 self.error(
                                     "E5003",
@@ -1425,7 +1444,7 @@ impl Checker {
                     }
                     var scope = generics_of(generics);
                     scope.push("Self");
-                    let self_ty = Ty::TGeneric("Self");
+                    let self_ty = ty::Ty::TGeneric("Self");
                     var methods: [MethodDef] = [];
                     var j = 0;
                     while (j < sigs.len()) {
@@ -1434,6 +1453,7 @@ impl Checker {
                             name: sigs[j].name.name,
                             info: info,
                             self_ty: self_ty,
+                            is_pub: true,
                         });
                         j = j + 1;
                     }
@@ -1464,7 +1484,7 @@ impl Checker {
                         i = i + 1;
                         continue;
                     }
-                    let info = self.build_fn_info(decl, Ty::TErr, false);
+                    let info = self.build_fn_info(decl, ty::Ty::TErr, false);
                     self.functions.push(info);
                 }
                 case DConst(name, ty_expr, _) => {
@@ -1484,7 +1504,7 @@ impl Checker {
                         continue;
                     }
                     let scope: [String] = [];
-                    let ty = self.resolve_type(ty_expr, scope, Ty::TErr, false, 0);
+                    let ty = self.resolve_type(ty_expr, scope, ty::Ty::TErr, false, 0);
                     if (ty_contains_ref(ty)) {
                         self.error(
                             "E5003",
@@ -1496,8 +1516,9 @@ impl Checker {
                 }
                 case DImpl(trait_ty, self_ty_expr, methods) => {
                     let scope: [String] = [];
-                    let self_ty = self.resolve_type(self_ty_expr, scope, Ty::TErr, false, 0);
+                    let self_ty = self.resolve_type(self_ty_expr, scope, ty::Ty::TErr, false, 0);
                     let self_name = Checker::type_name_of(self_ty);
+                    self.cur_module = Checker::module_prefix(self_name);
                     var trait_name: String? = none;
                     match (trait_ty) {
                         case some(expr) => {
@@ -1513,6 +1534,7 @@ impl Checker {
                             name: methods[j].name.name,
                             info: info,
                             self_ty: self_ty,
+                            is_pub: methods[j].is_pub,
                         });
                         j = j + 1;
                     }
@@ -1533,51 +1555,51 @@ impl Checker {
     // Type resolution
     // ----------------------------------------------------------------
 
-    fn resolve_type(
+    pub fn resolve_type(
         self: &var Self,
-        ty: TypeExpr,
+        ty: ast::TypeExpr,
         scope: [String],
-        self_ty: Ty,
+        self_ty: ty::Ty,
         has_self: Bool,
         depth: Int,
-    ) -> Ty {
+    ) -> ty::Ty {
         if (depth > 32) {
             self.error("E3004", "cyclic type alias", ty.span);
-            return Ty::TErr;
+            return ty::Ty::TErr;
         }
         match (ty.kind) {
             case TUnit => {
-                return Ty::TUnit;
+                return ty::Ty::TUnit;
             }
             case TError => {
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
             case TOption(inner) => {
                 let resolved = self.resolve_type(inner, scope, self_ty, has_self, depth);
-                return Ty::TOption(resolved);
+                return ty::Ty::TOption(resolved);
             }
             case TArray(elem) => {
                 let resolved = self.resolve_type(elem, scope, self_ty, has_self, depth);
-                return Ty::TArray(resolved);
+                return ty::Ty::TArray(resolved);
             }
             case TArrayN(elem, len_expr) => {
                 let resolved = self.resolve_type(elem, scope, self_ty, has_self, depth);
                 let len = self.eval_array_len(len_expr);
-                return Ty::TArrayN(resolved, len);
+                return ty::Ty::TArrayN(resolved, len);
             }
             case TRef(mutable, inner) => {
                 let resolved = self.resolve_type(inner, scope, self_ty, has_self, depth);
-                return Ty::TRef(mutable, resolved);
+                return ty::Ty::TRef(mutable, resolved);
             }
             case TFn(params, ret) => {
-                var resolved_params: [Ty] = [];
+                var resolved_params: [ty::Ty] = [];
                 var i = 0;
                 while (i < params.len()) {
                     resolved_params.push(self.resolve_type(params[i], scope, self_ty, has_self, depth));
                     i = i + 1;
                 }
                 let resolved_ret = self.resolve_type(ret, scope, self_ty, has_self, depth);
-                return Ty::TFn(resolved_params, resolved_ret);
+                return ty::Ty::TFn(resolved_params, resolved_ret);
             }
             case TPath(path, args) => {
                 let name = path_last_name(path);
@@ -1588,7 +1610,7 @@ impl Checker {
                     if (has_self) {
                         return self_ty;
                     }
-                    return Ty::TGeneric("Self");
+                    return ty::Ty::TGeneric("Self");
                 }
                 if (contains_str(scope, name)) {
                     if (args.len() > 0) {
@@ -1598,9 +1620,9 @@ impl Checker {
                             ty.span,
                         );
                     }
-                    return Ty::TGeneric(name);
+                    return ty::Ty::TGeneric(name);
                 }
-                var resolved_args: [Ty] = [];
+                var resolved_args: [ty::Ty] = [];
                 var i = 0;
                 while (i < args.len()) {
                     resolved_args.push(self.resolve_type(args[i], scope, self_ty, has_self, depth));
@@ -1624,25 +1646,25 @@ impl Checker {
                 match (self.find_type_kind(name)) {
                     case some(entry) => {
                         if (entry.kind == "struct") {
-                            return Ty::TStruct(name, resolved_args);
+                            return ty::Ty::TStruct(name, resolved_args);
                         }
                         if (entry.kind == "enum") {
-                            return Ty::TEnum(name, resolved_args);
+                            return ty::Ty::TEnum(name, resolved_args);
                         }
                         self.error("E3004", "trait `" + name + "` cannot be used as a type", ty.span);
-                        return Ty::TErr;
+                        return ty::Ty::TErr;
                     }
                     case none => {
                         self.error("E3004", "unknown type `" + name + "`", ty.span);
-                        return Ty::TErr;
+                        return ty::Ty::TErr;
                     }
                 }
             }
         }
-        return Ty::TErr;
+        return ty::Ty::TErr;
     }
 
-    fn builtin_type(self: &var Self, name: String, args: [Ty], span: Span) -> Ty? {
+    pub fn builtin_type(self: &var Self, name: String, args: [ty::Ty], span: ast::Span) -> ty::Ty? {
         if (name == "Unit" || name == "Bool" || name == "Char" || name == "String"
             || name == "Int" || name == "Int8" || name == "Int16" || name == "Int32"
             || name == "Int64" || name == "UInt8" || name == "UInt16" || name == "UInt32"
@@ -1653,46 +1675,46 @@ impl Checker {
                     "`" + name + "` does not take type arguments",
                     span,
                 );
-                return some(Ty::TErr);
+                return some(ty::Ty::TErr);
             }
             if (name == "Unit") {
-                return some(Ty::TUnit);
+                return some(ty::Ty::TUnit);
             }
             if (name == "Bool") {
-                return some(Ty::TBool);
+                return some(ty::Ty::TBool);
             }
             if (name == "Char") {
-                return some(Ty::TChar);
+                return some(ty::Ty::TChar);
             }
             if (name == "String") {
-                return some(Ty::TString);
+                return some(ty::Ty::TString);
             }
             if (name == "Float" || name == "Float64") {
-                return some(Ty::TFloat("Float64"));
+                return some(ty::Ty::TFloat("Float64"));
             }
             if (name == "Float32") {
-                return some(Ty::TFloat("Float32"));
+                return some(ty::Ty::TFloat("Float32"));
             }
             return int_type_from_name(name);
         }
         if (name == "Option") {
             if (args.len() != 1) {
                 self.error("E4002", "`Option` expects exactly 1 type argument", span);
-                return some(Ty::TErr);
+                return some(ty::Ty::TErr);
             }
-            return some(Ty::TOption(args[0]));
+            return some(ty::Ty::TOption(args[0]));
         }
         if (name == "Result") {
             if (args.len() != 2) {
                 self.error("E4002", "`Result` expects exactly 2 type arguments", span);
-                return some(Ty::TErr);
+                return some(ty::Ty::TErr);
             }
-            return some(Ty::TResult(args[0], args[1]));
+            return some(ty::Ty::TResult(args[0], args[1]));
         }
         return none;
     }
 
-    fn eval_array_len(self: &var Self, expr: Expr) -> Int {
+    pub fn eval_array_len(self: &var Self, expr: ast::Expr) -> Int {
         match (expr.kind) {
             case EInt(text) => {
                 match (parse_int_literal(text)) {
@@ -1712,14 +1734,14 @@ impl Checker {
     // Signatures
     // ----------------------------------------------------------------
 
-    fn build_fn_info(self: &var Self, decl: FnDecl, self_ty: Ty, has_self: Bool) -> FnInfo {
+    pub fn build_fn_info(self: &var Self, decl: ast::FnDecl, self_ty: ty::Ty, has_self: Bool) -> FnInfo {
         let generics = generics_of(decl.generics);
         let bounds = bounds_of(decl.generics, decl.where_preds);
         var params: [ParamInfo] = [];
         var i = 0;
         while (i < decl.params.len()) {
             let param = decl.params[i];
-            var ty = Ty::TUnit;
+            var ty = ty::Ty::TUnit;
             match (param.ty) {
                 case some(annotation) => {
                     ty = self.resolve_type(annotation, generics, self_ty, has_self, 0);
@@ -1751,12 +1773,12 @@ impl Checker {
         };
     }
 
-    fn build_sig_info(self: &var Self, sig: FnSig, scope: [String], self_ty: Ty) -> FnInfo {
+    pub fn build_sig_info(self: &var Self, sig: ast::FnSig, scope: [String], self_ty: ty::Ty) -> FnInfo {
         var params: [ParamInfo] = [];
         var i = 0;
         while (i < sig.params.len()) {
             let param = sig.params[i];
-            var ty = Ty::TUnit;
+            var ty = ty::Ty::TUnit;
             match (param.ty) {
                 case some(annotation) => {
                     ty = self.resolve_type(annotation, scope, self_ty, true, 0);
@@ -1785,37 +1807,53 @@ impl Checker {
     // Item checking
     // ----------------------------------------------------------------
 
-    fn check_items(self: &var Self, program: Program) -> Unit {
+    /// `_module::Name` -> `_module`; bare names (root module) -> "".
+    pub fn module_prefix(name: String) -> String {
+        let chars = name.chars();
+        var i = 0;
+        while (i + 1 < chars.len()) {
+            if (chars[i] == ":" && chars[i + 1] == ":") {
+                return string::byte_slice(name, 0, i);
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+
+    pub fn check_items(self: &var Self, program: ast::Program) -> Unit {
         var i = 0;
         while (i < program.decls.len()) {
             match (program.decls[i].kind) {
                 case DConst(name, _, value) => {
+                    self.cur_module = Checker::module_prefix(name.name);
                     let start = self.infer.subst.len();
-                    var declared = Ty::TErr;
+                    var declared = ty::Ty::TErr;
                     match (self.find_const(name.name)) {
                         case some(info) => {
                             declared = info.ty;
                         }
                         case none => {}
                     }
-                    self.begin_fn(Ty::TErr, false, [] , [], []);
+                    self.begin_fn(ty::Ty::TErr, false, [] , [], []);
                     self.return_ty = declared;
                     let value_ty = self.infer_expr(value);
                     self.expect(declared, value_ty, value.span);
                     self.finalize(start);
                 }
                 case DFn(decl) => {
+                    self.cur_module = Checker::module_prefix(decl.name.name);
                     match (self.find_fn(decl.name.name)) {
                         case some(info) => {
-                            self.check_fn(info, decl.body, Ty::TErr, false);
+                            self.check_fn(info, decl.body, ty::Ty::TErr, false);
                         }
                         case none => {}
                     }
                 }
                 case DImpl(_, self_ty_expr, methods) => {
                     let scope: [String] = [];
-                    let self_ty = self.resolve_type(self_ty_expr, scope, Ty::TErr, false, 0);
+                    let self_ty = self.resolve_type(self_ty_expr, scope, ty::Ty::TErr, false, 0);
                     let self_name = Checker::type_name_of(self_ty);
+                    self.cur_module = Checker::module_prefix(self_name);
                     var j = 0;
                     while (j < methods.len()) {
                         let method = methods[j];
@@ -1830,7 +1868,8 @@ impl Checker {
                     }
                 }
                 case DTest(test_decl) => {
-                    self.begin_fn(Ty::TUnit, false, [], [], []);
+                    self.cur_module = "";
+                    self.begin_fn(ty::Ty::TUnit, false, [], [], []);
                     self.check_block(test_decl.body, true);
                 }
                 default => {}
@@ -1840,9 +1879,9 @@ impl Checker {
         return;
     }
 
-    fn begin_fn(
+    pub fn begin_fn(
         self: &var Self,
-        return_ty: Ty,
+        return_ty: ty::Ty,
         has_self: Bool,
         generics: [String],
         bounds: [BoundInfo],
@@ -1850,7 +1889,7 @@ impl Checker {
     ) -> Unit {
         self.return_ty = return_ty;
         self.has_self = has_self;
-        self.self_ty = Ty::TErr;
+        self.self_ty = ty::Ty::TErr;
         self.generics = generics;
         self.bounds = bounds;
         let locals: [LocalVar] = [];
@@ -1861,14 +1900,14 @@ impl Checker {
         self.borrows = borrows;
         var i = 0;
         while (i < params.len()) {
-            self.bind_var(ident_new(params[i].name, span_new(0, 0, 0, 0)),
+            self.bind_var(ast::ident_new(params[i].name, ast::span_new(0, 0, 0, 0)),
                 params[i].ty, Checker::is_mutable_ref(params[i].ty), false);
             i = i + 1;
         }
         return;
     }
 
-    fn is_mutable_ref(ty: Ty) -> Bool {
+    pub fn is_mutable_ref(ty: ty::Ty) -> Bool {
         match (ty) {
             case TRef(mutable, _) => {
                 return mutable;
@@ -1879,7 +1918,7 @@ impl Checker {
         }
     }
 
-    fn check_fn(self: &var Self, info: FnInfo, body: Block, self_ty: Ty, has_self: Bool) -> Unit {
+    pub fn check_fn(self: &var Self, info: FnInfo, body: ast::Block, self_ty: ty::Ty, has_self: Bool) -> Unit {
         let start = self.infer.subst.len();
         self.begin_fn(info.ret, has_self, info.generics, info.bounds, []);
         self.self_ty = self_ty;
@@ -1914,7 +1953,7 @@ impl Checker {
         return;
     }
 
-    fn finalize(self: &var Self, start: Int) -> Unit {
+    pub fn finalize(self: &var Self, start: Int) -> Unit {
         var i = start;
         while (i < self.infer.subst.len()) {
             match (self.infer.subst[i]) {
@@ -1922,9 +1961,9 @@ impl Checker {
                 case none => {
                     let kind = self.infer.kinds[i];
                     if (kind == "int") {
-                        self.infer.subst.set(i, some(Ty::TInt("Int64")));
+                        self.infer.subst.set(i, some(ty::Ty::TInt("Int64")));
                     } else if (kind == "float") {
-                        self.infer.subst.set(i, some(Ty::TFloat("Float64")));
+                        self.infer.subst.set(i, some(ty::Ty::TFloat("Float64")));
                     } else {
                         if (self.infer.must[i]) {
                             let span = self.infer.spans[i];
@@ -1934,7 +1973,7 @@ impl Checker {
                                 span,
                             );
                         }
-                        self.infer.subst.set(i, some(Ty::TErr));
+                        self.infer.subst.set(i, some(ty::Ty::TErr));
                     }
                 }
             }
@@ -1947,12 +1986,12 @@ impl Checker {
     // Scopes
     // ----------------------------------------------------------------
 
-    fn push_scope(self: &var Self) -> Unit {
+    pub fn push_scope(self: &var Self) -> Unit {
         self.scope_depth = self.scope_depth + 1;
         return;
     }
 
-    fn pop_scope(self: &var Self) -> Unit {
+    pub fn pop_scope(self: &var Self) -> Unit {
         while (self.locals.len() > 0) {
             let last = self.locals[self.locals.len() - 1];
             if (last.depth < self.scope_depth) {
@@ -1975,7 +2014,7 @@ impl Checker {
         return;
     }
 
-    fn lookup_var(self: &Self, name: String) -> LocalVar? {
+    pub fn lookup_var(self: &Self, name: String) -> LocalVar? {
         var i = self.locals.len();
         while (i > 0) {
             i = i - 1;
@@ -1986,7 +2025,7 @@ impl Checker {
         return none;
     }
 
-    fn bind_var(self: &var Self, name: Ident, ty: Ty, mutable: Bool, report: Bool) -> Unit {
+    pub fn bind_var(self: &var Self, name: ast::Ident, ty: ty::Ty, mutable: Bool, report: Bool) -> Unit {
         var duplicate = false;
         var i = 0;
         while (i < self.locals.len()) {
@@ -2011,7 +2050,7 @@ impl Checker {
     // Statements
     // ----------------------------------------------------------------
 
-    fn check_block(self: &var Self, block: Block, new_scope: Bool) -> Unit {
+    pub fn check_block(self: &var Self, block: ast::Block, new_scope: Bool) -> Unit {
         if (new_scope) {
             self.push_scope();
         }
@@ -2026,10 +2065,10 @@ impl Checker {
         return;
     }
 
-    fn check_stmt(self: &var Self, stmt: Stmt) -> Unit {
+    pub fn check_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
         match (stmt.kind) {
             case SLet(mutable, name, annotation, value) => {
-                var declared: Ty? = none;
+                var declared: ty::Ty? = none;
                 match (annotation) {
                     case some(ty_expr) => {
                         let resolved = self.resolve_type(
@@ -2087,7 +2126,7 @@ impl Checker {
                 self.expect(target_ty, value_ty, value.span);
                 if (op != "=") {
                     let resolved = self.resolve(target_ty);
-                    let numeric = ty_is_integer(resolved) || ty_is_float(resolved);
+                    let numeric = ty::ty_is_integer(resolved) || ty::ty_is_float(resolved);
                     var allowed = numeric;
                     match (resolved) {
                         case TVar(_) => { allowed = true; }
@@ -2099,7 +2138,7 @@ impl Checker {
                         self.error(
                             "E4008",
                             "compound assignment requires a numeric type, found `"
-                                + ty_display(resolved) + "`",
+                                + ty::ty_display(resolved) + "`",
                             target.span,
                         );
                     }
@@ -2110,7 +2149,7 @@ impl Checker {
             }
             case SWhile(cond, body) => {
                 let cond_ty = self.infer_expr(cond);
-                self.expect(Ty::TBool, cond_ty, cond.span);
+                self.expect(ty::Ty::TBool, cond_ty, cond.span);
                 self.enter_loop();
                 self.check_block(body, true);
                 self.exit_loop();
@@ -2128,7 +2167,7 @@ impl Checker {
                         self.expect(self.return_ty, ty, expr.span);
                     }
                     case none => {
-                        self.expect(self.return_ty, Ty::TUnit, stmt.span);
+                        self.expect(self.return_ty, ty::Ty::TUnit, stmt.span);
                     }
                 }
             }
@@ -2150,21 +2189,21 @@ impl Checker {
         return;
     }
 
-    fn enter_loop(self: &var Self) -> Unit {
+    pub fn enter_loop(self: &var Self) -> Unit {
         self.loop_depth = self.loop_depth + 1;
         return;
     }
 
-    fn exit_loop(self: &var Self) -> Unit {
+    pub fn exit_loop(self: &var Self) -> Unit {
         if (self.loop_depth > 0) {
             self.loop_depth = self.loop_depth - 1;
         }
         return;
     }
 
-    fn check_if(self: &var Self, if_stmt: IfStmt) -> Unit {
+    pub fn check_if(self: &var Self, if_stmt: ast::IfStmt) -> Unit {
         let cond_ty = self.infer_expr(if_stmt.cond);
-        self.expect(Ty::TBool, cond_ty, if_stmt.cond.span);
+        self.expect(ty::Ty::TBool, cond_ty, if_stmt.cond.span);
         self.check_block(if_stmt.then_block, true);
         match (if_stmt.else_branch) {
             case some(branch) => {
@@ -2182,15 +2221,15 @@ impl Checker {
         return;
     }
 
-    fn check_for(self: &var Self, var_name: Ident, iter: Expr, range_end: Expr?, body: Block) -> Unit {
-        var var_ty = Ty::TErr;
+    pub fn check_for(self: &var Self, var_name: ast::Ident, iter: ast::Expr, range_end: ast::Expr?, body: ast::Block) -> Unit {
+        var var_ty = ty::Ty::TErr;
         match (range_end) {
             case some(end_expr) => {
                 let start_ty = self.infer_expr(iter);
                 let end_ty = self.infer_expr(end_expr);
-                self.expect(Ty::TInt("Int64"), start_ty, iter.span);
-                self.expect(Ty::TInt("Int64"), end_ty, end_expr.span);
-                var_ty = Ty::TInt("Int64");
+                self.expect(ty::Ty::TInt("Int64"), start_ty, iter.span);
+                self.expect(ty::Ty::TInt("Int64"), end_ty, end_expr.span);
+                var_ty = ty::Ty::TInt("Int64");
             }
             case none => {
                 let iter_ty = self.infer_expr(iter);
@@ -2203,21 +2242,21 @@ impl Checker {
                         var_ty = elem;
                     }
                     case TString => {
-                        var_ty = Ty::TChar;
+                        var_ty = ty::Ty::TChar;
                     }
                     case TVar(_) => {
-                        var_ty = Ty::TErr;
+                        var_ty = ty::Ty::TErr;
                     }
                     case TErr => {
-                        var_ty = Ty::TErr;
+                        var_ty = ty::Ty::TErr;
                     }
                     default => {
                         self.error(
                             "E4001",
-                            "`for` loop requires an array, found `" + ty_display(resolved) + "`",
+                            "`for` loop requires an array, found `" + ty::ty_display(resolved) + "`",
                             iter.span,
                         );
-                        var_ty = Ty::TErr;
+                        var_ty = ty::Ty::TErr;
                     }
                 }
             }
@@ -2231,7 +2270,7 @@ impl Checker {
         return;
     }
 
-    fn check_match(self: &var Self, scrutinee: Expr, arms: [MatchArm], span: Span) -> Unit {
+    pub fn check_match(self: &var Self, scrutinee: ast::Expr, arms: [ast::MatchArm], span: ast::Span) -> Unit {
         let scrutinee_ty = self.infer_expr(scrutinee);
         var i = 0;
         while (i < arms.len()) {
@@ -2255,7 +2294,7 @@ impl Checker {
     // Patterns
     // ----------------------------------------------------------------
 
-    fn bind_pattern(self: &var Self, pattern: Pattern, scrutinee: Ty) -> Unit {
+    pub fn bind_pattern(self: &var Self, pattern: ast::Pattern, scrutinee: ty::Ty) -> Unit {
         match (pattern.kind) {
             case PWildcard => {}
             case PError => {}
@@ -2265,14 +2304,14 @@ impl Checker {
                     case TOption(_) => {}
                     case TVar(_) => {
                         let fresh = self.fresh("plain", pattern.span, false);
-                        self.expect(scrutinee, Ty::TOption(fresh), pattern.span);
+                        self.expect(scrutinee, ty::Ty::TOption(fresh), pattern.span);
                     }
                     case TErr => {}
                     default => {
                         self.error(
                             "E4001",
                             "`none` pattern requires an Option type, found `"
-                                + ty_display(resolved) + "`",
+                                + ty::ty_display(resolved) + "`",
                             pattern.span,
                         );
                     }
@@ -2289,27 +2328,27 @@ impl Checker {
         return;
     }
 
-    fn bind_variant_pattern(self: &var Self, name: Ident, args: [Pattern]?, scrutinee: Ty, span: Span) -> Unit {
+    pub fn bind_variant_pattern(self: &var Self, name: ast::Ident, args: [ast::Pattern]?, scrutinee: ty::Ty, span: ast::Span) -> Unit {
         if (name.name == "some") {
             let fresh = self.fresh("plain", span, false);
-            self.expect(scrutinee, Ty::TOption(fresh), span);
-            let payload: [Ty] = [fresh];
+            self.expect(scrutinee, ty::Ty::TOption(fresh), span);
+            let payload: [ty::Ty] = [fresh];
             self.bind_variant_args(args, payload, span);
             return;
         }
         if (name.name == "ok") {
             let ok_ty = self.fresh("plain", span, false);
             let err_ty = self.fresh("plain", span, false);
-            self.expect(scrutinee, Ty::TResult(ok_ty, err_ty), span);
-            let payload: [Ty] = [ok_ty];
+            self.expect(scrutinee, ty::Ty::TResult(ok_ty, err_ty), span);
+            let payload: [ty::Ty] = [ok_ty];
             self.bind_variant_args(args, payload, span);
             return;
         }
         if (name.name == "err") {
             let ok_ty = self.fresh("plain", span, false);
             let err_ty = self.fresh("plain", span, false);
-            self.expect(scrutinee, Ty::TResult(ok_ty, err_ty), span);
-            let payload: [Ty] = [err_ty];
+            self.expect(scrutinee, ty::Ty::TResult(ok_ty, err_ty), span);
+            let payload: [ty::Ty] = [err_ty];
             self.bind_variant_args(args, payload, span);
             return;
         }
@@ -2328,7 +2367,7 @@ impl Checker {
                         }
                         if (variant_index >= 0) {
                             let variant = info.variants[variant_index];
-                            var payload: [Ty] = [];
+                            var payload: [ty::Ty] = [];
                             var j = 0;
                             while (j < variant.fields.len()) {
                                 payload.push(subst_generics(variant.fields[j], info.generics, targs));
@@ -2377,7 +2416,7 @@ impl Checker {
                         self.error(
                             "E4001",
                             "pattern `" + name.name + "` does not match type `"
-                                + ty_display(resolved) + "`",
+                                + ty::ty_display(resolved) + "`",
                             span,
                         );
                     }
@@ -2387,8 +2426,8 @@ impl Checker {
         return;
     }
 
-    fn bind_variant_args(self: &var Self, args: [Pattern]?, payload: [Ty], span: Span) -> Unit {
-        var patterns: [Pattern] = [];
+    pub fn bind_variant_args(self: &var Self, args: [ast::Pattern]?, payload: [ty::Ty], span: ast::Span) -> Unit {
+        var patterns: [ast::Pattern] = [];
         match (args) {
             case some(inner) => {
                 patterns = inner;
@@ -2410,7 +2449,7 @@ impl Checker {
         return;
     }
 
-    fn check_exhaustive(self: &var Self, scrutinee: Ty, arms: [MatchArm], span: Span) -> Unit {
+    pub fn check_exhaustive(self: &var Self, scrutinee: ty::Ty, arms: [ast::MatchArm], span: ast::Span) -> Unit {
         var has_default = false;
         var wildcard = false;
         var covered: [String] = [];
@@ -2574,7 +2613,7 @@ impl Checker {
     // Expression inference
     // ----------------------------------------------------------------
 
-    fn int_literal_ty(self: &var Self, text: String, span: Span) -> Ty {
+    pub fn int_literal_ty(self: &var Self, text: String, span: ast::Span) -> ty::Ty {
         match (int_suffix_ty(text)) {
             case some(found) => {
                 return found;
@@ -2584,7 +2623,7 @@ impl Checker {
         return self.fresh("int", span, false);
     }
 
-    fn infer_expr(self: &var Self, expr: Expr) -> Ty {
+    pub fn infer_expr(self: &var Self, expr: ast::Expr) -> ty::Ty {
         let ty = self.infer_expr_inner(expr);
         self.recorded.push(SpanTy {
             line: expr.span.line,
@@ -2596,7 +2635,7 @@ impl Checker {
         return ty;
     }
 
-    fn infer_expr_inner(self: &var Self, expr: Expr) -> Ty {
+    pub fn infer_expr_inner(self: &var Self, expr: ast::Expr) -> ty::Ty {
         let span = expr.span;
         match (expr.kind) {
             case EInt(text) => {
@@ -2604,35 +2643,35 @@ impl Checker {
             }
             case EFloat(text) => {
                 if (text.ends_with("f32")) {
-                    return Ty::TFloat("Float32");
+                    return ty::Ty::TFloat("Float32");
                 }
                 if (text.ends_with("f64")) {
-                    return Ty::TFloat("Float64");
+                    return ty::Ty::TFloat("Float64");
                 }
                 return self.fresh("float", span, false);
             }
             case EStr(_) => {
-                return Ty::TString;
+                return ty::Ty::TString;
             }
             case EChar(_) => {
-                return Ty::TChar;
+                return ty::Ty::TChar;
             }
             case EBool(_) => {
-                return Ty::TBool;
+                return ty::Ty::TBool;
             }
             case EUnit => {
-                return Ty::TUnit;
+                return ty::Ty::TUnit;
             }
             case ENone => {
                 let fresh = self.fresh("plain", span, true);
-                return Ty::TOption(fresh);
+                return ty::Ty::TOption(fresh);
             }
             case ESelf => {
                 if (self.has_self) {
                     return self.self_ty;
                 }
                 self.error("E3001", "`self` is only available inside a method", span);
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
             case EPath(path) => {
                 return self.infer_path_value(path);
@@ -2649,7 +2688,7 @@ impl Checker {
             case EIndex(target, index) => {
                 let target_ty = self.infer_expr(target);
                 let base = self.auto_deref(target_ty);
-                var elem = Ty::TErr;
+                var elem = ty::Ty::TErr;
                 match (base) {
                     case TArray(inner) => {
                         elem = inner;
@@ -2658,22 +2697,22 @@ impl Checker {
                         elem = inner;
                     }
                     case TString => {
-                        elem = Ty::TChar;
+                        elem = ty::Ty::TChar;
                     }
                     case TErr => {
-                        elem = Ty::TErr;
+                        elem = ty::Ty::TErr;
                     }
                     default => {
                         self.error(
                             "E4001",
-                            "cannot index into `" + ty_display(base) + "`",
+                            "cannot index into `" + ty::ty_display(base) + "`",
                             target.span,
                         );
-                        elem = Ty::TErr;
+                        elem = ty::Ty::TErr;
                     }
                 }
                 let index_ty = self.infer_expr(index);
-                self.expect(Ty::TInt("Int64"), index_ty, index.span);
+                self.expect(ty::Ty::TInt("Int64"), index_ty, index.span);
                 return elem;
             }
             case EUnary(op, operand) => {
@@ -2699,15 +2738,15 @@ impl Checker {
                         allowed = true;
                     }
                     default => {
-                        let source_numeric = ty_is_integer(resolved) || ty_is_float(resolved);
-                        let target_numeric = ty_is_integer(target) || ty_is_float(target);
+                        let source_numeric = ty::ty_is_integer(resolved) || ty::ty_is_float(resolved);
+                        let target_numeric = ty::ty_is_integer(target) || ty::ty_is_float(target);
                         if (source_numeric && target_numeric) {
                             allowed = true;
                         }
-                        if (match_char(resolved) && ty_is_integer(target)) {
+                        if (match_char(resolved) && ty::ty_is_integer(target)) {
                             allowed = true;
                         }
-                        if (ty_is_integer(resolved) && match_char(target)) {
+                        if (ty::ty_is_integer(resolved) && match_char(target)) {
                             allowed = true;
                         }
                     }
@@ -2715,8 +2754,8 @@ impl Checker {
                 if (!allowed) {
                     self.error(
                         "E4001",
-                        "cannot cast `" + ty_display(resolved) + "` to `"
-                            + ty_display(target) + "`",
+                        "cannot cast `" + ty::ty_display(resolved) + "` to `"
+                            + ty::ty_display(target) + "`",
                         span,
                     );
                 }
@@ -2728,7 +2767,7 @@ impl Checker {
             case EArray(elems) => {
                 if (elems.len() == 0) {
                     let fresh = self.fresh("plain", span, true);
-                    return Ty::TArray(fresh);
+                    return ty::Ty::TArray(fresh);
                 }
                 let first = self.infer_expr(elems[0]);
                 var i = 1;
@@ -2737,24 +2776,24 @@ impl Checker {
                     self.expect(first, ty, elems[i].span);
                     i = i + 1;
                 }
-                return Ty::TArray(first);
+                return ty::Ty::TArray(first);
             }
             case EArrayRepeat(elem, len) => {
                 let elem_ty = self.infer_expr(elem);
                 let len_ty = self.infer_expr(len);
-                self.expect(Ty::TInt("Int64"), len_ty, len.span);
+                self.expect(ty::Ty::TInt("Int64"), len_ty, len.span);
                 match (len.kind) {
                     case EInt(text) => {
                         match (parse_int_literal(text)) {
                             case some(value) => {
-                                return Ty::TArrayN(elem_ty, value);
+                                return ty::Ty::TArrayN(elem_ty, value);
                             }
                             case none => {}
                         }
                     }
                     default => {}
                 }
-                return Ty::TArray(elem_ty);
+                return ty::Ty::TArray(elem_ty);
             }
             case EStruct(path, fields) => {
                 return self.infer_struct_literal(path, fields, span);
@@ -2767,18 +2806,18 @@ impl Checker {
             }
             case EUnsafe(block) => {
                 self.check_block(block, true);
-                return Ty::TUnit;
+                return ty::Ty::TUnit;
             }
             case EError => {
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
         }
-        return Ty::TErr;
+        return ty::Ty::TErr;
     }
 
-    fn infer_path_value(self: &var Self, path: Path) -> Ty {
+    pub fn infer_path_value(self: &var Self, path: ast::Path) -> ty::Ty {
         if (path.segments.len() == 0) {
-            return Ty::TErr;
+            return ty::Ty::TErr;
         }
         if (path.segments.len() == 1) {
             let name = path.segments[0].name;
@@ -2801,7 +2840,7 @@ impl Checker {
                 case none => {}
             }
             self.error("E3001", "undefined identifier `" + name + "`", path.span);
-            return Ty::TErr;
+            return ty::Ty::TErr;
         }
         let first = path.segments[0].name;
         match (self.find_import(first)) {
@@ -2818,13 +2857,13 @@ impl Checker {
                     "module `" + first + "` has no member `" + key + "`",
                     path.span,
                 );
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
             case none => {}
         }
         if (contains_str(self.generics, first)) {
             self.error("E3001", "associated function must be called directly", path.span);
-            return Ty::TErr;
+            return ty::Ty::TErr;
         }
         if (path.segments.len() == 2) {
             match (self.find_enum(first)) {
@@ -2834,7 +2873,7 @@ impl Checker {
                     while (i < info.variants.len()) {
                         let variant = info.variants[i];
                         if (variant.name == last && variant.fields.len() == 0) {
-                            return Ty::TEnum(first, []);
+                            return ty::Ty::TEnum(first, []);
                         }
                         i = i + 1;
                     }
@@ -2849,11 +2888,11 @@ impl Checker {
             }
             case none => {}
         }
-        self.error("E3001", "undefined identifier `" + path_text(path) + "`", path.span);
-        return Ty::TErr;
+        self.error("E3001", "undefined identifier `" + ast::path_text(path) + "`", path.span);
+        return ty::Ty::TErr;
     }
 
-    fn infer_call(self: &var Self, callee: Expr, args: [Expr], span: Span) -> Ty {
+    pub fn infer_call(self: &var Self, callee: ast::Expr, args: [ast::Expr], span: ast::Span) -> ty::Ty {
         self.check_call_borrows(args);
         match (callee.kind) {
             case EPath(path) => {
@@ -2865,7 +2904,7 @@ impl Checker {
         return self.call_value(callee_ty, args, span);
     }
 
-    fn call_value(self: &var Self, callee_ty: Ty, args: [Expr], span: Span) -> Ty {
+    pub fn call_value(self: &var Self, callee_ty: ty::Ty, args: [ast::Expr], span: ast::Span) -> ty::Ty {
         let resolved = self.resolve(callee_ty);
         match (resolved) {
             case TFn(params, ret) => {
@@ -2883,88 +2922,88 @@ impl Checker {
                     case some(kind) => {
                         if (kind != "plain") {
                             self.error("E4009", "expression is not callable", span);
-                            return Ty::TErr;
+                            return ty::Ty::TErr;
                         }
-                        var param_tys: [Ty] = [];
+                        var param_tys: [ty::Ty] = [];
                         var i = 0;
                         while (i < args.len()) {
                             param_tys.push(self.infer_expr(args[i]));
                             i = i + 1;
                         }
                         let ret = self.fresh("plain", span, true);
-                        let fn_type = Ty::TFn(param_tys, ret);
+                        let fn_type = ty::Ty::TFn(param_tys, ret);
                         self.expect(callee_ty, fn_type, span);
                         return ret;
                     }
                     case none => {
                         self.error("E4009", "expression is not callable", span);
-                        return Ty::TErr;
+                        return ty::Ty::TErr;
                     }
                 }
             }
             case TErr => {
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
             default => {
                 self.error(
                     "E4009",
-                    "`" + ty_display(resolved) + "` is not callable",
+                    "`" + ty::ty_display(resolved) + "` is not callable",
                     span,
                 );
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
         }
     }
 
-    fn infer_path_call(self: &var Self, path: Path, args: [Expr], span: Span) -> Ty {
+    pub fn infer_path_call(self: &var Self, path: ast::Path, args: [ast::Expr], span: ast::Span) -> ty::Ty {
         if (path.segments.len() == 1) {
             let name = path.segments[0].name;
             if (name == "format") {
                 if (args.len() == 0) {
                     self.error("E4002", "`format` requires at least a template argument", span);
-                    return Ty::TErr;
+                    return ty::Ty::TErr;
                 }
                 let template_ty = self.infer_expr(args[0]);
-                self.expect(Ty::TString, template_ty, args[0].span);
+                self.expect(ty::Ty::TString, template_ty, args[0].span);
                 var i = 1;
                 while (i < args.len()) {
                     self.infer_expr(args[i]);
                     i = i + 1;
                 }
-                return Ty::TString;
+                return ty::Ty::TString;
             }
             if (name == "dbg") {
                 if (args.len() != 1) {
                     self.error("E4002", "`dbg` expects exactly 1 argument", span);
-                    return Ty::TErr;
+                    return ty::Ty::TErr;
                 }
                 return self.infer_expr(args[0]);
             }
             if (name == "some") {
                 if (args.len() != 1) {
                     self.error("E4002", "`some` expects exactly 1 argument", span);
-                    return Ty::TErr;
+                    return ty::Ty::TErr;
                 }
                 let inner = self.infer_expr(args[0]);
-                return Ty::TOption(inner);
+                return ty::Ty::TOption(inner);
             }
             if (name == "ok") {
                 if (args.len() != 1) {
                     self.error("E4002", "`ok` expects exactly 1 argument", span);
-                    return Ty::TErr;
+                    return ty::Ty::TErr;
                 }
                 let ok_ty = self.infer_expr(args[0]);
                 let err_ty = self.fresh("plain", span, true);
-                return Ty::TResult(ok_ty, err_ty);
+                return ty::Ty::TResult(ok_ty, err_ty);
             }
             if (name == "err") {
                 if (args.len() != 1) {
                     self.error("E4002", "`err` expects exactly 1 argument", span);
-                    return Ty::TErr;
+                    return ty::Ty::TErr;
                 }
                 let err_ty = self.infer_expr(args[0]);
                 let ok_ty = self.fresh("plain", span, true);
-                return Ty::TResult(ok_ty, err_ty);
+                return ty::Ty::TResult(ok_ty, err_ty);
             }
             match (self.lookup_var(name)) {
                 case some(var_info) => {
@@ -2979,7 +3018,7 @@ impl Checker {
                 case none => {}
             }
             self.error("E3001", "undefined function `" + name + "`", path.span);
-            return Ty::TErr;
+            return ty::Ty::TErr;
         }
 
         let first = path.segments[0].name;
@@ -2997,7 +3036,7 @@ impl Checker {
                     "module `" + first + "` has no function `" + key + "`",
                     path.span,
                 );
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
             case none => {}
         }
@@ -3008,14 +3047,14 @@ impl Checker {
                     "type parameter `" + first + "` has no associated functions",
                     path.span,
                 );
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
             var i = 0;
             while (i < args.len()) {
                 self.infer_expr(args[i]);
                 i = i + 1;
             }
-            return Ty::TGeneric(first);
+            return ty::Ty::TGeneric(first);
         }
         match (self.find_enum(first)) {
             case some(info) => {
@@ -3038,7 +3077,7 @@ impl Checker {
                     "enum `" + first + "` has no variant `" + last + "`",
                     path.span,
                 );
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
             case none => {}
         }
@@ -3051,28 +3090,28 @@ impl Checker {
         }
         self.error(
             "E3001",
-            "undefined function `" + path_text(path) + "`",
+            "undefined function `" + ast::path_text(path) + "`",
             path.span,
         );
-        return Ty::TErr;
+        return ty::Ty::TErr;
     }
 
-    fn construct_variant(
+    pub fn construct_variant(
         self: &var Self,
         enum_name: String,
         info: EnumInfo,
         variant_index: Int,
-        args: [Expr],
-        span: Span,
-    ) -> Ty {
-        var targs: [Ty] = [];
+        args: [ast::Expr],
+        span: ast::Span,
+    ) -> ty::Ty {
+        var targs: [ty::Ty] = [];
         var i = 0;
         while (i < info.generics.len()) {
             targs.push(self.fresh("plain", span, false));
             i = i + 1;
         }
         let variant = info.variants[variant_index];
-        var payload: [Ty] = [];
+        var payload: [ty::Ty] = [];
         i = 0;
         while (i < variant.fields.len()) {
             payload.push(subst_generics(variant.fields[i], info.generics, targs));
@@ -3085,10 +3124,10 @@ impl Checker {
             self.expect(payload[i], ty, args[i].span);
             i = i + 1;
         }
-        return Ty::TEnum(enum_name, targs);
+        return ty::Ty::TEnum(enum_name, targs);
     }
 
-    fn call_fn(self: &var Self, info: FnInfo, args: [Expr], span: Span) -> Ty {
+    pub fn call_fn(self: &var Self, info: FnInfo, args: [ast::Expr], span: ast::Span) -> ty::Ty {
         let inst = self.instantiate_fn(info);
         self.check_arg_count(inst.params.len(), args.len(), span);
         var i = 0;
@@ -3101,7 +3140,7 @@ impl Checker {
         return inst.ret;
     }
 
-    fn instantiate_fn(self: &var Self, info: FnInfo) -> FnInstantiation {
+    pub fn instantiate_fn(self: &var Self, info: FnInfo) -> FnInstantiation {
         var map: [SubstEntry] = [];
         var i = 0;
         while (i < info.generics.len()) {
@@ -3111,7 +3150,7 @@ impl Checker {
             });
             i = i + 1;
         }
-        var params: [Ty] = [];
+        var params: [ty::Ty] = [];
         i = 0;
         while (i < info.params.len()) {
             params.push(subst_named(info.params[i].ty, map));
@@ -3121,13 +3160,13 @@ impl Checker {
         return FnInstantiation { params: params, ret: ret, map: map };
     }
 
-    fn infer_method_call(
+    pub fn infer_method_call(
         self: &var Self,
-        receiver: Expr,
-        method: Ident,
-        args: [Expr],
-        span: Span,
-    ) -> Ty {
+        receiver: ast::Expr,
+        method: ast::Ident,
+        args: [ast::Expr],
+        span: ast::Span,
+    ) -> ty::Ty {
         self.check_call_borrows(args);
         let recv_ty = self.infer_expr(receiver);
         let base = self.auto_deref(recv_ty);
@@ -3174,33 +3213,41 @@ impl Checker {
                     "cannot infer the receiver type for method `" + method.name + "`",
                     receiver.span,
                 );
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
             case TErr => {
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
             default => {
                 self.error(
                     "E4006",
-                    "type `" + ty_display(base) + "` has no method `" + method.name + "`",
+                    "type `" + ty::ty_display(base) + "` has no method `" + method.name + "`",
                     method.span,
                 );
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
         }
     }
 
-    fn method_on_named(
+    pub fn method_on_named(
         self: &var Self,
         name: String,
-        recv_ty: Ty,
-        receiver: Expr,
-        method: Ident,
-        args: [Expr],
-        span: Span,
-    ) -> Ty {
+        recv_ty: ty::Ty,
+        receiver: ast::Expr,
+        method: ast::Ident,
+        args: [ast::Expr],
+        span: ast::Span,
+    ) -> ty::Ty {
         match (self.find_method(name, method.name)) {
             case some(def) => {
+                let module_key = Checker::module_prefix(name);
+                if (module_key != "" && module_key != self.cur_module && !def.is_pub) {
+                    self.error(
+                        "E3002",
+                        "method `" + method.name + "` is private",
+                        method.span,
+                    );
+                }
                 let inst = self.instantiate_fn(def.info);
                 if (inst.params.len() == 0) {
                     self.error(
@@ -3228,20 +3275,20 @@ impl Checker {
                     "type `" + name + "` has no method `" + method.name + "`",
                     method.span,
                 );
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
         }
     }
 
-    fn method_on_generic(
+    pub fn method_on_generic(
         self: &var Self,
         generic: String,
-        recv_ty: Ty,
-        receiver: Expr,
-        method: Ident,
-        args: [Expr],
-        span: Span,
-    ) -> Ty {
+        recv_ty: ty::Ty,
+        receiver: ast::Expr,
+        method: ast::Ident,
+        args: [ast::Expr],
+        span: ast::Span,
+    ) -> ty::Ty {
         let bounds = self.bounds_for(generic);
         var i = 0;
         while (i < bounds.len()) {
@@ -3251,8 +3298,8 @@ impl Checker {
                     while (j < trait_info.methods.len()) {
                         let def = trait_info.methods[j];
                         if (def.name == method.name) {
-                            let self_subst = Ty::TGeneric(generic);
-                            var params: [Ty] = [];
+                            let self_subst = ty::Ty::TGeneric(generic);
+                            var params: [ty::Ty] = [];
                             var k = 0;
                             while (k < def.info.params.len()) {
                                 params.push(subst_self(def.info.params[k].ty, self_subst));
@@ -3292,15 +3339,15 @@ impl Checker {
                 + generic + "`",
             method.span,
         );
-        return Ty::TErr;
+        return ty::Ty::TErr;
     }
 
-    fn bind_receiver(
+    pub fn bind_receiver(
         self: &var Self,
-        self_param: Ty,
-        recv_ty: Ty,
-        base: Ty,
-        receiver: Expr,
+        self_param: ty::Ty,
+        recv_ty: ty::Ty,
+        base: ty::Ty,
+        receiver: ast::Expr,
     ) -> Unit {
         let resolved = self.resolve(self_param);
         match (resolved) {
@@ -3329,123 +3376,123 @@ impl Checker {
         return;
     }
 
-    fn string_method(self: &var Self, method: String, args: [Expr], span: Span) -> Ty {
+    pub fn string_method(self: &var Self, method: String, args: [ast::Expr], span: ast::Span) -> ty::Ty {
         if (method == "len") {
             self.check_arg_count(0, args.len(), span);
-            return Ty::TInt("Int64");
+            return ty::Ty::TInt("Int64");
         }
         if (method == "is_empty") {
             self.check_arg_count(0, args.len(), span);
-            return Ty::TBool;
+            return ty::Ty::TBool;
         }
         if (method == "contains" || method == "starts_with" || method == "ends_with") {
-            let expected: [Ty] = [Ty::TString];
+            let expected: [ty::Ty] = [ty::Ty::TString];
             self.check_args_against(expected, args, span);
-            return Ty::TBool;
+            return ty::Ty::TBool;
         }
         if (method == "split") {
-            let expected: [Ty] = [Ty::TString];
+            let expected: [ty::Ty] = [ty::Ty::TString];
             self.check_args_against(expected, args, span);
-            return Ty::TArray(Ty::TString);
+            return ty::Ty::TArray(ty::Ty::TString);
         }
         if (method == "trim" || method == "to_upper" || method == "to_lower"
             || method == "to_string") {
             self.check_arg_count(0, args.len(), span);
-            return Ty::TString;
+            return ty::Ty::TString;
         }
         if (method == "parse_int") {
             self.check_arg_count(0, args.len(), span);
-            return Ty::TOption(Ty::TInt("Int64"));
+            return ty::Ty::TOption(ty::Ty::TInt("Int64"));
         }
         if (method == "chars") {
             self.check_arg_count(0, args.len(), span);
-            return Ty::TArray(Ty::TString);
+            return ty::Ty::TArray(ty::Ty::TString);
         }
         self.error("E4006", "type `String` has no method `" + method + "`", span);
-        return Ty::TErr;
+        return ty::Ty::TErr;
     }
 
-    fn array_method(self: &var Self, elem: Ty, method: String, args: [Expr], span: Span) -> Ty {
+    pub fn array_method(self: &var Self, elem: ty::Ty, method: String, args: [ast::Expr], span: ast::Span) -> ty::Ty {
         if (method == "len") {
             self.check_arg_count(0, args.len(), span);
-            return Ty::TInt("Int64");
+            return ty::Ty::TInt("Int64");
         }
         if (method == "is_empty") {
             self.check_arg_count(0, args.len(), span);
-            return Ty::TBool;
+            return ty::Ty::TBool;
         }
         if (method == "push") {
-            let expected: [Ty] = [elem];
+            let expected: [ty::Ty] = [elem];
             self.check_args_against(expected, args, span);
-            return Ty::TUnit;
+            return ty::Ty::TUnit;
         }
         if (method == "set") {
-            let expected: [Ty] = [Ty::TInt("Int64"), elem];
+            let expected: [ty::Ty] = [ty::Ty::TInt("Int64"), elem];
             self.check_args_against(expected, args, span);
-            return Ty::TUnit;
+            return ty::Ty::TUnit;
         }
         if (method == "pop") {
             self.check_arg_count(0, args.len(), span);
-            return Ty::TOption(elem);
+            return ty::Ty::TOption(elem);
         }
         if (method == "get") {
-            let expected: [Ty] = [Ty::TInt("Int64")];
+            let expected: [ty::Ty] = [ty::Ty::TInt("Int64")];
             self.check_args_against(expected, args, span);
-            return Ty::TOption(elem);
+            return ty::Ty::TOption(elem);
         }
         if (method == "contains") {
-            let expected: [Ty] = [elem];
+            let expected: [ty::Ty] = [elem];
             self.check_args_against(expected, args, span);
-            return Ty::TBool;
+            return ty::Ty::TBool;
         }
         if (method == "slice") {
-            let expected: [Ty] = [Ty::TInt("Int64"), Ty::TInt("Int64")];
+            let expected: [ty::Ty] = [ty::Ty::TInt("Int64"), ty::Ty::TInt("Int64")];
             self.check_args_against(expected, args, span);
-            return Ty::TArray(elem);
+            return ty::Ty::TArray(elem);
         }
         if (method == "sort") {
             self.check_arg_count(0, args.len(), span);
-            return Ty::TUnit;
+            return ty::Ty::TUnit;
         }
         self.error("E4006", "array type has no method `" + method + "`", span);
-        return Ty::TErr;
+        return ty::Ty::TErr;
     }
 
-    fn option_method(self: &var Self, inner: Ty, method: String, args: [Expr], span: Span) -> Ty {
+    pub fn option_method(self: &var Self, inner: ty::Ty, method: String, args: [ast::Expr], span: ast::Span) -> ty::Ty {
         if (method == "is_some" || method == "is_none") {
             self.check_arg_count(0, args.len(), span);
-            return Ty::TBool;
+            return ty::Ty::TBool;
         }
         if (method == "unwrap") {
             self.check_arg_count(0, args.len(), span);
             return inner;
         }
         if (method == "unwrap_or") {
-            let expected: [Ty] = [inner];
+            let expected: [ty::Ty] = [inner];
             self.check_args_against(expected, args, span);
             return inner;
         }
         if (method == "ok_or") {
             let err_ty = self.fresh("plain", span, false);
-            let expected: [Ty] = [err_ty];
+            let expected: [ty::Ty] = [err_ty];
             self.check_args_against(expected, args, span);
-            return Ty::TResult(inner, err_ty);
+            return ty::Ty::TResult(inner, err_ty);
         }
         self.error("E4006", "Option has no method `" + method + "`", span);
-        return Ty::TErr;
+        return ty::Ty::TErr;
     }
 
-    fn result_method(
+    pub fn result_method(
         self: &var Self,
-        ok_ty: Ty,
-        err_ty: Ty,
+        ok_ty: ty::Ty,
+        err_ty: ty::Ty,
         method: String,
-        args: [Expr],
-        span: Span,
-    ) -> Ty {
+        args: [ast::Expr],
+        span: ast::Span,
+    ) -> ty::Ty {
         if (method == "is_ok" || method == "is_err") {
             self.check_arg_count(0, args.len(), span);
-            return Ty::TBool;
+            return ty::Ty::TBool;
         }
         if (method == "unwrap") {
             self.check_arg_count(0, args.len(), span);
@@ -3456,13 +3503,13 @@ impl Checker {
             return err_ty;
         }
         self.error("E4006", "Result has no method `" + method + "`", span);
-        return Ty::TErr;
+        return ty::Ty::TErr;
     }
 
-    fn primitive_method(self: &var Self, ty: Ty, method: String, args: [Expr], span: Span) -> Ty {
+    pub fn primitive_method(self: &var Self, ty: ty::Ty, method: String, args: [ast::Expr], span: ast::Span) -> ty::Ty {
         if (method == "to_string") {
             self.check_arg_count(0, args.len(), span);
-            return Ty::TString;
+            return ty::Ty::TString;
         }
         if (method == "abs" || method == "sqrt") {
             self.check_arg_count(0, args.len(), span);
@@ -3470,13 +3517,13 @@ impl Checker {
         }
         self.error(
             "E4006",
-            "type `" + ty_display(ty) + "` has no method `" + method + "`",
+            "type `" + ty::ty_display(ty) + "` has no method `" + method + "`",
             span,
         );
-        return Ty::TErr;
+        return ty::Ty::TErr;
     }
 
-    fn infer_field(self: &var Self, receiver: Expr, field: Ident, span: Span) -> Ty {
+    pub fn infer_field(self: &var Self, receiver: ast::Expr, field: ast::Ident, span: ast::Span) -> ty::Ty {
         let recv_ty = self.infer_expr(receiver);
         let base = self.auto_deref(recv_ty);
         match (base) {
@@ -3492,6 +3539,15 @@ impl Checker {
                             i = i + 1;
                         }
                         if (index >= 0) {
+                            let module_key = Checker::module_prefix(name);
+                            if (module_key != "" && module_key != self.cur_module
+                                && !info.fields[index].is_pub) {
+                                self.error(
+                                    "E3002",
+                                    "field `" + field.name + "` is private",
+                                    field.span,
+                                );
+                            }
                             return subst_generics(info.fields[index].ty, info.generics, targs);
                         }
                         self.error(
@@ -3499,17 +3555,17 @@ impl Checker {
                             "struct `" + name + "` has no field `" + field.name + "`",
                             field.span,
                         );
-                        return Ty::TErr;
+                        return ty::Ty::TErr;
                     }
                     case none => {
                         self.error("E4005", "unknown struct `" + name + "`", field.span);
-                        return Ty::TErr;
+                        return ty::Ty::TErr;
                     }
                 }
             }
             case TEnum(name, _) => {
                 self.error("E4005", "enum `" + name + "` has no fields", field.span);
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
             case TVar(_) => {
                 self.error(
@@ -3517,27 +3573,27 @@ impl Checker {
                     "cannot infer the receiver type for field `" + field.name + "`",
                     field.span,
                 );
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
             case TErr => {
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
             default => {
                 self.error(
                     "E4005",
-                    "type `" + ty_display(base) + "` has no field `" + field.name + "`",
+                    "type `" + ty::ty_display(base) + "` has no field `" + field.name + "`",
                     field.span,
                 );
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
         }
     }
 
-    fn infer_struct_literal(self: &var Self, path: Path, fields: [FieldInit], span: Span) -> Ty {
+    pub fn infer_struct_literal(self: &var Self, path: ast::Path, fields: [ast::FieldInit], span: ast::Span) -> ty::Ty {
         let name = path_last_name(path);
         match (self.find_struct(name)) {
             case some(info) => {
-                var targs: [Ty] = [];
+                var targs: [ty::Ty] = [];
                 var i = 0;
                 while (i < info.generics.len()) {
                     targs.push(self.fresh("plain", span, false));
@@ -3566,6 +3622,15 @@ impl Checker {
                         );
                         self.infer_expr(init.value);
                     } else {
+                        let module_key = Checker::module_prefix(name);
+                        if (module_key != "" && module_key != self.cur_module
+                            && !info.fields[field_index].is_pub) {
+                            self.error(
+                                "E3002",
+                                "field `" + init.name.name + "` is private",
+                                init.name.span,
+                            );
+                        }
                         let expected = subst_generics(
                             info.fields[field_index].ty, info.generics, targs);
                         let actual = self.infer_expr(init.value);
@@ -3585,22 +3650,22 @@ impl Checker {
                     }
                     j = j + 1;
                 }
-                return Ty::TStruct(name, targs);
+                return ty::Ty::TStruct(name, targs);
             }
             case none => {
                 self.error("E3004", "unknown struct `" + name + "`", path.span);
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
         }
     }
 
-    fn infer_lambda(self: &var Self, params: [Param], ret: TypeExpr, body: Block, span: Span) -> Ty {
-        var param_tys: [Ty] = [];
+    pub fn infer_lambda(self: &var Self, params: [ast::Param], ret: ast::TypeExpr, body: ast::Block, span: ast::Span) -> ty::Ty {
+        var param_tys: [ty::Ty] = [];
         self.push_scope();
         var i = 0;
         while (i < params.len()) {
             let param = params[i];
-            var ty = Ty::TErr;
+            var ty = ty::Ty::TErr;
             match (param.ty) {
                 case some(annotation) => {
                     ty = self.resolve_type(
@@ -3624,10 +3689,10 @@ impl Checker {
         self.check_block(body, false);
         self.return_ty = old_return;
         self.pop_scope();
-        return Ty::TFn(param_tys, ret_ty);
+        return ty::Ty::TFn(param_tys, ret_ty);
     }
 
-    fn infer_unary(self: &var Self, op: String, operand: Expr, span: Span) -> Ty {
+    pub fn infer_unary(self: &var Self, op: String, operand: ast::Expr, span: ast::Span) -> ty::Ty {
         if (op == "&" || op == "&var") {
             let ty = self.infer_expr(operand);
             let mutable = op == "&var";
@@ -3639,7 +3704,7 @@ impl Checker {
                 );
             }
             self.check_borrow_conflict(operand, mutable, span);
-            return Ty::TRef(mutable, ty);
+            return ty::Ty::TRef(mutable, ty);
         }
         let ty = self.infer_expr(operand);
         let resolved = self.resolve(ty);
@@ -3663,11 +3728,11 @@ impl Checker {
                     self.error(
                         "E4008",
                         "unary `!` requires a Bool operand, found `"
-                            + ty_display(resolved) + "`",
+                            + ty::ty_display(resolved) + "`",
                         span,
                     );
                 }
-                return Ty::TBool;
+                return ty::Ty::TBool;
             }
             var allowed_int = false;
             match (resolved) {
@@ -3682,7 +3747,7 @@ impl Checker {
                 self.error(
                     "E4008",
                     "unary `~` requires an integer operand, found `"
-                        + ty_display(resolved) + "`",
+                        + ty::ty_display(resolved) + "`",
                     span,
                 );
             }
@@ -3694,7 +3759,7 @@ impl Checker {
                 self.require_bound(generic, "Neg", span);
             }
             default => {
-                var numeric = ty_is_integer(resolved) || ty_is_float(resolved);
+                var numeric = ty::ty_is_integer(resolved) || ty::ty_is_float(resolved);
                 match (resolved) {
                     case TVar(_) => { numeric = true; }
                     case TErr => { numeric = true; }
@@ -3704,7 +3769,7 @@ impl Checker {
                     self.error(
                         "E4008",
                         "unary `" + op + "` requires a numeric operand, found `"
-                            + ty_display(resolved) + "`",
+                            + ty::ty_display(resolved) + "`",
                         span,
                     );
                 }
@@ -3713,7 +3778,7 @@ impl Checker {
         return resolved;
     }
 
-    fn infer_binary(self: &var Self, op: String, left: Expr, right: Expr, span: Span) -> Ty {
+    pub fn infer_binary(self: &var Self, op: String, left: ast::Expr, right: ast::Expr, span: ast::Span) -> ty::Ty {
         let left_ty = self.infer_expr(left);
         let right_ty = self.infer_expr(right);
         if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
@@ -3744,9 +3809,9 @@ impl Checker {
             self.expect(left_ty, right_ty, span);
             let result = self.resolve(left_ty);
             if (op == "+" && match_string(result)) {
-                return Ty::TString;
+                return ty::Ty::TString;
             }
-            var allowed = ty_is_integer(result) || ty_is_float(result);
+            var allowed = ty::ty_is_integer(result) || ty::ty_is_float(result);
             match (result) {
                 case TVar(_) => { allowed = true; }
                 case TGeneric(_) => { allowed = true; }
@@ -3757,17 +3822,17 @@ impl Checker {
                 self.error(
                     "E4008",
                     "operator `" + op + "` cannot be applied to `"
-                        + ty_display(result) + "`",
+                        + ty::ty_display(result) + "`",
                     span,
                 );
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
             return result;
         }
         if (op == "&" || op == "|" || op == "^") {
             self.expect(left_ty, right_ty, span);
             let result = self.resolve(left_ty);
-            var allowed = ty_is_integer(result);
+            var allowed = ty::ty_is_integer(result);
             match (result) {
                 case TBool => { allowed = true; }
                 case TVar(_) => { allowed = true; }
@@ -3779,16 +3844,16 @@ impl Checker {
                 self.error(
                     "E4008",
                     "operator `" + op + "` requires integer operands, found `"
-                        + ty_display(result) + "`",
+                        + ty::ty_display(result) + "`",
                     span,
                 );
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
             return result;
         }
         if (op == "<<" || op == ">>") {
             let result = self.resolve(left_ty);
-            var allowed = ty_is_integer(result);
+            var allowed = ty::ty_is_integer(result);
             match (result) {
                 case TVar(_) => { allowed = true; }
                 case TGeneric(_) => { allowed = true; }
@@ -3799,17 +3864,17 @@ impl Checker {
                 self.error(
                     "E4008",
                     "operator `" + op + "` requires an integer left operand, found `"
-                        + ty_display(result) + "`",
+                        + ty::ty_display(result) + "`",
                     span,
                 );
             }
-            self.expect(Ty::TInt("Int64"), right_ty, right.span);
+            self.expect(ty::Ty::TInt("Int64"), right_ty, right.span);
             return result;
         }
         if (op == "&&" || op == "||") {
-            self.expect(Ty::TBool, left_ty, left.span);
-            self.expect(Ty::TBool, right_ty, right.span);
-            return Ty::TBool;
+            self.expect(ty::Ty::TBool, left_ty, left.span);
+            self.expect(ty::Ty::TBool, right_ty, right.span);
+            return ty::Ty::TBool;
         }
         if (op == "==" || op == "!=") {
             self.expect(left_ty, right_ty, span);
@@ -3829,7 +3894,7 @@ impl Checker {
                 }
                 default => {}
             }
-            return Ty::TBool;
+            return ty::Ty::TBool;
         }
         if (op == "<" || op == "<=" || op == ">" || op == ">=") {
             self.expect(left_ty, right_ty, span);
@@ -3848,17 +3913,17 @@ impl Checker {
                     self.error(
                         "E4008",
                         "operator `" + op + "` requires ordered operands, found `"
-                            + ty_display(result) + "`",
+                            + ty::ty_display(result) + "`",
                         span,
                     );
                 }
             }
-            return Ty::TBool;
+            return ty::Ty::TBool;
         }
-        return Ty::TErr;
+        return ty::Ty::TErr;
     }
 
-    fn infer_try(self: &var Self, inner: Expr, span: Span) -> Ty {
+    pub fn infer_try(self: &var Self, inner: ast::Expr, span: ast::Span) -> ty::Ty {
         let ty = self.infer_expr(inner);
         let resolved = self.resolve(ty);
         let return_ty = self.resolve(self.return_ty);
@@ -3900,7 +3965,7 @@ impl Checker {
             case TVar(_) => {
                 let ok_ty = self.fresh("plain", span, false);
                 let err_ty = self.fresh("plain", span, false);
-                let result_ty = Ty::TResult(ok_ty, err_ty);
+                let result_ty = ty::Ty::TResult(ok_ty, err_ty);
                 self.expect(ty, result_ty, span);
                 match (return_ty) {
                     case TResult(_, return_err) => {
@@ -3914,10 +3979,10 @@ impl Checker {
                 self.error(
                     "E4001",
                     "`?` requires an Option or Result operand, found `"
-                        + ty_display(resolved) + "`",
+                        + ty::ty_display(resolved) + "`",
                     span,
                 );
-                return Ty::TErr;
+                return ty::Ty::TErr;
             }
         }
     }
@@ -3926,7 +3991,7 @@ impl Checker {
     // Unification helpers
     // ----------------------------------------------------------------
 
-    fn expect(self: &var Self, expected: Ty, found: Ty, span: Span) -> Bool {
+    pub fn expect(self: &var Self, expected: ty::Ty, found: ty::Ty, span: ast::Span) -> Bool {
         let expected_resolved = self.resolve(expected);
         let found_resolved = self.resolve(found);
         if (self.infer.unify(expected_resolved, found_resolved)) {
@@ -3934,13 +3999,13 @@ impl Checker {
         }
         let expected_final = self.resolve(expected);
         let found_final = self.resolve(found);
-        if (!ty_is_error(expected_final) && !ty_is_error(found_final)) {
+        if (!ty::ty_is_error(expected_final) && !ty::ty_is_error(found_final)) {
             self.error("E4001", "type mismatch", span);
         }
         return false;
     }
 
-    fn check_arg_count(self: &var Self, expected: Int, found: Int, span: Span) -> Unit {
+    pub fn check_arg_count(self: &var Self, expected: Int, found: Int, span: ast::Span) -> Unit {
         if (expected != found) {
             self.error(
                 "E4002",
@@ -3951,7 +4016,7 @@ impl Checker {
         return;
     }
 
-    fn check_args_against(self: &var Self, expected: [Ty], args: [Expr], span: Span) -> Unit {
+    pub fn check_args_against(self: &var Self, expected: [ty::Ty], args: [ast::Expr], span: ast::Span) -> Unit {
         self.check_arg_count(expected.len(), args.len(), span);
         var i = 0;
         while (i < expected.len() && i < args.len()) {
@@ -3962,7 +4027,7 @@ impl Checker {
         return;
     }
 
-    fn bounds_for(self: &Self, generic: String) -> [String] {
+    pub fn bounds_for(self: &Self, generic: String) -> [String] {
         var out: [String] = [];
         var i = 0;
         while (i < self.bounds.len()) {
@@ -3974,11 +4039,11 @@ impl Checker {
         return out;
     }
 
-    fn has_bound(self: &Self, generic: String, bound: String) -> Bool {
+    pub fn has_bound(self: &Self, generic: String, bound: String) -> Bool {
         return contains_str(self.bounds_for(generic), bound);
     }
 
-    fn require_bound(self: &var Self, generic: String, bound: String, span: Span) -> Unit {
+    pub fn require_bound(self: &var Self, generic: String, bound: String, span: ast::Span) -> Unit {
         if (!self.has_bound(generic, bound)) {
             self.error(
                 "E4010",
@@ -3989,11 +4054,11 @@ impl Checker {
         return;
     }
 
-    fn check_bounds(self: &var Self, info: FnInfo, map: [SubstEntry], span: Span) -> Unit {
+    pub fn check_bounds(self: &var Self, info: FnInfo, map: [SubstEntry], span: ast::Span) -> Unit {
         var i = 0;
         while (i < info.bounds.len()) {
             let bound = info.bounds[i];
-            var concrete: Ty? = none;
+            var concrete: ty::Ty? = none;
             match (find_subst(map, bound.generic)) {
                 case some(ty) => {
                     let resolved = self.resolve(ty);
@@ -4002,9 +4067,9 @@ impl Checker {
                             match (self.infer.unresolved_kind(id)) {
                                 case some(kind) => {
                                     if (kind == "int") {
-                                        concrete = some(Ty::TInt("Int64"));
+                                        concrete = some(ty::Ty::TInt("Int64"));
                                     } else if (kind == "float") {
-                                        concrete = some(Ty::TFloat("Float64"));
+                                        concrete = some(ty::Ty::TFloat("Float64"));
                                     }
                                 }
                                 case none => {}
@@ -4023,7 +4088,7 @@ impl Checker {
                     if (!self.implements(ty, bound.bound)) {
                         self.error(
                             "E4010",
-                            "type `" + ty_display(ty) + "` does not satisfy bound `"
+                            "type `" + ty::ty_display(ty) + "` does not satisfy bound `"
                                 + bound.bound + "`",
                             span,
                         );
@@ -4036,7 +4101,7 @@ impl Checker {
         return;
     }
 
-    fn implements(self: &Self, ty: Ty, bound: String) -> Bool {
+    pub fn implements(self: &Self, ty: ty::Ty, bound: String) -> Bool {
         match (ty) {
             case TErr => {
                 return true;
@@ -4071,7 +4136,7 @@ impl Checker {
         }
     }
 
-    fn named_implements(self: &Self, name: String, bound: String) -> Bool {
+    pub fn named_implements(self: &Self, name: String, bound: String) -> Bool {
         var i = 0;
         while (i < self.impls.len()) {
             let info = self.impls[i];
@@ -4094,11 +4159,11 @@ impl Checker {
     // Mutability and borrows
     // ----------------------------------------------------------------
 
-    fn place_mutable(self: &Self, expr: Expr) -> Bool {
+    pub fn place_mutable(self: &Self, expr: ast::Expr) -> Bool {
         return self.place_info(expr).mutable;
     }
 
-    fn place_info(self: &Self, expr: Expr) -> PlaceInfo {
+    pub fn place_info(self: &Self, expr: ast::Expr) -> PlaceInfo {
         match (expr.kind) {
             case EParen(inner) => {
                 return self.place_info(inner);
@@ -4207,7 +4272,7 @@ impl Checker {
                                 };
                             }
                             case TString => {
-                                return PlaceInfo { mutable: false, ty: some(Ty::TChar) };
+                                return PlaceInfo { mutable: false, ty: some(ty::Ty::TChar) };
                             }
                             default => {}
                         }
@@ -4225,7 +4290,7 @@ impl Checker {
     /// Report a conflict against a borrow still live from an (illegal) local
     /// binding. Messages match `check_call_borrows` so duplicates at the same
     /// span collapse in `dedup_diagnostics`.
-    fn check_borrow_conflict(self: &var Self, operand: Expr, mutable: Bool, span: Span) -> Unit {
+    pub fn check_borrow_conflict(self: &var Self, operand: ast::Expr, mutable: Bool, span: ast::Span) -> Unit {
         match (place_key(operand)) {
             case some(key) => {
                 var conflict = false;
@@ -4254,7 +4319,7 @@ impl Checker {
         return;
     }
 
-    fn record_borrow(self: &var Self, operand: Expr, mutable: Bool) -> Unit {
+    pub fn record_borrow(self: &var Self, operand: ast::Expr, mutable: Bool) -> Unit {
         match (place_key(operand)) {
             case some(key) => {
                 self.borrows.push(ActiveBorrow {
@@ -4268,7 +4333,7 @@ impl Checker {
         return;
     }
 
-    fn check_call_borrows(self: &var Self, args: [Expr]) -> Unit {
+    pub fn check_call_borrows(self: &var Self, args: [ast::Expr]) -> Unit {
         var mutable_keys: [String] = [];
         var immutable_keys: [String] = [];
         var i = 0;
@@ -4332,7 +4397,7 @@ impl Checker {
 // Small free helpers
 // ---------------------------------------------------------------------------
 
-fn path_tail(path: Path, start: Int) -> String {
+pub fn path_tail(path: ast::Path, start: Int) -> String {
     var out = "";
     var i = start;
     while (i < path.segments.len()) {
@@ -4345,7 +4410,7 @@ fn path_tail(path: Path, start: Int) -> String {
     return out;
 }
 
-fn match_char(ty: Ty) -> Bool {
+pub fn match_char(ty: ty::Ty) -> Bool {
     match (ty) {
         case TChar => {
             return true;
@@ -4356,7 +4421,7 @@ fn match_char(ty: Ty) -> Bool {
     }
 }
 
-fn match_string(ty: Ty) -> Bool {
+pub fn match_string(ty: ty::Ty) -> Bool {
     match (ty) {
         case TString => {
             return true;
@@ -4367,13 +4432,13 @@ fn match_string(ty: Ty) -> Bool {
     }
 }
 
-fn impl_numeric_bound(bound: String) -> Bool {
+pub fn impl_numeric_bound(bound: String) -> Bool {
     return bound == "Eq" || bound == "Ord" || bound == "Add" || bound == "Sub"
         || bound == "Mul" || bound == "Div" || bound == "Rem" || bound == "Neg"
         || bound == "Not";
 }
 
-fn check_program_semantics_typed(program: Program) -> SemaOutput {
+pub fn check_program_semantics_typed(program: ast::Program) -> SemaOutput {
     var checker = Checker::new();
     checker.install_prelude();
     checker.collect(program);
@@ -4405,7 +4470,7 @@ fn check_program_semantics_typed(program: Program) -> SemaOutput {
         i = i + 1;
     }
     return SemaOutput {
-        diagnostics: dedup_diagnostics(checker.diagnostics),
+        diagnostics: diagx::dedup_diagnostics(checker.diagnostics),
         table: table,
         functions: checker.functions,
         structs: checker.structs,
@@ -4420,7 +4485,7 @@ fn check_program_semantics_typed(program: Program) -> SemaOutput {
     };
 }
 
-fn check_program_semantics(program: Program) -> [Diagnostic] {
+pub fn check_program_semantics(program: ast::Program) -> [tok::Diagnostic] {
     let output = check_program_semantics_typed(program);
     return output.diagnostics;
 }

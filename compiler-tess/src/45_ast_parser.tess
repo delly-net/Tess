@@ -3,15 +3,18 @@
 /// It runs only over token streams that the diagnostic parser accepted, so it
 /// performs no error recovery: any unexpected shape sets `failed` and the
 /// caller skips semantic analysis. Spans follow `compiler/src/parser.rs`.
-struct AstParser {
-    var tokens: [Token],
-    var pos: Int,
-    var allow_struct_literals: Bool,
-    var failed: Bool,
+import "10_token.tess" as tok;
+import "15_ast.tess" as ast;
+
+pub struct AstParser {
+    pub var tokens: [tok::Token],
+    pub var pos: Int,
+    pub var allow_struct_literals: Bool,
+    pub var failed: Bool,
 }
 
 impl AstParser {
-    fn new(tokens: [Token]) -> AstParser {
+    pub fn new(tokens: [tok::Token]) -> AstParser {
         return AstParser {
             tokens: tokens,
             pos: 0,
@@ -24,30 +27,30 @@ impl AstParser {
     // Token helpers
     // ----------------------------------------------------------------
 
-    fn peek_kind(self: &Self) -> String {
+    pub fn peek_kind(self: &Self) -> String {
         return self.tokens[self.pos].kind;
     }
 
-    fn check(self: &Self, kind: String) -> Bool {
+    pub fn check(self: &Self, kind: String) -> Bool {
         return self.peek_kind() == kind;
     }
 
-    fn at_eof(self: &Self) -> Bool {
+    pub fn at_eof(self: &Self) -> Bool {
         return self.check("eof");
     }
 
-    fn cur_span(self: &Self) -> Span {
-        return token_span(self.tokens[self.pos]);
+    pub fn cur_span(self: &Self) -> ast::Span {
+        return ast::token_span(self.tokens[self.pos]);
     }
 
-    fn prev_span(self: &Self) -> Span {
+    pub fn prev_span(self: &Self) -> ast::Span {
         if (self.pos == 0) {
-            return token_span(self.tokens[0]);
+            return ast::token_span(self.tokens[0]);
         }
-        return token_span(self.tokens[self.pos - 1]);
+        return ast::token_span(self.tokens[self.pos - 1]);
     }
 
-    fn bump(self: &var Self) -> Token {
+    pub fn bump(self: &var Self) -> tok::Token {
         let token = self.tokens[self.pos];
         if (self.pos + 1 < self.tokens.len()) {
             self.pos = self.pos + 1;
@@ -55,7 +58,7 @@ impl AstParser {
         return token;
     }
 
-    fn eat(self: &var Self, kind: String) -> Bool {
+    pub fn eat(self: &var Self, kind: String) -> Bool {
         if (self.check(kind)) {
             self.bump();
             return true;
@@ -63,7 +66,7 @@ impl AstParser {
         return false;
     }
 
-    fn expect(self: &var Self, kind: String) -> Bool {
+    pub fn expect(self: &var Self, kind: String) -> Bool {
         if (self.check(kind)) {
             self.bump();
             return true;
@@ -72,16 +75,16 @@ impl AstParser {
         return false;
     }
 
-    fn expect_ident(self: &var Self) -> Ident? {
+    pub fn expect_ident(self: &var Self) -> ast::Ident? {
         if (self.check("ident")) {
             let token = self.bump();
-            return some(ident_new(token.text, token_span(token)));
+            return some(ast::ident_new(token.text, ast::token_span(token)));
         }
         self.failed = true;
         return none;
     }
 
-    fn insert_token(self: &var Self, index: Int, token: Token) -> Unit {
+    pub fn insert_token(self: &var Self, index: Int, token: tok::Token) -> Unit {
         let len = self.tokens.len();
         self.tokens.push(token);
         var i = len;
@@ -93,14 +96,14 @@ impl AstParser {
         return;
     }
 
-    fn expect_gt(self: &var Self) -> Bool {
+    pub fn expect_gt(self: &var Self) -> Bool {
         if (self.check(">")) {
             self.bump();
             return true;
         }
         if (self.check(">>")) {
             let token = self.tokens[self.pos];
-            let first = Token {
+            let first = tok::Token {
                 kind: ">",
                 text: ">",
                 line: token.line,
@@ -110,7 +113,7 @@ impl AstParser {
                 start: token.start,
                 end: token.start + 1,
             };
-            let second = Token {
+            let second = tok::Token {
                 kind: ">",
                 text: ">",
                 line: token.line,
@@ -133,8 +136,8 @@ impl AstParser {
     // Program and declarations
     // ----------------------------------------------------------------
 
-    fn parse_program(self: &var Self) -> Program {
-        var decls: [Decl] = [];
+    pub fn parse_program(self: &var Self) -> ast::Program {
+        var decls: [ast::Decl] = [];
         while (!self.at_eof()) {
             let before = self.pos;
             match (self.parse_top_decl()) {
@@ -148,31 +151,31 @@ impl AstParser {
             }
         }
         if (self.failed) {
-            return program_empty();
+            return ast::program_empty();
         }
-        return Program { decls: decls };
+        return ast::Program { decls: decls };
     }
 
-    fn parse_top_decl(self: &var Self) -> Decl? {
+    pub fn parse_top_decl(self: &var Self) -> ast::Decl? {
         let is_pub = self.eat("pub");
         let kind = self.peek_kind();
         if (kind == "import") {
-            return self.parse_import();
+            return self.parse_import(is_pub);
         }
         if (kind == "const") {
-            return self.parse_const();
+            return self.parse_const(is_pub);
         }
         if (kind == "type") {
-            return self.parse_type_alias();
+            return self.parse_type_alias(is_pub);
         }
         if (kind == "struct") {
-            return self.parse_struct();
+            return self.parse_struct(is_pub);
         }
         if (kind == "enum") {
-            return self.parse_enum();
+            return self.parse_enum(is_pub);
         }
         if (kind == "trait") {
-            return self.parse_trait();
+            return self.parse_trait(is_pub);
         }
         if (kind == "impl") {
             return self.parse_impl();
@@ -181,7 +184,11 @@ impl AstParser {
             match (self.parse_fn_decl(is_pub)) {
                 case some(decl) => {
                     let span = decl.span;
-                    return some(Decl { kind: DeclKind::DFn(decl), span: span });
+                    return some(ast::Decl {
+                        kind: ast::DeclKind::DFn(decl),
+                        is_pub: is_pub,
+                        span: span,
+                    });
                 }
                 case none => {
                     return none;
@@ -195,14 +202,43 @@ impl AstParser {
         return none;
     }
 
-    fn parse_import(self: &var Self) -> Decl? {
+    pub fn parse_import(self: &var Self, is_pub: Bool) -> ast::Decl? {
         let start = self.cur_span();
         self.bump();
+        if (self.check("str")) {
+            let path_token = self.bump();
+            if (!self.eat("as")) {
+                self.failed = true;
+                return none;
+            }
+            match (self.expect_ident()) {
+                case some(alias) => {
+                    self.expect(";");
+                    let span = ast::span_merge(start, self.prev_span());
+                    return some(ast::Decl {
+                        kind: ast::DeclKind::DImportFile(ast::FileImport {
+                            path: path_token.text,
+                            path_span: ast::token_span(path_token),
+                            alias: alias,
+                        }),
+                        is_pub: is_pub,
+                        span: span,
+                    });
+                }
+                case none => {
+                    return none;
+                }
+            }
+        }
         match (self.parse_path()) {
             case some(path) => {
                 self.expect(";");
-                let span = span_merge(start, self.prev_span());
-                return some(Decl { kind: DeclKind::DImport(path), span: span });
+                let span = ast::span_merge(start, self.prev_span());
+                return some(ast::Decl {
+                    kind: ast::DeclKind::DImport(path),
+                    is_pub: is_pub,
+                    span: span,
+                });
             }
             case none => {
                 return none;
@@ -210,7 +246,7 @@ impl AstParser {
         }
     }
 
-    fn parse_const(self: &var Self) -> Decl? {
+    pub fn parse_const(self: &var Self, is_pub: Bool) -> ast::Decl? {
         let start = self.cur_span();
         self.bump();
         let name = self.expect_ident()?;
@@ -219,55 +255,58 @@ impl AstParser {
         self.expect("=");
         let value = self.parse_expr();
         self.expect(";");
-        let span = span_merge(start, self.prev_span());
-        return some(Decl {
-            kind: DeclKind::DConst(name, ty, value),
+        let span = ast::span_merge(start, self.prev_span());
+        return some(ast::Decl {
+            kind: ast::DeclKind::DConst(name, ty, value),
+            is_pub: is_pub,
             span: span,
         });
     }
 
-    fn parse_type_alias(self: &var Self) -> Decl? {
+    pub fn parse_type_alias(self: &var Self, is_pub: Bool) -> ast::Decl? {
         let start = self.cur_span();
         self.bump();
         let name = self.expect_ident()?;
         self.expect("=");
         let ty = self.parse_type();
         self.expect(";");
-        let span = span_merge(start, self.prev_span());
-        return some(Decl {
-            kind: DeclKind::DAlias(name, ty),
+        let span = ast::span_merge(start, self.prev_span());
+        return some(ast::Decl {
+            kind: ast::DeclKind::DAlias(name, ty),
+            is_pub: is_pub,
             span: span,
         });
     }
 
-    fn parse_struct(self: &var Self) -> Decl? {
+    pub fn parse_struct(self: &var Self, is_pub: Bool) -> ast::Decl? {
         let start = self.cur_span();
         self.bump();
         let name = self.expect_ident()?;
-        var generics: [GenericParam] = [];
+        var generics: [ast::GenericParam] = [];
         if (self.check("<")) {
             generics = self.parse_generics();
         }
         self.expect("{");
-        var fields: [FieldDecl] = [];
+        var fields: [ast::FieldDecl] = [];
         while (!self.check("}") && !self.at_eof()) {
             let field_start = self.cur_span();
             let before = self.pos;
-            self.eat("pub");
+            let field_public = self.eat("pub");
             let mutable = self.eat("var");
             match (self.expect_ident()) {
                 case some(field_name) => {
                     self.expect(":");
                     let ty = self.parse_type();
-                    var default_value: Expr? = none;
+                    var default_value: ast::Expr? = none;
                     if (self.eat("=")) {
                         default_value = some(self.parse_expr());
                     }
-                    let span = span_merge(field_start, self.prev_span());
-                    fields.push(FieldDecl {
+                    let span = ast::span_merge(field_start, self.prev_span());
+                    fields.push(ast::FieldDecl {
                         name: field_name,
                         ty: ty,
                         mutable: mutable,
+                        is_pub: field_public,
                         default_value: default_value,
                         span: span,
                     });
@@ -286,29 +325,30 @@ impl AstParser {
             }
         }
         self.expect("}");
-        let span = span_merge(start, self.prev_span());
-        return some(Decl {
-            kind: DeclKind::DStruct(name, generics, fields),
+        let span = ast::span_merge(start, self.prev_span());
+        return some(ast::Decl {
+            kind: ast::DeclKind::DStruct(name, generics, fields),
+            is_pub: is_pub,
             span: span,
         });
     }
 
-    fn parse_enum(self: &var Self) -> Decl? {
+    pub fn parse_enum(self: &var Self, is_pub: Bool) -> ast::Decl? {
         let start = self.cur_span();
         self.bump();
         let name = self.expect_ident()?;
-        var generics: [GenericParam] = [];
+        var generics: [ast::GenericParam] = [];
         if (self.check("<")) {
             generics = self.parse_generics();
         }
         self.expect("{");
-        var variants: [EnumVariant] = [];
+        var variants: [ast::EnumVariant] = [];
         while (!self.check("}") && !self.at_eof()) {
             let variant_start = self.cur_span();
             let before = self.pos;
             match (self.expect_ident()) {
                 case some(variant_name) => {
-                    var payload: [TypeExpr] = [];
+                    var payload: [ast::TypeExpr] = [];
                     if (self.eat("(")) {
                         if (!self.check(")")) {
                             while (true) {
@@ -323,8 +363,8 @@ impl AstParser {
                         }
                         self.expect(")");
                     }
-                    let span = span_merge(variant_start, self.prev_span());
-                    variants.push(EnumVariant {
+                    let span = ast::span_merge(variant_start, self.prev_span());
+                    variants.push(ast::EnumVariant {
                         name: variant_name,
                         payload: payload,
                         span: span,
@@ -344,23 +384,24 @@ impl AstParser {
             }
         }
         self.expect("}");
-        let span = span_merge(start, self.prev_span());
-        return some(Decl {
-            kind: DeclKind::DEnum(name, generics, variants),
+        let span = ast::span_merge(start, self.prev_span());
+        return some(ast::Decl {
+            kind: ast::DeclKind::DEnum(name, generics, variants),
+            is_pub: is_pub,
             span: span,
         });
     }
 
-    fn parse_trait(self: &var Self) -> Decl? {
+    pub fn parse_trait(self: &var Self, is_pub: Bool) -> ast::Decl? {
         let start = self.cur_span();
         self.bump();
         let name = self.expect_ident()?;
-        var generics: [GenericParam] = [];
+        var generics: [ast::GenericParam] = [];
         if (self.check("<")) {
             generics = self.parse_generics();
         }
         self.expect("{");
-        var methods: [FnSig] = [];
+        var methods: [ast::FnSig] = [];
         while (!self.check("}") && !self.at_eof()) {
             let before = self.pos;
             if (self.check("fn")) {
@@ -379,22 +420,23 @@ impl AstParser {
             }
         }
         self.expect("}");
-        let span = span_merge(start, self.prev_span());
-        return some(Decl {
-            kind: DeclKind::DTrait(name, generics, methods),
+        let span = ast::span_merge(start, self.prev_span());
+        return some(ast::Decl {
+            kind: ast::DeclKind::DTrait(name, generics, methods),
+            is_pub: is_pub,
             span: span,
         });
     }
 
-    fn parse_fn_sig(self: &var Self) -> FnSig? {
+    pub fn parse_fn_sig(self: &var Self) -> ast::FnSig? {
         let start = self.cur_span();
         self.bump();
         let name = self.expect_ident()?;
         let params = self.parse_param_list();
         let ret = self.parse_optional_return_type();
         self.expect(";");
-        let span = span_merge(start, self.prev_span());
-        return some(FnSig {
+        let span = ast::span_merge(start, self.prev_span());
+        return some(ast::FnSig {
             name: name,
             params: params,
             ret: ret,
@@ -402,18 +444,18 @@ impl AstParser {
         });
     }
 
-    fn parse_impl(self: &var Self) -> Decl? {
+    pub fn parse_impl(self: &var Self) -> ast::Decl? {
         let start = self.cur_span();
         self.bump();
         let first = self.parse_type();
-        var trait_ty: TypeExpr? = none;
+        var trait_ty: ast::TypeExpr? = none;
         var self_ty = first;
         if (self.eat("for")) {
             trait_ty = some(first);
             self_ty = self.parse_type();
         }
         self.expect("{");
-        var methods: [FnDecl] = [];
+        var methods: [ast::FnDecl] = [];
         while (!self.check("}") && !self.at_eof()) {
             let before = self.pos;
             if (self.check("fn") || self.check("pub")) {
@@ -438,30 +480,31 @@ impl AstParser {
             }
         }
         self.expect("}");
-        let span = span_merge(start, self.prev_span());
-        return some(Decl {
-            kind: DeclKind::DImpl(trait_ty, self_ty, methods),
+        let span = ast::span_merge(start, self.prev_span());
+        return some(ast::Decl {
+            kind: ast::DeclKind::DImpl(trait_ty, self_ty, methods),
+            is_pub: false,
             span: span,
         });
     }
 
-    fn parse_fn_decl(self: &var Self, is_pub: Bool) -> FnDecl? {
+    pub fn parse_fn_decl(self: &var Self, is_pub: Bool) -> ast::FnDecl? {
         let start = self.cur_span();
         self.bump();
         let name = self.expect_ident()?;
-        var generics: [GenericParam] = [];
+        var generics: [ast::GenericParam] = [];
         if (self.check("<")) {
             generics = self.parse_generics();
         }
         let params = self.parse_param_list();
         let ret = self.parse_optional_return_type();
-        var where_preds: [WherePred] = [];
+        var where_preds: [ast::WherePred] = [];
         if (self.eat("where")) {
             where_preds = self.parse_where_clause();
         }
         let body = self.parse_block();
-        let span = span_merge(start, self.prev_span());
-        let decl = FnDecl {
+        let span = ast::span_merge(start, self.prev_span());
+        let decl = ast::FnDecl {
             name: name,
             is_pub: is_pub,
             generics: generics,
@@ -474,7 +517,7 @@ impl AstParser {
         return some(decl);
     }
 
-    fn parse_test(self: &var Self) -> Decl? {
+    pub fn parse_test(self: &var Self) -> ast::Decl? {
         let start = self.cur_span();
         self.bump();
         var description = "";
@@ -484,41 +527,42 @@ impl AstParser {
             self.failed = true;
         }
         let body = self.parse_block();
-        let span = span_merge(start, self.prev_span());
-        let test_decl = TestDecl {
+        let span = ast::span_merge(start, self.prev_span());
+        let test_decl = ast::TestDecl {
             description: description,
             body: body,
             span: span,
         };
-        return some(Decl {
-            kind: DeclKind::DTest(test_decl),
+        return some(ast::Decl {
+            kind: ast::DeclKind::DTest(test_decl),
+            is_pub: false,
             span: span,
         });
     }
 
-    fn parse_optional_return_type(self: &var Self) -> TypeExpr {
+    pub fn parse_optional_return_type(self: &var Self) -> ast::TypeExpr {
         if (self.eat("->")) {
             return self.parse_type();
         }
-        return TypeExpr {
-            kind: TypeExprKind::TUnit,
+        return ast::TypeExpr {
+            kind: ast::TypeExprKind::TUnit,
             span: self.prev_span(),
         };
     }
 
-    fn parse_generics(self: &var Self) -> [GenericParam] {
+    pub fn parse_generics(self: &var Self) -> [ast::GenericParam] {
         self.bump();
-        var params: [GenericParam] = [];
+        var params: [ast::GenericParam] = [];
         while (true) {
             let param_start = self.cur_span();
             match (self.expect_ident()) {
                 case some(name) => {
-                    var bounds: [Path] = [];
+                    var bounds: [ast::Path] = [];
                     if (self.eat(":")) {
                         bounds = self.parse_bounds();
                     }
-                    let span = span_merge(param_start, self.prev_span());
-                    params.push(GenericParam {
+                    let span = ast::span_merge(param_start, self.prev_span());
+                    params.push(ast::GenericParam {
                         name: name,
                         bounds: bounds,
                         span: span,
@@ -539,16 +583,16 @@ impl AstParser {
         return params;
     }
 
-    fn parse_where_clause(self: &var Self) -> [WherePred] {
-        var preds: [WherePred] = [];
+    pub fn parse_where_clause(self: &var Self) -> [ast::WherePred] {
+        var preds: [ast::WherePred] = [];
         while (true) {
             let pred_start = self.cur_span();
             match (self.expect_ident()) {
                 case some(name) => {
                     self.expect(":");
                     let bounds = self.parse_bounds();
-                    let span = span_merge(pred_start, self.prev_span());
-                    preds.push(WherePred {
+                    let span = ast::span_merge(pred_start, self.prev_span());
+                    preds.push(ast::WherePred {
                         name: name,
                         bounds: bounds,
                         span: span,
@@ -565,8 +609,8 @@ impl AstParser {
         return preds;
     }
 
-    fn parse_bounds(self: &var Self) -> [Path] {
-        var bounds: [Path] = [];
+    pub fn parse_bounds(self: &var Self) -> [ast::Path] {
+        var bounds: [ast::Path] = [];
         match (self.parse_path()) {
             case some(first) => {
                 bounds.push(first);
@@ -586,21 +630,21 @@ impl AstParser {
         return bounds;
     }
 
-    fn parse_param_list(self: &var Self) -> [Param] {
+    pub fn parse_param_list(self: &var Self) -> [ast::Param] {
         self.expect("(");
-        var params: [Param] = [];
+        var params: [ast::Param] = [];
         if (!self.check(")")) {
             while (true) {
                 let param_start = self.cur_span();
                 if (self.check("self")) {
                     let token = self.bump();
-                    var self_ty: TypeExpr? = none;
+                    var self_ty: ast::TypeExpr? = none;
                     if (self.eat(":")) {
                         self_ty = some(self.parse_type());
                     }
-                    let span = span_merge(param_start, self.prev_span());
-                    params.push(Param {
-                        name: ident_new(token.text, token_span(token)),
+                    let span = ast::span_merge(param_start, self.prev_span());
+                    params.push(ast::Param {
+                        name: ast::ident_new(token.text, ast::token_span(token)),
                         ty: self_ty,
                         span: span,
                     });
@@ -609,8 +653,8 @@ impl AstParser {
                         case some(name) => {
                             self.expect(":");
                             let ty = self.parse_type();
-                            let span = span_merge(param_start, self.prev_span());
-                            params.push(Param {
+                            let span = ast::span_merge(param_start, self.prev_span());
+                            params.push(ast::Param {
                                 name: name,
                                 ty: some(ty),
                                 span: span,
@@ -637,10 +681,10 @@ impl AstParser {
     // Blocks and statements
     // ----------------------------------------------------------------
 
-    fn parse_block(self: &var Self) -> Block {
+    pub fn parse_block(self: &var Self) -> ast::Block {
         let start = self.cur_span();
         self.expect("{");
-        var stmts: [Stmt] = [];
+        var stmts: [ast::Stmt] = [];
         while (!self.check("}") && !self.at_eof()) {
             let before = self.pos;
             stmts.push(self.parse_statement());
@@ -649,14 +693,14 @@ impl AstParser {
             }
         }
         if (self.check("}")) {
-            let end = token_span(self.bump());
-            return Block { stmts: stmts, span: span_merge(start, end) };
+            let end = ast::token_span(self.bump());
+            return ast::Block { stmts: stmts, span: ast::span_merge(start, end) };
         }
         self.failed = true;
-        return Block { stmts: stmts, span: span_merge(start, self.prev_span()) };
+        return ast::Block { stmts: stmts, span: ast::span_merge(start, self.prev_span()) };
     }
 
-    fn parse_statement(self: &var Self) -> Stmt {
+    pub fn parse_statement(self: &var Self) -> ast::Stmt {
         let kind = self.peek_kind();
         if (kind == "let") {
             return self.parse_let(false);
@@ -665,7 +709,7 @@ impl AstParser {
             return self.parse_let(true);
         }
         if (kind == "if") {
-            return stmt_new(StmtKind::SIf(self.parse_if()), self.cur_span());
+            return ast::stmt_new(ast::StmtKind::SIf(self.parse_if()), self.cur_span());
         }
         if (kind == "while") {
             return self.parse_while();
@@ -683,46 +727,46 @@ impl AstParser {
             let start = self.cur_span();
             self.bump();
             self.expect(";");
-            return stmt_new(StmtKind::SBreak, span_merge(start, self.prev_span()));
+            return ast::stmt_new(ast::StmtKind::SBreak, ast::span_merge(start, self.prev_span()));
         }
         if (kind == "continue") {
             let start = self.cur_span();
             self.bump();
             self.expect(";");
-            return stmt_new(StmtKind::SContinue, span_merge(start, self.prev_span()));
+            return ast::stmt_new(ast::StmtKind::SContinue, ast::span_merge(start, self.prev_span()));
         }
         if (kind == "{") {
             let block = self.parse_block();
             let span = block.span;
-            return stmt_new(StmtKind::SBlock(block), span);
+            return ast::stmt_new(ast::StmtKind::SBlock(block), span);
         }
         return self.parse_expr_or_assign();
     }
 
-    fn parse_let(self: &var Self, mutable: Bool) -> Stmt {
+    pub fn parse_let(self: &var Self, mutable: Bool) -> ast::Stmt {
         let start = self.cur_span();
         self.bump();
-        var name = ident_new("", self.cur_span());
+        var name = ast::ident_new("", self.cur_span());
         match (self.expect_ident()) {
             case some(found) => {
                 name = found;
             }
             case none => {
-                return stmt_new(StmtKind::SError, span_merge(start, self.prev_span()));
+                return ast::stmt_new(ast::StmtKind::SError, ast::span_merge(start, self.prev_span()));
             }
         }
-        var ty: TypeExpr? = none;
+        var ty: ast::TypeExpr? = none;
         if (self.eat(":")) {
             ty = some(self.parse_type());
         }
         self.expect("=");
         let value = self.parse_expr();
         self.expect(";");
-        let span = span_merge(start, self.prev_span());
-        return stmt_new(StmtKind::SLet(mutable, name, ty, value), span);
+        let span = ast::span_merge(start, self.prev_span());
+        return ast::stmt_new(ast::StmtKind::SLet(mutable, name, ty, value), span);
     }
 
-    fn parse_condition(self: &var Self) -> Expr {
+    pub fn parse_condition(self: &var Self) -> ast::Expr {
         self.expect("(");
         let old = self.allow_struct_literals;
         self.allow_struct_literals = false;
@@ -732,21 +776,21 @@ impl AstParser {
         return expr;
     }
 
-    fn parse_if(self: &var Self) -> IfStmt {
+    pub fn parse_if(self: &var Self) -> ast::IfStmt {
         let start = self.cur_span();
         self.bump();
         let cond = self.parse_condition();
         let then_block = self.parse_block();
-        var else_branch: ElseBranch? = none;
+        var else_branch: ast::ElseBranch? = none;
         if (self.eat("else")) {
             if (self.check("if")) {
-                else_branch = some(ElseBranch::EElseIf(self.parse_if()));
+                else_branch = some(ast::ElseBranch::EElseIf(self.parse_if()));
             } else {
-                else_branch = some(ElseBranch::EElse(self.parse_block()));
+                else_branch = some(ast::ElseBranch::EElse(self.parse_block()));
             }
         }
-        let span = span_merge(start, self.prev_span());
-        return IfStmt {
+        let span = ast::span_merge(start, self.prev_span());
+        return ast::IfStmt {
             cond: cond,
             then_block: then_block,
             else_branch: else_branch,
@@ -754,26 +798,26 @@ impl AstParser {
         };
     }
 
-    fn parse_while(self: &var Self) -> Stmt {
+    pub fn parse_while(self: &var Self) -> ast::Stmt {
         let start = self.cur_span();
         self.bump();
         let cond = self.parse_condition();
         let body = self.parse_block();
-        let span = span_merge(start, self.prev_span());
-        return stmt_new(StmtKind::SWhile(cond, body), span);
+        let span = ast::span_merge(start, self.prev_span());
+        return ast::stmt_new(ast::StmtKind::SWhile(cond, body), span);
     }
 
-    fn parse_for(self: &var Self) -> Stmt {
+    pub fn parse_for(self: &var Self) -> ast::Stmt {
         let start = self.cur_span();
         self.bump();
         self.expect("(");
-        var var_name = ident_new("", self.cur_span());
+        var var_name = ast::ident_new("", self.cur_span());
         match (self.expect_ident()) {
             case some(found) => {
                 var_name = found;
             }
             case none => {
-                return stmt_new(StmtKind::SError, span_merge(start, self.prev_span()));
+                return ast::stmt_new(ast::StmtKind::SError, ast::span_merge(start, self.prev_span()));
             }
         }
         self.expect("in");
@@ -781,7 +825,7 @@ impl AstParser {
         self.allow_struct_literals = false;
         let iter = self.parse_expr();
         self.allow_struct_literals = old;
-        var range_end: Expr? = none;
+        var range_end: ast::Expr? = none;
         if (self.eat("..")) {
             let old_end = self.allow_struct_literals;
             self.allow_struct_literals = false;
@@ -790,24 +834,24 @@ impl AstParser {
         }
         self.expect(")");
         let body = self.parse_block();
-        let span = span_merge(start, self.prev_span());
-        return stmt_new(StmtKind::SFor(var_name, iter, range_end, body), span);
+        let span = ast::span_merge(start, self.prev_span());
+        return ast::stmt_new(ast::StmtKind::SFor(var_name, iter, range_end, body), span);
     }
 
-    fn parse_match(self: &var Self) -> Stmt {
+    pub fn parse_match(self: &var Self) -> ast::Stmt {
         let start = self.cur_span();
         self.bump();
         let scrutinee = self.parse_condition();
         self.expect("{");
-        var arms: [MatchArm] = [];
+        var arms: [ast::MatchArm] = [];
         while (!self.check("}") && !self.at_eof()) {
             let arm_start = self.cur_span();
             if (self.eat("case")) {
                 let pattern = self.parse_pattern();
                 self.expect("=>");
                 let body = self.parse_block();
-                let span = span_merge(arm_start, self.prev_span());
-                arms.push(MatchArm {
+                let span = ast::span_merge(arm_start, self.prev_span());
+                arms.push(ast::MatchArm {
                     pattern: some(pattern),
                     body: body,
                     span: span,
@@ -815,8 +859,8 @@ impl AstParser {
             } else if (self.eat("default")) {
                 self.expect("=>");
                 let body = self.parse_block();
-                let span = span_merge(arm_start, self.prev_span());
-                arms.push(MatchArm {
+                let span = ast::span_merge(arm_start, self.prev_span());
+                arms.push(ast::MatchArm {
                     pattern: none,
                     body: body,
                     span: span,
@@ -827,23 +871,23 @@ impl AstParser {
             }
         }
         self.expect("}");
-        let span = span_merge(start, self.prev_span());
-        return stmt_new(StmtKind::SMatch(scrutinee, arms), span);
+        let span = ast::span_merge(start, self.prev_span());
+        return ast::stmt_new(ast::StmtKind::SMatch(scrutinee, arms), span);
     }
 
-    fn parse_return(self: &var Self) -> Stmt {
+    pub fn parse_return(self: &var Self) -> ast::Stmt {
         let start = self.cur_span();
         self.bump();
-        var value: Expr? = none;
+        var value: ast::Expr? = none;
         if (!self.check(";")) {
             value = some(self.parse_expr());
         }
         self.expect(";");
-        let span = span_merge(start, self.prev_span());
-        return stmt_new(StmtKind::SReturn(value), span);
+        let span = ast::span_merge(start, self.prev_span());
+        return ast::stmt_new(ast::StmtKind::SReturn(value), span);
     }
 
-    fn parse_expr_or_assign(self: &var Self) -> Stmt {
+    pub fn parse_expr_or_assign(self: &var Self) -> ast::Stmt {
         let start = self.cur_span();
         let expr = self.parse_expr();
         let op = self.peek_kind();
@@ -852,45 +896,45 @@ impl AstParser {
             self.bump();
             let value = self.parse_expr();
             self.expect(";");
-            let span = span_merge(start, self.prev_span());
-            return stmt_new(StmtKind::SAssign(expr, op, value), span);
+            let span = ast::span_merge(start, self.prev_span());
+            return ast::stmt_new(ast::StmtKind::SAssign(expr, op, value), span);
         }
         self.expect(";");
-        let span = span_merge(start, self.prev_span());
-        return stmt_new(StmtKind::SExpr(expr), span);
+        let span = ast::span_merge(start, self.prev_span());
+        return ast::stmt_new(ast::StmtKind::SExpr(expr), span);
     }
 
-    fn parse_pattern(self: &var Self) -> Pattern {
+    pub fn parse_pattern(self: &var Self) -> ast::Pattern {
         let start = self.cur_span();
         let kind = self.peek_kind();
         if (kind == "int" || kind == "float" || kind == "str" || kind == "char"
             || kind == "true" || kind == "false") {
             let token = self.bump();
-            return Pattern {
-                kind: PatternKind::PLiteral(self.literal_expr(token)),
-                span: token_span(token),
+            return ast::Pattern {
+                kind: ast::PatternKind::PLiteral(self.literal_expr(token)),
+                span: ast::token_span(token),
             };
         }
         if (kind == "_") {
             let token = self.bump();
-            return Pattern {
-                kind: PatternKind::PWildcard,
-                span: token_span(token),
+            return ast::Pattern {
+                kind: ast::PatternKind::PWildcard,
+                span: ast::token_span(token),
             };
         }
         if (kind == "none") {
             let token = self.bump();
-            return Pattern {
-                kind: PatternKind::PNone,
-                span: token_span(token),
+            return ast::Pattern {
+                kind: ast::PatternKind::PNone,
+                span: ast::token_span(token),
             };
         }
         if (kind == "some" || kind == "ok" || kind == "err" || kind == "ident") {
             let token = self.bump();
-            let name = ident_new(token.text, token_span(token));
-            var args: [Pattern]? = none;
+            let name = ast::ident_new(token.text, ast::token_span(token));
+            var args: [ast::Pattern]? = none;
             if (self.eat("(")) {
-                var inner: [Pattern] = [];
+                var inner: [ast::Pattern] = [];
                 if (!self.check(")")) {
                     while (true) {
                         let before = self.pos;
@@ -910,56 +954,56 @@ impl AstParser {
                 self.expect(")");
                 args = some(inner);
             }
-            let span = span_merge(start, self.prev_span());
-            return Pattern {
-                kind: PatternKind::PVariant(name, args),
+            let span = ast::span_merge(start, self.prev_span());
+            return ast::Pattern {
+                kind: ast::PatternKind::PVariant(name, args),
                 span: span,
             };
         }
         self.failed = true;
-        return Pattern {
-            kind: PatternKind::PError,
+        return ast::Pattern {
+            kind: ast::PatternKind::PError,
             span: start,
         };
     }
 
-    fn literal_expr(self: &var Self, token: Token) -> Expr {
-        let span = token_span(token);
+    pub fn literal_expr(self: &var Self, token: tok::Token) -> ast::Expr {
+        let span = ast::token_span(token);
         if (token.kind == "int") {
-            return expr_new(ExprKind::EInt(token.text), span);
+            return ast::expr_new(ast::ExprKind::EInt(token.text), span);
         }
         if (token.kind == "float") {
-            return expr_new(ExprKind::EFloat(token.text), span);
+            return ast::expr_new(ast::ExprKind::EFloat(token.text), span);
         }
         if (token.kind == "str") {
-            return expr_new(ExprKind::EStr(token.text), span);
+            return ast::expr_new(ast::ExprKind::EStr(token.text), span);
         }
         if (token.kind == "char") {
-            return expr_new(ExprKind::EChar(token.text), span);
+            return ast::expr_new(ast::ExprKind::EChar(token.text), span);
         }
         if (token.kind == "true") {
-            return expr_new(ExprKind::EBool(true), span);
+            return ast::expr_new(ast::ExprKind::EBool(true), span);
         }
         if (token.kind == "false") {
-            return expr_new(ExprKind::EBool(false), span);
+            return ast::expr_new(ast::ExprKind::EBool(false), span);
         }
-        return expr_error(span);
+        return ast::expr_error(span);
     }
 
     // ----------------------------------------------------------------
     // Expressions
     // ----------------------------------------------------------------
 
-    fn parse_expr(self: &var Self) -> Expr {
+    pub fn parse_expr(self: &var Self) -> ast::Expr {
         return self.parse_logic_or();
     }
 
-    fn binary_expr(self: &var Self, left: Expr, op: String, right: Expr) -> Expr {
-        let span = span_merge(left.span, right.span);
-        return expr_new(ExprKind::EBinary(op, left, right), span);
+    pub fn binary_expr(self: &var Self, left: ast::Expr, op: String, right: ast::Expr) -> ast::Expr {
+        let span = ast::span_merge(left.span, right.span);
+        return ast::expr_new(ast::ExprKind::EBinary(op, left, right), span);
     }
 
-    fn parse_logic_or(self: &var Self) -> Expr {
+    pub fn parse_logic_or(self: &var Self) -> ast::Expr {
         var left = self.parse_logic_and();
         while (self.check("||")) {
             self.bump();
@@ -969,7 +1013,7 @@ impl AstParser {
         return left;
     }
 
-    fn parse_logic_and(self: &var Self) -> Expr {
+    pub fn parse_logic_and(self: &var Self) -> ast::Expr {
         var left = self.parse_equality();
         while (self.check("&&")) {
             self.bump();
@@ -979,7 +1023,7 @@ impl AstParser {
         return left;
     }
 
-    fn parse_equality(self: &var Self) -> Expr {
+    pub fn parse_equality(self: &var Self) -> ast::Expr {
         var left = self.parse_compare();
         while (self.check("==") || self.check("!=")) {
             let op = self.peek_kind();
@@ -990,7 +1034,7 @@ impl AstParser {
         return left;
     }
 
-    fn parse_compare(self: &var Self) -> Expr {
+    pub fn parse_compare(self: &var Self) -> ast::Expr {
         var left = self.parse_bit_or();
         while (self.check("<") || self.check("<=") || self.check(">") || self.check(">=")) {
             let op = self.peek_kind();
@@ -1001,7 +1045,7 @@ impl AstParser {
         return left;
     }
 
-    fn parse_bit_or(self: &var Self) -> Expr {
+    pub fn parse_bit_or(self: &var Self) -> ast::Expr {
         var left = self.parse_bit_xor();
         while (self.check("|")) {
             self.bump();
@@ -1011,7 +1055,7 @@ impl AstParser {
         return left;
     }
 
-    fn parse_bit_xor(self: &var Self) -> Expr {
+    pub fn parse_bit_xor(self: &var Self) -> ast::Expr {
         var left = self.parse_bit_and();
         while (self.check("^")) {
             self.bump();
@@ -1021,7 +1065,7 @@ impl AstParser {
         return left;
     }
 
-    fn parse_bit_and(self: &var Self) -> Expr {
+    pub fn parse_bit_and(self: &var Self) -> ast::Expr {
         var left = self.parse_shift();
         while (self.check("&")) {
             self.bump();
@@ -1031,7 +1075,7 @@ impl AstParser {
         return left;
     }
 
-    fn parse_shift(self: &var Self) -> Expr {
+    pub fn parse_shift(self: &var Self) -> ast::Expr {
         var left = self.parse_additive();
         while (self.check("<<") || self.check(">>")) {
             let op = self.peek_kind();
@@ -1042,7 +1086,7 @@ impl AstParser {
         return left;
     }
 
-    fn parse_additive(self: &var Self) -> Expr {
+    pub fn parse_additive(self: &var Self) -> ast::Expr {
         var left = self.parse_multiplicative();
         while (self.check("+") || self.check("-")) {
             let op = self.peek_kind();
@@ -1053,7 +1097,7 @@ impl AstParser {
         return left;
     }
 
-    fn parse_multiplicative(self: &var Self) -> Expr {
+    pub fn parse_multiplicative(self: &var Self) -> ast::Expr {
         var left = self.parse_cast();
         while (self.check("*") || self.check("/") || self.check("%")) {
             let op = self.peek_kind();
@@ -1064,7 +1108,7 @@ impl AstParser {
         return left;
     }
 
-    fn parse_cast(self: &var Self) -> Expr {
+    pub fn parse_cast(self: &var Self) -> ast::Expr {
         var expr = self.parse_unary();
         while (true) {
             var unchecked = false;
@@ -1077,35 +1121,35 @@ impl AstParser {
                 break;
             }
             let ty = self.parse_type();
-            let span = span_merge(expr.span, ty.span);
-            expr = expr_new(ExprKind::ECast(expr, ty, unchecked), span);
+            let span = ast::span_merge(expr.span, ty.span);
+            expr = ast::expr_new(ast::ExprKind::ECast(expr, ty, unchecked), span);
         }
         return expr;
     }
 
-    fn parse_unary(self: &var Self) -> Expr {
+    pub fn parse_unary(self: &var Self) -> ast::Expr {
         let start = self.cur_span();
         if (self.check("&")) {
             self.bump();
             let mutable = self.eat("var");
             let operand = self.parse_unary();
-            let span = span_merge(start, self.prev_span());
+            let span = ast::span_merge(start, self.prev_span());
             if (mutable) {
-                return expr_new(ExprKind::EUnary("&var", operand), span);
+                return ast::expr_new(ast::ExprKind::EUnary("&var", operand), span);
             }
-            return expr_new(ExprKind::EUnary("&", operand), span);
+            return ast::expr_new(ast::ExprKind::EUnary("&", operand), span);
         }
         if (self.check("-") || self.check("+") || self.check("!") || self.check("~")) {
             let op = self.peek_kind();
             self.bump();
             let operand = self.parse_unary();
-            let span = span_merge(start, self.prev_span());
-            return expr_new(ExprKind::EUnary(op, operand), span);
+            let span = ast::span_merge(start, self.prev_span());
+            return ast::expr_new(ast::ExprKind::EUnary(op, operand), span);
         }
         return self.parse_postfix();
     }
 
-    fn parse_postfix(self: &var Self) -> Expr {
+    pub fn parse_postfix(self: &var Self) -> ast::Expr {
         var expr = self.parse_primary();
         while (true) {
             if (self.check(".")) {
@@ -1114,11 +1158,11 @@ impl AstParser {
                     case some(field) => {
                         if (self.check("(")) {
                             let args = self.parse_call_args();
-                            let span = span_merge(expr.span, self.prev_span());
-                            expr = expr_new(ExprKind::EMethod(expr, field, args), span);
+                            let span = ast::span_merge(expr.span, self.prev_span());
+                            expr = ast::expr_new(ast::ExprKind::EMethod(expr, field, args), span);
                         } else {
-                            let span = span_merge(expr.span, field.span);
-                            expr = expr_new(ExprKind::EField(expr, field), span);
+                            let span = ast::span_merge(expr.span, field.span);
+                            expr = ast::expr_new(ast::ExprKind::EField(expr, field), span);
                         }
                     }
                     case none => {
@@ -1129,16 +1173,16 @@ impl AstParser {
                 self.bump();
                 let index = self.parse_expr();
                 self.expect("]");
-                let span = span_merge(expr.span, self.prev_span());
-                expr = expr_new(ExprKind::EIndex(expr, index), span);
+                let span = ast::span_merge(expr.span, self.prev_span());
+                expr = ast::expr_new(ast::ExprKind::EIndex(expr, index), span);
             } else if (self.check("(")) {
                 let args = self.parse_call_args();
-                let span = span_merge(expr.span, self.prev_span());
-                expr = expr_new(ExprKind::ECall(expr, args), span);
+                let span = ast::span_merge(expr.span, self.prev_span());
+                expr = ast::expr_new(ast::ExprKind::ECall(expr, args), span);
             } else if (self.check("?")) {
                 self.bump();
-                let span = span_merge(expr.span, self.prev_span());
-                expr = expr_new(ExprKind::ETry(expr), span);
+                let span = ast::span_merge(expr.span, self.prev_span());
+                expr = ast::expr_new(ast::ExprKind::ETry(expr), span);
                 break;
             } else {
                 break;
@@ -1147,9 +1191,9 @@ impl AstParser {
         return expr;
     }
 
-    fn parse_call_args(self: &var Self) -> [Expr] {
+    pub fn parse_call_args(self: &var Self) -> [ast::Expr] {
         self.expect("(");
-        var args: [Expr] = [];
+        var args: [ast::Expr] = [];
         if (!self.check(")")) {
             while (true) {
                 let before = self.pos;
@@ -1170,7 +1214,7 @@ impl AstParser {
         return args;
     }
 
-    fn parse_primary(self: &var Self) -> Expr {
+    pub fn parse_primary(self: &var Self) -> ast::Expr {
         let start = self.cur_span();
         let kind = self.peek_kind();
         if (kind == "int" || kind == "float" || kind == "str" || kind == "char"
@@ -1180,38 +1224,38 @@ impl AstParser {
         }
         if (kind == "none") {
             let token = self.bump();
-            return expr_new(ExprKind::ENone, token_span(token));
+            return ast::expr_new(ast::ExprKind::ENone, ast::token_span(token));
         }
         if (kind == "self") {
             let token = self.bump();
-            return expr_new(ExprKind::ESelf, token_span(token));
+            return ast::expr_new(ast::ExprKind::ESelf, ast::token_span(token));
         }
         if (kind == "(") {
             self.bump();
             if (self.check(")")) {
-                let end = token_span(self.bump());
-                return expr_new(ExprKind::EUnit, span_merge(start, end));
+                let end = ast::token_span(self.bump());
+                return ast::expr_new(ast::ExprKind::EUnit, ast::span_merge(start, end));
             }
             let inner = self.parse_expr();
             self.expect(")");
-            let span = span_merge(start, self.prev_span());
-            return expr_new(ExprKind::EParen(inner), span);
+            let span = ast::span_merge(start, self.prev_span());
+            return ast::expr_new(ast::ExprKind::EParen(inner), span);
         }
         if (kind == "[") {
             self.bump();
             if (self.check("]")) {
-                let end = token_span(self.bump());
-                let empty: [Expr] = [];
-                return expr_new(ExprKind::EArray(empty), span_merge(start, end));
+                let end = ast::token_span(self.bump());
+                let empty: [ast::Expr] = [];
+                return ast::expr_new(ast::ExprKind::EArray(empty), ast::span_merge(start, end));
             }
             let first = self.parse_expr();
             if (self.eat(";")) {
                 let len = self.parse_expr();
                 self.expect("]");
-                let span = span_merge(start, self.prev_span());
-                return expr_new(ExprKind::EArrayRepeat(first, len), span);
+                let span = ast::span_merge(start, self.prev_span());
+                return ast::expr_new(ast::ExprKind::EArrayRepeat(first, len), span);
             }
-            var elems: [Expr] = [first];
+            var elems: [ast::Expr] = [first];
             while (self.eat(",")) {
                 if (self.check("]")) {
                     break;
@@ -1219,18 +1263,18 @@ impl AstParser {
                 elems.push(self.parse_expr());
             }
             self.expect("]");
-            let span = span_merge(start, self.prev_span());
-            return expr_new(ExprKind::EArray(elems), span);
+            let span = ast::span_merge(start, self.prev_span());
+            return ast::expr_new(ast::ExprKind::EArray(elems), span);
         }
         if (kind == "some" || kind == "ok" || kind == "err") {
             let token = self.bump();
-            let name = ident_new(token.text, token_span(token));
-            let path = Path { segments: [name], span: token_span(token) };
-            let callee = expr_new(ExprKind::EPath(path), token_span(token));
+            let name = ast::ident_new(token.text, ast::token_span(token));
+            let path = ast::Path { segments: [name], span: ast::token_span(token) };
+            let callee = ast::expr_new(ast::ExprKind::EPath(path), ast::token_span(token));
             if (self.check("(")) {
                 let args = self.parse_call_args();
-                let span = span_merge(start, self.prev_span());
-                return expr_new(ExprKind::ECall(callee, args), span);
+                let span = ast::span_merge(start, self.prev_span());
+                return ast::expr_new(ast::ExprKind::ECall(callee, args), span);
             }
             self.failed = true;
             return callee;
@@ -1241,14 +1285,14 @@ impl AstParser {
             self.expect("->");
             let ret = self.parse_type();
             let body = self.parse_block();
-            let span = span_merge(start, self.prev_span());
-            return expr_new(ExprKind::ELambda(params, ret, body), span);
+            let span = ast::span_merge(start, self.prev_span());
+            return ast::expr_new(ast::ExprKind::ELambda(params, ret, body), span);
         }
         if (kind == "unsafe") {
             self.bump();
             let body = self.parse_block();
-            let span = span_merge(start, self.prev_span());
-            return expr_new(ExprKind::EUnsafe(body), span);
+            let span = ast::span_merge(start, self.prev_span());
+            return ast::expr_new(ast::ExprKind::EUnsafe(body), span);
         }
         if (kind == "ident") {
             match (self.parse_path()) {
@@ -1256,29 +1300,29 @@ impl AstParser {
                     let path_span = path.span;
                     if (self.allow_struct_literals && self.check("{")) {
                         let fields = self.parse_struct_literal_fields();
-                        let span = span_merge(start, self.prev_span());
-                        return expr_new(ExprKind::EStruct(path, fields), span);
+                        let span = ast::span_merge(start, self.prev_span());
+                        return ast::expr_new(ast::ExprKind::EStruct(path, fields), span);
                     }
-                    return expr_new(ExprKind::EPath(path), path_span);
+                    return ast::expr_new(ast::ExprKind::EPath(path), path_span);
                 }
                 case none => {
-                    return expr_error(start);
+                    return ast::expr_error(start);
                 }
             }
         }
         self.failed = true;
-        return expr_error(start);
+        return ast::expr_error(start);
     }
 
-    fn parse_struct_literal_fields(self: &var Self) -> [FieldInit] {
+    pub fn parse_struct_literal_fields(self: &var Self) -> [ast::FieldInit] {
         self.expect("{");
-        var fields: [FieldInit] = [];
+        var fields: [ast::FieldInit] = [];
         while (self.check("ident")) {
             match (self.expect_ident()) {
                 case some(name) => {
                     self.expect(":");
                     let value = self.parse_expr();
-                    fields.push(FieldInit { name: name, value: value });
+                    fields.push(ast::FieldInit { name: name, value: value });
                 }
                 case none => {
                     break;
@@ -1299,16 +1343,16 @@ impl AstParser {
     // Types and paths
     // ----------------------------------------------------------------
 
-    fn parse_type(self: &var Self) -> TypeExpr {
+    pub fn parse_type(self: &var Self) -> ast::TypeExpr {
         let start = self.cur_span();
         let kind = self.peek_kind();
-        var ty = type_error(start);
+        var ty = ast::type_error(start);
         if (kind == "(") {
             self.bump();
             self.expect(")");
-            ty = TypeExpr {
-                kind: TypeExprKind::TUnit,
-                span: span_merge(start, self.prev_span()),
+            ty = ast::TypeExpr {
+                kind: ast::TypeExprKind::TUnit,
+                span: ast::span_merge(start, self.prev_span()),
             };
         } else if (kind == "[") {
             self.bump();
@@ -1316,29 +1360,29 @@ impl AstParser {
             if (self.eat(";")) {
                 let len = self.parse_expr();
                 self.expect("]");
-                ty = TypeExpr {
-                    kind: TypeExprKind::TArrayN(elem, len),
-                    span: span_merge(start, self.prev_span()),
+                ty = ast::TypeExpr {
+                    kind: ast::TypeExprKind::TArrayN(elem, len),
+                    span: ast::span_merge(start, self.prev_span()),
                 };
             } else {
                 self.expect("]");
-                ty = TypeExpr {
-                    kind: TypeExprKind::TArray(elem),
-                    span: span_merge(start, self.prev_span()),
+                ty = ast::TypeExpr {
+                    kind: ast::TypeExprKind::TArray(elem),
+                    span: ast::span_merge(start, self.prev_span()),
                 };
             }
         } else if (kind == "&") {
             self.bump();
             let mutable = self.eat("var");
             let inner = self.parse_type();
-            ty = TypeExpr {
-                kind: TypeExprKind::TRef(mutable, inner),
-                span: span_merge(start, self.prev_span()),
+            ty = ast::TypeExpr {
+                kind: ast::TypeExprKind::TRef(mutable, inner),
+                span: ast::span_merge(start, self.prev_span()),
             };
         } else if (kind == "fn") {
             self.bump();
             self.expect("(");
-            var params: [TypeExpr] = [];
+            var params: [ast::TypeExpr] = [];
             if (!self.check(")")) {
                 while (true) {
                     params.push(self.parse_type());
@@ -1353,24 +1397,24 @@ impl AstParser {
             self.expect(")");
             self.expect("->");
             let ret = self.parse_type();
-            ty = TypeExpr {
-                kind: TypeExprKind::TFn(params, ret),
-                span: span_merge(start, self.prev_span()),
+            ty = ast::TypeExpr {
+                kind: ast::TypeExprKind::TFn(params, ret),
+                span: ast::span_merge(start, self.prev_span()),
             };
         } else if (kind == "ident") {
             match (self.parse_path()) {
                 case some(path) => {
-                    var args: [TypeExpr] = [];
+                    var args: [ast::TypeExpr] = [];
                     if (self.check("<")) {
                         args = self.parse_type_args();
                     }
-                    ty = TypeExpr {
-                        kind: TypeExprKind::TPath(path, args),
-                        span: span_merge(start, self.prev_span()),
+                    ty = ast::TypeExpr {
+                        kind: ast::TypeExprKind::TPath(path, args),
+                        span: ast::span_merge(start, self.prev_span()),
                     };
                 }
                 case none => {
-                    ty = type_error(start);
+                    ty = ast::type_error(start);
                 }
             }
         } else {
@@ -1378,17 +1422,17 @@ impl AstParser {
         }
         while (self.check("?")) {
             self.bump();
-            ty = TypeExpr {
-                kind: TypeExprKind::TOption(ty),
-                span: span_merge(start, self.prev_span()),
+            ty = ast::TypeExpr {
+                kind: ast::TypeExprKind::TOption(ty),
+                span: ast::span_merge(start, self.prev_span()),
             };
         }
         return ty;
     }
 
-    fn parse_type_args(self: &var Self) -> [TypeExpr] {
+    pub fn parse_type_args(self: &var Self) -> [ast::TypeExpr] {
         self.bump();
-        var args: [TypeExpr] = [];
+        var args: [ast::TypeExpr] = [];
         if (!self.check(">") && !self.check(">>")) {
             while (true) {
                 args.push(self.parse_type());
@@ -1404,10 +1448,10 @@ impl AstParser {
         return args;
     }
 
-    fn parse_path(self: &var Self) -> Path? {
+    pub fn parse_path(self: &var Self) -> ast::Path? {
         let first = self.expect_ident()?;
         let start = first.span;
-        var segments: [Ident] = [first];
+        var segments: [ast::Ident] = [first];
         while (self.check("::")) {
             self.bump();
             match (self.expect_ident()) {
@@ -1419,7 +1463,7 @@ impl AstParser {
                 }
             }
         }
-        let span = span_merge(start, self.prev_span());
-        return some(Path { segments: segments, span: span });
+        let span = ast::span_merge(start, self.prev_span());
+        return some(ast::Path { segments: segments, span: span });
     }
 }

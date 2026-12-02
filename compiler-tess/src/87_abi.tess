@@ -9,132 +9,139 @@
 // Model
 // ---------------------------------------------------------------------------
 
-struct AbiTy {
-    var kind: String,
-    var name: String,
-    var mutable: Bool,
-    var inner_kind: String,
-    var inner_name: String,
+import "00_prelude.tess" as prelude;
+import "10_token.tess" as tok;
+import "15_ast.tess" as ast;
+import "50_json.tess" as jsonout;
+import "70_sema.tess" as sema;
+import std::string;
+
+pub struct AbiTy {
+    pub var kind: String,
+    pub var name: String,
+    pub var mutable: Bool,
+    pub var inner_kind: String,
+    pub var inner_name: String,
 }
 
-struct AbiParam {
-    var name: String,
-    var ty: AbiTy,
-    var tess_type: String,
-    var abi: String,
+pub struct AbiParam {
+    pub var name: String,
+    pub var ty: AbiTy,
+    pub var tess_type: String,
+    pub var abi: String,
 }
 
-struct AbiExportEntry {
-    var name: String,
-    var symbol: String,
-    var line: Int,
-    var col: Int,
+pub struct AbiExportEntry {
+    pub var name: String,
+    pub var symbol: String,
+    pub var line: Int,
+    pub var col: Int,
 }
 
-struct AbiPlugin {
-    var alias: String,
-    var abi: String,
-    var path: String,
-    var mode: String,
-    var line: Int,
+pub struct AbiPlugin {
+    pub var alias: String,
+    pub var abi: String,
+    pub var path: String,
+    pub var mode: String,
+    pub var line: Int,
 }
 
-struct AbiManifest {
-    var package_name: String,
-    var package_version: String,
-    var has_lib: Bool,
-    var kind: String,
-    var root: String,
-    var abi: String,
-    var abi_version: Int,
-    var has_abi_version: Bool,
-    var exports: [AbiExportEntry],
-    var plugins: [AbiPlugin],
+pub struct AbiManifest {
+    pub var package_name: String,
+    pub var package_version: String,
+    pub var has_lib: Bool,
+    pub var kind: String,
+    pub var root: String,
+    pub var abi: String,
+    pub var abi_version: Int,
+    pub var has_abi_version: Bool,
+    pub var exports: [AbiExportEntry],
+    pub var plugins: [AbiPlugin],
 }
 
-struct AbiExport {
-    var name: String,
-    var symbol: String,
-    var params: [AbiParam],
-    var ret: AbiTy,
-    var line: Int,
-    var col: Int,
+pub struct AbiExport {
+    pub var name: String,
+    pub var symbol: String,
+    pub var params: [AbiParam],
+    pub var ret: AbiTy,
+    pub var line: Int,
+    pub var col: Int,
 }
 
-struct AbiStructField {
-    var name: String,
-    var ty: String,
-    var abi: String,
-    var offset: Int,
-    var size: Int,
-    var align: Int,
+pub struct AbiStructField {
+    pub var name: String,
+    pub var ty: String,
+    pub var abi: String,
+    pub var offset: Int,
+    pub var size: Int,
+    pub var align: Int,
 }
 
-struct AbiStruct {
-    var name: String,
-    var size: Int,
-    var align: Int,
-    var fields: [AbiStructField],
+pub struct AbiStruct {
+    pub var name: String,
+    pub var size: Int,
+    pub var align: Int,
+    pub var fields: [AbiStructField],
 }
 
-struct AbiStructInfo {
-    var name: String,
-    var fields: [AbiFieldDecl],
+pub struct AbiStructInfo {
+    pub var name: String,
+    pub var fields: [AbiFieldDecl],
 }
 
-struct AbiFieldDecl {
-    var name: String,
-    var ty: TypeExpr,
-    var span: Span,
+pub struct AbiFieldDecl {
+    pub var name: String,
+    pub var ty: ast::TypeExpr,
+    pub var span: ast::Span,
 }
 
-struct AbiAliasInfo {
-    var name: String,
-    var ty: TypeExpr,
+pub struct AbiAliasInfo {
+    pub var name: String,
+    pub var ty: ast::TypeExpr,
 }
 
-struct AbiLayout {
-    var size: Int,
-    var align: Int,
+pub struct AbiLayout {
+    pub var size: Int,
+    pub var align: Int,
 }
 
-struct AbiSliceInfo {
-    var size: Int,
-    var is_string: Int,
+pub struct AbiSliceInfo {
+    pub var size: Int,
+    pub var is_string: Int,
 }
 
-struct AbiTomlEntry {
-    var table: String,
-    var key: String,
-    var value: String,
-    var line: Int,
-    var col: Int,
+pub struct AbiTomlEntry {
+    pub var table: String,
+    pub var key: String,
+    pub var value: String,
+    pub var line: Int,
+    pub var col: Int,
 }
 
-struct AbiArtifacts {
-    var package: String,
-    var abi_version: Int,
-    var hash: String,
-    var abi_header: String,
-    var header: String,
-    var manifest_json: String,
-    var export_c: String,
-    var info_c: String,
+pub struct AbiArtifacts {
+    pub var package: String,
+    pub var abi_version: Int,
+    pub var hash: String,
+    pub var abi_header: String,
+    pub var header: String,
+    pub var manifest_json: String,
+    pub var export_c: String,
+    pub var info_c: String,
 }
 
-struct AbiProject {
-    var manifest: AbiManifest,
-    var program: Program,
-    var sema: SemaOutput,
-    var exports: [AbiExport],
-    var structs: [AbiStruct],
+pub struct AbiProject {
+    pub var manifest: AbiManifest,
+    pub var program: ast::Program,
+    pub var sema: sema::SemaOutput,
+    pub var exports: [AbiExport],
+    pub var structs: [AbiStruct],
 }
 
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
 
-fn abi_strip_cr(text: String) -> String {
+pub fn abi_strip_cr(text: String) -> String {
     let chars = text.chars();
     var out = "";
     var i = 0;
@@ -147,8 +154,8 @@ fn abi_strip_cr(text: String) -> String {
     return out;
 }
 
-fn abi_error(code: String, message: String, line: Int, col: Int) -> Diagnostic {
-    return Diagnostic {
+pub fn abi_error(code: String, message: String, line: Int, col: Int) -> tok::Diagnostic {
+    return tok::Diagnostic {
         code: code,
         message: message,
         line: line,
@@ -158,8 +165,8 @@ fn abi_error(code: String, message: String, line: Int, col: Int) -> Diagnostic {
     };
 }
 
-fn abi_error_span(code: String, message: String, span: Span) -> Diagnostic {
-    return Diagnostic {
+pub fn abi_error_span(code: String, message: String, span: ast::Span) -> tok::Diagnostic {
+    return tok::Diagnostic {
         code: code,
         message: message,
         line: span.line,
@@ -169,7 +176,7 @@ fn abi_error_span(code: String, message: String, span: Span) -> Diagnostic {
     };
 }
 
-fn abi_unquote(text: String) -> String {
+pub fn abi_unquote(text: String) -> String {
     let chars = text.chars();
     if (chars.len() < 2) {
         return text;
@@ -201,7 +208,7 @@ fn abi_unquote(text: String) -> String {
     return out;
 }
 
-fn abi_is_integer(text: String) -> Bool {
+pub fn abi_is_integer(text: String) -> Bool {
     let chars = text.chars();
     if (chars.len() == 0) {
         return false;
@@ -222,7 +229,7 @@ fn abi_is_integer(text: String) -> Bool {
     return true;
 }
 
-fn abi_valid_key(key: String) -> Bool {
+pub fn abi_valid_key(key: String) -> Bool {
     let chars = key.chars();
     if (chars.len() == 0) {
         return false;
@@ -230,7 +237,7 @@ fn abi_valid_key(key: String) -> Bool {
     var i = 0;
     while (i < chars.len()) {
         let c = chars[i];
-        if (!is_alnum_char(c) && c != "-") {
+        if (!prelude::is_alnum_char(c) && c != "-") {
             return false;
         }
         i = i + 1;
@@ -238,7 +245,7 @@ fn abi_valid_key(key: String) -> Bool {
     return true;
 }
 
-fn abi_valid_package(name: String) -> Bool {
+pub fn abi_valid_package(name: String) -> Bool {
     let chars = name.chars();
     if (chars.len() == 0) {
         return false;
@@ -257,18 +264,18 @@ fn abi_valid_package(name: String) -> Bool {
     return true;
 }
 
-fn abi_valid_symbol(name: String) -> Bool {
+pub fn abi_valid_symbol(name: String) -> Bool {
     let chars = name.chars();
     if (chars.len() == 0) {
         return false;
     }
     let first = chars[0];
-    if (!is_alpha_char(first)) {
+    if (!prelude::is_alpha_char(first)) {
         return false;
     }
     var i = 1;
     while (i < chars.len()) {
-        if (!is_alnum_char(chars[i])) {
+        if (!prelude::is_alnum_char(chars[i])) {
             return false;
         }
         i = i + 1;
@@ -276,7 +283,7 @@ fn abi_valid_symbol(name: String) -> Bool {
     return true;
 }
 
-fn abi_contains(items: [String], value: String) -> Bool {
+pub fn abi_contains(items: [String], value: String) -> Bool {
     var i = 0;
     while (i < items.len()) {
         if (items[i] == value) {
@@ -287,7 +294,7 @@ fn abi_contains(items: [String], value: String) -> Bool {
     return false;
 }
 
-fn abi_contains_var(items: &var [String], value: String) -> Bool {
+pub fn abi_contains_var(items: &var [String], value: String) -> Bool {
     var i = 0;
     while (i < items.len()) {
         if (items[i] == value) {
@@ -298,7 +305,7 @@ fn abi_contains_var(items: &var [String], value: String) -> Bool {
     return false;
 }
 
-fn abi_upper(text: String) -> String {
+pub fn abi_upper(text: String) -> String {
     let chars = text.chars();
     var out = "";
     var i = 0;
@@ -313,7 +320,7 @@ fn abi_upper(text: String) -> String {
 // Strict TOML subset parser
 // ---------------------------------------------------------------------------
 
-fn abi_strip_comment(line: String) -> String {
+pub fn abi_strip_comment(line: String) -> String {
     let chars = line.chars();
     var in_string = false;
     var i = 0;
@@ -329,7 +336,7 @@ fn abi_strip_comment(line: String) -> String {
     return line;
 }
 
-fn abi_find_entry(entries: [AbiTomlEntry], table: String, key: String) -> AbiTomlEntry? {
+pub fn abi_find_entry(entries: [AbiTomlEntry], table: String, key: String) -> AbiTomlEntry? {
     var i = 0;
     while (i < entries.len()) {
         if (entries[i].table == table && entries[i].key == key) {
@@ -340,7 +347,7 @@ fn abi_find_entry(entries: [AbiTomlEntry], table: String, key: String) -> AbiTom
     return none;
 }
 
-fn abi_parse_manifest(text: String, diags: &var [Diagnostic]) -> AbiManifest {
+pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiManifest {
     let lines = abi_strip_cr(text).split("\n");
     var entries: [AbiTomlEntry] = [];
     var seen_tables: [String] = [];
@@ -614,7 +621,7 @@ fn abi_parse_manifest(text: String, diags: &var [Diagnostic]) -> AbiManifest {
     };
 }
 
-fn abi_first_nonspace(chars: [String]) -> Int {
+pub fn abi_first_nonspace(chars: [String]) -> Int {
     var i = 0;
     while (i < chars.len()) {
         if (chars[i] != " " && chars[i] != "\t") {
@@ -625,7 +632,7 @@ fn abi_first_nonspace(chars: [String]) -> Int {
     return 0;
 }
 
-fn abi_value_start(chars: [String], eq: Int) -> Int {
+pub fn abi_value_start(chars: [String], eq: Int) -> Int {
     var i = eq + 1;
     while (i < chars.len() && (chars[i] == " " || chars[i] == "\t")) {
         i = i + 1;
@@ -636,7 +643,7 @@ fn abi_value_start(chars: [String], eq: Int) -> Int {
     return i;
 }
 
-fn abi_value_valid(value: String) -> Bool {
+pub fn abi_value_valid(value: String) -> Bool {
     if (value.starts_with("\"")) {
         return value.len() >= 2 && value.ends_with("\"");
     }
@@ -652,7 +659,7 @@ fn abi_value_valid(value: String) -> Bool {
     return abi_is_integer(value);
 }
 
-fn abi_inline_symbol(raw: String) -> String {
+pub fn abi_inline_symbol(raw: String) -> String {
     let chars = raw.chars();
     var i = 0;
     while (i + 6 <= chars.len()) {
@@ -690,7 +697,7 @@ fn abi_inline_symbol(raw: String) -> String {
 // FFI type resolution
 // ---------------------------------------------------------------------------
 
-fn abi_ty(kind: String, name: String, mutable: Bool, inner_kind: String, inner_name: String) -> AbiTy {
+pub fn abi_ty(kind: String, name: String, mutable: Bool, inner_kind: String, inner_name: String) -> AbiTy {
     return AbiTy {
         kind: kind,
         name: name,
@@ -700,15 +707,15 @@ fn abi_ty(kind: String, name: String, mutable: Bool, inner_kind: String, inner_n
     };
 }
 
-fn abi_ty_error() -> AbiTy {
+pub fn abi_ty_error() -> AbiTy {
     return abi_ty("error", "", false, "", "");
 }
 
-fn abi_ty_failed() -> AbiTy {
+pub fn abi_ty_failed() -> AbiTy {
     return abi_ty("failed", "", false, "", "");
 }
 
-fn abi_ty_text(ty: AbiTy) -> String {
+pub fn abi_ty_text(ty: AbiTy) -> String {
     if (ty.kind == "unit") { return "Unit"; }
     if (ty.kind == "error") { return "Error"; }
     if (ty.kind == "bool") { return "Bool"; }
@@ -729,7 +736,7 @@ fn abi_ty_text(ty: AbiTy) -> String {
     return "Unit";
 }
 
-fn abi_int_c(name: String) -> String {
+pub fn abi_int_c(name: String) -> String {
     if (name == "Int8") { return "int8_t"; }
     if (name == "Int16") { return "int16_t"; }
     if (name == "Int32") { return "int32_t"; }
@@ -741,7 +748,7 @@ fn abi_int_c(name: String) -> String {
     return "int64_t";
 }
 
-fn abi_ty_abi(ty: AbiTy) -> String {
+pub fn abi_ty_abi(ty: AbiTy) -> String {
     if (ty.kind == "unit" || ty.kind == "error") { return "void"; }
     if (ty.kind == "bool") { return "uint8_t"; }
     if (ty.kind == "char") { return "uint32_t"; }
@@ -761,7 +768,7 @@ fn abi_ty_abi(ty: AbiTy) -> String {
     return "TessStatus";
 }
 
-fn abi_ty_internal(ty: AbiTy) -> String {
+pub fn abi_ty_internal(ty: AbiTy) -> String {
     if (ty.kind == "unit" || ty.kind == "error") { return "void"; }
     if (ty.kind == "bool") { return "_Bool"; }
     if (ty.kind == "char") { return "uint32_t"; }
@@ -778,16 +785,16 @@ fn abi_ty_internal(ty: AbiTy) -> String {
     return "void*";
 }
 
-fn abi_is_scalar(ty: AbiTy) -> Bool {
+pub fn abi_is_scalar(ty: AbiTy) -> Bool {
     return ty.kind == "bool" || ty.kind == "char" || ty.kind == "int" || ty.kind == "float";
 }
 
-fn abi_int_name(name: String) -> Bool {
+pub fn abi_int_name(name: String) -> Bool {
     return name == "Int8" || name == "Int16" || name == "Int32" || name == "Int64"
         || name == "UInt8" || name == "UInt16" || name == "UInt32" || name == "UInt64";
 }
 
-fn abi_check_param(ty: AbiTy) -> String {
+pub fn abi_check_param(ty: AbiTy) -> String {
     if (ty.kind == "unit") { return "Unit cannot be a parameter"; }
     if (ty.kind == "error") { return "`Error` is not allowed as a parameter"; }
     if (abi_is_scalar(ty)) { return ""; }
@@ -806,7 +813,7 @@ fn abi_check_param(ty: AbiTy) -> String {
     return "unsupported type";
 }
 
-fn abi_check_ret(ty: AbiTy) -> String {
+pub fn abi_check_ret(ty: AbiTy) -> String {
     if (ty.kind == "unit" || abi_is_scalar(ty) || ty.kind == "stro") {
         return "";
     }
@@ -840,7 +847,7 @@ fn abi_check_ret(ty: AbiTy) -> String {
     return "unsupported return type";
 }
 
-fn abi_find_struct_infos(program: Program) -> [AbiStructInfo] {
+pub fn abi_find_struct_infos(program: ast::Program) -> [AbiStructInfo] {
     var out: [AbiStructInfo] = [];
     var i = 0;
     while (i < program.decls.len()) {
@@ -865,7 +872,7 @@ fn abi_find_struct_infos(program: Program) -> [AbiStructInfo] {
     return out;
 }
 
-fn abi_find_aliases(program: Program) -> [AbiAliasInfo] {
+pub fn abi_find_aliases(program: ast::Program) -> [AbiAliasInfo] {
     var out: [AbiAliasInfo] = [];
     var i = 0;
     while (i < program.decls.len()) {
@@ -880,7 +887,7 @@ fn abi_find_aliases(program: Program) -> [AbiAliasInfo] {
     return out;
 }
 
-fn abi_has_struct(structs: [AbiStructInfo], name: String) -> Bool {
+pub fn abi_has_struct(structs: [AbiStructInfo], name: String) -> Bool {
     var i = 0;
     while (i < structs.len()) {
         if (structs[i].name == name) {
@@ -891,7 +898,7 @@ fn abi_has_struct(structs: [AbiStructInfo], name: String) -> Bool {
     return false;
 }
 
-fn abi_find_alias(aliases: [AbiAliasInfo], name: String) -> TypeExpr? {
+pub fn abi_find_alias(aliases: [AbiAliasInfo], name: String) -> ast::TypeExpr? {
     var i = 0;
     while (i < aliases.len()) {
         if (aliases[i].name == name) {
@@ -902,12 +909,12 @@ fn abi_find_alias(aliases: [AbiAliasInfo], name: String) -> TypeExpr? {
     return none;
 }
 
-fn abi_resolve_ty(
-    expr: TypeExpr,
+pub fn abi_resolve_ty(
+    expr: ast::TypeExpr,
     structs: [AbiStructInfo],
     aliases: [AbiAliasInfo],
     used: &var [String],
-    diags: &var [Diagnostic],
+    diags: &var [tok::Diagnostic],
 ) -> AbiTy {
     match (expr.kind) {
         case TUnit => {
@@ -998,7 +1005,7 @@ fn abi_resolve_ty(
     }
 }
 
-fn abi_find_fn(program: Program, name: String) -> FnDecl? {
+pub fn abi_find_fn(program: ast::Program, name: String) -> ast::FnDecl? {
     var i = 0;
     while (i < program.decls.len()) {
         match (program.decls[i].kind) {
@@ -1014,11 +1021,11 @@ fn abi_find_fn(program: Program, name: String) -> FnDecl? {
     return none;
 }
 
-fn abi_build_exports(
+pub fn abi_build_exports(
     manifest: AbiManifest,
-    program: Program,
-    diags: &var [Diagnostic],
-    manifest_diags: &var [Diagnostic],
+    program: ast::Program,
+    diags: &var [tok::Diagnostic],
+    manifest_diags: &var [tok::Diagnostic],
 ) -> [AbiExport] {
     let structs = abi_find_struct_infos(program);
     let aliases = abi_find_aliases(program);
@@ -1123,7 +1130,7 @@ fn abi_build_exports(
     return abi_sort_exports(exports);
 }
 
-fn abi_sort_exports(items: [AbiExport]) -> [AbiExport] {
+pub fn abi_sort_exports(items: [AbiExport]) -> [AbiExport] {
     var out = items;
     var i = 1;
     while (i < out.len()) {
@@ -1143,7 +1150,7 @@ fn abi_sort_exports(items: [AbiExport]) -> [AbiExport] {
 // Struct layout
 // ---------------------------------------------------------------------------
 
-fn abi_layout_structs(program: Program, used: [String], diags: &var [Diagnostic]) -> [AbiStruct] {
+pub fn abi_layout_structs(program: ast::Program, used: [String], diags: &var [tok::Diagnostic]) -> [AbiStruct] {
     let infos = abi_find_struct_infos(program);
     let aliases = abi_find_aliases(program);
     var out: [AbiStruct] = [];
@@ -1194,7 +1201,7 @@ fn abi_layout_structs(program: Program, used: [String], diags: &var [Diagnostic]
             if (fields.len() == 0) {
                 diags.push(abi_error_span("E9002",
                     "empty struct `" + info.name + "` cannot cross the FFI boundary",
-                    span_new(1, 1, 1, 1)));
+                    ast::span_new(1, 1, 1, 1)));
             } else if (!bad) {
                 var size = abi_align_up(offset, max_align);
                 out.push(AbiStruct {
@@ -1210,7 +1217,7 @@ fn abi_layout_structs(program: Program, used: [String], diags: &var [Diagnostic]
     return abi_sort_structs(out);
 }
 
-fn abi_sort_structs(items: [AbiStruct]) -> [AbiStruct] {
+pub fn abi_sort_structs(items: [AbiStruct]) -> [AbiStruct] {
     var out = items;
     var i = 1;
     while (i < out.len()) {
@@ -1226,7 +1233,7 @@ fn abi_sort_structs(items: [AbiStruct]) -> [AbiStruct] {
     return out;
 }
 
-fn abi_scalar_layout(ty: AbiTy) -> AbiLayout {
+pub fn abi_scalar_layout(ty: AbiTy) -> AbiLayout {
     if (ty.kind == "bool") { return AbiLayout { size: 1, align: 1 }; }
     if (ty.kind == "char") { return AbiLayout { size: 4, align: 4 }; }
     if (ty.kind == "int") {
@@ -1242,7 +1249,7 @@ fn abi_scalar_layout(ty: AbiTy) -> AbiLayout {
     return AbiLayout { size: 8, align: 8 };
 }
 
-fn abi_align_up(offset: Int, align: Int) -> Int {
+pub fn abi_align_up(offset: Int, align: Int) -> Int {
     if (align <= 1) {
         return offset;
     }
@@ -1253,7 +1260,7 @@ fn abi_align_up(offset: Int, align: Int) -> Int {
 // Deterministic hash (FNV-1a 64) and hex
 // ---------------------------------------------------------------------------
 
-fn abi_ascii_code(c: String) -> Int {
+pub fn abi_ascii_code(c: String) -> Int {
     if (c == "\n") { return 10; }
     if (c == "\t") { return 9; }
     let printable = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
@@ -1268,7 +1275,7 @@ fn abi_ascii_code(c: String) -> Int {
     return 0;
 }
 
-fn abi_wrapping_mul(a: Int, b: Int) -> Int {
+pub fn abi_wrapping_mul(a: Int, b: Int) -> Int {
     var al: [Int] = [];
     var bl: [Int] = [];
     var x = a;
@@ -1309,7 +1316,7 @@ fn abi_wrapping_mul(a: Int, b: Int) -> Int {
     return res[0] | (res[1] << 16) | (res[2] << 32) | (res[3] << 48);
 }
 
-fn abi_fnv1a64(text: String) -> Int {
+pub fn abi_fnv1a64(text: String) -> Int {
     var hash = -3750763034362895579;
     let chars = text.chars();
     var i = 0;
@@ -1322,7 +1329,7 @@ fn abi_fnv1a64(text: String) -> Int {
     return hash;
 }
 
-fn abi_hex16(value: Int) -> String {
+pub fn abi_hex16(value: Int) -> String {
     let digits = "0123456789abcdef";
     var out = "";
     var i = 3;
@@ -1335,7 +1342,7 @@ fn abi_hex16(value: Int) -> String {
     return out;
 }
 
-fn abi_hash(text: String) -> String {
+pub fn abi_hash(text: String) -> String {
     let value = abi_fnv1a64(text);
     var limbs: [Int] = [];
     var i = 0;
@@ -1352,7 +1359,7 @@ fn abi_hash(text: String) -> String {
 // Artifact generation
 // ---------------------------------------------------------------------------
 
-fn abi_preamble() -> String {
+pub fn abi_preamble() -> String {
     var out = "";
     out = out + "#ifndef TESS_ABI_H\n";
     out = out + "#define TESS_ABI_H\n\n";
@@ -1388,7 +1395,7 @@ fn abi_preamble() -> String {
     return out;
 }
 
-fn abi_has_out(ty: AbiTy) -> Bool {
+pub fn abi_has_out(ty: AbiTy) -> Bool {
     if (ty.kind == "unit") {
         return false;
     }
@@ -1398,14 +1405,14 @@ fn abi_has_out(ty: AbiTy) -> Bool {
     return true;
 }
 
-fn abi_out_abi(ty: AbiTy) -> String {
+pub fn abi_out_abi(ty: AbiTy) -> String {
     if (ty.kind == "result") {
         return abi_ty_abi(abi_ty(ty.inner_kind, ty.inner_name, false, "", ""));
     }
     return abi_ty_abi(ty);
 }
 
-fn abi_header(package: String, abi_version: Int, hash: String, exports: [AbiExport], structs: [AbiStruct]) -> String {
+pub fn abi_header(package: String, abi_version: Int, hash: String, exports: [AbiExport], structs: [AbiStruct]) -> String {
     let upper = abi_upper(package);
     var out = "";
     out = out + "#ifndef TESS_" + upper + "_H\n";
@@ -1450,7 +1457,7 @@ fn abi_header(package: String, abi_version: Int, hash: String, exports: [AbiExpo
     return out;
 }
 
-fn abi_json_body(manifest: AbiManifest, exports: [AbiExport], structs: [AbiStruct]) -> String {
+pub fn abi_json_body(manifest: AbiManifest, exports: [AbiExport], structs: [AbiStruct]) -> String {
     var out = "";
     out = out + "{\n";
     out = out + "  \"schema\": \"tess-abi/1\",\n";
@@ -1505,11 +1512,11 @@ fn abi_json_body(manifest: AbiManifest, exports: [AbiExport], structs: [AbiStruc
     return out;
 }
 
-fn abi_json_string(text: String) -> String {
-    return "\"" + json_escape(text) + "\"";
+pub fn abi_json_string(text: String) -> String {
+    return "\"" + jsonout::json_escape(text) + "\"";
 }
 
-fn abi_export_json(export: AbiExport) -> String {
+pub fn abi_export_json(export: AbiExport) -> String {
     var out = "    {\n";
     out = out + "      \"symbol\": " + abi_json_string(export.symbol) + ",\n";
     out = out + "      \"tessName\": " + abi_json_string(export.name) + ",\n";
@@ -1547,7 +1554,7 @@ fn abi_export_json(export: AbiExport) -> String {
     return out;
 }
 
-fn abi_ownership(ty: AbiTy) -> String {
+pub fn abi_ownership(ty: AbiTy) -> String {
     if (ty.kind == "stro" || ty.kind == "array") {
         return "library-owned";
     }
@@ -1559,7 +1566,7 @@ fn abi_ownership(ty: AbiTy) -> String {
     return "value";
 }
 
-fn abi_release(ty: AbiTy) -> String {
+pub fn abi_release(ty: AbiTy) -> String {
     if (ty.kind == "stro") { return "tess_abi_string_release"; }
     if (ty.kind == "array") { return "tess_abi_array_release"; }
     if (ty.kind == "result") {
@@ -1569,7 +1576,7 @@ fn abi_release(ty: AbiTy) -> String {
     return "";
 }
 
-fn abi_struct_json(item: AbiStruct) -> String {
+pub fn abi_struct_json(item: AbiStruct) -> String {
     var out = "    {\n";
     out = out + "      \"name\": " + abi_json_string(item.name) + ",\n";
     out = out + "      \"size\": " + item.size.to_string() + ",\n";
@@ -1601,7 +1608,7 @@ fn abi_struct_json(item: AbiStruct) -> String {
     return out;
 }
 
-fn abi_generate(manifest: AbiManifest, exports: [AbiExport], structs: [AbiStruct]) -> AbiArtifacts {
+pub fn abi_generate(manifest: AbiManifest, exports: [AbiExport], structs: [AbiStruct]) -> AbiArtifacts {
     let body = abi_json_body(manifest, exports, structs);
     // Rust hashes the canonical serialization including the closing newline
     // and brace. `body` ends with `\n}` already (empty structs) or `\n}`.
@@ -1619,7 +1626,7 @@ fn abi_generate(manifest: AbiManifest, exports: [AbiExport], structs: [AbiStruct
     };
 }
 
-fn abi_json_body_with_hash(
+pub fn abi_json_body_with_hash(
     manifest: AbiManifest,
     exports: [AbiExport],
     structs: [AbiStruct],
@@ -1636,7 +1643,7 @@ fn abi_json_body_with_hash(
 // M11: generated C wrappers
 // ---------------------------------------------------------------------------
 
-fn abi_slice_elem(ty: AbiTy) -> AbiSliceInfo {
+pub fn abi_slice_elem(ty: AbiTy) -> AbiSliceInfo {
     let inner = abi_ty(ty.inner_kind, ty.inner_name, false, "", "");
     if (inner.kind == "bool") { return AbiSliceInfo { size: 1, is_string: 0 }; }
     if (inner.kind == "char") { return AbiSliceInfo { size: 4, is_string: 0 }; }
@@ -1647,7 +1654,7 @@ fn abi_slice_elem(ty: AbiTy) -> AbiSliceInfo {
     return AbiSliceInfo { size: 8, is_string: 0 };
 }
 
-fn abi_payload_value(ty: AbiTy) -> String {
+pub fn abi_payload_value(ty: AbiTy) -> String {
     let inner = abi_ty("", "", false, "", "");
     if (ty.kind == "unit") { return "0"; }
     if (ty.kind == "bool") { return "(*(_Bool *)((char *)raw + 8))"; }
@@ -1664,7 +1671,7 @@ fn abi_payload_value(ty: AbiTy) -> String {
     return "0";
 }
 
-fn abi_export_c(package: String, exports: [AbiExport]) -> String {
+pub fn abi_export_c(package: String, exports: [AbiExport]) -> String {
     var out = "";
     out = out + "/* Generated by the Tess compiler (v0.3 M11); do not edit. */\n";
     out = out + "#include <stdint.h>\n";
@@ -1857,7 +1864,7 @@ fn abi_export_c(package: String, exports: [AbiExport]) -> String {
     return out;
 }
 
-fn abi_info_c(abi_version: Int, manifest_json: String) -> String {
+pub fn abi_info_c(abi_version: Int, manifest_json: String) -> String {
     var out = "";
     out = out + "/* Generated by the Tess compiler (v0.3 M10); do not edit. */\n";
     out = out + "#include <stdint.h>\n";
@@ -1868,7 +1875,7 @@ fn abi_info_c(abi_version: Int, manifest_json: String) -> String {
     out = out + "#else\n";
     out = out + "#define TESS_EXPORT __attribute__((visibility(\"default\")))\n";
     out = out + "#endif\n\n";
-    out = out + "static const char TESS_ABI_INFO_JSON[] = \"" + json_escape(manifest_json) + "\";\n\n";
+    out = out + "static const char TESS_ABI_INFO_JSON[] = \"" + jsonout::json_escape(manifest_json) + "\";\n\n";
     out = out + "TESS_EXPORT uint32_t tess_abi_version(void) { return " + abi_version.to_string() + "u; }\n";
     out = out + "TESS_EXPORT TessStrView tess_abi_info(void) {\n";
     out = out + "    TessStrView view;\n";

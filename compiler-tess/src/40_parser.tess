@@ -2,15 +2,17 @@
 ///
 /// The parser validates syntax and produces the same E2xxx diagnostics as the
 /// reference implementation; it intentionally does not build an AST.
-struct Parser {
-    var tokens: [Token],
-    var pos: Int,
-    var diagnostics: [Diagnostic],
-    var allow_struct_literals: Bool,
+import "10_token.tess" as tok;
+
+pub struct Parser {
+    pub var tokens: [tok::Token],
+    pub var pos: Int,
+    pub var diagnostics: [tok::Diagnostic],
+    pub var allow_struct_literals: Bool,
 }
 
 impl Parser {
-    fn new(tokens: [Token], diagnostics: [Diagnostic]) -> Parser {
+    pub fn new(tokens: [tok::Token], diagnostics: [tok::Diagnostic]) -> Parser {
         return Parser {
             tokens: tokens,
             pos: 0,
@@ -19,26 +21,26 @@ impl Parser {
         };
     }
 
-    fn peek_kind(self: &Self) -> String {
+    pub fn peek_kind(self: &Self) -> String {
         return self.tokens[self.pos].kind;
     }
 
-    fn check(self: &Self, kind: String) -> Bool {
+    pub fn check(self: &Self, kind: String) -> Bool {
         return self.peek_kind() == kind;
     }
 
-    fn at_eof(self: &Self) -> Bool {
+    pub fn at_eof(self: &Self) -> Bool {
         return self.check("eof");
     }
 
-    fn bump(self: &var Self) -> Unit {
+    pub fn bump(self: &var Self) -> Unit {
         if (self.pos + 1 < self.tokens.len()) {
             self.pos = self.pos + 1;
         }
         return;
     }
 
-    fn eat(self: &var Self, kind: String) -> Bool {
+    pub fn eat(self: &var Self, kind: String) -> Bool {
         if (self.check(kind)) {
             self.bump();
             return true;
@@ -46,9 +48,9 @@ impl Parser {
         return false;
     }
 
-    fn error(self: &var Self, code: String, message: String) -> Unit {
+    pub fn error(self: &var Self, code: String, message: String) -> Unit {
         let token = self.tokens[self.pos];
-        let diag = Diagnostic {
+        let diag = tok::Diagnostic {
             code: code,
             message: message,
             line: token.line,
@@ -60,7 +62,7 @@ impl Parser {
         return;
     }
 
-    fn found(self: &Self) -> String {
+    pub fn found(self: &Self) -> String {
         let token = self.tokens[self.pos];
         if (token.kind == "eof") {
             return "end of file";
@@ -68,7 +70,7 @@ impl Parser {
         return "`" + token.text + "`";
     }
 
-    fn expect(self: &var Self, kind: String, code: String, message: String) -> Bool {
+    pub fn expect(self: &var Self, kind: String, code: String, message: String) -> Bool {
         if (self.check(kind)) {
             self.bump();
             return true;
@@ -78,12 +80,12 @@ impl Parser {
         return false;
     }
 
-    fn expect_semi(self: &var Self) -> Unit {
+    pub fn expect_semi(self: &var Self) -> Unit {
         self.expect(";", "E2001", "expected `;` after statement");
         return;
     }
 
-    fn expect_ident(self: &var Self, message: String) -> Bool {
+    pub fn expect_ident(self: &var Self, message: String) -> Bool {
         if (self.check("ident")) {
             self.bump();
             return true;
@@ -93,7 +95,7 @@ impl Parser {
         return false;
     }
 
-    fn insert_token(self: &var Self, index: Int, token: Token) -> Unit {
+    pub fn insert_token(self: &var Self, index: Int, token: tok::Token) -> Unit {
         let len = self.tokens.len();
         self.tokens.push(token);
         var i = len;
@@ -105,14 +107,14 @@ impl Parser {
         return;
     }
 
-    fn expect_gt(self: &var Self, message: String) -> Bool {
+    pub fn expect_gt(self: &var Self, message: String) -> Bool {
         if (self.check(">")) {
             self.bump();
             return true;
         }
         if (self.check(">>")) {
             let token = self.tokens[self.pos];
-            let first = Token {
+            let first = tok::Token {
                 kind: ">",
                 text: ">",
                 line: token.line,
@@ -122,7 +124,7 @@ impl Parser {
                 start: token.start,
                 end: token.start + 1,
             };
-            let second = Token {
+            let second = tok::Token {
                 kind: ">",
                 text: ">",
                 line: token.line,
@@ -146,7 +148,7 @@ impl Parser {
     // Program and declarations
     // ----------------------------------------------------------------
 
-    fn parse_program(self: &var Self) -> Unit {
+    pub fn parse_program(self: &var Self) -> Unit {
         while (!self.at_eof()) {
             let before = self.pos;
             if (self.check("import")) {
@@ -161,7 +163,7 @@ impl Parser {
         return;
     }
 
-    fn parse_top_decl(self: &var Self) -> Unit {
+    pub fn parse_top_decl(self: &var Self) -> Unit {
         let public = self.eat("pub");
         let kind = self.peek_kind();
         if (kind == "import") {
@@ -189,8 +191,18 @@ impl Parser {
         return;
     }
 
-    fn parse_import(self: &var Self) -> Unit {
+    pub fn parse_import(self: &var Self) -> Unit {
         self.bump();
+        if (self.check("str")) {
+            self.bump();
+            if (!self.eat("as")) {
+                let full = format("expected `as` after file import path, found {}", self.found());
+                self.error("E2002", full);
+            }
+            self.expect_ident("expected identifier after `as`");
+            self.expect_semi();
+            return;
+        }
         if (!self.parse_path()) {
             return;
         }
@@ -198,7 +210,7 @@ impl Parser {
         return;
     }
 
-    fn parse_const(self: &var Self) -> Unit {
+    pub fn parse_const(self: &var Self) -> Unit {
         self.bump();
         if (!self.expect_ident("expected constant name")) {
             return;
@@ -211,7 +223,7 @@ impl Parser {
         return;
     }
 
-    fn parse_type_alias(self: &var Self) -> Unit {
+    pub fn parse_type_alias(self: &var Self) -> Unit {
         self.bump();
         if (!self.expect_ident("expected type alias name")) {
             return;
@@ -222,7 +234,7 @@ impl Parser {
         return;
     }
 
-    fn parse_struct(self: &var Self) -> Unit {
+    pub fn parse_struct(self: &var Self) -> Unit {
         self.bump();
         if (!self.expect_ident("expected struct name")) {
             return;
@@ -255,7 +267,7 @@ impl Parser {
         return;
     }
 
-    fn parse_enum(self: &var Self) -> Unit {
+    pub fn parse_enum(self: &var Self) -> Unit {
         self.bump();
         if (!self.expect_ident("expected enum name")) {
             return;
@@ -294,7 +306,7 @@ impl Parser {
         return;
     }
 
-    fn parse_trait(self: &var Self) -> Unit {
+    pub fn parse_trait(self: &var Self) -> Unit {
         self.bump();
         if (!self.expect_ident("expected trait name")) {
             return;
@@ -321,7 +333,7 @@ impl Parser {
         return;
     }
 
-    fn parse_fn_sig(self: &var Self) -> Unit {
+    pub fn parse_fn_sig(self: &var Self) -> Unit {
         if (!self.expect_ident("expected method name")) {
             return;
         }
@@ -331,7 +343,7 @@ impl Parser {
         return;
     }
 
-    fn parse_impl(self: &var Self) -> Unit {
+    pub fn parse_impl(self: &var Self) -> Unit {
         self.bump();
         self.parse_type();
         if (self.eat("for")) {
@@ -362,7 +374,7 @@ impl Parser {
         return;
     }
 
-    fn parse_fn_decl(self: &var Self) -> Unit {
+    pub fn parse_fn_decl(self: &var Self) -> Unit {
         self.bump();
         if (!self.expect_ident("expected function name")) {
             return;
@@ -379,7 +391,7 @@ impl Parser {
         return;
     }
 
-    fn parse_test(self: &var Self) -> Unit {
+    pub fn parse_test(self: &var Self) -> Unit {
         self.bump();
         if (self.check("str")) {
             self.bump();
@@ -391,14 +403,14 @@ impl Parser {
         return;
     }
 
-    fn parse_optional_return_type(self: &var Self) -> Unit {
+    pub fn parse_optional_return_type(self: &var Self) -> Unit {
         if (self.eat("->")) {
             self.parse_type();
         }
         return;
     }
 
-    fn parse_generics(self: &var Self) -> Unit {
+    pub fn parse_generics(self: &var Self) -> Unit {
         self.bump();
         while (true) {
             if (!self.expect_ident("expected generic parameter name")) {
@@ -418,7 +430,7 @@ impl Parser {
         return;
     }
 
-    fn parse_where_clause(self: &var Self) -> Unit {
+    pub fn parse_where_clause(self: &var Self) -> Unit {
         while (true) {
             if (!self.expect_ident("expected type parameter in `where` clause")) {
                 break;
@@ -432,7 +444,7 @@ impl Parser {
         return;
     }
 
-    fn parse_bounds(self: &var Self) -> Unit {
+    pub fn parse_bounds(self: &var Self) -> Unit {
         if (self.parse_path()) {
             while (self.eat("+")) {
                 if (!self.parse_path()) {
@@ -443,7 +455,7 @@ impl Parser {
         return;
     }
 
-    fn parse_param_list(self: &var Self) -> Unit {
+    pub fn parse_param_list(self: &var Self) -> Unit {
         self.expect("(", "E2004", "expected `(`");
         if (!self.check(")")) {
             while (true) {
@@ -471,7 +483,7 @@ impl Parser {
         return;
     }
 
-    fn parse_block(self: &var Self) -> Unit {
+    pub fn parse_block(self: &var Self) -> Unit {
         let has_brace = self.eat("{");
         if (!has_brace) {
             self.error("E2002", "expected `{` to open block");
@@ -495,7 +507,7 @@ impl Parser {
     // Statements
     // ----------------------------------------------------------------
 
-    fn parse_statement(self: &var Self) -> Unit {
+    pub fn parse_statement(self: &var Self) -> Unit {
         let kind = self.peek_kind();
         if (kind == "let") {
             self.parse_let();
@@ -525,7 +537,7 @@ impl Parser {
         return;
     }
 
-    fn parse_let(self: &var Self) -> Unit {
+    pub fn parse_let(self: &var Self) -> Unit {
         self.bump();
         if (!self.expect_ident("expected variable name")) {
             return;
@@ -539,7 +551,7 @@ impl Parser {
         return;
     }
 
-    fn parse_if(self: &var Self) -> Unit {
+    pub fn parse_if(self: &var Self) -> Unit {
         self.bump();
         self.parse_condition("if");
         self.parse_block();
@@ -553,14 +565,14 @@ impl Parser {
         return;
     }
 
-    fn parse_while(self: &var Self) -> Unit {
+    pub fn parse_while(self: &var Self) -> Unit {
         self.bump();
         self.parse_condition("while");
         self.parse_block();
         return;
     }
 
-    fn parse_for(self: &var Self) -> Unit {
+    pub fn parse_for(self: &var Self) -> Unit {
         self.bump();
         self.expect("(", "E2004", "expected `(` after `for`");
         if (!self.expect_ident("expected loop variable")) {
@@ -582,7 +594,7 @@ impl Parser {
         return;
     }
 
-    fn parse_match(self: &var Self) -> Unit {
+    pub fn parse_match(self: &var Self) -> Unit {
         self.bump();
         self.parse_condition("match");
         self.expect("{", "E2002", "expected `{` after match expression");
@@ -604,7 +616,7 @@ impl Parser {
         return;
     }
 
-    fn parse_return(self: &var Self) -> Unit {
+    pub fn parse_return(self: &var Self) -> Unit {
         self.bump();
         if (!self.check(";")) {
             self.parse_expr();
@@ -613,7 +625,7 @@ impl Parser {
         return;
     }
 
-    fn parse_expr_or_assign(self: &var Self) -> Unit {
+    pub fn parse_expr_or_assign(self: &var Self) -> Unit {
         self.parse_expr();
         if (self.parse_assign_op()) {
             self.parse_expr();
@@ -622,7 +634,7 @@ impl Parser {
         return;
     }
 
-    fn parse_assign_op(self: &var Self) -> Bool {
+    pub fn parse_assign_op(self: &var Self) -> Bool {
         let kind = self.peek_kind();
         if (kind == "=" || kind == "+=" || kind == "-=" || kind == "*="
             || kind == "/=" || kind == "%=") {
@@ -632,7 +644,7 @@ impl Parser {
         return false;
     }
 
-    fn parse_condition(self: &var Self, construct: String) -> Unit {
+    pub fn parse_condition(self: &var Self, construct: String) -> Unit {
         let expected = format("expected `(` after `{}`", construct);
         self.expect("(", "E2009", expected);
         let old = self.allow_struct_literals;
@@ -647,7 +659,7 @@ impl Parser {
     // Patterns
     // ----------------------------------------------------------------
 
-    fn parse_pattern(self: &var Self) -> Unit {
+    pub fn parse_pattern(self: &var Self) -> Unit {
         let kind = self.peek_kind();
         if (kind == "int" || kind == "float" || kind == "str" || kind == "char"
             || kind == "true" || kind == "false") {
@@ -694,12 +706,12 @@ impl Parser {
     // Expressions
     // ----------------------------------------------------------------
 
-    fn parse_expr(self: &var Self) -> Unit {
+    pub fn parse_expr(self: &var Self) -> Unit {
         self.parse_logic_or();
         return;
     }
 
-    fn parse_logic_or(self: &var Self) -> Unit {
+    pub fn parse_logic_or(self: &var Self) -> Unit {
         self.parse_logic_and();
         while (self.check("||")) {
             self.bump();
@@ -708,7 +720,7 @@ impl Parser {
         return;
     }
 
-    fn parse_logic_and(self: &var Self) -> Unit {
+    pub fn parse_logic_and(self: &var Self) -> Unit {
         self.parse_equality();
         while (self.check("&&")) {
             self.bump();
@@ -717,7 +729,7 @@ impl Parser {
         return;
     }
 
-    fn parse_equality(self: &var Self) -> Unit {
+    pub fn parse_equality(self: &var Self) -> Unit {
         self.parse_compare();
         var seen = false;
         while (self.check("==") || self.check("!=")) {
@@ -731,7 +743,7 @@ impl Parser {
         return;
     }
 
-    fn parse_compare(self: &var Self) -> Unit {
+    pub fn parse_compare(self: &var Self) -> Unit {
         self.parse_bit_or();
         var seen = false;
         while (self.check("<") || self.check("<=") || self.check(">") || self.check(">=")) {
@@ -745,7 +757,7 @@ impl Parser {
         return;
     }
 
-    fn parse_bit_or(self: &var Self) -> Unit {
+    pub fn parse_bit_or(self: &var Self) -> Unit {
         self.parse_bit_xor();
         while (self.check("|")) {
             self.bump();
@@ -754,7 +766,7 @@ impl Parser {
         return;
     }
 
-    fn parse_bit_xor(self: &var Self) -> Unit {
+    pub fn parse_bit_xor(self: &var Self) -> Unit {
         self.parse_bit_and();
         while (self.check("^")) {
             self.bump();
@@ -763,7 +775,7 @@ impl Parser {
         return;
     }
 
-    fn parse_bit_and(self: &var Self) -> Unit {
+    pub fn parse_bit_and(self: &var Self) -> Unit {
         self.parse_shift();
         while (self.check("&")) {
             self.bump();
@@ -772,7 +784,7 @@ impl Parser {
         return;
     }
 
-    fn parse_shift(self: &var Self) -> Unit {
+    pub fn parse_shift(self: &var Self) -> Unit {
         self.parse_additive();
         while (self.check("<<") || self.check(">>")) {
             self.bump();
@@ -781,7 +793,7 @@ impl Parser {
         return;
     }
 
-    fn parse_additive(self: &var Self) -> Unit {
+    pub fn parse_additive(self: &var Self) -> Unit {
         self.parse_multiplicative();
         while (self.check("+") || self.check("-")) {
             self.bump();
@@ -790,7 +802,7 @@ impl Parser {
         return;
     }
 
-    fn parse_multiplicative(self: &var Self) -> Unit {
+    pub fn parse_multiplicative(self: &var Self) -> Unit {
         self.parse_cast();
         while (self.check("*") || self.check("/") || self.check("%")) {
             self.bump();
@@ -799,7 +811,7 @@ impl Parser {
         return;
     }
 
-    fn parse_cast(self: &var Self) -> Unit {
+    pub fn parse_cast(self: &var Self) -> Unit {
         self.parse_unary();
         while (true) {
             if (self.check("as") || self.check("as!")) {
@@ -812,7 +824,7 @@ impl Parser {
         return;
     }
 
-    fn parse_unary(self: &var Self) -> Unit {
+    pub fn parse_unary(self: &var Self) -> Unit {
         if (self.check("&")) {
             self.bump();
             let _mutable = self.eat("var");
@@ -828,7 +840,7 @@ impl Parser {
         return;
     }
 
-    fn parse_postfix(self: &var Self) -> Unit {
+    pub fn parse_postfix(self: &var Self) -> Unit {
         self.parse_primary();
         while (true) {
             if (self.check(".")) {
@@ -855,7 +867,7 @@ impl Parser {
         return;
     }
 
-    fn parse_call_args(self: &var Self) -> Unit {
+    pub fn parse_call_args(self: &var Self) -> Unit {
         self.expect("(", "E2004", "expected `(`");
         if (!self.check(")")) {
             while (true) {
@@ -877,7 +889,7 @@ impl Parser {
         return;
     }
 
-    fn parse_primary(self: &var Self) -> Unit {
+    pub fn parse_primary(self: &var Self) -> Unit {
         let kind = self.peek_kind();
         if (kind == "int" || kind == "float" || kind == "str" || kind == "char"
             || kind == "true" || kind == "false" || kind == "none" || kind == "self") {
@@ -953,7 +965,7 @@ impl Parser {
         return;
     }
 
-    fn parse_struct_literal_fields(self: &var Self) -> Unit {
+    pub fn parse_struct_literal_fields(self: &var Self) -> Unit {
         self.expect("{", "E2002", "expected `{` in struct literal");
         while (self.expect_ident("expected field name in struct literal")) {
             self.expect(":", "E2002", "expected `:` after field name");
@@ -973,7 +985,7 @@ impl Parser {
     // Types
     // ----------------------------------------------------------------
 
-    fn parse_type(self: &var Self) -> Unit {
+    pub fn parse_type(self: &var Self) -> Unit {
         let kind = self.peek_kind();
         if (kind == "(") {
             self.bump();
@@ -1024,7 +1036,7 @@ impl Parser {
         return;
     }
 
-    fn parse_type_args(self: &var Self) -> Unit {
+    pub fn parse_type_args(self: &var Self) -> Unit {
         self.bump();
         if (!self.check(">") && !self.check(">>")) {
             while (true) {
@@ -1041,7 +1053,7 @@ impl Parser {
         return;
     }
 
-    fn parse_path(self: &var Self) -> Bool {
+    pub fn parse_path(self: &var Self) -> Bool {
         if (!self.expect_ident("expected identifier")) {
             return false;
         }

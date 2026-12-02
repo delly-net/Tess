@@ -4,29 +4,36 @@
 /// non-documentation line detaches the block. Declarations are grouped into a
 /// fixed section order, and every `impl` block is rendered as its own entry.
 
-struct DocMethod {
-    var name: String,
-    var line: Int,
-    var docs: [String],
-    var signature: String,
+import "10_token.tess" as tok;
+import "15_ast.tess" as ast;
+import "20_diag.tess" as diagx;
+import "30_lexer.tess" as lex;
+import "40_parser.tess" as parse;
+import "45_ast_parser.tess" as aparse;
+
+pub struct DocMethod {
+    pub var name: String,
+    pub var line: Int,
+    pub var docs: [String],
+    pub var signature: String,
 }
 
-struct DocItem {
-    var section: String,
-    var name: String,
-    var line: Int,
-    var docs: [String],
-    var signature: String,
-    var methods: [DocMethod],
+pub struct DocItem {
+    pub var section: String,
+    pub var name: String,
+    pub var line: Int,
+    pub var docs: [String],
+    pub var signature: String,
+    pub var methods: [DocMethod],
 }
 
-struct DocResult {
-    var success: Bool,
-    var text: String,
-    var diagnostics: [Diagnostic],
+pub struct DocResult {
+    pub var success: Bool,
+    pub var text: String,
+    pub var diagnostics: [tok::Diagnostic],
 }
 
-fn doc_section_order() -> [String] {
+pub fn doc_section_order() -> [String] {
     return [
         "Structs",
         "Enums",
@@ -40,7 +47,7 @@ fn doc_section_order() -> [String] {
     ];
 }
 
-fn doc_join(items: [String], sep: String) -> String {
+pub fn doc_join(items: [String], sep: String) -> String {
     var out = "";
     var i = 0;
     while (i < items.len()) {
@@ -53,7 +60,7 @@ fn doc_join(items: [String], sep: String) -> String {
     return out;
 }
 
-fn doc_strip_cr(text: String) -> String {
+pub fn doc_strip_cr(text: String) -> String {
     let chars = text.chars();
     var out = "";
     var i = 0;
@@ -66,7 +73,7 @@ fn doc_strip_cr(text: String) -> String {
     return out;
 }
 
-fn doc_char_slice(text: String, start: Int) -> String {
+pub fn doc_char_slice(text: String, start: Int) -> String {
     let chars = text.chars();
     var out = "";
     var i = start;
@@ -77,7 +84,7 @@ fn doc_char_slice(text: String, start: Int) -> String {
     return out;
 }
 
-fn doc_line_text(line: String) -> String? {
+pub fn doc_line_text(line: String) -> String? {
     let chars = line.chars();
     var i = 0;
     while (i < chars.len() && (chars[i] == " " || chars[i] == "\t")) {
@@ -97,7 +104,7 @@ fn doc_line_text(line: String) -> String? {
     return some(rest);
 }
 
-fn doc_docs_above(lines: [String], start_line: Int) -> [String] {
+pub fn doc_docs_above(lines: [String], start_line: Int) -> [String] {
     var collected: [String] = [];
     if (start_line <= 1) {
         return collected;
@@ -123,7 +130,7 @@ fn doc_docs_above(lines: [String], start_line: Int) -> [String] {
     return ordered;
 }
 
-fn doc_visibility(lines: [String], line: Int) -> String {
+pub fn doc_visibility(lines: [String], line: Int) -> String {
     if (line < 1 || line > lines.len()) {
         return "(private)";
     }
@@ -140,7 +147,7 @@ fn doc_visibility(lines: [String], line: Int) -> String {
     return "(private)";
 }
 
-fn doc_escape_test(description: String) -> String {
+pub fn doc_escape_test(description: String) -> String {
     let chars = description.chars();
     var out = "";
     var i = 0;
@@ -157,7 +164,7 @@ fn doc_escape_test(description: String) -> String {
     return out;
 }
 
-fn doc_escape_html(text: String) -> String {
+pub fn doc_escape_html(text: String) -> String {
     let chars = text.chars();
     var out = "";
     var i = 0;
@@ -179,7 +186,7 @@ fn doc_escape_html(text: String) -> String {
     return out;
 }
 
-fn doc_render_path(path: Path) -> String {
+pub fn doc_render_path(path: ast::Path) -> String {
     var out = "";
     var i = 0;
     while (i < path.segments.len()) {
@@ -192,7 +199,7 @@ fn doc_render_path(path: Path) -> String {
     return out;
 }
 
-fn doc_render_type(ty: TypeExpr) -> String {
+pub fn doc_render_type(ty: ast::TypeExpr) -> String {
     match (ty.kind) {
         case TPath(path, args) => {
             let name = doc_render_path(path);
@@ -240,7 +247,7 @@ fn doc_render_type(ty: TypeExpr) -> String {
     }
 }
 
-fn doc_render_expr(expr: Expr) -> String {
+pub fn doc_render_expr(expr: ast::Expr) -> String {
     match (expr.kind) {
         case EInt(text) => {
             return text;
@@ -275,7 +282,7 @@ fn doc_render_expr(expr: Expr) -> String {
     return "_";
 }
 
-fn doc_render_params(params: [Param]) -> String {
+pub fn doc_render_params(params: [ast::Param]) -> String {
     var rendered: [String] = [];
     var i = 0;
     while (i < params.len()) {
@@ -292,7 +299,7 @@ fn doc_render_params(params: [Param]) -> String {
     return doc_join(rendered, ", ");
 }
 
-fn doc_render_generics(generics: [GenericParam]) -> String {
+pub fn doc_render_generics(generics: [ast::GenericParam]) -> String {
     if (generics.len() == 0) {
         return "";
     }
@@ -315,7 +322,7 @@ fn doc_render_generics(generics: [GenericParam]) -> String {
     return "<" + doc_join(params, ", ") + ">";
 }
 
-fn doc_render_where(preds: [WherePred]) -> String {
+pub fn doc_render_where(preds: [ast::WherePred]) -> String {
     if (preds.len() == 0) {
         return "";
     }
@@ -334,32 +341,32 @@ fn doc_render_where(preds: [WherePred]) -> String {
     return " where " + doc_join(rendered, ", ");
 }
 
-fn doc_brace_comma(items: [String]) -> String {
+pub fn doc_brace_comma(items: [String]) -> String {
     if (items.len() == 0) {
         return "{}";
     }
     return "{ " + doc_join(items, ", ") + " }";
 }
 
-fn doc_brace_semi(items: [String]) -> String {
+pub fn doc_brace_semi(items: [String]) -> String {
     if (items.len() == 0) {
         return "{}";
     }
     return "{ " + doc_join(items, "; ") + " }";
 }
 
-fn doc_render_fn_decl(decl: FnDecl) -> String {
+pub fn doc_render_fn_decl(decl: ast::FnDecl) -> String {
     return "fn " + decl.name.name + doc_render_generics(decl.generics)
         + "(" + doc_render_params(decl.params) + ") -> " + doc_render_type(decl.ret)
         + doc_render_where(decl.where_preds);
 }
 
-fn doc_render_fn_sig(sig: FnSig) -> String {
+pub fn doc_render_fn_sig(sig: ast::FnSig) -> String {
     return "fn " + sig.name.name + "(" + doc_render_params(sig.params) + ") -> "
         + doc_render_type(sig.ret);
 }
 
-fn doc_render_struct(name: String, generics: [GenericParam], fields: [FieldDecl]) -> String {
+pub fn doc_render_struct(name: String, generics: [ast::GenericParam], fields: [ast::FieldDecl]) -> String {
     var rendered: [String] = [];
     var i = 0;
     while (i < fields.len()) {
@@ -369,7 +376,7 @@ fn doc_render_struct(name: String, generics: [GenericParam], fields: [FieldDecl]
     return "struct " + name + doc_render_generics(generics) + " " + doc_brace_comma(rendered);
 }
 
-fn doc_render_enum(name: String, generics: [GenericParam], variants: [EnumVariant]) -> String {
+pub fn doc_render_enum(name: String, generics: [ast::GenericParam], variants: [ast::EnumVariant]) -> String {
     var rendered: [String] = [];
     var i = 0;
     while (i < variants.len()) {
@@ -389,7 +396,7 @@ fn doc_render_enum(name: String, generics: [GenericParam], variants: [EnumVarian
     return "enum " + name + doc_render_generics(generics) + " " + doc_brace_comma(rendered);
 }
 
-fn doc_render_trait(name: String, generics: [GenericParam], methods: [FnSig]) -> String {
+pub fn doc_render_trait(name: String, generics: [ast::GenericParam], methods: [ast::FnSig]) -> String {
     var rendered: [String] = [];
     var i = 0;
     while (i < methods.len()) {
@@ -399,7 +406,7 @@ fn doc_render_trait(name: String, generics: [GenericParam], methods: [FnSig]) ->
     return "trait " + name + doc_render_generics(generics) + " " + doc_brace_semi(rendered);
 }
 
-fn doc_render_impl(trait_ty: TypeExpr?, self_ty: TypeExpr, methods: [FnDecl]) -> String {
+pub fn doc_render_impl(trait_ty: ast::TypeExpr?, self_ty: ast::TypeExpr, methods: [ast::FnDecl]) -> String {
     var header = "";
     match (trait_ty) {
         case some(value) => {
@@ -418,13 +425,24 @@ fn doc_render_impl(trait_ty: TypeExpr?, self_ty: TypeExpr, methods: [FnDecl]) ->
     return header + " " + doc_brace_semi(rendered);
 }
 
-fn doc_collect_items(decls: [Decl], lines: [String]) -> [DocItem] {
+pub fn doc_collect_items(decls: [ast::Decl], lines: [String]) -> [DocItem] {
     var items: [DocItem] = [];
     var i = 0;
     while (i < decls.len()) {
         let decl = decls[i];
         let docs = doc_docs_above(lines, decl.span.line);
         match (decl.kind) {
+            case DImportFile(file_import) => {
+                items.push(DocItem {
+                    section: "Imports",
+                    name: file_import.alias.name,
+                    line: decl.span.line,
+                    docs: docs,
+                    signature: "import \"" + file_import.path + "\" as "
+                        + file_import.alias.name,
+                    methods: [],
+                });
+            }
             case DImport(module) => {
                 let path = doc_render_path(module);
                 items.push(DocItem {
@@ -534,7 +552,7 @@ fn doc_collect_items(decls: [Decl], lines: [String]) -> [DocItem] {
     return items;
 }
 
-fn doc_markdown_docs(out: String, docs: [String]) -> String {
+pub fn doc_markdown_docs(out: String, docs: [String]) -> String {
     if (docs.len() == 0) {
         return out;
     }
@@ -547,11 +565,11 @@ fn doc_markdown_docs(out: String, docs: [String]) -> String {
     return text;
 }
 
-fn doc_markdown_code(out: String, signature: String) -> String {
+pub fn doc_markdown_code(out: String, signature: String) -> String {
     return out + "\n```tess\n" + signature + "\n```\n";
 }
 
-fn doc_render_markdown(module: String, items: [DocItem], lines: [String]) -> String {
+pub fn doc_render_markdown(module: String, items: [DocItem], lines: [String]) -> String {
     var out = "# " + module + "\n\n";
     out = out + "Generated by tess doc.\n";
     let order = doc_section_order();
@@ -608,19 +626,19 @@ fn doc_render_markdown(module: String, items: [DocItem], lines: [String]) -> Str
     return out + "\n";
 }
 
-fn doc_html_docs(out: String, docs: [String]) -> String {
+pub fn doc_html_docs(out: String, docs: [String]) -> String {
     if (docs.len() == 0) {
         return out;
     }
     return out + "<p>" + doc_escape_html(doc_join(docs, "\n")) + "</p>\n";
 }
 
-fn doc_html_code(out: String, signature: String) -> String {
+pub fn doc_html_code(out: String, signature: String) -> String {
     return out + "<pre><code class=\"language-tess\">" + doc_escape_html(signature)
         + "</code></pre>\n";
 }
 
-fn doc_render_html(module: String, items: [DocItem], lines: [String]) -> String {
+pub fn doc_render_html(module: String, items: [DocItem], lines: [String]) -> String {
     let escaped_module = doc_escape_html(module);
     var out = "<!DOCTYPE html>\n<html>\n<head>\n";
     out = out + "<meta charset=\"utf-8\">\n";
@@ -673,26 +691,26 @@ fn doc_render_html(module: String, items: [DocItem], lines: [String]) -> String 
     return out;
 }
 
-fn doc_generate(source: String, module: String, html: Bool) -> DocResult {
-    var lexer = Lexer::new(source);
+pub fn doc_generate(source: String, module: String, html: Bool) -> DocResult {
+    var lexer = lex::Lexer::new(source);
     lexer.run();
     if (lexer.diagnostics.len() > 0) {
         return DocResult {
             success: false,
             text: "",
-            diagnostics: sort_diagnostics(lexer.diagnostics),
+            diagnostics: diagx::sort_diagnostics(lexer.diagnostics),
         };
     }
-    var parser = Parser::new(lexer.tokens, lexer.diagnostics);
+    var parser = parse::Parser::new(lexer.tokens, lexer.diagnostics);
     parser.parse_program();
     if (parser.diagnostics.len() > 0) {
         return DocResult {
             success: false,
             text: "",
-            diagnostics: sort_diagnostics(parser.diagnostics),
+            diagnostics: diagx::sort_diagnostics(parser.diagnostics),
         };
     }
-    var ast_parser = AstParser::new(lexer.tokens);
+    var ast_parser = aparse::AstParser::new(lexer.tokens);
     let program = ast_parser.parse_program();
     if (ast_parser.failed) {
         return DocResult { success: false, text: "", diagnostics: [] };

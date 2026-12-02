@@ -1,5 +1,7 @@
 /// Minimal JSON string escaping for §7.3 JSON Lines diagnostics.
-fn json_escape(text: String) -> String {
+import "10_token.tess" as tok;
+
+pub fn json_escape(text: String) -> String {
     var out = "";
     let chars = text.chars();
     var i = 0;
@@ -23,7 +25,7 @@ fn json_escape(text: String) -> String {
     return out;
 }
 
-fn print_diagnostic_json(path: String, diag: Diagnostic) -> Unit {
+pub fn print_diagnostic_json(path: String, diag: tok::Diagnostic) -> Unit {
     let file = json_escape(path);
     let message = json_escape(diag.message);
     let line = "{\"code\":\"" + diag.code + "\",\"severity\":\"error\",\"message\":\""
@@ -35,7 +37,7 @@ fn print_diagnostic_json(path: String, diag: Diagnostic) -> Unit {
     return;
 }
 
-fn print_diagnostic_human(path: String, diag: Diagnostic) -> Unit {
+pub fn print_diagnostic_human(path: String, diag: tok::Diagnostic) -> Unit {
     let line = format(
         "{}:{}:{}: error[{}]: {}",
         path,
@@ -48,7 +50,7 @@ fn print_diagnostic_human(path: String, diag: Diagnostic) -> Unit {
     return;
 }
 
-fn print_diagnostic_digest(diag: Diagnostic) -> Unit {
+pub fn print_diagnostic_digest(diag: tok::Diagnostic) -> Unit {
     let line = format(
         "{} {} {} {} {}",
         diag.code,

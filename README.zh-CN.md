@@ -161,7 +161,7 @@ Tess/
 │   └── tests/                   # fixtures 与集成测试（M0–M11）
 ├── compiler-tess/               # 用 Tess 编写的自举编译器
 │   ├── src/*.tess               # Prelude、词法、语法、AST、语义、代码生成、工具链
-│   ├── build.sh                 # 拼接源码并用 `tessc` 构建
+│   ├── build.sh                 # 由模块图根 `src/90_main.tess` 用 `tessc` 构建
 │   └── verify.sh                # 构建并运行一致性与自举测试
 ├── design/
 │   ├── grammar/Tess基础语法规范.md   # 语言规范
@@ -205,7 +205,7 @@ fn main() -> Unit {
 | --- | --- |
 | **核心类型** | `Int8/16/32/64`、`UInt8/16/32/64`（`Int` 默认 `Int64`）、`Bool`、`Float32`/`Float64`、`Char`、`String`、`Option`、`Result`；结构体/枚举可组合出复合类型。 |
 | **声明** | 函数（含递归）、`let`/`var`、`const`、`type` 别名、`struct` + `impl`、`enum`、`trait`（静态派发）、泛型函数与泛型类型的单态化、非捕获 lambda、`unsafe` 块。 |
-| **模块（v0.4）** | 相对路径文件引入（`import "util.tess" as util;`）、`pub` 可见性、静态模块图、按模块键限定类型身份与符号，以及可配置标准库根（`--stdlib-dir`、`TESS_STDLIB`、`tess stdlib`）。已在 Rust 参考实现中落地；自举编译器仍只编译单文件。 |
+| **模块（v0.4）** | 相对路径文件引入（`import "util.tess" as util;`）、`pub` 可见性、静态模块图、按模块键限定类型身份与符号，以及可配置标准库根（`--stdlib-dir`、`TESS_STDLIB`、`tess stdlib`）。已在 Rust 参考实现 `tessc` 与自举编译器 `compiler-tess` 双端落地，错误码与行列区间一致。 |
 | **控制流** | `if`/`else if`/`else`、`while`、`for`（区间与数组）、`break`、`continue`、`return`、带穷尽性检查的 `match`。 |
 | **错误处理** | `Option`、`Result`、`?` 传播、`unwrap`/`is_some`/`is_none`/`is_ok`/`is_err`/`unwrap_err`。 |
 | **集合** | 定长与动态数组，`len`、`is_empty`、`get`、`push`、`set`、`pop`、`slice`、`contains`、`sort`；COW 值语义。 |
@@ -229,7 +229,7 @@ fn main() -> Unit {
 | **M8** | 自举工具链：`test`、`fmt`、`doc`、`dap`、调试信息、JSON 错误。 | ✅ |
 | **v0.2** | 运行时正确性、行为对齐与语义/体验改进（[计划](design/plan/v0.2升级计划.md)）。 | 🚧 |
 | **v0.3** | 动态库与类型安全动态模块：稳定 C ABI、`tess.toml` 导出清单、生成的头文件/ABI 契约。M10–M11（契约、校验、cdylib 产物）已完成；M12（插件加载）规划中（[计划](design/plan/v0.3升级计划.md)）。 | 🚧 |
-| **v0.4** | 文件引入：显式相对路径模块导入、`pub` 可见性、静态模块图、跨模块类型身份与可配置标准库根。M13–M17 已在 Rust 参考实现（`tessc`）落地；`compiler-tess` 镜像仍在进行中（[计划](design/plan/v0.4升级计划.md)）。 | 🚧 |
+| **v0.4** | 文件引入：显式相对路径模块导入、`pub` 可见性、静态模块图、跨模块类型身份与可配置标准库根。M13–M17 已在 Rust 参考实现（`tessc`）与自举编译器（`compiler-tess`）双端落地（[计划](design/plan/v0.4升级计划.md)）。 | ✅ |
 
 状态说明：✅ 已完成 · 🚧 进行中 · 📋 规划中。
 
@@ -265,11 +265,11 @@ fn main() -> Unit {
 
 [`compiler-tess/`](compiler-tess/README.md) 是一个用 Tess 编写、面向 Tess 的编译器：
 
-- 源码是普通 `.tess` 文件，由 [`build.sh`](compiler-tess/build.sh) 拼接后经 Rust 参考编译器构建为原生 `tess` 可执行文件。
+- 源码是普通 `.tess` 模块，通过 `import "..." as ...;` 关联（根为 `compiler-tess/src/90_main.tess`），经 Rust 参考编译器构建为原生 `tess` 可执行文件；不再文本拼接。
 - [`verify.sh`](compiler-tess/verify.sh) 构建自举编译器并运行 M5–M8 一致性与自举测试。
 - 一致性契约按**错误码与行列区间**与参考实现比较；诊断消息文本允许差异。
 - `compiler/src/runtime.c` 会内嵌进自举编译器，因此产出的 `tess` 可执行文件能够单文件分发与使用。
-- v0.4 文件引入与可配置标准库根仅在 Rust 参考实现落地；自举编译器在 M13–M17 镜像完成前仍为单文件。
+- v0.4 文件引入与可配置标准库根在双端落地；自举编译器以完整管线检查自身模块图（零诊断）。
 
 ## 诊断
 
@@ -297,13 +297,13 @@ Tess 使用稳定分段的错误码：
 - [自举编译器](compiler-tess/README.md) —— 自举细节、一致性验收与限制。
 - [v0.2 升级计划](design/plan/v0.2升级计划.md) —— 进行中的运行时正确性、行为对齐与体验改进。
 - [v0.3 升级计划](design/plan/v0.3升级计划.md) —— 稳定 C ABI 导出、生成头文件/ABI 契约（M10–M11 已完成）与类型安全的动态模块加载（M12，规划中）。
-- [v0.4 升级计划](design/plan/v0.4升级计划.md) —— 显式相对路径文件引入、`pub` 可见性、静态多文件模块图与可配置标准库根（`tessc` 已实现；自举镜像待补齐）。
+- [v0.4 升级计划](design/plan/v0.4升级计划.md) —— 显式相对路径文件引入、`pub` 可见性、静态多文件模块图与可配置标准库根（`tessc` 与 `compiler-tess` 均已实现）。
 - [Hello-world 示例](demo/hello/hello.tess) —— 最小的可执行程序。
 
 ## 已知限制
 
 - **借用检查为保守实现。** 目前覆盖赋值目标可变性、`&var` 合法性、同一调用内的借用冲突、引用仅限函数参数（把借用存入局部变量会被拒绝），以及存储借用在作用域内的跨语句活跃性；不做控制流敏感分析。
-- **多文件模块已由 `tessc` 支持；自举编译器仍为单文件。** Rust 参考实现加载静态模块图：相对路径引入（`import "util.tess" as util;`）、`pub` 可见性（`E3002`）、环/别名诊断（`E3007`/`E3008`）、按模块键限定的类型与符号，以及 `E3010`/`E3011`。`--stdlib-dir <dir>`（可重复、必须绝对路径）或 `TESS_STDLIB`（`;` 分隔）把 `import std::<name>;` 解析为 `<根>/<name>.tess`；`tess stdlib [std::<name>]` 可查看解析结果。`compiler-tess` 当前仍只编译单个根文件，v0.4 镜像待补齐（[计划](design/plan/v0.4升级计划.md)）。
+- **多文件模块已由双端支持。** 两个编译器都加载静态模块图：相对路径引入（`import "util.tess" as util;`）、`pub` 可见性（`E3002`）、环/别名诊断（`E3007`/`E3008`）、按模块键限定的类型与符号，以及 `E3010`/`E3011`。`--stdlib-dir <dir>`（可重复、必须绝对路径）或 `TESS_STDLIB`（`;` 分隔）把 `import std::<name>;` 解析为 `<根>/<name>.tess`；`tess stdlib [std::<name>]` 可查看解析结果。`compiler-tess` 镜像同一套规则，并以 `import` 关联自身源码（[计划](design/plan/v0.4升级计划.md)）。
 - **部分语言特性支持有限。** `unsafe` 块与非捕获 lambda 已支持；捕获外层变量的 lambda 仍以 `E4008` 拒绝，`std::map` 与 `std::json` 尚未实现。浮点数与字符字面量（含算术、比较、转换与格式化）已支持。
 - **复合字段递归回收但保留边界。** 存放在 `struct`/`enum` 字段中的 String/数组（含嵌套 struct/enum 与 enum/Option/Result 载荷）会在复制时 retain、在作用域退出/重赋值/字段替换时 release；数组元素本身为 struct/enum 时的字段、以及数组 16 字节对象外壳仍不递归释放。
 - **已支持 C ABI 共享库，尚未支持动态模块加载。** `tess build --lib` 产出 cdylib 与确定性的 `<name>.h`、`<name>.tessabi.json`；导出仅限 FFI 安全子集（标量、`&String`、`&[T]`、`&Struct`、`String`、`[T]`、`Result<T, Error>`），输入在边界复制、输出由库持有。M12（`import plugin::...`、加载器、`R11xx`、`std::dynlib`）仍在 [v0.3 计划](design/plan/v0.3升级计划.md) 中规划。

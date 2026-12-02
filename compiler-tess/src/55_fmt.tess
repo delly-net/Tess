@@ -5,59 +5,64 @@
 /// byte-for-byte, so formatting never changes semantics. The output is
 /// deterministic and idempotent.
 
-struct FmtItem {
-    var start: Int,
-    var is_comment: Bool,
-    var index: Int,
+import "10_token.tess" as tok;
+import "20_diag.tess" as diagx;
+import "30_lexer.tess" as lex;
+import "40_parser.tess" as parse;
+
+pub struct FmtItem {
+    pub var start: Int,
+    pub var is_comment: Bool,
+    pub var index: Int,
 }
 
-struct FmtGenerics {
-    var open: [Bool],
-    var close: [Bool],
+pub struct FmtGenerics {
+    pub var open: [Bool],
+    pub var close: [Bool],
 }
 
-struct FmtResult {
-    var success: Bool,
-    var text: String,
-    var diagnostics: [Diagnostic],
+pub struct FmtResult {
+    pub var success: Bool,
+    pub var text: String,
+    pub var diagnostics: [tok::Diagnostic],
 }
 
-struct Fmt {
-    var chars: [String],
-    var toks: [Token],
-    var comments: [Comment],
-    var items: [FmtItem],
-    var generic_open: [Bool],
-    var generic_close: [Bool],
-    var out: [String],
-    var indent: Int,
-    var line_start: Bool,
-    var delims: [String],
-    var generic_depth: Int,
-    var pending: String,
-    var prev_kind: String,
-    var prev_unary: Bool,
-    var prev_generic_open: Bool,
-    var prev_end_line: Int,
-    var prev_is_open_brace: Bool,
-    var has_prev: Bool,
-    var after_inline_comment: Bool,
-    var collapse_next: Bool,
+pub struct Fmt {
+    pub var chars: [String],
+    pub var toks: [tok::Token],
+    pub var comments: [tok::Comment],
+    pub var items: [FmtItem],
+    pub var generic_open: [Bool],
+    pub var generic_close: [Bool],
+    pub var out: [String],
+    pub var indent: Int,
+    pub var line_start: Bool,
+    pub var delims: [String],
+    pub var generic_depth: Int,
+    pub var pending: String,
+    pub var prev_kind: String,
+    pub var prev_unary: Bool,
+    pub var prev_generic_open: Bool,
+    pub var prev_end_line: Int,
+    pub var prev_is_open_brace: Bool,
+    pub var has_prev: Bool,
+    pub var after_inline_comment: Bool,
+    pub var collapse_next: Bool,
 }
 
-fn fmt_kind_at(toks: [Token], index: Int) -> String {
+pub fn fmt_kind_at(toks: [tok::Token], index: Int) -> String {
     if (index < 0 || index >= toks.len()) {
         return "";
     }
     return toks[index].kind;
 }
 
-fn fmt_tight_before(kind: String) -> Bool {
+pub fn fmt_tight_before(kind: String) -> Bool {
     return kind == "," || kind == ";" || kind == ")" || kind == "]" || kind == "}"
         || kind == "." || kind == ".." || kind == "::" || kind == "?" || kind == ":";
 }
 
-fn fmt_continuation(kind: String) -> Bool {
+pub fn fmt_continuation(kind: String) -> Bool {
     return kind == "else" || kind == ";" || kind == "," || kind == ")"
         || kind == "]" || kind == "." || kind == ".." || kind == "?"
         || kind == "::" || kind == "+" || kind == "-" || kind == "*"
@@ -70,7 +75,7 @@ fn fmt_continuation(kind: String) -> Bool {
         || kind == "as!";
 }
 
-fn fmt_unary_predecessor(kind: String) -> Bool {
+pub fn fmt_unary_predecessor(kind: String) -> Bool {
     return kind == "(" || kind == "[" || kind == "{" || kind == ","
         || kind == ";" || kind == ":" || kind == "return" || kind == "case"
         || kind == "in" || kind == "let" || kind == "var" || kind == "else"
@@ -85,7 +90,7 @@ fn fmt_unary_predecessor(kind: String) -> Bool {
         || kind == "~" || kind == "as" || kind == "as!";
 }
 
-fn fmt_compute_unary(cur: String, prev: String) -> Bool {
+pub fn fmt_compute_unary(cur: String, prev: String) -> Bool {
     if (cur == "!" || cur == "~") {
         return true;
     }
@@ -98,7 +103,7 @@ fn fmt_compute_unary(cur: String, prev: String) -> Bool {
     return false;
 }
 
-fn fmt_follower_ok(kind: String) -> Bool {
+pub fn fmt_follower_ok(kind: String) -> Bool {
     if (kind == "") {
         return true;
     }
@@ -109,7 +114,7 @@ fn fmt_follower_ok(kind: String) -> Bool {
         || kind == "as" || kind == "&";
 }
 
-fn fmt_match_generic(toks: [Token], start: Int) -> Int {
+pub fn fmt_match_generic(toks: [tok::Token], start: Int) -> Int {
     var depth = 1;
     var brackets = 0;
     var i = start + 1;
@@ -156,7 +161,7 @@ fn fmt_match_generic(toks: [Token], start: Int) -> Int {
     return -1;
 }
 
-fn fmt_compute_generics(toks: [Token]) -> FmtGenerics {
+pub fn fmt_compute_generics(toks: [tok::Token]) -> FmtGenerics {
     var open: [Bool] = [];
     var close: [Bool] = [];
     var i = 0;
@@ -183,14 +188,14 @@ fn fmt_compute_generics(toks: [Token]) -> FmtGenerics {
 }
 
 impl Fmt {
-    fn last_out(self: &Self) -> String {
+    pub fn last_out(self: &Self) -> String {
         if (self.out.len() == 0) {
             return "";
         }
         return self.out[self.out.len() - 1];
     }
 
-    fn start_line(self: &var Self) -> Unit {
+    pub fn start_line(self: &var Self) -> Unit {
         if (self.line_start) {
             var i = 0;
             while (i < self.indent) {
@@ -205,7 +210,7 @@ impl Fmt {
         return;
     }
 
-    fn push_text(self: &var Self, text: String) -> Unit {
+    pub fn push_text(self: &var Self, text: String) -> Unit {
         self.start_line();
         let chars = text.chars();
         var i = 0;
@@ -216,7 +221,7 @@ impl Fmt {
         return;
     }
 
-    fn space(self: &var Self) -> Unit {
+    pub fn space(self: &var Self) -> Unit {
         if (!self.line_start) {
             let last = self.last_out();
             if (last != " " && last != "\n") {
@@ -226,7 +231,7 @@ impl Fmt {
         return;
     }
 
-    fn newline(self: &var Self) -> Unit {
+    pub fn newline(self: &var Self) -> Unit {
         while (self.out.len() > 0 && self.last_out() == " ") {
             self.out.pop();
         }
@@ -237,11 +242,11 @@ impl Fmt {
         return;
     }
 
-    fn ends_with_newline(self: &Self) -> Bool {
+    pub fn ends_with_newline(self: &Self) -> Bool {
         return self.out.len() > 0 && self.last_out() == "\n";
     }
 
-    fn ends_with_two_newlines(self: &Self) -> Bool {
+    pub fn ends_with_two_newlines(self: &Self) -> Bool {
         if (self.out.len() < 2) {
             return false;
         }
@@ -249,7 +254,7 @@ impl Fmt {
             && self.out[self.out.len() - 2] == "\n";
     }
 
-    fn blank_line(self: &var Self) -> Unit {
+    pub fn blank_line(self: &var Self) -> Unit {
         self.newline();
         if (self.out.len() > 0 && !self.ends_with_two_newlines()) {
             self.out.push("\n");
@@ -258,14 +263,14 @@ impl Fmt {
         return;
     }
 
-    fn delim_last(self: &Self) -> String {
+    pub fn delim_last(self: &Self) -> String {
         if (self.delims.len() == 0) {
             return "";
         }
         return self.delims[self.delims.len() - 1];
     }
 
-    fn maybe_blank(self: &var Self, start: Int) -> Unit {
+    pub fn maybe_blank(self: &var Self, start: Int) -> Unit {
         let delim = self.delim_last();
         if (self.has_prev && start > self.prev_end_line + 1
             && self.generic_depth == 0
@@ -276,7 +281,7 @@ impl Fmt {
         return;
     }
 
-    fn token_text(self: &Self, index: Int) -> String {
+    pub fn token_text(self: &Self, index: Int) -> String {
         let tok = self.toks[index];
         var text = "";
         var i = tok.start;
@@ -287,7 +292,7 @@ impl Fmt {
         return text;
     }
 
-    fn item_token_kind(self: &Self, item: Int) -> String {
+    pub fn item_token_kind(self: &Self, item: Int) -> String {
         if (item < 0 || item >= self.items.len()) {
             return "";
         }
@@ -298,11 +303,11 @@ impl Fmt {
         return self.toks[value.index].kind;
     }
 
-    fn is_empty_block(self: &Self, index: Int) -> Bool {
+    pub fn is_empty_block(self: &Self, index: Int) -> Bool {
         return self.item_token_kind(index + 1) == "}";
     }
 
-    fn next_item_same_line(self: &Self, index: Int, end_line: Int) -> Bool {
+    pub fn next_item_same_line(self: &Self, index: Int, end_line: Int) -> Bool {
         if (index + 1 >= self.items.len()) {
             return false;
         }
@@ -313,7 +318,7 @@ impl Fmt {
         return self.toks[next.index].line == end_line;
     }
 
-    fn needs_space(self: &Self, cur: String, gen_open: Bool, gen_close: Bool) -> Bool {
+    pub fn needs_space(self: &Self, cur: String, gen_open: Bool, gen_close: Bool) -> Bool {
         if (gen_open || gen_close || self.prev_generic_open) {
             return false;
         }
@@ -348,7 +353,7 @@ impl Fmt {
         return true;
     }
 
-    fn emit_token(self: &var Self, item: Int, ti: Int) -> Unit {
+    pub fn emit_token(self: &var Self, item: Int, ti: Int) -> Unit {
         let tok = self.toks[ti];
         let cur = tok.kind;
         let gen_open = self.generic_open[ti];
@@ -463,7 +468,7 @@ impl Fmt {
         return;
     }
 
-    fn own_line_comment(self: &var Self, comment: Comment) -> Unit {
+    pub fn own_line_comment(self: &var Self, comment: tok::Comment) -> Unit {
         if (!self.line_start) {
             self.newline();
         }
@@ -474,7 +479,7 @@ impl Fmt {
         return;
     }
 
-    fn emit_comment(self: &var Self, item: Int, ci: Int) -> Unit {
+    pub fn emit_comment(self: &var Self, item: Int, ci: Int) -> Unit {
         let comment = self.comments[ci];
         let same_line = self.has_prev && comment.line == self.prev_end_line;
         if (comment.is_block) {
@@ -505,7 +510,7 @@ impl Fmt {
         return;
     }
 
-    fn run(self: &var Self) -> String {
+    pub fn run(self: &var Self) -> String {
         var i = 0;
         while (i < self.items.len()) {
             let item = self.items[i];
@@ -536,8 +541,8 @@ impl Fmt {
     }
 }
 
-fn fmt_new(lexer: Lexer) -> Fmt {
-    var toks: [Token] = [];
+pub fn fmt_new(lexer: lex::Lexer) -> Fmt {
+    var toks: [tok::Token] = [];
     var i = 0;
     while (i < lexer.tokens.len()) {
         if (lexer.tokens[i].kind != "eof") {
@@ -598,23 +603,23 @@ fn fmt_new(lexer: Lexer) -> Fmt {
     };
 }
 
-fn format_source(source: String) -> FmtResult {
-    var lexer = Lexer::new(source);
+pub fn format_source(source: String) -> FmtResult {
+    var lexer = lex::Lexer::new(source);
     lexer.run();
     if (lexer.diagnostics.len() > 0) {
         return FmtResult {
             success: false,
             text: "",
-            diagnostics: sort_diagnostics(lexer.diagnostics),
+            diagnostics: diagx::sort_diagnostics(lexer.diagnostics),
         };
     }
-    var parser = Parser::new(lexer.tokens, lexer.diagnostics);
+    var parser = parse::Parser::new(lexer.tokens, lexer.diagnostics);
     parser.parse_program();
     if (parser.diagnostics.len() > 0) {
         return FmtResult {
             success: false,
             text: "",
-            diagnostics: sort_diagnostics(parser.diagnostics),
+            diagnostics: diagx::sort_diagnostics(parser.diagnostics),
         };
     }
     var formatter = fmt_new(lexer);

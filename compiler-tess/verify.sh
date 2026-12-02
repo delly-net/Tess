@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build the bootstrap compiler and run the M5-M11 consistency / self-hosting
-# tests, plus the v0.3 M10/M11 ABI artifact parity and consumer checks. The
-# v0.4 M13-M17 module-graph tests exercise the Rust reference compiler; the
-# bootstrap mirror of file imports is still pending.
+# tests, the v0.3 M10/M11 ABI artifact parity and consumer checks, and the
+# v0.4 M13-M17 module-graph tests on both the Rust reference compiler and the
+# bootstrap compiler (diagnostics, run output and standard-library resolution).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,6 +12,21 @@ root="$(dirname "$here")"
 
 cd "$root/compiler"
 cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m11 --test m13 --test m14 --test m15 --test m17
+
+# v0.4 M13-M17: the bootstrap module graph must agree with the reference
+# compiler on diagnostics (code + span), run output and stdlib resolution.
+python=""
+for candidate in python python3; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        python="$candidate"
+        break
+    fi
+done
+if [[ -z "$python" ]]; then
+    echo "python not found; needed to run verify_v04.py" >&2
+    exit 2
+fi
+"$python" "$here/verify_v04.py"
 
 # M10/M11: the Rust reference compiler and the bootstrap compiler must emit
 # byte-identical headers and manifests for the same input. Artifacts are

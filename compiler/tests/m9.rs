@@ -40,24 +40,14 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn bootstrap_sources() -> String {
-    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+/// v0.4: the bootstrap sources are a module graph; `90_main.tess` is its root.
+fn bootstrap_entry() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("repo root")
         .join("compiler-tess")
-        .join("src");
-    let mut files: Vec<PathBuf> = fs::read_dir(&src_dir)
-        .expect("read compiler-tess/src")
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|ext| ext == "tess"))
-        .collect();
-    files.sort();
-    let mut combined = String::new();
-    for file in files {
-        combined.push_str(&fs::read_to_string(&file).expect("read bootstrap source"));
-        combined.push('\n');
-    }
-    combined
+        .join("src")
+        .join("90_main.tess")
 }
 
 fn build_bootstrap() -> Option<PathBuf> {
@@ -66,14 +56,13 @@ fn build_bootstrap() -> Option<PathBuf> {
         return None;
     }
     let dir = temp_dir("bootstrap");
-    let combined_path = dir.join("tessc_tess.tess");
-    fs::write(&combined_path, bootstrap_sources()).expect("write combined source");
+    let entry = bootstrap_entry();
     let executable = dir.join(if cfg!(windows) { "tess.exe" } else { "tess" });
     let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
         .arg("build")
         .arg("-o")
         .arg(&executable)
-        .arg(&combined_path)
+        .arg(&entry)
         .output()
         .expect("build bootstrap compiler");
     assert!(

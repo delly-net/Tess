@@ -21,15 +21,17 @@
 - **调试与结构化 panic**：`build --debug` 与 `run --debug` 在文本 IR 中生成编译单元、函数 `DISubprogram` 与 `DILocation`，clang 以 `-O0 -g -gdwarf-4` 产出 `.debug_info`/`.debug_line`；`build/run --json-errors` 让运行期 panic 输出含位置与 Tess 帧栈的 JSON Lines。
 - **DAP**：`tess dap [<file>] [-- args...]` 用 `--debug` 构建产物并代理 `lldb-dap` 的 Content-Length 帧；给出源文件时改写 `launch` 注入 `program`/`args`。`lldb-dap` 缺失时返回 2。
 - **诊断**：按 `(line, column, code)` 稳定排序，并对完全相同的语义诊断去重（与参考实现的语义 `dedup` 一致）；支持人类可读与 §7.3 JSON Lines（`code/severity/message/span/notes/fixes`）。
-- **自举**：源码由 Tess 编写，用 Rust 参考实现 `tessc` 构建为原生可执行文件 `tess`；`tess` 以完整管线检查自身拼接源码（零诊断），并能独立编译测试语料。
+- **模块图（v0.4 M13–M17）**：支持 `import "相对路径.tess" as 别名;` 文件引入、`import std::<name>;` 标准库目录查找（`--stdlib-dir` / `TESS_STDLIB`，多根歧义报 `E3009`）与 `stdlib` 查询子命令；按 `pub` 检查跨模块可见性，产出 `E3002/E3005/E3007/E3008/E3009/E3010/E3011`。加载后把模块图**降级**为单一 `Program`（非根声明改写为 `<模块键>::<名称>`），沿用既有检查器与代码生成，两端诊断码与行列区间一致。
+- **自举**：源码由 Tess 编写，用 Rust 参考实现 `tessc` 构建为原生可执行文件 `tess`；源码自身即模块图（`src/90_main.tess` 通过 `import` 关联其它片段，构建脚本不再 `cat` 拼接），`tess` 以完整管线检查自身模块图（零诊断），并能独立编译多文件测试语料。
 
 ## 目录
 
 ```
 compiler-tess/
 ├── README.md
-├── build.sh                 # 拼接源码并用 tessc 构建
-├── verify.sh                # 构建 + M5/M6/M7/M8 一致性测试
+├── build.sh                 # 由模块图根 src/90_main.tess 构建（不再文本拼接）
+├── verify.sh                # 构建 + M5–M11 一致性 + v0.4 M13–M17 双端一致性
+├── verify_v04.py            # v0.4 引导端与参考实现的诊断/运行/标准库对照
 ├── gen_runtime_src.py       # 由 compiler/src/runtime.c 生成内嵌 runtime 片段
 ├── gen_version_src.py       # 由 compiler/Cargo.toml 生成版本片段
 ├── resources/
@@ -43,26 +45,31 @@ compiler-tess/
     ├── 30_lexer.tess        # 词法分析
     ├── 40_parser.tess       # 诊断式语法分析（错误恢复）
     ├── 45_ast_parser.tess   # AST 解析器（仅语法合法输入）
+    ├── 46_modules.tess      # v0.4 模块图：加载/路径校验/环检测/降级/标准库根
     ├── 50_json.tess         # JSONL / 人类可读输出
     ├── 55_fmt.tess          # token 级规范格式化（注释/偏移保留）
     ├── 58_doc.tess          # /// 文档注释 → Markdown/HTML
     ├── 60_ty.tess           # 语义类型 Ty + 合一表 Infer
     ├── 70_sema.tess         # 名称解析、类型检查、可变性/借用、穷尽性 + 表达式类型表
-    ├── 80_codegen.tess      # LLVM IR 文本构造、布局、函数/方法/语句、main 包装
-    ├── 82_codegen_expr.tess # 表达式/模式降级、内建与标准库分发
-    ├── 84_version.tess      # 生成物：CLI 版本号（来自 compiler/Cargo.toml）
-    ├── 85_runtime_src.tess  # 生成物：内嵌的 compiler/src/runtime.c
-    ├── 88_dap.tess          # DAP 帧解析、launch 改写与 lldb-dap 代理
-    └── 90_main.tess         # CLI 入口（check/build/run/test/fmt/doc/dap）
+    ├── 80_codegen.tess      # LLVM IR 文本构造、布局、函数/方法/语句、main 包装、表达式/模式降级、内建与标准库分发
+    ├── 84_version.tess      # 生成物：CLI 版本号（来自 compiler/Cargo.toml，由 gen_version_src.py 生成）
+    ├── 85_runtime_src.tess  # 生成物：内嵌的 compiler/src/runtime.c（由 gen_runtime_src.py 生成）
+    └── 90_main.tess         # CLI 入口（check/build/run/test/fmt/doc/dap/abi/stdlib）；模块图根
 ```
 
-`tessc build` 只接受单个源文件，因此构建脚本按文件名顺序把 `src/*.tess` 拼接为 `build/tessc_tess.tess` 再编译；各片段共享同一模块作用域。
+自 v0.4 起，编译器不再用 `cat` 拼接源码：`src/90_main.tess` 是模块图根，通过
+`import "相对路径.tess" as 别名;` 引入其它片段，各片段以 `pub` 导出、以
+`别名::名称` 跨文件引用。`tessc build src/90_main.tess` 会按 v0.4 规则加载整张
+模块图（含环检测、别名冲突与可见性检查）后一次性编译。原先的
+`82_codegen_expr.tess` 因扩展 `impl Cg`（v0.4 禁止跨模块 impl，E3011）并入
+`80_codegen.tess`；`87_abi_cmd.tess` 与 `88_dap.tess` 因与驱动互相引用并入
+`90_main.tess`。
 
 ## 构建与运行
 
 前置：Rust 参考实现已构建（`compiler/target/debug/tessc.exe`），本机有 clang 与 `compiler/src/runtime.c`；Windows 下还需 LLVM 自带的 `llvm-rc.exe`（可用 `TESS_LLVM_RC` 指定）用于嵌入图标与版本信息。
 
-`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.2.11.0`）。版本号唯一来源是 `compiler/Cargo.toml` 的 `package.version`（即参考实现的 `CARGO_PKG_VERSION`）：`build.sh` 调用 `gen_version_src.py` 补零为四段生成 `src/84_version.tess`，`tess --version` 与 `--help` 头部从该片段读取；`build.sh` 还会校验 `resources/tess.rc` 的 `ProductVersion` 与之一致，不一致即退出 2。
+`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.4.0.0`）。版本号唯一来源是 `compiler/Cargo.toml` 的 `package.version`（即参考实现的 `CARGO_PKG_VERSION`）：`build.sh` 调用 `gen_version_src.py` 补零为四段生成 `src/84_version.tess`，`tess --version` 与 `--help` 头部从该片段读取；`build.sh` 还会校验 `resources/tess.rc` 的 `ProductVersion` 与之一致，不一致即退出 2。
 
 ```bash
 # 仓库根目录
@@ -143,8 +150,8 @@ compiler-tess/build/tess.exe abi diff old.json new.json
 
 ## 一致性验收
 
-- `compiler/tests/m5.rs`：对 `compiler/tests/fixtures/**/*.tess` 全部**语法**语料，比较参考实现 `check_source` 与 `tess --syntax-only` 的 `(code, start.line, start.column, end.line, end.column)`；要求自举源码在纯语法管线零诊断。
-- `compiler/tests/m6.rs`：对 `compiler/tests/fixtures/semantics/{ok,err}/**` 语义语料，比较参考实现 `check_source_full` 与 `tess` 默认管线的同一摘要；要求自举源码在完整管线零诊断，并校验 `--syntax-only` 不产生 E3xxx–E6xxx。
+- `compiler/tests/m5.rs`：对 `compiler/tests/fixtures/**/*.tess` 全部**语法**语料，比较参考实现 `check_source` 与 `tess --syntax-only` 的 `(code, start.line, start.column, end.line, end.column)`；要求自举源码模块图（根 `src/90_main.tess`）在纯语法管线零诊断。
+- `compiler/tests/m6.rs`：对 `compiler/tests/fixtures/semantics/{ok,err}/**` 语义语料，比较参考实现 `check_source_full` 与 `tess` 默认管线的同一摘要；要求自举源码模块图（经 `module::load_graph` 降级）在完整管线零诊断，并校验 `--syntax-only` 不产生 E3xxx–E6xxx。`verify_v04.py` 进一步对照 v0.4 多文件语料的诊断、运行输出与标准库解析。
 - `compiler/tests/m7.rs`：用 Rust 参考实现构建自举编译器，再用它对 `compiler/tests/fixtures/run/m7/**` 执行 `build` / `run`，断言 stdout、退出码、`--emit-llvm` 同时产出 `.ll` 与可执行文件、`--llvm-only` 只产出 `.ll`，以及构建失败诊断（无 clang 时跳过）。
 - `compiler/tests/m8.rs`：覆盖工具链：`test` TAP/JSON 与失败隔离、`test --emit-llvm` 保留 IR 且路径走 stderr、并发 `test` 套件互不覆盖、`fmt` golden/幂等/`--check`、`doc` Markdown/HTML/`-o`、目录递归、`--json-errors` 结构化 panic、`--debug` DWARF（IR `!DILocation` + 二进制 `.debug_info`/`.debug_line`）、`run` 透传 `--debug`/`--json-errors` 与默认 TEMP 隔离清理，以及 `dap` `initialize` 握手（无 clang/lldb-dap 时跳过）。
 
@@ -158,7 +165,7 @@ compiler-tess/verify.sh
 
 - 语义检查为**核心子集**：trait bound 覆盖内联/`where` 合并与实参满足性校验，但不做 trait 继承/关联类型推导；借用检查跟踪存储借用的作用域活跃性（存入局部变量报 E5003，活跃期内冲突报 E5001），不做控制流敏感或结构深层逃逸分析；类型别名循环在使用点以 E3004 检测（不做声明期立即检测）。
 - `match` 穷尽性按 enum/Option/Result/Bool/default 判定；`int`/`String` 等非枚举匹配必须带 `default`（与参考实现一致）。
-- 单文件即单模块：v0.4 文件引入（`import "相对路径.tess" as 别名;`）与标准库目录查找目前仅在 Rust 参考实现落地，自举编译器在 M13–M17 镜像完成前仍只接受单个根文件；E3002 跨模块私有访问同理。
+- 单文件仍是模块；v0.4 已支持相对路径文件引入与可配置标准库目录导入（M13–M17，双端一致）。动态模块加载仍属 v0.3 M12。`fmt`/`doc` 不加载依赖；`--syntax-only` 只解析根文件。跨模块私有字段/方法访问的 E3002 由语义检查器在降级后的程序上按模块键判定。
 - 代码生成**实现 String/数组 ARC 回收**（v0.2 P0-1）：`let` 绑定、按值传参/返回、字段读写插入 `tess_str_retain`（数组为 `tess_array_clone`）；作用域退出、重赋值、`return`/`break`/`continue` 插入 `tess_str_release` / `tess_array_release`；`for ... in` 快照与表达式语句临时数组调用 `tess_array_release_temp`。普通赋值先 retain/clone 新值再释放旧值，`s = s`、`a = a` 安全。struct/enum 字段中的 String/数组与嵌套 struct/enum 会随复制递归 retain/clone、随作用域退出/重赋值/字段替换递归 release（含 enum/Option/Result 载荷）；数组元素本身为 struct/enum 时其字段仍不递归回收（与参考实现一致的已知约束）。数组 16 字节对象外壳与参考实现一样不随局部作用域释放，但共享缓冲会按引用计数回收。
 - 数组 `push` 与参考实现一致：调用共享运行时的 `tess_array_buf_reserve`，容量不足时按 `max(需要长度, cap×2)` 分配新缓冲并搬移存活元素（空数组初始容量 4），后续 `push` 复用该缓冲；生成程序与自举编译器自身均为摊还 O(1)、缓冲占用 O(n)，避免每次 `push` 精确扩容并整份拷贝导致的内存膨胀。
 - 整数溢出不注入 `panic[R1xxx]`，直接使用 LLVM 原生 `add`/`sub`/`mul`；整数转换不做收窄越界检查。

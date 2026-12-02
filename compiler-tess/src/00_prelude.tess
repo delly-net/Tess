@@ -5,31 +5,31 @@ import std::path;
 import std::string;
 
 /// Character-class helpers shared by the bootstrap lexer.
-fn is_alpha_char(c: String) -> Bool {
+pub fn is_alpha_char(c: String) -> Bool {
     if (c == "") { return false; }
     return "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_".contains(c);
 }
 
-fn is_digit_char(c: String) -> Bool {
+pub fn is_digit_char(c: String) -> Bool {
     if (c == "") { return false; }
     return "0123456789".contains(c);
 }
 
-fn is_alnum_char(c: String) -> Bool {
+pub fn is_alnum_char(c: String) -> Bool {
     return is_alpha_char(c) || is_digit_char(c);
 }
 
-fn is_hex_char(c: String) -> Bool {
+pub fn is_hex_char(c: String) -> Bool {
     if (c == "") { return false; }
     return "0123456789abcdefABCDEF".contains(c);
 }
 
-fn is_space_char(c: String) -> Bool {
+pub fn is_space_char(c: String) -> Bool {
     if (c == "") { return false; }
     return " \t\r\n".contains(c);
 }
 
-fn is_base_digit(c: String, base: Int) -> Bool {
+pub fn is_base_digit(c: String, base: Int) -> Bool {
     if (c == "") { return false; }
     if (base == 16) {
         return is_hex_char(c);
@@ -40,11 +40,11 @@ fn is_base_digit(c: String, base: Int) -> Bool {
     return "01".contains(c);
 }
 
-fn is_int_suffix(text: String) -> Bool {
+pub fn is_int_suffix(text: String) -> Bool {
     return text == "i8" || text == "i16" || text == "i32" || text == "i64"
         || text == "u8" || text == "u16" || text == "u32" || text == "u64";
 }
 
-fn is_float_suffix(text: String) -> Bool {
+pub fn is_float_suffix(text: String) -> Bool {
     return text == "f32" || text == "f64";
 }
