@@ -1,51 +1,348 @@
+<div align="center">
+
+<img src="design/icon/tess.png" width="120" alt="Tess logo">
+
 # Tess
 
-Tess 是面向 AI 编写的 CLI 编程语言：零歧义语法、静态全量推导、AOT 原生执行、结构化诊断。
+**An AI-first CLI programming language with zero-ambiguity syntax, fully static inference, AOT native execution, and structured diagnostics.**
 
-- 语言规范：[`design/grammar/Tess基础语法规范.md`](design/grammar/Tess基础语法规范.md)
-- Rust 参考编译器：[`compiler/`](compiler/README.md)（M0 前端 → M5 性能与自举）
-- Tess 自举编译器：[`compiler-tess/`](compiler-tess/README.md)（用 Tess 编写的词法 + 语法 + 核心语义检查 + LLVM IR 代码生成）
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 2021](https://img.shields.io/badge/rust-2021-orange?logo=rust&logoColor=white)](compiler/)
+[![LLVM 23.1](https://img.shields.io/badge/LLVM-23.1-purple?logo=llvm&logoColor=white)](compiler/)
+[![Milestone: M8 self-hosting](https://img.shields.io/badge/milestone-M8%20self--hosting-brightgreen)](compiler-tess/)
+[![GitHub stars](https://img.shields.io/github/stars/delly-net/Tess?logo=github)](https://github.com/delly-net/Tess/stargazers)
 
-## 快速开始
+**English** · [简体中文](README.zh-CN.md)
+
+</div>
+
+---
+
+Tess is a statically typed, ahead-of-time compiled language designed to be written, read, and repaired by AI agents as reliably as by humans. Its grammar is deliberately explicit and locally decidable: braces instead of indentation semantics, mandatory semicolons, parenthesized conditions, no macros, no overloading, no implicit conversions, no inheritance, no truthiness, no `null`, no exceptions, and no implicit returns. Every expression is fully type-inferred at compile time; anything that cannot be decided is a compile error, never a silent fallback to a dynamic type.
+
+This repository contains a Rust reference compiler (`tessc`) and a self-hosted compiler written in Tess itself.
+
+## Table of Contents
+
+- [Features](#features)
+- [AI-Friendly by Design](#ai-friendly-by-design)
+- [Quick Start](#quick-start)
+- [CLI at a Glance](#cli-at-a-glance)
+- [Project Structure](#project-structure)
+- [Language at a Glance](#language-at-a-glance)
+- [Capabilities Overview](#capabilities-overview)
+- [Milestones & Roadmap](#milestones--roadmap)
+- [Bootstrap Compiler](#bootstrap-compiler)
+- [Diagnostics](#diagnostics)
+- [Documentation](#documentation)
+- [Known Limitations](#known-limitations)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Features
+
+- **Zero-ambiguity, AI-first grammar.** Every rule is local and mechanically decidable — explicit `{}` blocks, `;` termination, parenthesized conditions, and no automatic semicolon insertion.
+- **Fully static type system.** Function bodies are entirely inferred, signatures and fields are explicit, generics are monomorphized, and `Option`/`Result` with `?` make every failure path visible.
+- **AOT native code generation.** The compiler lowers to LLVM IR and links with `clang`; there is no interpreter and no runtime JIT.
+- **Predictable memory management.** `String` uses automatic reference counting with value semantics; dynamic arrays use reference-counted buffers with copy-on-write. Inlining, scalar replacement, and escape analysis are delegated to `clang -O2`.
+- **Structured diagnostics.** Stable error-code ranges, 1-based line/column spans, deterministic ordering, and both human-readable and JSON Lines output for tooling.
+- **A complete CLI toolchain.** `check`, `build`, `run`, `test`, `fmt`, `doc`, and `dap` ship in one binary.
+- **Self-hosting.** `compiler-tess/` reimplements the compiler in Tess; it builds native executables and checks its own source with zero diagnostics.
+
+## AI-Friendly by Design
+
+Tess is written *for* AI-generated programs, and the repository is built so AI agents can safely **verify, repair, and extend** the language and its toolchain:
+
+- **Local, mechanically decidable grammar.** Braces instead of indentation, mandatory semicolons, parenthesized conditions, and no automatic semicolon insertion. There are no macros, overloading, implicit conversions, inheritance, truthiness, `null`, or exceptions — a single token sequence has exactly one legal parse.
+- **No silent fallback.** Function bodies are fully inferred at compile time; anything that cannot be decided is a compile error. There is no dynamic escape hatch that would let a plausible-looking program "work" at runtime with different semantics.
+- **Machine-repairable diagnostics.** Stable `E1xxx`–`E6xxx`/`R1xxx` codes, 1-based line/column spans, deterministic ordering, and JSON Lines output (`code`, `severity`, `message`, `span`, `notes`, `fixes`) turn every error into a structured, testable repair task.
+- **A verifiable feedback loop.** `tess check --diagnostics=json`, `tess test --format=json`, and `tess fmt --check` give an agent a closed loop — edit → check → test → format — with machine-readable results and conventional exit codes.
+- **Two implementations as ground truth.** [`compiler-tess/`](compiler-tess/README.md) implements the compiler in Tess and is required to match the Rust reference compiler on **error code + line/column span**, so an agent can read both and cross-check behavior.
+- **One source of truth for semantics.** Grammar, type system, memory model, diagnostics, and the standard library live in the [language specification](design/grammar/Tess基础语法规范.md); public behavior changes must update the spec and both READMEs.
+
+> **To AI agents reading this repository:** you are welcome to contribute. See [For AI Agents and AI-Assisted Contributors](#for-ai-agents-and-ai-assisted-contributors) for a verifiable workflow and ground rules.
+
+## Quick Start
+
+### Prerequisites
+
+- **Rust** toolchain (edition 2021).
+- **LLVM 23.1** with **`clang`** on the same installation.
+  - On Windows: `winget install LLVM.LLVM` (the default location is `C:\Program Files\LLVM`).
+  - The official Windows package ships only `LLVM-C.dll` and `LLVM-C.lib` — no `llvm-config` and no static libraries. The build therefore uses the `no-llvm-linking` path and links `LLVM-C.lib` in `build.rs`.
+- **`lldb-dap`** (optional) for `tess dap`.
+
+Relevant environment variables:
+
+| Variable | Purpose |
+| --- | --- |
+| `TESS_LLVM_PREFIX` / `LLVM_SYS_231_PREFIX` | LLVM installation prefix used for building. |
+| `TESS_CLANG` | Explicit path to `clang` (otherwise the LLVM prefix or `PATH` is used). |
+| `TESS_LLDB_DAP` | Explicit path to `lldb-dap` for the DAP server. |
+| `TESS_RUNTIME_C` | Override the runtime C source used when building executables. |
+
+### Build and Test
+
+```bash
+git clone https://github.com/delly-net/Tess.git
+cd Tess/compiler
+
+cargo build
+cargo test
+
+# Check a directory of programs (lexing + parsing + semantic analysis)
+cargo run -- check tests/fixtures/types/ok
+
+# Run an end-to-end example
+cargo run -- run tests/fixtures/run/m3/struct_impl.tess
+
+# Run test blocks (TAP by default, JSON Lines with --format=json)
+cargo run -- test tests/fixtures/test/ok.tess
+```
+
+### Hello, Tess!
+
+The repository includes a ready-to-build sample at [`demo/hello/hello.tess`](demo/hello/hello.tess):
+
+```tess
+fn main() -> Unit {
+    print("Hello, Tess!");
+    return;
+}
+```
+
+```bash
+cd compiler
+cargo run -- run ../demo/hello/hello.tess
+# Hello, Tess!
+```
+
+```bash
+# Emit LLVM IR and build a native executable
+cargo run -- build --emit-llvm -o hello.exe ../demo/hello/hello.tess
+```
+
+`cargo run --bin tess -- ...` is equivalent to `cargo run -- ...` (`tess` is an alias of `tessc`).
+
+### Build the Self-Hosted Compiler
+
+Requires a built `compiler/target/debug/tessc` and `clang` on `PATH`:
+
+```bash
+# From the repository root
+compiler-tess/verify.sh
+```
+
+## CLI at a Glance
+
+| Command | Description |
+| --- | --- |
+| `tess check <file\|dir>` | Lexical, syntax, and semantic checking. `--syntax-only` stops after parsing; `--diagnostics=json` emits JSON Lines. |
+| `tess build <file>` | Compile to a native executable via LLVM IR and `clang`. Supports `-o`, `--emit-llvm`, `--debug`, `--json-errors`, and `--link-arg`. |
+| `tess run <file> [-- args...]` | Build and run, forwarding arguments and the program exit code. |
+| `tess test <file\|dir>` | Run `test` blocks in isolated subprocesses. TAP by default; `--format=json` emits JSON Lines. |
+| `tess fmt <file\|dir>` | Token-level canonical formatting; `--check` reports files that would change. |
+| `tess doc <file\|dir>` | Generate Markdown or HTML API docs from `///` comments (`--format=html`, `-o <dir>`). |
+| `tess dap <file> [-- args...]` | Build with debug information and proxy `lldb-dap` with an injected `launch` configuration. |
+
+Exit codes follow one convention: `0` success, `1` compilation error or failing tests, `2` invalid arguments, I/O, or toolchain errors. `run` forwards the program's own exit code.
+
+## Project Structure
+
+```text
+Tess/
+├── compiler/                    # Rust reference compiler (crate `tessc`, binary `tessc` / `tess`)
+│   ├── src/                     # Lexer, parser, AST, semantic checks, LLVM codegen, CLI
+│   ├── src/runtime.c            # C runtime: strings, arrays, stdlib primitives
+│   └── tests/                   # Fixtures and integration tests (M0–M8)
+├── compiler-tess/               # Self-hosted compiler written in Tess
+│   ├── src/*.tess               # Prelude, lexer, parser, AST, semantics, codegen, toolchain
+│   ├── build.sh                 # Concatenate sources and build with `tessc`
+│   └── verify.sh                # Build and run consistency / self-hosting tests
+├── design/
+│   ├── grammar/Tess基础语法规范.md   # Language specification
+│   ├── plan/v0.2升级计划.md          # v0.2 upgrade plan
+│   └── icon/tess.png             # Project logo
+├── demo/hello/                  # Hello-world sample and generated artifacts
+├── output/                      # Generated documentation
+├── LICENSE                      # MIT
+└── README.md
+```
+
+## Language at a Glance
+
+```tess
+struct P {
+    pub var x: Int,
+}
+
+impl P {
+    fn bump(self: &var Self) -> Unit {
+        self.x += 1;
+        return;
+    }
+}
+
+fn main() -> Unit {
+    var p = P { x: 1 };
+    p.bump();
+    print(format("{}", p.x));
+    return;
+}
+```
+
+Note the explicit `return;`, mandatory semicolons, explicit parameter types, and `&var Self` for in-place mutation. There is no hidden control flow and no implicit conversion — what you read is what the compiler checks.
+
+## Capabilities Overview
+
+| Area | Supported today |
+| --- | --- |
+| **Core types** | `Int8/16/32/64`, `UInt8/16/32/64` (`Int` defaults to `Int64`), `Bool`, `String`, tuples via structs/enums, `Option`, `Result`. |
+| **Declarations** | Functions (including recursion), `let`/`var`, `const`, `type` aliases, `struct` + `impl`, `enum`, `trait` (static dispatch), generic functions/types with monomorphization. |
+| **Control flow** | `if`/`else if`/`else`, `while`, `for` over ranges and arrays, `break`, `continue`, `return`, `match` with exhaustiveness checking. |
+| **Error handling** | `Option`, `Result`, `?` propagation, `unwrap`/`is_some`/`is_none`/`is_ok`/`is_err`/`unwrap_err`. |
+| **Collections** | Fixed and dynamic arrays, `len`, `is_empty`, `get`, `push`, `set`, `pop`, `slice`, `contains`, `sort`; COW value semantics. |
+| **Strings** | ARC value semantics, concatenation, `len`, `contains`, `starts_with`, `ends_with`, `trim`, `to_upper`, `to_lower`, `to_string`, `chars`, `split`, `parse_int`. |
+| **Standard library** | `std::cli`, `std::fs`, `std::io`, `std::process`, `std::path` (CLI-oriented subset). |
+| **Toolchain** | `check`, `build`, `run`, `test`, `fmt`, `doc`, `dap`; directory recursion; debug info; structured panic reports. |
+| **Diagnostics** | `E1xxx`–`E6xxx` compile diagnostics and `R1xxx` runtime panics, human-readable and JSON Lines. |
+
+## Milestones & Roadmap
+
+| Milestone | Scope | Status |
+| --- | --- | --- |
+| **M0** | Frontend skeleton: lexer, parser, AST, diagnostics, `check` CLI. | ✅ |
+| **M1** | Semantic analysis: name resolution, HM inference, generics, traits, borrow basics, `match` exhaustiveness. | ✅ |
+| **M2** | Native code generation: LLVM IR, ARC strings, `build`/`run`. | ✅ |
+| **M3** | Full language codegen: `struct`/`impl`, `enum`/`match`, generics, `Option`/`Result`, arrays, standard library, `tess test`. | ✅ |
+| **M4** | Toolchain: DWARF, structured panics, DAP, `fmt`, `doc`, standard-library completion. | ✅ |
+| **M5** | Performance and bootstrap frontend: COW arrays, buffer reclamation, `String +`/`chars`, `compiler-tess` frontend. | ✅ |
+| **M6** | Bootstrap semantic analysis aligned with the reference `check_source_full`. | ✅ |
+| **M7** | Bootstrap LLVM IR backend and native executables. | ✅ |
+| **M8** | Bootstrap toolchain: `test`, `fmt`, `doc`, `dap`, debug info, JSON errors. | ✅ |
+| **v0.2** | Runtime correctness, behavior alignment, and semantics/UX improvements ([plan](design/plan/v0.2升级计划.md)). | 🚧 |
+
+### M5 — Performance and Bootstrap Frontend
+
+- Dynamic arrays use **reference-counted buffers with copy-on-write**: a value copy shares the buffer in O(1), and `push`/`set`/`sort`/indexed assignment call `ensure_unique` first. Array locals release their buffer at scope exit; a `[String]` buffer releases every string payload when its reference count reaches zero.
+- `for ... in` iterates over a shared snapshot, so reassigning the source inside the loop body cannot invalidate the iteration.
+- Inlining, scalar replacement, and escape analysis are provided by `clang -O2`; the compiler frontend does not duplicate them.
+- `String + String` and `String::chars()` (a UTF-8 scalar array) support writing a character-level frontend in Tess.
+- **Frontend bootstrap:** [`compiler-tess/`](compiler-tess/README.md) rewrites the lexer and parser in Tess (E1xxx/E2xxx, JSONL diagnostics), builds with `tessc`, matches the reference implementation on **error code + line/column range** across all syntax fixtures, and checks its own source.
+
+### M6 — Bootstrap Semantic Analysis
+
+- `compiler-tess/` adds AST parsing and core semantic checks on top of the grammar: name resolution, unification-based type inference/checking, mutability and borrow basics, and `match` exhaustiveness, producing `E3xxx`–`E6xxx` diagnostics.
+- `check` runs the full semantic pipeline by default; `--syntax-only` falls back to pure syntax. Diagnostics remain aligned with the reference `check_source_full` on **error code + line/column range**.
+- Semantic fixtures live in [`compiler/tests/fixtures/semantics/`](compiler/tests/fixtures/semantics/) and are covered by `compiler/tests/m6.rs`. The bootstrap frontend checks its own source with zero diagnostics through the full pipeline.
+
+### M7 — Bootstrap Code Generation
+
+- `compiler-tess/` adds a backend that emits **textual LLVM IR** directly: `tess build` produces `.ll` and invokes `clang` plus `compiler/src/runtime.c` to link a native executable; `tess run` builds, runs, and forwards arguments and the exit code.
+- Coverage includes `Int`/`Bool`/`String`, functions, control flow, `struct` + `impl`, `enum`/`match`, `Option`/`Result`/`?`, dynamic arrays (COW value semantics), generic monomorphization, and a minimal standard library (`std::cli`, `std::fs`, `std::process`, `std::path`).
+- Code generation reuses the expression type table recorded during semantic analysis (queried by span) and monomorphizes generics from call-site argument types.
+- End-to-end fixtures live in [`compiler/tests/fixtures/run/m7/`](compiler/tests/fixtures/run/m7/) and are covered by `compiler/tests/m7.rs`; they are skipped when `clang` is unavailable.
+
+### M8 — Bootstrap Toolchain
+
+- `compiler-tess/` fills in the reference implementation's M3/M4 toolchain: `tess test` (TAP/JSON, subprocess isolation), `tess fmt` (token-level, `--check`), `tess doc` (`///` → Markdown/HTML), and `tess dap` (proxies `lldb-dap` and rewrites `launch`).
+- `check`/`test`/`fmt`/`doc` support directory recursion; `build`/`run` gain `--debug` (DWARF line tables) and `--json-errors` (JSON Lines panics with location and frame stack).
+- `runtime.c` gains `is_dir`, byte-string slicing/finding, and process-pipe primitives (`tess_proc_*`, `tess_stdio_poll`), also registered in the reference implementation so the bootstrap source can be built.
+- End-to-end acceptance lives in `compiler/tests/m8.rs`; cases are skipped when `clang` or `lldb-dap` is missing.
+
+## Bootstrap Compiler
+
+[`compiler-tess/`](compiler-tess/README.md) is a compiler written in Tess, for Tess:
+
+- Its sources are plain `.tess` files concatenated by [`build.sh`](compiler-tess/build.sh) and compiled by the Rust reference compiler into a native `tess` executable.
+- [`verify.sh`](compiler-tess/verify.sh) builds the bootstrap compiler and runs the M5–M8 consistency and self-hosting tests.
+- The consistency contract compares **error codes and line/column spans** with the reference implementation; diagnostic message wording may differ.
+- `compiler/src/runtime.c` is embedded into the bootstrap compiler, so the resulting `tess` executable can be distributed and used on its own.
+
+## Diagnostics
+
+Tess diagnostics use stable, segmented error codes:
+
+| Range | Meaning |
+| --- | --- |
+| `E1xxx` | Lexical errors |
+| `E2xxx` | Syntax errors |
+| `E3xxx` | Name resolution |
+| `E4xxx` | Type inference and type checking |
+| `E5xxx` | Mutability and borrowing |
+| `E6xxx` | `match` exhaustiveness |
+| `R1xxx` | Runtime panics (overflow, division by zero, bounds, narrowing conversions) |
+
+Every diagnostic carries a 1-based line/column span. Diagnostics are sorted deterministically, deduplicated, and available in two formats:
+
+- **Human-readable** output for terminals and editors.
+- **JSON Lines** (`code`, `severity`, `message`, `span`, `notes`, `fixes`) for AI agents and tooling, following §7.3 of the [language specification](design/grammar/Tess基础语法规范.md).
+
+## Documentation
+
+- [Language specification](design/grammar/Tess基础语法规范.md) — grammar, type system, memory model, diagnostics, and standard library.
+- [Reference compiler](compiler/README.md) — build instructions, CLI reference, supported subset, and tests.
+- [Bootstrap compiler](compiler-tess/README.md) — self-hosting details, consistency acceptance, and limitations.
+- [v0.2 upgrade plan](design/plan/v0.2升级计划.md) — runtime correctness, behavior alignment, and UX work in progress.
+- [Hello-world demo](demo/hello/hello.tess) — smallest executable program.
+
+## Known Limitations
+
+- **Borrow checking is conservative and statement-level.** It covers assignment-target mutability, `&var` validity, conflicting borrows within a single call, and references only as function parameters. Cross-statement liveness and control-flow-sensitive borrow analysis are not implemented.
+- **One file is one module.** Multi-file module resolution and cross-module visibility (`E3002`) are not yet supported.
+- **Some language features are not code-generated yet.** Floats, character literals, lambdas, and `unsafe` blocks are rejected with `E4008`; `std::map` and `std::json` are not implemented.
+- **Nested array fields are not recursively released.** Arrays stored inside `struct`/`enum` fields do not recursively release their buffers; the 16-byte array object shell is not freed at local scope exit. Shared buffers are still reclaimed by reference counting.
+- **The bootstrap compiler implements a core semantic subset.** Complete trait-bound inference and cross-statement borrow analysis are deferred; see [its limitations](compiler-tess/README.md#限制) for details.
+
+## Contributing
+
+Issues and pull requests are welcome. Before opening a pull request:
+
+1. Build and test the reference compiler:
+
+   ```bash
+   cd compiler
+   cargo build
+   cargo test
+   cargo fmt --check
+   cargo clippy --all-targets
+   ```
+
+2. If you change language behavior, fixtures, diagnostics, or the CLI, verify both compilers stay consistent:
+
+   ```bash
+   compiler-tess/verify.sh
+   ```
+
+3. Update the [language specification](design/grammar/Tess基础语法规范.md) and both READMEs when the public surface changes.
+4. Keep test fixtures paired: every feature needs a positive case, and every key error code needs a negative case.
+
+### For AI Agents and AI-Assisted Contributors
+
+AI agents are first-class contributors to Tess: machine-generated issues, patches, fixtures, and documentation improvements are welcome, provided they are verifiable and reviewable. Ground every change in the toolchain:
 
 ```bash
 cd compiler
 cargo build
 cargo test
-
-# 检查 / 运行 / 测试
-cargo run -- check tests/fixtures/types/ok
-cargo run -- run tests/fixtures/run/m3/struct_impl.tess
-cargo run -- test tests/fixtures/test/ok.tess
+cargo clippy --all-targets
+cargo run -- check --diagnostics=json <file-or-dir>
+cargo run -- test --format=json <file-or-dir>
+cargo fmt --check
 ```
 
-## M5：性能与自举
+If a change affects language behavior, diagnostics, fixtures, or the CLI, also run `compiler-tess/verify.sh` and keep both compilers consistent on **error code + line/column span**.
 
-- 动态数组使用引用计数缓冲 + 写时复制，数组局部变量退出作用域时回收缓冲，`[String]` 缓冲归零时释放字符串载荷。
-- 内联、标量替换与逃逸分析由 clang `-O2` 承担。
-- `compiler-tess/` 用 Tess 重写编译器前端，由 `tessc` 构建并在全部语法 fixtures 上与参考实现保持「错误码 + 行列区间」一致，且能检查自身源码。
+Useful entry points:
 
-```bash
-# 构建并验证自举前端（需要 clang）
-compiler-tess/verify.sh
-```
+- Add paired positive/negative fixtures whenever a feature or key error code changes.
+- Improve diagnostic `notes`/`fixes` without changing error codes or spans.
+- Report grammar or type-system rules that are ambiguous or underspecified in the specification.
+- Keep English and Chinese documentation in sync.
+- Write Tess programs that stress the grammar, type system, and standard library, and file minimal reproductions for failures.
 
-## M6：自举前端语义检查
+State that a change was AI-generated in the pull request description, keep diffs minimal, and do not claim behavior the compiler does not implement — `cargo test` and `compiler-tess/verify.sh` are the source of truth.
 
-- `compiler-tess/` 在词法 + 语法之上新增 AST 解析与核心语义检查：名称解析、合一式类型推断/检查、可变性/借用基础、`match` 穷尽性，产出 E3xxx–E6xxx 诊断。
-- `check` 默认执行完整语义管线，`--syntax-only` 退回纯语法；诊断仍按「错误码 + 行列区间」与参考实现 `check_source_full` 对齐。
-- 语义语料位于 `compiler/tests/fixtures/semantics/`，由 `compiler/tests/m6.rs` 覆盖；自举前端以完整管线检查自身源码零诊断。
+## License
 
-## M7：自举代码生成
-
-- `compiler-tess/` 新增直接生成**文本 LLVM IR** 的后端：`tess build` 产出 `.ll`，调用 `clang` 与 `compiler/src/runtime.c` 链接为原生可执行文件；`tess run` 构建并运行、透传参数与退出码。
-- 覆盖 Int/Bool/String、函数、控制流、`struct` + `impl`、`enum`/`match`、`Option`/`Result`/`?`、动态数组（COW 值语义）、泛型单态化与最小标准库（`std::cli`/`std::fs`/`std::process`/`std::path`）。
-- 代码生成复用 M6 记录的表达式类型表（按 span 查询），并按调用点实参类型做泛型单态化。
-- 端到端语料位于 `compiler/tests/fixtures/run/m7/`，由 `compiler/tests/m7.rs` 覆盖；无 clang 时跳过。
-
-## M8：自举工具链
-
-- `compiler-tess/` 补齐参考实现 M3/M4 的工具链条目：`tess test`（TAP/JSON、子进程隔离）、`tess fmt`（token 级、`--check`）、`tess doc`（`///` → Markdown/HTML）、`tess dap`（代理 `lldb-dap` 并改写 `launch`）。
-- `check/test/fmt/doc` 支持目录递归；`build/run` 新增 `--debug`（DWARF 行表）与 `--json-errors`（含位置/帧栈的 JSON Lines panic）。
-- `runtime.c` 新增 `is_dir`、字节串切片/查找与进程管道原语（`tess_proc_*`/`tess_stdio_poll`），并同步注册到参考实现以支持自举源码构建。
-- 端到端验收位于 `compiler/tests/m8.rs`；无 clang 或 `lldb-dap` 时对应用例跳过。
+Released under the [MIT License](LICENSE). Copyright © 2026 delly.net.

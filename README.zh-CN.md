@@ -1,0 +1,348 @@
+<div align="center">
+
+<img src="design/icon/tess.png" width="120" alt="Tess logo">
+
+# Tess
+
+**面向 AI 编写的 CLI 编程语言：零歧义语法、静态全量推导、AOT 原生执行、结构化诊断。**
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 2021](https://img.shields.io/badge/rust-2021-orange?logo=rust&logoColor=white)](compiler/)
+[![LLVM 23.1](https://img.shields.io/badge/LLVM-23.1-purple?logo=llvm&logoColor=white)](compiler/)
+[![Milestone: M8 self-hosting](https://img.shields.io/badge/milestone-M8%20self--hosting-brightgreen)](compiler-tess/)
+[![GitHub stars](https://img.shields.io/github/stars/delly-net/Tess?logo=github)](https://github.com/delly-net/Tess/stargazers)
+
+[English](README.md) · **简体中文**
+
+</div>
+
+---
+
+Tess 是一门静态类型、提前编译（AOT）的编程语言，目标是让 AI 编写、阅读与修复代码的可靠性达到人类工程师的水平。它的语法刻意保持显式且可局部判定：用花括号而非缩进语义、强制分号、条件必须加括号，并且没有宏、没有重载、没有隐式转换、没有继承、没有 truthiness、没有 `null`、没有异常、没有隐式返回。所有表达式在编译期完成全量类型推导；无法判定的表达式一律报编译错误，绝不静默退化为动态类型。
+
+本仓库包含一个 Rust 参考编译器（`tessc`），以及一个用 Tess 自身编写的自举编译器。
+
+## 目录
+
+- [特性](#特性)
+- [面向 AI 的设计](#面向-ai-的设计)
+- [快速开始](#快速开始)
+- [CLI 速览](#cli-速览)
+- [项目结构](#项目结构)
+- [语言速览](#语言速览)
+- [能力总览](#能力总览)
+- [里程碑与路线图](#里程碑与路线图)
+- [自举编译器](#自举编译器)
+- [诊断](#诊断)
+- [文档](#文档)
+- [已知限制](#已知限制)
+- [参与贡献](#参与贡献)
+- [许可证](#许可证)
+
+## 特性
+
+- **零歧义、AI 优先的语法。** 每条规则都是局部的、可机械判定的：显式 `{}` 块、`;` 语句终止、条件必须加括号，且不引入自动分号插入。
+- **全量静态类型系统。** 函数体类型全量推导，签名与字段显式声明，泛型单态化，`Option`/`Result` 配合 `?` 让每条失败路径都显式可见。
+- **AOT 原生代码生成。** 编译器降级到 LLVM IR 并由 `clang` 链接为原生可执行文件；没有解释器，也没有运行期 JIT。
+- **可预期的内存管理。** `String` 采用 ARC 引用计数 + 值语义；动态数组使用引用计数缓冲 + 写时复制（COW）。内联、标量替换与逃逸分析交由 `clang -O2` 完成。
+- **结构化诊断。** 稳定的错误码分段、1-based 行列区间、确定性排序，并同时提供人类可读与 JSON Lines 两种输出，便于工具链消费。
+- **完整的 CLI 工具链。** 单个二进制即提供 `check`、`build`、`run`、`test`、`fmt`、`doc`、`dap`。
+- **自举能力。** `compiler-tess/` 用 Tess 重写编译器，能够独立生成原生可执行文件，并以完整管线检查自身源码零诊断。
+
+## 面向 AI 的设计
+
+Tess 不仅**面向** AI 编写的程序，仓库本身也被设计成让 AI Agent 能够安全地**验证、修复与扩展**这门语言及其工具链：
+
+- **局部、可机械判定的语法。** 用花括号而非缩进语义、强制分号、条件必须加括号，且不引入自动分号插入。没有宏、重载、隐式转换、继承、truthiness、`null` 与异常——同一段 token 序列只有一种合法解析。
+- **绝不静默降级。** 函数体在编译期完成全量类型推导；无法判定的部分一律报编译错误。不存在让「看起来能跑」的程序在运行期产生不同语义的动态逃逸口。
+- **可机器修复的诊断。** 稳定的 `E1xxx`–`E6xxx`/`R1xxx` 错误码、1-based 行列区间、确定性排序，以及含 `code`、`severity`、`message`、`span`、`notes`、`fixes` 的 JSON Lines 输出，把每个错误变成结构化、可测试的修复任务。
+- **可验证的反馈闭环。** `tess check --diagnostics=json`、`tess test --format=json` 与 `tess fmt --check` 让 Agent 形成闭环——编辑 → 检查 → 测试 → 格式化——结果可机读，退出码统一。
+- **两份实现互为基准。** [`compiler-tess/`](compiler-tess/README.md) 用 Tess 实现编译器，并须与 Rust 参考实现在**错误码 + 行列区间**上保持一致，Agent 可以对照阅读两份实现并交叉验证行为。
+- **语义的单一事实源。** 语法、类型系统、内存模型、诊断与标准库都写在[语言规范](design/grammar/Tess基础语法规范.md)中；公共行为变化必须同步规范与中英两份 README。
+
+> **致阅读本仓库的 AI Agent：** 欢迎一起完善 Tess。可验证的工作流与基本约定见[面向 AI Agent 与 AI 辅助贡献者](#面向-ai-agent-与-ai-辅助贡献者)。
+
+## 快速开始
+
+### 环境要求
+
+- **Rust** 工具链（edition 2021）。
+- **LLVM 23.1**，且同一安装中带有 **`clang`**。
+  - Windows 可执行 `winget install LLVM.LLVM`（默认安装到 `C:\Program Files\LLVM`）。
+  - 官方 Windows 安装包只提供 `LLVM-C.dll` 与 `LLVM-C.lib`，没有 `llvm-config`，也没有静态库。因此构建使用 `no-llvm-linking` 路径，由 `build.rs` 显式链接 `LLVM-C.lib`。
+- **`lldb-dap`**（可选），用于 `tess dap`。
+
+相关环境变量：
+
+| 变量 | 用途 |
+| --- | --- |
+| `TESS_LLVM_PREFIX` / `LLVM_SYS_231_PREFIX` | 构建时使用的 LLVM 安装前缀。 |
+| `TESS_CLANG` | 显式指定 `clang` 路径（否则依次使用 LLVM 前缀或 `PATH`）。 |
+| `TESS_LLDB_DAP` | 显式指定 DAP 服务器所需的 `lldb-dap` 路径。 |
+| `TESS_RUNTIME_C` | 覆盖构建可执行文件时使用的运行时 C 源文件。 |
+
+### 构建与测试
+
+```bash
+git clone https://github.com/delly-net/Tess.git
+cd Tess/compiler
+
+cargo build
+cargo test
+
+# 检查目录下的程序（词法 + 语法 + 语义）
+cargo run -- check tests/fixtures/types/ok
+
+# 运行端到端示例
+cargo run -- run tests/fixtures/run/m3/struct_impl.tess
+
+# 运行 test 块（默认 TAP，--format=json 输出 JSON Lines）
+cargo run -- test tests/fixtures/test/ok.tess
+```
+
+### Hello, Tess!
+
+仓库自带可直接构建的示例 [`demo/hello/hello.tess`](demo/hello/hello.tess)：
+
+```tess
+fn main() -> Unit {
+    print("Hello, Tess!");
+    return;
+}
+```
+
+```bash
+cd compiler
+cargo run -- run ../demo/hello/hello.tess
+# Hello, Tess!
+```
+
+```bash
+# 输出 LLVM IR 并构建原生可执行文件
+cargo run -- build --emit-llvm -o hello.exe ../demo/hello/hello.tess
+```
+
+`cargo run --bin tess -- ...` 与 `cargo run -- ...` 等价（`tess` 是 `tessc` 的别名）。
+
+### 构建自举编译器
+
+需要已构建的 `compiler/target/debug/tessc`，且 `clang` 位于 `PATH`：
+
+```bash
+# 仓库根目录
+compiler-tess/verify.sh
+```
+
+## CLI 速览
+
+| 命令 | 说明 |
+| --- | --- |
+| `tess check <file\|dir>` | 词法、语法与语义检查。`--syntax-only` 停在语法阶段；`--diagnostics=json` 输出 JSON Lines。 |
+| `tess build <file>` | 经 LLVM IR 与 `clang` 编译为原生可执行文件。支持 `-o`、`--emit-llvm`、`--debug`、`--json-errors`、`--link-arg`。 |
+| `tess run <file> [-- args...]` | 构建并运行，透传参数与程序退出码。 |
+| `tess test <file\|dir>` | 在独立子进程中运行 `test` 块。默认 TAP；`--format=json` 输出 JSON Lines。 |
+| `tess fmt <file\|dir>` | token 级规范格式化；`--check` 仅报告将被修改的文件。 |
+| `tess doc <file\|dir>` | 从 `///` 注释生成 Markdown 或 HTML API 文档（`--format=html`、`-o <dir>`）。 |
+| `tess dap <file> [-- args...]` | 构建带调试信息的产物，代理 `lldb-dap` 并注入 `launch` 配置。 |
+
+退出码统一约定：`0` 成功，`1` 编译错误或测试失败，`2` 参数、IO 或工具链错误。`run` 则透传程序自身的退出码。
+
+## 项目结构
+
+```text
+Tess/
+├── compiler/                    # Rust 参考编译器（crate `tessc`，二进制 `tessc` / `tess`）
+│   ├── src/                     # 词法、语法、AST、语义检查、LLVM 代码生成、CLI
+│   ├── src/runtime.c            # C 运行时：字符串、数组、标准库原语
+│   └── tests/                   # fixtures 与集成测试（M0–M8）
+├── compiler-tess/               # 用 Tess 编写的自举编译器
+│   ├── src/*.tess               # Prelude、词法、语法、AST、语义、代码生成、工具链
+│   ├── build.sh                 # 拼接源码并用 `tessc` 构建
+│   └── verify.sh                # 构建并运行一致性与自举测试
+├── design/
+│   ├── grammar/Tess基础语法规范.md   # 语言规范
+│   ├── plan/v0.2升级计划.md          # v0.2 升级计划
+│   └── icon/tess.png             # 项目 logo
+├── demo/hello/                  # Hello-world 示例与生成产物
+├── output/                      # 生成的文档
+├── LICENSE                      # MIT
+└── README.md
+```
+
+## 语言速览
+
+```tess
+struct P {
+    pub var x: Int,
+}
+
+impl P {
+    fn bump(self: &var Self) -> Unit {
+        self.x += 1;
+        return;
+    }
+}
+
+fn main() -> Unit {
+    var p = P { x: 1 };
+    p.bump();
+    print(format("{}", p.x));
+    return;
+}
+```
+
+注意显式的 `return;`、强制分号、显式参数类型，以及用于原地修改的 `&var Self`。这里没有隐藏的控制流，也没有隐式转换——读到的代码就是编译器检查的代码。
+
+## 能力总览
+
+| 领域 | 当前已支持 |
+| --- | --- |
+| **核心类型** | `Int8/16/32/64`、`UInt8/16/32/64`（`Int` 默认 `Int64`）、`Bool`、`String`、`Option`、`Result`；结构体/枚举可组合出复合类型。 |
+| **声明** | 函数（含递归）、`let`/`var`、`const`、`type` 别名、`struct` + `impl`、`enum`、`trait`（静态派发）、泛型函数与泛型类型的单态化。 |
+| **控制流** | `if`/`else if`/`else`、`while`、`for`（区间与数组）、`break`、`continue`、`return`、带穷尽性检查的 `match`。 |
+| **错误处理** | `Option`、`Result`、`?` 传播、`unwrap`/`is_some`/`is_none`/`is_ok`/`is_err`/`unwrap_err`。 |
+| **集合** | 定长与动态数组，`len`、`is_empty`、`get`、`push`、`set`、`pop`、`slice`、`contains`、`sort`；COW 值语义。 |
+| **字符串** | ARC 值语义、拼接、`len`、`contains`、`starts_with`、`ends_with`、`trim`、`to_upper`、`to_lower`、`to_string`、`chars`、`split`、`parse_int`。 |
+| **标准库** | `std::cli`、`std::fs`、`std::io`、`std::process`、`std::path`（面向 CLI 的子集）。 |
+| **工具链** | `check`、`build`、`run`、`test`、`fmt`、`doc`、`dap`；目录递归；调试信息；结构化 panic 报告。 |
+| **诊断** | `E1xxx`–`E6xxx` 编译诊断与 `R1xxx` 运行期 panic，支持人类可读与 JSON Lines。 |
+
+## 里程碑与路线图
+
+| 里程碑 | 范围 | 状态 |
+| --- | --- | --- |
+| **M0** | 前端骨架：词法、语法、AST、诊断与 `check` CLI。 | ✅ |
+| **M1** | 语义检查：名称解析、HM 类型推导、泛型、trait、借用基础、`match` 穷尽性。 | ✅ |
+| **M2** | 原生代码生成：LLVM IR、ARC 字符串、`build`/`run`。 | ✅ |
+| **M3** | 完整语言代码生成：`struct`/`impl`、`enum`/`match`、泛型、`Option`/`Result`、数组、标准库、`tess test`。 | ✅ |
+| **M4** | 工具链：DWARF、结构化 panic、DAP、`fmt`、`doc`、标准库补全。 | ✅ |
+| **M5** | 性能与自举前端：COW 数组、缓冲回收、`String +`/`chars`、`compiler-tess` 前端。 | ✅ |
+| **M6** | 自举语义检查，与参考实现 `check_source_full` 对齐。 | ✅ |
+| **M7** | 自举 LLVM IR 后端与原生可执行文件。 | ✅ |
+| **M8** | 自举工具链：`test`、`fmt`、`doc`、`dap`、调试信息、JSON 错误。 | ✅ |
+| **v0.2** | 运行时正确性、行为对齐与语义/体验改进（[计划](design/plan/v0.2升级计划.md)）。 | 🚧 |
+
+### M5 — 性能与自举前端
+
+- 动态数组使用**引用计数缓冲 + 写时复制（COW）**：值拷贝 O(1) 共享缓冲，`push`/`set`/`sort`/索引赋值前先调用 `ensure_unique`。数组局部变量在作用域退出时释放缓冲；`[String]` 缓冲引用计数归零时逐元素释放全部字符串载荷。
+- `for ... in` 迭代共享缓冲快照，循环体内重赋值源变量不会使迭代失效。
+- 内联、标量替换与逃逸分析由 `clang -O2` 提供，编译器前端不重复实现。
+- 新增 `String + String` 拼接与 `String::chars()`（UTF-8 标量数组），支撑用 Tess 编写字符级前端。
+- **前端自举**：[`compiler-tess/`](compiler-tess/README.md) 用 Tess 重写词法 + 语法分析前端（E1xxx/E2xxx、JSONL 诊断），由 `tessc` 构建；在全部语法 fixtures 上与参考实现保持**错误码 + 行列区间一致**，并能检查自身源码。
+
+### M6 — 自举语义检查
+
+- `compiler-tess/` 在词法 + 语法之上新增 AST 解析与核心语义检查：名称解析、合一式类型推断/检查、可变性与借用基础、`match` 穷尽性，产出 `E3xxx`–`E6xxx` 诊断。
+- `check` 默认执行完整语义管线，`--syntax-only` 退回纯语法；诊断仍按**错误码 + 行列区间**与参考实现 `check_source_full` 对齐。
+- 语义语料位于 [`compiler/tests/fixtures/semantics/`](compiler/tests/fixtures/semantics/)，由 `compiler/tests/m6.rs` 覆盖；自举前端以完整管线检查自身源码零诊断。
+
+### M7 — 自举代码生成
+
+- `compiler-tess/` 新增直接生成**文本 LLVM IR** 的后端：`tess build` 产出 `.ll`，调用 `clang` 与 `compiler/src/runtime.c` 链接为原生可执行文件；`tess run` 构建并运行，透传参数与退出码。
+- 覆盖 `Int`/`Bool`/`String`、函数、控制流、`struct` + `impl`、`enum`/`match`、`Option`/`Result`/`?`、动态数组（COW 值语义）、泛型单态化，以及最小标准库（`std::cli`、`std::fs`、`std::process`、`std::path`）。
+- 代码生成复用语义阶段记录的表达式类型表（按 span 查询），并按调用点实参类型做泛型单态化。
+- 端到端语料位于 [`compiler/tests/fixtures/run/m7/`](compiler/tests/fixtures/run/m7/)，由 `compiler/tests/m7.rs` 覆盖；无 `clang` 时跳过。
+
+### M8 — 自举工具链
+
+- `compiler-tess/` 补齐参考实现 M3/M4 的工具链条目：`tess test`（TAP/JSON、子进程隔离）、`tess fmt`（token 级、`--check`）、`tess doc`（`///` → Markdown/HTML）、`tess dap`（代理 `lldb-dap` 并改写 `launch`）。
+- `check`/`test`/`fmt`/`doc` 支持目录递归；`build`/`run` 新增 `--debug`（DWARF 行表）与 `--json-errors`（含位置与帧栈的 JSON Lines panic）。
+- `runtime.c` 新增 `is_dir`、字节串切片/查找与进程管道原语（`tess_proc_*`、`tess_stdio_poll`），并同步注册到参考实现以支持自举源码构建。
+- 端到端验收位于 `compiler/tests/m8.rs`；无 `clang` 或 `lldb-dap` 时对应用例跳过。
+
+## 自举编译器
+
+[`compiler-tess/`](compiler-tess/README.md) 是一个用 Tess 编写、面向 Tess 的编译器：
+
+- 源码是普通 `.tess` 文件，由 [`build.sh`](compiler-tess/build.sh) 拼接后经 Rust 参考编译器构建为原生 `tess` 可执行文件。
+- [`verify.sh`](compiler-tess/verify.sh) 构建自举编译器并运行 M5–M8 一致性与自举测试。
+- 一致性契约按**错误码与行列区间**与参考实现比较；诊断消息文本允许差异。
+- `compiler/src/runtime.c` 会内嵌进自举编译器，因此产出的 `tess` 可执行文件能够单文件分发与使用。
+
+## 诊断
+
+Tess 使用稳定分段的错误码：
+
+| 分段 | 含义 |
+| --- | --- |
+| `E1xxx` | 词法错误 |
+| `E2xxx` | 语法错误 |
+| `E3xxx` | 名称解析 |
+| `E4xxx` | 类型推导与类型检查 |
+| `E5xxx` | 可变性与借用 |
+| `E6xxx` | `match` 穷尽性 |
+| `R1xxx` | 运行期 panic（溢出、除零、越界、收窄转换） |
+
+每条诊断都携带 1-based 行列区间，按确定性规则排序并去重，提供两种格式：
+
+- **人类可读**输出，用于终端与编辑器。
+- **JSON Lines**（`code`、`severity`、`message`、`span`、`notes`、`fixes`），供 AI 代理与工具链消费，遵循[语言规范](design/grammar/Tess基础语法规范.md) §7.3。
+
+## 文档
+
+- [语言规范](design/grammar/Tess基础语法规范.md) —— 语法、类型系统、内存模型、诊断与标准库。
+- [参考编译器](compiler/README.md) —— 构建说明、CLI 参考、支持范围与测试。
+- [自举编译器](compiler-tess/README.md) —— 自举细节、一致性验收与限制。
+- [v0.2 升级计划](design/plan/v0.2升级计划.md) —— 进行中的运行时正确性、行为对齐与体验改进。
+- [Hello-world 示例](demo/hello/hello.tess) —— 最小的可执行程序。
+
+## 已知限制
+
+- **借用检查为保守的语句级实现。** 目前覆盖赋值目标可变性、`&var` 合法性、同一调用内的借用冲突，以及引用仅限函数参数；跨语句活跃性与控制流敏感的借用分析尚未实现。
+- **单文件即单模块。** 尚不支持多文件模块解析与跨模块可见性（`E3002`）。
+- **部分语言特性尚未生成代码。** 浮点数、字符字面量、lambda 与 `unsafe` 块仍以 `E4008` 拒绝；`std::map` 与 `std::json` 尚未实现。
+- **嵌套数组字段不做递归释放。** 存放在 `struct`/`enum` 字段中的数组不会递归释放其缓冲；数组 16 字节对象外壳也不随局部作用域释放。共享缓冲仍会按引用计数回收。
+- **自举编译器实现的是核心语义子集。** 完整的 trait bound 推导与跨语句借用分析尚未实现，详见[其限制](compiler-tess/README.md#限制)。
+
+## 参与贡献
+
+欢迎提交 Issue 与 Pull Request。提交前请：
+
+1. 构建并测试参考编译器：
+
+   ```bash
+   cd compiler
+   cargo build
+   cargo test
+   cargo fmt --check
+   cargo clippy --all-targets
+   ```
+
+2. 若改动涉及语言行为、fixtures、诊断或 CLI，请确认两个编译器保持一致：
+
+   ```bash
+   compiler-tess/verify.sh
+   ```
+
+3. 公共接口发生变化时，同步更新[语言规范](design/grammar/Tess基础语法规范.md)与中英两份 README。
+4. 保持测试语料成对：每个特性需要正例，每个关键错误码需要负例。
+
+### 面向 AI Agent 与 AI 辅助贡献者
+
+AI Agent 是 Tess 的一等贡献者：机器生成的 Issue、补丁、语料与文档改进都受欢迎，前提是可验证、可审查。提交前请以工具链为准：
+
+```bash
+cd compiler
+cargo build
+cargo test
+cargo clippy --all-targets
+cargo run -- check --diagnostics=json <文件或目录>
+cargo run -- test --format=json <文件或目录>
+cargo fmt --check
+```
+
+若改动涉及语言行为、诊断、fixtures 或 CLI，请同时运行 `compiler-tess/verify.sh`，并保持两个编译器在**错误码 + 行列区间**上一致。
+
+可参与的切入点：
+
+- 特性或关键错误码变化时，补齐成对的正例与负例 fixtures。
+- 在不改变错误码与行列区间的前提下，完善诊断的 `notes`/`fixes`。
+- 反馈规范中含糊或定义不充分的语法与类型系统规则。
+- 保持中英文文档同步。
+- 编写压测语法、类型系统与标准库的 Tess 程序，并为失败提交最小复现。
+
+请在 Pull Request 描述中说明改动由 AI 生成，保持 diff 最小，并不要宣称编译器尚未实现的行为——`cargo test` 与 `compiler-tess/verify.sh` 才是事实基准。
+
+## 许可证
+
+基于 [MIT License](LICENSE) 发布。Copyright © 2026 delly.net。
