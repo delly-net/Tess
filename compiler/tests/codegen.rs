@@ -239,3 +239,43 @@ fn unsupported_features_report_e4008() {
         "expected E4008, got {error:?}"
     );
 }
+
+#[test]
+fn nested_struct_enum_fields_release_references() {
+    if !clang_available() {
+        eprintln!("skipping: clang not found");
+        return;
+    }
+    let (code, stdout, stderr) = run_fixture("run/ok/arc_nested.tess");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout, "50092802\n");
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("tess-nested-arc-{stamp}"));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let target = dir.join(if cfg!(windows) {
+        "nested.exe"
+    } else {
+        "nested"
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
+        .arg("build")
+        .arg("--emit-llvm")
+        .arg("-o")
+        .arg(&target)
+        .arg(fixture("run/ok/arc_nested.tess"))
+        .output()
+        .expect("emit nested ARC IR");
+    assert!(
+        output.status.success(),
+        "emit-llvm failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ir = fs::read_to_string(target.with_extension("ll")).expect("read IR");
+    assert!(ir.contains("@tess_str_release"), "missing string release");
+    assert!(ir.contains("@tess_array_release"), "missing array release");
+    let _ = fs::remove_dir_all(&dir);
+}

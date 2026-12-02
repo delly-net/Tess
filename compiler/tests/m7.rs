@@ -150,6 +150,7 @@ fn bootstrap_compiles_and_runs_language_subset() {
         ("run/m7/cow_strings.tess", "2 3 a z\nabc\naq\ny\n"),
         ("run/m7/arc_strings.tess", "30001\n"),
         ("run/m7/arc_arrays.tess", "10050095000\n"),
+        ("run/m7/arc_nested.tess", "50092802\n"),
     ];
 
     for (relative, expected) in cases {
@@ -204,6 +205,7 @@ fn bootstrap_emits_arc_release_calls() {
     let cases: &[(&str, &str)] = &[
         ("run/m7/arc_strings.tess", "@tess_str_release"),
         ("run/m7/arc_arrays.tess", "@tess_array_release"),
+        ("run/m7/arc_nested.tess", "@tess_array_release"),
     ];
     for (relative, needle) in cases {
         let target = dir.join(if cfg!(windows) { "arcur.exe" } else { "arcur" });

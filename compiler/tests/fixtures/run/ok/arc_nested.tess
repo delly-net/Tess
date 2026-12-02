@@ -1,0 +1,63 @@
+// ARC regression: references nested inside struct/enum fields must be
+// retained on copy and released at scope exit / field reassignment.
+struct Inner {
+    pub var text: String,
+    pub var nums: [Int],
+}
+
+struct Outer {
+    pub var title: String,
+    pub var inner: Inner,
+}
+
+enum Label {
+    Text(String),
+    Empty,
+}
+
+fn make_inner(i: Int) -> Inner {
+    return Inner { text: "n" + i.to_string(), nums: [i, i + 1] };
+}
+
+fn label_len(label: Label) -> Int {
+    match (label) {
+        case Text(text) => {
+            return text.len();
+        }
+        case Empty => {
+            return 0;
+        }
+    }
+}
+
+fn main() -> Unit {
+    var total = 0;
+    var i = 0;
+    while (i < 10000) {
+        let inner = make_inner(i);
+        let outer = Outer { title: "t" + i.to_string(), inner: inner };
+        let copy = outer;
+        total = total + copy.inner.text.len() + copy.inner.nums[0] + copy.title.len();
+        i = i + 1;
+    }
+
+    var holder = Outer {
+        title: "start",
+        inner: Inner { text: "in", nums: [1, 2] },
+    };
+    holder.title = "replaced";
+    holder.inner.nums = [3, 4];
+    holder.inner.text = holder.title + "!";
+    total = total + holder.inner.text.len() + holder.inner.nums[1];
+
+    let opt: Option<String> = some("hello");
+    total = total + opt.unwrap().len();
+    let empty: Option<String> = none;
+    if (empty.is_none()) {
+        total = total + 1;
+    }
+    total = total + label_len(Label::Text("abc"));
+    total = total + label_len(Label::Empty);
+    print(format("{}\n", total));
+    return;
+}

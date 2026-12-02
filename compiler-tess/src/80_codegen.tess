@@ -128,23 +128,6 @@ fn cg_owned_val(ty: Ty, repr: String) -> CgVal {
     return CgVal { ty: ty, repr: repr, owned: true };
 }
 
-/// Reference-counted types: only these participate in ARC release.
-fn cg_arc_ty(ty: Ty) -> Bool {
-    match (ty) {
-        case TString => {
-            return true;
-        }
-        case TArray(_) => {
-            return true;
-        }
-        case TArrayN(_, _) => {
-            return true;
-        }
-        default => {}
-    }
-    return false;
-}
-
 fn cg_truncate_locals(items: [CgLocal], len: Int) -> [CgLocal] {
     var out: [CgLocal] = [];
     var i = 0;
@@ -858,6 +841,99 @@ fn cg_import_full(self: &Self, alias: String) -> String? {
 // Struct / enum instances (layout, generics substituted)
 // ---------------------------------------------------------------------------
 
+fn cg_name_in_list(self: &Self, items: [String], name: String) -> Bool {
+    var i = 0;
+    while (i < items.len()) {
+        if (items[i] == name) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Whether values of `ty` own heap-managed references, including references
+/// nested in struct fields or enum payloads. `seen` cuts cycles through named
+/// types (conservatively ARC-free); `depth` bounds pathological expansion.
+fn cg_type_has_arc(self: &Self, ty: Ty) -> Bool {
+    let seen: [String] = [];
+    return self.cg_ty_has_arc(ty, 0, seen);
+}
+
+fn cg_ty_has_arc(self: &Self, ty: Ty, depth: Int, seen: [String]) -> Bool {
+    if (depth > 32) {
+        return false;
+    }
+    match (ty) {
+        case TString => {
+            return true;
+        }
+        case TArray(_) => {
+            return true;
+        }
+        case TArrayN(_, _) => {
+            return true;
+        }
+        case TStruct(name, _) => {
+            if (self.cg_name_in_list(seen, name)) {
+                return false;
+            }
+            var next: [String] = seen;
+            next.push(name);
+            let fields = self.cg_struct_fields(ty);
+            var i = 0;
+            while (i < fields.len()) {
+                if (self.cg_ty_has_arc(fields[i].ty, depth + 1, next)) {
+                    return true;
+                }
+                i = i + 1;
+            }
+        }
+        case TEnum(name, _) => {
+            if (self.cg_name_in_list(seen, name)) {
+                return false;
+            }
+            var next: [String] = seen;
+            next.push(name);
+            return self.cg_enum_ty_has_arc(ty, depth, next);
+        }
+        case TOption(_) => {
+            if (self.cg_name_in_list(seen, "Option")) {
+                return false;
+            }
+            var next: [String] = seen;
+            next.push("Option");
+            return self.cg_enum_ty_has_arc(ty, depth, next);
+        }
+        case TResult(_, _) => {
+            if (self.cg_name_in_list(seen, "Result")) {
+                return false;
+            }
+            var next: [String] = seen;
+            next.push("Result");
+            return self.cg_enum_ty_has_arc(ty, depth, next);
+        }
+        default => {}
+    }
+    return false;
+}
+
+fn cg_enum_ty_has_arc(self: &Self, ty: Ty, depth: Int, seen: [String]) -> Bool {
+    let variants = self.cg_enum_variants(ty);
+    var i = 0;
+    while (i < variants.len()) {
+        var j = 0;
+        while (j < variants[i].fields.len()) {
+            if (self.cg_ty_has_arc(variants[i].fields[j], depth + 1, seen)) {
+                return true;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
 fn cg_struct_fields(self: &Self, ty: Ty) -> [FieldInfo] {
     match (ty) {
         case TStruct(name, args) => {
@@ -993,7 +1069,9 @@ fn cg_reg(self: &var Self, prefix: String) -> String {
 
 fn cg_new_label(self: &var Self, prefix: String) -> String {
     self.label_seq = self.label_seq + 1;
-    return prefix + "." + self.label_seq.to_string();
+    // LLVM block labels and SSA local values share a namespace per function.
+    // The `bb.` prefix keeps labels distinct from `%<prefix>.<n>` temporaries.
+    return "bb." + prefix + "." + self.label_seq.to_string();
 }
 
 fn cg_emit(self: &var Self, line: String) -> Unit {
@@ -1279,6 +1357,31 @@ fn cg_load_local(self: &var Self, slot: CgLocal, label: String) -> CgVal {
 /// so binding/assignment keeps value semantics. The result must be released by
 /// whoever ends up owning it (local scope exit, return, argument transfer...).
 fn cg_own(self: &var Self, value: CgVal) -> CgVal {
+    let seen: [String] = [];
+    return self.cg_own_seen(value, seen);
+}
+
+/// Key used to cut recursive composite types during deep copy/release.
+fn cg_composite_key(self: &Self, ty: Ty) -> String {
+    match (ty) {
+        case TStruct(name, _) => {
+            return "struct:" + name;
+        }
+        case TEnum(name, _) => {
+            return "enum:" + name;
+        }
+        case TOption(_) => {
+            return "option";
+        }
+        case TResult(_, _) => {
+            return "result";
+        }
+        default => {}
+    }
+    return "";
+}
+
+fn cg_own_seen(self: &var Self, value: CgVal, seen: [String]) -> CgVal {
     if (value.owned) {
         return value;
     }
@@ -1309,65 +1412,285 @@ fn cg_own(self: &var Self, value: CgVal) -> CgVal {
             return cg_owned_val(value.ty, tmp);
         }
         case TStruct(_, _) => {
-            let size = self.cg_object_size(value.ty);
-            let dest = self.cg_reg("copy.obj");
-            self.cg_emit(dest + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
-            self.cg_emit("call void @llvm.memcpy.p0.p0.i64(ptr " + dest + ", ptr "
-                + value.repr + ", i64 " + size.to_string() + ", i1 false)");
-            return cg_owned_val(value.ty, dest);
+            let key = self.cg_composite_key(value.ty);
+            if (self.cg_name_in_list(seen, key)) {
+                return cg_owned_val(value.ty, self.cg_copy_shallow(value.ty, value.repr));
+            }
+            var next: [String] = seen;
+            next.push(key);
+            return cg_owned_val(value.ty, self.cg_copy_struct(value.ty, value.repr, next));
         }
         case TEnum(_, _) => {
-            let size = self.cg_object_size(value.ty);
-            let dest = self.cg_reg("copy.obj");
-            self.cg_emit(dest + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
-            self.cg_emit("call void @llvm.memcpy.p0.p0.i64(ptr " + dest + ", ptr "
-                + value.repr + ", i64 " + size.to_string() + ", i1 false)");
-            return cg_owned_val(value.ty, dest);
+            let key = self.cg_composite_key(value.ty);
+            if (self.cg_name_in_list(seen, key)) {
+                return cg_owned_val(value.ty, self.cg_copy_shallow(value.ty, value.repr));
+            }
+            var next: [String] = seen;
+            next.push(key);
+            return cg_owned_val(value.ty, self.cg_copy_enum(value.ty, value.repr, next));
         }
         case TOption(_) => {
-            let size = self.cg_object_size(value.ty);
-            let dest = self.cg_reg("copy.obj");
-            self.cg_emit(dest + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
-            self.cg_emit("call void @llvm.memcpy.p0.p0.i64(ptr " + dest + ", ptr "
-                + value.repr + ", i64 " + size.to_string() + ", i1 false)");
-            return cg_owned_val(value.ty, dest);
+            let key = self.cg_composite_key(value.ty);
+            if (self.cg_name_in_list(seen, key)) {
+                return cg_owned_val(value.ty, self.cg_copy_shallow(value.ty, value.repr));
+            }
+            var next: [String] = seen;
+            next.push(key);
+            return cg_owned_val(value.ty, self.cg_copy_enum(value.ty, value.repr, next));
         }
         case TResult(_, _) => {
-            let size = self.cg_object_size(value.ty);
-            let dest = self.cg_reg("copy.obj");
-            self.cg_emit(dest + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
-            self.cg_emit("call void @llvm.memcpy.p0.p0.i64(ptr " + dest + ", ptr "
-                + value.repr + ", i64 " + size.to_string() + ", i1 false)");
-            return cg_owned_val(value.ty, dest);
+            let key = self.cg_composite_key(value.ty);
+            if (self.cg_name_in_list(seen, key)) {
+                return cg_owned_val(value.ty, self.cg_copy_shallow(value.ty, value.repr));
+            }
+            var next: [String] = seen;
+            next.push(key);
+            return cg_owned_val(value.ty, self.cg_copy_enum(value.ty, value.repr, next));
         }
         default => {}
     }
     return value;
 }
 
+fn cg_copy_shallow(self: &var Self, ty: Ty, source: String) -> String {
+    let size = self.cg_object_size(ty);
+    let dest = self.cg_reg("copy.shallow");
+    self.cg_emit(dest + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
+    self.cg_emit("call void @llvm.memcpy.p0.p0.i64(ptr " + dest + ", ptr "
+        + source + ", i64 " + size.to_string() + ", i1 false)");
+    return dest;
+}
+
+// ---------------------------------------------------------------------------
+// Deep copy helpers (struct/enum fields participate in ARC)
+// ---------------------------------------------------------------------------
+
+/// Copy a struct value field by field, retaining/cloning nested references.
+fn cg_copy_struct(self: &var Self, ty: Ty, source: String, seen: [String]) -> String {
+    let fields = self.cg_struct_fields(ty);
+    let size = cg_fields_size(fields);
+    let struct_ty = cg_llvm_fields(fields);
+    let dest = self.cg_reg("copy.obj");
+    self.cg_emit(dest + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
+    var i = 0;
+    while (i < fields.len()) {
+        let field_ty = fields[i].ty;
+        if (!cg_ty_eq(field_ty, Ty::TUnit)) {
+            let src_ptr = self.cg_reg("copy.field.src");
+            self.cg_emit(src_ptr + " = getelementptr " + struct_ty + ", ptr " + source
+                + ", i32 0, i32 " + i.to_string());
+            let loaded = self.cg_reg("copy.field.val");
+            self.cg_emit(loaded + " = load " + cg_llvm_ty(field_ty) + ", ptr " + src_ptr);
+            let owned = self.cg_own_seen(cg_val(field_ty, loaded), seen);
+            let dst_ptr = self.cg_reg("copy.field.dst");
+            self.cg_emit(dst_ptr + " = getelementptr " + struct_ty + ", ptr " + dest
+                + ", i32 0, i32 " + i.to_string());
+            self.cg_emit("store " + cg_llvm_ty(field_ty) + " " + owned.repr
+                + ", ptr " + dst_ptr);
+        }
+        i = i + 1;
+    }
+    return dest;
+}
+
+/// Copy an enum/Option/Result value: keep the tag and deep-copy the active
+/// variant's payload fields.
+fn cg_copy_enum(self: &var Self, ty: Ty, source: String, seen: [String]) -> String {
+    let variants = self.cg_enum_variants(ty);
+    let size = self.cg_object_size(ty);
+    let enum_ty = cg_llvm_enum(variants);
+    let dest = self.cg_reg("copy.enum");
+    self.cg_emit(dest + " = call ptr @tess_alloc(i64 " + size.to_string() + ")");
+    let tag = self.cg_enum_tag(source, ty);
+    let dst_tag = self.cg_reg("copy.enum.tag.slot");
+    self.cg_emit(dst_tag + " = getelementptr " + enum_ty + ", ptr " + dest
+        + ", i32 0, i32 0");
+    self.cg_emit("store i64 " + tag + ", ptr " + dst_tag);
+    let merge = self.cg_new_label("copy.enum.end");
+    var i = 0;
+    while (i < variants.len()) {
+        let fields = variants[i].fields;
+        if (fields.len() > 0) {
+            let case_label = self.cg_new_label("copy.enum.case");
+            let next_label = self.cg_new_label("copy.enum.next");
+            let cmp = self.cg_reg("copy.enum.cmp");
+            self.cg_emit(cmp + " = icmp eq i64 " + tag + ", " + i.to_string());
+            self.cg_cbr(cmp, case_label, next_label);
+            self.cg_emit_label(case_label);
+            let src_base = self.cg_reg("copy.enum.payload.src");
+            self.cg_emit(src_base + " = getelementptr " + enum_ty + ", ptr " + source
+                + ", i32 0, i32 1");
+            let dst_base = self.cg_reg("copy.enum.payload.dst");
+            self.cg_emit(dst_base + " = getelementptr " + enum_ty + ", ptr " + dest
+                + ", i32 0, i32 1");
+            var offset = 0;
+            var j = 0;
+            while (j < fields.len()) {
+                let field_ty = fields[j];
+                offset = cg_align_up(offset, cg_value_align(field_ty));
+                if (!cg_ty_eq(field_ty, Ty::TUnit)) {
+                    let src_ptr = self.cg_reg("copy.enum.field.src");
+                    self.cg_emit(src_ptr + " = getelementptr i8, ptr " + src_base
+                        + ", i64 " + offset.to_string());
+                    let loaded = self.cg_reg("copy.enum.field.val");
+                    self.cg_emit(loaded + " = load " + cg_llvm_ty(field_ty)
+                        + ", ptr " + src_ptr);
+                    let owned = self.cg_own_seen(cg_val(field_ty, loaded), seen);
+                    let dst_ptr = self.cg_reg("copy.enum.field.dst");
+                    self.cg_emit(dst_ptr + " = getelementptr i8, ptr " + dst_base
+                        + ", i64 " + offset.to_string());
+                    self.cg_emit("store " + cg_llvm_ty(field_ty) + " " + owned.repr
+                        + ", ptr " + dst_ptr);
+                }
+                offset = offset + cg_value_size(field_ty);
+                j = j + 1;
+            }
+            self.cg_br(merge);
+            self.cg_emit_label(next_label);
+        }
+        i = i + 1;
+    }
+    self.cg_br(merge);
+    self.cg_emit_label(merge);
+    return dest;
+}
+
 // ---------------------------------------------------------------------------
 // ARC release helpers (scope exit / reassignment / early exit / temporaries)
 // ---------------------------------------------------------------------------
 
-/// Release the reference held by one local binding slot (String or array).
+/// Release the references held by one local binding slot, recursing into
+/// struct fields and enum payloads.
 fn cg_release_slot(self: &var Self, slot: CgLocal) -> Unit {
-    if (!cg_arc_ty(slot.ty)) {
+    if (!self.cg_type_has_arc(slot.ty)) {
         return;
     }
     let loaded = self.cg_reg("drop");
     self.cg_emit(loaded + " = load " + cg_llvm_ty(slot.ty) + ", ptr " + slot.ptr);
-    match (slot.ty) {
+    self.cg_release_value(slot.ty, loaded);
+    return;
+}
+
+/// Release the references owned by a value of `ty` without freeing its shell.
+fn cg_release_value(self: &var Self, ty: Ty, repr: String) -> Unit {
+    let seen: [String] = [];
+    self.cg_release_value_seen(ty, repr, seen);
+    return;
+}
+
+fn cg_release_value_seen(self: &var Self, ty: Ty, repr: String, seen: [String]) -> Unit {
+    if (!self.cg_type_has_arc(ty)) {
+        return;
+    }
+    match (ty) {
         case TString => {
-            self.cg_emit("call void @tess_str_release(ptr " + loaded + ")");
+            self.cg_emit("call void @tess_str_release(ptr " + repr + ")");
         }
         case TArray(_) => {
-            self.cg_emit("call void @tess_array_release(ptr " + loaded + ")");
+            self.cg_emit("call void @tess_array_release(ptr " + repr + ")");
         }
         case TArrayN(_, _) => {
-            self.cg_emit("call void @tess_array_release(ptr " + loaded + ")");
+            self.cg_emit("call void @tess_array_release(ptr " + repr + ")");
+        }
+        case TStruct(_, _) => {
+            let key = self.cg_composite_key(ty);
+            if (self.cg_name_in_list(seen, key)) {
+                return;
+            }
+            var next: [String] = seen;
+            next.push(key);
+            let fields = self.cg_struct_fields(ty);
+            let struct_ty = cg_llvm_fields(fields);
+            var i = 0;
+            while (i < fields.len()) {
+                let field_ty = fields[i].ty;
+                if (self.cg_type_has_arc(field_ty)) {
+                    let field_ptr = self.cg_reg("drop.field");
+                    self.cg_emit(field_ptr + " = getelementptr " + struct_ty
+                        + ", ptr " + repr + ", i32 0, i32 " + i.to_string());
+                    let loaded = self.cg_reg("drop.field.val");
+                    self.cg_emit(loaded + " = load " + cg_llvm_ty(field_ty)
+                        + ", ptr " + field_ptr);
+                    self.cg_release_value_seen(field_ty, loaded, next);
+                }
+                i = i + 1;
+            }
+        }
+        case TEnum(_, _) => {
+            let key = self.cg_composite_key(ty);
+            if (self.cg_name_in_list(seen, key)) {
+                return;
+            }
+            var next: [String] = seen;
+            next.push(key);
+            self.cg_release_enum(ty, repr, next);
+        }
+        case TOption(_) => {
+            let key = self.cg_composite_key(ty);
+            if (self.cg_name_in_list(seen, key)) {
+                return;
+            }
+            var next: [String] = seen;
+            next.push(key);
+            self.cg_release_enum(ty, repr, next);
+        }
+        case TResult(_, _) => {
+            let key = self.cg_composite_key(ty);
+            if (self.cg_name_in_list(seen, key)) {
+                return;
+            }
+            var next: [String] = seen;
+            next.push(key);
+            self.cg_release_enum(ty, repr, next);
         }
         default => {}
     }
+    return;
+}
+
+/// Release the payload fields of the active variant of an enum/Option/Result.
+fn cg_release_enum(self: &var Self, ty: Ty, repr: String, seen: [String]) -> Unit {
+    let variants = self.cg_enum_variants(ty);
+    let enum_ty = cg_llvm_enum(variants);
+    let tag = self.cg_enum_tag(repr, ty);
+    let merge = self.cg_new_label("drop.enum.end");
+    var i = 0;
+    while (i < variants.len()) {
+        let fields = variants[i].fields;
+        if (fields.len() > 0) {
+            let case_label = self.cg_new_label("drop.enum.case");
+            let next_label = self.cg_new_label("drop.enum.next");
+            let cmp = self.cg_reg("drop.enum.cmp");
+            self.cg_emit(cmp + " = icmp eq i64 " + tag + ", " + i.to_string());
+            self.cg_cbr(cmp, case_label, next_label);
+            self.cg_emit_label(case_label);
+            let base = self.cg_reg("drop.enum.payload");
+            self.cg_emit(base + " = getelementptr " + enum_ty + ", ptr " + repr
+                + ", i32 0, i32 1");
+            var offset = 0;
+            var j = 0;
+            while (j < fields.len()) {
+                let field_ty = fields[j];
+                offset = cg_align_up(offset, cg_value_align(field_ty));
+                if (self.cg_type_has_arc(field_ty)) {
+                    let field_ptr = self.cg_reg("drop.enum.field");
+                    self.cg_emit(field_ptr + " = getelementptr i8, ptr " + base
+                        + ", i64 " + offset.to_string());
+                    let loaded = self.cg_reg("drop.enum.val");
+                    self.cg_emit(loaded + " = load " + cg_llvm_ty(field_ty)
+                        + ", ptr " + field_ptr);
+                    self.cg_release_value_seen(field_ty, loaded, seen);
+                }
+                offset = offset + cg_value_size(field_ty);
+                j = j + 1;
+            }
+            self.cg_br(merge);
+            self.cg_emit_label(next_label);
+        }
+        i = i + 1;
+    }
+    self.cg_br(merge);
+    self.cg_emit_label(merge);
     return;
 }
 
@@ -1402,19 +1725,20 @@ fn cg_release_all_locals(self: &var Self) -> Unit {
 
 /// Release a local-style reference (decrements the buffer, keeps the shell).
 fn cg_release_repr(self: &var Self, ty: Ty, repr: String) -> Unit {
-    match (ty) {
-        case TString => {
-            self.cg_emit("call void @tess_str_release(ptr " + repr + ")");
-        }
-        case TArray(_) => {
-            self.cg_emit("call void @tess_array_release(ptr " + repr + ")");
-        }
-        case TArrayN(_, _) => {
-            self.cg_emit("call void @tess_array_release(ptr " + repr + ")");
+    self.cg_release_value(ty, repr);
+    return;
+}
+
+/// Whether the assignment target is a struct field, where replacing the
+/// stored value must release the old one.
+fn cg_is_field_target(self: &Self, target: Expr) -> Bool {
+    match (target.kind) {
+        case EField(_, _) => {
+            return true;
         }
         default => {}
     }
-    return;
+    return false;
 }
 
 /// Whether the assignment target is a plain local binding (not a field or
@@ -1434,7 +1758,7 @@ fn cg_is_simple_local(self: &Self, target: Expr) -> Bool {
 /// Release a temporary value the caller still owns. Borrowed values and
 /// non-ARC values are ignored.
 fn cg_release_temp(self: &var Self, value: CgVal) -> Unit {
-    if (!value.owned || !cg_arc_ty(value.ty)) {
+    if (!value.owned || !self.cg_type_has_arc(value.ty)) {
         return;
     }
     match (value.ty) {
@@ -1447,7 +1771,9 @@ fn cg_release_temp(self: &var Self, value: CgVal) -> Unit {
         case TArrayN(_, _) => {
             self.cg_emit("call void @tess_array_release_temp(ptr " + value.repr + ")");
         }
-        default => {}
+        default => {
+            self.cg_release_value(value.ty, value.repr);
+        }
     }
     return;
 }
@@ -1918,13 +2244,14 @@ fn cg_assign(self: &var Self, target: Expr, op: String, value_expr: Expr, span: 
         return;
     }
     let simple_local = self.cg_is_simple_local(target);
+    let field_target = self.cg_is_field_target(target);
     if (op == "=") {
         let value = self.cg_expr(value_expr);
         let coerced = self.cg_coerce(value, place.ty, value_expr.span);
-        // Own the new value before releasing the old one: `s = s` / `a = a`
+        // Own the new value before releasing the old one: `s = s` / `s.f = s.f`
         // must keep the source alive while it is retained/cloned.
         let owned = self.cg_own(coerced);
-        if (simple_local && cg_arc_ty(place.ty)) {
+        if ((simple_local || field_target) && self.cg_type_has_arc(place.ty)) {
             let old = self.cg_reg("reassign.old");
             self.cg_emit(old + " = load " + cg_llvm_ty(place.ty) + ", ptr " + place.ptr);
             self.cg_release_repr(place.ty, old);
@@ -1939,7 +2266,7 @@ fn cg_assign(self: &var Self, target: Expr, op: String, value_expr: Expr, span: 
     let coerced = self.cg_coerce(value, place.ty, value_expr.span);
     let binary = self.cg_assign_binary(op);
     let result = self.cg_binary_values(cg_val(place.ty, old), coerced, binary, span);
-    if (simple_local && cg_arc_ty(place.ty)) {
+    if (simple_local && self.cg_type_has_arc(place.ty)) {
         self.cg_release_repr(place.ty, old);
     }
     self.cg_emit("store " + cg_llvm_ty(place.ty) + " " + result.repr

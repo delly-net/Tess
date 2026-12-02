@@ -107,6 +107,15 @@ impl<'ctx> CValue<'ctx> {
         }
     }
 
+    /// A freshly allocated composite value that owns its nested references.
+    fn owned_composite(ty: Ty, value: PointerValue<'ctx>) -> Self {
+        Self {
+            ty,
+            val: Some(value.into()),
+            owned: true,
+        }
+    }
+
     fn raw(ty: Ty, value: BasicValueEnum<'ctx>) -> Self {
         Self {
             ty,
@@ -1568,22 +1577,16 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 let value = self.ensure_owned(value);
                 let simple_local =
                     matches!(&item.target.kind, ExprKind::Path(path) if path.segments.len() == 1);
-                if simple_local && matches!(ty, Ty::Array(_)) {
+                let field_target = matches!(&item.target.kind, ExprKind::Field { .. });
+                // Release the previous value (both plain locals and struct
+                // fields) after the new value is owned, so `s = s` / `s.f = s.f`
+                // stay safe.
+                if (simple_local || field_target) && self.ty_has_nested_arc(&ty) {
                     let old = self
                         .builder
-                        .build_load(self.ptr_type(), pointer, "reassign.old")
-                        .expect("load old array");
-                    self.call_runtime_void("tess_array_release", &[old]);
-                } else if simple_local && ty == Ty::String {
-                    // Release the previous owned string, mirroring arrays: a
-                    // local reassignment (`value = value + ch`) would otherwise
-                    // leak every intermediate string. `ensure_owned` above
-                    // retained the new value first, so `s = s` stays safe.
-                    let old = self
-                        .builder
-                        .build_load(self.ptr_type(), pointer, "reassign.old.str")
-                        .expect("load old string");
-                    self.call_runtime_void("tess_str_release", &[old]);
+                        .build_load(self.llvm_value_type_or_i8(&ty), pointer, "reassign.old")
+                        .expect("load old value");
+                    self.release_value(&ty, old);
                 }
                 self.builder
                     .build_store(pointer, value.basic())
@@ -2543,7 +2546,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             .expect("build function call");
 
         for value in values {
-            self.release_temp(value);
+            self.release_call_arg(value);
         }
 
         let ret = self.resolve_type_with(&function.ret, &saved, None)?;
@@ -2561,7 +2564,10 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 Ty::Bool => Ok(CValue::boolean(value.into_int_value())),
                 Ty::Int(ty) => Ok(CValue::int(*ty, value.into_int_value())),
                 Ty::Unit => Ok(CValue::unit()),
-                _ => Ok(CValue::composite(ret.clone(), value.into_pointer_value())),
+                _ => Ok(CValue::owned_composite(
+                    ret.clone(),
+                    value.into_pointer_value(),
+                )),
             },
             ValueKind::Instruction(_) => Ok(CValue::unit()),
         }
@@ -2634,7 +2640,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             .build_call(fn_value, &meta, "method")
             .expect("build method call");
         for value in values {
-            self.release_temp(value);
+            self.release_call_arg(value);
         }
         let ret = self.resolve_type_with(&method.decl.ret, &saved, Some(self_ty))?;
         self.call_result(call, &ret)
@@ -3411,7 +3417,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 .expect("store struct field");
         }
 
-        Ok(CValue::composite(ty, pointer))
+        Ok(CValue::owned_composite(ty, pointer))
     }
 
     fn compile_field(&mut self, receiver: &Expr, field: &str, span: Span) -> GResult<CValue<'ctx>> {
@@ -3564,7 +3570,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 .expect("store array element");
         }
 
-        Ok(CValue::composite(ty, object))
+        Ok(CValue::owned_composite(ty, object))
     }
 
     fn compile_array_repeat(
@@ -3615,7 +3621,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 .build_store(pointer, value.basic())
                 .expect("store repeated element");
         }
-        Ok(CValue::composite(ty, object))
+        Ok(CValue::owned_composite(ty, object))
     }
 
     fn compile_try(&mut self, inner: &Expr, span: Span) -> GResult<CValue<'ctx>> {
@@ -3815,7 +3821,10 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     .into_pointer_value();
                 self.release_temp(receiver_value);
                 self.release_temp(separator);
-                Ok(CValue::composite(Ty::Array(Box::new(Ty::String)), result))
+                Ok(CValue::owned_composite(
+                    Ty::Array(Box::new(Ty::String)),
+                    result,
+                ))
             }
             "chars" if args.is_empty() => {
                 let result = self
@@ -3823,7 +3832,10 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     .expect("string chars")
                     .into_pointer_value();
                 self.release_temp(receiver_value);
-                Ok(CValue::composite(Ty::Array(Box::new(Ty::String)), result))
+                Ok(CValue::owned_composite(
+                    Ty::Array(Box::new(Ty::String)),
+                    result,
+                ))
             }
             "parse_int" if args.is_empty() => {
                 let out = self.entry_alloca(&Ty::int_default(), "parse.value");
@@ -3874,7 +3886,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     (&some.pointer() as &dyn BasicValue<'ctx>, some_block),
                     (&none.pointer() as &dyn BasicValue<'ctx>, none_block),
                 ]);
-                Ok(CValue::composite(
+                Ok(CValue::owned_composite(
                     ty,
                     phi.as_basic_value().into_pointer_value(),
                 ))
@@ -4048,7 +4060,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     (&none.pointer() as &dyn BasicValue<'ctx>, none_block),
                     (&some.pointer() as &dyn BasicValue<'ctx>, some_block),
                 ]);
-                Ok(CValue::composite(
+                Ok(CValue::owned_composite(
                     Ty::Option(Box::new(elem_ty)),
                     phi.as_basic_value().into_pointer_value(),
                 ))
@@ -4179,7 +4191,10 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     )
                     .expect("array slice")
                     .into_pointer_value();
-                Ok(CValue::composite(Ty::Array(Box::new(elem_ty)), result))
+                Ok(CValue::owned_composite(
+                    Ty::Array(Box::new(elem_ty)),
+                    result,
+                ))
             }
             "sort" if args.is_empty() => {
                 let (kind, elem_size) = match &elem_ty {
@@ -4288,7 +4303,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     (&none.pointer() as &dyn BasicValue<'ctx>, none_block),
                     (&some.pointer() as &dyn BasicValue<'ctx>, some_block),
                 ]);
-                Ok(CValue::composite(
+                Ok(CValue::owned_composite(
                     Ty::Option(Box::new(elem_ty)),
                     phi.as_basic_value().into_pointer_value(),
                 ))
@@ -4491,7 +4506,10 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                     .call_runtime_value("tess_cli_args", &[])
                     .expect("cli args")
                     .into_pointer_value();
-                Ok(CValue::composite(Ty::Array(Box::new(Ty::String)), value))
+                Ok(CValue::owned_composite(
+                    Ty::Array(Box::new(Ty::String)),
+                    value,
+                ))
             }
             "std::cli::exit" => {
                 let code = self.compile_expr(&args[0], Some(&Ty::int_default()))?;
@@ -4855,7 +4873,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             Ty::Option(inner) => (**inner).clone(),
             _ => Ty::String,
         };
-        Ok(CValue::composite(
+        Ok(CValue::owned_composite(
             Ty::Option(Box::new(inner)),
             phi.as_basic_value().into_pointer_value(),
         ))
@@ -4880,8 +4898,11 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             .expect("branch on result");
 
         self.builder.position_at_end(ok_bb);
-        let ok =
-            self.construct_variant_value(&result_ty, 0, &[CValue::composite(ok_ty, pointer)])?;
+        let ok = self.construct_variant_value(
+            &result_ty,
+            0,
+            &[CValue::owned_composite(ok_ty, pointer)],
+        )?;
         self.builder
             .build_unconditional_branch(merge)
             .expect("ok branch");
@@ -4904,7 +4925,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             (&ok.pointer() as &dyn BasicValue<'ctx>, ok_block),
             (&err.pointer() as &dyn BasicValue<'ctx>, err_block),
         ]);
-        Ok(CValue::composite(
+        Ok(CValue::owned_composite(
             result_ty,
             phi.as_basic_value().into_pointer_value(),
         ))
@@ -4962,7 +4983,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             (&ok.pointer() as &dyn BasicValue<'ctx>, ok_block),
             (&err.pointer() as &dyn BasicValue<'ctx>, err_block),
         ]);
-        Ok(CValue::composite(
+        Ok(CValue::owned_composite(
             result_ty,
             phi.as_basic_value().into_pointer_value(),
         ))
@@ -5072,7 +5093,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             (&ok.pointer() as &dyn BasicValue<'ctx>, ok_block),
             (&err_value.pointer() as &dyn BasicValue<'ctx>, err_block),
         ]);
-        Ok(CValue::composite(
+        Ok(CValue::owned_composite(
             result_ty,
             phi.as_basic_value().into_pointer_value(),
         ))
@@ -5110,7 +5131,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 .build_store(field_ptr, stored)
                 .expect("store output field");
         }
-        Ok(CValue::composite(ty, pointer))
+        Ok(CValue::owned_composite(ty, pointer))
     }
 
     fn compile_fs_read_text(&mut self, args: &[Expr], span: Span) -> GResult<CValue<'ctx>> {
@@ -5173,7 +5194,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             (&ok_value.pointer() as &dyn BasicValue<'ctx>, ok_block),
             (&err_value.pointer() as &dyn BasicValue<'ctx>, err_block),
         ]);
-        Ok(CValue::composite(
+        Ok(CValue::owned_composite(
             result_ty,
             phi.as_basic_value().into_pointer_value(),
         ))
@@ -5272,7 +5293,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             (&ok_value.pointer() as &dyn BasicValue<'ctx>, ok_block),
             (&err_value.pointer() as &dyn BasicValue<'ctx>, err_block),
         ]);
-        Ok(CValue::composite(
+        Ok(CValue::owned_composite(
             result_ty,
             phi.as_basic_value().into_pointer_value(),
         ))
@@ -5329,7 +5350,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         self.builder
             .build_store(message_ptr, message.basic())
             .expect("store error message");
-        Ok(CValue::composite(ty, pointer))
+        Ok(CValue::owned_composite(ty, pointer))
     }
 
     // ------------------------------------------------------------------
@@ -5754,7 +5775,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             );
         };
         if variant.fields.is_empty() {
-            return Ok(CValue::composite(ty.clone(), pointer));
+            return Ok(CValue::owned_composite(ty.clone(), pointer));
         }
         let payload_ty = self.payload_struct_ty(&variant.fields);
         let payload_ptr = self
@@ -5773,7 +5794,7 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 .build_store(field_ptr, stored)
                 .expect("store enum field");
         }
-        Ok(CValue::composite(ty.clone(), pointer))
+        Ok(CValue::owned_composite(ty.clone(), pointer))
     }
 
     fn enum_tag(
@@ -6104,35 +6125,113 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
     }
 
     fn ensure_owned(&mut self, value: CValue<'ctx>) -> CValue<'ctx> {
+        let mut seen = Vec::new();
+        self.ensure_owned_seen(value, &mut seen)
+    }
+
+    fn ensure_owned_seen(&mut self, value: CValue<'ctx>, seen: &mut Vec<String>) -> CValue<'ctx> {
+        if value.owned {
+            return value;
+        }
         match &value.ty {
-            Ty::String if !value.owned => {
+            Ty::String => {
                 let retained = self
                     .call_runtime_value("tess_str_retain", &[value.basic()])
                     .expect("retain string");
                 CValue::string(retained.into_pointer_value(), true)
             }
             ty if is_composite(ty) => {
-                let cloned = self.clone_composite(&value);
-                CValue::composite(value.ty.clone(), cloned)
+                let cloned = self.clone_composite_seen(&value, seen);
+                CValue::owned_composite(value.ty.clone(), cloned)
             }
             _ => value,
         }
     }
 
-    fn clone_composite(&mut self, value: &CValue<'ctx>) -> PointerValue<'ctx> {
-        if let Ty::Array(elem) | Ty::ArrayN(elem, _) = &value.ty {
-            let elem_size = self.value_size_align(elem).0.max(1);
-            let cloned = self
-                .call_runtime_value(
-                    "tess_array_clone",
-                    &[
-                        value.basic(),
-                        self.context.i64_type().const_int(elem_size, false).into(),
-                    ],
-                )
-                .expect("clone array");
-            return cloned.into_pointer_value();
+    /// Key used to cut recursive composite types during deep copy/release.
+    fn composite_key(&self, ty: &Ty) -> Option<String> {
+        match ty {
+            Ty::Struct(name, _) => Some(format!("struct:{name}")),
+            Ty::Enum(name, _) => Some(format!("enum:{name}")),
+            Ty::Option(_) => Some("option".to_string()),
+            Ty::Result(_, _) => Some("result".to_string()),
+            _ => None,
         }
+    }
+
+    /// Whether values of `ty` carry heap-managed references (possibly nested
+    /// inside struct/enum fields) that must be retained and released.
+    fn ty_has_nested_arc(&self, ty: &Ty) -> bool {
+        let mut seen = Vec::new();
+        self.ty_has_nested_arc_inner(ty, 0, &mut seen)
+    }
+
+    fn ty_has_nested_arc_inner(&self, ty: &Ty, depth: u32, seen: &mut Vec<String>) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match ty {
+            Ty::String | Ty::Array(_) | Ty::ArrayN(_, _) => true,
+            Ty::Struct(name, _) | Ty::Enum(name, _) => {
+                let key = name.to_string();
+                // A cycle through a named type contributes no new references;
+                // treating it as ARC-free keeps the answer conservative (a
+                // missed release leaks, while a false positive would double
+                // free).
+                if seen.contains(&key) {
+                    return false;
+                }
+                seen.push(key);
+                let result = if matches!(ty, Ty::Struct(_, _)) {
+                    self.struct_inst(ty)
+                        .map(|inst| {
+                            inst.fields.iter().any(|field| {
+                                self.ty_has_nested_arc_inner(&field.ty, depth + 1, seen)
+                            })
+                        })
+                        .unwrap_or(false)
+                } else {
+                    self.enum_inst(ty)
+                        .map(|inst| {
+                            inst.variants.iter().any(|variant| {
+                                variant.fields.iter().any(|field| {
+                                    self.ty_has_nested_arc_inner(field, depth + 1, seen)
+                                })
+                            })
+                        })
+                        .unwrap_or(false)
+                };
+                seen.pop();
+                result
+            }
+            Ty::Option(_) | Ty::Result(_, _) => {
+                let key = if matches!(ty, Ty::Option(_)) {
+                    "Option".to_string()
+                } else {
+                    "Result".to_string()
+                };
+                if seen.contains(&key) {
+                    return false;
+                }
+                seen.push(key);
+                let result =
+                    self.enum_inst(ty)
+                        .map(|inst| {
+                            inst.variants.iter().any(|variant| {
+                                variant.fields.iter().any(|field| {
+                                    self.ty_has_nested_arc_inner(field, depth + 1, seen)
+                                })
+                            })
+                        })
+                        .unwrap_or(false);
+                seen.pop();
+                result
+            }
+            _ => false,
+        }
+    }
+
+    fn shallow_copy_composite(&mut self, value: &CValue<'ctx>) -> PointerValue<'ctx> {
         let size = self.object_size(&value.ty);
         let pointer = self.alloc_object(size);
         self.builder
@@ -6147,9 +6246,351 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         pointer
     }
 
-    fn release_temp(&mut self, value: CValue<'ctx>) {
+    fn clone_composite_seen(
+        &mut self,
+        value: &CValue<'ctx>,
+        seen: &mut Vec<String>,
+    ) -> PointerValue<'ctx> {
+        if let Ty::Array(elem) | Ty::ArrayN(elem, _) = &value.ty {
+            let elem_size = self.value_size_align(elem).0.max(1);
+            let cloned = self
+                .call_runtime_value(
+                    "tess_array_clone",
+                    &[
+                        value.basic(),
+                        self.context.i64_type().const_int(elem_size, false).into(),
+                    ],
+                )
+                .expect("clone array");
+            return cloned.into_pointer_value();
+        }
+        // Recursive composite types cannot be deep-copied forever; share the
+        // nested value instead. `release_value_seen` applies the same cut, so
+        // the shared pointer is neither retained nor released.
+        let key = self.composite_key(&value.ty);
+        if let Some(key) = &key {
+            if seen.contains(key) {
+                return self.shallow_copy_composite(value);
+            }
+            seen.push(key.clone());
+        }
+        let result = if let Ty::Struct(_, _) = &value.ty {
+            match self.struct_inst(&value.ty) {
+                Ok(inst) => {
+                    let struct_ty = self.struct_llvm_ty(&value.ty, &inst);
+                    let size = self.struct_inst_size(&inst);
+                    let pointer = self.alloc_object(size);
+                    for (index, field) in inst.fields.iter().enumerate() {
+                        if field.ty == Ty::Unit {
+                            continue;
+                        }
+                        let source = self
+                            .builder
+                            .build_struct_gep(
+                                struct_ty,
+                                value.pointer(),
+                                index as u32,
+                                "copy.field",
+                            )
+                            .expect("source field");
+                        let loaded = self
+                            .builder
+                            .build_load(self.llvm_value_type_or_i8(&field.ty), source, "copy.load")
+                            .expect("load field");
+                        let owned =
+                            self.ensure_owned_seen(CValue::raw(field.ty.clone(), loaded), seen);
+                        let target = self
+                            .builder
+                            .build_struct_gep(struct_ty, pointer, index as u32, "copy.dest")
+                            .expect("dest field");
+                        self.builder
+                            .build_store(target, self.stored_value(&field.ty, owned))
+                            .expect("store copied field");
+                    }
+                    pointer
+                }
+                Err(_) => self.shallow_copy_composite(value),
+            }
+        } else if matches!(&value.ty, Ty::Enum(_, _) | Ty::Option(_) | Ty::Result(_, _)) {
+            match self.enum_inst(&value.ty) {
+                Ok(inst) => self.clone_enum_value(value.pointer(), &value.ty, &inst, seen),
+                Err(_) => self.shallow_copy_composite(value),
+            }
+        } else {
+            self.shallow_copy_composite(value)
+        };
+        if key.is_some() {
+            seen.pop();
+        }
+        result
+    }
+
+    fn clone_enum_value(
+        &mut self,
+        source: PointerValue<'ctx>,
+        ty: &Ty,
+        inst: &EnumInst,
+        seen: &mut Vec<String>,
+    ) -> PointerValue<'ctx> {
+        let enum_ty = self.enum_llvm_ty(inst);
+        let size = self.enum_size(inst);
+        let pointer = self.alloc_object(size);
+        let i64_ty = self.context.i64_type();
+        let tag_ptr = self
+            .builder
+            .build_struct_gep(enum_ty, source, 0, "copy.tag.src")
+            .expect("source tag");
+        let tag = self
+            .builder
+            .build_load(i64_ty, tag_ptr, "copy.tag")
+            .expect("load tag")
+            .into_int_value();
+        let dest_tag_ptr = self
+            .builder
+            .build_struct_gep(enum_ty, pointer, 0, "copy.tag.dest")
+            .expect("dest tag");
+        self.builder
+            .build_store(dest_tag_ptr, tag)
+            .expect("store tag");
+
+        let merge = self.append_block("copy.enum.end");
+        if inst.variants.is_empty() {
+            self.builder
+                .build_unconditional_branch(merge)
+                .expect("branch");
+            self.builder.position_at_end(merge);
+            return pointer;
+        }
+        for (index, variant) in inst.variants.iter().enumerate() {
+            let case_block = self.append_block("copy.enum.case");
+            let next_block = self.append_block("copy.enum.next");
+            let is_case = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    tag,
+                    i64_ty.const_int(index as u64, false),
+                    "copy.case",
+                )
+                .expect("compare tag");
+            self.builder
+                .build_conditional_branch(is_case, case_block, next_block)
+                .expect("branch on tag");
+            self.builder.position_at_end(case_block);
+            if !variant.fields.is_empty() {
+                let payload_ty = self.payload_struct_ty(&variant.fields);
+                let source_payload = self
+                    .builder
+                    .build_struct_gep(enum_ty, source, 1, "copy.payload.src")
+                    .expect("source payload");
+                let dest_payload = self
+                    .builder
+                    .build_struct_gep(enum_ty, pointer, 1, "copy.payload.dest")
+                    .expect("dest payload");
+                for (field_index, field) in variant.fields.iter().enumerate() {
+                    if *field == Ty::Unit {
+                        continue;
+                    }
+                    let source_field = self
+                        .builder
+                        .build_struct_gep(
+                            payload_ty,
+                            source_payload,
+                            field_index as u32,
+                            "copy.payload.field",
+                        )
+                        .expect("source payload field");
+                    let loaded = self
+                        .builder
+                        .build_load(
+                            self.llvm_value_type_or_i8(field),
+                            source_field,
+                            "copy.payload.load",
+                        )
+                        .expect("load payload field");
+                    let owned = self.ensure_owned_seen(CValue::raw(field.clone(), loaded), seen);
+                    let dest_field = self
+                        .builder
+                        .build_struct_gep(
+                            payload_ty,
+                            dest_payload,
+                            field_index as u32,
+                            "copy.payload.dest",
+                        )
+                        .expect("dest payload field");
+                    self.builder
+                        .build_store(dest_field, self.stored_value(field, owned))
+                        .expect("store payload field");
+                }
+            }
+            self.builder
+                .build_unconditional_branch(merge)
+                .expect("branch");
+            self.builder.position_at_end(next_block);
+        }
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("branch");
+        self.builder.position_at_end(merge);
+        let _ = ty;
+        pointer
+    }
+
+    /// Release the references owned by a value of `ty` (without freeing the
+    /// object shell), recursing into struct fields and enum payloads.
+    fn release_value(&mut self, ty: &Ty, value: BasicValueEnum<'ctx>) {
+        let mut seen = Vec::new();
+        self.release_value_seen(ty, value, &mut seen);
+    }
+
+    fn release_value_seen(&mut self, ty: &Ty, value: BasicValueEnum<'ctx>, seen: &mut Vec<String>) {
+        match ty {
+            Ty::String => {
+                self.call_runtime_void("tess_str_release", &[value]);
+            }
+            Ty::Array(_) | Ty::ArrayN(_, _) => {
+                self.call_runtime_void("tess_array_release", &[value]);
+            }
+            Ty::Struct(_, _) => {
+                let Some(key) = self.composite_key(ty) else {
+                    return;
+                };
+                if seen.contains(&key) {
+                    return;
+                }
+                seen.push(key);
+                if let Ok(inst) = self.struct_inst(ty) {
+                    let struct_ty = self.struct_llvm_ty(ty, &inst);
+                    let object = value.into_pointer_value();
+                    for (index, field) in inst.fields.iter().enumerate() {
+                        if !self.ty_has_nested_arc(&field.ty) {
+                            continue;
+                        }
+                        let field_ptr = self
+                            .builder
+                            .build_struct_gep(struct_ty, object, index as u32, "drop.field")
+                            .expect("release field");
+                        let loaded = self
+                            .builder
+                            .build_load(
+                                self.llvm_value_type_or_i8(&field.ty),
+                                field_ptr,
+                                "drop.load",
+                            )
+                            .expect("load field to release");
+                        self.release_value_seen(&field.ty, loaded, seen);
+                    }
+                }
+                seen.pop();
+            }
+            Ty::Enum(_, _) | Ty::Option(_) | Ty::Result(_, _) => {
+                let Some(key) = self.composite_key(ty) else {
+                    return;
+                };
+                if seen.contains(&key) {
+                    return;
+                }
+                seen.push(key);
+                if let Ok(inst) = self.enum_inst(ty) {
+                    self.release_enum_value(value.into_pointer_value(), &inst, seen);
+                }
+                seen.pop();
+            }
+            _ => {}
+        }
+    }
+
+    fn release_enum_value(
+        &mut self,
+        object: PointerValue<'ctx>,
+        inst: &EnumInst,
+        seen: &mut Vec<String>,
+    ) {
+        let enum_ty = self.enum_llvm_ty(inst);
+        let i64_ty = self.context.i64_type();
+        let tag_ptr = self
+            .builder
+            .build_struct_gep(enum_ty, object, 0, "drop.tag.ptr")
+            .expect("enum tag");
+        let tag = self
+            .builder
+            .build_load(i64_ty, tag_ptr, "drop.tag")
+            .expect("load tag")
+            .into_int_value();
+        let merge = self.append_block("drop.enum.end");
+        for (index, variant) in inst.variants.iter().enumerate() {
+            if variant.fields.is_empty() {
+                continue;
+            }
+            let case_block = self.append_block("drop.enum.case");
+            let next_block = self.append_block("drop.enum.next");
+            let is_case = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    tag,
+                    i64_ty.const_int(index as u64, false),
+                    "drop.case",
+                )
+                .expect("compare tag");
+            self.builder
+                .build_conditional_branch(is_case, case_block, next_block)
+                .expect("branch on tag");
+            self.builder.position_at_end(case_block);
+            let payload_ty = self.payload_struct_ty(&variant.fields);
+            let payload = self
+                .builder
+                .build_struct_gep(enum_ty, object, 1, "drop.payload")
+                .expect("payload");
+            for (field_index, field) in variant.fields.iter().enumerate() {
+                if !self.ty_has_nested_arc(field) {
+                    continue;
+                }
+                let field_ptr = self
+                    .builder
+                    .build_struct_gep(payload_ty, payload, field_index as u32, "drop.field")
+                    .expect("payload field");
+                let loaded = self
+                    .builder
+                    .build_load(self.llvm_value_type_or_i8(field), field_ptr, "drop.load")
+                    .expect("load payload field");
+                self.release_value_seen(field, loaded, seen);
+            }
+            self.builder
+                .build_unconditional_branch(merge)
+                .expect("branch");
+            self.builder.position_at_end(next_block);
+        }
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("branch");
+        self.builder.position_at_end(merge);
+    }
+
+    /// Release an argument value after a call. Composite arguments are
+    /// transferred to the callee (which releases them on exit), so only the
+    /// caller-side string reference is dropped here, matching the callee's
+    /// parameter retain.
+    fn release_call_arg(&mut self, value: CValue<'ctx>) {
         if value.ty == Ty::String && value.owned {
             self.call_runtime_void("tess_str_release", &[value.basic()]);
+        }
+    }
+
+    fn release_temp(&mut self, value: CValue<'ctx>) {
+        if !value.owned {
+            return;
+        }
+        match &value.ty {
+            Ty::String => self.call_runtime_void("tess_str_release", &[value.basic()]),
+            Ty::Array(_) | Ty::ArrayN(_, _) => {
+                self.call_runtime_void("tess_array_release_temp", &[value.basic()])
+            }
+            ty if is_composite(ty) => {
+                let basic = value.basic();
+                self.release_value(ty, basic);
+            }
+            _ => {}
         }
     }
 
@@ -6202,31 +6643,18 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         let Some(scope) = self.scopes.get(index) else {
             return;
         };
-        let strings: Vec<VarSlot<'ctx>> = scope
+        let slots: Vec<VarSlot<'ctx>> = scope
             .vars
             .values()
-            .filter(|slot| slot.ty == Ty::String)
+            .filter(|slot| self.ty_has_nested_arc(&slot.ty))
             .cloned()
             .collect();
-        let arrays: Vec<VarSlot<'ctx>> = scope
-            .vars
-            .values()
-            .filter(|slot| matches!(slot.ty, Ty::Array(_)))
-            .cloned()
-            .collect();
-        for slot in strings {
+        for slot in slots {
             let loaded = self
                 .builder
-                .build_load(self.ptr_type(), slot.ptr, "drop")
-                .expect("load string to release");
-            self.call_runtime_void("tess_str_release", &[loaded]);
-        }
-        for slot in arrays {
-            let loaded = self
-                .builder
-                .build_load(self.ptr_type(), slot.ptr, "drop.array")
-                .expect("load array to release");
-            self.call_runtime_void("tess_array_release", &[loaded]);
+                .build_load(self.llvm_value_type_or_i8(&slot.ty), slot.ptr, "drop")
+                .expect("load value to release");
+            self.release_value(&slot.ty, loaded);
         }
     }
 
