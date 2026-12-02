@@ -267,6 +267,7 @@ fn build_file(
     digest: Bool,
     announce: Bool,
     options: CgOptions,
+    link_args: [String],
 ) -> Bool {
     var target = output;
     if (target == "") {
@@ -302,6 +303,11 @@ fn build_file(
                     args.push(runtime);
                     args.push("-o");
                     args.push(target);
+                    var link_index = 0;
+                    while (link_index < link_args.len()) {
+                        args.push(link_args[link_index]);
+                        link_index = link_index + 1;
+                    }
                     match (process::run(clang, args)) {
                         case ok(result) => {
                             if (result.code != 0) {
@@ -371,6 +377,7 @@ fn run_file(
     json_errors: Bool,
     json: Bool,
     digest: Bool,
+    link_args: [String],
 ) -> Int {
     var target = output;
     var cleanup = true;
@@ -386,7 +393,7 @@ fn run_file(
         source_file: path,
         test_mode: false,
     };
-    if (!build_file(path, target, false, false, json, digest, false, options)) {
+    if (!build_file(path, target, false, false, json, digest, false, options, link_args)) {
         if (cleanup) {
             remove_if_exists(target);
             remove_if_exists(ll_output_path(target));
@@ -504,7 +511,7 @@ fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, jso
         source_file: suite.file,
         test_mode: true,
     };
-    if (!build_file(suite.file, exe, false, false, json, false, false, options)) {
+    if (!build_file(suite.file, exe, false, false, json, false, false, options, [])) {
         var x = 0;
         while (x < suite.names.len()) {
             next = next + 1;
@@ -775,10 +782,11 @@ fn run_doc(paths: [String], format: String, output: String, json: Bool) -> Int {
 fn usage() -> Unit {
     print("usage: tess <check|build|run|test|fmt|doc|dap> [options] <file...>\n");
     print("  check [--diagnostics=json|human] [--syntax-only] [--diag-digest] <file-or-directory...>\n");
-    print("  build [--emit-llvm] [--llvm-only] [--debug] [--json-errors] [-o output] <file>\n");
+    print("  build [--emit-llvm] [--llvm-only] [--debug] [--json-errors] [--link-arg arg] [-o output] <file>\n");
     print("    --emit-llvm           also write <output-stem>.ll, then link the executable\n");
     print("    --llvm-only           write <output-stem>.ll only; do not link\n");
-    print("  run   [--debug] [--json-errors] [-o output] <file> [-- program-args...]\n");
+    print("    --link-arg <arg>      forward <arg> to clang when linking; repeatable\n");
+    print("  run   [--debug] [--json-errors] [--link-arg arg] [-o output] <file> [-- program-args...]\n");
     print("    builds in TEMP and removes the executable and .ll after the program exits;\n");
     print("    -o keeps the executable and .ll at the given path\n");
     print("  test  [--format=tap|json] [--emit-llvm] <file-or-directory...>\n");
@@ -815,6 +823,7 @@ fn main() -> Unit {
     var format = "";
     var files: [String] = [];
     var passthrough: [String] = [];
+    var link_args: [String] = [];
     var after_separator = false;
     var i = 1;
     while (i < args.len()) {
@@ -860,11 +869,18 @@ fn main() -> Unit {
             }
         } else if (arg.starts_with("--output=")) {
             output = strip_prefix(arg, "--output=");
+        } else if (arg == "--link-arg") {
+            i = i + 1;
+            if (i < args.len()) {
+                link_args.push(args[i]);
+            }
+        } else if (arg.starts_with("--link-arg=")) {
+            link_args.push(strip_prefix(arg, "--link-arg="));
         } else if (arg == "-h" || arg == "--help") {
             usage();
             return;
         } else if (arg == "-V" || arg == "--version") {
-            print("tess 0.2.4.0 (M4 toolchain)\n");
+            print("tess 0.2.5.0 (M4 toolchain)\n");
             return;
         } else if (arg == "check" || arg == "build" || arg == "run"
             || arg == "test" || arg == "fmt" || arg == "doc" || arg == "dap") {
@@ -907,7 +923,7 @@ fn main() -> Unit {
             source_file: path,
             test_mode: false,
         };
-        if (!build_file(path, output, emit_llvm, llvm_only, json, digest, true, options)) {
+        if (!build_file(path, output, emit_llvm, llvm_only, json, digest, true, options, link_args)) {
             cli::exit(1);
             return;
         }
@@ -920,7 +936,7 @@ fn main() -> Unit {
             cli::exit(2);
             return;
         }
-        let code = run_file(path, output, passthrough, debug, json_errors, json, digest);
+        let code = run_file(path, output, passthrough, debug, json_errors, json, digest, link_args);
         cli::exit(code);
         return;
     }

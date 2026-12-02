@@ -59,7 +59,7 @@ compiler-tess/
 
 前置：Rust 参考实现已构建（`compiler/target/debug/tessc.exe`），本机有 clang 与 `compiler/src/runtime.c`；Windows 下还需 LLVM 自带的 `llvm-rc.exe`（可用 `TESS_LLVM_RC` 指定）用于嵌入图标与版本信息。
 
-`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.2.4.0`）。
+`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.2.5.0`）。
 
 ```bash
 # 仓库根目录
@@ -90,6 +90,10 @@ compiler-tess/build/tess.exe build --emit-llvm -o out/app path/to/main.tess
 
 # 仅输出 LLVM IR（out/app.ll），不链接
 compiler-tess/build/tess.exe build --llvm-only -o out/app path/to/main.tess
+
+# 向 clang 追加链接参数（`--link-arg <arg>` / `--link-arg=<arg>`，可重复）
+compiler-tess/build/tess.exe build --link-arg build/tess.res -o out/app path/to/main.tess
+compiler-tess/build/tess.exe run --link-arg build/tess.res path/to/main.tess
 
 # 调试与结构化 panic
 compiler-tess/build/tess.exe build --debug --emit-llvm -o out/app path/to/main.tess

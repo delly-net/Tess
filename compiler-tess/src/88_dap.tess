@@ -237,7 +237,7 @@ fn dap_build_debug(source: String, output: String) -> Bool {
         source_file: source,
         test_mode: false,
     };
-    return build_file(source, output, false, false, false, false, false, options);
+    return build_file(source, output, false, false, false, false, false, options, []);
 }
 
 fn dap_proxy(lldb: String, has_program: Bool, program: String, program_args: [String]) -> Int {
