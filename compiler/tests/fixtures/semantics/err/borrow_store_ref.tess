@@ -1,0 +1,5 @@
+fn main() -> Unit {
+    var x = 1;
+    let stored = &x;
+    return;
+}

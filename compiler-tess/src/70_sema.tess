@@ -107,6 +107,14 @@ struct SubstEntry {
     var ty: Ty,
 }
 
+/// A borrow stored in a (spec-forbidden) local binding. It stays live until
+/// its scope exits so later borrows of the same place report E5001.
+struct ActiveBorrow {
+    var key: String,
+    var mutable: Bool,
+    var depth: Int,
+}
+
 struct PlaceInfo {
     var mutable: Bool,
     var ty: Ty?,
@@ -535,6 +543,48 @@ fn ty_contains_ref(ty: Ty) -> Bool {
     }
 }
 
+/// True when `ty` stores a reference value. Function types are excluded: a
+/// `fn(&T)` signature mentions a borrow but does not store one.
+fn ty_has_ref_value(ty: Ty) -> Bool {
+    match (ty) {
+        case TRef(_, _) => {
+            return true;
+        }
+        case TArray(inner) => {
+            return ty_has_ref_value(inner);
+        }
+        case TArrayN(inner, _) => {
+            return ty_has_ref_value(inner);
+        }
+        case TOption(inner) => {
+            return ty_has_ref_value(inner);
+        }
+        case TResult(a, b) => {
+            return ty_has_ref_value(a) || ty_has_ref_value(b);
+        }
+        case TStruct(_, args) => {
+            return ty_list_has_ref_value(args);
+        }
+        case TEnum(_, args) => {
+            return ty_list_has_ref_value(args);
+        }
+        default => {
+            return false;
+        }
+    }
+}
+
+fn ty_list_has_ref_value(items: [Ty]) -> Bool {
+    var i = 0;
+    while (i < items.len()) {
+        if (ty_has_ref_value(items[i])) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
 fn ty_list_contains_ref(items: [Ty]) -> Bool {
     var i = 0;
     while (i < items.len()) {
@@ -644,6 +694,7 @@ struct Checker {
     var scope_depth: Int,
     var loop_depth: Int,
     var recorded: [SpanTy],
+    var borrows: [ActiveBorrow],
 }
 
 impl Checker {
@@ -663,6 +714,7 @@ impl Checker {
         let bounds: [BoundInfo] = [];
         let locals: [LocalVar] = [];
         let recorded: [SpanTy] = [];
+        let borrows: [ActiveBorrow] = [];
         return Checker {
             diagnostics: diagnostics,
             infer: Infer::new(),
@@ -685,6 +737,7 @@ impl Checker {
             scope_depth: 0,
             loop_depth: 0,
             recorded: recorded,
+            borrows: borrows,
         };
     }
 
@@ -1804,6 +1857,8 @@ impl Checker {
         self.locals = locals;
         self.scope_depth = 0;
         self.loop_depth = 0;
+        let borrows: [ActiveBorrow] = [];
+        self.borrows = borrows;
         var i = 0;
         while (i < params.len()) {
             self.bind_var(ident_new(params[i].name, span_new(0, 0, 0, 0)),
@@ -1908,6 +1963,15 @@ impl Checker {
         if (self.scope_depth > 0) {
             self.scope_depth = self.scope_depth - 1;
         }
+        var kept: [ActiveBorrow] = [];
+        var i = 0;
+        while (i < self.borrows.len()) {
+            if (self.borrows[i].depth <= self.scope_depth) {
+                kept.push(self.borrows[i]);
+            }
+            i = i + 1;
+        }
+        self.borrows = kept;
         return;
     }
 
@@ -1988,7 +2052,26 @@ impl Checker {
                         self.expect(expected, value_ty, value.span);
                         final_ty = expected;
                     }
-                    case none => {}
+                    case none => {
+                        let resolved = self.resolve(final_ty);
+                        if (ty_has_ref_value(resolved)) {
+                            self.error(
+                                "E5003",
+                                "reference types are only allowed as function parameters",
+                                value.span,
+                            );
+                            match (value.kind) {
+                                case EUnary(op, operand) => {
+                                    if (op == "&") {
+                                        self.record_borrow(operand, false);
+                                    } else if (op == "&var") {
+                                        self.record_borrow(operand, true);
+                                    }
+                                }
+                                default => {}
+                            }
+                        }
+                    }
                 }
                 self.bind_var(name, final_ty, mutable, true);
             }
@@ -3555,6 +3638,7 @@ impl Checker {
                     operand.span,
                 );
             }
+            self.check_borrow_conflict(operand, mutable, span);
             return Ty::TRef(mutable, ty);
         }
         let ty = self.infer_expr(operand);
@@ -4138,6 +4222,52 @@ impl Checker {
         }
     }
 
+    /// Report a conflict against a borrow still live from an (illegal) local
+    /// binding. Messages match `check_call_borrows` so duplicates at the same
+    /// span collapse in `dedup_diagnostics`.
+    fn check_borrow_conflict(self: &var Self, operand: Expr, mutable: Bool, span: Span) -> Unit {
+        match (place_key(operand)) {
+            case some(key) => {
+                var conflict = false;
+                var i = 0;
+                while (i < self.borrows.len()) {
+                    let borrow = self.borrows[i];
+                    if (borrow.key == key && (borrow.mutable || mutable)) {
+                        conflict = true;
+                    }
+                    i = i + 1;
+                }
+                if (conflict) {
+                    if (mutable) {
+                        self.error("E5001", "conflicting borrows of `" + key + "`", span);
+                    } else {
+                        self.error(
+                            "E5001",
+                            "`" + key + "` is mutably borrowed elsewhere in this call",
+                            span,
+                        );
+                    }
+                }
+            }
+            case none => {}
+        }
+        return;
+    }
+
+    fn record_borrow(self: &var Self, operand: Expr, mutable: Bool) -> Unit {
+        match (place_key(operand)) {
+            case some(key) => {
+                self.borrows.push(ActiveBorrow {
+                    key: key,
+                    mutable: mutable,
+                    depth: self.scope_depth,
+                });
+            }
+            case none => {}
+        }
+        return;
+    }
+
     fn check_call_borrows(self: &var Self, args: [Expr]) -> Unit {
         var mutable_keys: [String] = [];
         var immutable_keys: [String] = [];
@@ -4275,7 +4405,7 @@ fn check_program_semantics_typed(program: Program) -> SemaOutput {
         i = i + 1;
     }
     return SemaOutput {
-        diagnostics: checker.diagnostics,
+        diagnostics: dedup_diagnostics(checker.diagnostics),
         table: table,
         functions: checker.functions,
         structs: checker.structs,

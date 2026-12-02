@@ -1,0 +1,10 @@
+fn bump(value: &var Int) -> Unit {
+    return;
+}
+
+fn main() -> Unit {
+    var x = 1;
+    let stored = &x;
+    bump(&var x);
+    return;
+}

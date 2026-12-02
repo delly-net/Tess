@@ -1,0 +1,20 @@
+fn take(value: &Int) -> Unit {
+    return;
+}
+
+fn bump(value: &var Int) -> Unit {
+    return;
+}
+
+fn both(a: &Int, b: &Int) -> Unit {
+    return;
+}
+
+fn main() -> Unit {
+    var x = 1;
+    take(&x);
+    bump(&var x);
+    take(&x);
+    both(&x, &x);
+    return;
+}

@@ -154,7 +154,7 @@ fn bootstrap_matches_reference_on_semantic_corpus() {
     let mut files = Vec::new();
     collect_fixtures(&fixture("semantics"), &mut files);
     files.sort();
-    assert!(files.len() >= 16, "expected the semantic corpus");
+    assert!(files.len() >= 27, "expected the semantic corpus");
 
     let mut errors_seen = 0;
     for file in &files {
@@ -177,7 +177,7 @@ fn bootstrap_matches_reference_on_semantic_corpus() {
             );
         }
     }
-    assert!(errors_seen >= 10, "expected semantic error coverage");
+    assert!(errors_seen >= 20, "expected semantic error coverage");
 
     // Self-bootstrap: the frontend must accept its own concatenated source
     // with the full (syntactic + semantic) reference pipeline.
@@ -189,6 +189,25 @@ fn bootstrap_matches_reference_on_semantic_corpus() {
         bootstrap_digest(&executable, &combined_path, false).is_empty(),
         "bootstrap frontend found diagnostics in its own source"
     );
+}
+
+#[test]
+fn duplicate_semantic_diagnostics_are_deduplicated() {
+    let Some((executable, _)) = build_bootstrap() else {
+        return;
+    };
+    // `impl Missing` resolves its self type twice (collection + body check);
+    // the reference dedups the identical E3004, and so must the bootstrap.
+    let path = fixture("semantics/err/impl_unknown_self.tess");
+    let expected = reference_digest(&path);
+    assert_eq!(
+        expected.len(),
+        1,
+        "reference should deduplicate: {expected:?}"
+    );
+    let actual = bootstrap_digest(&executable, &path, false);
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 1, "bootstrap must deduplicate: {actual:?}");
 }
 
 #[test]

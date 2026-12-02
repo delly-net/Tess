@@ -1,0 +1,11 @@
+type Number = Int;
+type Count = Number;
+type Names = [String];
+
+fn main() -> Unit {
+    let x: Count = 1;
+    let names: Names = ["a", "b"];
+    print(format("{}", x));
+    print(names[0]);
+    return;
+}

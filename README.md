@@ -288,11 +288,11 @@ Every diagnostic carries a 1-based line/column span. Diagnostics are sorted dete
 
 ## Known Limitations
 
-- **Borrow checking is conservative and statement-level.** It covers assignment-target mutability, `&var` validity, conflicting borrows within a single call, and references only as function parameters. Cross-statement liveness and control-flow-sensitive borrow analysis are not implemented.
+- **Borrow checking is conservative.** It covers assignment-target mutability, `&var` validity, conflicting borrows within a single call, references only as function parameters (storing a borrow in a local binding is rejected), and liveness of stored borrows across statements within their scope. Control-flow-sensitive analysis is not implemented.
 - **One file is one module.** Multi-file module resolution and cross-module visibility (`E3002`) are not yet supported.
 - **Some language features are not code-generated yet.** Floats, character literals, lambdas, and `unsafe` blocks are rejected with `E4008`; `std::map` and `std::json` are not implemented.
 - **Nested array fields are not recursively released.** Arrays stored inside `struct`/`enum` fields do not recursively release their buffers; the 16-byte array object shell is not freed at local scope exit. Shared buffers are still reclaimed by reference counting.
-- **The bootstrap compiler implements a core semantic subset.** Complete trait-bound inference and cross-statement borrow analysis are deferred; see [its limitations](compiler-tess/README.md#限制) for details.
+- **The bootstrap compiler implements a core semantic subset.** Trait-bound merging and scoped borrow liveness match the reference, while full trait inheritance/associated-type inference remains out of scope; see [its limitations](compiler-tess/README.md#限制) for details.
 
 ## Contributing
 

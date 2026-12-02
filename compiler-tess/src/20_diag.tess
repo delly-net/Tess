@@ -24,3 +24,48 @@ fn sort_diagnostics(items: [Diagnostic]) -> [Diagnostic] {
     }
     return out;
 }
+
+/// Exact diagnostic equality: same code, message and span.
+fn diag_same(left: Diagnostic, right: Diagnostic) -> Bool {
+    if (left.code != right.code) {
+        return false;
+    }
+    if (left.message != right.message) {
+        return false;
+    }
+    if (left.line != right.line) {
+        return false;
+    }
+    if (left.col != right.col) {
+        return false;
+    }
+    if (left.end_line != right.end_line) {
+        return false;
+    }
+    if (left.end_col != right.end_col) {
+        return false;
+    }
+    return true;
+}
+
+/// Drop exact duplicates while preserving the first occurrence, matching the
+/// reference checker's semantic diagnostic `dedup`.
+fn dedup_diagnostics(items: [Diagnostic]) -> [Diagnostic] {
+    var out: [Diagnostic] = [];
+    var i = 0;
+    while (i < items.len()) {
+        var seen = false;
+        var j = 0;
+        while (j < out.len()) {
+            if (diag_same(out[j], items[i])) {
+                seen = true;
+            }
+            j = j + 1;
+        }
+        if (!seen) {
+            out.push(items[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}

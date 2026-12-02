@@ -1,0 +1,16 @@
+trait Show {
+    fn show(self: &Self) -> String;
+}
+
+struct Foo {
+    a: Int,
+}
+
+fn need<T>(value: T) -> Unit where T: Show, T: Ord {
+    return;
+}
+
+fn main() -> Unit {
+    need(Foo { a: 1 });
+    return;
+}

@@ -10,9 +10,9 @@
 - **语义检查**（核心子集，镜像 `compiler/src/check.rs`）：
   - 名称解析：类型/函数/常量/枚举变体/impl 方法/模块函数/局部变量（E3001、E3003、E3004、E3006）；
   - 类型推断与检查：HM 风格合一、字面量、调用、方法调用、字段、索引、运算符、`struct` 字面量、`Option`/`Result`/`?`（E4001–E4010）；
-  - 可变性与借用基础：不可变赋值、可变借用、同一调用内借用冲突（E5002、E5001）；
+  - 可变性与借用：不可变赋值、可变借用（E5002）、同一调用内及跨语句活跃借用的冲突（E5001）；引用仅限函数参数，存入局部变量或容器报 E5003；
   - `match` 穷尽性（E6001）；
-  - 泛型/trait 基础校验：实参数量、简单泛型实例化与 `where`/trait bound 满足性（E4010、E5003）。
+  - 泛型/trait 校验：实参数量、泛型实例化、内联与 `where` 约束合并及实参满足性（E4010、E5003）。
 - **代码生成（M7）**：在 Tess 中直接拼接 **LLVM IR 文本**（不做 inkwell 绑定），覆盖 Int/Bool/String、函数、`let`/赋值、`if`/`while`/`for`（区间与数组）、`break`/`continue`/`return`、算术/比较/短路逻辑/整数转换、`print`/`format`/`panic`/`assert`、`struct` 与 `impl` 方法、`enum`/`Option`/`Result`/`?`、`match`（标签/字面量/载荷绑定）、动态数组（含 COW 值语义、`push`/`pop`/`get`/`set`/`len`/`contains`/`slice`/`sort`）、泛型单态化，以及最小标准库（`std::cli`、`std::fs`、`std::process`、`std::path`、`Error`/`Output`）。
 - **工具链**：`tess build` 生成 `.ll` 并调用 `clang` 与 `compiler/src/runtime.c` 链接为原生可执行文件；`tess run` 构建并执行、透传退出码与参数，并把 `--debug`/`--json-errors` 传给代码生成；`tess run` 默认在 `TEMP` 构建（`tess-run-<stem>[-n].exe` + `.ll`），运行后清理，显式 `-o` 时保留产物；`tess check/test/fmt/doc` 支持目录递归收集 `.tess`。
 - **测试运行器**：`tess test` 把内建 `test` 块编译为独立函数，以子进程 + 序号隔离执行；每个 suite 在 `TEMP` 使用唯一路径（`tess-test-<stem>[-n].exe` + `.ll`），运行后清理 `exe` 与 `.ll`；`--emit-llvm` 保留 `.ll` 并把 `emitted <路径>` 输出到 stderr（TAP/JSON stdout 保持干净）；默认 TAP，`--format=json|jsonl` 输出 JSON Lines；全部通过退出 0、否则 1。
@@ -20,7 +20,7 @@
 - **文档生成**：`tess doc` 从 `///` 注释生成 Markdown/HTML（`--format=html`），`-o <dir>` 写文件；覆盖 struct/enum/trait/fn/const/type/test/import 与 impl 方法。
 - **调试与结构化 panic**：`build --debug` 与 `run --debug` 在文本 IR 中生成编译单元、函数 `DISubprogram` 与 `DILocation`，clang 以 `-O0 -g -gdwarf-4` 产出 `.debug_info`/`.debug_line`；`build/run --json-errors` 让运行期 panic 输出含位置与 Tess 帧栈的 JSON Lines。
 - **DAP**：`tess dap [<file>] [-- args...]` 用 `--debug` 构建产物并代理 `lldb-dap` 的 Content-Length 帧；给出源文件时改写 `launch` 注入 `program`/`args`。`lldb-dap` 缺失时返回 2。
-- **诊断**：按 `(line, column, code)` 稳定排序；支持人类可读与 §7.3 JSON Lines（`code/severity/message/span/notes/fixes`）。
+- **诊断**：按 `(line, column, code)` 稳定排序，并对完全相同的语义诊断去重（与参考实现的语义 `dedup` 一致）；支持人类可读与 §7.3 JSON Lines（`code/severity/message/span/notes/fixes`）。
 - **自举**：源码由 Tess 编写，用 Rust 参考实现 `tessc` 构建为原生可执行文件 `tess`；`tess` 以完整管线检查自身拼接源码（零诊断），并能独立编译测试语料。
 
 ## 目录
@@ -59,7 +59,7 @@ compiler-tess/
 
 前置：Rust 参考实现已构建（`compiler/target/debug/tessc.exe`），本机有 clang 与 `compiler/src/runtime.c`；Windows 下还需 LLVM 自带的 `llvm-rc.exe`（可用 `TESS_LLVM_RC` 指定）用于嵌入图标与版本信息。
 
-`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.2.6.0`）。
+`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.2.7.0`）。
 
 ```bash
 # 仓库根目录
@@ -133,7 +133,7 @@ compiler-tess/verify.sh
 
 ## 限制
 
-- 语义检查为**核心子集**：不实现完整 trait bound 推导、跨语句借用活跃性分析、类型别名循环展开等 M1 边角；这些情形可能比参考实现少报或简化。
+- 语义检查为**核心子集**：trait bound 覆盖内联/`where` 合并与实参满足性校验，但不做 trait 继承/关联类型推导；借用检查跟踪存储借用的作用域活跃性（存入局部变量报 E5003，活跃期内冲突报 E5001），不做控制流敏感或结构深层逃逸分析；类型别名循环在使用点以 E3004 检测（不做声明期立即检测）。
 - `match` 穷尽性按 enum/Option/Result/Bool/default 判定；`int`/`String` 等非枚举匹配必须带 `default`（与参考实现一致）。
 - 单文件即单模块；E3002 跨模块私有访问尚无多文件模块解析支撑。
 - 代码生成**实现 String/数组 ARC 回收**（v0.2 P0-1）：`let` 绑定、按值传参/返回、字段读写插入 `tess_str_retain`（数组为 `tess_array_clone`）；作用域退出、重赋值、`return`/`break`/`continue` 插入 `tess_str_release` / `tess_array_release`；`for ... in` 快照与表达式语句临时数组调用 `tess_array_release_temp`。普通赋值先 retain/clone 新值再释放旧值，`s = s`、`a = a` 安全。嵌套在 struct/enum 字段中的数组仍不做递归释放（与参考实现一致的已知约束）；数组 16 字节对象外壳与参考实现一样不随局部作用域释放，但共享缓冲会按引用计数回收。

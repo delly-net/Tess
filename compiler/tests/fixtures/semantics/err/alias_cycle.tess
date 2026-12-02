@@ -1,0 +1,7 @@
+type A = B;
+type B = A;
+
+fn main() -> Unit {
+    let x: A = 1;
+    return;
+}

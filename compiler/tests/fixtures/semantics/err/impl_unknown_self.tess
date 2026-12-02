@@ -1,0 +1,13 @@
+struct S {
+    a: Int,
+}
+
+impl Missing {
+    fn run(self: &Self) -> Unit {
+        return;
+    }
+}
+
+fn main() -> Unit {
+    return;
+}

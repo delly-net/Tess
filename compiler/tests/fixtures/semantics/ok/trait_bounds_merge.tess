@@ -1,0 +1,33 @@
+trait Show {
+    fn show(self: &Self) -> String;
+}
+
+struct Foo {
+    a: Int,
+}
+
+impl Show for Foo {
+    fn show(self: &Self) -> String {
+        return "foo";
+    }
+}
+
+fn need_inline<T: Show>(value: T) -> Unit {
+    return;
+}
+
+fn need_where<T>(value: T) -> Unit where T: Show {
+    return;
+}
+
+fn need_both<T: Show>(value: T) -> Unit where T: Show {
+    return;
+}
+
+fn main() -> Unit {
+    let foo = Foo { a: 1 };
+    need_inline(foo);
+    need_where(foo);
+    need_both(foo);
+    return;
+}

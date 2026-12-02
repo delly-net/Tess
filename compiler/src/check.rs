@@ -160,6 +160,17 @@ struct Var {
     mutable: bool,
 }
 
+/// A borrow that outlives the call that created it because it was stored in a
+/// local binding. Borrows may not escape a call (§6.2 rule 2); such bindings
+/// already report E5003, but tracking them lets later borrows of the same place
+/// report a cross-statement E5001 conflict until the binding's scope ends.
+#[derive(Debug, Clone)]
+struct ActiveBorrow {
+    key: String,
+    mutable: bool,
+    depth: usize,
+}
+
 struct FnCtx {
     return_ty: Ty,
     self_ty: Option<Ty>,
@@ -167,6 +178,7 @@ struct FnCtx {
     bounds: HashMap<String, Vec<String>>,
     scopes: Vec<HashMap<String, Var>>,
     loop_depth: usize,
+    borrows: Vec<ActiveBorrow>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,6 +1197,7 @@ impl Checker {
                         bounds: HashMap::new(),
                         scopes: vec![HashMap::new()],
                         loop_depth: 0,
+                        borrows: vec![],
                     });
                     let value_ty = self.infer_expr(&item.value);
                     self.expect(&declared, &value_ty, item.value.span);
@@ -1256,6 +1269,7 @@ impl Checker {
                                 bounds: HashMap::new(),
                                 scopes: vec![HashMap::new()],
                                 loop_depth: 0,
+                                borrows: vec![],
                             });
                             let value_ty = self.infer_expr(default);
                             self.expect(&field_info.ty, &value_ty, default.span);
@@ -1298,6 +1312,7 @@ impl Checker {
             bounds: info.bounds.clone(),
             scopes: vec![scope],
             loop_depth: 0,
+            borrows: vec![],
         });
         self.check_block(body, true);
         self.ctx = None;
@@ -1345,6 +1360,8 @@ impl Checker {
     fn pop_scope(&mut self) {
         if let Some(ctx) = &mut self.ctx {
             ctx.scopes.pop();
+            let depth = ctx.scopes.len();
+            ctx.borrows.retain(|borrow| borrow.depth <= depth);
         }
     }
 
@@ -1437,7 +1454,27 @@ impl Checker {
                         self.expect(&annotation, &value_ty, let_stmt.value.span);
                         annotation
                     }
-                    None => value_ty,
+                    None => {
+                        let resolved = self.resolve(&value_ty);
+                        if ty_contains_ref_value(&resolved) {
+                            self.error(
+                                "E5003",
+                                "reference types are only allowed as function parameters",
+                                let_stmt.value.span,
+                            );
+                            let borrowed = match &let_stmt.value.kind {
+                                ExprKind::Unary {
+                                    op: UnaryOp::Ref { mutable },
+                                    operand,
+                                } => Some((operand.as_ref(), *mutable)),
+                                _ => None,
+                            };
+                            if let Some((operand, mutable)) = borrowed {
+                                self.record_active_borrow(operand, mutable);
+                            }
+                        }
+                        value_ty
+                    }
                 };
                 self.bind_var(
                     &let_stmt.name,
@@ -2801,6 +2838,7 @@ impl Checker {
                         operand.span,
                     );
                 }
+                self.check_borrow_conflict(operand, mutable, span);
                 Ty::Ref {
                     mutable,
                     inner: Box::new(ty),
@@ -3235,6 +3273,53 @@ impl Checker {
         }
     }
 
+    /// Report a conflict against a borrow that is still live because it was
+    /// stored in an (illegal) local binding. Messages match
+    /// [`Self::check_call_borrows`] so duplicate diagnostics at the same span
+    /// collapse in the final dedup pass.
+    fn check_borrow_conflict(&mut self, operand: &Expr, mutable: bool, span: Span) {
+        let Some(key) = place_key(operand) else {
+            return;
+        };
+        let conflict = self
+            .ctx
+            .as_ref()
+            .map(|ctx| {
+                ctx.borrows
+                    .iter()
+                    .any(|borrow| borrow.key == key && (borrow.mutable || mutable))
+            })
+            .unwrap_or(false);
+        if !conflict {
+            return;
+        }
+        if mutable {
+            self.error("E5001", format!("conflicting borrows of `{key}`"), span);
+        } else {
+            self.error(
+                "E5001",
+                format!("`{key}` is mutably borrowed elsewhere in this call"),
+                span,
+            );
+        }
+    }
+
+    /// Remember a borrow that was stored into a local binding so later
+    /// statements see it as live until the binding's scope ends.
+    fn record_active_borrow(&mut self, operand: &Expr, mutable: bool) {
+        let Some(key) = place_key(operand) else {
+            return;
+        };
+        if let Some(ctx) = &mut self.ctx {
+            let depth = ctx.scopes.len();
+            ctx.borrows.push(ActiveBorrow {
+                key,
+                mutable,
+                depth,
+            });
+        }
+    }
+
     fn check_call_borrows(&mut self, args: &[Expr]) {
         let mut mutable: HashMap<String, Span> = HashMap::new();
         let mut immutable: HashSet<String> = HashSet::new();
@@ -3491,6 +3576,18 @@ fn subst_self(ty: &Ty, self_ty: &Ty) -> Ty {
     let mut map = HashMap::new();
     map.insert("Self".to_string(), self_ty.clone());
     subst_named(ty, &map)
+}
+
+/// True when `ty` stores a reference value. Function types are excluded: a
+/// `fn(&T)` signature mentions a borrow but does not store one.
+fn ty_contains_ref_value(ty: &Ty) -> bool {
+    match ty {
+        Ty::Ref { .. } => true,
+        Ty::Array(inner) | Ty::ArrayN(inner, _) | Ty::Option(inner) => ty_contains_ref_value(inner),
+        Ty::Result(ok, err) => ty_contains_ref_value(ok) || ty_contains_ref_value(err),
+        Ty::Struct(_, args) | Ty::Enum(_, args) => args.iter().any(ty_contains_ref_value),
+        _ => false,
+    }
 }
 
 fn place_key(expr: &Expr) -> Option<String> {
