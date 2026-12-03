@@ -88,6 +88,21 @@ if [[ -n "$clang" && -f "$work/tess/math/math.dll" ]]; then
         "$root/compiler/tests/cdylib_consumer_struct.c" "$work/point-tess/point/point.lib"
     ( cd "$work/point-tess/point" && ./consumer.exe )
     echo "cdylib consumer: bootstrap library round-trip ok"
+
+    # Python ctypes consumer against the bootstrap-built library.
+    "$python" "$root/compiler/tests/cdylib_consumer.py" "$work/tess/math/math.dll"
+
+    # R1102: a loaded plugin that lacks the requested symbol must report 1102.
+    math_hash="$(sed -n 's/.*"hash": *"\([^"]*\)".*/\1/p' "$work/tess/math/math.tessabi.json" | head -n1)"
+    if [[ -z "$math_hash" ]]; then
+        echo "cannot read math contract hash" >&2
+        exit 1
+    fi
+    "$clang" -I "$root/compiler/src" -o "$work/tess/math/plugin_symbol_probe.exe" \
+        "$root/compiler/tests/plugin_symbol_probe.c"
+    "$work/tess/math/plugin_symbol_probe.exe" "$work/tess/math/math.dll" "$math_hash" \
+        | grep -qx 'R1102'
+    echo "cdylib python/R1102: bootstrap library checks ok"
 fi
 
 # M12A/M12B (v0.3 L2 plugins): both compilers must build and run the same

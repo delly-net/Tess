@@ -31,7 +31,7 @@ compiler-tess/
 ├── README.md
 ├── build.sh                 # 由模块图根 src/90_main.tess 构建（不再文本拼接）
 ├── build.ps1                # Windows PowerShell 构建：默认嵌入图标 + VERSIONINFO；-NoResources 跳过
-├── verify.sh                # 构建 + M5–M11 一致性 + v0.4 M13–M17 双端一致性
+├── verify.sh                # 构建 + M5–M17 双端一致性 + v0.3 ABI/插件与 v0.4 模块图校验
 ├── verify.ps1               # Windows PowerShell 版 verify.sh
 ├── verify_v04.py            # v0.4 引导端与参考实现的诊断/运行/标准库对照
 ├── gen_runtime_src.py       # 由 compiler/src/runtime.c 生成内嵌 runtime 片段
@@ -160,7 +160,7 @@ compiler-tess/build/tess.exe abi diff old.json new.json
 ```
 
 - `build --lib` 以 `lib_mode` 生成隐藏可见性的内部符号、不生成 `main`，并链接生成的 C 包装（`exports.c`）、`abi_info.c` 与内嵌 `runtime.c`（`-DTESS_CDYLIB`）。
-- 同一 `math` 夹具生成的头文件与清单与 Rust 参考端**逐字节一致**；`verify.sh` 对 E9001–E9006 比较两端错误码集合并运行 C 消费夹具。
+- 同一 `math` 夹具生成的头文件与清单与 Rust 参考端**逐字节一致**；`verify.sh` 对 E9001–E9006 比较两端错误码集合并运行 C 与 Python `ctypes` 消费夹具，另用运行时探针校验 `R1102`（导出符号缺失）映射。
 - M12A/M12B 的 L2 插件已镜像：`87_plugin.tess` 生成 `plugin::<别名>` 合成模块与 C 桥接，`46_modules.tess` 注入模块键 `plugin_<别名>_api` / `plugin_<别名>`，`70_sema.tess` 跳过 extern 函数体并注册 `std::dynlib`，`80_codegen.tess` 声明桥接符号并生成 dynlib 原语。
 
 ```bash

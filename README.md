@@ -278,7 +278,7 @@ The compiler rebuilds the `plugin::<alias>` call surface from `.tessabi.json`, s
 | **M7** | Bootstrap LLVM IR backend and native executables. | ✅ |
 | **M8** | Bootstrap toolchain: `test`, `fmt`, `doc`, `dap`, debug info, JSON errors. | ✅ |
 | **v0.2** | Runtime correctness, behavior alignment, and semantics/UX improvements ([plan](design/plan/v0.2升级计划.md)). | ✅ |
-| **v0.3** | Dynamic libraries and type-safe dynamic modules: stable C ABI, `tess.toml` export manifest, generated headers/ABI contracts, and L2 plugins with dynamic/static build modes. M10–M12B are implemented in both `tessc` and `compiler-tess` ([plan](design/plan/v0.3升级计划.md)). | 🚧 |
+| **v0.3** | Dynamic libraries and type-safe dynamic modules: stable C ABI, `tess.toml` export manifest, generated headers/ABI contracts, and L2 plugins with dynamic/static build modes. M10–M12B are implemented in both `tessc` and `compiler-tess` ([plan](design/plan/v0.3升级计划.md)). | ✅ |
 | **v0.4** | File imports: explicit relative-path module imports, `pub` visibility, static module graph, cross-module type identity, and configurable standard library roots. M13–M17 are implemented in both the Rust reference compiler (`tessc`) and the bootstrap compiler ([plan](design/plan/v0.4升级计划.md)). | ✅ |
 
 Status: ✅ shipped · 🚧 in progress · 📋 planned.

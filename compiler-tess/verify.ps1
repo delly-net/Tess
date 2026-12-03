@@ -169,6 +169,24 @@ try {
         }
         Write-Host 'cdylib consumer: bootstrap library round-trip ok'
 
+        # Python ctypes consumer against the bootstrap-built library.
+        & $python (Join-Path $root 'compiler/tests/cdylib_consumer.py') $mathDll
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        # R1102: a loaded plugin that lacks the requested symbol reports 1102.
+        $contract = Get-Content -LiteralPath (Join-Path $work 'tess/math/math.tessabi.json') -Raw
+        $mathHash = $null
+        if ($contract -match '"hash"\s*:\s*"([^"]+)"') { $mathHash = $Matches[1] }
+        if (-not $mathHash) { Stop-With 1 'cannot read math contract hash' }
+        & $clang -I (Join-Path $root 'compiler/src') -o (Join-Path $work 'tess/math/plugin_symbol_probe.exe') `
+            (Join-Path $root 'compiler/tests/plugin_symbol_probe.c')
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $probeOutput = & (Join-Path $work 'tess/math/plugin_symbol_probe.exe') $mathDll $mathHash
+        if ($LASTEXITCODE -ne 0 -or ($probeOutput | Out-String).Trim() -ne 'R1102') {
+            Stop-With 1 ("R1102 probe failed: {0}" -f $probeOutput)
+        }
+        Write-Host 'cdylib python/R1102: bootstrap library checks ok'
+
         # M12A/M12B (v0.3 L2 plugins): dynamic/static parity, R1101 and
         # E9007/E9008 (skipped without clang).
         $pluginDir = Join-Path $work 'plugins'
@@ -205,16 +223,14 @@ try {
             }
             if ($staticBoot -ne $dynBoot) { Stop-With 1 "static plugin output mismatch`ndynamic: $dynBoot`nstatic: $staticBoot" }
 
-            Set-Content -LiteralPath (Join-Path $pluginDir 'host/src/missing.tess') -Encoding UTF8 -Value @(
+            Set-Content -LiteralPath (Join-Path $pluginDir 'host/src/missing.tess') -Encoding ASCII -Value @(
                 'import plugin::math;',
                 '',
                 'fn main() -> Result<Unit, Error> {',
                 '    let result = math::add(1, 2);',
                 '    match (result) {',
-                '        case ok(_) => { print("no error
-"); }',
-                '        case err(error) => { print(format("code={}
-", error.code)); }',
+                '        case ok(_) => { print("no error\n"); }',
+                '        case err(error) => { print(format("code={}\n", error.code)); }',
                 '    }',
                 '    return ok(());',
                 '}')
@@ -234,16 +250,16 @@ try {
             $errDir = Join-Path $work 'plugin-err'
             New-Item -ItemType Directory -Path $errDir -Force | Out-Null
             Copy-Item -LiteralPath (Join-Path $pluginDir 'math.tessabi.json') -Destination $errDir
-            Set-Content -LiteralPath (Join-Path $errDir 'host.tess') -Encoding UTF8 -Value @(
+            Set-Content -LiteralPath (Join-Path $errDir 'host.tess') -Encoding ASCII -Value @(
                 'import plugin::math;',
                 '',
                 'fn main() -> Result<Unit, Error> {',
                 '    return ok(());',
                 '}')
-            Set-Content -LiteralPath (Join-Path $errDir 'dynamic.toml') -Encoding UTF8 -Value @(
+            Set-Content -LiteralPath (Join-Path $errDir 'dynamic.toml') -Encoding ASCII -Value @(
                 '[plugins.math]',
                 'abi = "math.tessabi.json"')
-            Set-Content -LiteralPath (Join-Path $errDir 'static.toml') -Encoding UTF8 -Value @(
+            Set-Content -LiteralPath (Join-Path $errDir 'static.toml') -Encoding ASCII -Value @(
                 '[build]',
                 'plugin-mode = "static"',
                 '',
@@ -268,5 +284,16 @@ try {
     }
 }
 finally {
-    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    # Best-effort cleanup: a still-locked probe executable must not turn a
+    # fully successful verification run into a non-zero exit.
+    $cleanupPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'SilentlyContinue'
+    try {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    catch {
+    }
+    $ErrorActionPreference = $cleanupPreference
 }
+
+exit 0

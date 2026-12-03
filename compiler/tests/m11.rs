@@ -232,6 +232,47 @@ fn struct_and_slice_consumer() {
     let _ = fs::remove_dir_all(&built.dist);
 }
 
+#[test]
+fn python_ctypes_consumer_round_trip() {
+    let Some(_clang) = codegen::find_clang() else {
+        eprintln!("skipping: clang not available");
+        return;
+    };
+    let Some(python) = find_python() else {
+        eprintln!("skipping: python not available");
+        return;
+    };
+    let dir = temp_dir("python");
+    let built = build_lib("math", &dir);
+    let consumer = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("cdylib_consumer.py");
+    let run = Command::new(&python)
+        .arg(&consumer)
+        .arg(&built.lib)
+        .output()
+        .expect("run python consumer");
+    assert!(
+        run.status.success(),
+        "python consumer failed with {:?}:\n{}{}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let _ = fs::remove_dir_all(&built.dist);
+}
+
+fn find_python() -> Option<String> {
+    for name in ["python", "python3"] {
+        if let Ok(output) = Command::new(name).arg("--version").output() {
+            if output.status.success() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn find_llvm_tool(name: &str) -> Option<PathBuf> {
     for var in ["TESS_LLVM_PREFIX", "LLVM_SYS_231_PREFIX"] {
         if let Some(prefix) = std::env::var_os(var) {

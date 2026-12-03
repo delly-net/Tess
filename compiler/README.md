@@ -222,7 +222,7 @@ cargo test
 - M5 用例覆盖 COW 值语义/重赋值/迭代安全/字符串缓冲回收，以及 `compiler-tess` 的构建、全语料诊断一致性、JSONL 形状与自举自检。
 - CLI 集成测试校验退出码、JSON Lines 输出与 `--syntax-only`。
 - `m13.rs`–`m15.rs` 覆盖文件导入解析、路径/环/别名诊断、跨模块类型与运行输出、符号改写与 IR 确定性；`m17.rs` 覆盖标准库根解析、歧义、内置优先、CLI 覆盖环境变量与逻辑路径。
-- `m10.rs` 校验头文件/清单黄金文件、确定性、`abi verify/diff` 与 E9001–E9006 负例；`m11.rs` 在检测到 `clang` 时构建 cdylib、编译并运行 C 消费夹具（含 panic 边界与 10⁴ 次字符串往返），并用 `llvm-readobj` 检查导出符号集合。
+- `m10.rs` 校验头文件/清单黄金文件、确定性、`abi verify/diff` 与 E9001–E9006 负例；`m11.rs` 在检测到 `clang` 时构建 cdylib、编译并运行 C 消费夹具（panic 边界 + 10⁵ 次字符串/切片往返 + RSS 增长断言），在检测到 `python` 时运行 `ctypes` 消费者夹具，并用 `llvm-readobj` 检查导出符号集合。`m12a.rs` 用白盒运行时探针覆盖 `R1102` 缺失符号映射。
 
 ## v0.3 M10–M11：动态库（C ABI）
 

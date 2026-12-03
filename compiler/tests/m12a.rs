@@ -163,6 +163,78 @@ fn abi_version_mismatch_reports_r1103() {
     assert_eq!(text(&run), "code=1103\n");
 }
 
+fn contract_hash(text: &str) -> String {
+    let key = "\"hash\"";
+    let after_key = &text[text.find(key).expect("hash key") + key.len()..];
+    let after_colon = &after_key[after_key.find(':').expect("hash colon") + 1..];
+    let after_quote = &after_colon[after_colon.find('"').expect("hash quote") + 1..];
+    let end = after_quote.find('"').expect("hash end");
+    after_quote[..end].to_string()
+}
+
+#[test]
+fn missing_symbol_reports_r1102() {
+    if no_clang() {
+        return;
+    }
+    let dir = temp_project("r1102");
+    let build = tessc(
+        &dir,
+        &["build", "--manifest", "tess.toml", "host/src/main.tess"],
+    );
+    assert!(
+        build.status.success(),
+        "plugin build failed: {}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let (target, ext) = if cfg!(windows) {
+        ("x86_64-pc-windows-msvc", "dll")
+    } else if cfg!(target_os = "macos") {
+        ("aarch64-apple-darwin", "dylib")
+    } else {
+        ("x86_64-unknown-linux-gnu", "so")
+    };
+    let library = dir
+        .join("dist")
+        .join("math")
+        .join(target)
+        .join(format!("math.{ext}"));
+    assert!(library.is_file(), "missing plugin library: {library:?}");
+    let contract = fs::read_to_string(dir.join("math.tessabi.json")).expect("contract");
+    let hash = contract_hash(&contract);
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let probe = manifest_dir.join("tests").join("plugin_symbol_probe.c");
+    let probe_exe = dir.join(format!("probe{}", std::env::consts::EXE_SUFFIX));
+    let compile = Command::new(tessc::codegen::find_clang().expect("clang"))
+        .arg("-I")
+        .arg(manifest_dir.join("src"))
+        .arg("-o")
+        .arg(&probe_exe)
+        .arg(&probe)
+        .output()
+        .expect("compile probe");
+    assert!(
+        compile.status.success(),
+        "probe compile failed:\n{}{}",
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = Command::new(&probe_exe)
+        .arg(&library)
+        .arg(&hash)
+        .output()
+        .expect("run probe");
+    assert_eq!(
+        text(&run).trim(),
+        "R1102",
+        "probe failed: {}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
 #[test]
 fn plugin_panic_reports_r1104() {
     if no_clang() {

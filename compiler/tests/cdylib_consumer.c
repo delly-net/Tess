@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "math.h"
+#include "consumer_rss.h"
 
 int main(void) {
     int64_t result = 0;
@@ -37,8 +38,18 @@ int main(void) {
         return 16;
     }
 
-    /* 10^4 string round-trips: completes without crash or double free. */
-    for (int i = 0; i < 10000; i++) {
+    /* 10^5 string round-trips: completes without crash, double free or
+       linear memory growth. Warm up before taking the baseline so allocator
+       caches do not look like a leak. */
+    for (int i = 0; i < 2000; i++) {
+        TessString *warm_text = 0;
+        if (tess_math_greet(name, &warm_text) != 0) {
+            return 19;
+        }
+        tess_abi_string_release(warm_text);
+    }
+    int64_t baseline_rss = tess_consumer_rss_kb();
+    for (int i = 0; i < 100000; i++) {
         TessString *loop_text = 0;
         if (tess_math_greet(name, &loop_text) != 0) {
             return 17;
@@ -48,6 +59,10 @@ int main(void) {
             return 18;
         }
         tess_abi_string_release(loop_text);
+    }
+    int64_t final_rss = tess_consumer_rss_kb();
+    if (baseline_rss > 0 && final_rss > baseline_rss + 32 * 1024) {
+        return 20;
     }
 
     return 0;
