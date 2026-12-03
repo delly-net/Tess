@@ -46,6 +46,12 @@ pub struct CgConstDecl {
     pub var value: ast::Expr,
 }
 
+/// One compiler-generated extern: canonical Tess name -> C bridge symbol.
+pub struct CgExtern {
+    pub var name: String,
+    pub var symbol: String,
+}
+
 /// Toolchain-level code generation options (M4/M7 parity).
 pub struct CgOptions {
     pub var debug: Bool,
@@ -53,6 +59,10 @@ pub struct CgOptions {
     pub var source_file: String,
     pub var test_mode: Bool,
     pub var lib_mode: Bool,
+    /// M12: plugin bridge externs (declared, not compiled).
+    pub var externs: [CgExtern],
+    /// M12: generated C bridge linked into the host.
+    pub var bridge: String,
 }
 
 pub fn cg_options_default() -> CgOptions {
@@ -62,6 +72,8 @@ pub fn cg_options_default() -> CgOptions {
         source_file: "",
         test_mode: false,
         lib_mode: false,
+        externs: [],
+        bridge: "",
     };
 }
 
@@ -98,6 +110,7 @@ pub struct Cg {
     pub var debug: Bool,
     pub var json_errors: Bool,
     pub var source_file: String,
+    pub var externs: [CgExtern],
     pub var frame_active: Bool,
     pub var frame_name: String,
     pub var frame_line: Int,
@@ -718,6 +731,7 @@ pub fn cg_new(program: ast::Program, sema: sema::SemaOutput, options: CgOptions)
         failed: false,
         test_mode: options.test_mode,
         lib_mode: options.lib_mode,
+        externs: options.externs,
         debug: options.debug,
         json_errors: options.json_errors,
         source_file: options.source_file,
@@ -1929,6 +1943,13 @@ pub fn cg_runtime_decls(self: &Self) -> String {
     out = out + "declare i64 @tess_io_std_handle(i32)\n";
     out = out + "declare i32 @tess_io_write(i64, ptr)\n";
     out = out + "declare i32 @tess_io_flush(i64)\n";
+    // M12: `std::dynlib` inspection primitives.
+    out = out + "declare ptr @tess_dynlib_open(ptr, i64)\n";
+    out = out + "declare i64 @tess_dynlib_abi_version(ptr)\n";
+    out = out + "declare ptr @tess_dynlib_info(ptr, ptr)\n";
+    out = out + "declare i32 @tess_dynlib_has_symbol(ptr, ptr, i64)\n";
+    out = out + "declare ptr @tess_dynlib_last_error(ptr, ptr)\n";
+    out = out + "declare void @tess_dynlib_close(ptr)\n";
     out = out + "declare ptr @tess_process_run(ptr, i64, ptr)\n";
     out = out + "declare i64 @tess_proc_spawn(ptr, i64, ptr)\n";
     out = out + "declare ptr @tess_proc_read_chunk(i64, i64, ptr)\n";
@@ -2034,7 +2055,44 @@ pub fn cg_method_key(self: &Self, self_name: String, decl: ast::FnDecl, map: [se
         + self.cg_generic_key_suffix(generics, map);
 }
 
+pub fn cg_extern_symbol(self: &Self, name: String) -> String {
+    var i = 0;
+    while (i < self.externs.len()) {
+        if (self.externs[i].name == name) {
+            return self.externs[i].symbol;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
 pub fn cg_ensure_function(self: &var Self, decl: ast::FnDecl, map: [sema::SubstEntry]) -> String {
+    let ext = self.cg_extern_symbol(decl.name.name);
+    if (ext != "") {
+        if (sema::contains_str(self.emitted, ext)) {
+            return ext;
+        }
+        match (self.cg_find_fn_info(decl.name.name)) {
+            case some(info) => {
+                self.emitted.push(ext);
+                var params = "";
+                var i = 0;
+                while (i < info.params.len()) {
+                    if (i > 0) {
+                        params = params + ", ";
+                    }
+                    let ty = sema::subst_named(info.params[i].ty, map);
+                    params = params + cg_llvm_ty(ty);
+                    i = i + 1;
+                }
+                let ret = sema::subst_named(info.ret, map);
+                self.defines = self.defines + "declare " + cg_ret_ty(ret) + " @" + ext
+                    + "(" + params + ")\n";
+            }
+            case none => {}
+        }
+        return ext;
+    }
     let key = self.cg_function_key(decl, map);
     if (sema::contains_str(self.emitted, key)) {
         return key;
@@ -3700,6 +3758,41 @@ pub fn cg_unary(self: &var Self, op: String, operand: ast::Expr, span: ast::Span
     if (op == "+") {
         return self.cg_expr(operand);
     }
+    if (op == "&" || op == "&var") {
+        let mutable = op == "&var";
+        let value = self.cg_expr(operand);
+        var scalar = false;
+        match (value.ty) {
+            case TInt(_) => { scalar = true; }
+            default => {}
+        }
+        match (value.ty) {
+            case TBool => { scalar = true; }
+            default => {}
+        }
+        match (value.ty) {
+            case TChar => { scalar = true; }
+            default => {}
+        }
+        match (value.ty) {
+            case TFloat(_) => { scalar = true; }
+            default => {}
+        }
+        if (scalar) {
+            match (operand.kind) {
+                case EPath(path) => {
+                    if (path.segments.len() == 1) {
+                        let index = self.cg_lookup(path.segments[0].name);
+                        if (index >= 0) {
+                            return cg_val(ty::Ty::TRef(mutable, value.ty), self.locals[index].ptr);
+                        }
+                    }
+                }
+                default => {}
+            }
+        }
+        return cg_val(ty::Ty::TRef(mutable, value.ty), value.repr);
+    }
     if (op == "!") {
         let value = self.cg_expr(operand);
         let tmp = self.cg_reg("not");
@@ -5140,9 +5233,13 @@ pub fn cg_construct_error(self: &var Self, code: Int, message: CgVal) -> CgVal {
 }
 
 pub fn cg_construct_last_error(self: &var Self) -> CgVal {
+    return self.cg_construct_last_error_code(0);
+}
+
+pub fn cg_construct_last_error_code(self: &var Self, code: Int) -> CgVal {
     let message = self.cg_reg("last.error");
     self.cg_emit(message + " = call ptr @tess_last_error()");
-    return self.cg_construct_error(0, cg_val(ty::Ty::TString, message));
+    return self.cg_construct_error(code, cg_val(ty::Ty::TString, message));
 }
 
 pub fn cg_construct_output(self: &var Self, code: String, out: String, err_text: String) -> CgVal {
@@ -5167,7 +5264,133 @@ pub fn cg_construct_output(self: &var Self, code: String, out: String, err_text:
     return cg_val(ty, object);
 }
 
+pub fn cg_finish_result_value(
+    self: &var Self,
+    result_ty: ty::Ty,
+    bad: String,
+    code: Int,
+    prefix: String,
+    ok_ty: ty::Ty,
+    ok_repr: String,
+) -> CgVal {
+    let slot = self.cg_alloca(result_ty, prefix + ".slot");
+    let ok_label = self.cg_new_label(prefix + ".ok");
+    let err_label = self.cg_new_label(prefix + ".err");
+    let end_label = self.cg_new_label(prefix + ".end");
+    self.cg_cbr(bad, err_label, ok_label);
+
+    self.cg_emit_label(ok_label);
+    var ok_value = cg_val(ok_ty, ok_repr);
+    if (cg_ty_eq(ok_ty, ty::Ty::TUnit)) {
+        ok_value = cg_unit();
+    }
+    let wrapped = self.cg_construct_variant(result_ty, 0, [ok_value]);
+    self.cg_emit("store ptr " + wrapped.repr + ", ptr " + slot);
+    self.cg_br(end_label);
+
+    self.cg_emit_label(err_label);
+    let error = self.cg_construct_last_error_code(code);
+    let err_value = self.cg_construct_variant(result_ty, 1, [error]);
+    self.cg_emit("store ptr " + err_value.repr + ", ptr " + slot);
+    self.cg_br(end_label);
+
+    self.cg_emit_label(end_label);
+    let result = self.cg_reg(prefix + ".out");
+    self.cg_emit(result + " = load ptr, ptr " + slot);
+    return cg_val(result_ty, result);
+}
+
 pub fn cg_std_call(self: &var Self, full: String, args: [ast::Expr], span: ast::Span) -> CgVal {
+    if (full == "std::dynlib::open") {
+        let result_ty = self.cg_ty_of_span(span);
+        let path = self.cg_coerce(self.cg_expr(args[0]), ty::Ty::TString, args[0].span);
+        let data = self.cg_string_data(path);
+        let len = self.cg_string_len_value(path);
+        let module = self.cg_reg("dynlib.module");
+        self.cg_emit(module + " = call ptr @tess_dynlib_open(ptr " + data + ", i64 " + len + ")");
+        self.cg_release_temp(path);
+        let bad = self.cg_reg("dynlib.open.null");
+        self.cg_emit(bad + " = icmp eq ptr " + module + ", null");
+        return self.cg_finish_result_value(result_ty, bad, 1101, "dynlib.open",
+            ty::Ty::TStruct("Module", []), module);
+    }
+    if (full == "std::dynlib::close") {
+        let module = self.cg_expr(args[0]);
+        self.cg_emit("call void @tess_dynlib_close(ptr " + module.repr + ")");
+        return cg_unit();
+    }
+    if (full == "std::dynlib::abi_version") {
+        let result_ty = self.cg_ty_of_span(span);
+        let module = self.cg_expr(args[0]);
+        let value = self.cg_reg("dynlib.version");
+        self.cg_emit(value + " = call i64 @tess_dynlib_abi_version(ptr " + module.repr + ")");
+        let bad = self.cg_reg("dynlib.version.bad");
+        self.cg_emit(bad + " = icmp slt i64 " + value + ", 0");
+        return self.cg_finish_result_value(result_ty, bad, 1103, "dynlib.version",
+            ty::Ty::TInt("Int64"), value);
+    }
+    if (full == "std::dynlib::info") {
+        let result_ty = self.cg_ty_of_span(span);
+        let module = self.cg_expr(args[0]);
+        let out_len = self.cg_alloca(ty::Ty::TInt("Int64"), "dynlib.info_len");
+        let pointer = self.cg_reg("dynlib.info");
+        self.cg_emit(pointer + " = call ptr @tess_dynlib_info(ptr " + module.repr
+            + ", ptr " + out_len + ")");
+        let bad = self.cg_reg("dynlib.info.null");
+        self.cg_emit(bad + " = icmp eq ptr " + pointer + ", null");
+        let slot = self.cg_alloca(result_ty, "dynlib.info.slot");
+        let ok_label = self.cg_new_label("dynlib.info.ok");
+        let err_label = self.cg_new_label("dynlib.info.err");
+        let end_label = self.cg_new_label("dynlib.info.end");
+        self.cg_cbr(bad, err_label, ok_label);
+        self.cg_emit_label(ok_label);
+        let length = self.cg_reg("dynlib.info.len");
+        self.cg_emit(length + " = load i64, ptr " + out_len);
+        let text = self.cg_reg("dynlib.info.text");
+        self.cg_emit(text + " = call ptr @tess_str_new(ptr " + pointer + ", i64 " + length + ")");
+        self.cg_emit("call void @tess_free(ptr " + pointer + ")");
+        let ok_value = self.cg_construct_variant(result_ty, 0, [cg_val(ty::Ty::TString, text)]);
+        self.cg_emit("store ptr " + ok_value.repr + ", ptr " + slot);
+        self.cg_br(end_label);
+        self.cg_emit_label(err_label);
+        let error = self.cg_construct_last_error_code(1103);
+        let err_value = self.cg_construct_variant(result_ty, 1, [error]);
+        self.cg_emit("store ptr " + err_value.repr + ", ptr " + slot);
+        self.cg_br(end_label);
+        self.cg_emit_label(end_label);
+        let result = self.cg_reg("dynlib.info.out");
+        self.cg_emit(result + " = load ptr, ptr " + slot);
+        return cg_val(result_ty, result);
+    }
+    if (full == "std::dynlib::has_symbol") {
+        let result_ty = self.cg_ty_of_span(span);
+        let module = self.cg_expr(args[0]);
+        let name = self.cg_coerce(self.cg_expr(args[1]), ty::Ty::TString, args[1].span);
+        let data = self.cg_string_data(name);
+        let len = self.cg_string_len_value(name);
+        let value = self.cg_reg("dynlib.symbol");
+        self.cg_emit(value + " = call i32 @tess_dynlib_has_symbol(ptr " + module.repr
+            + ", ptr " + data + ", i64 " + len + ")");
+        self.cg_release_temp(name);
+        let bad = self.cg_reg("dynlib.symbol.bad");
+        self.cg_emit(bad + " = icmp slt i32 " + value + ", 0");
+        let found = self.cg_bool_of_i32(value);
+        return self.cg_finish_result_value(result_ty, bad, 1103, "dynlib.symbol",
+            ty::Ty::TBool, found);
+    }
+    if (full == "std::dynlib::last_error") {
+        let module = self.cg_expr(args[0]);
+        let out_len = self.cg_alloca(ty::Ty::TInt("Int64"), "dynlib.err_len");
+        let pointer = self.cg_reg("dynlib.err");
+        self.cg_emit(pointer + " = call ptr @tess_dynlib_last_error(ptr " + module.repr
+            + ", ptr " + out_len + ")");
+        let length = self.cg_reg("dynlib.err.len");
+        self.cg_emit(length + " = load i64, ptr " + out_len);
+        let text = self.cg_reg("dynlib.err.text");
+        self.cg_emit(text + " = call ptr @tess_str_new(ptr " + pointer + ", i64 " + length + ")");
+        self.cg_emit("call void @tess_free(ptr " + pointer + ")");
+        return cg_owned_val(ty::Ty::TString, text);
+    }
     if (full == "std::cli::args") {
         let tmp = self.cg_reg("cli.args");
         self.cg_emit(tmp + " = call ptr @tess_cli_args()");

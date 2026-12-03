@@ -885,7 +885,7 @@ test "option unwrap" {
 
 - v0.4 标准库文件模块：`import std::<name>;` 在 `<name>` 非内置模块时从显式标准库根加载 `<根>/<name>.tess`。根只来自 `--stdlib-dir <dir>`（可重复、绝对路径，出现即替代 `TESS_STDLIB`）或 `TESS_STDLIB`（`;` 分隔）；0 个命中报 `E3005`，多个根命中报 `E3009`；内置模块（`cli/fs/io/process/path/string/vec/map`）永远优先。标准库模块的显示路径固定为 `std/<name>.tess`。
 - 标准库 API 全部使用显式类型、`Result`/`Option` 错误模型，无隐式转换。
-- L2 插件的类型安全调用由编译器生成的 `plugin::<别名>` 合成模块完成；`std::dynlib` 只用于检查/诊断，且当前仅在 `tessc` 实现。
+- L2 插件的类型安全调用由编译器生成的 `plugin::<别名>` 合成模块完成；`std::dynlib` 只用于检查/诊断，双端编译器均已实现。
 - 所有字符串处理以 UTF-8 字节语义为基础；`len()` 返回字节数，字符数用 `chars().len()`。
 - 标准库实现可部分用 Tess 自举（见 §11），初期用 Rust 实现。
 

@@ -1,0 +1,380 @@
+/// M12A/M12B for the bootstrap compiler: synthetic `plugin::<alias>` surfaces
+/// and the C bridge linked into the host executable. Dynamic bridges load the
+/// plugin and marshal status/ownership; static bridges call the bundled
+/// internal symbol behind a panic guard.
+///
+/// The bridge uses the bootstrap compiler's internal ABI, where `&String` is a
+/// direct `TessString *`.
+
+import "00_prelude.tess" as prelude;
+import "10_token.tess" as tok;
+import "15_ast.tess" as ast;
+import "50_json.tess" as jsonout;
+import "70_sema.tess" as sema;
+import "87_abi.tess" as abi;
+import std::string;
+
+pub fn plugin_target() -> String {
+    return "x86_64-pc-windows-msvc";
+}
+
+pub fn plugin_ext() -> String {
+    return "dll";
+}
+
+pub fn plugin_api_key(alias: String) -> String {
+    return "plugin_" + alias + "_api";
+}
+
+pub fn plugin_source_key(alias: String) -> String {
+    return "plugin_" + alias;
+}
+
+pub fn plugin_bridge_symbol(alias: String, name: String) -> String {
+    return "tess_plugin_" + alias + "_" + name;
+}
+
+pub fn plugin_sanitize(text: String) -> String {
+    let chars = text.chars();
+    var out = "";
+    var i = 0;
+    while (i < chars.len()) {
+        let c = chars[i];
+        if (c == "_" || (c >= "a" && c <= "z") || (c >= "A" && c <= "Z")
+            || (c >= "0" && c <= "9")) {
+            out = out + c;
+        } else {
+            out = out + "_";
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn plugin_expand_path(path: String) -> String {
+    var text = path;
+    var out = "";
+    var keep = true;
+    while (keep) {
+        let t = string::byte_find(text, "{target}");
+        let e = string::byte_find(text, "{ext}");
+        if (t < 0 && e < 0) {
+            out = out + text;
+            keep = false;
+        } else if (t >= 0 && (e < 0 || t < e)) {
+            out = out + string::byte_slice(text, 0, t) + plugin_target();
+            text = string::byte_slice(text, t + 8, text.len());
+        } else {
+            out = out + string::byte_slice(text, 0, e) + plugin_ext();
+            text = string::byte_slice(text, e + 5, text.len());
+        }
+    }
+    return out;
+}
+
+pub fn plugin_c_string(text: String) -> String {
+    let chars = text.chars();
+    var out = "\"";
+    var i = 0;
+    while (i < chars.len()) {
+        let c = chars[i];
+        if (c == "\"") {
+            out = out + "\\\"";
+        } else if (c == "\\") {
+            out = out + "\\\\";
+        } else if (c == "\n") {
+            out = out + "\\n";
+        } else {
+            out = out + c;
+        }
+        i = i + 1;
+    }
+    return out + "\"";
+}
+
+pub fn plugin_join(items: [String]) -> String {
+    var out = "";
+    var i = 0;
+    while (i < items.len()) {
+        if (i > 0) {
+            out = out + ", ";
+        }
+        out = out + items[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Signature text for a contract export, used to compare source and contract.
+pub fn plugin_contract_signature(export: abi::AbiContractExport) -> String {
+    var params: [String] = [];
+    var i = 0;
+    while (i < export.params.len()) {
+        params.push(abi::abi_ty_text(export.params[i].ty));
+        i = i + 1;
+    }
+    return "(" + plugin_join(params) + ") -> " + abi::abi_ty_text(export.ret);
+}
+
+/// Signature text for a source export built by `abi_build_exports`.
+pub fn plugin_source_signature(export: abi::AbiExport) -> String {
+    var params: [String] = [];
+    var i = 0;
+    while (i < export.params.len()) {
+        params.push(export.params[i].tess_type);
+        i = i + 1;
+    }
+    return "(" + plugin_join(params) + ") -> " + abi::abi_ty_text(export.ret);
+}
+
+/// Payload type carried by `Result<T, Error>` (or the direct return type).
+pub fn plugin_ok_type(ty: abi::AbiTy) -> abi::AbiTy {
+    if (ty.kind == "result") {
+        return abi::abi_ty(ty.inner_kind, ty.inner_name, false, "", "");
+    }
+    return ty;
+}
+
+/// Synthetic Tess module: every export becomes a typed wrapper returning
+/// `Result<T, Error>` plus an empty-bodied extern declaration.
+pub fn plugin_surface(contract: abi::AbiContract, alias: String) -> String {
+    var out = "// Generated plugin surface for `" + alias + "`; do not edit.\n";
+    var i = 0;
+    while (i < contract.exports.len()) {
+        let export = contract.exports[i];
+        var params: [String] = [];
+        var args: [String] = [];
+        var p = 0;
+        while (p < export.params.len()) {
+            params.push(export.params[p].name + ": " + abi::abi_ty_text(export.params[p].ty));
+            args.push(export.params[p].name);
+            p = p + 1;
+        }
+        let ok_ty = plugin_ok_type(export.ret);
+        let ret_text = "Result<" + abi::abi_ty_text(ok_ty) + ", Error>";
+        out = out + "pub fn " + export.tess_name + "(" + plugin_join(params) + ") -> "
+            + ret_text + " {\n    return __tess_ffi_" + export.tess_name + "("
+            + plugin_join(args) + ");\n}\n";
+        out = out + "fn __tess_ffi_" + export.tess_name + "(" + plugin_join(params)
+            + ") -> " + ret_text + " {\n}\n";
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Self-hosted internal C type for an export signature. `&String` is a
+/// direct `TessString *` here (unlike tessc's `TessString **`).
+pub fn plugin_bridge_internal(ty: abi::AbiTy) -> String {
+    if (ty.kind == "strref") { return "TessString *"; }
+    if (ty.kind == "slice") { return "TessArray *"; }
+    if (ty.kind == "result") { return "void *"; }
+    return abi::abi_ty_internal(ty);
+}
+
+pub fn plugin_payload(ty: abi::AbiTy, value: String) -> String {
+    if (ty.kind == "stro" || ty.kind == "array" || ty.kind == "strref" || ty.kind == "slice") {
+        return "(int64_t)(intptr_t)(" + value + ")";
+    }
+    if (ty.kind == "float") {
+        if (ty.name == "Float32") {
+            return "(int64_t)(*(uint32_t *)&" + value + ")";
+        }
+        return "(int64_t)(*(uint64_t *)&" + value + ")";
+    }
+    return "(int64_t)(" + value + ")";
+}
+
+/// C bridge linked into the host.
+pub fn plugin_bridge(specs: [abi::AbiPluginSpec], mode: String) -> String {
+    var out = "/* Generated by the Tess compiler (v0.3 M12); do not edit. */\n";
+    out = out + "#include <stdint.h>\n#include <stddef.h>\n#include <setjmp.h>\n\n";
+    out = out + "typedef int32_t TessStatus;\n";
+    out = out + "typedef struct TessString TessString;\n";
+    out = out + "typedef struct TessArray TessArray;\n";
+    out = out + "typedef struct TessStrView { const unsigned char *data; int64_t len; } TessStrView;\n";
+    out = out + "typedef struct TessSliceView { const void *data; int64_t len; } TessSliceView;\n\n";
+    out = out + "extern void *tess_abi_result_ok(int64_t payload, int32_t has_payload);\n";
+    out = out + "extern void *tess_abi_result_from_status(int32_t status, const unsigned char *json, int64_t len);\n";
+    out = out + "extern void *tess_plugin_panic_result(void);\n";
+    out = out + "extern TessStrView tess_plugin_string_view(TessString *s);\n";
+    out = out + "extern TessSliceView tess_plugin_array_view(TessArray *a);\n";
+    out = out + "extern TessString *tess_str_new(const char *data, int64_t len);\n";
+    out = out + "extern TessArray *tess_array_from_view(const void *data, int64_t len, int64_t elem_size, int32_t is_string);\n";
+    out = out + "extern jmp_buf *tess_ffi_jmp_buffer(void);\n";
+    out = out + "extern void tess_ffi_guard_arm(void);\n";
+    out = out + "extern void tess_ffi_guard_disarm(void);\n";
+    if (mode == "dynamic") {
+        out = out + "extern void *tess_plugin_open(const char *alias, const char *path, int64_t abi_version, const char *hash, const char *sha256);\n";
+        out = out + "extern void *tess_plugin_symbol(void *plugin, const char *name);\n";
+        out = out + "extern void *tess_plugin_error_result(void);\n";
+        out = out + "typedef TessStrView (*TessAbiLastErrorFn)(void);\n";
+        out = out + "typedef TessStrView (*TessStringViewFn)(const TessString *);\n";
+        out = out + "typedef void (*TessStringReleaseFn)(TessString *);\n";
+        out = out + "typedef TessSliceView (*TessArrayViewFn)(const TessArray *);\n";
+        out = out + "typedef void (*TessArrayReleaseFn)(TessArray *);\n";
+    }
+    out = out + "\n";
+    var s = 0;
+    while (s < specs.len()) {
+        out = out + plugin_bridge_one(specs[s], mode);
+        out = out + "\n";
+        s = s + 1;
+    }
+    return out;
+}
+
+pub fn plugin_bridge_one(spec: abi::AbiPluginSpec, mode: String) -> String {
+    var out = "";
+    var e = 0;
+    while (e < spec.contract.exports.len()) {
+        let export = spec.contract.exports[e];
+        let symbol = plugin_bridge_symbol(spec.alias, export.tess_name);
+        var params: [String] = [];
+        var p = 0;
+        while (p < export.params.len()) {
+            params.push(plugin_bridge_internal(export.params[p].ty) + " " + export.params[p].name);
+            p = p + 1;
+        }
+        if (mode == "dynamic" && abi::abi_has_out(export.ret)) {
+            params.push(abi::abi_out_abi(export.ret) + " *out_ret");
+        }
+        out = out + "void *" + symbol + "(" + plugin_join(params) + ") {\n";
+        if (mode == "dynamic") {
+            out = out + plugin_bridge_dynamic(spec, export, symbol);
+        } else {
+            out = out + plugin_bridge_static(spec, export);
+        }
+        out = out + "}\n";
+        e = e + 1;
+    }
+    return out;
+}
+
+pub fn plugin_bridge_dynamic(spec: abi::AbiPluginSpec, export: abi::AbiContractExport, symbol: String) -> String {
+    var out = "";
+    let handle = symbol + "_handle";
+    let cache = symbol + "_symbol";
+    out = out + "    static void *" + handle + " = 0;\n";
+    out = out + "    static void *" + cache + " = 0;\n";
+    var sha_arg = "0";
+    if (spec.sha256 != "") {
+        sha_arg = plugin_c_string(spec.sha256);
+    }
+    out = out + "    if (" + handle + " == 0) { " + handle + " = tess_plugin_open("
+        + plugin_c_string(spec.alias) + ", " + plugin_c_string(spec.lib_path) + ", "
+        + spec.contract.abi_version.to_string() + ", "
+        + plugin_c_string(spec.contract.hash) + ", " + sha_arg
+        + "); if (" + handle + " == 0) return tess_plugin_error_result(); }\n";
+    out = out + "    if (" + cache + " == 0) { " + cache + " = tess_plugin_symbol("
+        + handle + ", " + plugin_c_string(export.symbol)
+        + "); if (" + cache + " == 0) return tess_plugin_error_result(); }\n";
+    var args: [String] = [];
+    var p = 0;
+    while (p < export.params.len()) {
+        let param = export.params[p];
+        if (param.ty.kind == "strref") {
+            out = out + "    TessStrView " + param.name + "_view = tess_plugin_string_view("
+                + param.name + ");\n";
+            args.push(param.name + "_view");
+        } else if (param.ty.kind == "slice") {
+            out = out + "    TessSliceView " + param.name + "_view = tess_plugin_array_view("
+                + param.name + ");\n";
+            args.push(param.name + "_view");
+        } else if (param.ty.kind == "bool") {
+            args.push("(" + param.name + " ? 1 : 0)");
+        } else {
+            args.push(param.name);
+        }
+        p = p + 1;
+    }
+    let ok_ty = plugin_ok_type(export.ret);
+    if (abi::abi_has_out(export.ret)) {
+        out = out + "    " + abi::abi_out_abi(export.ret) + " out = 0;\n";
+        args.push("&out");
+    }
+    var call_types: [String] = [];
+    p = 0;
+    while (p < export.params.len()) {
+        call_types.push(abi::abi_ty_abi(export.params[p].ty));
+        p = p + 1;
+    }
+    if (abi::abi_has_out(export.ret)) {
+        call_types.push(abi::abi_out_abi(export.ret) + " *");
+    }
+    out = out + "    TessStatus status = ((TessStatus (*)(" + plugin_join(call_types) + "))"
+        + cache + ")(" + plugin_join(args) + ");\n";
+    out = out + "    if (status != 0) {\n";
+    out = out + "        TessAbiLastErrorFn last_error = (TessAbiLastErrorFn)tess_plugin_symbol("
+        + handle + ", \"tess_abi_last_error\");\n";
+    out = out + "        TessStrView error = last_error == 0 ? (TessStrView){0, 0} : last_error();\n";
+    out = out + "        return tess_abi_result_from_status(status, error.data, error.len);\n";
+    out = out + "    }\n";
+    out = out + plugin_ok_return_dynamic(export, ok_ty, handle);
+    return out;
+}
+
+pub fn plugin_ok_return_dynamic(export: abi::AbiContractExport, ok_ty: abi::AbiTy, handle: String) -> String {
+    var out = "";
+    if (export.ret.kind == "unit" || (export.ret.kind == "result" && ok_ty.kind == "unit")) {
+        return "    return tess_abi_result_ok(0, 0);\n";
+    }
+    if (ok_ty.kind == "stro") {
+        out = out + "    TessStringViewFn view = (TessStringViewFn)tess_plugin_symbol(" + handle + ", \"tess_abi_string_view\");\n";
+        out = out + "    TessStringReleaseFn release = (TessStringReleaseFn)tess_plugin_symbol(" + handle + ", \"tess_abi_string_release\");\n";
+        out = out + "    TessStrView copy_view = view == 0 ? (TessStrView){0, 0} : view(out);\n";
+        out = out + "    TessString *copy = tess_str_new((const char *)copy_view.data, copy_view.len);\n";
+        out = out + "    if (release != 0) release(out);\n";
+        out = out + "    return tess_abi_result_ok((int64_t)(intptr_t)copy, 1);\n";
+        return out;
+    }
+    if (ok_ty.kind == "array") {
+        let info = abi::abi_slice_elem(ok_ty);
+        out = out + "    TessArrayViewFn view = (TessArrayViewFn)tess_plugin_symbol(" + handle + ", \"tess_abi_array_view\");\n";
+        out = out + "    TessArrayReleaseFn release = (TessArrayReleaseFn)tess_plugin_symbol(" + handle + ", \"tess_abi_array_release\");\n";
+        out = out + "    TessSliceView copy_view = view == 0 ? (TessSliceView){0, 0} : view(out);\n";
+        out = out + "    TessArray *copy = tess_array_from_view(copy_view.data, copy_view.len, "
+            + info.size.to_string() + ", " + info.is_string.to_string() + ");\n";
+        out = out + "    if (release != 0) release(out);\n";
+        out = out + "    return tess_abi_result_ok((int64_t)(intptr_t)copy, 1);\n";
+        return out;
+    }
+    out = out + "    return tess_abi_result_ok(" + plugin_payload(ok_ty, "out") + ", 1);\n";
+    return out;
+}
+
+pub fn plugin_bridge_static(spec: abi::AbiPluginSpec, export: abi::AbiContractExport) -> String {
+    var out = "";
+    let internal = "tess_fn_" + plugin_sanitize(spec.source_key + "::" + export.tess_name);
+    var decl_types: [String] = [];
+    var args: [String] = [];
+    var p = 0;
+    while (p < export.params.len()) {
+        decl_types.push(plugin_bridge_internal(export.params[p].ty));
+        args.push(export.params[p].name);
+        p = p + 1;
+    }
+    let ok_ty = plugin_ok_type(export.ret);
+    var ret_decl = plugin_bridge_internal(export.ret);
+    if (export.ret.kind == "result") {
+        ret_decl = "void *";
+    }
+    out = out + "    extern " + ret_decl + " " + internal + "(" + plugin_join(decl_types) + ");\n";
+    out = out + "    if (setjmp(*tess_ffi_jmp_buffer()) != 0) {\n        return tess_plugin_panic_result();\n    }\n";
+    out = out + "    tess_ffi_guard_arm();\n";
+    if (export.ret.kind == "result") {
+        out = out + "    void *result = " + internal + "(" + plugin_join(args) + ");\n";
+        out = out + "    tess_ffi_guard_disarm();\n";
+        out = out + "    return result;\n";
+        return out;
+    }
+    if (export.ret.kind == "unit") {
+        out = out + "    " + internal + "(" + plugin_join(args) + ");\n";
+        out = out + "    tess_ffi_guard_disarm();\n";
+        out = out + "    return tess_abi_result_ok(0, 0);\n";
+        return out;
+    }
+    out = out + "    " + ret_decl + " result = " + internal + "(" + plugin_join(args) + ");\n";
+    out = out + "    tess_ffi_guard_disarm();\n";
+    out = out + "    return tess_abi_result_ok(" + plugin_payload(ok_ty, "result") + ", 1);\n";
+    return out;
+}

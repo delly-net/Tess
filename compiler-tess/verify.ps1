@@ -168,6 +168,103 @@ try {
             Pop-Location
         }
         Write-Host 'cdylib consumer: bootstrap library round-trip ok'
+
+        # M12A/M12B (v0.3 L2 plugins): dynamic/static parity, R1101 and
+        # E9007/E9008 (skipped without clang).
+        $pluginDir = Join-Path $work 'plugins'
+        $pluginRustDir = Join-Path $work 'plugins-rust'
+        Copy-Item -LiteralPath (Join-Path $root 'compiler/tests/fixtures/plugins/dyn') -Destination $pluginDir -Recurse
+        Copy-Item -LiteralPath (Join-Path $root 'compiler/tests/fixtures/plugins/dyn') -Destination $pluginRustDir -Recurse
+        $env:TESS_CLANG = $clang
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        Push-Location $pluginDir
+        try {
+            $dynLog = (& $tess build --manifest tess.toml --plugin-mode=dynamic host/src/main.tess 2>&1 | Out-String -Width 4096)
+            if ($LASTEXITCODE -ne 0) { Stop-With 1 "bootstrap dynamic plugin build failed`n$dynLog" }
+            $dynBoot = (& ./host/src/main.exe 2>&1 | Out-String)
+            $dynCode = $LASTEXITCODE
+            Pop-Location
+            Push-Location $pluginRustDir
+            $rustLog = (& $tessc build --manifest tess.toml --plugin-mode=dynamic host/src/main.tess 2>&1 | Out-String -Width 4096)
+            if ($LASTEXITCODE -ne 0) { Stop-With 1 "tessc dynamic plugin build failed`n$rustLog" }
+            $dynRust = (& ./host/src/main.exe 2>&1 | Out-String)
+            Pop-Location
+            Push-Location $pluginDir
+            if ($dynBoot -ne $dynRust) { Stop-With 1 "dynamic plugin output mismatch`nbootstrap: $dynBoot`ntessc: $dynRust" }
+
+            $staticLog = (& $tess build --manifest tess.toml --plugin-mode=static host/src/main.tess -o host_static.exe 2>&1 | Out-String -Width 4096)
+            if ($LASTEXITCODE -ne 0) { Stop-With 1 "bootstrap static plugin build failed`n$staticLog" }
+            if ($staticLog -notmatch 'bundled math ') { Stop-With 1 'static build did not report `bundled math`' }
+            Move-Item -LiteralPath (Join-Path $pluginDir 'dist') -Destination (Join-Path $pluginDir 'dist.hidden')
+            try {
+                $staticBoot = (& ./host_static.exe 2>&1 | Out-String)
+            }
+            finally {
+                Move-Item -LiteralPath (Join-Path $pluginDir 'dist.hidden') -Destination (Join-Path $pluginDir 'dist')
+            }
+            if ($staticBoot -ne $dynBoot) { Stop-With 1 "static plugin output mismatch`ndynamic: $dynBoot`nstatic: $staticBoot" }
+
+            Set-Content -LiteralPath (Join-Path $pluginDir 'host/src/missing.tess') -Encoding UTF8 -Value @(
+                'import plugin::math;',
+                '',
+                'fn main() -> Result<Unit, Error> {',
+                '    let result = math::add(1, 2);',
+                '    match (result) {',
+                '        case ok(_) => { print("no error
+"); }',
+                '        case err(error) => { print(format("code={}
+", error.code)); }',
+                '    }',
+                '    return ok(());',
+                '}')
+            $missingBuild = (& $tess build --manifest tess.toml --plugin-mode=dynamic host/src/missing.tess -o missing.exe 2>&1 | Out-String -Width 4096)
+            if ($LASTEXITCODE -ne 0) { Stop-With 1 "missing-library fixture build failed`n$missingBuild" }
+            Move-Item -LiteralPath (Join-Path $pluginDir 'dist/math') -Destination (Join-Path $pluginDir 'dist/math.hidden')
+            try {
+                $missing = (& ./missing.exe 2>&1 | Out-String)
+            }
+            finally {
+                Move-Item -LiteralPath (Join-Path $pluginDir 'dist/math.hidden') -Destination (Join-Path $pluginDir 'dist/math')
+            }
+            if ($missing -notmatch 'code=1101') {
+                Stop-With 1 "missing plugin library did not report R1101`n$missing"
+            }
+
+            $errDir = Join-Path $work 'plugin-err'
+            New-Item -ItemType Directory -Path $errDir -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $pluginDir 'math.tessabi.json') -Destination $errDir
+            Set-Content -LiteralPath (Join-Path $errDir 'host.tess') -Encoding UTF8 -Value @(
+                'import plugin::math;',
+                '',
+                'fn main() -> Result<Unit, Error> {',
+                '    return ok(());',
+                '}')
+            Set-Content -LiteralPath (Join-Path $errDir 'dynamic.toml') -Encoding UTF8 -Value @(
+                '[plugins.math]',
+                'abi = "math.tessabi.json"')
+            Set-Content -LiteralPath (Join-Path $errDir 'static.toml') -Encoding UTF8 -Value @(
+                '[build]',
+                'plugin-mode = "static"',
+                '',
+                '[plugins.math]',
+                'abi = "math.tessabi.json"')
+            Push-Location $errDir
+            try {
+                $dynErr = (& $tess build --manifest dynamic.toml --plugin-mode=dynamic host.tess -o dyn.exe 2>&1 | Out-String -Width 4096)
+                $staticErr = (& $tess build --manifest static.toml host.tess -o static.exe 2>&1 | Out-String -Width 4096)
+            }
+            finally {
+                Pop-Location
+            }
+            if ($dynErr -notmatch 'E9008') { Stop-With 1 "dynamic plugin without path/source did not report E9008`n$dynErr" }
+            if ($staticErr -notmatch 'E9007') { Stop-With 1 "static plugin without source did not report E9007`n$staticErr" }
+            Write-Host 'L2 plugins: dynamic/static parity, R1101, E9007/E9008 ok'
+        }
+        finally {
+            Pop-Location
+            $ErrorActionPreference = $previousPreference
+        }
     }
 }
 finally {

@@ -42,6 +42,8 @@ pub struct AbiPlugin {
     pub var alias: String,
     pub var abi: String,
     pub var path: String,
+    pub var source: String,
+    pub var sha256: String,
     pub var mode: String,
     pub var line: Int,
 }
@@ -57,6 +59,8 @@ pub struct AbiManifest {
     pub var has_abi_version: Bool,
     pub var exports: [AbiExportEntry],
     pub var plugins: [AbiPlugin],
+    pub var plugin_mode: String,
+    pub var has_build: Bool,
 }
 
 pub struct AbiExport {
@@ -462,7 +466,8 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
     var t = 0;
     while (t < tables.len()) {
         let name = tables[t];
-        var known = name == "package" || name == "lib" || name == "lib.exports";
+        var known = name == "package" || name == "lib" || name == "lib.exports"
+            || name == "build";
         if (name.starts_with("plugins.")) {
             known = true;
         }
@@ -544,6 +549,26 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
         t = t + 1;
     }
 
+    // `[build]` defaults (M12B).
+    var plugin_mode = "";
+    var has_build = false;
+    t = 0;
+    while (t < tables.len()) {
+        if (tables[t] == "build") {
+            has_build = true;
+        }
+        t = t + 1;
+    }
+    match (abi_find_entry(entries, "build", "plugin-mode")) {
+        case some(e) => { plugin_mode = abi_unquote(e.value); }
+        case none => {}
+    }
+    if (plugin_mode != "" && plugin_mode != "dynamic" && plugin_mode != "static") {
+        diags.push(abi_error("E9008",
+            "`[build] plugin-mode` must be `dynamic` or `static`, found `" + plugin_mode + "`",
+            0, 0));
+    }
+
     // Plugin sections.
     var plugins: [AbiPlugin] = [];
     t = 0;
@@ -555,6 +580,8 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
                 alias: alias,
                 abi: "",
                 path: "",
+                source: "",
+                sha256: "",
                 mode: "",
                 line: table_lines[t],
             });
@@ -570,6 +597,14 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
         }
         match (abi_find_entry(entries, table_name, "path")) {
             case some(e) => { plugins[t].path = abi_unquote(e.value); }
+            case none => {}
+        }
+        match (abi_find_entry(entries, table_name, "source")) {
+            case some(e) => { plugins[t].source = abi_unquote(e.value); }
+            case none => {}
+        }
+        match (abi_find_entry(entries, table_name, "sha256")) {
+            case some(e) => { plugins[t].sha256 = abi_unquote(e.value); }
             case none => {}
         }
         match (abi_find_entry(entries, table_name, "mode")) {
@@ -604,6 +639,18 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
                 "plugin `" + plugins[p].alias + "` path must be relative and must not escape its directory",
                 plugins[p].line, 1));
         }
+        if (plugins[p].source != ""
+            && (plugins[p].source.starts_with("/") || plugins[p].source.starts_with("\\")
+                || plugins[p].source.contains("..") || !plugins[p].source.ends_with(".tess"))) {
+            diags.push(abi_error("E9007",
+                "plugin `" + plugins[p].alias + "` `source` must be a relative `.tess` file without `..`",
+                plugins[p].line, 1));
+        }
+        if (plugins[p].sha256 != "" && plugins[p].sha256.len() != 64) {
+            diags.push(abi_error("E9004",
+                "plugin `" + plugins[p].alias + "` `sha256` must be 64 hexadecimal characters",
+                plugins[p].line, 1));
+        }
         p = p + 1;
     }
 
@@ -618,6 +665,8 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
         has_abi_version: has_abi_version,
         exports: export_entries,
         plugins: plugins,
+        plugin_mode: plugin_mode,
+        has_build: has_build,
     };
 }
 
@@ -1884,4 +1933,296 @@ pub fn abi_info_c(abi_version: Int, manifest_json: String) -> String {
     out = out + "    return view;\n";
     out = out + "}\n";
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// M12A/M12B: plugin contracts, synthetic modules and C bridges
+// ---------------------------------------------------------------------------
+
+pub struct AbiContractParam {
+    pub var name: String,
+    pub var ty: AbiTy,
+}
+
+pub struct AbiContractExport {
+    pub var symbol: String,
+    pub var tess_name: String,
+    pub var params: [AbiContractParam],
+    pub var ret: AbiTy,
+}
+
+pub struct AbiContract {
+    pub var valid: Bool,
+    pub var error: String,
+    pub var abi_version: Int,
+    pub var layout: String,
+    pub var hash: String,
+    pub var exports: [AbiContractExport],
+}
+
+pub struct AbiPluginSpec {
+    pub var alias: String,
+    pub var mode: String,
+    pub var contract: AbiContract,
+    pub var abi_path: String,
+    pub var abi_display: String,
+    pub var source_path: String,
+    pub var source_display: String,
+    pub var lib_path: String,
+    pub var sha256: String,
+    pub var api_key: String,
+    pub var source_key: String,
+}
+
+pub fn abi_contract_empty() -> AbiContract {
+    var empty_exports: [AbiContractExport] = [];
+    return AbiContract {
+        valid: false,
+        error: "",
+        abi_version: 0,
+        layout: "",
+        hash: "",
+        exports: empty_exports,
+    };
+}
+
+pub fn abi_contract_fail(message: String) -> AbiContract {
+    var contract = abi_contract_empty();
+    contract.error = message;
+    return contract;
+}
+
+pub fn abi_contract_export_empty() -> AbiContractExport {
+    var params: [AbiContractParam] = [];
+    return AbiContractExport {
+        symbol: "",
+        tess_name: "",
+        params: params,
+        ret: abi_ty("unit", "", false, "", ""),
+    };
+}
+
+pub fn abi_contract_param(name: String, ty: AbiTy) -> AbiContractParam {
+    return AbiContractParam { name: name, ty: ty };
+}
+
+pub fn abi_contract_type(text: String) -> AbiTy {
+    let t = text.trim();
+    if (t == "Unit") { return abi_ty("unit", "", false, "", ""); }
+    if (t == "Error") { return abi_ty("error", "", false, "", ""); }
+    if (t == "Bool") { return abi_ty("bool", "", false, "", ""); }
+    if (t == "Char") { return abi_ty("char", "", false, "", ""); }
+    if (t == "String") { return abi_ty("stro", "", false, "", ""); }
+    if (t == "&String") { return abi_ty("strref", "", false, "", ""); }
+    if (abi_int_name(t)) { return abi_ty("int", t, false, "", ""); }
+    if (t == "Float32" || t == "Float64") { return abi_ty("float", t, false, "", ""); }
+    if (t.starts_with("&var ")) {
+        let name = string::byte_slice(t, 5, t.len()).trim();
+        return abi_ty("structref", name, true, "", "");
+    }
+    if (t.starts_with("&[") && t.ends_with("]")) {
+        let inner = abi_contract_type(string::byte_slice(t, 2, t.len() - 1));
+        return abi_ty("slice", "", false, inner.kind, inner.name);
+    }
+    if (t.starts_with("&")) {
+        let name = string::byte_slice(t, 1, t.len()).trim();
+        return abi_ty("structref", name, false, "", "");
+    }
+    if (t.starts_with("[") && t.ends_with("]")) {
+        let inner = abi_contract_type(string::byte_slice(t, 1, t.len() - 1));
+        return abi_ty("array", "", false, inner.kind, inner.name);
+    }
+    if (t.starts_with("Result<") && t.ends_with(">")) {
+        let body = string::byte_slice(t, 7, t.len() - 1);
+        let comma = string::byte_find(body, ",");
+        var ok_text = body;
+        if (comma >= 0) {
+            ok_text = string::byte_slice(body, 0, comma);
+        }
+        let payload_ty = abi_contract_type(ok_text);
+        return abi_ty("result", "", false, payload_ty.kind, payload_ty.name);
+    }
+    return abi_ty_failed();
+}
+
+pub fn abi_json_str(line: String, key: String) -> String {
+    let needle = "\"" + key + "\"";
+    if (!line.contains(needle)) {
+        return "";
+    }
+    let idx = string::byte_find(line, needle);
+    if (idx < 0) {
+        return "";
+    }
+    let chars = line.chars();
+    var i = idx + needle.len();
+    while (i < chars.len() && (chars[i] == " " || chars[i] == ":" || chars[i] == "\t")) {
+        i = i + 1;
+    }
+    if (i >= chars.len() || chars[i] != "\"") {
+        return "";
+    }
+    i = i + 1;
+    var out = "";
+    while (i < chars.len() && chars[i] != "\"") {
+        out = out + chars[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn abi_json_int(line: String, key: String) -> Int {
+    let needle = "\"" + key + "\"";
+    if (!line.contains(needle)) {
+        return 0;
+    }
+    let idx = string::byte_find(line, needle);
+    if (idx < 0) {
+        return 0;
+    }
+    let chars = line.chars();
+    var i = idx + needle.len();
+    while (i < chars.len() && (chars[i] == " " || chars[i] == ":" || chars[i] == "\t")) {
+        i = i + 1;
+    }
+    var text = "";
+    while (i < chars.len()) {
+        let c = chars[i];
+        if ((c >= "0" && c <= "9") || c == "-") {
+            text = text + c;
+        } else {
+            i = chars.len();
+        }
+        i = i + 1;
+    }
+    match (text.parse_int()) {
+        case some(value) => { return value; }
+        case none => {}
+    }
+    return 0;
+}
+
+pub fn abi_contract_flush(exports: &var [AbiContractExport], current: AbiContractExport) -> Unit {
+    if (current.tess_name != "") {
+        exports.push(current);
+    }
+    return;
+}
+
+pub fn abi_contract_has_struct_ref(contract: AbiContract) -> Bool {
+    var i = 0;
+    while (i < contract.exports.len()) {
+        var p = 0;
+        while (p < contract.exports[i].params.len()) {
+            if (contract.exports[i].params[p].ty.kind == "structref") {
+                return true;
+            }
+            p = p + 1;
+        }
+        if (contract.exports[i].ret.kind == "structref") {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Parse a generated `.tessabi.json` contract. The generator's layout is
+/// deterministic (two-space indent, fixed key order), so the reader scans
+/// lines; any structural mismatch marks the contract invalid.
+pub fn abi_parse_contract(source: String) -> AbiContract {
+    let text = abi_strip_cr(source);
+    if (!text.contains("\"schema\": \"tess-abi/1\"")) {
+        return abi_contract_fail("schema mismatch: expected `tess-abi/1`");
+    }
+    if (!text.contains("\"layout\": \"tess-rt/1\"")) {
+        return abi_contract_fail("runtime layout mismatch: expected `tess-rt/1`");
+    }
+    let lines = text.split("\n");
+    var abi_version = 0;
+    var hash = "";
+    var i = 0;
+    while (i < lines.len()) {
+        if (abi_version == 0 && lines[i].contains("\"abiVersion\":")) {
+            abi_version = abi_json_int(lines[i], "abiVersion");
+        }
+        if (hash == "" && lines[i].contains("\"hash\":")) {
+            hash = abi_json_str(lines[i], "hash");
+        }
+        i = i + 1;
+    }
+    if (abi_version <= 0) {
+        return abi_contract_fail("`abiVersion` must be positive");
+    }
+    if (hash == "") {
+        return abi_contract_fail("missing `hash`");
+    }
+
+    var exports: [AbiContractExport] = [];
+    var current = abi_contract_export_empty();
+    var in_exports = false;
+    var in_params = false;
+    var in_ret = false;
+    var param_name = "";
+    i = 0;
+    while (i < lines.len()) {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if (trimmed.starts_with("\"exports\"")) {
+            if (!line.contains("[]")) {
+                in_exports = true;
+            }
+        }
+        if (trimmed.starts_with("\"structs\"")) {
+            in_exports = false;
+        }
+        if (in_exports) {
+            if (line.contains("\"symbol\":")) {
+                abi_contract_flush(&var exports, current);
+                current = abi_contract_export_empty();
+                current.symbol = abi_json_str(line, "symbol");
+                in_params = false;
+                in_ret = false;
+            } else if (line.contains("\"tessName\":")) {
+                current.tess_name = abi_json_str(line, "tessName");
+            } else if (line.contains("\"params\":")) {
+                in_params = !line.contains("[]");
+                in_ret = false;
+            } else if (line.contains("\"ret\":")) {
+                in_ret = true;
+                in_params = false;
+            } else if (in_params && line.contains("\"name\":")) {
+                param_name = abi_json_str(line, "name");
+            } else if (in_params && line.contains("\"type\":")) {
+                current.params.push(abi_contract_param(param_name,
+                    abi_contract_type(abi_json_str(line, "type"))));
+            } else if (in_ret && line.contains("\"type\":")) {
+                current.ret = abi_contract_type(abi_json_str(line, "type"));
+                in_ret = false;
+            }
+            if (trimmed.starts_with("]")) {
+                in_params = false;
+            }
+        }
+        i = i + 1;
+    }
+    abi_contract_flush(&var exports, current);
+    if (exports.len() == 0) {
+        return abi_contract_fail("contract declares no exports");
+    }
+    var j = 0;
+    while (j < exports.len()) {
+        if (exports[j].symbol == "" || exports[j].tess_name == "") {
+            return abi_contract_fail("export is missing `symbol` or `tessName`");
+        }
+        j = j + 1;
+    }
+    return AbiContract {
+        valid: true,
+        error: "",
+        abi_version: abi_version,
+        layout: "tess-rt/1",
+        hash: hash,
+        exports: exports,
+    };
 }

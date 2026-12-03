@@ -29,7 +29,8 @@ import std::string;
 
 pub fn mod_is_builtin_std(name: String) -> Bool {
     return name == "cli" || name == "fs" || name == "io" || name == "process"
-        || name == "path" || name == "string" || name == "vec" || name == "map";
+        || name == "path" || name == "string" || name == "vec" || name == "map"
+        || name == "dynlib";
 }
 
 pub fn mod_index_of(items: [String], value: String) -> Int {
@@ -126,6 +127,21 @@ pub fn mod_basename(path: String) -> String {
         i = i + 1;
     }
     return string::byte_slice(path, last + 1, chars.len());
+}
+
+pub fn mod_forward(path: String) -> String {
+    let chars = path.chars();
+    var out = "";
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] == "\\") {
+            out = out + "/";
+        } else {
+            out = out + chars[i];
+        }
+        i = i + 1;
+    }
+    return out;
 }
 
 pub fn mod_dirname(path: String) -> String {
@@ -429,10 +445,25 @@ pub struct ModGraph {
     pub var lowered: ast::Program,
 }
 
+pub struct ModPluginDef {
+    pub var alias: String,
+    pub var surface: String,
+    pub var static_source: String,
+    pub var static_display: String,
+}
+
+pub struct ModPluginUnit {
+    pub var alias: String,
+    pub var unit: Int,
+    pub var key: String,
+}
+
 pub struct ModLoaded {
     pub var graph: ModGraph,
     pub var diagnostics: [ModDiag],
     pub var root_error: String,
+    pub var plugin_api: [ModPluginUnit],
+    pub var plugin_source_units: [ModPluginUnit],
 }
 
 pub struct ModParse {
@@ -464,10 +495,13 @@ pub struct ModLoader {
     pub var stack: [String],
     pub var diagnostics: [ModDiag],
     pub var line_cursor: Int,
+    pub var plugins: [ModPluginDef],
+    pub var plugin_api_ids: [ModPluginUnit],
+    pub var plugin_source_ids: [ModPluginUnit],
 }
 
 impl ModLoader {
-    pub fn new(roots: ModStdRoots, root_dir: String) -> ModLoader {
+    pub fn new(roots: ModStdRoots, root_dir: String, plugins: [ModPluginDef]) -> ModLoader {
         return ModLoader {
             roots: roots,
             root_dir: root_dir,
@@ -477,6 +511,9 @@ impl ModLoader {
             stack: [],
             diagnostics: [],
             line_cursor: 1,
+            plugins: plugins,
+            plugin_api_ids: [],
+            plugin_source_ids: [],
         };
     }
 
@@ -655,7 +692,7 @@ impl ModLoader {
                         } else {
                             let dir = mod_dirname(identity);
                             let child_identity = mod_join_relative(dir, checked.normalized);
-                            let child_physical = path::join(self.root_dir, child_identity);
+                            let child_physical = path::join(path::dirname(physical), checked.normalized);
                             let child = self.visit(
                                 child_identity,
                                 child_physical,
@@ -781,6 +818,67 @@ impl ModLoader {
                             path.span.end_line,
                             path.span.end_col,
                         );
+                    } else if (segments.len() == 2 && segments[0].name == "plugin") {
+                        let alias = segments[1].name;
+                        match (mod_find_plugin_def(self.plugins, alias)) {
+                            case some(plugin_def) => {
+                                var source_unit = mod_plugin_unit_id(self.plugin_source_ids, alias);
+                                if (plugin_def.static_source != "") {
+                                    if (source_unit < 0) {
+                                        let child = self.visit(
+                                            mod_forward(plugin_def.static_source),
+                                            plugin_def.static_source,
+                                            plugin_def.static_display,
+                                            1,
+                                            "",
+                                            id,
+                                            true,
+                                            segments[segments.len() - 1].span.line,
+                                            segments[segments.len() - 1].span.col,
+                                            segments[segments.len() - 1].span.end_line,
+                                            segments[segments.len() - 1].span.end_col,
+                                        );
+                                        if (child >= 0) {
+                                            source_unit = child;
+                                            self.plugin_source_ids.push(ModPluginUnit {
+                                                alias: alias,
+                                                unit: child,
+                                                key: "",
+                                            });
+                                        }
+                                    }
+                                }
+                                let api = self.visit_plugin_surface(alias, plugin_def.surface);
+                                if (mod_plugin_unit_id(self.plugin_api_ids, alias) < 0) {
+                                    self.plugin_api_ids.push(ModPluginUnit {
+                                        alias: alias,
+                                        unit: api,
+                                        key: "",
+                                    });
+                                }
+                                imports.push(ModImport {
+                                    alias: alias,
+                                    kind: 1,
+                                    module: api,
+                                    full: full,
+                                    line: segments[segments.len() - 1].span.line,
+                                    col: segments[segments.len() - 1].span.col,
+                                    end_line: segments[segments.len() - 1].span.end_line,
+                                    end_col: segments[segments.len() - 1].span.end_col,
+                                });
+                            }
+                            case none => {
+                                self.push_diag(
+                                    id,
+                                    "E9005",
+                                    "unknown plugin `" + alias + "` (declare `[plugins." + alias + "]` in the host manifest)",
+                                    path.span.line,
+                                    path.span.col,
+                                    path.span.end_line,
+                                    path.span.end_col,
+                                );
+                            }
+                        }
                     } else if (segments.len() > 0) {
                         imports.push(ModImport {
                             alias: segments[segments.len() - 1].name,
@@ -846,6 +944,98 @@ impl ModLoader {
         self.units.set(id, updated);
         return id;
     }
+
+    /// Create a synthetic API module from a plugin contract surface.
+    pub fn visit_plugin_surface(self: &var Self, alias: String, source: String) -> Int {
+        let identity = "plugin-surface/" + alias;
+        let known = mod_index_of(self.identities, identity);
+        if (known >= 0) {
+            return self.ids[known];
+        }
+        let base = self.line_cursor;
+        let count = mod_count_lines(source);
+        self.line_cursor = base + count + 1;
+        let parsed = mod_parse_source(source, base);
+        let id = self.units.len();
+        self.units.push(ModUnit {
+            id: id,
+            identity: identity,
+            physical: "",
+            display: "<plugin " + alias + ">",
+            key: "",
+            source: source,
+            program: parsed.program,
+            origin: 1,
+            imports: [],
+            stdlib_root: "",
+            line_base: base,
+            line_count: count,
+        });
+        self.identities.push(identity);
+        self.ids.push(id);
+        var k = 0;
+        while (k < parsed.diagnostics.len()) {
+            self.diagnostics.push(ModDiag { unit: id, diag: parsed.diagnostics[k] });
+            k = k + 1;
+        }
+        return id;
+    }
+}
+
+pub fn mod_find_plugin_def(items: [ModPluginDef], alias: String) -> ModPluginDef? {
+    var i = 0;
+    while (i < items.len()) {
+        if (items[i].alias == alias) {
+            return some(items[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+pub fn mod_plugin_unit_id(items: [ModPluginUnit], alias: String) -> Int {
+    var i = 0;
+    while (i < items.len()) {
+        if (items[i].alias == alias) {
+            return items[i].unit;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn mod_plugin_key_from_unit(items: [ModPluginUnit], unit: Int) -> String {
+    var i = 0;
+    while (i < items.len()) {
+        if (items[i].unit == unit) {
+            return items[i].key;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+pub fn mod_contains_ref(items: &var [String], value: String) -> Bool {
+    var i = 0;
+    while (i < items.len()) {
+        if (items[i] == value) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+pub fn mod_unique_plugin_key(base: String, used: &var [String]) -> String {
+    var key = base;
+    if (mod_contains_ref(used, key)) {
+        key = base + "_" + used.len().to_string();
+        while (mod_contains_ref(used, key)) {
+            key = key + "_";
+        }
+    }
+    used.push(key);
+    return key;
 }
 
 pub fn mod_decl_name(decl: ast::Decl) -> String {
@@ -2016,21 +2206,62 @@ pub fn mod_lower(units: [ModUnit], root: Int) -> ModLowered {
 // ---------------------------------------------------------------------------
 
 pub fn mod_load_graph(root: String, roots: ModStdRoots) -> ModLoaded {
+    var plugins: [ModPluginDef] = [];
+    return mod_load_graph_with_plugins(root, roots, plugins);
+}
+
+pub fn mod_load_graph_with_plugins(root: String, roots: ModStdRoots, plugins: [ModPluginDef]) -> ModLoaded {
     let root_dir = path::dirname(root);
-    var loader = ModLoader::new(roots, root_dir);
+    var loader = ModLoader::new(roots, root_dir, plugins);
     let root_id = loader.visit("<root>", root, root, 0, "", -1, false, 0, 0, 0, 0);
     if (root_id < 0) {
+        var empty_api: [ModPluginUnit] = [];
+        var empty_sources: [ModPluginUnit] = [];
         return ModLoaded {
             graph: ModGraph { units: [], root: 0, lowered: ast::program_empty() },
             diagnostics: loader.diagnostics,
             root_error: "cannot read " + root,
+            plugin_api: empty_api,
+            plugin_source_units: empty_sources,
         };
     }
 
+    // Plugin units receive stable, collision-checked keys before the general
+    // file-stem derivation runs.
     var used: [String] = [];
     var u = 0;
+    var api: [ModPluginUnit] = [];
+    var sources: [ModPluginUnit] = [];
+    while (u < loader.plugin_api_ids.len()) {
+        let item = loader.plugin_api_ids[u];
+        var unit = loader.units[item.unit];
+        unit.key = mod_unique_plugin_key("plugin_" + item.alias + "_api", &var used);
+        loader.units.set(item.unit, unit);
+        api.push(ModPluginUnit { alias: item.alias, unit: item.unit, key: unit.key });
+        u = u + 1;
+    }
+    u = 0;
+    while (u < loader.plugin_source_ids.len()) {
+        let item = loader.plugin_source_ids[u];
+        var unit = loader.units[item.unit];
+        // One key per unit: aliases sharing a source must reuse the first key.
+        if (unit.key != "") {
+            sources.push(ModPluginUnit { alias: item.alias, unit: item.unit, key: unit.key });
+            u = u + 1;
+            continue;
+        }
+        unit.key = mod_unique_plugin_key("plugin_" + item.alias, &var used);
+        loader.units.set(item.unit, unit);
+        sources.push(ModPluginUnit { alias: item.alias, unit: item.unit, key: unit.key });
+        u = u + 1;
+    }
+    u = 0;
     while (u < loader.units.len()) {
         var unit = loader.units[u];
+        if (unit.id == root_id || unit.key != "") {
+            u = u + 1;
+            continue;
+        }
         let result = mod_module_key(unit.id, unit.identity, used);
         unit.key = result.key;
         used = result.used;
@@ -2047,6 +2278,8 @@ pub fn mod_load_graph(root: String, roots: ModStdRoots) -> ModLoaded {
         },
         diagnostics: concat_mod_diags(loader.diagnostics, lowered.diagnostics),
         root_error: "",
+        plugin_api: api,
+        plugin_source_units: sources,
     };
 }
 

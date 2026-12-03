@@ -284,7 +284,7 @@ cargo run -- stdlib std::math
 | M5 ✅ | 动态数组 COW 与缓冲回收、`String +`/`chars()`、`compiler-tess` 前端自举；内联/逃逸由 LLVM `-O2` 承担 |
 | M10 ✅ | `tess.toml` 契约、E9001–E9006、`tess_abi.h` / `<name>.h` / `.tessabi.json` 生成、`check --lib`、`abi verify/diff` |
 | M11 ✅ | cdylib 代码生成、导出包装、可见性、共享链接、panic 边界、句柄释放、C/Python 消费与符号检查 |
-| M12A/M12B ✅（`tessc`） | L2 插件：合成模块、C 桥接、加载器、R11xx、`std::dynlib`、源码插件与 dynamic/static（自举端待镜像） |
+| M12A/M12B ✅（双端） | L2 插件：合成模块、C 桥接、加载器、R11xx、`std::dynlib`、源码插件与 dynamic/static |
 | M13–M15 ✅ | 文件引入语法、模块图加载、跨模块名称解析/可见性/类型身份、图感知代码生成与工具链 |
 | M17 ✅ | 标准库目录查找、`E3009`、`tess stdlib` |
 | 后续 | `std::map`/`std::json`；闭包捕获（非捕获 lambda 与 `unsafe` 已支持） |

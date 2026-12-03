@@ -89,3 +89,121 @@ if [[ -n "$clang" && -f "$work/tess/math/math.dll" ]]; then
     ( cd "$work/point-tess/point" && ./consumer.exe )
     echo "cdylib consumer: bootstrap library round-trip ok"
 fi
+
+# M12A/M12B (v0.3 L2 plugins): both compilers must build and run the same
+# host/plugin source in dynamic and static modes (skipped without clang).
+if [[ -n "$clang" ]]; then
+    cp -r "$root/compiler/tests/fixtures/plugins/dyn" "$work/plugins"
+    cp -r "$root/compiler/tests/fixtures/plugins/dyn" "$work/plugins-rust"
+    plugin_dir="$work/plugins"
+    plugin_rust_dir="$work/plugins-rust"
+    export TESS_CLANG="$clang"
+    if [[ "$clang" == "/c/Program Files/LLVM/bin/clang.exe" ]]; then
+        export PATH="/c/Program Files/LLVM/bin:$PATH"
+    fi
+
+    ( cd "$plugin_dir" && "$tess" build --manifest tess.toml --plugin-mode=dynamic \
+        host/src/main.tess ) >"$work/plugin-dyn.out" 2>&1 || {
+        cat "$work/plugin-dyn.out" >&2
+        echo "bootstrap dynamic plugin build failed" >&2
+        exit 1
+    }
+    ( cd "$plugin_rust_dir" && "$tessc" build --manifest tess.toml --plugin-mode=dynamic \
+        host/src/main.tess ) >"$work/plugin-dyn-rust.out" 2>&1 || {
+        cat "$work/plugin-dyn-rust.out" >&2
+        echo "tessc dynamic plugin build failed" >&2
+        exit 1
+    }
+    dyn_boot="$( cd "$plugin_dir" && ./host/src/main.exe )"
+    dyn_rust="$( cd "$plugin_rust_dir" && ./host/src/main.exe )"
+    if [[ "$dyn_boot" != "$dyn_rust" ]]; then
+        echo "dynamic plugin output mismatch" >&2
+        echo "bootstrap: $dyn_boot" >&2
+        echo "tessc:     $dyn_rust" >&2
+        exit 1
+    fi
+
+    ( cd "$plugin_dir" && "$tess" build --manifest tess.toml --plugin-mode=static \
+        host/src/main.tess -o host_static.exe ) >"$work/plugin-static.out" 2>&1 || {
+        cat "$work/plugin-static.out" >&2
+        echo "bootstrap static plugin build failed" >&2
+        exit 1
+    }
+    grep -q '^bundled math ' "$work/plugin-static.out" || {
+        echo "static build did not report `bundled math`" >&2
+        exit 1
+    }
+    mv "$plugin_dir/dist" "$plugin_dir/dist.hidden"
+    static_boot="$( cd "$plugin_dir" && ./host_static.exe )"
+    mv "$plugin_dir/dist.hidden" "$plugin_dir/dist"
+    if [[ "$static_boot" != "$dyn_boot" ]]; then
+        echo "static plugin output mismatch" >&2
+        echo "dynamic: $static_boot" >&2
+        echo "static:  $dyn_boot" >&2
+        exit 1
+    fi
+
+    # Missing library must surface R1101 at run time, not build time.
+    cat >"$plugin_dir/host/src/missing.tess" <<'TESS'
+import plugin::math;
+
+fn main() -> Result<Unit, Error> {
+    let result = math::add(1, 2);
+    match (result) {
+        case ok(_) => { print("no error\n"); }
+        case err(error) => { print(format("code={}\n", error.code)); }
+    }
+    return ok(());
+}
+TESS
+    ( cd "$plugin_dir" && "$tess" build --manifest tess.toml --plugin-mode=dynamic \
+        host/src/missing.tess -o missing.exe ) >"$work/plugin-missing-build.out" 2>&1 || {
+        cat "$work/plugin-missing-build.out" >&2
+        echo "missing-library fixture build failed" >&2
+        exit 1
+    }
+    mv "$plugin_dir/dist/math" "$plugin_dir/dist/math.hidden"
+    missing_out="$( cd "$plugin_dir" && ./missing.exe )"
+    mv "$plugin_dir/dist/math.hidden" "$plugin_dir/dist/math"
+    if [[ "$missing_out" != *"code=1101"* ]]; then
+        echo "missing plugin library did not report R1101: $missing_out" >&2
+        exit 1
+    fi
+
+    # E9007 (static without source) and E9008 (dynamic without path/source).
+    mkdir -p "$work/plugin-err"
+    cp "$plugin_dir/math.tessabi.json" "$work/plugin-err/"
+    cat >"$work/plugin-err/host.tess" <<'TESS'
+import plugin::math;
+
+fn main() -> Result<Unit, Error> {
+    return ok(());
+}
+TESS
+    cat >"$work/plugin-err/dynamic.toml" <<'TOML'
+[plugins.math]
+abi = "math.tessabi.json"
+TOML
+    cat >"$work/plugin-err/static.toml" <<'TOML'
+[build]
+plugin-mode = "static"
+
+[plugins.math]
+abi = "math.tessabi.json"
+TOML
+    ( cd "$work/plugin-err" && "$tess" build --manifest dynamic.toml --plugin-mode=dynamic \
+        host.tess -o dyn.exe ) >"$work/plugin-err/dyn.log" 2>&1 || true
+    ( cd "$work/plugin-err" && "$tess" build --manifest static.toml \
+        host.tess -o static.exe ) >"$work/plugin-err/static.log" 2>&1 || true
+    grep -q 'E9008' "$work/plugin-err/dyn.log" || {
+        cat "$work/plugin-err/dyn.log" >&2
+        echo "dynamic plugin without path/source did not report E9008" >&2
+        exit 1
+    }
+    grep -q 'E9007' "$work/plugin-err/static.log" || {
+        cat "$work/plugin-err/static.log" >&2
+        echo "static plugin without source did not report E9007" >&2
+        exit 1
+    }
+    echo "L2 plugins: dynamic/static parity, R1101, E9007/E9008 ok"
+fi

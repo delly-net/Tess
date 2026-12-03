@@ -15,7 +15,9 @@ import "80_codegen.tess" as cg;
 import "84_version.tess" as ver;
 import "85_runtime_src.tess" as rtsrc;
 import "87_abi.tess" as abi;
+import "87_plugin.tess" as plug;
 import std::cli;
+import std::dynlib;
 import std::fs;
 import std::process;
 import std::path;
@@ -191,6 +193,7 @@ pub fn check_file_graph(
     json: Bool,
     digest: Bool,
     syntax_only: Bool,
+    setup: &var PluginHostSetup,
 ) -> Int {
     if (syntax_only) {
         match (fs::read_text(path)) {
@@ -203,14 +206,19 @@ pub fn check_file_graph(
             }
         }
     }
-    let loaded = mods::mod_load_graph(path, roots);
+    var loaded = mods::mod_load_graph(path, roots);
+    if (setup.defs.len() > 0) {
+        loaded = mods::mod_load_graph_with_plugins(path, roots, setup.defs);
+    }
     if (loaded.root_error != "") {
         eprintln("tess: " + loaded.root_error);
         return -1;
     }
     var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
     if (entries.len() == 0) {
-        let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
+        plugin_finalize(setup, loaded);
+        let sema = sema::check_program_semantics_typed_with(loaded.graph.lowered,
+            plugin_extern_names(setup.externs));
         entries = entries_from_raw(loaded.graph, sema.diagnostics);
     }
     entries = sort_entries(entries);
@@ -411,8 +419,18 @@ pub fn find_runtime_path(target: String) -> String {
     return auto_generate_runtime(target);
 }
 
-pub fn analyze_root(path: String, roots: mods::ModStdRoots, json: Bool, digest: Bool, options: cg::CgOptions) -> cg::CgOutput? {
-    let loaded = mods::mod_load_graph(path, roots);
+pub fn analyze_root(
+    path: String,
+    roots: mods::ModStdRoots,
+    json: Bool,
+    digest: Bool,
+    options: cg::CgOptions,
+    setup: &var PluginHostSetup,
+) -> cg::CgOutput? {
+    var loaded = mods::mod_load_graph(path, roots);
+    if (setup.defs.len() > 0) {
+        loaded = mods::mod_load_graph_with_plugins(path, roots, setup.defs);
+    }
     if (loaded.root_error != "") {
         eprintln("tess: " + loaded.root_error);
         return none;
@@ -422,7 +440,12 @@ pub fn analyze_root(path: String, roots: mods::ModStdRoots, json: Bool, digest: 
         print_entries(loaded.graph, sort_entries(entries), json, digest);
         return none;
     }
-    let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
+    plugin_finalize(setup, loaded);
+    var effective = options;
+    effective.externs = setup.externs;
+    effective.bridge = setup.bridge;
+    let sema = sema::check_program_semantics_typed_with(loaded.graph.lowered,
+        plugin_extern_names(setup.externs));
     if (sema.diagnostics.len() > 0) {
         print_entries(
             loaded.graph,
@@ -432,7 +455,7 @@ pub fn analyze_root(path: String, roots: mods::ModStdRoots, json: Bool, digest: 
         );
         return none;
     }
-    let generated = cg::cg_compile_program_with(loaded.graph.lowered, sema, options);
+    let generated = cg::cg_compile_program_with(loaded.graph.lowered, sema, effective);
     if (generated.failed) {
         print_entries(
             loaded.graph,
@@ -456,6 +479,7 @@ pub fn build_file(
     options: cg::CgOptions,
     link_args: [String],
     roots: mods::ModStdRoots,
+    setup: &var PluginHostSetup,
 ) -> Bool {
     var target = output;
     if (target == "") {
@@ -464,13 +488,24 @@ pub fn build_file(
     target = with_exe(target);
     match (fs::exists(path)) {
         case true => {
-            match (analyze_root(path, roots, json, digest, options)) {
+            match (analyze_root(path, roots, json, digest, options, setup)) {
                 case some(generated) => {
                     let ll_path = ll_output_path(target);
                     fs::write_text(ll_path, generated.ir);
                     if (llvm_only) {
                         print("emitted " + ll_path + "\n");
                         return true;
+                    }
+                    var bridge_path = "";
+                    if (setup.bridge != "") {
+                        bridge_path = ll_path + ".plugins.c";
+                        match (fs::write_text(bridge_path, setup.bridge)) {
+                            case ok(_) => {}
+                            case err(error) => {
+                                eprintln(format("tess: cannot write {}: {}", bridge_path, error.message));
+                                return false;
+                            }
+                        }
                     }
                     let runtime = find_runtime_path(target);
                     if (runtime == "") {
@@ -489,6 +524,9 @@ pub fn build_file(
                     args.push("-Wno-override-module");
                     args.push(ll_path);
                     args.push(runtime);
+                    if (bridge_path != "") {
+                        args.push(bridge_path);
+                    }
                     args.push("-o");
                     args.push(target);
                     var link_index = 0;
@@ -498,6 +536,7 @@ pub fn build_file(
                     }
                     match (process::run(clang, args)) {
                         case ok(result) => {
+                            remove_if_exists(bridge_path);
                             if (result.code != 0) {
                                 eprintln(result.stderr);
                                 return false;
@@ -511,6 +550,7 @@ pub fn build_file(
                             return true;
                         }
                         case err(error) => {
+                            remove_if_exists(bridge_path);
                             eprintln(format("tess: cannot run clang `{}`: {}", clang, error.message));
                             return false;
                         }
@@ -567,6 +607,7 @@ pub fn run_file(
     digest: Bool,
     link_args: [String],
     roots: mods::ModStdRoots,
+    setup: &var PluginHostSetup,
 ) -> Int {
     var target = output;
     var cleanup = true;
@@ -582,8 +623,10 @@ pub fn run_file(
         source_file: path,
         test_mode: false,
         lib_mode: false,
+        externs: [],
+        bridge: "",
     };
-    if (!build_file(path, target, false, false, json, digest, false, options, link_args, roots)) {
+    if (!build_file(path, target, false, false, json, digest, false, options, link_args, roots, setup)) {
         if (cleanup) {
             remove_if_exists(target);
             remove_if_exists(ll_output_path(target));
@@ -701,8 +744,11 @@ pub fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int,
         source_file: suite.file,
         test_mode: true,
         lib_mode: false,
+        externs: [],
+        bridge: "",
     };
-    if (!build_file(suite.file, exe, false, false, json, false, false, options, [], roots)) {
+    var test_setup = plugin_setup_empty();
+    if (!build_file(suite.file, exe, false, false, json, false, false, options, [], roots, &var test_setup)) {
         remove_if_exists(exe);
         remove_if_exists(ll_output_path(exe));
         var x = 0;
@@ -1002,7 +1048,9 @@ pub fn usage() -> Unit {
     print("  --format=tap|json       Test report format (default tap)\n");
     print("  --format=md|html        Documentation format for `doc` (default md)\n");
     print("  --lib                   Build/check a cdylib from `tess.toml`\n");
-    print("  --manifest <path>       Manifest path for `--lib` (default tess.toml)\n");
+    print("  --manifest <path>       Manifest path (default tess.toml; host plugins use the same file)\n");
+    print("  --plugin-mode=dynamic|static\n");
+    print("                          `build`/`run`: plugin build mode (overrides `[build] plugin-mode`)\n");
     print("  --llvm-only             `build`: write `<output-stem>.ll` only; do not link (bootstrap only)\n");
     print("  --stdlib-dir <dir>      Standard-library root (repeatable; absolute path only)\n");
     print("  --diag-digest           Internal: print one `<code> <line> <col> <end_line> <end_col>`\n");
@@ -1102,6 +1150,7 @@ pub fn main() -> Unit {
     var passthrough: [String] = [];
     var link_args: [String] = [];
     var stdlib_dirs: [String] = [];
+    var plugin_mode = "";
     var after_separator = false;
     var i = 1;
     while (i < args.len()) {
@@ -1142,6 +1191,13 @@ pub fn main() -> Unit {
             }
         } else if (arg.starts_with("--manifest=")) {
             manifest = strip_prefix(arg, "--manifest=");
+        } else if (arg == "--plugin-mode") {
+            i = i + 1;
+            if (i < args.len()) {
+                plugin_mode = args[i];
+            }
+        } else if (arg.starts_with("--plugin-mode=")) {
+            plugin_mode = strip_prefix(arg, "--plugin-mode=");
         } else if (arg == "--library") {
             i = i + 1;
             if (i < args.len()) {
@@ -1199,6 +1255,11 @@ pub fn main() -> Unit {
     }
 
     let lib_mode = lib_flag && (mode == "check" || mode == "build");
+    if (plugin_mode != "" && mode != "build" && mode != "run") {
+        eprintln("tess: `--plugin-mode` is only accepted by `build` and `run`");
+        cli::exit(2);
+        return;
+    }
     if (mode == "abi") {
         if (files.len() < 1) {
             eprintln("tess: usage: abi verify <file.tessabi.json> | diff <a.json> <b.json>");
@@ -1251,12 +1312,7 @@ pub fn main() -> Unit {
                 cli::exit(2);
                 return;
             }
-            if (library != "") {
-                eprintln("tess: abi verify: `--library` cross-checks require the M12 loader; only manifest verification is available in v0.3 M10");
-                cli::exit(2);
-                return;
-            }
-            cli::exit(abi_verify_command(files[1]));
+            cli::exit(abi_verify_command(files[1], library));
             return;
         }
         if (action == "diff") {
@@ -1289,16 +1345,30 @@ pub fn main() -> Unit {
             cli::exit(2);
             return;
         }
+        var setup = plugin_setup(manifest_path, manifest != "", plugin_mode, json, digest, roots, link_args, true);
+        if (setup.status != 0) {
+            cli::exit(setup.status);
+            return;
+        }
         let options = cg::CgOptions {
             debug: debug,
             json_errors: json_errors,
             source_file: path,
             test_mode: false,
             lib_mode: false,
+            externs: [],
+            bridge: "",
         };
-        if (!build_file(path, output, emit_llvm, llvm_only, json, digest, true, options, link_args, roots)) {
+        if (!build_file(path, output, emit_llvm, llvm_only, json, digest, true, options, link_args, roots, &var setup)) {
             cli::exit(1);
             return;
+        }
+        if (setup.mode == "static") {
+            var b = 0;
+            while (b < setup.bundled.len()) {
+                print("bundled " + setup.bundled[b] + "\n");
+                b = b + 1;
+            }
         }
         return;
     }
@@ -1309,7 +1379,12 @@ pub fn main() -> Unit {
             cli::exit(2);
             return;
         }
-        let code = run_file(path, output, passthrough, debug, json_errors, json, digest, link_args, roots);
+        var run_setup = plugin_setup(manifest_path, manifest != "", plugin_mode, json, digest, roots, link_args, true);
+        if (run_setup.status != 0) {
+            cli::exit(run_setup.status);
+            return;
+        }
+        let code = run_file(path, output, passthrough, debug, json_errors, json, digest, link_args, roots, &var run_setup);
         cli::exit(code);
         return;
     }
@@ -1372,10 +1447,18 @@ pub fn main() -> Unit {
         cli::exit(2);
         return;
     }
+    var check_setup = plugin_setup_empty();
+    if (!syntax_only) {
+        check_setup = plugin_setup(manifest_path, manifest != "", "", json, digest, roots, link_args, false);
+        if (check_setup.status != 0) {
+            cli::exit(check_setup.status);
+            return;
+        }
+    }
     i = 0;
     while (i < collected.len()) {
         let path = collected[i];
-        let count = check_file_graph(path, roots, json, digest, syntax_only);
+        let count = check_file_graph(path, roots, json, digest, syntax_only, &var check_setup);
         if (count < 0) {
             errors = errors + 1;
             io_error = true;
@@ -1618,6 +1701,512 @@ pub fn abi_write(path: String, text: String) -> Bool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// M12A/M12B: host plugin setup (dynamic/static)
+// ---------------------------------------------------------------------------
+
+pub struct PluginHostSetup {
+    pub var status: Int,
+    pub var mode: String,
+    pub var specs: [abi::AbiPluginSpec],
+    pub var defs: [mods::ModPluginDef],
+    pub var externs: [cg::CgExtern],
+    pub var bridge: String,
+    pub var bundled: [String],
+}
+
+pub fn plugin_setup_empty() -> PluginHostSetup {
+    var specs: [abi::AbiPluginSpec] = [];
+    var defs: [mods::ModPluginDef] = [];
+    var externs: [cg::CgExtern] = [];
+    var bundled: [String] = [];
+    return PluginHostSetup {
+        status: 0,
+        mode: "",
+        specs: specs,
+        defs: defs,
+        externs: externs,
+        bridge: "",
+        bundled: bundled,
+    };
+}
+
+pub fn plugin_join(dir: String, rel: String) -> String {
+    if (dir == "" || dir == ".") {
+        return rel;
+    }
+    return path::join(dir, rel);
+}
+
+pub fn plugin_key_for_alias(items: [mods::ModPluginUnit], alias: String) -> String {
+    var i = 0;
+    while (i < items.len()) {
+        if (items[i].alias == alias) {
+            return items[i].key;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+pub fn plugin_contract_manifest(spec: abi::AbiPluginSpec) -> abi::AbiManifest {
+    var entries: [abi::AbiExportEntry] = [];
+    var i = 0;
+    while (i < spec.contract.exports.len()) {
+        entries.push(abi::AbiExportEntry {
+            name: spec.contract.exports[i].tess_name,
+            symbol: spec.contract.exports[i].symbol,
+            line: 0,
+            col: 0,
+        });
+        i = i + 1;
+    }
+    var plugins: [abi::AbiPlugin] = [];
+    return abi::AbiManifest {
+        package_name: spec.alias,
+        package_version: "0.3.0",
+        has_lib: true,
+        kind: "cdylib",
+        root: "source.tess",
+        abi: "c",
+        abi_version: spec.contract.abi_version,
+        has_abi_version: true,
+        exports: entries,
+        plugins: plugins,
+        plugin_mode: "",
+        has_build: false,
+    };
+}
+
+pub fn plugin_source_exports(spec: abi::AbiPluginSpec, roots: mods::ModStdRoots, json: Bool, digest: Bool) -> [abi::AbiExport]? {
+    let source = spec.source_path;
+    if (!fs::exists(source)) {
+        var diags: [tok::Diagnostic] = [];
+        diags.push(abi::abi_error("E9007",
+            "plugin `" + spec.alias + "` source not found: `" + source + "`", 1, 1));
+        print_diagnostics(source, diags, json, digest);
+        return none;
+    }
+    let loaded = mods::mod_load_graph(source, roots);
+    if (loaded.root_error != "") {
+        eprintln("tess: " + loaded.root_error);
+        return none;
+    }
+    var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
+    if (entries.len() > 0) {
+        print_entries(loaded.graph, sort_entries(entries), json, digest);
+        return none;
+    }
+    let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
+    if (sema.diagnostics.len() > 0) {
+        print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
+            json, digest);
+        return none;
+    }
+    let manifest = plugin_contract_manifest(spec);
+    var diags: [tok::Diagnostic] = [];
+    var manifest_diags: [tok::Diagnostic] = [];
+    let exports = abi::abi_build_exports(manifest, loaded.graph.lowered, &var diags, &var manifest_diags);
+    if (manifest_diags.len() > 0 || diags.len() > 0) {
+        var all: [tok::Diagnostic] = [];
+        var i = 0;
+        while (i < diags.len()) {
+            all.push(diags[i]);
+            i = i + 1;
+        }
+        i = 0;
+        while (i < manifest_diags.len()) {
+            all.push(manifest_diags[i]);
+            i = i + 1;
+        }
+        print_diagnostics(source, diagx::sort_diagnostics(all), json, digest);
+        return none;
+    }
+    return some(exports);
+}
+
+pub fn plugin_validate_source(spec: abi::AbiPluginSpec, roots: mods::ModStdRoots, json: Bool, digest: Bool) -> Bool {
+    match (plugin_source_exports(spec, roots, json, digest)) {
+        case none => {
+            return false;
+        }
+        case some(exports) => {
+            let source = spec.source_path;
+            var diags: [tok::Diagnostic] = [];
+            var matched: [String] = [];
+            var e = 0;
+            while (e < spec.contract.exports.len()) {
+                let expected = spec.contract.exports[e];
+                var found = false;
+                var actual_sig = "";
+                var a = 0;
+                while (a < exports.len()) {
+                    if (exports[a].name == expected.tess_name) {
+                        found = true;
+                        actual_sig = plug::plugin_source_signature(exports[a]);
+                    }
+                    a = a + 1;
+                }
+                if (!found) {
+                    diags.push(abi::abi_error("E9007",
+                        "plugin `" + spec.alias + "` source does not export `"
+                            + expected.tess_name + "`", 1, 1));
+                } else {
+                    let expected_sig = plug::plugin_contract_signature(expected);
+                    if (actual_sig != expected_sig) {
+                        diags.push(abi::abi_error("E9007",
+                            "plugin `" + spec.alias + "` export `" + expected.tess_name
+                                + "` signature differs from `.tessabi.json`: source `"
+                                + actual_sig + "`, contract `" + expected_sig + "`", 1, 1));
+                    }
+                    matched.push(expected.tess_name);
+                }
+                e = e + 1;
+            }
+            var a = 0;
+            while (a < exports.len()) {
+                if (!abi::abi_contains(matched, exports[a].name)) {
+                    diags.push(abi::abi_error("E9007",
+                        "plugin `" + spec.alias + "` source exports `" + exports[a].name
+                            + "` but the contract does not list it", 1, 1));
+                }
+                a = a + 1;
+            }
+            if (diags.len() > 0) {
+                print_diagnostics(source, diagx::sort_diagnostics(diags), json, digest);
+                return false;
+            }
+            return true;
+        }
+    }
+}
+
+pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: mods::ModStdRoots,
+    json: Bool, digest: Bool, link_args: [String]) -> Bool {
+    let source = spec.source_path;
+    let loaded = mods::mod_load_graph(source, roots);
+    if (loaded.root_error != "") {
+        eprintln("tess: " + loaded.root_error);
+        return false;
+    }
+    var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
+    if (entries.len() > 0) {
+        print_entries(loaded.graph, sort_entries(entries), json, digest);
+        return false;
+    }
+    let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
+    if (sema.diagnostics.len() > 0) {
+        print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
+            json, digest);
+        return false;
+    }
+    let manifest = plugin_contract_manifest(spec);
+    var diags: [tok::Diagnostic] = [];
+    var manifest_diags: [tok::Diagnostic] = [];
+    let exports = abi::abi_build_exports(manifest, loaded.graph.lowered, &var diags, &var manifest_diags);
+    if (manifest_diags.len() > 0 || diags.len() > 0) {
+        var all: [tok::Diagnostic] = [];
+        var i = 0;
+        while (i < diags.len()) {
+            all.push(diags[i]);
+            i = i + 1;
+        }
+        i = 0;
+        while (i < manifest_diags.len()) {
+            all.push(manifest_diags[i]);
+            i = i + 1;
+        }
+        print_diagnostics(source, diagx::sort_diagnostics(all), json, digest);
+        return false;
+    }
+    let used = abi_collect_used(exports);
+    let structs = abi::abi_layout_structs(loaded.graph.lowered, used, &var diags);
+    if (diags.len() > 0) {
+        print_diagnostics(source, diagx::sort_diagnostics(diags), json, digest);
+        return false;
+    }
+    let artifacts = abi::abi_generate(manifest, exports, structs);
+    let dist = plugin_join(manifest_dir, "dist");
+    let lib_dir = path::join(dist, spec.alias);
+    let target_dir = path::join(lib_dir, plug::plugin_target());
+    abi_mkdir(dist);
+    abi_mkdir(lib_dir);
+    abi_mkdir(target_dir);
+    let abi_header_path = path::join(dist, "tess_abi.h");
+    let header_path = path::join(lib_dir, spec.alias + ".h");
+    let json_path = path::join(lib_dir, spec.alias + ".tessabi.json");
+    let export_path = path::join(lib_dir, "exports.c");
+    let info_path = path::join(lib_dir, "abi_info.c");
+    if (!abi_write(abi_header_path, artifacts.abi_header)) { return false; }
+    if (!abi_write(header_path, artifacts.header)) { return false; }
+    if (!abi_write(json_path, artifacts.manifest_json)) { return false; }
+    if (!abi_write(export_path, artifacts.export_c)) { return false; }
+    if (!abi_write(info_path, artifacts.info_c)) { return false; }
+    let options = cg::CgOptions {
+        debug: false,
+        json_errors: false,
+        source_file: source,
+        test_mode: false,
+        lib_mode: true,
+        externs: [],
+        bridge: "",
+    };
+    let generated = cg::cg_compile_program_with(loaded.graph.lowered, sema, options);
+    if (generated.failed) {
+        print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, generated.diagnostics)),
+            json, digest);
+        return false;
+    }
+    let ll_path = path::join(lib_dir, spec.alias + ".ll");
+    if (!abi_write(ll_path, generated.ir)) { return false; }
+    let lib_path = path::join(target_dir, spec.alias + "." + plug::plugin_ext());
+    let runtime = find_runtime_path(lib_path);
+    if (runtime == "") {
+        eprintln("tess: cannot generate runtime.c; set TESS_RUNTIME_C");
+        return false;
+    }
+    let clang = find_clang_path();
+    var linked = abi_link_shared(clang, lib_path, ll_path, export_path, info_path, runtime, link_args, 0);
+    if (!linked) {
+        linked = abi_link_shared(clang, lib_path, ll_path, export_path, info_path, runtime, link_args, 1);
+    }
+    if (!linked) {
+        return false;
+    }
+    print("built " + lib_path + "\n");
+    return true;
+}
+
+pub fn plugin_setup(
+    manifest_path: String,
+    explicit: Bool,
+    cli_mode: String,
+    json: Bool,
+    digest: Bool,
+    roots: mods::ModStdRoots,
+    link_args: [String],
+    build_libs: Bool,
+) -> PluginHostSetup {
+    var setup = plugin_setup_empty();
+    var path_text = manifest_path;
+    if (!explicit) {
+        path_text = "tess.toml";
+    }
+    if (!fs::exists(path_text)) {
+        if (explicit) {
+            eprintln("tess: manifest not found: " + path_text);
+            setup.status = 2;
+        }
+        return setup;
+    }
+    var source = "";
+    match (fs::read_text(path_text)) {
+        case ok(text) => { source = text; }
+        case err(error) => {
+            eprintln(format("tess: cannot read {}: {}", path_text, error.message));
+            setup.status = 2;
+            return setup;
+        }
+    }
+    var manifest_diags: [tok::Diagnostic] = [];
+    let manifest = abi::abi_parse_manifest(source, &var manifest_diags);
+    if (manifest_diags.len() > 0) {
+        print_diagnostics(path_text, diagx::sort_diagnostics(manifest_diags), json, digest);
+        setup.status = 1;
+        return setup;
+    }
+    var mode = "dynamic";
+    if (cli_mode != "") {
+        if (cli_mode != "dynamic" && cli_mode != "static") {
+            eprintln("tess: `--plugin-mode` must be `dynamic` or `static`, found `" + cli_mode + "`");
+            setup.status = 2;
+            return setup;
+        }
+        mode = cli_mode;
+    } else if (manifest.plugin_mode != "") {
+        mode = manifest.plugin_mode;
+    }
+    setup.mode = mode;
+    if (manifest.plugins.len() == 0) {
+        return setup;
+    }
+    let manifest_dir = path::dirname(path_text);
+    var diags: [tok::Diagnostic] = [];
+    var p = 0;
+    while (p < manifest.plugins.len()) {
+        let item = manifest.plugins[p];
+        if (mode == "static" && item.source == "") {
+            diags.push(abi::abi_error("E9007",
+                "plugin `" + item.alias + "` requires `source` in static mode", item.line, 1));
+        }
+        if (mode == "dynamic" && item.path == "" && item.source == "") {
+            diags.push(abi::abi_error("E9008",
+                "plugin `" + item.alias + "` requires `path` or `source` in dynamic mode",
+                item.line, 1));
+        }
+        let abi_path = plugin_join(manifest_dir, item.abi);
+        var contract_text = "";
+        match (fs::read_text(abi_path)) {
+            case ok(text) => { contract_text = text; }
+            case err(error) => {
+                diags.push(abi::abi_error("E9005",
+                    "plugin `" + item.alias + "` cannot read `" + item.abi + "`: " + error.message,
+                    item.line, 1));
+            }
+        }
+        var contract = abi::abi_contract_empty();
+        if (contract_text != "") {
+            contract = abi::abi_parse_contract(contract_text);
+            if (!contract.valid) {
+                diags.push(abi::abi_error("E9005",
+                    "plugin `" + item.alias + "` has an invalid `.tessabi.json`: "
+                        + contract.error, item.line, 1));
+            } else if (abi::abi_contract_has_struct_ref(contract)) {
+                diags.push(abi::abi_error("E9005",
+                    "plugin `" + item.alias + "` uses a struct reference in an export; "
+                        + "v0.3 L2 supports scalars, `&String`, arrays and `Result` only",
+                    item.line, 1));
+            }
+        }
+        p = p + 1;
+        if (diags.len() > 0 || !contract.valid || contract_text == "") {
+            continue;
+        }
+        var source_path = "";
+        var source_display = "";
+        if (item.source != "") {
+            source_path = plugin_join(manifest_dir, item.source);
+            source_display = source_path;
+        }
+        var lib_path = "";
+        if (mode == "dynamic") {
+            if (item.path != "") {
+                lib_path = plugin_join(manifest_dir, plug::plugin_expand_path(item.path));
+            } else if (source_path != "") {
+                lib_path = plugin_join(manifest_dir, "dist/" + item.alias + "/"
+                    + plug::plugin_target() + "/" + item.alias + "." + plug::plugin_ext());
+            }
+        }
+        var spec = abi::AbiPluginSpec {
+            alias: item.alias,
+            mode: mode,
+            contract: contract,
+            abi_path: abi_path,
+            abi_display: abi_path,
+            source_path: source_path,
+            source_display: source_display,
+            lib_path: lib_path,
+            sha256: item.sha256,
+            api_key: plug::plugin_api_key(item.alias),
+            source_key: plug::plugin_source_key(item.alias),
+        };
+        if (source_path != "") {
+            if (!plugin_validate_source(spec, roots, json, digest)) {
+                diags.push(abi::abi_error("E9007",
+                    "plugin `" + item.alias + "` source does not match its `.tessabi.json`",
+                    item.line, 1));
+            }
+        }
+        if (build_libs && mode == "dynamic" && lib_path != "" && item.path == "" && source_path != "") {
+            if (!plugin_build_lib(spec, manifest_dir, roots, json, digest, link_args)) {
+                diags.push(abi::abi_error("E9007",
+                    "plugin `" + item.alias + "` could not be built from `source`", item.line, 1));
+            }
+        }
+        setup.specs.push(spec);
+        var static_source = "";
+        var static_display = "";
+        if (mode == "static") {
+            static_source = source_path;
+            static_display = source_display;
+        }
+        setup.defs.push(mods::ModPluginDef {
+            alias: item.alias,
+            surface: plug::plugin_surface(contract, item.alias),
+            static_source: static_source,
+            static_display: static_display,
+        });
+    }
+    if (diags.len() > 0) {
+        print_diagnostics(path_text, diagx::sort_diagnostics(diags), json, digest);
+        setup.status = 1;
+        return setup;
+    }
+    if (mode == "static") {
+        var i = 0;
+        while (i < setup.specs.len()) {
+            setup.bundled.push(setup.specs[i].alias + " " + setup.specs[i].contract.hash);
+            i = i + 1;
+        }
+        setup.bundled = plugin_sort_lines(setup.bundled);
+    }
+    return setup;
+}
+
+pub fn plugin_sort_lines(items: [String]) -> [String] {
+    var remaining = items;
+    var out: [String] = [];
+    while (remaining.len() > 0) {
+        var best = 0;
+        var i = 1;
+        while (i < remaining.len()) {
+            if (remaining[i] < remaining[best]) {
+                best = i;
+            }
+            i = i + 1;
+        }
+        out.push(remaining[best]);
+        var next: [String] = [];
+        i = 0;
+        while (i < remaining.len()) {
+            if (i != best) {
+                next.push(remaining[i]);
+            }
+            i = i + 1;
+        }
+        remaining = next;
+    }
+    return out;
+}
+
+pub fn plugin_finalize(setup: &var PluginHostSetup, loaded: mods::ModLoaded) -> Unit {
+    var empty: [cg::CgExtern] = [];
+    setup.externs = empty;
+    var i = 0;
+    while (i < setup.specs.len()) {
+        let api_key = plugin_key_for_alias(loaded.plugin_api, setup.specs[i].alias);
+        let source_key = plugin_key_for_alias(loaded.plugin_source_units, setup.specs[i].alias);
+        if (api_key != "") {
+            setup.specs[i].api_key = api_key;
+        }
+        if (source_key != "") {
+            setup.specs[i].source_key = source_key;
+        }
+        var e = 0;
+        while (e < setup.specs[i].contract.exports.len()) {
+            let export = setup.specs[i].contract.exports[e];
+            setup.externs.push(cg::CgExtern {
+                name: setup.specs[i].api_key + "::__tess_ffi_" + export.tess_name,
+                symbol: plug::plugin_bridge_symbol(setup.specs[i].alias, export.tess_name),
+            });
+            e = e + 1;
+        }
+        i = i + 1;
+    }
+    setup.bridge = plug::plugin_bridge(setup.specs, setup.mode);
+    return;
+}
+
+pub fn plugin_extern_names(externs: [cg::CgExtern]) -> [String] {
+    var out: [String] = [];
+    var i = 0;
+    while (i < externs.len()) {
+        out.push(externs[i].name);
+        i = i + 1;
+    }
+    return out;
+}
+
 pub fn abi_replace_ext(path: String, ext: String) -> String {
     let chars = path.chars();
     var dot = -1;
@@ -1745,6 +2334,8 @@ pub fn abi_build_command(
                 source_file: manifest_path,
                 test_mode: false,
                 lib_mode: true,
+                externs: [],
+                bridge: "",
             };
             let generated = cg::cg_compile_program_with(project.program, project.sema, options);
             if (generated.failed) {
@@ -1808,7 +2399,7 @@ pub fn abi_hash_from_line(line: String) -> String {
     return "";
 }
 
-pub fn abi_verify_command(file: String) -> Int {
+pub fn abi_verify_command(file: String, library: String) -> Int {
     var text = "";
     match (fs::read_text(file)) {
         case ok(content) => {
@@ -1864,7 +2455,57 @@ pub fn abi_verify_command(file: String) -> Int {
         eprintln("abi verify: hash mismatch: recorded `" + hash_value + "`, computed `" + computed + "`");
         return 1;
     }
-    print("ok: schema=tess-abi/1 abiVersion=1 hash=" + hash_value + "\n");
+    var abi_version = 0;
+    i = 0;
+    while (i < lines.len()) {
+        if (lines[i].contains("\"abiVersion\":")) {
+            abi_version = abi::abi_json_int(lines[i], "abiVersion");
+        }
+        i = i + 1;
+    }
+    if (library != "") {
+        match (dynlib::open(library)) {
+            case ok(opened) => {
+                var module = opened;
+                var ok_library = true;
+                match (dynlib::abi_version(&module)) {
+                    case ok(actual) => {
+                        if (actual != abi_version) {
+                            eprintln("abi verify: library ABI version mismatch: expected "
+                                + abi_version.to_string() + ", found " + actual.to_string());
+                            ok_library = false;
+                        }
+                    }
+                    case err(error) => {
+                        eprintln("abi verify: cannot read `tess_abi_version`: " + error.message);
+                        ok_library = false;
+                    }
+                }
+                match (dynlib::info(&module)) {
+                    case ok(info) => {
+                        if (!info.contains(hash_value)) {
+                            eprintln("abi verify: library hashes do not match `" + hash_value + "`");
+                            ok_library = false;
+                        }
+                    }
+                    case err(error) => {
+                        eprintln("abi verify: cannot read `tess_abi_info`: " + error.message);
+                        ok_library = false;
+                    }
+                }
+                dynlib::close(&var module);
+                if (!ok_library) {
+                    return 1;
+                }
+            }
+            case err(error) => {
+                eprintln("abi verify: cannot load `" + library + "`: " + error.message);
+                return 1;
+            }
+        }
+    }
+    print("ok: schema=tess-abi/1 abiVersion=" + abi_version.to_string()
+        + " hash=" + hash_value + "\n");
     return 0;
 }
 
@@ -2190,8 +2831,11 @@ pub fn dap_build_debug(source: String, output: String, roots: mods::ModStdRoots)
         source_file: source,
         test_mode: false,
         lib_mode: false,
+        externs: [],
+        bridge: "",
     };
-    return build_file(source, output, false, false, false, false, false, options, [], roots);
+    var setup = plugin_setup_empty();
+    return build_file(source, output, false, false, false, false, false, options, [], roots, &var setup);
 }
 
 pub fn dap_proxy(lldb: String, has_program: Bool, program: String, program_args: [String]) -> Int {

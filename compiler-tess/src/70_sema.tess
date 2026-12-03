@@ -706,6 +706,9 @@ pub struct Checker {
     /// Canonical module key of the declaration currently being checked
     /// (`""` for the root module). Used for v0.4 `pub` field/method checks.
     pub var cur_module: String,
+    /// Compiler-generated extern declarations (plugin bridges) whose empty
+    /// bodies must not be checked.
+    pub var externs: [String],
 }
 
 impl Checker {
@@ -750,6 +753,7 @@ impl Checker {
             recorded: recorded,
             borrows: borrows,
             cur_module: "",
+            externs: [],
         };
     }
 
@@ -851,6 +855,27 @@ impl Checker {
             name: "Output",
             kind: "struct",
             generics: error_generics,
+        });
+
+        // M12: opaque `std::dynlib` handle.
+        let module_field = FieldInfo {
+            name: "handle",
+            ty: ty::Ty::TInt("Int64"),
+            mutable: false,
+            has_default: false,
+            is_pub: false,
+        };
+        let module_fields: [FieldInfo] = [module_field];
+        let module_generics: [String] = [];
+        self.structs.push(StructInfo {
+            name: "Module",
+            generics: module_generics,
+            fields: module_fields,
+        });
+        self.type_kinds.push(TypeKindEntry {
+            name: "Module",
+            kind: "struct",
+            generics: module_generics,
         });
 
         let error_ty = ty::Ty::TStruct("Error", []);
@@ -1063,6 +1088,48 @@ impl Checker {
             info: simple_fn("extension", extension_params, ty::Ty::TOption(ty::Ty::TString)),
         });
         self.modules.push(ModuleInfo { name: "std::path", functions: path_fns });
+
+        // std::dynlib (M12): inspection-only API for dynamic libraries.
+        var dynlib_fns: [ModuleFn] = [];
+        let dynlib_module_ty = ty::Ty::TStruct("Module", []);
+        let dynlib_error_ty = ty::Ty::TStruct("Error", []);
+        let dynlib_module_ref = ty::Ty::TRef(false, dynlib_module_ty);
+        let dynlib_module_mut = ty::Ty::TRef(true, dynlib_module_ty);
+        let open_params: [ty::Ty] = [string_ty];
+        dynlib_fns.push(ModuleFn {
+            name: "open",
+            info: simple_fn("open", open_params, ty::Ty::TResult(dynlib_module_ty,
+                dynlib_error_ty)),
+        });
+        let dynlib_close_params: [ty::Ty] = [dynlib_module_mut];
+        dynlib_fns.push(ModuleFn {
+            name: "close",
+            info: simple_fn("close", dynlib_close_params, ty::Ty::TUnit),
+        });
+        let version_params: [ty::Ty] = [dynlib_module_ref];
+        dynlib_fns.push(ModuleFn {
+            name: "abi_version",
+            info: simple_fn("abi_version", version_params,
+                ty::Ty::TResult(ty::Ty::TInt("Int64"), dynlib_error_ty)),
+        });
+        let info_params: [ty::Ty] = [dynlib_module_ref];
+        dynlib_fns.push(ModuleFn {
+            name: "info",
+            info: simple_fn("info", info_params,
+                ty::Ty::TResult(string_ty, dynlib_error_ty)),
+        });
+        let has_symbol_params: [ty::Ty] = [dynlib_module_ref, string_ty];
+        dynlib_fns.push(ModuleFn {
+            name: "has_symbol",
+            info: simple_fn("has_symbol", has_symbol_params,
+                ty::Ty::TResult(ty::Ty::TBool, dynlib_error_ty)),
+        });
+        let last_error_params: [ty::Ty] = [dynlib_module_ref];
+        dynlib_fns.push(ModuleFn {
+            name: "last_error",
+            info: simple_fn("last_error", last_error_params, string_ty),
+        });
+        self.modules.push(ModuleInfo { name: "std::dynlib", functions: dynlib_fns });
 
         var string_fns: [ModuleFn] = [];
         let byte_slice_params: [ty::Ty] = [string_ty, ty::Ty::TInt("Int64"), ty::Ty::TInt("Int64")];
@@ -1842,11 +1909,16 @@ impl Checker {
                 }
                 case DFn(decl) => {
                     self.cur_module = Checker::module_prefix(decl.name.name);
-                    match (self.find_fn(decl.name.name)) {
-                        case some(info) => {
-                            self.check_fn(info, decl.body, ty::Ty::TErr, false);
+                    if (contains_str(self.externs, decl.name.name)) {
+                        // Compiler-generated extern (plugin bridge): the
+                        // signature is registered, the empty body is skipped.
+                    } else {
+                        match (self.find_fn(decl.name.name)) {
+                            case some(info) => {
+                                self.check_fn(info, decl.body, ty::Ty::TErr, false);
+                            }
+                            case none => {}
                         }
-                        case none => {}
                     }
                 }
                 case DImpl(_, self_ty_expr, methods) => {
@@ -4439,7 +4511,15 @@ pub fn impl_numeric_bound(bound: String) -> Bool {
 }
 
 pub fn check_program_semantics_typed(program: ast::Program) -> SemaOutput {
+    var externs: [String] = [];
+    return check_program_semantics_typed_with(program, externs);
+}
+
+/// Like `check_program_semantics_typed`, but skips the bodies of the given
+/// compiler-generated extern declarations (plugin bridges).
+pub fn check_program_semantics_typed_with(program: ast::Program, externs: [String]) -> SemaOutput {
     var checker = Checker::new();
+    checker.externs = externs;
     checker.install_prelude();
     checker.collect(program);
     checker.check_items(program);

@@ -71,7 +71,7 @@ compiler-tess/
 
 前置：Rust 参考实现已构建（`compiler/target/debug/tessc.exe`），本机有 clang 与 `compiler/src/runtime.c`；Windows 下还需 LLVM 自带的 `llvm-rc.exe`（可用 `TESS_LLVM_RC` 指定）用于嵌入图标与版本信息。
 
-`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.4.1.0`）。版本号唯一来源是 `compiler/Cargo.toml` 的 `package.version`（即参考实现的 `CARGO_PKG_VERSION`）：`build.sh` 调用 `gen_version_src.py` 补零为四段生成 `src/84_version.tess`，`tess --version` 与 `--help` 头部从该片段读取；`build.sh` 还会校验 `resources/tess.rc` 的 `ProductVersion` 与之一致，不一致即退出 2。
+`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.4.2.0`）。版本号唯一来源是 `compiler/Cargo.toml` 的 `package.version`（即参考实现的 `CARGO_PKG_VERSION`）：`build.sh` 调用 `gen_version_src.py` 补零为四段生成 `src/84_version.tess`，`tess --version` 与 `--help` 头部从该片段读取；`build.sh` 还会校验 `resources/tess.rc` 的 `ProductVersion` 与之一致，不一致即退出 2。
 
 Windows PowerShell 下可用 `build.ps1` 完成**最小构建**：它定位 `compiler/target/debug/tessc.exe`（可用 `-Tessc` 或 `TESS__TESSC` 覆盖），缺失时先在 `compiler/` 执行 `cargo build`，随后调用 `tessc build -o build/tess.exe src/90_main.tess`。它**不**重新生成 `src/84_version.tess` / `src/85_runtime_src.tess`，**不**嵌入 `resources/tess.rc` 的图标与版本信息，也**不**执行版本校验与 `--diag-digest` 自检；需要这些能力时仍使用 `build.sh`。`verify.ps1` 对应 `verify.sh`，会先调用 `build.ps1` 再运行完整的 M5–M17 一致性与 ABI 测试。
 
@@ -147,7 +147,7 @@ compiler-tess/build/tess.exe dap path/to/main.tess -- arg1 arg2
 
 ## v0.3 M10–M11：动态库
 
-`87_abi.tess` 实现与参考端一致的严格 TOML 子集解析、FFI 校验、确定性头文件/`.tessabi.json` 生成与 FNV-1a 哈希；`87_abi_cmd.tess` 提供 `check --lib`、`build --lib`、`abi verify|diff`。
+`87_abi.tess` 实现与参考端一致的严格 TOML 子集解析、FFI 校验、确定性头文件/`.tessabi.json` 生成与 FNV-1a 哈希；驱动内联的 ABI 命令提供 `check --lib`、`build --lib`、`abi verify|diff`。
 
 ```bash
 compiler-tess/build/tess.exe check  --lib --manifest path/to/tess.toml
@@ -158,7 +158,19 @@ compiler-tess/build/tess.exe abi diff old.json new.json
 
 - `build --lib` 以 `lib_mode` 生成隐藏可见性的内部符号、不生成 `main`，并链接生成的 C 包装（`exports.c`）、`abi_info.c` 与内嵌 `runtime.c`（`-DTESS_CDYLIB`）。
 - 同一 `math` 夹具生成的头文件与清单与 Rust 参考端**逐字节一致**；`verify.sh` 对 E9001–E9006 比较两端错误码集合并运行 C 消费夹具。
-- M12A/M12B 的 L2 插件（`plugin::<别名>`、加载器、`R11xx`、`std::dynlib`、dynamic/static）尚未在自举端镜像；当前仅 `tessc` 支持，自举编译器遇到插件清单会明确报错。
+- M12A/M12B 的 L2 插件已镜像：`87_plugin.tess` 生成 `plugin::<别名>` 合成模块与 C 桥接，`46_modules.tess` 注入模块键 `plugin_<别名>_api` / `plugin_<别名>`，`70_sema.tess` 跳过 extern 函数体并注册 `std::dynlib`，`80_codegen.tess` 声明桥接符号并生成 dynlib 原语。
+
+```bash
+# dynamic：先按契约把 source 构建为 dist/<别名>/<target>/<别名>.dll，再链接宿主
+compiler-tess/build/tess.exe build --plugin-mode=dynamic host/src/main.tess
+# static：插件源码编入宿主模块图，只产单个 exe
+compiler-tess/build/tess.exe build --plugin-mode=static host/src/main.tess
+# 校验清单并与真实库交叉比对
+compiler-tess/build/tess.exe abi verify dist/math/math.tessabi.json --library dist/math/x86_64-pc-windows-msvc/math.dll
+```
+
+- 桥接 C 使用自举端内部 ABI（`&String` 为 `TessString *`）；static 直接调用 `tess_fn_plugin_<别名>__<fn>` 并安装 panic 守卫，dynamic 通过 `tess_plugin_open`/`tess_plugin_symbol` 惰性加载。
+- 无静默回退：static 缺 `source` 报 `E9007`，dynamic 缺 `path` 且无 `source` 报 `E9008`；插件 panic 在两种模式下均映射为 `R1104`。
 
 ## 一致性验收
 
@@ -177,7 +189,7 @@ compiler-tess/verify.sh
 
 - 语义检查为**核心子集**：trait bound 覆盖内联/`where` 合并与实参满足性校验，但不做 trait 继承/关联类型推导；借用检查跟踪存储借用的作用域活跃性（存入局部变量报 E5003，活跃期内冲突报 E5001），不做控制流敏感或结构深层逃逸分析；类型别名循环在使用点以 E3004 检测（不做声明期立即检测）。
 - `match` 穷尽性按 enum/Option/Result/Bool/default 判定；`int`/`String` 等非枚举匹配必须带 `default`（与参考实现一致）。
-- 单文件仍是模块；v0.4 已支持相对路径文件引入与可配置标准库目录导入（M13–M17，双端一致）。动态模块加载（v0.3 M12A/M12B）目前仅在 `tessc` 实现，自举端待镜像。`fmt`/`doc` 不加载依赖；`--syntax-only` 只解析根文件。跨模块私有字段/方法访问的 E3002 由语义检查器在降级后的程序上按模块键判定。
+- 单文件仍是模块；v0.4 已支持相对路径文件引入与可配置标准库目录导入（M13–M17，双端一致）。动态模块加载（v0.3 M12A/M12B）已双端实现，桥接 C 使用自举端内部 ABI。`fmt`/`doc` 不加载依赖；`--syntax-only` 只解析根文件。跨模块私有字段/方法访问的 E3002 由语义检查器在降级后的程序上按模块键判定。
 - 代码生成**实现 String/数组 ARC 回收**（v0.2 P0-1）：`let` 绑定、按值传参/返回、字段读写插入 `tess_str_retain`（数组为 `tess_array_clone`）；作用域退出、重赋值、`return`/`break`/`continue` 插入 `tess_str_release` / `tess_array_release`；`for ... in` 快照与表达式语句临时数组调用 `tess_array_release_temp`。普通赋值先 retain/clone 新值再释放旧值，`s = s`、`a = a` 安全。struct/enum 字段中的 String/数组与嵌套 struct/enum 会随复制递归 retain/clone、随作用域退出/重赋值/字段替换递归 release（含 enum/Option/Result 载荷）；数组元素本身为 struct/enum 时其字段仍不递归回收（与参考实现一致的已知约束）。数组 16 字节对象外壳与参考实现一样不随局部作用域释放，但共享缓冲会按引用计数回收。
 - 数组 `push` 与参考实现一致：调用共享运行时的 `tess_array_buf_reserve`，容量不足时按 `max(需要长度, cap×2)` 分配新缓冲并搬移存活元素（空数组初始容量 4），后续 `push` 复用该缓冲；生成程序与自举编译器自身均为摊还 O(1)、缓冲占用 O(n)，避免每次 `push` 精确扩容并整份拷贝导致的内存膨胀。
 - 整数溢出不注入 `panic[R1xxx]`，直接使用 LLVM 原生 `add`/`sub`/`mul`；整数转换不做收窄越界检查。
