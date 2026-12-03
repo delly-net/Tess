@@ -137,7 +137,7 @@ compiler-tess/verify.sh
 Windows PowerShell 下提供对应脚本：
 
 ```powershell
-# 最小构建（不嵌入图标/版本资源；完整资源构建用 build.sh）
+# 默认嵌入图标 + VERSIONINFO；加 -NoResources 为最小构建
 powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\build.ps1
 
 # 构建 + M5–M17 一致性、v0.4 双端对照与 C ABI 产物校验
@@ -170,19 +170,19 @@ Tess/
 ├── compiler/                    # Rust 参考编译器（crate `tessc`，二进制 `tessc` / `tess`）
 │   ├── src/                     # 词法、语法、AST、语义检查、LLVM 代码生成、CLI
 │   ├── src/runtime.c            # C 运行时：字符串、数组、标准库原语
-│   └── tests/                   # fixtures 与集成测试（M0–M11）
+│   └── tests/                   # fixtures 与集成测试（M0–M12B 与 v0.4 M13–M17）
 ├── compiler-tess/               # 用 Tess 编写的自举编译器
 │   ├── src/*.tess               # Prelude、词法、语法、AST、语义、代码生成、工具链
 │   ├── build.sh                 # 由模块图根 `src/90_main.tess` 用 `tessc` 构建
-│   ├── build.ps1                # Windows PowerShell 最小构建（调用 `tessc build`）
-│   ├── verify.sh                # 构建并运行一致性与自举测试
+│   ├── build.ps1                # Windows PowerShell 构建；默认嵌入图标/VERSIONINFO，-NoResources 跳过
+│   ├── verify.sh                # 构建并运行 M5–M17 一致性、v0.4 双端对照与 C ABI 校验
 │   └── verify.ps1               # Windows PowerShell 版 verify.sh
 ├── design/
 │   ├── grammar/Tess基础语法规范.md   # 语言规范
 │   ├── plan/v0.2升级计划.md          # v0.2 升级计划
 │   ├── plan/v0.3升级计划.md          # v0.3 动态库升级计划
 │   ├── plan/v0.4升级计划.md          # v0.4 文件引入升级计划
-│   └── icon/tess.png             # 项目 logo
+│   └── icon/                     # 项目 logo（tess.svg 矢量源、tess.png 导出、tess.ico 资源）
 ├── demo/hello/                  # Hello-world 示例与生成产物
 ├── output/                      # 生成的文档
 ├── LICENSE                      # MIT
@@ -316,7 +316,7 @@ tess build --plugin-mode=static  host.tess  # 单个 exe，插件源码编入
 [`compiler-tess/`](compiler-tess/README.md) 是一个用 Tess 编写、面向 Tess 的编译器：
 
 - 源码是普通 `.tess` 模块，通过 `import "..." as ...;` 关联（根为 `compiler-tess/src/90_main.tess`），经 Rust 参考编译器构建为原生 `tess` 可执行文件；不再文本拼接。
-- [`verify.sh`](compiler-tess/verify.sh) 构建自举编译器并运行 M5–M8 一致性与自举测试。
+- [`verify.sh`](compiler-tess/verify.sh) 构建自举编译器并运行 M5–M17 一致性与自举测试、v0.4 双端对照与 C ABI 产物校验。
 - 一致性契约按**错误码与行列区间**与参考实现比较；诊断消息文本允许差异。
 - `compiler/src/runtime.c` 会内嵌进自举编译器，因此产出的 `tess` 可执行文件能够单文件分发与使用。
 - v0.4 文件引入与可配置标准库根在双端落地；自举编译器以完整管线检查自身模块图（零诊断）。

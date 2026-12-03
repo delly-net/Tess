@@ -137,7 +137,7 @@ compiler-tess/verify.sh
 Windows PowerShell equivalents:
 
 ```powershell
-# Minimal build (no icon/version resource embedding; use build.sh for the full build)
+# Embeds icon + VERSIONINFO by default; add -NoResources for a minimal build
 powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\build.ps1
 
 # Build plus M5-M17 consistency, v0.4 parity, and C ABI artifact checks
@@ -170,19 +170,19 @@ Tess/
 ├── compiler/                    # Rust reference compiler (crate `tessc`, binary `tessc` / `tess`)
 │   ├── src/                     # Lexer, parser, AST, semantic checks, LLVM codegen, CLI
 │   ├── src/runtime.c            # C runtime: strings, arrays, stdlib primitives
-│   └── tests/                   # Fixtures and integration tests (M0–M11)
+│   └── tests/                   # Fixtures and integration tests (M0–M12B and v0.4 M13–M17)
 ├── compiler-tess/               # Self-hosted compiler written in Tess
 │   ├── src/*.tess               # Prelude, lexer, parser, AST, semantics, codegen, toolchain
 │   ├── build.sh                 # Build from the module-graph root with `tessc`
-│   ├── build.ps1                # Windows PowerShell minimal build (calls `tessc build`)
-│   ├── verify.sh                # Build and run consistency / self-hosting tests
+│   ├── build.ps1                # Windows PowerShell build; embeds icon/VERSIONINFO unless -NoResources
+│   ├── verify.sh                # Build and run M5–M17 consistency, v0.4 parity, and C ABI checks
 │   └── verify.ps1               # Windows PowerShell version of verify.sh
 ├── design/
 │   ├── grammar/Tess基础语法规范.md   # Language specification
 │   ├── plan/v0.2升级计划.md          # v0.2 upgrade plan
 │   ├── plan/v0.3升级计划.md          # v0.3 dynamic-library upgrade plan
 │   ├── plan/v0.4升级计划.md          # v0.4 file-import upgrade plan
-│   └── icon/tess.png             # Project logo
+│   └── icon/                     # Project logo (tess.svg source, tess.png export, tess.ico resource)
 ├── demo/hello/                  # Hello-world sample and generated artifacts
 ├── output/                      # Generated documentation
 ├── LICENSE                      # MIT
@@ -316,7 +316,7 @@ Status: ✅ shipped · 🚧 in progress · 📋 planned.
 [`compiler-tess/`](compiler-tess/README.md) is a compiler written in Tess, for Tess:
 
 - Its sources are plain `.tess` modules connected by `import "..." as ...;` (root: `compiler-tess/src/90_main.tess`) and compiled by the Rust reference compiler into a native `tess` executable; there is no textual concatenation.
-- [`verify.sh`](compiler-tess/verify.sh) builds the bootstrap compiler and runs the M5–M8 consistency and self-hosting tests.
+- [`verify.sh`](compiler-tess/verify.sh) builds the bootstrap compiler and runs the M5–M17 consistency and self-hosting tests, v0.4 parity checks, and C ABI artifact checks.
 - The consistency contract compares **error codes and line/column spans** with the reference implementation; diagnostic message wording may differ.
 - v0.4 file imports and configurable standard library roots are implemented in both compilers; the bootstrap compiler checks its own module graph with zero diagnostics.
 - `compiler/src/runtime.c` is embedded into the bootstrap compiler, so the resulting `tess` executable can be distributed and used on its own.
