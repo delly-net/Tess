@@ -30,7 +30,9 @@
 compiler-tess/
 ├── README.md
 ├── build.sh                 # 由模块图根 src/90_main.tess 构建（不再文本拼接）
+├── build.ps1                # Windows PowerShell 最小构建：调用 tessc build 产出 build/tess.exe
 ├── verify.sh                # 构建 + M5–M11 一致性 + v0.4 M13–M17 双端一致性
+├── verify.ps1               # Windows PowerShell 版 verify.sh
 ├── verify_v04.py            # v0.4 引导端与参考实现的诊断/运行/标准库对照
 ├── gen_runtime_src.py       # 由 compiler/src/runtime.c 生成内嵌 runtime 片段
 ├── gen_version_src.py       # 由 compiler/Cargo.toml 生成版本片段
@@ -71,9 +73,19 @@ compiler-tess/
 
 `build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.4.0.0`）。版本号唯一来源是 `compiler/Cargo.toml` 的 `package.version`（即参考实现的 `CARGO_PKG_VERSION`）：`build.sh` 调用 `gen_version_src.py` 补零为四段生成 `src/84_version.tess`，`tess --version` 与 `--help` 头部从该片段读取；`build.sh` 还会校验 `resources/tess.rc` 的 `ProductVersion` 与之一致，不一致即退出 2。
 
+Windows PowerShell 下可用 `build.ps1` 完成**最小构建**：它定位 `compiler/target/debug/tessc.exe`（可用 `-Tessc` 或 `TESS__TESSC` 覆盖），缺失时先在 `compiler/` 执行 `cargo build`，随后调用 `tessc build -o build/tess.exe src/90_main.tess`。它**不**重新生成 `src/84_version.tess` / `src/85_runtime_src.tess`，**不**嵌入 `resources/tess.rc` 的图标与版本信息，也**不**执行版本校验与 `--diag-digest` 自检；需要这些能力时仍使用 `build.sh`。`verify.ps1` 对应 `verify.sh`，会先调用 `build.ps1` 再运行完整的 M5–M17 一致性与 ABI 测试。
+
 ```bash
 # 仓库根目录
 compiler-tess/build.sh
+
+# Windows PowerShell（最小构建；verify.ps1 会先构建再跑完整测试）
+powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess/build.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess/verify.ps1
+
+# 指定 tessc 与输出路径
+powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess/build.ps1 `
+    -Tessc compiler/target/debug/tessc.exe -Output compiler-tess/build/tess.exe
 
 # 检查单个文件：默认执行词法+语法+语义检查（退出码 0/1/2）
 compiler-tess/build/tess.exe check path/to/file.tess

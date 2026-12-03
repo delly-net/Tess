@@ -133,6 +133,16 @@ Requires a built `compiler/target/debug/tessc` and `clang` on `PATH`:
 compiler-tess/verify.sh
 ```
 
+Windows PowerShell equivalents:
+
+```powershell
+# Minimal build (no icon/version resource embedding; use build.sh for the full build)
+powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\build.ps1
+
+# Build plus M5-M17 consistency, v0.4 parity, and C ABI artifact checks
+powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\verify.ps1
+```
+
 ## CLI at a Glance
 
 | Command | Description |
@@ -161,8 +171,10 @@ Tess/
 │   └── tests/                   # Fixtures and integration tests (M0–M11)
 ├── compiler-tess/               # Self-hosted compiler written in Tess
 │   ├── src/*.tess               # Prelude, lexer, parser, AST, semantics, codegen, toolchain
-│   ├── build.sh                 # Concatenate sources and build with `tessc`
-│   └── verify.sh                # Build and run consistency / self-hosting tests
+│   ├── build.sh                 # Build from the module-graph root with `tessc`
+│   ├── build.ps1                # Windows PowerShell minimal build (calls `tessc build`)
+│   ├── verify.sh                # Build and run consistency / self-hosting tests
+│   └── verify.ps1               # Windows PowerShell version of verify.sh
 ├── design/
 │   ├── grammar/Tess基础语法规范.md   # Language specification
 │   ├── plan/v0.2升级计划.md          # v0.2 upgrade plan

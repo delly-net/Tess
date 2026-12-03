@@ -1,0 +1,175 @@
+# Build the bootstrap compiler and run the M5-M11 consistency / self-hosting
+# tests, the v0.3 M10/M11 ABI artifact parity and consumer checks, and the
+# v0.4 M13-M17 module-graph tests on both the Rust reference compiler and the
+# bootstrap compiler (diagnostics, run output and standard-library resolution).
+#
+# Windows PowerShell counterpart of verify.sh.
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+
+$here = $PSScriptRoot
+$root = Split-Path -Parent $here
+
+function Stop-With([int]$Code, [string]$Message) {
+    [Console]::Error.WriteLine($Message)
+    exit $Code
+}
+
+function Assert-SameFile([string]$Expected, [string]$Actual) {
+    $expectedHash = (Get-FileHash -LiteralPath $Expected -Algorithm SHA256).Hash
+    $actualHash = (Get-FileHash -LiteralPath $Actual -Algorithm SHA256).Hash
+    if ($expectedHash -ne $actualHash) {
+        Stop-With 1 "abi artifacts differ: $Expected vs $Actual"
+    }
+}
+
+# Aggregate diagnostic codes like `grep -o 'E9[0-9]*' | sort | uniq -c` so the
+# Rust reference compiler and the bootstrap compiler can be compared on
+# (code, count) rather than byte-identical wording.
+# Windows PowerShell 5.1 turns redirected native stderr into a terminating
+# NativeCommandError when $ErrorActionPreference is Stop, so relax the
+# preference for the call only. Rendering through Out-String with a large width
+# matters: the default error formatter wraps lines at the console width, which
+# can split a diagnostic code such as `E9002` across lines and defeat the
+# code comparison.
+function Invoke-Captured([string]$Exe, [string[]]$Arguments, [string]$Path) {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $text = (& $Exe @Arguments 2>&1 | Out-String -Width 4096)
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
+    Set-Content -LiteralPath $Path -Value $text -Encoding UTF8
+}
+
+function Get-CodeCounts([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    $text = Get-Content -LiteralPath $Path -Raw
+    if (-not $text) { return '' }
+    $codes = [regex]::Matches($text, 'E9\d+') | ForEach-Object { $_.Value }
+    if (-not $codes) { return '' }
+    return ($codes | Sort-Object | Group-Object | ForEach-Object { '{0} {1}' -f $_.Count, $_.Name }) -join "`n"
+}
+
+& (Join-Path $here 'build.ps1')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+Push-Location (Join-Path $root 'compiler')
+try {
+    # m11's tests build C ABI libraries concurrently. On Windows,
+    # SystemTime::now() can return the same timestamp for two builds in one
+    # process, so they collide in the same tess-lib-<pid>-<stamp> temp
+    # directory and fail at link time; serialize this binary.
+    & cargo test --test m11 -- --test-threads=1
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    & cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m13 --test m14 --test m15 --test m17
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+finally {
+    Pop-Location
+}
+
+# v0.4 M13-M17: the bootstrap module graph must agree with the reference
+# compiler on diagnostics (code + span), run output and stdlib resolution.
+$python = $null
+foreach ($candidate in @('python', 'python3')) {
+    $command = Get-Command -Name $candidate -ErrorAction SilentlyContinue
+    if ($command) {
+        $python = $command.Source
+        break
+    }
+}
+if (-not $python) {
+    Stop-With 2 'python not found; needed to run verify_v04.py'
+}
+& $python (Join-Path $here 'verify_v04.py')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# M10/M11: the Rust reference compiler and the bootstrap compiler must emit
+# byte-identical headers and manifests for the same input. Artifacts are
+# written before linking, so this runs even when clang is unavailable.
+$tessc = Join-Path $root 'compiler/target/debug/tessc.exe'
+if (-not (Test-Path -LiteralPath $tessc -PathType Leaf)) {
+    $tessc = Join-Path $root 'compiler/target/debug/tessc'
+}
+$tess = Join-Path $here 'build/tess.exe'
+if (-not (Test-Path -LiteralPath $tess -PathType Leaf)) {
+    $tess = Join-Path $here 'build/tess'
+}
+
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ('tess-verify-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $work -Force | Out-Null
+try {
+    $manifest = Join-Path $root 'compiler/tests/fixtures/cdylib/math/tess.toml'
+
+    & $tessc build --lib --manifest $manifest -o (Join-Path $work 'rust') | Out-Null
+    & $tess build --lib --manifest $manifest -o (Join-Path $work 'tess') | Out-Null
+    Assert-SameFile (Join-Path $work 'rust/math/math.h') (Join-Path $work 'tess/math/math.h')
+    Assert-SameFile (Join-Path $work 'rust/math/math.tessabi.json') (Join-Path $work 'tess/math/math.tessabi.json')
+
+    $pointManifest = Join-Path $root 'compiler/tests/fixtures/cdylib/point/tess.toml'
+    & $tessc build --lib --manifest $pointManifest -o (Join-Path $work 'point-rust') | Out-Null
+    & $tess build --lib --manifest $pointManifest -o (Join-Path $work 'point-tess') | Out-Null
+    Assert-SameFile (Join-Path $work 'point-rust/point/point.h') (Join-Path $work 'point-tess/point/point.h')
+    Assert-SameFile (Join-Path $work 'point-rust/point/point.tessabi.json') (Join-Path $work 'point-tess/point/point.tessabi.json')
+    Write-Host 'abi artifacts: rust and bootstrap identical'
+
+    # Negative fixtures: both compilers must report the same (code, span).
+    $cases = @('not_pub', 'string_by_value', 'result_option', 'duplicate_symbol', 'bad_manifest', 'bad_plugin_manifest')
+    foreach ($case in $cases) {
+        $caseManifest = Join-Path $root "compiler/tests/fixtures/cdylib/err/$case/tess.toml"
+        Invoke-Captured $tessc @('check', '--lib', '--manifest', $caseManifest) (Join-Path $work 'rust.err')
+        Invoke-Captured $tess @('check', '--lib', '--manifest', $caseManifest) (Join-Path $work 'tess.err')
+        $rustCodes = Get-CodeCounts (Join-Path $work 'rust.err')
+        $tessCodes = Get-CodeCounts (Join-Path $work 'tess.err')
+        if ($rustCodes -ne $tessCodes) {
+            Stop-With 1 ("diagnostic mismatch for {0}`nrust: {1}`ntess: {2}" -f $case, $rustCodes, $tessCodes)
+        }
+    }
+    Write-Host 'abi diagnostics: rust and bootstrap agree'
+
+    # C consumer (skipped when clang is unavailable).
+    $clang = $env:TESS_CLANG
+    if (-not $clang -and (Test-Path -LiteralPath 'C:\Program Files\LLVM\bin\clang.exe')) {
+        $clang = 'C:\Program Files\LLVM\bin\clang.exe'
+    }
+    if (-not $clang) {
+        $command = Get-Command -Name clang -ErrorAction SilentlyContinue
+        if ($command) { $clang = $command.Source }
+    }
+    $mathDll = Join-Path $work 'tess/math/math.dll'
+    if ($clang -and (Test-Path -LiteralPath $mathDll)) {
+        & $clang -I (Join-Path $work 'tess/math') -o (Join-Path $work 'tess/math/consumer.exe') `
+            (Join-Path $root 'compiler/tests/cdylib_consumer.c') (Join-Path $work 'tess/math/math.lib')
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Push-Location (Join-Path $work 'tess/math')
+        try {
+            & './consumer.exe'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        finally {
+            Pop-Location
+        }
+
+        & $clang -I (Join-Path $work 'point-tess/point') -o (Join-Path $work 'point-tess/point/consumer.exe') `
+            (Join-Path $root 'compiler/tests/cdylib_consumer_struct.c') (Join-Path $work 'point-tess/point/point.lib')
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Push-Location (Join-Path $work 'point-tess/point')
+        try {
+            & './consumer.exe'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        finally {
+            Pop-Location
+        }
+        Write-Host 'cdylib consumer: bootstrap library round-trip ok'
+    }
+}
+finally {
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+}

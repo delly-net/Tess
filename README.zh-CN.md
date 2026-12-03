@@ -133,6 +133,16 @@ cargo run -- build --emit-llvm -o hello.exe ../demo/hello/hello.tess
 compiler-tess/verify.sh
 ```
 
+Windows PowerShell 下提供对应脚本：
+
+```powershell
+# 最小构建（不嵌入图标/版本资源；完整资源构建用 build.sh）
+powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\build.ps1
+
+# 构建 + M5–M17 一致性、v0.4 双端对照与 C ABI 产物校验
+powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\verify.ps1
+```
+
 ## CLI 速览
 
 | 命令 | 说明 |
@@ -162,7 +172,9 @@ Tess/
 ├── compiler-tess/               # 用 Tess 编写的自举编译器
 │   ├── src/*.tess               # Prelude、词法、语法、AST、语义、代码生成、工具链
 │   ├── build.sh                 # 由模块图根 `src/90_main.tess` 用 `tessc` 构建
-│   └── verify.sh                # 构建并运行一致性与自举测试
+│   ├── build.ps1                # Windows PowerShell 最小构建（调用 `tessc build`）
+│   ├── verify.sh                # 构建并运行一致性与自举测试
+│   └── verify.ps1               # Windows PowerShell 版 verify.sh
 ├── design/
 │   ├── grammar/Tess基础语法规范.md   # 语言规范
 │   ├── plan/v0.2升级计划.md          # v0.2 升级计划
