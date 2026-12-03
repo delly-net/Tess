@@ -39,7 +39,7 @@ pub struct AbiDiagnostic {
 }
 
 impl AbiDiagnostic {
-    fn source(diagnostic: Diagnostic, file: &str, source: &str) -> Self {
+    pub(crate) fn source(diagnostic: Diagnostic, file: &str, source: &str) -> Self {
         Self {
             diagnostic,
             file: file.to_string(),
@@ -562,7 +562,18 @@ pub struct PluginSection {
     pub alias: String,
     pub abi: Option<String>,
     pub path: Option<String>,
+    /// Static source root (`source`), also usable by dynamic auto-build.
+    pub source: Option<String>,
+    /// Reserved optional file digest for dynamic loading (R1105).
+    pub sha256: Option<String>,
     pub mode: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildSection {
+    /// `[build] plugin-mode`; `dynamic` or `static`.
+    pub plugin_mode: Option<String>,
     pub span: Span,
 }
 
@@ -571,6 +582,7 @@ pub struct Manifest {
     pub package_name: Option<String>,
     pub package_version: Option<String>,
     pub lib: Option<LibSection>,
+    pub build: Option<BuildSection>,
     pub plugins: Vec<PluginSection>,
 }
 
@@ -601,6 +613,7 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
         package_name: None,
         package_version: None,
         lib: None,
+        build: None,
         plugins: Vec::new(),
     };
 
@@ -700,14 +713,89 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
         });
     }
 
+    // `[build]` (M12B): project default plugin build mode.
+    if let Some(build) = find_table(&doc, "build") {
+        for entry in &build.entries {
+            if entry.key != "plugin-mode" {
+                diagnostics.push(AbiDiagnostic::source(
+                    Diagnostic::error(
+                        "E9004",
+                        format!("unknown key `{}` in `[build]`", entry.key),
+                        entry.span,
+                    ),
+                    file,
+                    source,
+                ));
+            }
+        }
+        let plugin_mode = string_entry(build, "plugin-mode");
+        if let Some(mode) = &plugin_mode {
+            if mode != "dynamic" && mode != "static" {
+                diagnostics.push(AbiDiagnostic::source(
+                    Diagnostic::error(
+                        "E9008",
+                        format!(
+                            "`[build] plugin-mode` must be `dynamic` or `static`, found `{mode}`"
+                        ),
+                        build.span,
+                    ),
+                    file,
+                    source,
+                ));
+            }
+        }
+        manifest.build = Some(BuildSection {
+            plugin_mode,
+            span: build.span,
+        });
+    }
+
     // `[plugins.<alias>]`
     for table in &doc.tables {
         if let Some(alias) = table.name.strip_prefix("plugins.") {
             if !alias.contains('.') && valid_package_name(alias) {
+                for entry in &table.entries {
+                    if !matches!(
+                        entry.key.as_str(),
+                        "abi" | "path" | "source" | "mode" | "sha256"
+                    ) {
+                        diagnostics.push(AbiDiagnostic::source(
+                            Diagnostic::error(
+                                "E9004",
+                                format!("unknown key `{}` in `[plugins.{alias}]`", entry.key),
+                                entry.span,
+                            ),
+                            file,
+                            source,
+                        ));
+                    }
+                }
+                let source_path = string_entry(table, "source");
+                if let Some(path) = &source_path {
+                    if path.starts_with('/')
+                        || path.starts_with('\\')
+                        || path.contains("..")
+                        || !path.ends_with(".tess")
+                    {
+                        diagnostics.push(AbiDiagnostic::source(
+                            Diagnostic::error(
+                                "E9007",
+                                format!(
+                                    "plugin `{alias}` `source` `{path}` must be a relative `.tess` file that does not escape its directory"
+                                ),
+                                table.span,
+                            ),
+                            file,
+                            source,
+                        ));
+                    }
+                }
                 manifest.plugins.push(PluginSection {
                     alias: alias.to_string(),
                     abi: string_entry(table, "abi"),
                     path: string_entry(table, "path"),
+                    source: source_path,
+                    sha256: string_entry(table, "sha256"),
                     mode: string_entry(table, "mode"),
                     span: table.span,
                 });
@@ -801,6 +889,7 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
             || name == "package"
             || name == "lib"
             || name == "lib.exports"
+            || name == "build"
             || name.starts_with("plugins.")
         {
             continue;
@@ -1266,7 +1355,7 @@ fn check_ret_ty(ty: &AbiTy) -> Result<(), String> {
     }
 }
 
-fn tess_type(ty: &AbiTy) -> String {
+pub(crate) fn tess_type(ty: &AbiTy) -> String {
     match ty {
         AbiTy::Unit => "Unit".to_string(),
         AbiTy::Error => "Error".to_string(),
@@ -1289,7 +1378,7 @@ fn tess_type(ty: &AbiTy) -> String {
     }
 }
 
-fn abi_c_type(ty: &AbiTy) -> String {
+pub(crate) fn abi_c_type(ty: &AbiTy) -> String {
     match ty {
         AbiTy::Unit | AbiTy::Error => "void".to_string(),
         AbiTy::Bool => "uint8_t".to_string(),
@@ -1319,7 +1408,7 @@ fn abi_c_type(ty: &AbiTy) -> String {
     }
 }
 
-fn internal_c_type(ty: &AbiTy) -> String {
+pub(crate) fn internal_c_type(ty: &AbiTy) -> String {
     match ty {
         AbiTy::Unit | AbiTy::Error => "void".to_string(),
         AbiTy::Bool => "_Bool".to_string(),
@@ -2188,7 +2277,7 @@ fn emit_releases(out: &mut String, releases: &[String]) {
     }
 }
 
-fn slice_elem(ty: &AbiTy) -> (u64, i32) {
+pub(crate) fn slice_elem(ty: &AbiTy) -> (u64, i32) {
     match ty {
         AbiTy::Bool => (1, 0),
         AbiTy::Char => (4, 0),
@@ -2622,4 +2711,216 @@ pub fn type_references_struct(ty: &AbiTy) -> Option<&str> {
 /// Render a `Ty` from the checker for comparison in tests.
 pub fn ty_display(ty: &Ty) -> String {
     ty.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// M12: plugin ABI contract (`.tessabi.json`) parsing
+// ---------------------------------------------------------------------------
+
+/// A plugin contract reconstructed from a `.tessabi.json` file.
+#[derive(Debug, Clone)]
+pub struct Contract {
+    pub abi_version: i64,
+    pub schema: String,
+    pub runtime_layout: String,
+    pub hash: String,
+    pub library_name: String,
+    pub target: String,
+    pub exports: Vec<ExportInfo>,
+}
+
+/// Parse a `.tessabi.json` document. `source` is the raw file text; the
+/// returned error is suitable for E9005 diagnostics.
+pub fn parse_contract_json(source: &str) -> Result<Contract, String> {
+    let json = JsonParser::new(source)
+        .parse()
+        .map_err(|message| format!("invalid JSON: {message}"))?;
+    let schema = json
+        .get("schema")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "missing `schema`".to_string())?;
+    if schema != SCHEMA {
+        return Err(format!(
+            "schema mismatch: expected `{SCHEMA}`, found `{schema}`"
+        ));
+    }
+    let abi_version = json
+        .get("abiVersion")
+        .and_then(Json::as_i64)
+        .ok_or_else(|| "missing `abiVersion`".to_string())?;
+    if abi_version <= 0 {
+        return Err("`abiVersion` must be positive".to_string());
+    }
+    let runtime_layout = json
+        .get("runtime")
+        .and_then(|runtime| runtime.get("layout"))
+        .and_then(Json::as_str)
+        .ok_or_else(|| "missing `runtime.layout`".to_string())?;
+    if runtime_layout != RUNTIME_LAYOUT {
+        return Err(format!(
+            "runtime layout mismatch: expected `{RUNTIME_LAYOUT}`, found `{runtime_layout}`"
+        ));
+    }
+    let hash = json
+        .get("hash")
+        .and_then(Json::as_str)
+        .ok_or_else(|| "missing `hash`".to_string())?
+        .to_string();
+    let library = json.get("library");
+    let library_name = library
+        .and_then(|item| item.get("name"))
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_string();
+    let target = library
+        .and_then(|item| item.get("target"))
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let mut exports = Vec::new();
+    if let Some(items) = json.get("exports").and_then(Json::as_array) {
+        for item in items {
+            let symbol = item
+                .get("symbol")
+                .and_then(Json::as_str)
+                .ok_or_else(|| "export is missing `symbol`".to_string())?;
+            let tess_name = item
+                .get("tessName")
+                .and_then(Json::as_str)
+                .ok_or_else(|| "export is missing `tessName`".to_string())?;
+            let mut params = Vec::new();
+            if let Some(list) = item.get("params").and_then(Json::as_array) {
+                for param in list {
+                    let name = param.get("name").and_then(Json::as_str).ok_or_else(|| {
+                        format!("export `{tess_name}` parameter is missing `name`")
+                    })?;
+                    let text = param.get("type").and_then(Json::as_str).ok_or_else(|| {
+                        format!("export `{tess_name}` parameter `{name}` is missing `type`")
+                    })?;
+                    let ty = parse_abi_type(text).ok_or_else(|| {
+                        format!(
+                            "export `{tess_name}` parameter `{name}` has unsupported type `{text}`"
+                        )
+                    })?;
+                    check_param_ty(&ty).map_err(|message| {
+                        format!(
+                            "export `{tess_name}` parameter `{name}` is not FFI-safe: {message}"
+                        )
+                    })?;
+                    params.push(ParamInfo {
+                        name: name.to_string(),
+                        tess_type: text.to_string(),
+                        abi: abi_c_type(&ty),
+                        ty,
+                    });
+                }
+            }
+            let ret = item
+                .get("ret")
+                .and_then(|ret| ret.get("type"))
+                .and_then(Json::as_str)
+                .ok_or_else(|| format!("export `{tess_name}` is missing `ret.type`"))?;
+            let ret = parse_abi_type(ret).ok_or_else(|| {
+                format!("export `{tess_name}` has unsupported return type `{ret}`")
+            })?;
+            check_ret_ty(&ret).map_err(|message| {
+                format!("export `{tess_name}` return type is not FFI-safe: {message}")
+            })?;
+            exports.push(ExportInfo {
+                symbol: symbol.to_string(),
+                tess_name: tess_name.to_string(),
+                params,
+                ret,
+            });
+        }
+    }
+    exports.sort_by(|left, right| left.tess_name.cmp(&right.tess_name));
+    Ok(Contract {
+        abi_version,
+        schema: schema.to_string(),
+        runtime_layout: runtime_layout.to_string(),
+        hash,
+        library_name,
+        target,
+        exports,
+    })
+}
+
+/// Parse a Tess type name from `.tessabi.json` into an [`AbiTy`].
+pub fn parse_abi_type(text: &str) -> Option<AbiTy> {
+    let text = text.trim();
+    if text == "Unit" {
+        return Some(AbiTy::Unit);
+    }
+    if text == "Bool" {
+        return Some(AbiTy::Bool);
+    }
+    if text == "Char" {
+        return Some(AbiTy::Char);
+    }
+    if text == "String" {
+        return Some(AbiTy::StrOwned);
+    }
+    if text == "Error" {
+        return Some(AbiTy::Error);
+    }
+    if text == "&String" {
+        return Some(AbiTy::StrRef);
+    }
+    if let Some(inner) = text.strip_prefix("&var ") {
+        return Some(AbiTy::StructRef {
+            name: inner.trim().to_string(),
+            mutable: true,
+        });
+    }
+    if let Some(inner) = text.strip_prefix('&') {
+        if let Some(elem) = inner
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            return Some(AbiTy::Slice(Box::new(parse_abi_type(elem)?)));
+        }
+        return Some(AbiTy::StructRef {
+            name: inner.trim().to_string(),
+            mutable: false,
+        });
+    }
+    if let Some(elem) = text
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return Some(AbiTy::Array(Box::new(parse_abi_type(elem)?)));
+    }
+    if let Some(rest) = text.strip_prefix("Result<") {
+        let rest = rest.strip_suffix('>')?;
+        let (ok, err) = split_top_level(rest, ',')?;
+        return Some(AbiTy::Result(
+            Box::new(parse_abi_type(ok)?),
+            Box::new(parse_abi_type(err)?),
+        ));
+    }
+    if let Some(int) = IntTy::from_name(text) {
+        return Some(AbiTy::Int(int));
+    }
+    match text {
+        "Float32" => Some(AbiTy::Float(FloatTy::F32)),
+        "Float64" => Some(AbiTy::Float(FloatTy::F64)),
+        _ => None,
+    }
+}
+
+fn split_top_level(text: &str, separator: char) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '<' | '[' => depth += 1,
+            '>' | ']' => depth -= 1,
+            _ if ch == separator && depth == 0 => {
+                return Some((&text[..index], &text[index + separator.len_utf8()..]));
+            }
+            _ => {}
+        }
+    }
+    None
 }

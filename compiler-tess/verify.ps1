@@ -67,7 +67,7 @@ try {
     & cargo test --test m11 -- --test-threads=1
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    & cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m13 --test m14 --test m15 --test m17
+    & cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m12a --test m12b --test m13 --test m14 --test m15 --test m17
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 finally {

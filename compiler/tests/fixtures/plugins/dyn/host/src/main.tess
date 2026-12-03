@@ -1,0 +1,12 @@
+import plugin::math;
+
+fn main() -> Result<Unit, Error> {
+    let sum = math::add(1, 2)?;
+    print(format("{}\n", sum));
+    let name = "Tess";
+    let greeting = math::greet(&name)?;
+    print(format("{}\n", greeting));
+    let ok_value = math::always_ok(7)?;
+    print(format("{}\n", ok_value));
+    return ok(());
+}

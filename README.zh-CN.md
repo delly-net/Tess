@@ -27,6 +27,7 @@ Tess 是一门静态类型、提前编译（AOT）的编程语言，目标是让
 - [特性](#特性)
 - [面向 AI 的设计](#面向-ai-的设计)
 - [快速开始](#快速开始)
+- [动态库与源码插件](#动态库与源码插件)
 - [CLI 速览](#cli-速览)
 - [项目结构](#项目结构)
 - [语言速览](#语言速览)
@@ -151,7 +152,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\verify.ps1
 | `tess build <file>` | 经 LLVM IR 与 `clang` 编译为原生可执行文件。支持 `-o`、`--emit-llvm`、`--debug`、`--json-errors`、`--link-arg`。 |
 | `tess check --lib [--manifest <path>]` | 校验 `tess.toml` 导出清单与 FFI 安全签名，不产出代码。 |
 | `tess build --lib [--manifest <path>] [-o <dir>]` | 构建 C ABI 共享库（`.dll`/`.so`/`.dylib`），并生成 `<name>.h` 与 `<name>.tessabi.json` 契约。 |
-| `tess abi verify <file.tessabi.json>` | 校验生成清单的 schema、ABI 版本与 FNV-1a 内容哈希。 |
+| `tess build --plugin-mode=dynamic\|static <file>` | 构建宿主：`dynamic` 产 exe + 插件库并惰性加载，`static` 把插件源码编入单个 exe；CLI 覆盖 `[build] plugin-mode`，默认 `dynamic`。 |
+| `tess abi verify <file.tessabi.json> [--library <path>]` | 校验 schema、ABI 版本与 FNV-1a 内容哈希；带 `--library` 时加载真实库并比对其 `tess_abi_info()`。 |
 | `tess abi diff <a.json> <b.json>` | 输出两份 ABI 清单之间新增、删除或变更的导出。 |
 | `tess run <file> [-- args...]` | 构建并运行，透传参数与程序退出码。 |
 | `tess test <file\|dir>` | 在独立子进程中运行 `test` 块。默认 TAP；`--format=json` 输出 JSON Lines；`--emit-llvm` 额外写出生成的 `.ll`。 |
@@ -211,6 +213,41 @@ fn main() -> Unit {
 
 注意显式的 `return;`、强制分号、显式参数类型，以及用于原地修改的 `&var Self`。这里没有隐藏的控制流，也没有隐式转换——读到的代码就是编译器检查的代码。
 
+## 动态库与源码插件
+
+插件在宿主清单中声明，并像普通模块一样引入：
+
+```toml
+[package]
+name = "host"
+version = "0.3.0"
+
+[build]
+plugin-mode = "dynamic"            # CLI `--plugin-mode` 可覆盖
+
+[plugins.math]
+abi = "dist/math/math.tessabi.json"  # 两种模式均必需
+source = "plugins/math/src/math.tess" # static 必需；dynamic 可用于自动构建
+path = "dist/math/{target}/math.{ext}" # 仅 dynamic；有 source 时可省略
+```
+
+```tess
+import plugin::math;
+
+fn main() -> Result<Unit, Error> {
+    let sum = math::add(1, 2)?;
+    print(format("{}\n", sum));
+    return ok(());
+}
+```
+
+```text
+tess build --plugin-mode=dynamic host.tess  # exe + 插件库
+tess build --plugin-mode=static  host.tess  # 单个 exe，插件源码编入
+```
+
+编译器根据 `.tessabi.json` 重建 `plugin::<别名>` 调用面，无需新增语法即可保持类型安全。`dynamic` 在首次调用时惰性加载，失败给出 `R1101`/`R1102`/`R1103`/`R1104`；`static` 把插件源码加入宿主模块图并只产一个可执行文件。缺项一律以 `E9007`/`E9008` 失败，不静默回退。
+
 ## 能力总览
 
 | 领域 | 当前已支持 |
@@ -218,13 +255,14 @@ fn main() -> Unit {
 | **核心类型** | `Int8/16/32/64`、`UInt8/16/32/64`（`Int` 默认 `Int64`）、`Bool`、`Float32`/`Float64`、`Char`、`String`、`Option`、`Result`；结构体/枚举可组合出复合类型。 |
 | **声明** | 函数（含递归）、`let`/`var`、`const`、`type` 别名、`struct` + `impl`、`enum`、`trait`（静态派发）、泛型函数与泛型类型的单态化、非捕获 lambda、`unsafe` 块。 |
 | **模块（v0.4）** | 相对路径文件引入（`import "util.tess" as util;`）、`pub` 可见性、静态模块图、按模块键限定类型身份与符号，以及可配置标准库根（`--stdlib-dir`、`TESS_STDLIB`、`tess stdlib`）。已在 Rust 参考实现 `tessc` 与自举编译器 `compiler-tess` 双端落地，错误码与行列区间一致。 |
+| **插件（v0.3）** | `tess.toml` 插件声明、编译器注入 `plugin::<别名>` 模块、惰性 `LoadLibraryW`/`dlopen`、`R1101`–`R1105`、源码插件与 `--plugin-mode=dynamic|static`。已在 Rust 参考实现 `tessc` 落地；自举端镜像待补。 |
 | **控制流** | `if`/`else if`/`else`、`while`、`for`（区间与数组）、`break`、`continue`、`return`、带穷尽性检查的 `match`。 |
 | **错误处理** | `Option`、`Result`、`?` 传播、`unwrap`/`is_some`/`is_none`/`is_ok`/`is_err`/`unwrap_err`。 |
 | **集合** | 定长与动态数组，`len`、`is_empty`、`get`、`push`、`set`、`pop`、`slice`、`contains`、`sort`；COW 值语义。 |
 | **字符串** | ARC 值语义、拼接、`len`、`contains`、`starts_with`、`ends_with`、`trim`、`to_upper`、`to_lower`、`to_string`、`chars`、`split`、`parse_int`。 |
-| **标准库** | `std::cli`、`std::fs`、`std::io`、`std::process`、`std::path`（面向 CLI 的子集）。 |
+| **标准库** | `std::cli`、`std::fs`、`std::io`、`std::process`、`std::path`（面向 CLI 的子集）；`tessc` 提供 `std::dynlib` 检查 API。 |
 | **工具链** | `check`、`build`、`run`、`test`、`fmt`、`doc`、`dap`；目录递归；按需输出 LLVM IR（`--emit-llvm`）；调试信息；结构化 panic 报告。 |
-| **诊断** | `E1xxx`–`E6xxx` 编译诊断与 `R1xxx` 运行期 panic，支持人类可读与 JSON Lines。 |
+| **诊断** | `E1xxx`–`E9xxx` 编译诊断与 `R1xxx`/`R11xx` 运行期错误，支持人类可读与 JSON Lines。 |
 
 ## 里程碑与路线图
 
@@ -240,7 +278,7 @@ fn main() -> Unit {
 | **M7** | 自举 LLVM IR 后端与原生可执行文件。 | ✅ |
 | **M8** | 自举工具链：`test`、`fmt`、`doc`、`dap`、调试信息、JSON 错误。 | ✅ |
 | **v0.2** | 运行时正确性、行为对齐与语义/体验改进（[计划](design/plan/v0.2升级计划.md)）。 | 🚧 |
-| **v0.3** | 动态库与类型安全动态模块：稳定 C ABI、`tess.toml` 导出清单、生成的头文件/ABI 契约。M10–M11（契约、校验、cdylib 产物）已完成；M12（插件加载）规划中（[计划](design/plan/v0.3升级计划.md)）。 | 🚧 |
+| **v0.3** | 动态库与类型安全动态模块：稳定 C ABI、`tess.toml` 导出清单、生成的头文件/ABI 契约，以及 dynamic/static 双构建模式的 L2 插件。M10–M12B 已在 `tessc` 落地；`compiler-tess` 的 M12 镜像待补（[计划](design/plan/v0.3升级计划.md)）。 | 🚧 |
 | **v0.4** | 文件引入：显式相对路径模块导入、`pub` 可见性、静态模块图、跨模块类型身份与可配置标准库根。M13–M17 已在 Rust 参考实现（`tessc`）与自举编译器（`compiler-tess`）双端落地（[计划](design/plan/v0.4升级计划.md)）。 | ✅ |
 
 状态说明：✅ 已完成 · 🚧 进行中 · 📋 规划中。
@@ -308,7 +346,7 @@ Tess 使用稳定分段的错误码：
 - [参考编译器](compiler/README.md) —— 构建说明、CLI 参考、支持范围与测试。
 - [自举编译器](compiler-tess/README.md) —— 自举细节、一致性验收与限制。
 - [v0.2 升级计划](design/plan/v0.2升级计划.md) —— 进行中的运行时正确性、行为对齐与体验改进。
-- [v0.3 升级计划](design/plan/v0.3升级计划.md) —— 稳定 C ABI 导出、生成头文件/ABI 契约（M10–M11 已完成）与类型安全的动态模块加载（M12，规划中）。
+- [v0.3 升级计划](design/plan/v0.3升级计划.md) —— 稳定 C ABI 导出、生成头文件/ABI 契约，以及 dynamic/static 双模式的 L2 插件（M10–M12B 已在 `tessc` 落地；自举端镜像待补）。
 - [v0.4 升级计划](design/plan/v0.4升级计划.md) —— 显式相对路径文件引入、`pub` 可见性、静态多文件模块图与可配置标准库根（`tessc` 与 `compiler-tess` 均已实现）。
 - [Hello-world 示例](demo/hello/hello.tess) —— 最小的可执行程序。
 
@@ -318,7 +356,8 @@ Tess 使用稳定分段的错误码：
 - **多文件模块已由双端支持。** 两个编译器都加载静态模块图：相对路径引入（`import "util.tess" as util;`）、`pub` 可见性（`E3002`）、环/别名诊断（`E3007`/`E3008`）、按模块键限定的类型与符号，以及 `E3010`/`E3011`。`--stdlib-dir <dir>`（可重复、必须绝对路径）或 `TESS_STDLIB`（`;` 分隔）把 `import std::<name>;` 解析为 `<根>/<name>.tess`；`tess stdlib [std::<name>]` 可查看解析结果。`compiler-tess` 镜像同一套规则，并以 `import` 关联自身源码（[计划](design/plan/v0.4升级计划.md)）。
 - **部分语言特性支持有限。** `unsafe` 块与非捕获 lambda 已支持；捕获外层变量的 lambda 仍以 `E4008` 拒绝，`std::map` 与 `std::json` 尚未实现。浮点数与字符字面量（含算术、比较、转换与格式化）已支持。
 - **复合字段递归回收但保留边界。** 存放在 `struct`/`enum` 字段中的 String/数组（含嵌套 struct/enum 与 enum/Option/Result 载荷）会在复制时 retain、在作用域退出/重赋值/字段替换时 release；数组元素本身为 struct/enum 时的字段、以及数组 16 字节对象外壳仍不递归释放。
-- **已支持 C ABI 共享库，尚未支持动态模块加载。** `tess build --lib` 产出 cdylib 与确定性的 `<name>.h`、`<name>.tessabi.json`；导出仅限 FFI 安全子集（标量、`&String`、`&[T]`、`&Struct`、`String`、`[T]`、`Result<T, Error>`），输入在边界复制、输出由库持有。M12（`import plugin::...`、加载器、`R11xx`、`std::dynlib`）仍在 [v0.3 计划](design/plan/v0.3升级计划.md) 中规划。
+- **`tessc` 已支持 C ABI 共享库与 L2 插件。** `tess build --lib` 产出 cdylib 与确定性的 `<name>.h`、`<name>.tessabi.json`；导出仅限 FFI 安全子集（标量、`&String`、`&[T]`、`&Struct`、`String`、`[T]`、`Result<T, Error>`），输入在边界复制、输出由库持有。`tess build --plugin-mode=dynamic|static` 支持惰性插件加载与源码编入，提供 `R1101`–`R1105` 与 `std::dynlib` 检查 API。自举编译器 `compiler-tess` 尚未镜像 M12，请勿对其使用插件清单。
+- **L2 插件限制（v0.3）。** 插件导出不可使用结构体引用（`&Struct`/`&var Struct`），枚举与 `Option` 不能跨边界。调用为单向（插件不能回调宿主），库不会卸载，panic 被捕获时可能跳过部分 ARC 清理（泄漏而非悬挂）。`static` 必须有插件源码；只有库文件的插件只能走 `dynamic`。同一次构建不能混用 `dynamic` 与 `static`。`std::dynlib` 只提供检查能力（不返回裸函数指针）。
 - **自举编译器实现的是核心语义子集。** trait bound 合并与作用域内借用活跃性已与参考实现对齐，trait 继承/关联类型推导仍不在范围内，详见[其限制](compiler-tess/README.md#限制)。
 
 ## 参与贡献

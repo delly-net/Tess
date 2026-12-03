@@ -57,7 +57,18 @@ impl TypeTable {
 /// Run M1 semantic checks and return both diagnostics and the expression type
 /// table used by M3 code generation.
 pub fn check_program_typed(program: &Program) -> (Vec<Diagnostic>, TypeTable) {
+    check_program_typed_with(program, &std::collections::HashSet::new())
+}
+
+/// Like [`check_program_typed`], but skips the bodies of compiler-generated
+/// extern declarations (M12 plugin bridges). The signatures are still
+/// registered so calls to them type-check.
+pub fn check_program_typed_with(
+    program: &Program,
+    externs: &std::collections::HashSet<String>,
+) -> (Vec<Diagnostic>, TypeTable) {
     let mut checker = Checker::new();
+    checker.externs = externs.clone();
     checker.collect(program);
     checker.check_items(program);
 
@@ -436,6 +447,8 @@ struct Checker {
     current_module: String,
     /// Every expression type encountered during checking, resolved on exit.
     recorded: Vec<(Span, Ty)>,
+    /// Compiler-generated extern functions whose empty bodies must be skipped.
+    externs: std::collections::HashSet<String>,
 }
 
 impl Checker {
@@ -457,6 +470,7 @@ impl Checker {
             ctx: None,
             current_module: String::new(),
             recorded: Vec::new(),
+            externs: std::collections::HashSet::new(),
         };
         checker.install_prelude();
         checker
@@ -524,6 +538,23 @@ impl Checker {
         );
         self.type_kinds
             .insert("Output".to_string(), TypeKind::Struct);
+
+        // M12: opaque `std::dynlib` module handle.
+        self.structs.insert(
+            "Module".to_string(),
+            StructInfo {
+                generics: vec![],
+                fields: vec![FieldInfo {
+                    name: "handle".to_string(),
+                    ty: Ty::int_default(),
+                    mutable: false,
+                    visibility: Visibility::Public,
+                    has_default: false,
+                }],
+            },
+        );
+        self.type_kinds
+            .insert("Module".to_string(), TypeKind::Struct);
 
         self.impls.push(ImplInfo {
             self_name: "Error".to_string(),
@@ -704,6 +735,54 @@ impl Checker {
             simple_fn(vec![string.clone()], Ty::Option(Box::new(Ty::String))),
         );
         self.modules.insert("std::path".to_string(), path);
+
+        let module_ty = Ty::Struct("Module".to_string(), vec![]);
+        let module_ref = Ty::Ref {
+            mutable: false,
+            inner: Box::new(module_ty.clone()),
+        };
+        let module_mut_ref = Ty::Ref {
+            mutable: true,
+            inner: Box::new(module_ty.clone()),
+        };
+        let mut dynlib = HashMap::new();
+        dynlib.insert(
+            "open".to_string(),
+            simple_fn(
+                vec![string.clone()],
+                Ty::Result(Box::new(module_ty), Box::new(error.clone())),
+            ),
+        );
+        dynlib.insert(
+            "close".to_string(),
+            simple_fn(vec![module_mut_ref], unit.clone()),
+        );
+        dynlib.insert(
+            "abi_version".to_string(),
+            simple_fn(
+                vec![module_ref.clone()],
+                Ty::Result(Box::new(int.clone()), Box::new(error.clone())),
+            ),
+        );
+        dynlib.insert(
+            "info".to_string(),
+            simple_fn(
+                vec![module_ref.clone()],
+                Ty::Result(Box::new(string.clone()), Box::new(error.clone())),
+            ),
+        );
+        dynlib.insert(
+            "has_symbol".to_string(),
+            simple_fn(
+                vec![module_ref.clone(), string.clone()],
+                Ty::Result(Box::new(bool_ty.clone()), Box::new(error.clone())),
+            ),
+        );
+        dynlib.insert(
+            "last_error".to_string(),
+            simple_fn(vec![module_ref], string.clone()),
+        );
+        self.modules.insert("std::dynlib".to_string(), dynlib);
 
         let mut string_mod = HashMap::new();
         string_mod.insert(
@@ -1230,6 +1309,9 @@ impl Checker {
                 }
                 Decl::Fn(item) => {
                     self.current_module = module_owner(&item.name.name);
+                    if self.externs.contains(&item.name.name) {
+                        continue;
+                    }
                     if let Some(info) = self.functions.get(&item.name.name).cloned() {
                         self.check_fn(&info, &item.body, None);
                     }

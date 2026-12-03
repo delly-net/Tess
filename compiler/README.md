@@ -1,4 +1,4 @@
-# tessc — Tess 编译器（M0–M17：前端、语义、代码生成、工具链、自举、v0.3 动态库、v0.4 文件引入）
+# tessc — Tess 编译器（M0–M17：前端、语义、代码生成、工具链、自举、v0.3 动态库与 L2 插件、v0.4 文件引入）
 
 Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/grammar/Tess基础语法规范.md)）的 Rust 参考实现。当前完成 **M0 前端骨架**、**M1 语义检查**、**M2 原生代码生成**、**M3 完整语言（含最小标准库与 `tess test`）**、**M4 工具链** 与 **M5 性能与前端自举**：
 
@@ -245,7 +245,17 @@ cargo run -- abi diff old.json new.json
 - 所有导出统一返回 `TessStatus`（0 成功 / 1 panic / 2 参数非法 / 3 Tess 错误 / 4 内部错误）。
 - 生成物确定：导出按名称排序、JSON 键顺序固定、FNV-1a 64 内容哈希、无时间戳；Rust 与自举端逐字节一致。
 - panic 在导出边界被捕获为状态 1；守卫可能跳过部分 ARC 清理（泄漏而非悬挂）。
-- M12（`import plugin::...`、加载器、`R11xx`、`std::dynlib`）尚未实现。
+- **M12A/M12B（L2 插件）**：宿主 `[plugins.<别名>]` 与 `[build] plugin-mode`；编译器按 `.tessabi.json` 注入合成模块 `plugin::<别名>`，调用面统一为 `Result<T, Error>`；每个导出生成 C 桥接函数（dynamic 负责视图编组/句柄复制/状态码映射，static 直接调用插件内部符号并安装 panic 守卫）。`dynamic` 惰性 `LoadLibraryW`/`dlopen` 并给出 `R1101`–`R1105`；`static` 以 `plugin/<别名>` 编入 v0.4 模块图、只产单 exe。缺项报 `E9007`/`E9008`；可选 `sha256` 在 dynamic 加载前校验文件哈希（`R1105`），无静默回退。
+- `std::dynlib` 提供 `open`/`close`/`abi_version`/`info`/`has_symbol`/`last_error` 检查 API；不返回裸函数指针。插件导出暂不支持 `&Struct`/`&var Struct`（明确报错）。
+
+```bash
+# dynamic：exe + 插件库；仅有 source 时先自动构建 cdylib
+cargo run -- build --manifest host/tess.toml --plugin-mode=dynamic host/src/main.tess
+# static：源码编入，只产单个 exe
+cargo run -- build --manifest host/tess.toml --plugin-mode=static host/src/main.tess
+# 带库交叉校验清单
+cargo run -- abi verify dist/math/math.tessabi.json --library dist/math/math.dll
+```
 
 ## v0.4 M13–M17：文件引入与标准库目录
 
@@ -274,7 +284,7 @@ cargo run -- stdlib std::math
 | M5 ✅ | 动态数组 COW 与缓冲回收、`String +`/`chars()`、`compiler-tess` 前端自举；内联/逃逸由 LLVM `-O2` 承担 |
 | M10 ✅ | `tess.toml` 契约、E9001–E9006、`tess_abi.h` / `<name>.h` / `.tessabi.json` 生成、`check --lib`、`abi verify/diff` |
 | M11 ✅ | cdylib 代码生成、导出包装、可见性、共享链接、panic 边界、句柄释放、C/Python 消费与符号检查 |
-| M12 📋 | L2 动态模块：插件清单、合成模块、蹦床、加载器、R11xx、`std::dynlib` |
+| M12A/M12B ✅（`tessc`） | L2 插件：合成模块、C 桥接、加载器、R11xx、`std::dynlib`、源码插件与 dynamic/static（自举端待镜像） |
 | M13–M15 ✅ | 文件引入语法、模块图加载、跨模块名称解析/可见性/类型身份、图感知代码生成与工具链 |
 | M17 ✅ | 标准库目录查找、`E3009`、`tess stdlib` |
 | 后续 | `std::map`/`std::json`；闭包捕获（非捕获 lambda 与 `unsafe` 已支持） |

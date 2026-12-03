@@ -27,8 +27,9 @@ pub type ModuleId = u32;
 
 /// Built-in standard library modules registered by the checker. This is the
 /// single source of truth shared by the loader and the checker.
-pub const BUILTIN_STD_MODULES: &[&str] =
-    &["cli", "fs", "io", "process", "path", "string", "vec", "map"];
+pub const BUILTIN_STD_MODULES: &[&str] = &[
+    "cli", "fs", "io", "process", "path", "string", "vec", "map", "dynlib",
+];
 
 pub fn is_builtin_std(name: &str) -> bool {
     BUILTIN_STD_MODULES.contains(&name)
@@ -246,6 +247,26 @@ pub fn resolve_stdlib(name: &str, roots: &StdlibRoots) -> StdlibResolution {
 // Loading
 // ---------------------------------------------------------------------------
 
+/// A plugin module definition supplied by the driver (M12).
+#[derive(Debug, Clone)]
+pub struct PluginModuleDef {
+    pub alias: String,
+    /// Synthetic Tess source for the type-safe call surface.
+    pub surface_source: String,
+    /// Static (`--plugin-mode=static`) source root, if any.
+    pub static_source: Option<PathBuf>,
+    pub static_display: Option<String>,
+}
+
+/// Module ids created for plugins, keyed by alias.
+#[derive(Debug, Default)]
+pub struct PluginModuleIds {
+    pub api: HashMap<String, ModuleId>,
+    pub source: HashMap<String, ModuleId>,
+    pub api_keys: HashMap<String, String>,
+    pub source_keys: HashMap<String, String>,
+}
+
 struct Loader<'a> {
     roots: &'a StdlibRoots,
     root_dir: PathBuf,
@@ -255,10 +276,13 @@ struct Loader<'a> {
     diagnostics: Vec<ModuleDiagnostic>,
     cursor: usize,
     failed: HashSet<ModuleId>,
+    plugin_defs: HashMap<String, PluginModuleDef>,
+    plugin_api: HashMap<String, ModuleId>,
+    plugin_source: HashMap<String, ModuleId>,
 }
 
 impl<'a> Loader<'a> {
-    fn new(roots: &'a StdlibRoots, root_dir: PathBuf) -> Self {
+    fn new(roots: &'a StdlibRoots, root_dir: PathBuf, plugins: &[PluginModuleDef]) -> Self {
         Self {
             roots,
             root_dir,
@@ -268,6 +292,12 @@ impl<'a> Loader<'a> {
             diagnostics: Vec::new(),
             cursor: 0,
             failed: HashSet::new(),
+            plugin_defs: plugins
+                .iter()
+                .map(|plugin| (plugin.alias.clone(), plugin.clone()))
+                .collect(),
+            plugin_api: HashMap::new(),
+            plugin_source: HashMap::new(),
         }
     }
 
@@ -579,6 +609,38 @@ impl<'a> Loader<'a> {
                                 span: path.span,
                             });
                         }
+                    } else if segments.len() == 2 && segments[0] == "plugin" {
+                        let alias = segments[1];
+                        let Some(def) = self.plugin_defs.get(alias).cloned() else {
+                            self.error(id, "E9005", format!("unknown plugin `{alias}`"), path.span);
+                            continue;
+                        };
+                        if let Some(physical) = def.static_source.clone() {
+                            if !self.plugin_source.contains_key(alias) {
+                                let static_display = def
+                                    .static_display
+                                    .clone()
+                                    .unwrap_or_else(|| physical.to_string_lossy().to_string());
+                                let identity = relative_identity(&self.root_dir, &physical);
+                                if let Some(child) = self.visit(
+                                    identity,
+                                    physical,
+                                    static_display,
+                                    ModuleOrigin::File,
+                                    None,
+                                    Some(id),
+                                    Some(path.span),
+                                ) {
+                                    self.plugin_source.insert(alias.to_string(), child);
+                                }
+                            }
+                        }
+                        let api = self.visit_synthetic(alias);
+                        imports.push(ResolvedImport {
+                            alias: alias.to_string(),
+                            target: ImportTarget::Module(api),
+                            span: path.span,
+                        });
                     } else if let Some(alias) = path.segments.last() {
                         imports.push(ResolvedImport {
                             alias: alias.name.clone(),
@@ -639,6 +701,60 @@ impl<'a> Loader<'a> {
     }
 }
 
+impl<'a> Loader<'a> {
+    /// Create (or reuse) the synthetic API module for a plugin alias.
+    fn visit_synthetic(&mut self, alias: &str) -> ModuleId {
+        if let Some(id) = self.plugin_api.get(alias) {
+            return *id;
+        }
+        let Some(def) = self.plugin_defs.get(alias).cloned() else {
+            let id = self.units.len() as ModuleId;
+            self.plugin_api.insert(alias.to_string(), id);
+            return id;
+        };
+        let identity = format!("plugin-surface/{alias}");
+        let base = self.cursor;
+        self.cursor += def.surface_source.chars().count() + 1;
+        let (program, mut parse_diagnostics) = parse_source_at(&def.surface_source, base);
+        let id = self.units.len() as ModuleId;
+        self.identities.insert(identity.clone(), id);
+        self.units.push(ModuleUnit {
+            id,
+            identity,
+            physical: PathBuf::new(),
+            display: format!("<plugin {alias}>"),
+            key: String::new(),
+            source: def.surface_source.clone(),
+            program,
+            origin: ModuleOrigin::File,
+            imports: Vec::new(),
+            stdlib_root: None,
+        });
+        parse_diagnostics.sort_by_key(|d| (d.span.start.line, d.span.start.column, d.code));
+        if parse_diagnostics
+            .iter()
+            .any(|d| matches!(d.severity, crate::diagnostic::Severity::Error))
+        {
+            self.failed.insert(id);
+        }
+        for diagnostic in parse_diagnostics {
+            self.diagnostics.push(ModuleDiagnostic {
+                unit: id,
+                diagnostic,
+            });
+        }
+        self.plugin_api.insert(alias.to_string(), id);
+        id
+    }
+}
+
+fn relative_identity(base: &FsPath, path: &FsPath) -> String {
+    match path.strip_prefix(base) {
+        Ok(relative) => path_to_slashes(relative),
+        Err(_) => path_to_slashes(path),
+    }
+}
+
 fn top_level_name(decl: &Decl) -> Option<&Ident> {
     match decl {
         Decl::Const(item) => Some(&item.name),
@@ -660,6 +776,16 @@ fn parse_source_at(source: &str, offset_base: usize) -> (Program, Vec<Diagnostic
 
 /// Load the module graph rooted at `root`.
 pub fn load_graph(root: &FsPath, roots: &StdlibRoots) -> Result<Loaded, String> {
+    load_graph_with_plugins(root, roots, &[]).map(|(loaded, _)| loaded)
+}
+
+/// Load the module graph, resolving `import plugin::<alias>` through the
+/// supplied plugin definitions. Returns the ids created for each alias.
+pub fn load_graph_with_plugins(
+    root: &FsPath,
+    roots: &StdlibRoots,
+    plugins: &[PluginModuleDef],
+) -> Result<(Loaded, PluginModuleIds), String> {
     let display = root.to_string_lossy().to_string();
     if !root.is_file() {
         return Err(format!("cannot read {display}: file not found"));
@@ -668,7 +794,7 @@ pub fn load_graph(root: &FsPath, roots: &StdlibRoots) -> Result<Loaded, String> 
         .parent()
         .map(FsPath::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let mut loader = Loader::new(roots, root_dir);
+    let mut loader = Loader::new(roots, root_dir, plugins);
     let read_error = format!("cannot read {display}");
     let identity = "<root>".to_string();
     let Some(root_id) = loader.visit(
@@ -683,10 +809,34 @@ pub fn load_graph(root: &FsPath, roots: &StdlibRoots) -> Result<Loaded, String> 
         return Err(read_error);
     };
 
-    // Module keys: root empty; others derived from the file stem.
+    // Module keys: root empty; plugin units receive stable, collision-checked
+    // keys; everything else derives from the file stem.
+    let mut explicit: HashMap<ModuleId, String> = HashMap::new();
+    for (alias, id) in &loader.plugin_source {
+        explicit.insert(*id, format!("plugin_{alias}"));
+    }
+    for (alias, id) in &loader.plugin_api {
+        explicit.insert(*id, format!("plugin_{alias}_api"));
+    }
     let mut used: HashSet<String> = HashSet::new();
     used.insert(String::new());
     for unit in &mut loader.units {
+        if let Some(key) = explicit.get(&unit.id) {
+            let mut key = key.clone();
+            if used.contains(&key) {
+                key = format!("{key}_{}", unit.id);
+                while used.contains(&key) {
+                    key.push('_');
+                }
+            }
+            used.insert(key.clone());
+            unit.key = key;
+        }
+    }
+    for unit in &mut loader.units {
+        if unit.id == root_id || !unit.key.is_empty() {
+            continue;
+        }
         unit.key = module_key(unit.id, &unit.identity, &mut used);
     }
 
@@ -711,6 +861,20 @@ pub fn load_graph(root: &FsPath, roots: &StdlibRoots) -> Result<Loaded, String> 
         .map(|unit| (unit.key.clone(), unit.id))
         .collect();
 
+    let mut plugin_ids = PluginModuleIds::default();
+    for (alias, id) in &loader.plugin_api {
+        plugin_ids.api.insert(alias.clone(), *id);
+        plugin_ids
+            .api_keys
+            .insert(alias.clone(), loader.units[*id as usize].key.clone());
+    }
+    for (alias, id) in &loader.plugin_source {
+        plugin_ids.source.insert(alias.clone(), *id);
+        plugin_ids
+            .source_keys
+            .insert(alias.clone(), loader.units[*id as usize].key.clone());
+    }
+
     let (lowered, mut lowering_diagnostics) = lower_graph(&loader.units, root_id, &module_ids);
     let mut diagnostics = std::mem::take(&mut loader.diagnostics);
     diagnostics.append(&mut lowering_diagnostics);
@@ -723,16 +887,19 @@ pub fn load_graph(root: &FsPath, roots: &StdlibRoots) -> Result<Loaded, String> 
         )
     });
 
-    Ok(Loaded {
-        graph: ModuleGraph {
-            root: root_id,
-            units: loader.units,
-            ranges,
-            lowered,
-            module_ids,
+    Ok((
+        Loaded {
+            graph: ModuleGraph {
+                root: root_id,
+                units: loader.units,
+                ranges,
+                lowered,
+                module_ids,
+            },
+            diagnostics,
         },
-        diagnostics,
-    })
+        plugin_ids,
+    ))
 }
 
 // ---------------------------------------------------------------------------

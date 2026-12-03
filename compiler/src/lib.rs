@@ -118,6 +118,7 @@ pub mod json;
 pub mod lexer;
 pub mod module;
 pub mod parser;
+pub mod plugin;
 pub mod span;
 pub mod token;
 pub mod ty;

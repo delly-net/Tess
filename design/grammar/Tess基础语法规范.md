@@ -147,6 +147,7 @@ test     unsafe   as
 - 关键字**不可扩展**：没有 `macro`、`operator`、`async` 等保留位；未来新增关键字必须经语言版本升级。
 - 内置类型名（`Unit`、`Bool`、`Int`、`Int8`…`Int64`、`UInt8`…`UInt64`、`Float32`、`Float64`、`Char`、`String`）是**保留类型名**，不是关键字；不得用于声明用户类型。
 - 内置构造器 `some`、`none`、`ok`、`err` 是关键字级保留字，保证 `Option`/`Result` 只有一种构造写法。
+- **导出不是关键字**：动态库导出由 `tess.toml` 的 `[lib.exports]` 与根模块 `pub fn` 声明，不引入 `export`/`extern` 或任何属性/宏。
 
 ### 3.5 字面量
 
@@ -740,6 +741,16 @@ pub fn append_all(target: &var [String], items: [String]) -> Unit {
 
 ---
 
+### 6.6 动态库与 FFI（v0.3）
+
+- **导出契约**：`tess.toml` 是唯一事实源；`[lib.exports]` 登记根模块 `pub fn`，编译器生成 `tess_abi.h`、`<name>.h` 与 `<name>.tessabi.json`。导出目标必须非泛型、非 `impl` 方法、非 `test`，且签名属于受限 FFI 子集。
+- **类型映射**：标量映射为同宽 C 整数/浮点；`&String` → `TessStrView`、`&[T]` → `TessSliceView`、`&Struct` → `const Struct*`；返回 `String`/`[T]` 为不透明句柄；导出统一返回 `TessStatus`，`Result<T, Error>` 的 `ok` 值经 `out_*` 出参。
+- **所有权**：输入在包装内复制为 Tess 值；输出句柄由创建它的库持有，并由同库的 `tess_abi_*_release` 释放；ARC 对象不跨库传递。
+- **状态码**：`0` 成功、`1` panic、`2` 边界参数非法、`3` 导出函数返回 `err(e)`、`4` 内部错误；`tess_abi_last_error()` 返回错误 JSON，每次调用开始时清空。
+- **panic 边界**：每个导出包装安装运行期守卫，panic 转为状态 1；守卫之间的 ARC 清理可能被跳过（泄漏而非悬挂）。
+- **运行时隔离**：dynamic cdylib 各自内嵌一份 `runtime.c`，`runtime.isolation = "per-library"`；static 编入宿主后整程序只链接一份 `runtime.c`，插件与宿主共享分配器与 ARC。
+- **L2 插件**：宿主在 `tess.toml` 的 `[plugins.<别名>]` 声明 `abi`（必需）、`source`（static 必需）与 `path`（dynamic）；`import plugin::<别名>;` 后按普通模块调用，失败经 `Result` 的 `R11xx` 传播。`--plugin-mode=dynamic|static` 选择运行期加载或构建期编入，同一构建不得混用。
+
 ## 7. 调试与诊断
 
 ### 7.1 错误码体系
@@ -754,9 +765,12 @@ pub fn append_all(target: &var [String], items: [String]) -> Unit {
 | E6xxx | 穷尽性 | E6001 match 未穷尽 |
 | E7xxx | 常量求值 | E7001 常量表达式不可求值 |
 | E8xxx | lint/风格 | E8001 命名风格、E8002 未使用变量 |
+| E9xxx | FFI / 动态库 | E9001 导出目标非法、E9002 FFI 不安全类型、E9007 static 源码/契约不符、E9008 构建模式与清单不匹配 |
 | R1xxx | 运行期错误 | R1001 整数溢出、R1002 越界、R1003 panic |
+| R11xx | 动态库运行期 | R1101 库加载失败、R1102 符号缺失、R1103 ABI 不符、R1104 插件 panic、R1105 安全策略拒绝 |
 
 - 错误码稳定且唯一，文档与诊断信息共用同一编号。
+- R11xx 不自动 panic，经 `Result<_, Error>` 的 `Error.code` 传播；未处理时由 `main` 按既有结构化错误格式输出。
 - v0.4 名称解析扩展：`E3002`（私有符号）、`E3005`（文件/标准库导入无法解析、重导出）、`E3007`（循环导入）、`E3008`（别名冲突）、`E3009`（标准库模块多根歧义）、`E3010`（公开声明暴露私有类型）、`E3011`（为其他模块类型实现）。
 
 ### 7.2 诊断格式（人类可读）
@@ -865,11 +879,13 @@ test "option unwrap" {
 | `std::map` | `Map<K, V>`：`new()`、`insert()`、`get() -> V?`、`remove()`、`len()`、`keys()` |
 | `std::path` | `join()`、`basename()`、`dirname()`、`extension()` |
 | `std::json` | `parse(text: String) -> Result<Json, Error>`、`stringify(value: Json) -> String` |
+| `std::dynlib`（`tessc`） | `open(path: String) -> Result<Module, Error>`、`close(module: &var Module)`、`abi_version(module: &Module) -> Result<Int, Error>`、`info(module: &Module) -> Result<String, Error>`、`has_symbol(module: &Module, symbol: String) -> Result<Bool, Error>`、`last_error(module: &Module) -> String`；仅检查，不返回裸函数指针 |
 
 设计约束：
 
 - v0.4 标准库文件模块：`import std::<name>;` 在 `<name>` 非内置模块时从显式标准库根加载 `<根>/<name>.tess`。根只来自 `--stdlib-dir <dir>`（可重复、绝对路径，出现即替代 `TESS_STDLIB`）或 `TESS_STDLIB`（`;` 分隔）；0 个命中报 `E3005`，多个根命中报 `E3009`；内置模块（`cli/fs/io/process/path/string/vec/map`）永远优先。标准库模块的显示路径固定为 `std/<name>.tess`。
 - 标准库 API 全部使用显式类型、`Result`/`Option` 错误模型，无隐式转换。
+- L2 插件的类型安全调用由编译器生成的 `plugin::<别名>` 合成模块完成；`std::dynlib` 只用于检查/诊断，且当前仅在 `tessc` 实现。
 - 所有字符串处理以 UTF-8 字节语义为基础；`len()` 返回字节数，字符数用 `chars().len()`。
 - 标准库实现可部分用 Tess 自举（见 §11），初期用 Rust 实现。
 
@@ -1095,9 +1111,12 @@ fn main() -> Unit {
 | **M3 完整语言** | struct/enum/match/泛型单态化/trait/Option/Result/`?`；测试运行 | §9.4–9.6 可运行；`tess test` 输出 TAP/JSON |
 | **M4 工具链** | DWARF、panic 结构化报告、DAP、`tess fmt`、`tess doc`、标准库补全 | 可下断点单步；JSON 诊断 schema 稳定；fmt 幂等 |
 | **M5 性能与自举** | 内联、逃逸分析、COW 优化；用 Tess 重写编译器前端并自举 | 基准达标；自举产物与参考实现输出一致 |
+| **M10–M11（v0.3）** | C ABI 契约、E9001–E9006，cdylib 代码生成与产物 | 头文件/清单确定性；C/Python 可调用；导出符号受限 |
+| **M12A（v0.3）** | `[plugins.*]`、`plugin::<别名>` 合成模块、惰性加载、R1101–R1105、`std::dynlib` | 缺库/缺符号/ABI 不符/panic 均给出 R11xx；检查期不加载 |
+| **M12B（v0.3）** | `source`、`--plugin-mode=dynamic\|static`、static 编入、E9007/E9008 | 同一源码双模式运行一致；dynamic 产 exe+库，static 仅单 exe |
+| **M16（v0.4）** | 规范、README、版本同步至 0.4.1 / 0.4.1.0 | 文档与实现一致；无生成物入库 |
 | **M13–M15（v0.4）** | 文件引入语法、模块图、跨模块名称解析/可见性/类型身份、图感知代码生成与工具链 | 相对路径导入双端可检查/构建/运行；E3002/E3005/E3007/E3008/E3010/E3011 一致 |
 | **M17（v0.4）** | 标准库目录查找：`--stdlib-dir`/`TESS_STDLIB`、`E3009`、`tess stdlib` | 内置优先；未配置根行为不变；多根歧义报错；逻辑路径确定性 |
-| **M16（v0.4）** | 规范、README、版本同步至 0.4.0 / 0.4.0.0 | 文档与实现一致；无生成物入库 |
 
 ### 11.3 度量指标
 

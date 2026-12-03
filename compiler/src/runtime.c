@@ -596,11 +596,10 @@ static const char *tess_src_file_name(void) {
 }
 
 /* -------------------------------------------------------------------------
- * M11: dynamic-library (cdylib) boundary. Compiled only with TESS_CDYLIB so
- * executable builds keep their existing panic semantics (report and exit).
+ * M11/M12: FFI boundary + plugin runtime. The guard machinery is available in
+ * executables too so statically bundled plugins can catch panics.
  * ---------------------------------------------------------------------- */
 
-#ifdef TESS_CDYLIB
 static jmp_buf tess_ffi_jmp;
 static int tess_ffi_active = 0;
 static TessStr *tess_ffi_error = NULL;
@@ -698,10 +697,8 @@ void tess_ffi_set_error_from_handle(int32_t code, TessString *message) {
 void tess_ffi_set_invalid(const char *message) {
     tess_ffi_store_error("9002", message, (int64_t)strlen(message));
 }
-#endif
 
 static void tess_report_panic(const char *code, const char *message, int64_t len) {
-#ifdef TESS_CDYLIB
     if (tess_ffi_active) {
         tess_ffi_active = 0;
         char code_literal[32];
@@ -709,7 +706,6 @@ static void tess_report_panic(const char *code, const char *message, int64_t len
         tess_ffi_store_error(code_literal, message, len);
         longjmp(tess_ffi_jmp, 1);
     }
-#endif
     fflush(stdout);
     if (tess_json_errors) {
         const char *file = tess_src_file_name();
@@ -798,13 +794,26 @@ void tess_exit(int32_t code) {
     exit(code);
 }
 
+/* Copy a borrowed C slice into a Tess array owned by this library. */
+TessArray *tess_array_from_view(const void *data, int64_t len, int64_t elem_size, int32_t is_string) {
+    TessArray *array = (TessArray *)malloc(sizeof(TessArray));
+    if (array == NULL) {
+        return NULL;
+    }
+    array->len = len < 0 ? 0 : len;
+    array->data = tess_array_buf_new(array->len, elem_size, is_string);
+    if (array->data != NULL && data != NULL && array->len > 0) {
+        memcpy(array->data, data, (size_t)array->len * (size_t)elem_size);
+    }
+    return array;
+}
+
 /* -------------------------------------------------------------------------
  * M11: public C ABI symbols. Only compiled into cdylibs (`TESS_CDYLIB`).
  * `tess_abi_version` and `tess_abi_info` are generated per library in
  * `abi_info.c`; the remaining helpers live here.
  * ---------------------------------------------------------------------- */
 
-#ifdef TESS_CDYLIB
 typedef struct TessStrView {
     const unsigned char *data;
     int64_t len;
@@ -815,6 +824,7 @@ typedef struct TessSliceView {
     int64_t len;
 } TessSliceView;
 
+#ifdef TESS_CDYLIB
 #if defined(_WIN32)
 #define TESS_ABI_EXPORT __declspec(dllexport)
 #else
@@ -865,20 +875,539 @@ TESS_ABI_EXPORT void tess_abi_array_release(TessArray *a) {
     tess_array_release(a);
 }
 
-/* Copy a borrowed C slice into a Tess array owned by this library. */
-TessArray *tess_array_from_view(const void *data, int64_t len, int64_t elem_size, int32_t is_string) {
-    TessArray *array = (TessArray *)malloc(sizeof(TessArray));
-    if (array == NULL) {
+#endif
+
+
+/* -------------------------------------------------------------------------
+ * M12: plugin runtime (dynamic loader + Result/Error builders).
+ * ---------------------------------------------------------------------- */
+
+typedef struct TessPluginHandle {
+    struct TessPluginHandle *next;
+    char alias[128];
+    char *path;
+    void *os;
+    TessStrView (*abi_info)(void);
+    TessStrView (*abi_last_error)(void);
+} TessPluginHandle;
+
+static TessPluginHandle *tess_plugin_handles = NULL;
+static int64_t tess_plugin_error_code = 0;
+static char *tess_plugin_error_message = NULL;
+
+static void tess_plugin_clear_error(void) {
+    tess_plugin_error_code = 0;
+    if (tess_plugin_error_message != NULL) {
+        free(tess_plugin_error_message);
+        tess_plugin_error_message = NULL;
+    }
+}
+
+static void tess_plugin_set_error(int64_t code, const char *message, int64_t len) {
+    tess_plugin_clear_error();
+    tess_plugin_error_code = code;
+    tess_plugin_error_message = (char *)malloc((size_t)(len < 0 ? 0 : len) + 1);
+    if (tess_plugin_error_message == NULL) {
+        return;
+    }
+    if (len > 0 && message != NULL) {
+        memcpy(tess_plugin_error_message, message, (size_t)len);
+    }
+    tess_plugin_error_message[len < 0 ? 0 : len] = '\0';
+}
+
+/* Minimal JSON scanning helpers for `last_error` and `tess_abi_info`. */
+static const char *tess_json_skip_ws(const char *at, const char *end) {
+    while (at < end && (*at == ' ' || *at == '\t' || *at == '\r' || *at == '\n')) {
+        at++;
+    }
+    return at;
+}
+
+static int tess_json_match_key(const char *at, const char *end, const char *key) {
+    size_t len = strlen(key);
+    if ((size_t)(end - at) < len + 2) {
+        return 0;
+    }
+    if (*at != '"') {
+        return 0;
+    }
+    if (memcmp(at + 1, key, len) != 0 || at[1 + len] != '"') {
+        return 0;
+    }
+    at = tess_json_skip_ws(at + 2 + len, end);
+    return at < end && *at == ':';
+}
+
+/* Extract a JSON string value for `key`. Basic escapes are decoded. */
+static int tess_json_string_field(const char *json, int64_t len, const char *key, char *out, int64_t cap) {
+    const char *at = json;
+    const char *end = json + (len < 0 ? 0 : len);
+    while (at < end) {
+        if (*at == '"' && tess_json_match_key(at, end, key)) {
+            at = tess_json_skip_ws(at, end);
+            /* Need to re-locate the colon after the key. */
+            const char *scan = at;
+            while (scan < end && *scan != ':') scan++;
+            if (scan >= end) return 0;
+            at = tess_json_skip_ws(scan + 1, end);
+            if (at >= end || *at != '"') return 0;
+            at++;
+            int64_t out_len = 0;
+            while (at < end && *at != '"') {
+                char ch = *at++;
+                if (ch == '\\' && at < end) {
+                    char esc = *at++;
+                    switch (esc) {
+                    case 'n': ch = '\n'; break;
+                    case 'r': ch = '\r'; break;
+                    case 't': ch = '\t'; break;
+                    case 'b': ch = '\b'; break;
+                    case 'f': ch = '\f'; break;
+                    case 'u': {
+                        unsigned code = 0;
+                        for (int i = 0; i < 4 && at < end; i++) {
+                            char hex = *at++;
+                            code = code * 16 + (unsigned)(hex >= '0' && hex <= '9' ? hex - '0'
+                                    : (hex >= 'a' && hex <= 'f' ? hex - 'a' + 10 : hex - 'A' + 10));
+                        }
+                        ch = code < 0x80 ? (char)code : '?';
+                        break;
+                    }
+                    default: ch = esc; break;
+                    }
+                }
+                if (out_len + 1 < cap) {
+                    out[out_len++] = ch;
+                }
+            }
+            out[out_len < cap ? out_len : cap - 1] = '\0';
+            return 1;
+        }
+        at++;
+    }
+    return 0;
+}
+
+static int tess_json_int_field(const char *json, int64_t len, const char *key, int64_t *out) {
+    const char *at = json;
+    const char *end = json + (len < 0 ? 0 : len);
+    while (at < end) {
+        if (*at == '"' && tess_json_match_key(at, end, key)) {
+            const char *scan = at;
+            while (scan < end && *scan != ':') scan++;
+            if (scan >= end) return 0;
+            at = tess_json_skip_ws(scan + 1, end);
+            if (at >= end || (*at != '-' && (*at < '0' || *at > '9'))) return 0;
+            int64_t value = 0;
+            int negative = 0;
+            if (*at == '-') { negative = 1; at++; }
+            while (at < end && *at >= '0' && *at <= '9') {
+                value = value * 10 + (*at - '0');
+                at++;
+            }
+            *out = negative ? -value : value;
+            return 1;
+        }
+        at++;
+    }
+    return 0;
+}
+
+static int tess_json_has_string(const char *json, int64_t len, const char *key, const char *expected) {
+    char buffer[512];
+    if (!tess_json_string_field(json, len, key, buffer, (int64_t)sizeof(buffer))) {
+        return 0;
+    }
+    return strcmp(buffer, expected) == 0;
+}
+
+void *tess_abi_result_ok(int64_t payload, int32_t has_payload) {
+    void *result = calloc(1, 24);
+    if (result == NULL) {
         return NULL;
     }
-    array->len = len < 0 ? 0 : len;
-    array->data = tess_array_buf_new(array->len, elem_size, is_string);
-    if (array->data != NULL && data != NULL && array->len > 0) {
-        memcpy(array->data, data, (size_t)array->len * (size_t)elem_size);
+    *(int64_t *)result = 0;
+    if (has_payload) {
+        *(int64_t *)((char *)result + 8) = payload;
     }
-    return array;
+    return result;
+}
+
+static void *tess_abi_error_value(int64_t code, const char *message, int64_t len) {
+    void *error = calloc(1, 16);
+    if (error == NULL) {
+        return NULL;
+    }
+    *(int64_t *)error = code;
+    *(void **)((char *)error + 8) = tess_str_new(message == NULL ? "" : message, len < 0 ? 0 : len);
+    return error;
+}
+
+static void *tess_abi_result_err_value(int64_t code, const char *message, int64_t len) {
+    void *result = calloc(1, 24);
+    void *error = tess_abi_error_value(code, message, len);
+    if (result == NULL) {
+        return NULL;
+    }
+    *(int64_t *)result = 1;
+    *(void **)((char *)result + 8) = error;
+    return result;
+}
+
+void *tess_abi_result_from_status(int32_t status, const unsigned char *json, int64_t len) {
+    const char *text = (const char *)(json == NULL ? (const unsigned char *)"" : json);
+    int64_t text_len = len < 0 ? 0 : len;
+    if (status == 1) {
+        /* Plugin panic: keep the original runtime code/message in the text. */
+        char buffer[1024];
+        int64_t at = 0;
+        const char *prefix = "plugin panic: ";
+        while (prefix[at] != '\0' && at < (int64_t)sizeof(buffer) - 1) {
+            buffer[at] = prefix[at];
+            at++;
+        }
+        for (int64_t i = 0; i < text_len && at < (int64_t)sizeof(buffer) - 1; i++) {
+            buffer[at++] = text[i];
+        }
+        return tess_abi_result_err_value(1104, buffer, at);
+    }
+    if (status == 2) {
+        char message[512];
+        if (!tess_json_string_field(text, text_len, "message", message, (int64_t)sizeof(message))) {
+            strcpy(message, "plugin rejected the arguments");
+        }
+        return tess_abi_result_err_value(9002, message, (int64_t)strlen(message));
+    }
+    if (status == 3) {
+        int64_t code = 3;
+        char message[512];
+        if (!tess_json_int_field(text, text_len, "code", &code)) {
+            code = 3;
+        }
+        if (!tess_json_string_field(text, text_len, "message", message, (int64_t)sizeof(message))) {
+            strcpy(message, "plugin returned an error");
+        }
+        return tess_abi_result_err_value(code, message, (int64_t)strlen(message));
+    }
+    {
+        char message[512];
+        if (!tess_json_string_field(text, text_len, "message", message, (int64_t)sizeof(message))) {
+            snprintf(message, sizeof(message), "plugin internal error (status %d)", (int)status);
+        }
+        return tess_abi_result_err_value(status == 4 ? 4 : status, message, (int64_t)strlen(message));
+    }
+}
+
+void *tess_plugin_error_result(void) {
+    const char *message = tess_plugin_error_message == NULL ? "plugin load failed" : tess_plugin_error_message;
+    return tess_abi_result_err_value(tess_plugin_error_code == 0 ? 1101 : tess_plugin_error_code,
+                                     message, (int64_t)strlen(message));
+}
+
+void *tess_plugin_panic_result(void) {
+    const char *json = tess_ffi_error == NULL ? "" : tess_ffi_error->data;
+    int64_t len = tess_ffi_error == NULL ? 0 : tess_ffi_error->len;
+    return tess_abi_result_from_status(1, (const unsigned char *)json, len);
+}
+
+TessStrView tess_plugin_string_view(TessString *s) {
+    TessStrView view;
+    if (s == NULL) {
+        view.data = NULL;
+        view.len = 0;
+    } else {
+        view.data = (const unsigned char *)s->data;
+        view.len = s->len;
+    }
+    return view;
+}
+
+TessSliceView tess_plugin_array_view(TessArray *a) {
+    TessSliceView view;
+    if (a == NULL) {
+        view.data = NULL;
+        view.len = 0;
+    } else {
+        view.data = a->data;
+        view.len = a->len;
+    }
+    return view;
+}
+
+#ifdef _WIN32
+static void *tess_plugin_os_open(const char *path) {
+    int wide_len = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wide_len <= 0) {
+        return NULL;
+    }
+    wchar_t *wide = (wchar_t *)malloc((size_t)wide_len * sizeof(wchar_t));
+    if (wide == NULL) {
+        return NULL;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, wide_len);
+    HMODULE module = LoadLibraryW(wide);
+    free(wide);
+    return (void *)module;
+}
+
+static void *tess_plugin_os_symbol(void *handle, const char *name) {
+    return (void *)GetProcAddress((HMODULE)handle, name);
+}
+
+static void tess_plugin_os_error(char *buffer, int64_t cap) {
+    snprintf(buffer, (size_t)cap, "LoadLibrary failed (error %lu)", (unsigned long)GetLastError());
+}
+#else
+#include <dlfcn.h>
+static void *tess_plugin_os_open(const char *path) {
+    return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+}
+static void *tess_plugin_os_symbol(void *handle, const char *name) {
+    return dlsym(handle, name);
+}
+static void tess_plugin_os_error(char *buffer, int64_t cap) {
+    const char *error = dlerror();
+    snprintf(buffer, (size_t)cap, "%s", error == NULL ? "dlopen failed" : error);
 }
 #endif
+
+/* -------------------------------------------------------------------------
+ * M12: SHA-256 (used only when a plugin manifest declares `sha256`; R1105).
+ * ---------------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t bits;
+    unsigned char buffer[64];
+    size_t used;
+} TessSha256;
+
+static const uint32_t tess_sha256_k[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u,
+    0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u,
+    0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
+    0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
+    0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au,
+    0x5b9cca4fu, 0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+
+static uint32_t tess_sha256_rotr(uint32_t value, uint32_t count) {
+    return (value >> count) | (value << (32 - count));
+}
+
+static void tess_sha256_block(TessSha256 *ctx, const unsigned char *block) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)block[i * 4] << 24) | ((uint32_t)block[i * 4 + 1] << 16)
+             | ((uint32_t)block[i * 4 + 2] << 8) | (uint32_t)block[i * 4 + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = tess_sha256_rotr(w[i - 15], 7) ^ tess_sha256_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = tess_sha256_rotr(w[i - 2], 17) ^ tess_sha256_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
+    uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t s1 = tess_sha256_rotr(e, 6) ^ tess_sha256_rotr(e, 11) ^ tess_sha256_rotr(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = h + s1 + ch + tess_sha256_k[i] + w[i];
+        uint32_t s0 = tess_sha256_rotr(a, 2) ^ tess_sha256_rotr(a, 13) ^ tess_sha256_rotr(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t temp2 = s0 + maj;
+        h = g; g = f; f = e; e = d + temp1; d = c; c = b; b = a; a = temp1 + temp2;
+    }
+    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
+    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+}
+
+static void tess_sha256_init(TessSha256 *ctx) {
+    static const uint32_t init[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    memcpy(ctx->state, init, sizeof(init));
+    ctx->bits = 0;
+    ctx->used = 0;
+}
+
+static void tess_sha256_update(TessSha256 *ctx, const unsigned char *data, size_t len) {
+    ctx->bits += (uint64_t)len * 8;
+    while (len > 0) {
+        size_t take = 64 - ctx->used;
+        if (take > len) {
+            take = len;
+        }
+        memcpy(ctx->buffer + ctx->used, data, take);
+        ctx->used += take;
+        data += take;
+        len -= take;
+        if (ctx->used == 64) {
+            tess_sha256_block(ctx, ctx->buffer);
+            ctx->used = 0;
+        }
+    }
+}
+
+static void tess_sha256_final(TessSha256 *ctx, unsigned char out[32]) {
+    uint64_t bits = ctx->bits;
+    unsigned char pad = 0x80;
+    tess_sha256_update(ctx, &pad, 1);
+    unsigned char zero = 0;
+    while (ctx->used != 56) {
+        tess_sha256_update(ctx, &zero, 1);
+    }
+    unsigned char length[8];
+    for (int i = 0; i < 8; i++) {
+        length[7 - i] = (unsigned char)(bits >> (i * 8));
+    }
+    tess_sha256_update(ctx, length, 8);
+    for (int i = 0; i < 8; i++) {
+        out[i * 4] = (unsigned char)(ctx->state[i] >> 24);
+        out[i * 4 + 1] = (unsigned char)(ctx->state[i] >> 16);
+        out[i * 4 + 2] = (unsigned char)(ctx->state[i] >> 8);
+        out[i * 4 + 3] = (unsigned char)(ctx->state[i]);
+    }
+}
+
+static int tess_sha256_file(const char *path, char out[65]) {
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        return 0;
+    }
+    TessSha256 ctx;
+    tess_sha256_init(&ctx);
+    unsigned char buffer[8192];
+    size_t read = 0;
+    while ((read = fread(buffer, 1, sizeof(buffer), file)) > 0) {
+        tess_sha256_update(&ctx, buffer, read);
+    }
+    int failed = ferror(file);
+    fclose(file);
+    if (failed) {
+        return 0;
+    }
+    unsigned char digest[32];
+    tess_sha256_final(&ctx, digest);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out[i * 2] = hex[(digest[i] >> 4) & 0xF];
+        out[i * 2 + 1] = hex[digest[i] & 0xF];
+    }
+    out[64] = '\0';
+    return 1;
+}
+
+void *tess_plugin_open(const char *alias, const char *path, int64_t abi_version, const char *expected_hash, const char *expected_sha256) {
+    for (TessPluginHandle *item = tess_plugin_handles; item != NULL; item = item->next) {
+        if (strcmp(item->path, path) == 0) {
+            return item;
+        }
+    }
+    tess_plugin_clear_error();
+    if (expected_sha256 != NULL) {
+        char actual[65];
+        char message[1024];
+        if (!tess_sha256_file(path, actual)) {
+            snprintf(message, sizeof(message), "cannot read plugin `%s` at %s for sha256 verification", alias, path);
+            tess_plugin_set_error(1101, message, (int64_t)strlen(message));
+            return NULL;
+        }
+        int equal = 1;
+        for (int i = 0; i < 64; i++) {
+            char left = actual[i];
+            char right = expected_sha256[i];
+            if (right >= 'A' && right <= 'F') {
+                right = (char)(right - 'A' + 'a');
+            }
+            if (left != right) {
+                equal = 0;
+                break;
+            }
+        }
+        if (!equal) {
+            snprintf(message, sizeof(message),
+                     "sha256 mismatch for plugin `%s` at %s: expected %s, found %s",
+                     alias, path, expected_sha256, actual);
+            tess_plugin_set_error(1105, message, (int64_t)strlen(message));
+            return NULL;
+        }
+    }
+    void *os = tess_plugin_os_open(path);
+    if (os == NULL) {
+        char message[1024];
+        char os_message[512];
+        tess_plugin_os_error(os_message, (int64_t)sizeof(os_message));
+        snprintf(message, sizeof(message), "cannot load plugin `%s` at %s: %s", alias, path, os_message);
+        tess_plugin_set_error(1101, message, (int64_t)strlen(message));
+        return NULL;
+    }
+    uint32_t (*version_fn)(void) = (uint32_t (*)(void))tess_plugin_os_symbol(os, "tess_abi_version");
+    TessStrView (*info_fn)(void) = (TessStrView (*)(void))tess_plugin_os_symbol(os, "tess_abi_info");
+    TessStrView (*last_error_fn)(void) = (TessStrView (*)(void))tess_plugin_os_symbol(os, "tess_abi_last_error");
+    char message[1024];
+    if (version_fn == NULL || info_fn == NULL) {
+        snprintf(message, sizeof(message), "plugin `%s` does not export the Tess ABI symbols", alias);
+        tess_plugin_set_error(1103, message, (int64_t)strlen(message));
+        return NULL;
+    }
+    uint32_t actual_version = version_fn();
+    if ((int64_t)actual_version != abi_version) {
+        snprintf(message, sizeof(message),
+                 "ABI version mismatch for plugin `%s` at %s: expected %lld, found %u",
+                 alias, path, (long long)abi_version, (unsigned)actual_version);
+        tess_plugin_set_error(1103, message, (int64_t)strlen(message));
+        return NULL;
+    }
+    TessStrView info = info_fn();
+    const char *info_text = (const char *)(info.data == NULL ? (const unsigned char *)"" : info.data);
+    if (!tess_json_has_string(info_text, info.len, "schema", "tess-abi/1")
+        || !tess_json_has_string(info_text, info.len, "layout", "tess-rt/1")
+        || !tess_json_has_string(info_text, info.len, "hash", expected_hash)) {
+        snprintf(message, sizeof(message),
+                 "ABI contract mismatch for plugin `%s` at %s: expected hash %s",
+                 alias, path, expected_hash);
+        tess_plugin_set_error(1103, message, (int64_t)strlen(message));
+        return NULL;
+    }
+    TessPluginHandle *handle = (TessPluginHandle *)calloc(1, sizeof(TessPluginHandle));
+    if (handle == NULL) {
+        tess_plugin_set_error(1101, "out of memory while loading plugin", 30);
+        return NULL;
+    }
+    snprintf(handle->alias, sizeof(handle->alias), "%s", alias);
+    handle->path = (char *)malloc(strlen(path) + 1);
+    if (handle->path != NULL) {
+        strcpy(handle->path, path);
+    }
+    handle->os = os;
+    handle->abi_info = info_fn;
+    handle->abi_last_error = last_error_fn;
+    handle->next = tess_plugin_handles;
+    tess_plugin_handles = handle;
+    return handle;
+}
+
+void *tess_plugin_symbol(void *plugin, const char *name) {
+    TessPluginHandle *handle = (TessPluginHandle *)plugin;
+    if (handle == NULL) {
+        tess_plugin_set_error(1101, "plugin handle is null", 21);
+        return NULL;
+    }
+    void *symbol = tess_plugin_os_symbol(handle->os, name);
+    if (symbol == NULL) {
+        char message[768];
+        snprintf(message, sizeof(message), "plugin `%s` at %s has no symbol `%s`",
+                 handle->alias, handle->path == NULL ? "" : handle->path, name);
+        tess_plugin_set_error(1102, message, (int64_t)strlen(message));
+        return NULL;
+    }
+    return symbol;
+}
 
 /* -------------------------------------------------------------------------
  * M3: allocation, standard library and test-runner helpers.
@@ -1018,6 +1547,138 @@ static char *tess_dup_path(const char *data, int64_t len) {
     }
     path[len] = '\0';
     return path;
+}
+
+/* -------------------------------------------------------------------------
+ * M12: `std::dynlib` inspection API. `Module` is an 8-byte object holding the
+ * OS library handle; `close` only clears the handle (v0.3 never unloads).
+ * ---------------------------------------------------------------------- */
+
+static void *tess_dynlib_handle(void *module) {
+    return module == NULL ? NULL : *(void **)module;
+}
+
+static int tess_dynlib_copy_view(TessStrView view, char **out, int64_t *out_len) {
+    int64_t len = view.len < 0 ? 0 : view.len;
+    char *copy = (char *)malloc((size_t)len + 1);
+    if (copy == NULL) {
+        *out = NULL;
+        *out_len = 0;
+        return 0;
+    }
+    if (len > 0 && view.data != NULL) {
+        memcpy(copy, view.data, (size_t)len);
+    }
+    copy[len] = '\0';
+    *out = copy;
+    *out_len = len;
+    return 1;
+}
+
+void *tess_dynlib_open(const char *path_data, int64_t path_len) {
+    char *path = tess_dup_path(path_data, path_len);
+    if (path == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "out of memory");
+        return NULL;
+    }
+    void *os = tess_plugin_os_open(path);
+    if (os == NULL) {
+        char detail[512];
+        tess_plugin_os_error(detail, (int64_t)sizeof(detail));
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer),
+                 "cannot open `%s`: %s", path, detail);
+        free(path);
+        return NULL;
+    }
+    void **module = (void **)calloc(1, sizeof(void *));
+    if (module == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "out of memory");
+        free(path);
+        return NULL;
+    }
+    *module = os;
+    free(path);
+    return module;
+}
+
+int64_t tess_dynlib_abi_version(void *module) {
+    void *handle = tess_dynlib_handle(module);
+    if (handle == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "dynlib module is closed");
+        return -1;
+    }
+    uint32_t (*version_fn)(void) =
+        (uint32_t (*)(void))tess_plugin_os_symbol(handle, "tess_abi_version");
+    if (version_fn == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer),
+                 "library does not export `tess_abi_version`");
+        return -1;
+    }
+    return (int64_t)version_fn();
+}
+
+char *tess_dynlib_info(void *module, int64_t *out_len) {
+    void *handle = tess_dynlib_handle(module);
+    if (handle == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "dynlib module is closed");
+        return NULL;
+    }
+    TessStrView (*info_fn)(void) = (TessStrView (*)(void))tess_plugin_os_symbol(handle, "tess_abi_info");
+    if (info_fn == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer),
+                 "library does not export `tess_abi_info`");
+        return NULL;
+    }
+    char *copy = NULL;
+    if (!tess_dynlib_copy_view(info_fn(), &copy, out_len)) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "out of memory");
+    }
+    return copy;
+}
+
+int32_t tess_dynlib_has_symbol(void *module, const char *name_data, int64_t name_len) {
+    void *handle = tess_dynlib_handle(module);
+    if (handle == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "dynlib module is closed");
+        return -1;
+    }
+    char *name = tess_dup_path(name_data, name_len);
+    if (name == NULL) {
+        snprintf(tess_error_buffer, sizeof(tess_error_buffer), "out of memory");
+        return -1;
+    }
+    void *symbol = tess_plugin_os_symbol(handle, name);
+    free(name);
+    return symbol == NULL ? 0 : 1;
+}
+
+char *tess_dynlib_last_error(void *module, int64_t *out_len) {
+    void *handle = tess_dynlib_handle(module);
+    if (handle == NULL) {
+        if (out_len != NULL) {
+            *out_len = 0;
+        }
+        return tess_dup_path("", 0);
+    }
+    TessStrView (*last_error_fn)(void) =
+        (TessStrView (*)(void))tess_plugin_os_symbol(handle, "tess_abi_last_error");
+    if (last_error_fn == NULL) {
+        if (out_len != NULL) {
+            *out_len = 0;
+        }
+        return tess_dup_path("", 0);
+    }
+    char *copy = NULL;
+    if (!tess_dynlib_copy_view(last_error_fn(), &copy, out_len)) {
+        return tess_dup_path("", 0);
+    }
+    return copy;
+}
+
+void tess_dynlib_close(void *module) {
+    if (module != NULL) {
+        *(void **)module = NULL;
+    }
 }
 
 char *tess_fs_read_text(const char *path_data, int64_t path_len, int64_t *out_len) {

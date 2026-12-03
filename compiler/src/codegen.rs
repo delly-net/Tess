@@ -313,6 +313,14 @@ pub struct CodegenOptions {
     /// symbol prefixes; the root module is absent and keeps the existing
     /// `tess_fn_` / `tess_m_` names.
     pub module_ids: HashMap<String, u32>,
+    /// M12: canonical Tess name -> C symbol for compiler-generated extern
+    /// declarations (plugin bridges). These functions are declared, not
+    /// compiled.
+    pub extern_symbols: HashMap<String, String>,
+    /// M12: generated C bridge linked into the host executable.
+    pub bridge_c: Option<String>,
+    /// M12: the host loads plugins dynamically (adds `-ldl` on Linux).
+    pub dynamic_plugins: bool,
 }
 
 /// Generate LLVM IR text for a program whose types are already known.
@@ -626,7 +634,15 @@ pub fn build_executable_typed_with(
     let module_name = module_name(source_path);
     let ir = generate_llvm_typed_with(program, &module_name, table, options)
         .map_err(BuildError::Diagnostics)?;
-    link_with_clang(&ir, output, emit_llvm, options.debug, &options.link_args)
+    link_with_clang(
+        &ir,
+        output,
+        emit_llvm,
+        options.debug,
+        &options.link_args,
+        options.bridge_c.as_deref(),
+        options.dynamic_plugins,
+    )
 }
 
 pub fn build_test_executable(
@@ -661,7 +677,15 @@ pub fn build_test_executable_with(
     let module_name = format!("{}_tests", module_name(source_path));
     let ir = generate_test_runner_with(program, &module_name, table, options)
         .map_err(BuildError::Diagnostics)?;
-    link_with_clang(&ir, output, emit_llvm, options.debug, &options.link_args)
+    link_with_clang(
+        &ir,
+        output,
+        emit_llvm,
+        options.debug,
+        &options.link_args,
+        options.bridge_c.as_deref(),
+        options.dynamic_plugins,
+    )
 }
 
 fn module_name(source_path: &Path) -> String {
@@ -678,6 +702,8 @@ fn link_with_clang(
     emit_llvm: bool,
     debug: bool,
     link_args: &[String],
+    bridge_c: Option<&str>,
+    dynamic_plugins: bool,
 ) -> Result<PathBuf, BuildError> {
     if emit_llvm {
         let ll_path = output.with_extension("ll");
@@ -708,6 +734,15 @@ fn link_with_clang(
     fs::write(&runtime_path, include_str!("runtime.c")).map_err(|err| {
         BuildError::Message(format!("cannot write {}: {err}", runtime_path.display()))
     })?;
+    let bridge_path = if let Some(bridge) = bridge_c {
+        let path = temp_dir.join("tess_plugins.c");
+        fs::write(&path, bridge).map_err(|err| {
+            BuildError::Message(format!("cannot write {}: {err}", path.display()))
+        })?;
+        Some(path)
+    } else {
+        None
+    };
 
     let output_abs = if output.is_absolute() {
         output.to_path_buf()
@@ -722,9 +757,11 @@ fn link_with_clang(
         &output_abs,
         &ll_path,
         &runtime_path,
+        bridge_path.as_deref(),
         false,
         debug,
         link_args,
+        dynamic_plugins,
     );
     let attempt = match attempt {
         Ok(()) => Ok(()),
@@ -733,9 +770,11 @@ fn link_with_clang(
             &output_abs,
             &ll_path,
             &runtime_path,
+            bridge_path.as_deref(),
             true,
             debug,
             link_args,
+            dynamic_plugins,
         )
         .map_err(|second| BuildError::Message(format!("{first}\n{second}"))),
     };
@@ -747,14 +786,17 @@ fn link_with_clang(
     attempt.map(|_| output_abs)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_clang(
     clang: &Path,
     output: &Path,
     ll_path: &Path,
     runtime_path: &Path,
+    bridge_path: Option<&Path>,
     use_lld: bool,
     debug: bool,
     link_args: &[String],
+    dynamic_plugins: bool,
 ) -> Result<(), String> {
     let mut command = Command::new(clang);
     if debug {
@@ -767,6 +809,12 @@ fn run_clang(
         command.arg("-fuse-ld=lld");
     }
     command.arg("-o").arg(output).arg(ll_path).arg(runtime_path);
+    if let Some(bridge) = bridge_path {
+        command.arg(bridge);
+    }
+    if dynamic_plugins && !cfg!(windows) && !cfg!(target_os = "macos") {
+        command.arg("-ldl");
+    }
     for arg in link_args {
         command.arg(arg);
     }
@@ -1285,6 +1333,13 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         self.declare_runtime_fn("tess_array_contains_str", Some(i32_ty), &[ptr, ptr]);
         self.declare_runtime_fn("tess_array_contains_ptr", Some(i32_ty), &[ptr, ptr]);
         self.declare_runtime_fn("tess_array_sort", None, &[ptr, i64_ty, i32_ty]);
+        // M12: `std::dynlib` inspection API.
+        self.declare_runtime_fn("tess_dynlib_open", Some(ptr), &[ptr, i64_ty]);
+        self.declare_runtime_fn("tess_dynlib_abi_version", Some(i64_ty), &[ptr]);
+        self.declare_runtime_fn("tess_dynlib_info", Some(ptr), &[ptr, ptr]);
+        self.declare_runtime_fn("tess_dynlib_has_symbol", Some(i32_ty), &[ptr, ptr, i64_ty]);
+        self.declare_runtime_fn("tess_dynlib_last_error", Some(ptr), &[ptr, ptr]);
+        self.declare_runtime_fn("tess_dynlib_close", None, &[ptr]);
     }
 
     fn declare_runtime_fn(
@@ -1374,6 +1429,17 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
             .collect::<GResult<Vec<_>>>()?;
         let ret = self.resolve_type_with(&function.ret, &saved, self.self_ty.as_ref())?;
         let fn_ty = self.function_type(&params, &ret);
+        if let Some(symbol) = self
+            .options
+            .extern_symbols
+            .get(&function.name.name)
+            .cloned()
+        {
+            let value = self.module.add_function(&symbol, fn_ty, None);
+            self.functions.insert(key.clone(), value);
+            self.fn_sigs.insert(key, FnSig { params, ret });
+            return Ok(value);
+        }
         let value = self.module.add_function(&key, fn_ty, None);
         self.functions.insert(key.clone(), value);
         self.fn_sigs.insert(
@@ -5287,6 +5353,12 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
                 self.builder.build_unreachable().expect("unreachable");
                 Ok(CValue::unit())
             }
+            "std::dynlib::open" => self.compile_dynlib_open(args, span),
+            "std::dynlib::close" => self.compile_dynlib_close(args, span),
+            "std::dynlib::abi_version" => self.compile_dynlib_abi_version(args, span),
+            "std::dynlib::info" => self.compile_dynlib_info(args, span),
+            "std::dynlib::has_symbol" => self.compile_dynlib_has_symbol(args, span),
+            "std::dynlib::last_error" => self.compile_dynlib_last_error(args, span),
             "std::fs::read_text" => self.compile_fs_read_text(args, span),
             "std::fs::write_text" => self.compile_fs_write_text(args, span),
             "std::fs::copy" => self.compile_fs_copy(args, span),
@@ -6077,6 +6149,10 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
     }
 
     fn construct_last_error(&mut self) -> GResult<CValue<'ctx>> {
+        self.construct_error_with_code(1)
+    }
+
+    fn construct_error_with_code(&mut self, code: i64) -> GResult<CValue<'ctx>> {
         let pointer = self
             .call_runtime_value("tess_last_error", &[])
             .expect("last error")
@@ -6088,7 +6164,181 @@ impl<'ctx, 'p> Generator<'ctx, 'p> {
         let message = self
             .call_runtime_value("tess_str_new", &[pointer.into(), len.into()])
             .expect("error string");
-        self.construct_error(1, CValue::string(message.into_pointer_value(), true))
+        self.construct_error(code, CValue::string(message.into_pointer_value(), true))
+    }
+
+    /// Build a `Result<T, Error>` value from a bad-condition flag. `ok` is
+    /// evaluated in the success block; the error block constructs
+    /// `Error { code, message: tess_last_error() }`.
+    fn finish_result<F>(
+        &mut self,
+        result_ty: Ty,
+        is_bad: IntValue<'ctx>,
+        code: i64,
+        ok: F,
+    ) -> GResult<CValue<'ctx>>
+    where
+        F: FnOnce(&mut Self) -> GResult<CValue<'ctx>>,
+    {
+        let ok_bb = self.append_block("dynlib.ok");
+        let err_bb = self.append_block("dynlib.err");
+        let merge = self.append_block("dynlib.end");
+        self.builder
+            .build_conditional_branch(is_bad, err_bb, ok_bb)
+            .expect("branch on dynlib result");
+
+        self.builder.position_at_end(ok_bb);
+        let ok_value = ok(self)?;
+        let ok_value = self.construct_variant_value(&result_ty, 0, &[ok_value])?;
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("dynlib ok");
+        let ok_block = ok_bb;
+
+        self.builder.position_at_end(err_bb);
+        let error = self.construct_error_with_code(code)?;
+        let err_value = self.construct_variant_value(&result_ty, 1, &[error])?;
+        self.builder
+            .build_unconditional_branch(merge)
+            .expect("dynlib err");
+        let err_block = err_bb;
+
+        self.builder.position_at_end(merge);
+        let phi = self
+            .builder
+            .build_phi(self.ptr_type(), "dynlib.result")
+            .expect("dynlib phi");
+        phi.add_incoming(&[
+            (&ok_value.pointer() as &dyn BasicValue<'ctx>, ok_block),
+            (&err_value.pointer() as &dyn BasicValue<'ctx>, err_block),
+        ]);
+        Ok(CValue::owned_composite(
+            result_ty,
+            phi.as_basic_value().into_pointer_value(),
+        ))
+    }
+
+    fn compile_dynlib_open(&mut self, args: &[Expr], span: Span) -> GResult<CValue<'ctx>> {
+        let result_ty = self.ty_of_span(span)?;
+        let path = self.compile_expr(&args[0], Some(&Ty::String))?;
+        let (data, len) = self.string_data_len(&path);
+        let module = self
+            .call_runtime_value("tess_dynlib_open", &[data.into(), len.into()])
+            .expect("dynlib open")
+            .into_pointer_value();
+        self.release_temp(path);
+        let is_null = self
+            .builder
+            .build_is_null(module, "dynlib.null")
+            .expect("null check");
+        self.finish_result(result_ty, is_null, 1101, |_this| {
+            Ok(CValue::owned_composite(
+                Ty::Struct("Module".to_string(), vec![]),
+                module,
+            ))
+        })
+    }
+
+    fn compile_dynlib_close(&mut self, args: &[Expr], _span: Span) -> GResult<CValue<'ctx>> {
+        let module = self.compile_expr(&args[0], None)?;
+        self.call_runtime_void("tess_dynlib_close", &[module.basic()]);
+        Ok(CValue::unit())
+    }
+
+    fn compile_dynlib_abi_version(&mut self, args: &[Expr], span: Span) -> GResult<CValue<'ctx>> {
+        let result_ty = self.ty_of_span(span)?;
+        let module = self.compile_expr(&args[0], None)?;
+        let value = self
+            .call_runtime_value("tess_dynlib_abi_version", &[module.basic()])
+            .expect("dynlib abi version")
+            .into_int_value();
+        let is_bad = self
+            .builder
+            .build_int_compare(
+                IntPredicate::SLT,
+                value,
+                self.context.i64_type().const_zero(),
+                "dynlib.version.bad",
+            )
+            .expect("version check");
+        self.finish_result(result_ty, is_bad, 1103, |_this| {
+            Ok(CValue::int(crate::ty::IntTy::I64, value))
+        })
+    }
+
+    fn compile_dynlib_info(&mut self, args: &[Expr], span: Span) -> GResult<CValue<'ctx>> {
+        let result_ty = self.ty_of_span(span)?;
+        let module = self.compile_expr(&args[0], None)?;
+        let out_len = self.entry_alloca(&Ty::int_default(), "dynlib.out_len");
+        let pointer = self
+            .call_runtime_value("tess_dynlib_info", &[module.basic(), out_len.into()])
+            .expect("dynlib info")
+            .into_pointer_value();
+        let is_null = self
+            .builder
+            .build_is_null(pointer, "dynlib.info.null")
+            .expect("info null check");
+        self.finish_result(result_ty, is_null, 1103, |this| {
+            let length = this
+                .builder
+                .build_load(this.context.i64_type(), out_len, "dynlib.info.len")
+                .expect("load info len")
+                .into_int_value();
+            let text = this
+                .call_runtime_value("tess_str_new", &[pointer.into(), length.into()])
+                .expect("info string")
+                .into_pointer_value();
+            this.call_runtime_void("tess_free", &[pointer.into()]);
+            Ok(CValue::string(text, true))
+        })
+    }
+
+    fn compile_dynlib_has_symbol(&mut self, args: &[Expr], span: Span) -> GResult<CValue<'ctx>> {
+        let result_ty = self.ty_of_span(span)?;
+        let module = self.compile_expr(&args[0], None)?;
+        let name = self.compile_expr(&args[1], Some(&Ty::String))?;
+        let (data, len) = self.string_data_len(&name);
+        let value = self
+            .call_runtime_value(
+                "tess_dynlib_has_symbol",
+                &[module.basic(), data.into(), len.into()],
+            )
+            .expect("dynlib has symbol")
+            .into_int_value();
+        self.release_temp(name);
+        let is_bad = self
+            .builder
+            .build_int_compare(
+                IntPredicate::SLT,
+                value,
+                self.context.i32_type().const_zero(),
+                "dynlib.symbol.bad",
+            )
+            .expect("symbol check");
+        self.finish_result(result_ty, is_bad, 1103, |this| {
+            let found = this.i32_to_bool(value.into());
+            Ok(CValue::boolean(found))
+        })
+    }
+
+    fn compile_dynlib_last_error(&mut self, args: &[Expr], _span: Span) -> GResult<CValue<'ctx>> {
+        let module = self.compile_expr(&args[0], None)?;
+        let out_len = self.entry_alloca(&Ty::int_default(), "dynlib.err_len");
+        let pointer = self
+            .call_runtime_value("tess_dynlib_last_error", &[module.basic(), out_len.into()])
+            .expect("dynlib last error")
+            .into_pointer_value();
+        let length = self
+            .builder
+            .build_load(self.context.i64_type(), out_len, "dynlib.err.len")
+            .expect("load error len")
+            .into_int_value();
+        let text = self
+            .call_runtime_value("tess_str_new", &[pointer.into(), length.into()])
+            .expect("dynlib error string")
+            .into_pointer_value();
+        self.call_runtime_void("tess_free", &[pointer.into()]);
+        Ok(CValue::string(text, true))
     }
 
     fn construct_error(&mut self, code: i64, message: CValue<'ctx>) -> GResult<CValue<'ctx>> {

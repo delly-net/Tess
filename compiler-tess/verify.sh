@@ -11,7 +11,7 @@ root="$(dirname "$here")"
 "$here/build.sh"
 
 cd "$root/compiler"
-cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m11 --test m13 --test m14 --test m15 --test m17
+cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m11 --test m12a --test m12b --test m13 --test m14 --test m15 --test m17
 
 # v0.4 M13-M17: the bootstrap module graph must agree with the reference
 # compiler on diagnostics (code + span), run output and stdlib resolution.

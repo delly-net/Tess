@@ -103,6 +103,7 @@ struct Options {
     link_args: Vec<String>,
     program_args: Vec<String>,
     stdlib_dirs: Vec<String>,
+    plugin_mode: Option<String>,
 }
 
 fn run(args: &[String]) -> Result<u8, String> {
@@ -156,6 +157,16 @@ fn run(args: &[String]) -> Result<u8, String> {
             }
             _ if arg.starts_with("--manifest=") => {
                 options.manifest = Some(PathBuf::from(&arg["--manifest=".len()..]));
+            }
+            "--plugin-mode" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing value for `--plugin-mode`".to_string())?;
+                options.plugin_mode = Some(value.clone());
+            }
+            _ if arg.starts_with("--plugin-mode=") => {
+                options.plugin_mode = Some(arg["--plugin-mode=".len()..].to_string());
             }
             "--library" => {
                 index += 1;
@@ -256,6 +267,22 @@ fn run(args: &[String]) -> Result<u8, String> {
 struct CheckedProgram {
     loaded: module::Loaded,
     table: TypeTable,
+    plugins: PluginContext,
+}
+
+#[derive(Debug, Default)]
+struct PluginContext {
+    mode: Option<crate::plugin::PluginMode>,
+    specs: Vec<crate::plugin::PluginSpec>,
+    externs: HashMap<String, String>,
+    bridge: Option<String>,
+    manifest_dir: Option<PathBuf>,
+}
+
+impl PluginContext {
+    fn dynamic(&self) -> bool {
+        self.mode == Some(crate::plugin::PluginMode::Dynamic) && !self.specs.is_empty()
+    }
 }
 
 fn stdlib_roots(options: &Options) -> Result<module::StdlibRoots, String> {
@@ -324,11 +351,13 @@ fn print_module_diagnostics(
 /// diagnostic back to its source file.
 fn analyze_loaded(
     loaded: module::Loaded,
+    externs: &std::collections::HashSet<String>,
 ) -> (module::Loaded, TypeTable, Vec<module::ModuleDiagnostic>) {
     let mut diagnostics = dedup_module_diagnostics(loaded.diagnostics.clone());
     let mut table = TypeTable::default();
     if !has_diagnostic_error(&diagnostics) {
-        let (semantic, typed) = crate::check::check_program_typed(&loaded.graph.lowered);
+        let (semantic, typed) =
+            crate::check::check_program_typed_with(&loaded.graph.lowered, externs);
         table = typed;
         let mut mapped: Vec<module::ModuleDiagnostic> = semantic
             .into_iter()
@@ -348,18 +377,133 @@ fn analyze_loaded(
     (loaded, table, diagnostics)
 }
 
+struct LoadedPlugins {
+    ctx: PluginContext,
+    defs: Vec<module::PluginModuleDef>,
+    failed: bool,
+}
+
+fn load_plugin_defs(options: &Options) -> Result<LoadedPlugins, String> {
+    let mut ctx = PluginContext::default();
+    let mut defs: Vec<module::PluginModuleDef> = Vec::new();
+    let mut failed = false;
+    if let Some((manifest_path, manifest_source, manifest_dir)) = host_manifest(options)? {
+        let manifest_display = manifest_path.to_string_lossy().to_string();
+        let (manifest, manifest_diagnostics) =
+            abi::parse_manifest(&manifest_source, &manifest_display);
+        let Some(manifest) = manifest else {
+            return Ok(LoadedPlugins {
+                ctx,
+                defs,
+                failed: true,
+            });
+        };
+        if !manifest_diagnostics.is_empty() {
+            print_abi_diagnostics(&manifest_diagnostics, options.json);
+            return Ok(LoadedPlugins {
+                ctx,
+                defs,
+                failed: true,
+            });
+        }
+        if !manifest.plugins.is_empty() {
+            let mode = crate::plugin::resolve_mode(options.plugin_mode.as_deref(), &manifest)?;
+            let setup = crate::plugin::load_plugins(
+                &manifest_dir,
+                &manifest,
+                &manifest_display,
+                &manifest_source,
+                mode,
+            );
+            if print_abi_diagnostics(&setup.diagnostics, options.json) > 0 {
+                failed = true;
+            }
+            ctx.mode = Some(mode);
+            ctx.manifest_dir = Some(manifest_dir.clone());
+            ctx.specs = setup.specs;
+            for spec in &ctx.specs {
+                defs.push(module::PluginModuleDef {
+                    alias: spec.alias.clone(),
+                    surface_source: crate::plugin::surface_source(&spec.contract, &spec.alias),
+                    static_source: if mode == crate::plugin::PluginMode::Static {
+                        spec.source_path.clone()
+                    } else {
+                        None
+                    },
+                    static_display: if mode == crate::plugin::PluginMode::Static {
+                        spec.source_display.clone()
+                    } else {
+                        None
+                    },
+                });
+            }
+        } else if let Some(mode) = options.plugin_mode.as_deref() {
+            crate::plugin::PluginMode::parse(mode).ok_or_else(|| {
+                format!("`--plugin-mode` must be `dynamic` or `static`, found `{mode}`")
+            })?;
+        }
+    }
+    Ok(LoadedPlugins { ctx, defs, failed })
+}
+
 fn load_and_check(
     path: &Path,
     options: &Options,
     roots: &module::StdlibRoots,
 ) -> Result<Option<CheckedProgram>, String> {
-    let loaded = module::load_graph(path, roots)?;
-    let (loaded, table, diagnostics) = analyze_loaded(loaded);
+    let LoadedPlugins {
+        mut ctx,
+        defs,
+        failed,
+    } = load_plugin_defs(options)?;
+    if failed {
+        return Ok(None);
+    }
+    let (loaded, ids) = module::load_graph_with_plugins(path, roots, &defs)?;
+    for spec in &mut ctx.specs {
+        if let Some(key) = ids.api_keys.get(&spec.alias) {
+            spec.api_key = key.clone();
+        }
+        if let Some(key) = ids.source_keys.get(&spec.alias) {
+            spec.source_key = key.clone();
+        }
+        spec.static_unit = ids.source.get(&spec.alias).copied();
+    }
+    ctx.externs = crate::plugin::extern_symbols(&ctx.specs);
+    let extern_set: std::collections::HashSet<String> = ctx.externs.keys().cloned().collect();
+    let (loaded, table, diagnostics) = analyze_loaded(loaded, &extern_set);
     let errors = print_module_diagnostics(&diagnostics, &loaded.graph, options.json);
     if errors > 0 {
         return Ok(None);
     }
-    Ok(Some(CheckedProgram { loaded, table }))
+    Ok(Some(CheckedProgram {
+        loaded,
+        table,
+        plugins: ctx,
+    }))
+}
+
+/// Locate the host manifest for non-`--lib` commands. `--manifest` is
+/// explicit and must exist; otherwise `./tess.toml` is used when present.
+fn host_manifest(options: &Options) -> Result<Option<(PathBuf, String, PathBuf)>, String> {
+    let path = options
+        .manifest
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("tess.toml"));
+    if !path.is_file() {
+        if options.manifest.is_some() {
+            return Err(format!("manifest not found: {}", path.display()));
+        }
+        return Ok(None);
+    }
+    let source = fs::read_to_string(&path)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    Ok(Some((path, source, dir)))
 }
 
 fn run_check(paths: &[String], options: &Options) -> Result<u8, String> {
@@ -381,6 +525,22 @@ fn run_check(paths: &[String], options: &Options) -> Result<u8, String> {
     let mut printed: std::collections::HashSet<(String, u32, u32, u32, u32, &'static str, String)> =
         std::collections::HashSet::new();
 
+    let plugin_load = if options.syntax_only {
+        LoadedPlugins {
+            ctx: PluginContext::default(),
+            defs: Vec::new(),
+            failed: false,
+        }
+    } else {
+        load_plugin_defs(options)?
+    };
+    if plugin_load.failed {
+        return Ok(1);
+    }
+    let mut plugin_ctx = plugin_load.ctx;
+    let plugin_defs = plugin_load.defs;
+    let mut plugin_ids: Option<module::PluginModuleIds> = None;
+
     for file in &files {
         let display = file.to_string_lossy().to_string();
         let source = match fs::read_to_string(file) {
@@ -398,15 +558,30 @@ fn run_check(paths: &[String], options: &Options) -> Result<u8, String> {
             continue;
         }
 
-        let loaded = match module::load_graph(file, &roots) {
-            Ok(loaded) => loaded,
+        let (loaded, ids) = match module::load_graph_with_plugins(file, &roots, &plugin_defs) {
+            Ok(result) => result,
             Err(message) => {
                 eprintln!("tessc: {message}");
                 error_count += 1;
                 continue;
             }
         };
-        let (loaded, _table, diagnostics) = analyze_loaded(loaded);
+        if plugin_ids.is_none() {
+            for spec in &mut plugin_ctx.specs {
+                if let Some(key) = ids.api_keys.get(&spec.alias) {
+                    spec.api_key = key.clone();
+                }
+                if let Some(key) = ids.source_keys.get(&spec.alias) {
+                    spec.source_key = key.clone();
+                }
+                spec.static_unit = ids.source.get(&spec.alias).copied();
+            }
+            plugin_ctx.externs = crate::plugin::extern_symbols(&plugin_ctx.specs);
+            plugin_ids = Some(ids);
+        }
+        let extern_set: std::collections::HashSet<String> =
+            plugin_ctx.externs.keys().cloned().collect();
+        let (loaded, _table, diagnostics) = analyze_loaded(loaded, &extern_set);
         for entry in diagnostics {
             let d = &entry.diagnostic;
             let unit = loaded.graph.unit(entry.unit);
@@ -444,13 +619,126 @@ fn run_check(paths: &[String], options: &Options) -> Result<u8, String> {
     Ok(if error_count == 0 { 0 } else { 1 })
 }
 
+/// Build dynamic plugins that only have `source` and generate the C bridge.
+fn prepare_plugins(
+    checked: &mut CheckedProgram,
+    options: &Options,
+    roots: &module::StdlibRoots,
+) -> Result<u8, String> {
+    let Some(mode) = checked.plugins.mode else {
+        return Ok(0);
+    };
+    if mode == crate::plugin::PluginMode::Static {
+        checked.plugins.bridge = Some(crate::plugin::bridge_source(&checked.plugins.specs, mode));
+        return Ok(0);
+    }
+    if options.llvm_only {
+        return Ok(0);
+    }
+    let manifest_dir = checked
+        .plugins
+        .manifest_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("."));
+    for index in 0..checked.plugins.specs.len() {
+        if checked.plugins.specs[index].lib_path.is_some() {
+            continue;
+        }
+        let alias = checked.plugins.specs[index].alias.clone();
+        let contract = checked.plugins.specs[index].contract.clone();
+        let Some(source_path) = checked.plugins.specs[index].source_path.clone() else {
+            return Err(format!(
+                "plugin `{alias}` needs `path` or `source` in dynamic mode"
+            ));
+        };
+        let source_display = source_path.to_string_lossy().to_string();
+        let source = fs::read_to_string(&source_path)
+            .map_err(|err| format!("cannot read {source_display}: {err}"))?;
+        let loaded = module::load_graph(&source_path, roots)?;
+        let (loaded, table, diagnostics) =
+            analyze_loaded(loaded, &std::collections::HashSet::new());
+        if print_module_diagnostics(&diagnostics, &loaded.graph, options.json) > 0 {
+            return Ok(1);
+        }
+        let manifest = crate::plugin::contract_manifest(&alias, &contract);
+        let (exports, structs, abi_diagnostics) = abi::validate_lib(
+            &manifest,
+            &loaded.graph.lowered,
+            &source_display,
+            &source,
+            &source_display,
+            &source,
+        );
+        if print_abi_diagnostics(&abi_diagnostics, options.json) > 0 {
+            return Ok(1);
+        }
+        let artifacts = abi::generate_artifacts(&manifest, exports, structs);
+        let dist_root = options
+            .output
+            .clone()
+            .unwrap_or_else(|| manifest_dir.join("dist"));
+        let package_dir = dist_root.join(&alias);
+        let lib_dir = package_dir.join(crate::plugin::target_triple());
+        fs::create_dir_all(&lib_dir)
+            .map_err(|err| format!("cannot create {}: {err}", lib_dir.display()))?;
+        fs::write(dist_root.join("tess_abi.h"), &artifacts.abi_header)
+            .map_err(|err| format!("cannot write tess_abi.h: {err}"))?;
+        fs::write(
+            package_dir.join(&artifacts.header_file_name),
+            &artifacts.header,
+        )
+        .map_err(|err| format!("cannot write {}: {err}", artifacts.header_file_name))?;
+        fs::write(
+            package_dir.join(&artifacts.manifest_file_name),
+            &artifacts.manifest_json,
+        )
+        .map_err(|err| format!("cannot write {}: {err}", artifacts.manifest_file_name))?;
+        let lib_path = lib_dir.join(format!("{}.{}", alias, crate::plugin::library_ext()));
+        let plugin_options = CodegenOptions {
+            debug: options.debug,
+            json_errors: options.json_errors,
+            source_file: source_display.clone(),
+            link_args: options.link_args.clone(),
+            cdylib: true,
+            module_ids: loaded.graph.module_ids.clone(),
+            ..CodegenOptions::default()
+        };
+        codegen::build_shared_library_typed_with(
+            &loaded.graph.lowered,
+            &table,
+            &source_path,
+            &lib_path,
+            options.emit_llvm,
+            &plugin_options,
+            &artifacts.export_c,
+            &artifacts.info_c,
+        )
+        .map_err(|error| match error {
+            codegen::BuildError::Diagnostics(diagnostics) => {
+                let mapped = diagnostics
+                    .into_iter()
+                    .map(|diagnostic| loaded.graph.map_lowered_diagnostic(diagnostic))
+                    .collect::<Vec<_>>();
+                print_module_diagnostics(&mapped, &loaded.graph, options.json);
+                "plugin code generation failed".to_string()
+            }
+            codegen::BuildError::Message(message) => message,
+        })?;
+        println!("built {}", lib_path.display());
+        let absolute = fs::canonicalize(&lib_path).unwrap_or(lib_path);
+        checked.plugins.specs[index].lib_path = Some(absolute);
+    }
+    checked.plugins.bridge = Some(crate::plugin::bridge_source(&checked.plugins.specs, mode));
+    Ok(0)
+}
+
 fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
     if options.lib {
         return run_build_lib(options);
     }
     let source_path = single_source(paths)?;
     let roots = stdlib_roots(options)?;
-    let Some(checked) = load_and_check(&source_path, options, &roots)? else {
+    let Some(mut checked) = load_and_check(&source_path, options, &roots)? else {
         return Ok(1);
     };
 
@@ -458,6 +746,11 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
         .output
         .clone()
         .unwrap_or_else(|| default_output(&source_path));
+
+    let plugin_status = prepare_plugins(&mut checked, options, &roots)?;
+    if plugin_status != 0 {
+        return Ok(plugin_status);
+    }
 
     if options.llvm_only {
         let module_name = output
@@ -468,7 +761,12 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
             &checked.loaded.graph.lowered,
             module_name,
             &checked.table,
-            &codegen_options(options, &source_path, &checked.loaded.graph.module_ids),
+            &codegen_options(
+                options,
+                &source_path,
+                &checked.loaded.graph.module_ids,
+                &checked.plugins,
+            ),
         )
         .map_err(|diagnostics| {
             let mapped = diagnostics
@@ -491,10 +789,23 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
         &source_path,
         &output,
         options.emit_llvm,
-        &codegen_options(options, &source_path, &checked.loaded.graph.module_ids),
+        &codegen_options(
+            options,
+            &source_path,
+            &checked.loaded.graph.module_ids,
+            &checked.plugins,
+        ),
     ) {
         Ok(output) => {
             println!("built {}", output.display());
+            if checked.plugins.mode == Some(crate::plugin::PluginMode::Static) {
+                let mut specs: Vec<&crate::plugin::PluginSpec> =
+                    checked.plugins.specs.iter().collect();
+                specs.sort_by(|left, right| left.alias.cmp(&right.alias));
+                for spec in specs {
+                    println!("bundled {} {}", spec.alias, spec.contract.hash);
+                }
+            }
             Ok(0)
         }
         Err(BuildError::Diagnostics(diagnostics)) => {
@@ -512,9 +823,13 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
 fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
     let source_path = single_source(paths)?;
     let roots = stdlib_roots(options)?;
-    let Some(checked) = load_and_check(&source_path, options, &roots)? else {
+    let Some(mut checked) = load_and_check(&source_path, options, &roots)? else {
         return Ok(1);
     };
+    let plugin_status = prepare_plugins(&mut checked, options, &roots)?;
+    if plugin_status != 0 {
+        return Ok(plugin_status);
+    }
 
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -535,7 +850,12 @@ fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
         &source_path,
         &executable,
         options.emit_llvm,
-        &codegen_options(options, &source_path, &checked.loaded.graph.module_ids),
+        &codegen_options(
+            options,
+            &source_path,
+            &checked.loaded.graph.module_ids,
+            &checked.plugins,
+        ),
     );
     if let Err(error) = build_result {
         let _ = fs::remove_dir_all(&temp_dir);
@@ -590,7 +910,8 @@ fn run_test(paths: &[String], options: &Options) -> Result<u8, String> {
             Ok(loaded) => loaded,
             Err(message) => return Err(message),
         };
-        let (loaded, table, diagnostics) = analyze_loaded(loaded);
+        let (loaded, table, diagnostics) =
+            analyze_loaded(loaded, &std::collections::HashSet::new());
         let errors = print_module_diagnostics(&diagnostics, &loaded.graph, options.json);
         if errors > 0 {
             reported_failures += 1;
@@ -663,7 +984,12 @@ fn run_test(paths: &[String], options: &Options) -> Result<u8, String> {
             &suite.file,
             &executable,
             options.emit_llvm,
-            &codegen_options(options, &suite.file, &loaded.graph.module_ids),
+            &codegen_options(
+                options,
+                &suite.file,
+                &loaded.graph.module_ids,
+                &PluginContext::default(),
+            ),
         );
         if let Err(error) = build {
             let _ = fs::remove_dir_all(&temp_dir);
@@ -744,6 +1070,7 @@ fn codegen_options(
     options: &Options,
     source_path: &Path,
     module_ids: &HashMap<String, u32>,
+    plugins: &PluginContext,
 ) -> CodegenOptions {
     CodegenOptions {
         debug: options.debug,
@@ -752,6 +1079,9 @@ fn codegen_options(
         link_args: options.link_args.clone(),
         cdylib: false,
         module_ids: module_ids.clone(),
+        extern_symbols: plugins.externs.clone(),
+        bridge_c: plugins.bridge.clone(),
+        dynamic_plugins: plugins.dynamic(),
     }
 }
 
@@ -959,6 +1289,7 @@ fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagno
         package_name: None,
         package_version: None,
         lib: None,
+        build: None,
         plugins: Vec::new(),
     });
     let manifest_dir = manifest_path
@@ -1198,6 +1529,9 @@ fn run_build_lib(options: &Options) -> Result<u8, String> {
         link_args: options.link_args.clone(),
         cdylib: true,
         module_ids: project.module_ids.clone(),
+        extern_symbols: HashMap::new(),
+        bridge_c: None,
+        dynamic_plugins: false,
     };
 
     if options.llvm_only {
@@ -1258,14 +1592,11 @@ fn run_abi(paths: &[String], options: &Options) -> Result<u8, String> {
             let Some(file) = paths.get(1) else {
                 return Err("usage: tessc abi verify <file.tessabi.json>".to_string());
             };
-            if options.library.is_some() {
-                eprintln!(
-                    "tessc: abi verify: `--library` cross-checks require the M12 loader; only manifest verification is available in v0.3 M10"
-                );
-                return Ok(2);
-            }
             let text =
                 fs::read_to_string(file).map_err(|err| format!("cannot read {file}: {err}"))?;
+            if let Some(library) = &options.library {
+                return verify_with_library(&text, library);
+            }
             let outcome = abi::verify_manifest_json(&text);
             if outcome.ok {
                 println!("{}", outcome.message);
@@ -1305,6 +1636,145 @@ fn run_abi(paths: &[String], options: &Options) -> Result<u8, String> {
         )),
     }
 }
+
+/// Cross-check a manifest against a real shared library by compiling a tiny
+/// C probe (zero Rust dependencies) that calls `tess_abi_version` and
+/// `tess_abi_info`.
+fn verify_with_library(manifest_text: &str, library: &Path) -> Result<u8, String> {
+    let contract = match abi::parse_contract_json(manifest_text) {
+        Ok(contract) => contract,
+        Err(message) => {
+            eprintln!("abi verify: {message}");
+            return Ok(1);
+        }
+    };
+    let Some(clang) = codegen::find_clang() else {
+        eprintln!(
+            "abi verify: clang not found; cannot inspect `{}`",
+            library.display()
+        );
+        return Ok(2);
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("tess-abi-verify-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+    let source_path = dir.join("probe.c");
+    let exe_path = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+    fs::write(&source_path, ABI_PROBE_C).map_err(|err| format!("cannot write probe: {err}"))?;
+    let mut command = Command::new(&clang);
+    command.arg("-o").arg(&exe_path).arg(&source_path);
+    if !cfg!(windows) && !cfg!(target_os = "macos") {
+        command.arg("-ldl");
+    }
+    let compile = command
+        .output()
+        .map_err(|err| format!("cannot run clang: {err}"))?;
+    if !compile.status.success() {
+        let _ = fs::remove_dir_all(&dir);
+        eprintln!(
+            "abi verify: cannot build probe: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        return Ok(2);
+    }
+    let run = Command::new(&exe_path)
+        .arg(library)
+        .output()
+        .map_err(|err| format!("cannot run probe: {err}"))?;
+    let _ = fs::remove_dir_all(&dir);
+    if !run.status.success() {
+        let text = String::from_utf8_lossy(&run.stdout);
+        let message = match text.trim() {
+            "LOAD_ERROR" => "library could not be loaded",
+            "SYMBOL_ERROR" => "library does not export tess_abi_version/tess_abi_info",
+            _ => "probe failed",
+        };
+        eprintln!("abi verify: {message}");
+        return Ok(1);
+    }
+    let output = String::from_utf8_lossy(&run.stdout);
+    let mut lines = output.lines();
+    let version_line = lines.next().unwrap_or("");
+    let info_line = lines.next().unwrap_or("");
+    let Ok(version) = version_line
+        .strip_prefix("VERSION ")
+        .unwrap_or("")
+        .trim()
+        .parse::<i64>()
+    else {
+        eprintln!("abi verify: malformed probe output");
+        return Ok(2);
+    };
+    let Some(length) = info_line
+        .strip_prefix("INFO ")
+        .and_then(|value| value.trim().parse::<usize>().ok())
+    else {
+        eprintln!("abi verify: malformed probe output");
+        return Ok(2);
+    };
+    let info: String = lines.collect::<Vec<_>>().join("\n");
+    let bytes = info.as_bytes();
+    let info = if bytes.len() >= length {
+        String::from_utf8_lossy(&bytes[..length]).to_string()
+    } else {
+        info
+    };
+    if version != contract.abi_version {
+        eprintln!(
+            "abi verify: ABI version mismatch: manifest {}, library {}",
+            contract.abi_version, version
+        );
+        return Ok(1);
+    }
+    if !info.contains(&contract.hash) || !info.contains("tess-abi/1") || !info.contains("tess-rt/1")
+    {
+        eprintln!("abi verify: library ABI info does not match the manifest");
+        return Ok(1);
+    }
+    println!("ok: library abiVersion={version} hash={}", contract.hash);
+    Ok(0)
+}
+
+const ABI_PROBE_C: &str = r#"#include <stdint.h>
+#include <stdio.h>
+#include <stddef.h>
+typedef struct { const unsigned char *data; int64_t len; } View;
+#ifdef _WIN32
+#include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+int main(int argc, char **argv) {
+    _setmode(_fileno(stdout), _O_BINARY);
+    if (argc < 2) { return 2; }
+    HMODULE h = LoadLibraryA(argv[1]);
+    if (!h) { printf("LOAD_ERROR\n"); return 1; }
+    uint32_t (*version)(void) = (uint32_t (*)(void))GetProcAddress(h, "tess_abi_version");
+    View (*info)(void) = (View (*)(void))GetProcAddress(h, "tess_abi_info");
+    if (!version || !info) { printf("SYMBOL_ERROR\n"); return 1; }
+    View view = info();
+    printf("VERSION %u\nINFO %lld\n", (unsigned)version(), (long long)view.len);
+    fwrite(view.data, 1, (size_t)view.len, stdout);
+    return 0;
+}
+#else
+#include <dlfcn.h>
+int main(int argc, char **argv) {
+    if (argc < 2) { return 2; }
+    void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!h) { printf("LOAD_ERROR\n"); return 1; }
+    uint32_t (*version)(void) = (uint32_t (*)(void))dlsym(h, "tess_abi_version");
+    View (*info)(void) = (View (*)(void))dlsym(h, "tess_abi_info");
+    if (!version || !info) { printf("SYMBOL_ERROR\n"); return 1; }
+    View view = info();
+    printf("VERSION %u\nINFO %lld\n", (unsigned)version(), (long long)view.len);
+    fwrite(view.data, 1, (size_t)view.len, stdout);
+    return 0;
+}
+#endif
+"#;
 
 fn single_source(paths: &[String]) -> Result<PathBuf, String> {
     if paths.len() != 1 {
@@ -1397,8 +1867,10 @@ fn print_help() {
          
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
-           tessc build [-o <output>] [--link-arg <arg>]... [--emit-llvm] [--debug] [--json-errors] <file.tess>
-           tessc run [--debug] [--json-errors] <file.tess> [-- <program args>...]
+           tessc build [-o <output>] [--link-arg <arg>]... [--emit-llvm] [--debug] [--json-errors]
+                       [--manifest <path>] [--plugin-mode=dynamic|static] <file.tess>
+           tessc run [--debug] [--json-errors] [--manifest <path>]
+                     [--plugin-mode=dynamic|static] <file.tess> [-- <program args>...]
            tessc test [--format=tap|json] [--emit-llvm] <file-or-directory>...
            tessc fmt [--check] <file-or-directory>...
            tessc doc [--format=md|html] [-o <dir>] <file-or-directory>...
@@ -1423,7 +1895,8 @@ fn print_help() {
            --format=tap|json       Test report format (default tap)
            --format=md|html        Documentation format for `doc` (default md)
            --lib                    Build/check a cdylib from `tess.toml`
-           --manifest <path>        Manifest path for `--lib` (default `tess.toml`)
+           --manifest <path>        Manifest path for `--lib` or host plugins (default `tess.toml`)
+           --plugin-mode=MODE       `build`/`run`: dynamic|static (overrides `[build] plugin-mode`)
            --llvm-only              `build --lib`: write the `.ll` only
            --library <path>         `abi verify`: cross-check a loaded library (M12)
 "

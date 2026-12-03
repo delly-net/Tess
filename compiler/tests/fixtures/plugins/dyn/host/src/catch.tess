@@ -1,0 +1,12 @@
+import plugin::math;
+
+fn main() -> Result<Unit, Error> {
+    let result = math::add(1, 2);
+    if (result.is_err()) {
+        let error = result.unwrap_err();
+        print(format("code={}\n", error.code));
+    } else {
+        print("ok\n");
+    }
+    return ok(());
+}

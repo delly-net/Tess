@@ -1,0 +1,33 @@
+/// Add two integers.
+pub fn add(a: Int, b: Int) -> Int {
+    return a + b;
+}
+
+/// Greet someone by name.
+pub fn greet(name: &String) -> String {
+    return format("Hello, {}!", name.len());
+}
+
+/// Return a successful result.
+pub fn always_ok(value: Int) -> Result<Int, Error> {
+    return ok(value);
+}
+
+/// Return a structured error.
+pub fn always_err() -> Result<Int, Error> {
+    return err(Error::new("boom"));
+}
+
+/// Do nothing.
+pub fn noop() -> Unit {
+    return;
+}
+
+pub fn version() -> String {
+    return "0.3.0";
+}
+
+pub fn boom() -> Int {
+    panic("kaboom");
+    return 0;
+}

@@ -1,0 +1,120 @@
+{
+  "schema": "tess-abi/1",
+  "abiVersion": 1,
+  "library": {
+    "name": "math",
+    "version": "0.3.0",
+    "target": "x86_64-pc-windows-msvc",
+    "kind": "cdylib"
+  },
+  "runtime": {
+    "layout": "tess-rt/1",
+    "isolation": "per-library"
+  },
+  "exports": [
+    {
+      "symbol": "tess_math_add",
+      "tessName": "add",
+      "params": [
+        {
+          "name": "a",
+          "type": "Int64",
+          "abi": "int64_t"
+        },
+        {
+          "name": "b",
+          "type": "Int64",
+          "abi": "int64_t"
+        }
+      ],
+      "ret": {
+        "type": "Int64",
+        "abi": "int64_t",
+        "ownership": "value"
+      },
+      "error": "tess-status/1"
+    },
+    {
+      "symbol": "tess_math_always_err",
+      "tessName": "always_err",
+      "params": [],
+      "ret": {
+        "type": "Result<Int64, Error>",
+        "abi": "TessStatus",
+        "ownership": "value"
+      },
+      "error": "tess-status/1"
+    },
+    {
+      "symbol": "tess_math_always_ok",
+      "tessName": "always_ok",
+      "params": [
+        {
+          "name": "value",
+          "type": "Int64",
+          "abi": "int64_t"
+        }
+      ],
+      "ret": {
+        "type": "Result<Int64, Error>",
+        "abi": "TessStatus",
+        "ownership": "value"
+      },
+      "error": "tess-status/1"
+    },
+    {
+      "symbol": "tess_math_boom",
+      "tessName": "boom",
+      "params": [],
+      "ret": {
+        "type": "Int64",
+        "abi": "int64_t",
+        "ownership": "value"
+      },
+      "error": "tess-status/1"
+    },
+    {
+      "symbol": "tess_math_greet",
+      "tessName": "greet",
+      "params": [
+        {
+          "name": "name",
+          "type": "&String",
+          "abi": "TessStrView"
+        }
+      ],
+      "ret": {
+        "type": "String",
+        "abi": "TessString*",
+        "ownership": "library-owned",
+        "release": "tess_abi_string_release"
+      },
+      "error": "tess-status/1"
+    },
+    {
+      "symbol": "tess_math_noop",
+      "tessName": "noop",
+      "params": [],
+      "ret": {
+        "type": "Unit",
+        "abi": "void",
+        "ownership": "value"
+      },
+      "error": "tess-status/1"
+    },
+    {
+      "symbol": "tess_math_version",
+      "tessName": "version",
+      "params": [],
+      "ret": {
+        "type": "String",
+        "abi": "TessString*",
+        "ownership": "library-owned",
+        "release": "tess_abi_string_release"
+      },
+      "error": "tess-status/1"
+    }
+  ],
+  "structs": [],
+  "hash": "fnv1a64:dfdb93a6a0d29f41"
+}

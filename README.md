@@ -27,6 +27,7 @@ This repository contains a Rust reference compiler (`tessc`) and a self-hosted c
 - [Features](#features)
 - [AI-Friendly by Design](#ai-friendly-by-design)
 - [Quick Start](#quick-start)
+- [Dynamic Libraries and Source Plugins](#dynamic-libraries-and-source-plugins)
 - [CLI at a Glance](#cli-at-a-glance)
 - [Project Structure](#project-structure)
 - [Language at a Glance](#language-at-a-glance)
@@ -151,7 +152,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\verify.ps1
 | `tess build <file>` | Compile to a native executable via LLVM IR and `clang`. Supports `-o`, `--emit-llvm`, `--debug`, `--json-errors`, and `--link-arg`. |
 | `tess check --lib [--manifest <path>]` | Validate a `tess.toml` export manifest and FFI-safe signatures without producing code. |
 | `tess build --lib [--manifest <path>] [-o <dir>]` | Build a C ABI shared library (`.dll`/`.so`/`.dylib`) plus the generated `<name>.h` and `<name>.tessabi.json` contract. |
-| `tess abi verify <file.tessabi.json>` | Validate the schema, ABI version, and FNV-1a content hash of a generated manifest. |
+| `tess build --plugin-mode=dynamic\|static <file>` | Build a host that loads plugins at runtime (`dynamic`, exe + library) or bundles plugin sources into one executable (`static`). CLI overrides `[build] plugin-mode`; default is `dynamic`. |
+| `tess abi verify <file.tessabi.json> [--library <path>]` | Validate schema/version/hash; with `--library`, also load the shared library and compare its `tess_abi_info()` contract. |
 | `tess abi diff <a.json> <b.json>` | Report added, removed, or changed exports between two ABI manifests. |
 | `tess run <file> [-- args...]` | Build and run, forwarding arguments and the program exit code. |
 | `tess test <file\|dir>` | Run `test` blocks in isolated subprocesses. TAP by default; `--format=json` emits JSON Lines; `--emit-llvm` also writes the generated `.ll`. |
@@ -211,6 +213,41 @@ fn main() -> Unit {
 
 Note the explicit `return;`, mandatory semicolons, explicit parameter types, and `&var Self` for in-place mutation. There is no hidden control flow and no implicit conversion — what you read is what the compiler checks.
 
+## Dynamic Libraries and Source Plugins
+
+A plugin is declared in the host manifest and imported like a normal module:
+
+```toml
+[package]
+name = "host"
+version = "0.3.0"
+
+[build]
+plugin-mode = "dynamic"            # CLI `--plugin-mode` overrides this
+
+[plugins.math]
+abi = "dist/math/math.tessabi.json"  # required in both modes
+source = "plugins/math/src/math.tess" # required for static, optional for dynamic auto-build
+path = "dist/math/{target}/math.{ext}" # dynamic only; omit when `source` builds the plugin
+```
+
+```tess
+import plugin::math;
+
+fn main() -> Result<Unit, Error> {
+    let sum = math::add(1, 2)?;
+    print(format("{}\n", sum));
+    return ok(());
+}
+```
+
+```text
+tess build --plugin-mode=dynamic host.tess  # exe + plugin library
+tess build --plugin-mode=static  host.tess  # single exe; plugin sources bundled
+```
+
+The compiler rebuilds the `plugin::<alias>` call surface from `.tessabi.json`, so calls stay type-safe without new syntax. `dynamic` loads lazily on first call and reports `R1101`/`R1102`/`R1103`/`R1104`; `static` links the plugin source into the host module graph and produces one executable. Never fall back silently: missing inputs fail with `E9007`/`E9008`.
+
 ## Capabilities Overview
 
 | Area | Supported today |
@@ -218,11 +255,12 @@ Note the explicit `return;`, mandatory semicolons, explicit parameter types, and
 | **Core types** | `Int8/16/32/64`, `UInt8/16/32/64` (`Int` defaults to `Int64`), `Bool`, `Float32`/`Float64`, `Char`, `String`, tuples via structs/enums, `Option`, `Result`. |
 | **Declarations** | Functions (including recursion), `let`/`var`, `const`, `type` aliases, `struct` + `impl`, `enum`, `trait` (static dispatch), generic functions/types with monomorphization, non-capturing lambdas, and `unsafe` blocks. |
 | **Modules (v0.4)** | Relative-path file imports (`import "util.tess" as util;`), `pub` visibility, a static module graph, module-keyed type identity and symbols, and configurable standard library roots (`--stdlib-dir`, `TESS_STDLIB`, `tess stdlib`). Implemented in both the Rust reference compiler (`tessc`) and the bootstrap compiler (`compiler-tess`), with matching error codes and spans. |
+| **Plugins (v0.3)** | `tess.toml` plugins, compiler-injected `plugin::<alias>` modules, lazy `LoadLibraryW`/`dlopen`, `R1101`–`R1105`, source plugins, and `--plugin-mode=dynamic|static`. Implemented in the Rust reference compiler (`tessc`); the bootstrap mirror is pending. |
 | **Control flow** | `if`/`else if`/`else`, `while`, `for` over ranges and arrays, `break`, `continue`, `return`, `match` with exhaustiveness checking. |
 | **Error handling** | `Option`, `Result`, `?` propagation, `unwrap`/`is_some`/`is_none`/`is_ok`/`is_err`/`unwrap_err`. |
 | **Collections** | Fixed and dynamic arrays, `len`, `is_empty`, `get`, `push`, `set`, `pop`, `slice`, `contains`, `sort`; COW value semantics. |
 | **Strings** | ARC value semantics, concatenation, `len`, `contains`, `starts_with`, `ends_with`, `trim`, `to_upper`, `to_lower`, `to_string`, `chars`, `split`, `parse_int`. |
-| **Standard library** | `std::cli`, `std::fs`, `std::io`, `std::process`, `std::path` (CLI-oriented subset). |
+| **Standard library** | `std::cli`, `std::fs`, `std::io`, `std::process`, `std::path` (CLI-oriented subset); `std::dynlib` inspection API in `tessc`. |
 | **Toolchain** | `check`, `build`, `run`, `test`, `fmt`, `doc`, `dap`; directory recursion; optional LLVM IR output (`--emit-llvm`); debug info; structured panic reports. |
 | **Diagnostics** | `E1xxx`–`E6xxx` compile diagnostics and `R1xxx` runtime panics, human-readable and JSON Lines. |
 
@@ -240,7 +278,7 @@ Note the explicit `return;`, mandatory semicolons, explicit parameter types, and
 | **M7** | Bootstrap LLVM IR backend and native executables. | ✅ |
 | **M8** | Bootstrap toolchain: `test`, `fmt`, `doc`, `dap`, debug info, JSON errors. | ✅ |
 | **v0.2** | Runtime correctness, behavior alignment, and semantics/UX improvements ([plan](design/plan/v0.2升级计划.md)). | 🚧 |
-| **v0.3** | Dynamic libraries and type-safe dynamic modules: stable C ABI, `tess.toml` export manifest, and generated headers/ABI contracts. M10–M11 (contract, validation, cdylib artifacts) shipped; M12 (plugin loading) planned ([plan](design/plan/v0.3升级计划.md)). | 🚧 |
+| **v0.3** | Dynamic libraries and type-safe dynamic modules: stable C ABI, `tess.toml` export manifest, generated headers/ABI contracts, and L2 plugins with dynamic/static build modes. M10–M12B are implemented in `tessc`; the `compiler-tess` M12 mirror is pending ([plan](design/plan/v0.3升级计划.md)). | 🚧 |
 | **v0.4** | File imports: explicit relative-path module imports, `pub` visibility, static module graph, cross-module type identity, and configurable standard library roots. M13–M17 are implemented in both the Rust reference compiler (`tessc`) and the bootstrap compiler ([plan](design/plan/v0.4升级计划.md)). | ✅ |
 
 Status: ✅ shipped · 🚧 in progress · 📋 planned.
@@ -308,7 +346,7 @@ Every diagnostic carries a 1-based line/column span. Diagnostics are sorted dete
 - [Reference compiler](compiler/README.md) — build instructions, CLI reference, supported subset, and tests.
 - [Bootstrap compiler](compiler-tess/README.md) — self-hosting details, consistency acceptance, and limitations.
 - [v0.2 upgrade plan](design/plan/v0.2升级计划.md) — runtime correctness, behavior alignment, and UX work in progress.
-- [v0.3 upgrade plan](design/plan/v0.3升级计划.md) — stable C ABI exports, generated headers/ABI contracts (M10–M11 shipped), and type-safe dynamic module loading (M12, planned).
+- [v0.3 upgrade plan](design/plan/v0.3升级计划.md) — stable C ABI exports, generated headers/ABI contracts, and L2 plugins with dynamic/static build modes (M10–M12B in `tessc`; bootstrap mirror pending).
 - [v0.4 upgrade plan](design/plan/v0.4升级计划.md) — explicit relative-path file imports, `pub` visibility, a static multi-file module graph, and configurable standard library roots (implemented in both `tessc` and `compiler-tess`).
 - [Hello-world demo](demo/hello/hello.tess) — smallest executable program.
 
@@ -318,7 +356,8 @@ Every diagnostic carries a 1-based line/column span. Diagnostics are sorted dete
 - **Multi-file modules are supported by both compilers.** Each compiler loads a static module graph: relative-path imports (`import "util.tess" as util;`), `pub` visibility (`E3002`), cycle/alias diagnostics (`E3007`/`E3008`), module-keyed types and symbols, and `E3010`/`E3011`. `--stdlib-dir <dir>` (repeatable, absolute) or `TESS_STDLIB` (semicolon-separated) resolves `import std::<name>;` from `<root>/<name>.tess`; `tess stdlib [std::<name>]` reports the resolution. `compiler-tess` mirrors the same rules and uses imports to connect its own sources ([plan](design/plan/v0.4升级计划.md)).
 - **Some language features have limited support.** `unsafe` blocks and non-capturing lambdas are supported; lambdas that capture outer variables are rejected with `E4008`, and `std::map`/`std::json` are not implemented. Float and character literals (including arithmetic, comparisons, casts, and formatting) are supported.
 - **Composite fields are recursively reclaimed with one boundary.** String/array references stored in `struct`/`enum` fields (including nested structs/enums and enum/Option/Result payloads) are retained on copy and released at scope exit, reassignment, or field replacement. Arrays whose *elements* are struct/enum values, and the 16-byte array object shell, are still not recursively released.
-- **C ABI shared libraries are available; dynamic module loading is not yet.** `tess build --lib` emits a cdylib plus a deterministic `<name>.h` and `<name>.tessabi.json`; exports are restricted to the FFI-safe subset (scalars, `&String`, `&[T]`, `&Struct`, `String`, `[T]`, `Result<T, Error>`), inputs are copied at the boundary, and outputs are library-owned. M12 (`import plugin::...`, the loader, `R11xx`, and `std::dynlib`) remains planned in the [v0.3 plan](design/plan/v0.3升级计划.md).
+- **C ABI shared libraries and L2 plugins are available in `tessc`.** `tess build --lib` emits a cdylib plus a deterministic `<name>.h` and `<name>.tessabi.json`; exports are restricted to the FFI-safe subset (scalars, `&String`, `&[T]`, `&Struct`, `String`, `[T]`, `Result<T, Error>`), inputs are copied at the boundary, and outputs are library-owned. `tess build --plugin-mode=dynamic|static` supports lazy plugin loading and source bundling, with `R1101`–`R1105` and a `std::dynlib` inspection API. The bootstrap compiler (`compiler-tess`) does not yet mirror M12; do not use plugin manifests with it.
+- **L2 plugin limitations (v0.3).** Plugin exports may not use struct references (`&Struct`/`&var Struct`); enums and `Option` cannot cross the boundary. Loading is single-direction (no plugin-to-host callbacks), libraries are never unloaded, and a caught panic may skip some ARC cleanup (leak, not a dangling pointer). `static` requires plugin source; library-only plugins must use `dynamic`. One build cannot mix `dynamic` and `static` plugins. `std::dynlib` exposes inspection only (no raw function pointers).
 - **The bootstrap compiler implements a core semantic subset.** Trait-bound merging and scoped borrow liveness match the reference, while full trait inheritance/associated-type inference remains out of scope; see [its limitations](compiler-tess/README.md#限制) for details.
 
 ## Contributing
