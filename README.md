@@ -277,7 +277,7 @@ The compiler rebuilds the `plugin::<alias>` call surface from `.tessabi.json`, s
 | **M6** | Bootstrap semantic analysis aligned with the reference `check_source_full`. | ✅ |
 | **M7** | Bootstrap LLVM IR backend and native executables. | ✅ |
 | **M8** | Bootstrap toolchain: `test`, `fmt`, `doc`, `dap`, debug info, JSON errors. | ✅ |
-| **v0.2** | Runtime correctness, behavior alignment, and semantics/UX improvements ([plan](design/plan/v0.2升级计划.md)). | 🚧 |
+| **v0.2** | Runtime correctness, behavior alignment, and semantics/UX improvements ([plan](design/plan/v0.2升级计划.md)). | ✅ |
 | **v0.3** | Dynamic libraries and type-safe dynamic modules: stable C ABI, `tess.toml` export manifest, generated headers/ABI contracts, and L2 plugins with dynamic/static build modes. M10–M12B are implemented in both `tessc` and `compiler-tess` ([plan](design/plan/v0.3升级计划.md)). | 🚧 |
 | **v0.4** | File imports: explicit relative-path module imports, `pub` visibility, static module graph, cross-module type identity, and configurable standard library roots. M13–M17 are implemented in both the Rust reference compiler (`tessc`) and the bootstrap compiler ([plan](design/plan/v0.4升级计划.md)). | ✅ |
 
@@ -345,7 +345,7 @@ Every diagnostic carries a 1-based line/column span. Diagnostics are sorted dete
 - [Language specification](design/grammar/Tess基础语法规范.md) — grammar, type system, memory model, diagnostics, and standard library.
 - [Reference compiler](compiler/README.md) — build instructions, CLI reference, supported subset, and tests.
 - [Bootstrap compiler](compiler-tess/README.md) — self-hosting details, consistency acceptance, and limitations.
-- [v0.2 upgrade plan](design/plan/v0.2升级计划.md) — runtime correctness, behavior alignment, and UX work in progress.
+- [v0.2 upgrade plan](design/plan/v0.2升级计划.md) — completed runtime correctness, behavior alignment, and UX work.
 - [v0.3 upgrade plan](design/plan/v0.3升级计划.md) — stable C ABI exports, generated headers/ABI contracts, and L2 plugins with dynamic/static build modes (M10–M12B in both `tessc` and `compiler-tess`).
 - [v0.4 upgrade plan](design/plan/v0.4升级计划.md) — explicit relative-path file imports, `pub` visibility, a static multi-file module graph, and configurable standard library roots (implemented in both `tessc` and `compiler-tess`).
 - [Hello-world demo](demo/hello/hello.tess) — smallest executable program.

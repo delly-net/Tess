@@ -277,7 +277,7 @@ tess build --plugin-mode=static  host.tess  # 单个 exe，插件源码编入
 | **M6** | 自举语义检查，与参考实现 `check_source_full` 对齐。 | ✅ |
 | **M7** | 自举 LLVM IR 后端与原生可执行文件。 | ✅ |
 | **M8** | 自举工具链：`test`、`fmt`、`doc`、`dap`、调试信息、JSON 错误。 | ✅ |
-| **v0.2** | 运行时正确性、行为对齐与语义/体验改进（[计划](design/plan/v0.2升级计划.md)）。 | 🚧 |
+| **v0.2** | 运行时正确性、行为对齐与语义/体验改进（[计划](design/plan/v0.2升级计划.md)）。 | ✅ |
 | **v0.3** | 动态库与类型安全动态模块：稳定 C ABI、`tess.toml` 导出清单、生成的头文件/ABI 契约，以及 dynamic/static 双构建模式的 L2 插件。M10–M12B 已在 `tessc` 与 `compiler-tess` 双端落地（[计划](design/plan/v0.3升级计划.md)）。 | 🚧 |
 | **v0.4** | 文件引入：显式相对路径模块导入、`pub` 可见性、静态模块图、跨模块类型身份与可配置标准库根。M13–M17 已在 Rust 参考实现（`tessc`）与自举编译器（`compiler-tess`）双端落地（[计划](design/plan/v0.4升级计划.md)）。 | ✅ |
 
@@ -345,7 +345,7 @@ Tess 使用稳定分段的错误码：
 - [语言规范](design/grammar/Tess基础语法规范.md) —— 语法、类型系统、内存模型、诊断与标准库。
 - [参考编译器](compiler/README.md) —— 构建说明、CLI 参考、支持范围与测试。
 - [自举编译器](compiler-tess/README.md) —— 自举细节、一致性验收与限制。
-- [v0.2 升级计划](design/plan/v0.2升级计划.md) —— 进行中的运行时正确性、行为对齐与体验改进。
+- [v0.2 升级计划](design/plan/v0.2升级计划.md) —— 已完成的运行时正确性、行为对齐与体验改进。
 - [v0.3 升级计划](design/plan/v0.3升级计划.md) —— 稳定 C ABI 导出、生成头文件/ABI 契约，以及 dynamic/static 双模式的 L2 插件（M10–M12B 已在 `tessc` 与 `compiler-tess` 双端落地）。
 - [v0.4 升级计划](design/plan/v0.4升级计划.md) —— 显式相对路径文件引入、`pub` 可见性、静态多文件模块图与可配置标准库根（`tessc` 与 `compiler-tess` 均已实现）。
 - [Hello-world 示例](demo/hello/hello.tess) —— 最小的可执行程序。
