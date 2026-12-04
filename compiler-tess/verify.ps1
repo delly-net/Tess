@@ -76,6 +76,8 @@ finally {
 
 # v0.4 M13-M17: the bootstrap module graph must agree with the reference
 # compiler on diagnostics (code + span), run output and stdlib resolution.
+# The check is a POSIX shell script; run it through bash (Git for Windows)
+# when available. cargo test m13-m17 still covers the same corpus otherwise.
 $python = $null
 foreach ($candidate in @('python', 'python3')) {
     $command = Get-Command -Name $candidate -ErrorAction SilentlyContinue
@@ -85,10 +87,16 @@ foreach ($candidate in @('python', 'python3')) {
     }
 }
 if (-not $python) {
-    Stop-With 2 'python not found; needed to run verify_v04.py'
+    Stop-With 2 'python not found; needed to run the ctypes consumer'
 }
-& $python (Join-Path $here 'verify_v04.py')
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$bash = Get-Command -Name bash -ErrorAction SilentlyContinue
+if ($bash) {
+    & $bash.Source (Join-Path $here 'verify_v04.sh')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+else {
+    Write-Host 'verify_v04.sh skipped: bash not found (v0.4 parity covered by cargo m13-m17)'
+}
 
 # M10/M11: the Rust reference compiler and the bootstrap compiler must emit
 # byte-identical headers and manifests for the same input. Artifacts are

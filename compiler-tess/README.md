@@ -29,13 +29,11 @@
 ```
 compiler-tess/
 ├── README.md
-├── build.sh                 # 由模块图根 src/90_main.tess 构建（不再文本拼接）
+├── build.sh                 # Linux 构建：生成两个片段后由模块图根 src/90_main.tess 构建（不再文本拼接）
 ├── build.ps1                # Windows PowerShell 构建：默认嵌入图标 + VERSIONINFO；-NoResources 跳过
-├── verify.sh                # 构建 + M5–M17 双端一致性 + v0.3 ABI/插件与 v0.4 模块图校验
+├── verify.sh                # Linux：构建 + M5–M17 双端一致性 + v0.3 ABI/插件与 v0.4 模块图校验
 ├── verify.ps1               # Windows PowerShell 版 verify.sh
-├── verify_v04.py            # v0.4 引导端与参考实现的诊断/运行/标准库对照
-├── gen_runtime_src.py       # 由 compiler/src/runtime.c 生成内嵌 runtime 片段
-├── gen_version_src.py       # 由 compiler/Cargo.toml 生成版本片段
+├── verify_v04.sh            # v0.4 引导端与参考实现的诊断/运行/标准库对照（纯 shell）
 ├── resources/
 │   └── tess.rc              # 图标 + VERSIONINFO（llvm-rc 编译后经 --link-arg 链接）
 ├── build/                   # 生成物（不纳入版本控制）
@@ -54,8 +52,8 @@ compiler-tess/
     ├── 60_ty.tess           # 语义类型 Ty + 合一表 Infer
     ├── 70_sema.tess         # 名称解析、类型检查、可变性/借用、穷尽性 + 表达式类型表
     ├── 80_codegen.tess      # LLVM IR 文本构造、布局、函数/方法/语句、main 包装、表达式/模式降级、内建与标准库分发
-    ├── 84_version.tess      # 生成物：CLI 版本号（来自 compiler/Cargo.toml，由 gen_version_src.py 生成）
-    ├── 85_runtime_src.tess  # 生成物：内嵌的 compiler/src/runtime.c（由 gen_runtime_src.py 生成）
+    ├── 84_version.tess      # 生成物：CLI 版本号（来自 compiler/Cargo.toml，由 build.sh 生成）
+    ├── 85_runtime_src.tess  # 生成物：内嵌的 compiler/src/runtime.c（由 build.sh 生成）
     └── 90_main.tess         # CLI 入口（check/build/run/test/fmt/doc/dap/abi/stdlib）；模块图根
 ```
 
@@ -69,15 +67,18 @@ compiler-tess/
 
 ## 构建与运行
 
-前置：Rust 参考实现已构建（`compiler/target/debug/tessc.exe`），本机有 clang 与 `compiler/src/runtime.c`；Windows 下还需 LLVM 自带的 `llvm-rc.exe`（可用 `TESS_LLVM_RC` 指定）用于嵌入图标与版本信息。
+前置（Linux）：Rust 参考实现已构建（`compiler/target/debug/tessc`，可用 `TESS__TESSC` 覆盖），本机有 `clang`（或在 `PATH` 中可找到）与 `compiler/src/runtime.c`。`build.sh` 只需要 bash/coreutils/sed/awk，不再依赖 Python，也不处理 Windows 资源。
 
-`build.sh` 在 Windows 上先把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物 `build/tess.exe` 因此带有 `design/icon/tess.ico` 图标与产品信息（`Tess Language` / `delly-net` / `0.4.2.0`）。版本号唯一来源是 `compiler/Cargo.toml` 的 `package.version`（即参考实现的 `CARGO_PKG_VERSION`）：`build.sh` 调用 `gen_version_src.py` 补零为四段生成 `src/84_version.tess`，`tess --version` 与 `--help` 头部从该片段读取；`build.sh` 还会校验 `resources/tess.rc` 的 `ProductVersion` 与之一致，不一致即退出 2。
+`build.sh` 在 Linux 上先用 sed/awk 生成两个片段：把 `compiler/src/runtime.c` 逐行转义为 Tess 字符串字面量写入 `src/85_runtime_src.tess`，并把 `compiler/Cargo.toml` 的 `package.version`（即参考实现的 `CARGO_PKG_VERSION`）补零为四段写入 `src/84_version.tess`；随后以 `src/90_main.tess` 为模块图根调用 `tessc build -o build/tess`，最后用 `--diag-digest` 自检零诊断。`tess --version` 与 `--help` 头部读取 `84_version.tess`。图标与 VERSIONINFO 只在 Windows 的 `build.ps1` 中通过 `llvm-rc` 嵌入，`build.sh` 不校验、不链接 `resources/tess.rc`。
 
-Windows PowerShell 下可用 `build.ps1`：它定位 `compiler/target/debug/tessc.exe`（可用 `-Tessc` 或 `TESS__TESSC` 覆盖），缺失时先在 `compiler/` 执行 `cargo build`。Windows 上默认按 `build.sh` 的方式用 `llvm-rc` 把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物因此带有 `design/icon/tess.ico` 图标与 VERSIONINFO（`Tess Language` / `delly-net` / `0.4.2.0`）。`llvm-rc` 按 `TESS_LLVM_RC` → `TESS_LLVM_PREFIX/bin` → `LLVM_SYS_231_PREFIX/bin` → `C:\Program Files\LLVM\bin` → `PATH` 的顺序定位；缺失时报错退出 2，可传 `-NoResources` 跳过资源步骤做最小构建。它**不**重新生成 `src/84_version.tess` / `src/85_runtime_src.tess`，也**不**执行版本校验与 `--diag-digest` 自检；需要这些能力时仍使用 `build.sh`。`verify.ps1` 对应 `verify.sh`，会先调用 `build.ps1`（因此默认包含资源）再运行完整的 M5–M17 一致性与 ABI 测试。
+Windows PowerShell 下可用 `build.ps1`：它定位 `compiler/target/debug/tessc.exe`（可用 `-Tessc` 或 `TESS__TESSC` 覆盖），缺失时先在 `compiler/` 执行 `cargo build`。Windows 上默认用 `llvm-rc` 把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物因此带有 `design/icon/tess.ico` 图标与 VERSIONINFO（`Tess Language` / `delly-net` / `0.4.2.0`）。`llvm-rc` 按 `TESS_LLVM_RC` → `TESS_LLVM_PREFIX/bin` → `LLVM_SYS_231_PREFIX/bin` → `C:\Program Files\LLVM\bin` → `PATH` 的顺序定位；缺失时报错退出 2，可传 `-NoResources` 跳过资源步骤做最小构建。它**不**重新生成 `src/84_version.tess` / `src/85_runtime_src.tess`，也**不**执行版本校验与 `--diag-digest` 自检；需要这些能力时仍使用 `build.sh`。`verify.ps1` 对应 `verify.sh`，会先调用 `build.ps1`（因此默认包含资源）再运行完整的 M5–M17 一致性与 ABI 测试。
 
 ```bash
-# 仓库根目录
+# 仓库根目录（Linux；构建 + 自检，产物 compiler-tess/build/tess）
 compiler-tess/build.sh
+
+# Linux 完整一致性 / 自举验收（先 build.sh，再 cargo test m5–m17 与 verify_v04.sh）
+compiler-tess/verify.sh
 
 # Windows PowerShell（默认嵌入图标 + VERSIONINFO；verify.ps1 会先构建再跑完整测试）
 powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess/build.ps1
@@ -91,72 +92,72 @@ powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess/build.ps1 `
 powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess/build.ps1 -NoResources
 
 # 检查单个文件：默认执行词法+语法+语义检查（退出码 0/1/2）
-compiler-tess/build/tess.exe check path/to/file.tess
+compiler-tess/build/tess check path/to/file.tess
 
 # 仅做词法+语法（与参考实现的 --syntax-only 等价）
-compiler-tess/build/tess.exe check --syntax-only path/to/file.tess
+compiler-tess/build/tess check --syntax-only path/to/file.tess
 
 # JSON Lines（§7.3）
-compiler-tess/build/tess.exe --diagnostics=json path/to/file.tess
+compiler-tess/build/tess --diagnostics=json path/to/file.tess
 
 # 内部用途（M5/M6 一致性测试），非面向常规使用：
 # 每个诊断输出一行 `code line col end_line end_col`
-compiler-tess/build/tess.exe --diag-digest path/to/file.tess
+compiler-tess/build/tess --diag-digest path/to/file.tess
 
 # 版本与帮助（版本号来自 compiler/Cargo.toml）
-compiler-tess/build/tess.exe --version
-compiler-tess/build/tess.exe --help
+compiler-tess/build/tess --version
+compiler-tess/build/tess --help
 
 # 编译为原生可执行文件并运行
-compiler-tess/build/tess.exe build -o out/app path/to/main.tess
-compiler-tess/build/tess.exe run path/to/main.tess -- arg1 arg2
+compiler-tess/build/tess build -o out/app path/to/main.tess
+compiler-tess/build/tess run path/to/main.tess -- arg1 arg2
 
 # run 透传调试/结构化 panic；默认临时产物运行后清理，-o 保留产物
-compiler-tess/build/tess.exe run --debug -o out/app path/to/main.tess
-compiler-tess/build/tess.exe run --json-errors path/to/main.tess
+compiler-tess/build/tess run --debug -o out/app path/to/main.tess
+compiler-tess/build/tess run --json-errors path/to/main.tess
 
 # 同时写出 LLVM IR（out/app.ll）并继续链接可执行文件（与 tessc 一致）
-compiler-tess/build/tess.exe build --emit-llvm -o out/app path/to/main.tess
+compiler-tess/build/tess build --emit-llvm -o out/app path/to/main.tess
 
 # 仅输出 LLVM IR（out/app.ll），不链接
-compiler-tess/build/tess.exe build --llvm-only -o out/app path/to/main.tess
+compiler-tess/build/tess build --llvm-only -o out/app path/to/main.tess
 
-# 向 clang 追加链接参数（`--link-arg <arg>` / `--link-arg=<arg>`，可重复）
-compiler-tess/build/tess.exe build --link-arg build/tess.res -o out/app path/to/main.tess
-compiler-tess/build/tess.exe run --link-arg build/tess.res path/to/main.tess
+# 向 clang 追加链接参数（`--link-arg <arg>` / `--link-arg=<arg>`，可重复；示例为 -lm）
+compiler-tess/build/tess build --link-arg -lm -o out/app path/to/main.tess
+compiler-tess/build/tess run --link-arg -lm path/to/main.tess
 
 # 调试与结构化 panic
-compiler-tess/build/tess.exe build --debug --emit-llvm -o out/app path/to/main.tess
-compiler-tess/build/tess.exe build --json-errors -o out/app path/to/main.tess
+compiler-tess/build/tess build --debug --emit-llvm -o out/app path/to/main.tess
+compiler-tess/build/tess build --json-errors -o out/app path/to/main.tess
 
 # 测试运行器（默认 TAP；也可 --format=json）
-compiler-tess/build/tess.exe test path/to/file-or-dir
-compiler-tess/build/tess.exe test --format=json path/to/file.tess
-compiler-tess/build/tess.exe test --emit-llvm path/to/file.tess
+compiler-tess/build/tess test path/to/file-or-dir
+compiler-tess/build/tess test --format=json path/to/file.tess
+compiler-tess/build/tess test --emit-llvm path/to/file.tess
 
 # 格式化与文档
-compiler-tess/build/tess.exe fmt --check path/to/file-or-dir
-compiler-tess/build/tess.exe fmt path/to/file.tess
-compiler-tess/build/tess.exe doc --format=md -o docs path/to/file-or-dir
-compiler-tess/build/tess.exe doc --format=html path/to/file.tess
+compiler-tess/build/tess fmt --check path/to/file-or-dir
+compiler-tess/build/tess fmt path/to/file.tess
+compiler-tess/build/tess doc --format=md -o docs path/to/file-or-dir
+compiler-tess/build/tess doc --format=html path/to/file.tess
 
 # DAP（缺少 lldb-dap 时退出 2）
-compiler-tess/build/tess.exe dap path/to/main.tess -- arg1 arg2
+compiler-tess/build/tess dap path/to/main.tess -- arg1 arg2
 ```
 
 `check/test/fmt/doc` 接受文件或目录；目录递归收集 `.tess`（显式给出的非 `.tess` 文件也会被检查）。`check` 结束时打印与 `tessc` 一致的摘要：无错误 `checked N file(s): no errors` 写 stdout，有错误 `checked N file(s): N error(s)` 写 stderr；`--diagnostics=json` 与 `--diag-digest` 为机器消费模式，不打印摘要。退出码：成功 0、编译诊断或测试失败 1、参数/IO/工具链错误 2。
 
-运行时 `runtime.c` 按以下顺序定位：`TESS_RUNTIME_C` 环境变量 → 相对当前目录的 `compiler/src/runtime.c` 与 `src/runtime.c` → 若都找不到，则把编译器内嵌的 `compiler/src/runtime.c` 副本自动写到 `TEMP`（或 `TMP`）下的 `tess_runtime.c` 并链接；因此 `tess.exe` 可单文件分发。内嵌副本由 `build.sh` 调用 `gen_runtime_src.py` 生成到 `src/85_runtime_src.tess`，`runtime.c` 变更后重跑 `build.sh` 即可同步。clang 默认从 `TESS_CLANG` 或 `C:\Program Files\LLVM\bin\clang.exe` 定位。
+运行时 `runtime.c` 按以下顺序定位：`TESS_RUNTIME_C` 环境变量 → 相对当前目录的 `compiler/src/runtime.c` 与 `src/runtime.c` → 若都找不到，则把编译器内嵌的 `compiler/src/runtime.c` 副本自动写到 `TEMP`（或 `TMP`）下的 `tess_runtime.c` 并链接；因此 `tess` 可单文件分发。内嵌副本由 `build.sh`（sed/awk，无 Python 依赖）生成到 `src/85_runtime_src.tess`，`runtime.c` 变更后重跑 `build.sh` 即可同步。clang 按 `TESS_CLANG` → `TESS_LLVM_PREFIX`/`LLVM_SYS_231_PREFIX` → `PATH` 定位。
 
 ## v0.3 M10–M11：动态库
 
 `87_abi.tess` 实现与参考端一致的严格 TOML 子集解析、FFI 校验、确定性头文件/`.tessabi.json` 生成与 FNV-1a 哈希；驱动内联的 ABI 命令提供 `check --lib`、`build --lib`、`abi verify|diff`。
 
 ```bash
-compiler-tess/build/tess.exe check  --lib --manifest path/to/tess.toml
-compiler-tess/build/tess.exe build  --lib --manifest path/to/tess.toml -o dist
-compiler-tess/build/tess.exe abi verify dist/math/math.tessabi.json
-compiler-tess/build/tess.exe abi diff old.json new.json
+compiler-tess/build/tess check  --lib --manifest path/to/tess.toml
+compiler-tess/build/tess build  --lib --manifest path/to/tess.toml -o dist
+compiler-tess/build/tess abi verify dist/math/math.tessabi.json
+compiler-tess/build/tess abi diff old.json new.json
 ```
 
 - `build --lib` 以 `lib_mode` 生成隐藏可见性的内部符号、不生成 `main`，并链接生成的 C 包装（`exports.c`）、`abi_info.c` 与内嵌 `runtime.c`（`-DTESS_CDYLIB`）。
@@ -164,12 +165,12 @@ compiler-tess/build/tess.exe abi diff old.json new.json
 - M12A/M12B 的 L2 插件已镜像：`87_plugin.tess` 生成 `plugin::<别名>` 合成模块与 C 桥接，`46_modules.tess` 注入模块键 `plugin_<别名>_api` / `plugin_<别名>`，`70_sema.tess` 跳过 extern 函数体并注册 `std::dynlib`，`80_codegen.tess` 声明桥接符号并生成 dynlib 原语。
 
 ```bash
-# dynamic：先按契约把 source 构建为 dist/<别名>/<target>/<别名>.dll，再链接宿主
-compiler-tess/build/tess.exe build --plugin-mode=dynamic host/src/main.tess
-# static：插件源码编入宿主模块图，只产单个 exe
-compiler-tess/build/tess.exe build --plugin-mode=static host/src/main.tess
-# 校验清单并与真实库交叉比对
-compiler-tess/build/tess.exe abi verify dist/math/math.tessabi.json --library dist/math/x86_64-pc-windows-msvc/math.dll
+# dynamic：先按契约把 source 构建为 dist/<别名>/<target>/<别名>.so（Windows 为 .dll），再链接宿主
+compiler-tess/build/tess build --plugin-mode=dynamic host/src/main.tess
+# static：插件源码编入宿主模块图，只产单个可执行文件
+compiler-tess/build/tess build --plugin-mode=static host/src/main.tess
+# 校验清单并与真实库交叉比对（Linux 动态库后缀为 .so）
+compiler-tess/build/tess abi verify dist/math/math.tessabi.json --library dist/math/x86_64-unknown-linux-gnu/math.so
 ```
 
 - 桥接 C 使用自举端内部 ABI（`&String` 为 `TessString *`）；static 直接调用 `tess_fn_plugin_<别名>__<fn>` 并安装 panic 守卫，dynamic 通过 `tess_plugin_open`/`tess_plugin_symbol` 惰性加载。
@@ -178,7 +179,7 @@ compiler-tess/build/tess.exe abi verify dist/math/math.tessabi.json --library di
 ## 一致性验收
 
 - `compiler/tests/m5.rs`：对 `compiler/tests/fixtures/**/*.tess` 全部**语法**语料，比较参考实现 `check_source` 与 `tess --syntax-only` 的 `(code, start.line, start.column, end.line, end.column)`；要求自举源码模块图（根 `src/90_main.tess`）在纯语法管线零诊断。
-- `compiler/tests/m6.rs`：对 `compiler/tests/fixtures/semantics/{ok,err}/**` 语义语料，比较参考实现 `check_source_full` 与 `tess` 默认管线的同一摘要；要求自举源码模块图（经 `module::load_graph` 降级）在完整管线零诊断，并校验 `--syntax-only` 不产生 E3xxx–E6xxx。`verify_v04.py` 进一步对照 v0.4 多文件语料的诊断、运行输出与标准库解析。
+- `compiler/tests/m6.rs`：对 `compiler/tests/fixtures/semantics/{ok,err}/**` 语义语料，比较参考实现 `check_source_full` 与 `tess` 默认管线的同一摘要；要求自举源码模块图（经 `module::load_graph` 降级）在完整管线零诊断，并校验 `--syntax-only` 不产生 E3xxx–E6xxx。`verify_v04.sh` 进一步对照 v0.4 多文件语料的诊断、运行输出与标准库解析。
 - `compiler/tests/m7.rs`：用 Rust 参考实现构建自举编译器，再用它对 `compiler/tests/fixtures/run/m7/**` 执行 `build` / `run`，断言 stdout、退出码、`--emit-llvm` 同时产出 `.ll` 与可执行文件、`--llvm-only` 只产出 `.ll`，以及构建失败诊断（无 clang 时跳过）。
 - `compiler/tests/m8.rs`：覆盖工具链：`test` TAP/JSON 与失败隔离、`test --emit-llvm` 保留 IR 且路径走 stderr、并发 `test` 套件互不覆盖、`fmt` golden/幂等/`--check`、`doc` Markdown/HTML/`-o`、目录递归、`--json-errors` 结构化 panic、`--debug` DWARF（IR `!DILocation` + 二进制 `.debug_info`/`.debug_line`）、`run` 透传 `--debug`/`--json-errors` 与默认 TEMP 隔离清理，以及 `dap` `initialize` 握手（无 clang/lldb-dap 时跳过）。
 

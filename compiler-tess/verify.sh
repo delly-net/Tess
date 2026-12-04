@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Build the bootstrap compiler and run the M5-M11 consistency / self-hosting
-# tests, the v0.3 M10/M11 ABI artifact parity and consumer checks, and the
-# v0.4 M13-M17 module-graph tests on both the Rust reference compiler and the
-# bootstrap compiler (diagnostics, run output and standard-library resolution).
+# Build the bootstrap compiler on Linux and run the M5-M11 consistency /
+# self-hosting tests, the v0.3 M10/M11 ABI artifact parity and consumer checks,
+# and the v0.4 M13-M17 module-graph tests on both the Rust reference compiler
+# and the bootstrap compiler (diagnostics, run output and standard-library
+# resolution).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,30 +16,13 @@ cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m
 
 # v0.4 M13-M17: the bootstrap module graph must agree with the reference
 # compiler on diagnostics (code + span), run output and stdlib resolution.
-python=""
-for candidate in python python3; do
-    if command -v "$candidate" >/dev/null 2>&1; then
-        python="$candidate"
-        break
-    fi
-done
-if [[ -z "$python" ]]; then
-    echo "python not found; needed to run verify_v04.py" >&2
-    exit 2
-fi
-"$python" "$here/verify_v04.py"
+"$here/verify_v04.sh"
 
 # M10/M11: the Rust reference compiler and the bootstrap compiler must emit
 # byte-identical headers and manifests for the same input. Artifacts are
 # written before linking, so this runs even when clang is unavailable.
-tessc="$root/compiler/target/debug/tessc.exe"
-if [[ ! -x "$tessc" ]]; then
-    tessc="$root/compiler/target/debug/tessc"
-fi
-tess="$here/build/tess.exe"
-if [[ ! -x "$tess" ]]; then
-    tess="$here/build/tess"
-fi
+tessc="$root/compiler/target/debug/tessc"
+tess="$here/build/tess"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -74,23 +58,32 @@ echo "abi diagnostics: rust and bootstrap agree"
 
 # C consumer (skipped when clang is unavailable).
 clang="${TESS_CLANG:-}"
-if [[ -z "$clang" && -x "/c/Program Files/LLVM/bin/clang.exe" ]]; then
-    clang="/c/Program Files/LLVM/bin/clang.exe"
-fi
 if [[ -z "$clang" ]] && command -v clang >/dev/null 2>&1; then
     clang="$(command -v clang)"
 fi
-if [[ -n "$clang" && -f "$work/tess/math/math.dll" ]]; then
-    "$clang" -I "$work/tess/math" -o "$work/tess/math/consumer.exe" \
-        "$root/compiler/tests/cdylib_consumer.c" "$work/tess/math/math.lib"
-    ( cd "$work/tess/math" && ./consumer.exe )
-    "$clang" -I "$work/point-tess/point" -o "$work/point-tess/point/consumer.exe" \
-        "$root/compiler/tests/cdylib_consumer_struct.c" "$work/point-tess/point/point.lib"
-    ( cd "$work/point-tess/point" && ./consumer.exe )
+if [[ -n "$clang" && -f "$work/tess/math/math.so" ]]; then
+    "$clang" -I "$work/tess/math" -Wl,-rpath,'$ORIGIN' -o "$work/tess/math/consumer" \
+        "$root/compiler/tests/cdylib_consumer.c" "$work/tess/math/math.so"
+    ( cd "$work/tess/math" && ./consumer )
+    "$clang" -I "$work/point-tess/point" -Wl,-rpath,'$ORIGIN' \
+        -o "$work/point-tess/point/consumer" \
+        "$root/compiler/tests/cdylib_consumer_struct.c" "$work/point-tess/point/point.so"
+    ( cd "$work/point-tess/point" && ./consumer )
     echo "cdylib consumer: bootstrap library round-trip ok"
 
     # Python ctypes consumer against the bootstrap-built library.
-    "$python" "$root/compiler/tests/cdylib_consumer.py" "$work/tess/math/math.dll"
+    python=""
+    for candidate in python3 python; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            python="$candidate"
+            break
+        fi
+    done
+    if [[ -z "$python" ]]; then
+        echo "python not found; needed to run the ctypes consumer" >&2
+        exit 2
+    fi
+    "$python" "$root/compiler/tests/cdylib_consumer.py" "$work/tess/math/math.so"
 
     # R1102: a loaded plugin that lacks the requested symbol must report 1102.
     math_hash="$(sed -n 's/.*"hash": *"\([^"]*\)".*/\1/p' "$work/tess/math/math.tessabi.json" | head -n1)"
@@ -98,9 +91,9 @@ if [[ -n "$clang" && -f "$work/tess/math/math.dll" ]]; then
         echo "cannot read math contract hash" >&2
         exit 1
     fi
-    "$clang" -I "$root/compiler/src" -o "$work/tess/math/plugin_symbol_probe.exe" \
+    "$clang" -I "$root/compiler/src" -o "$work/tess/math/plugin_symbol_probe" \
         "$root/compiler/tests/plugin_symbol_probe.c"
-    "$work/tess/math/plugin_symbol_probe.exe" "$work/tess/math/math.dll" "$math_hash" \
+    "$work/tess/math/plugin_symbol_probe" "$work/tess/math/math.so" "$math_hash" \
         | grep -qx 'R1102'
     echo "cdylib python/R1102: bootstrap library checks ok"
 fi
@@ -113,9 +106,6 @@ if [[ -n "$clang" ]]; then
     plugin_dir="$work/plugins"
     plugin_rust_dir="$work/plugins-rust"
     export TESS_CLANG="$clang"
-    if [[ "$clang" == "/c/Program Files/LLVM/bin/clang.exe" ]]; then
-        export PATH="/c/Program Files/LLVM/bin:$PATH"
-    fi
 
     ( cd "$plugin_dir" && "$tess" build --manifest tess.toml --plugin-mode=dynamic \
         host/src/main.tess ) >"$work/plugin-dyn.out" 2>&1 || {
@@ -129,8 +119,8 @@ if [[ -n "$clang" ]]; then
         echo "tessc dynamic plugin build failed" >&2
         exit 1
     }
-    dyn_boot="$( cd "$plugin_dir" && ./host/src/main.exe )"
-    dyn_rust="$( cd "$plugin_rust_dir" && ./host/src/main.exe )"
+    dyn_boot="$( cd "$plugin_dir" && ./host/src/main )"
+    dyn_rust="$( cd "$plugin_rust_dir" && ./host/src/main )"
     if [[ "$dyn_boot" != "$dyn_rust" ]]; then
         echo "dynamic plugin output mismatch" >&2
         echo "bootstrap: $dyn_boot" >&2
@@ -139,7 +129,7 @@ if [[ -n "$clang" ]]; then
     fi
 
     ( cd "$plugin_dir" && "$tess" build --manifest tess.toml --plugin-mode=static \
-        host/src/main.tess -o host_static.exe ) >"$work/plugin-static.out" 2>&1 || {
+        host/src/main.tess -o host_static ) >"$work/plugin-static.out" 2>&1 || {
         cat "$work/plugin-static.out" >&2
         echo "bootstrap static plugin build failed" >&2
         exit 1
@@ -149,7 +139,7 @@ if [[ -n "$clang" ]]; then
         exit 1
     }
     mv "$plugin_dir/dist" "$plugin_dir/dist.hidden"
-    static_boot="$( cd "$plugin_dir" && ./host_static.exe )"
+    static_boot="$( cd "$plugin_dir" && ./host_static )"
     mv "$plugin_dir/dist.hidden" "$plugin_dir/dist"
     if [[ "$static_boot" != "$dyn_boot" ]]; then
         echo "static plugin output mismatch" >&2
@@ -172,13 +162,13 @@ fn main() -> Result<Unit, Error> {
 }
 TESS
     ( cd "$plugin_dir" && "$tess" build --manifest tess.toml --plugin-mode=dynamic \
-        host/src/missing.tess -o missing.exe ) >"$work/plugin-missing-build.out" 2>&1 || {
+        host/src/missing.tess -o missing ) >"$work/plugin-missing-build.out" 2>&1 || {
         cat "$work/plugin-missing-build.out" >&2
         echo "missing-library fixture build failed" >&2
         exit 1
     }
     mv "$plugin_dir/dist/math" "$plugin_dir/dist/math.hidden"
-    missing_out="$( cd "$plugin_dir" && ./missing.exe )"
+    missing_out="$( cd "$plugin_dir" && ./missing )"
     mv "$plugin_dir/dist/math.hidden" "$plugin_dir/dist/math"
     if [[ "$missing_out" != *"code=1101"* ]]; then
         echo "missing plugin library did not report R1101: $missing_out" >&2
@@ -207,9 +197,9 @@ plugin-mode = "static"
 abi = "math.tessabi.json"
 TOML
     ( cd "$work/plugin-err" && "$tess" build --manifest dynamic.toml --plugin-mode=dynamic \
-        host.tess -o dyn.exe ) >"$work/plugin-err/dyn.log" 2>&1 || true
+        host.tess -o dyn ) >"$work/plugin-err/dyn.log" 2>&1 || true
     ( cd "$work/plugin-err" && "$tess" build --manifest static.toml \
-        host.tess -o static.exe ) >"$work/plugin-err/static.log" 2>&1 || true
+        host.tess -o static ) >"$work/plugin-err/static.log" 2>&1 || true
     grep -q 'E9008' "$work/plugin-err/dyn.log" || {
         cat "$work/plugin-err/dyn.log" >&2
         echo "dynamic plugin without path/source did not report E9008" >&2
