@@ -92,6 +92,7 @@ struct Options {
     syntax_only: bool,
     emit_asm: bool,
     emit_mir: bool,
+    emit_obj: bool,
     no_link: bool,
     debug: bool,
     json_errors: bool,
@@ -129,7 +130,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M19)");
+                println!("tessc {VERSION} (M0-M20)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -151,6 +152,7 @@ fn run(args: &[String]) -> Result<u8, String> {
             }
             "--emit-asm" => options.emit_asm = true,
             "--emit-mir" => options.emit_mir = true,
+            "--emit-obj" => options.emit_obj = true,
             "--no-link" => options.no_link = true,
             "--debug" => options.debug = true,
             "--json-errors" => options.json_errors = true,
@@ -784,11 +786,65 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
         }
     }
 
-    // `--no-link` stops after the highest requested artifact. In this M18 cut
-    // the only target-independent artifact is the `.mir` file.
+    // M20: optionally encode the assembly into an ELF64/COFF object with the
+    // self-hosted assembler and object writer.
+    if options.emit_obj {
+        let object_path = output.with_extension(crate::obj::ObjectFormat::host().extension());
+        match codegen::emit_object_file(
+            &checked.loaded.graph.lowered,
+            &checked.table,
+            &object_path,
+            &codegen_options(
+                options,
+                &source_path,
+                &checked.loaded.graph.module_ids,
+                &checked.plugins,
+            ),
+        ) {
+            Ok(path) => println!("emitted {}", path.display()),
+            Err(BuildError::Diagnostics(diagnostics)) => {
+                let mapped = diagnostics
+                    .into_iter()
+                    .map(|diagnostic| checked.loaded.graph.map_lowered_diagnostic(diagnostic))
+                    .collect::<Vec<_>>();
+                print_module_diagnostics(&mapped, &checked.loaded.graph, options.json);
+                return Ok(1);
+            }
+            Err(BuildError::Message(message)) => return Err(message),
+        }
+    }
+
+    // `--no-link` stops after the highest requested artifact.
     if options.no_link {
-        if !options.emit_mir && !options.emit_asm {
-            return Err("`--no-link` requires `--emit-mir` or `--emit-asm`".to_string());
+        if !options.emit_mir && !options.emit_asm && !options.emit_obj {
+            return Err(
+                "`--no-link` requires `--emit-mir`, `--emit-asm` or `--emit-obj`".to_string(),
+            );
+        }
+        if options.emit_asm && !options.emit_obj {
+            let asm_path = output.with_extension("s");
+            match codegen::emit_assembly_file(
+                &checked.loaded.graph.lowered,
+                &checked.table,
+                &asm_path,
+                &codegen_options(
+                    options,
+                    &source_path,
+                    &checked.loaded.graph.module_ids,
+                    &checked.plugins,
+                ),
+            ) {
+                Ok(path) => println!("emitted {}", path.display()),
+                Err(BuildError::Diagnostics(diagnostics)) => {
+                    let mapped = diagnostics
+                        .into_iter()
+                        .map(|diagnostic| checked.loaded.graph.map_lowered_diagnostic(diagnostic))
+                        .collect::<Vec<_>>();
+                    print_module_diagnostics(&mapped, &checked.loaded.graph, options.json);
+                    return Ok(1);
+                }
+                Err(BuildError::Message(message)) => return Err(message),
+            }
         }
         return Ok(0);
     }
@@ -1858,11 +1914,11 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M19, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M20, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
-           tessc build [-o <output>] [--link-arg <arg>]... [--emit-asm] [--emit-mir]
+           tessc build [-o <output>] [--link-arg <arg>]... [--emit-asm] [--emit-mir] [--emit-obj]
                        [--no-link] [--debug] [--json-errors] [--manifest <path>]
                        [--plugin-mode=dynamic|static] <file.tess>
            tessc run [--debug] [--json-errors] [--manifest <path>]
@@ -1886,6 +1942,7 @@ fn print_help() {
            --link-arg <arg>        Extra argument for the `cc` link step (repeatable)
            --emit-asm              Also write the generated x86-64 assembly (`.s`)
            --emit-mir              Also write the target-independent MIR (`.mir`, M18)
+           --emit-obj              Also write the object file (`.o`/`.obj`, M20)
            --no-link               Stop after the highest requested artifact (`--emit-*`)
            --debug                 Emit DWARF line tables and compile at -O0
            --json-errors           Report runtime panics as JSON Lines (§7.3)

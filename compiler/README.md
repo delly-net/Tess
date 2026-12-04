@@ -1,4 +1,4 @@
-# tessc — Tess 编译器（M0–M19：前端、语义、MIR + x86-64 后端、工具链、自举、v0.3 动态库与 L2 插件、v0.4 文件引入）
+# tessc — Tess 编译器（M0–M20：前端、语义、MIR + x86-64 后端、目标文件、工具链、自举、v0.3 动态库与 L2 插件、v0.4 文件引入）
 
 Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/grammar/Tess基础语法规范.md)）的 Rust 参考实现。当前完成 **M0 前端骨架**、**M1 语义检查**、**M2 原生代码生成**、**M3 完整语言（含最小标准库与 `tess test`）**、**M4 工具链** 与 **M5 性能与前端自举**：
 
@@ -19,7 +19,9 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
 - **M18 目标无关 MIR（v0.5 初始切片）**：新增 `mir`（`MirTy`、基本块、SSA 虚拟寄存器、终结符与确定性 `.mir` 文本）、`mir::verify`（定义支配、基本块终结、跳转目标、操作数类型与调用签名）与 `lower`（AST→MIR）。`tessc build --emit-mir` 先写 `<output>.mir` 再继续既有流程；`--no-link` 在最高请求产物处停止。
   - 降级覆盖：非泛型函数与 impl 方法、标量/`String`/数组/结构体/枚举、`let`/`var`/赋值/复合赋值、`if`/`while`/`for`（区间与数组）、`match`（字面量、`none`、变体与单载荷绑定）、字段/索引、一元/二元运算、`as` 转换、数组/结构体字面量、引用 `&x`。
   - 尚未覆盖：泛型函数、闭包、`?` 传播（报 `E4008`，不做静默降级）。
-  - M19 已实现自研 x86-64 汇编后端并接入默认 `build`/`run`（Linux x86-64）；M20–M24（目标文件编码、Tess runtime 自举、`tess-link`、自举镜像、DWARF/Windows 资源）尚未实现。
+  - M19 已实现自研 x86-64 汇编后端并接入默认 `build`/`run`（Linux x86-64）；M20 已实现自研汇编器与 ELF64/COFF x64 目标文件写入/读取（见下）；M21–M24（Tess runtime 自举、`tess-link`、自举镜像、DWARF/Windows 资源）尚未实现。
+- **M20 自研汇编器与目标文件**：新增 `asm`（解析 M19 发射的 AT&T 子集并编码 x86-64 机器码，两级布局，同节本地标签直接解析）、`obj`（共享对象模型 + ELF64 `ET_REL` 与 COFF x64 写入/读取）、`bin/tess-objdump`（不依赖 binutils 打印节区/符号/重定位）。`tessc build --emit-obj [--no-link]` 产出 `.o`/`.obj`；COFF 输出为每个函数合成 `.pdata`/`.xdata` 最小 unwind 信息。目标文件确定性：两遍构建逐字节一致。
+  - 验证边界：ELF 产物在 Linux 上由系统 `cc` 链接并运行；COFF 仅做结构与回读单测，未做 PE 运行验证；默认 `build` 仍使用 GNU `as` + `cc`，M22 才切换自研链接器。
 - **M3 完整语言**：复用 M1 的表达式类型表（`check::TypeTable`）驱动代码生成，不再重复推导。
   - struct / enum / `match`（字面量、通配、`none`、变体与嵌套绑定、`default`）。
   - 定长与动态数组 `[T]`/`[T; N]`、数组字面量、索引、`for ... in` 与 `for (i in a..b)`；数组方法 `len`/`is_empty`/`get`/`push`/`set`/`pop`。
@@ -32,7 +34,7 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
 - **M5 性能与前端自举**：
   - 动态数组 `[T]` 改为**引用计数缓冲 + 写时复制（COW）**：值拷贝 O(1) 共享缓冲，`push`/`set`/`sort`/索引赋值前自动 `ensure_unique`；数组局部变量在作用域退出/重赋值时释放缓冲，`[String]` 缓冲归零时递归释放全部字符串载荷。
   - `for ... in` 迭代期间持有缓冲引用，循环体内重赋值不会使迭代失效。
-  - M19 后端采用栈槽式寄存器分配，暂无内联、标量替换、逃逸分析与优化 pass（留待 v0.6）。
+  - M19 后端采用栈槽式寄存器分配，暂无内联、标量替换、逃逸分析与优化 pass（留待 v0.6）；M20 的汇编器不实现短跳转收缩，所有分支固定 32 位位移。
   - 新增 `String + String` 拼接与 `String::chars()` 代码生成，支撑用 Tess 编写字符级前端。
   - **前端自举**：[`../compiler-tess/`](../compiler-tess/) 用 Tess 重写词法 + 语法分析前端（E1xxx/E2xxx、JSONL 诊断），由 `tessc` 构建为 `tess`，在全部语法 fixtures 上与参考实现**错误码 + 行列区间一致**，并能检查自身源码。
 - **M4 工具链**：
@@ -133,8 +135,11 @@ compiler/
 │   ├── parser.rs       # 递归下降解析（E2xxx）
 │   ├── ty.rs           # 语义类型 Ty、整数/浮点种类、类型显示
 │   ├── check.rs        # M1：环境收集、名称解析、HM 推导、泛型/trait、穷尽性、借用、TypeTable
-│   ├── codegen.rs      # M19：MIR → x86-64 汇编 → as/cc 工具链
-│   ├── backend/        # 自研 x86-64 System V 汇编发射器
+│   ├── codegen.rs      # M19/M20：MIR → 汇编 → as/cc；--emit-obj 走自研编码器
+│   ├── backend/        # M19：自研 x86-64 System V 汇编发射器
+│   ├── asm/            # M20：AT&T 子集解析与 x86-64 机器码编码
+│   ├── obj/            # M20：对象模型 + ELF64/COFF x64 写入与读取
+│   ├── bin/tess-objdump.rs # M20：只读对象查看器
 │   ├── runtime.c       # M2–M4 运行时：ARC String、panic 位置/栈、数组/标准库/测试辅助
 │   ├── diagnostic.rs   # 诊断结构与人类/JSON 渲染
 │   └── json.rs         # 手写 JSON 转义
@@ -142,6 +147,7 @@ compiler/
     ├── frontend.rs     # M0/M1 集成测试 + CLI 测试
     ├── codegen.rs      # 旧 LLVM 时代端到端测试（无 clang 时跳过）
     ├── backend.rs      # M19 MIR 后端端到端测试（hello/算术/控制流/结构体/枚举/数组）
+    ├── obj.rs          # M20 汇编器/目标文件测试（as 字节对拍、链接运行、COFF .pdata、确定性）
     ├── m3.rs           # M3 端到端测试（聚合/泛型/标准库/tess test）
     ├── m4.rs           # M4 端到端测试（fmt/doc/DWARF/panic/DAP/标准库）
     └── fixtures/

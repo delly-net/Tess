@@ -1,10 +1,10 @@
 [package]
 name = "tessc"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 build = "build.rs"
 default-run = "tessc"
-description = "Tess compiler (M0-M18: frontend, codegen, toolchain, bootstrap, v0.3 C ABI dynamic libraries, v0.4 file imports, v0.5 MIR)"
+description = "Tess compiler (M0-M20: frontend, codegen, toolchain, bootstrap, v0.3 C ABI dynamic libraries, v0.4 file imports, v0.5 MIR and object files)"
 license = "MIT"
 
 [lib]
@@ -18,6 +18,10 @@ path = "src/main.rs"
 [[bin]]
 name = "tess"
 path = "src/bin/tess.rs"
+
+[[bin]]
+name = "tess-objdump"
+path = "src/bin/tess-objdump.rs"
 
 [dependencies]
 

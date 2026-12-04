@@ -29,6 +29,9 @@
 //! - M19 (v0.5): a self-hosted x86-64 System V assembly backend (see
 //!   `backend`), used by `codegen` together with GNU `as` and the system C
 //!   compiler. LLVM (`inkwell`/`llvm-sys`/`clang`) is no longer a dependency.
+//! - M20 (v0.5): a self-hosted assembler (see `asm`) and ELF64/COFF x64
+//!   object writers/readers (see `obj`), exposed through `--emit-obj` and
+//!   `tess-objdump`.
 //! - M10/M11 (v0.3): `tess.toml` export contracts, FFI-safe signature checks,
 //!   deterministic `tess_abi.h` / `<name>.h` / `<name>.tessabi.json`
 //!   generation, and cdylib code generation with a C ABI (see `abi`).
@@ -40,6 +43,7 @@
 //! and are tracked in the v0.5 migration list.
 
 pub mod abi;
+pub mod asm;
 pub mod ast;
 pub mod backend;
 pub mod check;
@@ -54,6 +58,7 @@ pub mod lexer;
 pub mod lower;
 pub mod mir;
 pub mod module;
+pub mod obj;
 pub mod parser;
 pub mod plugin;
 pub mod span;

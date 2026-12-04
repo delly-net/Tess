@@ -272,7 +272,7 @@ dotnet run --project csharp
 | **声明** | 函数（含递归）、`let`/`var`、`const`、`type` 别名、`struct` + `impl`、`enum`、`trait`（静态派发）、泛型函数与泛型类型的单态化、非捕获 lambda、`unsafe` 块。 |
 | **模块（v0.4）** | 相对路径文件引入（`import "util.tess" as util;`）、`pub` 可见性、静态模块图、按模块键限定类型身份与符号，以及可配置标准库根（`--stdlib-dir`、`TESS_STDLIB`、`tess stdlib`）。已在 Rust 参考实现 `tessc` 与自举编译器 `compiler-tess` 双端落地，错误码与行列区间一致。 |
 | **插件（v0.3）** | `tess.toml` 插件声明、编译器注入 `plugin::<别名>` 模块、惰性 `LoadLibraryW`/`dlopen`、`R1101`–`R1105`、源码插件与 `--plugin-mode=dynamic|static`。已在 Rust 参考实现 `tessc` 与自举编译器 `compiler-tess` 双端落地。 |
-| **MIR + x86-64 后端（v0.5 M18–M19）** | 目标无关 MIR 与 SSA 校验器、确定性 `.mir` 文本，以及自研 x86-64 System V 汇编后端，已接入默认 `build`/`run` 流程；支持 `--emit-mir`/`--emit-asm`/`--no-link`，由 GNU `as` 汇编、`cc` 链接。降级覆盖非泛型函数、结构体/枚举、数组、`match`、`String`/数组方法、`Option`/`Result` 的 `unwrap`/`is_*`、`format` 与 `assert`；泛型、动态 trait 派发、闭包与 `?` 报 `E4008`。cdylib/插件、`tess test`、DWARF 仍待实现。 |
+| **MIR + x86-64 后端（v0.5 M18–M20）** | 目标无关 MIR 与 SSA 校验器、确定性 `.mir` 文本，自研 x86-64 System V 汇编后端（已接入默认 `build`/`run`），以及自研汇编器与 ELF64/COFF x64 目标文件写入器；支持 `--emit-mir`/`--emit-asm`/`--emit-obj`/`--no-link`，`tess-objdump` 可回读产物。ELF 在 Linux 上已做端到端验证（由 `cc` 链接），COFF 仅做结构测试。默认路径仍由 GNU `as` 汇编、`cc` 链接。降级覆盖非泛型函数、结构体/枚举、数组、`match`、`String`/数组方法、`Option`/`Result` 的 `unwrap`/`is_*`、`format` 与 `assert`；泛型、动态 trait 派发、闭包与 `?` 报 `E4008`。cdylib/插件、`tess test`、DWARF 仍待实现。 |
 | **控制流** | `if`/`else if`/`else`、`while`、`for`（区间与数组）、`break`、`continue`、`return`、带穷尽性检查的 `match`。 |
 | **错误处理** | `Option`、`Result`、`?` 传播、`unwrap`/`is_some`/`is_none`/`is_ok`/`is_err`/`unwrap_err`。 |
 | **集合** | 定长与动态数组，`len`、`is_empty`、`get`、`push`、`set`、`pop`、`slice`、`contains`、`sort`；COW 值语义。 |
@@ -297,7 +297,7 @@ dotnet run --project csharp
 | **v0.2** | 运行时正确性、行为对齐与语义/体验改进（[计划](design/plan/v0.2升级计划.md)）。 | ✅ |
 | **v0.3** | 动态库与类型安全动态模块：稳定 C ABI、`tess.toml` 导出清单、生成的头文件/ABI 契约，以及 dynamic/static 双构建模式的 L2 插件。M10–M12B 已在 `tessc` 与 `compiler-tess` 双端落地（[计划](design/plan/v0.3升级计划.md)）。 | ✅ |
 | **v0.4** | 文件引入：显式相对路径模块导入、`pub` 可见性、静态模块图、跨模块类型身份与可配置标准库根。M13–M17 已在 Rust 参考实现（`tessc`）与自举编译器（`compiler-tess`）双端落地（[计划](design/plan/v0.4升级计划.md)）。 | ✅ |
-| **v0.5** | 完全自主可控编译器（AI 友好）。**M18（MIR/校验器）与 M19 自研 x86-64 汇编后端已在 `tessc` 落地，Rust 编译器已移除 LLVM/inkwell/llvm-sys/clang 依赖。** M20–M24（目标文件编码、runtime 自举、`tess-link`、自举镜像、DWARF/Windows 资源）仍为规划（[计划](design/plan/v0.5升级计划.md)）。 | 🚧 |
+| **v0.5** | 完全自主可控编译器（AI 友好）。**M18（MIR/校验器）、M19（自研 x86-64 汇编后端）与 M20（自研汇编器 + ELF64/COFF 目标文件写入器）已在 `tessc` 落地，Rust 编译器已移除 LLVM/inkwell/llvm-sys/clang 依赖。** M21–M24（runtime 自举、`tess-link`、自举镜像、DWARF/Windows 资源）仍为规划（[计划](design/plan/v0.5升级计划.md)）。 | 🚧 |
 
 状态说明：✅ 已完成 · 🚧 进行中 · 📋 规划中。
 
@@ -368,13 +368,13 @@ Tess 使用稳定分段的错误码：
 - [v0.2 升级计划](design/plan/v0.2升级计划.md) —— 已完成的运行时正确性、行为对齐与体验改进。
 - [v0.3 升级计划](design/plan/v0.3升级计划.md) —— 稳定 C ABI 导出、生成头文件/ABI 契约，以及 dynamic/static 双模式的 L2 插件（M10–M12B 已在 `tessc` 与 `compiler-tess` 双端落地）。
 - [v0.4 升级计划](design/plan/v0.4升级计划.md) —— 显式相对路径文件引入、`pub` 可见性、静态多文件模块图与可配置标准库根（`tessc` 与 `compiler-tess` 均已实现）。
-- [v0.5 升级计划](design/plan/v0.5升级计划.md) —— 自研 MIR、x86-64 后端、COFF/ELF 目标文件、`tess-link` 与 Tess runtime；M18（`--emit-mir`）已落地，M19–M24 规划中。
+- [v0.5 升级计划](design/plan/v0.5升级计划.md) —— 自研 MIR、x86-64 后端、COFF/ELF 目标文件、`tess-link` 与 Tess runtime；M18（`--emit-mir`）、M19（x86-64 汇编）与 M20（`--emit-obj`/`tess-objdump`）已落地，M21–M24 规划中。
 - [Hello-world 示例](demo/hello/hello.tess) —— 最小的可执行程序。
 - [C ABI 跨语言示例](demo/clib/README.md) —— Tess 导出的 `add` cdylib 由 Rust、Python、C# 运行时加载调用。
 
 ## 已知限制
 
-- **v0.5 后端覆盖范围。** 默认 `build`/`run` 现走 MIR + 自研 x86-64 汇编（Linux x86-64；GNU `as` + `cc`）。泛型函数、闭包、`?` 传播、跨模块常量、`std` 宿主 API（如 `std::fs`）、cdylib/插件构建、`tess test`、DWARF 调试信息与 Windows 资源嵌入尚未实现，均以显式错误报出。`compiler-tess` 仍生成文本 LLVM IR，待 M23 自举镜像迁移。
+- **v0.5 后端覆盖范围。** 默认 `build`/`run` 现走 MIR + 自研 x86-64 汇编（Linux x86-64；GNU `as` + `cc`）；`--emit-obj` 由自研编码器产出 ELF64 目标文件，COFF x64 仅做结构测试、未在本平台运行 PE。泛型函数、闭包、`?` 传播、跨模块常量、`std` 宿主 API（如 `std::fs`）、cdylib/插件构建、`tess test`、DWARF 调试信息与 Windows 资源嵌入尚未实现，均以显式错误报出。`compiler-tess` 仍生成文本 LLVM IR，待 M23 自举镜像迁移。
 - **借用检查为保守实现。** 目前覆盖赋值目标可变性、`&var` 合法性、同一调用内的借用冲突、引用仅限函数参数（把借用存入局部变量会被拒绝），以及存储借用在作用域内的跨语句活跃性；不做控制流敏感分析。
 - **多文件模块已由双端支持。** 两个编译器都加载静态模块图：相对路径引入（`import "util.tess" as util;`）、`pub` 可见性（`E3002`）、环/别名诊断（`E3007`/`E3008`）、按模块键限定的类型与符号，以及 `E3010`/`E3011`。`--stdlib-dir <dir>`（可重复、必须绝对路径）或 `TESS_STDLIB`（`;` 分隔）把 `import std::<name>;` 解析为 `<根>/<name>.tess`；`tess stdlib [std::<name>]` 可查看解析结果。`compiler-tess` 镜像同一套规则，并以 `import` 关联自身源码（[计划](design/plan/v0.4升级计划.md)）。
 - **部分语言特性支持有限。** `unsafe` 块与非捕获 lambda 已支持；捕获外层变量的 lambda 仍以 `E4008` 拒绝，`std::map` 与 `std::json` 尚未实现。浮点数与字符字面量（含算术、比较、转换与格式化）已支持。

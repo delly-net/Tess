@@ -10,6 +10,10 @@
 //! and the only external tools are the GNU assembler and the system C
 //! compiler, which also compiles the Tess runtime (`runtime.c`).
 //!
+//! `--emit-obj` (M20) bypasses the external assembler: [`crate::asm`] encodes
+//! the emitted assembly directly and [`crate::obj`] writes an ELF64 or COFF x64
+//! object.
+//!
 //! Scope of this first backend cut is documented in
 //! `design/plan/v0.5升级计划.md` and the project README: core language
 //! constructs that the M18 MIR lowering supports can be built and run.
@@ -160,6 +164,37 @@ pub fn generate_assembly(
     }
     backend::x86_64::emit_program(&module, options.json_errors)
         .map_err(|message| vec![Diagnostic::error("E4008", message, program.span)])
+}
+
+/// Assemble `program` into an ELF64/COFF object without linking (M20).
+pub fn emit_object_file(
+    program: &Program,
+    table: &TypeTable,
+    output: &Path,
+    options: &CodegenOptions,
+) -> Result<PathBuf, BuildError> {
+    let assembly = generate_assembly(program, table, options).map_err(BuildError::Diagnostics)?;
+    let object = crate::asm::assemble(&assembly, crate::obj::ObjectFormat::host())
+        .map_err(|message| BuildError::Message(format!("tess-asm: error: {message}")))?;
+    let bytes = object
+        .write()
+        .map_err(|message| BuildError::Message(format!("tess-obj: error: {message}")))?;
+    fs::write(output, bytes)
+        .map_err(|err| BuildError::Message(format!("cannot write {}: {err}", output.display())))?;
+    Ok(output.to_path_buf())
+}
+
+/// Write the generated assembly without assembling or linking (M20).
+pub fn emit_assembly_file(
+    program: &Program,
+    table: &TypeTable,
+    output: &Path,
+    options: &CodegenOptions,
+) -> Result<PathBuf, BuildError> {
+    let assembly = generate_assembly(program, table, options).map_err(BuildError::Diagnostics)?;
+    fs::write(output, assembly)
+        .map_err(|err| BuildError::Message(format!("cannot write {}: {err}", output.display())))?;
+    Ok(output.to_path_buf())
 }
 
 /// Build a native executable for `program` with default options.
