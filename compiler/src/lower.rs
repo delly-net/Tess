@@ -1,0 +1,2423 @@
+//! AST → MIR lowering (M18).
+//!
+//! The lowering consumes the typed AST produced by the M1 checker: expression
+//! types come from [`TypeTable`], so this stage never re-runs inference.
+//!
+//! Scope of this first M18 cut (documented so coverage is not overstated):
+//!
+//! * free functions without generic parameters;
+//! * inherent/trait `impl` methods addressed by `tess_m_<type>_<method>`;
+//! * scalar types, `String`, `[T]`, `[T; N]`, structs, enums and
+//!   `Option`/`Result`;
+//! * `let`/`var`, assignment (including compound assignment), `if`/`while`/
+//!   `for`/`match`, `return`/`break`/`continue`, blocks;
+//! * literals, paths, direct/indirect calls, method calls, field access,
+//!   indexing, unary/binary operators, casts, array/struct literals.
+//!
+//! Constructs that need monomorphisation (generic functions), closures and
+//! `?` propagation are rejected with `E4008` instead of being silently
+//! degraded, matching the "no silent fallback" rule of the v0.5 plan.
+//!
+//! Addressable locals are stack slots; every expression result is a
+//! single-assignment virtual register. ARC insertion is intentionally deferred
+//! to the MIR optimisation/runtime stages (M19–M21): this pass keeps ownership
+//! information implicit, exactly like the current LLVM lowering does.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::ast::*;
+use crate::check::TypeTable;
+use crate::diagnostic::Diagnostic;
+use crate::mir::*;
+use crate::span::Span;
+use crate::ty::{FloatTy, IntTy, Ty};
+
+/// Lower a typed program into MIR. Any unsupported construct produces a
+/// diagnostic and the whole program is rejected (no partial `.mir`).
+pub fn lower_program(
+    program: &Program,
+    table: &TypeTable,
+    target: &str,
+) -> Result<MirProgram, Vec<Diagnostic>> {
+    let decls = DeclInfo::collect(program);
+    let mut module = MirProgram::new(target);
+    let mut diagnostics = Vec::new();
+
+    for decl in &program.decls {
+        match decl {
+            Decl::Fn(function) => {
+                lower_function(
+                    program,
+                    table,
+                    &decls,
+                    None,
+                    function,
+                    &mut module,
+                    &mut diagnostics,
+                );
+            }
+            Decl::Impl(implementation) => {
+                let self_name = type_expr_name(&implementation.self_ty);
+                for method in &implementation.methods {
+                    lower_function(
+                        program,
+                        table,
+                        &decls,
+                        self_name.as_deref(),
+                        method,
+                        &mut module,
+                        &mut diagnostics,
+                    );
+                }
+            }
+            Decl::Const(_)
+            | Decl::TypeAlias(_)
+            | Decl::Struct(_)
+            | Decl::Enum(_)
+            | Decl::Trait(_)
+            | Decl::Test(_)
+            | Decl::Import(_) => {}
+        }
+    }
+
+    if !diagnostics.is_empty() {
+        diagnostics.sort_by(|a, b| {
+            (a.span.start.line, a.span.start.column, a.code).cmp(&(
+                b.span.start.line,
+                b.span.start.column,
+                b.code,
+            ))
+        });
+        return Err(diagnostics);
+    }
+
+    Ok(module)
+}
+
+// ---------------------------------------------------------------------------
+// Declaration information
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct StructDef {
+    fields: Vec<(String, TypeExpr, Option<Expr>)>,
+}
+
+#[derive(Debug, Clone)]
+struct EnumDef {
+    variants: Vec<(String, Vec<TypeExpr>)>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DeclInfo {
+    structs: BTreeMap<String, StructDef>,
+    enums: BTreeMap<String, EnumDef>,
+    functions: BTreeMap<String, bool>,
+}
+
+impl DeclInfo {
+    fn collect(program: &Program) -> Self {
+        let mut info = DeclInfo::default();
+        for decl in &program.decls {
+            match decl {
+                Decl::Struct(item) => {
+                    info.structs.insert(
+                        item.name.name.clone(),
+                        StructDef {
+                            fields: item
+                                .fields
+                                .iter()
+                                .map(|field| {
+                                    (
+                                        field.name.name.clone(),
+                                        field.ty.clone(),
+                                        field.default.clone(),
+                                    )
+                                })
+                                .collect(),
+                        },
+                    );
+                }
+                Decl::Enum(item) => {
+                    info.enums.insert(
+                        item.name.name.clone(),
+                        EnumDef {
+                            variants: item
+                                .variants
+                                .iter()
+                                .map(|variant| (variant.name.name.clone(), variant.payload.clone()))
+                                .collect(),
+                        },
+                    );
+                }
+                Decl::Fn(item) => {
+                    info.functions
+                        .insert(item.name.name.clone(), item.generics.is_some());
+                }
+                _ => {}
+            }
+        }
+        info
+    }
+
+    /// Stable slot offset for a struct field (uniform 8-byte slots in M18; the
+    /// ABI table in M19 replaces this with the target layout).
+    fn field_offset(&self, type_name: &str, field: &str) -> Option<i64> {
+        let definition = self.structs.get(type_name)?;
+        let index = definition
+            .fields
+            .iter()
+            .position(|(name, _, _)| name == field)?;
+        Some((index as i64) * 8)
+    }
+
+    fn field_type(&self, type_name: &str, field: &str) -> Option<&TypeExpr> {
+        self.structs
+            .get(type_name)?
+            .fields
+            .iter()
+            .find(|(name, _, _)| name == field)
+            .map(|(_, ty, _)| ty)
+    }
+
+    fn enum_tag(&self, enum_name: &str, variant: &str) -> Option<u32> {
+        let base = base_type_name(enum_name);
+        if let Some(definition) = self.enums.get(base) {
+            return definition
+                .variants
+                .iter()
+                .position(|(name, _)| name == variant)
+                .map(|index| index as u32);
+        }
+        // Built-in `Option`/`Result` follow the v0.3 tag convention.
+        match (base, variant) {
+            ("Option", "Some") => Some(0),
+            ("Option", "None") => Some(1),
+            ("Result", "Ok") => Some(0),
+            ("Result", "Err") => Some(1),
+            _ => None,
+        }
+    }
+}
+
+fn type_expr_name(ty: &TypeExpr) -> Option<String> {
+    match &ty.kind {
+        TypeExprKind::Path { path, args } => {
+            let name = path.segments.last()?.name.clone();
+            if args.is_empty() {
+                Some(name)
+            } else {
+                Some(format!(
+                    "{name}<{}>",
+                    args.iter()
+                        .filter_map(type_expr_name)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn base_type_name(name: &str) -> &str {
+    name.split('<').next().unwrap_or(name).trim()
+}
+
+// ---------------------------------------------------------------------------
+// Per-function lowering
+// ---------------------------------------------------------------------------
+
+struct VarInfo {
+    slot: SlotId,
+    ty: MirTy,
+}
+
+struct LoopContext {
+    break_block: BlockId,
+    continue_block: BlockId,
+}
+
+struct Lowerer<'a> {
+    table: &'a TypeTable,
+    decls: &'a DeclInfo,
+    self_type: Option<String>,
+    current: usize,
+    next_reg: VReg,
+    next_slot: SlotId,
+    scopes: Vec<HashMap<String, VarInfo>>,
+    loops: Vec<LoopContext>,
+    function: MirFunction,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_function(
+    program: &Program,
+    table: &TypeTable,
+    decls: &DeclInfo,
+    self_type: Option<&str>,
+    function: &FnDecl,
+    module: &mut MirProgram,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let _ = program;
+    if function.generics.is_some() {
+        diagnostics.push(Diagnostic::error(
+            "E4008",
+            format!(
+                "MIR lowering does not yet support generic function `{}` (M18 initial cut)",
+                function.name.name
+            ),
+            function.span,
+        ));
+        return;
+    }
+
+    let symbol = match self_type {
+        Some(type_name) => format!("tess_m_{}_{}", sanitize(type_name), function.name.name),
+        None => format!("tess_fn_{}", function.name.name),
+    };
+
+    let mut lowerer = Lowerer {
+        table,
+        decls,
+        self_type: self_type.map(str::to_string),
+        current: 0,
+        next_reg: 0,
+        next_slot: 0,
+        scopes: vec![HashMap::new()],
+        loops: Vec::new(),
+        function: MirFunction {
+            symbol: symbol.clone(),
+            params: Vec::new(),
+            ret: MirTy::Unit,
+            blocks: vec![MirBlock {
+                label: 0,
+                instrs: Vec::new(),
+                terminator: Terminator::Unreachable,
+            }],
+            locals: Vec::new(),
+            span: function.span,
+            export: matches!(function.visibility, Visibility::Public),
+        },
+    };
+
+    // Resolve the return type first.
+    let ret = match lowerer.resolve_type_expr(&function.ret) {
+        Ok(ret) => ret,
+        Err(message) => {
+            diagnostics.push(Diagnostic::error("E4008", message, function.ret.span));
+            return;
+        }
+    };
+    lowerer.function.ret = ret;
+
+    // Parameters become virtual registers and are copied into stack slots so
+    // that they can be reassigned like any other local. Registers are assigned
+    // in a first pass so that parameter numbering stays contiguous (v0..vN).
+    let mut parameters = Vec::with_capacity(function.params.len());
+    for param in &function.params {
+        let ty = match &param.ty {
+            Some(ty) => match lowerer.resolve_type_expr(ty) {
+                Ok(ty) => ty,
+                Err(message) => {
+                    diagnostics.push(Diagnostic::error("E4008", message, ty.span));
+                    return;
+                }
+            },
+            None => match self_type {
+                Some(name) => MirTy::ptr(MirTy::Struct(name.to_string())),
+                None => {
+                    diagnostics.push(Diagnostic::error(
+                        "E4008",
+                        format!(
+                            "parameter `{}` has no type in MIR lowering",
+                            param.name.name
+                        ),
+                        param.span,
+                    ));
+                    return;
+                }
+            },
+        };
+        let reg = lowerer.next_reg;
+        lowerer.next_reg += 1;
+        lowerer.function.params.push(MirParam {
+            reg,
+            ty: ty.clone(),
+            name: param.name.name.clone(),
+        });
+        parameters.push((param.name.name.clone(), ty, reg, param.span));
+    }
+    for (name, ty, reg, span) in parameters {
+        let slot = lowerer.alloc_slot(ty.clone(), name.clone());
+        let addr = lowerer.emit_stack_addr(slot, ty.clone(), span);
+        lowerer.emit(MirInstr::Store {
+            ty: ty.clone(),
+            ptr: addr,
+            value: reg,
+        });
+        lowerer
+            .scopes
+            .last_mut()
+            .expect("root scope")
+            .insert(name, VarInfo { slot, ty });
+    }
+
+    if let Err(diagnostic) = lowerer.lower_block(&function.body, true) {
+        diagnostics.push(diagnostic);
+        return;
+    }
+
+    module.functions.push(lowerer.function);
+}
+
+impl<'a> Lowerer<'a> {
+    // -- blocks ------------------------------------------------------------
+
+    fn new_block(&mut self) -> BlockId {
+        let id = self.function.blocks.len() as BlockId;
+        self.function.blocks.push(MirBlock {
+            label: id,
+            instrs: Vec::new(),
+            terminator: Terminator::Unreachable,
+        });
+        id
+    }
+
+    fn switch_to(&mut self, block: BlockId) {
+        self.current = block as usize;
+    }
+
+    fn emit(&mut self, instr: MirInstr) {
+        self.function.blocks[self.current].instrs.push(instr);
+    }
+
+    fn terminate(&mut self, terminator: Terminator) {
+        self.function.blocks[self.current].terminator = terminator;
+    }
+
+    fn is_terminated(&self) -> bool {
+        !matches!(
+            self.function.blocks[self.current].terminator,
+            Terminator::Unreachable
+        )
+    }
+
+    fn temp(&mut self) -> VReg {
+        let reg = self.next_reg;
+        self.next_reg += 1;
+        reg
+    }
+
+    fn alloc_slot(&mut self, ty: MirTy, name: String) -> SlotId {
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        self.function.locals.push(MirLocal { slot, ty, name });
+        slot
+    }
+
+    fn emit_stack_addr(&mut self, slot: SlotId, ty: MirTy, _span: Span) -> VReg {
+        let dst = self.temp();
+        self.emit(MirInstr::StackAddr {
+            dst,
+            ty: MirTy::ptr(ty),
+            slot,
+        });
+        dst
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<&VarInfo> {
+        self.scopes.iter().rev().find_map(|scope| scope.get(name))
+    }
+
+    fn load_var(&mut self, name: &str, span: Span) -> Result<VReg, Diagnostic> {
+        let Some(info) = self.lookup_var(name) else {
+            return Err(Diagnostic::error(
+                "E3001",
+                format!("`{name}` is not defined in MIR lowering"),
+                span,
+            ));
+        };
+        let slot = info.slot;
+        let ty = info.ty.clone();
+        let addr = self.emit_stack_addr(slot, ty.clone(), span);
+        let dst = self.temp();
+        self.emit(MirInstr::Load { dst, ty, ptr: addr });
+        Ok(dst)
+    }
+
+    // -- types -------------------------------------------------------------
+
+    fn resolve_type_expr(&self, ty: &TypeExpr) -> Result<MirTy, String> {
+        match &ty.kind {
+            TypeExprKind::Unit => Ok(MirTy::Unit),
+            TypeExprKind::Array { elem, .. } => Ok(MirTy::ptr(MirTy::Array(Box::new(
+                self.resolve_type_expr(elem)?,
+            )))),
+            TypeExprKind::Ref { ty, .. } => Ok(MirTy::ptr(self.resolve_type_expr(ty)?)),
+            TypeExprKind::Fn { params, ret } => {
+                let params = params
+                    .iter()
+                    .map(|param| self.resolve_type_expr(param))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(MirTy::FnPtr(params, Box::new(self.resolve_type_expr(ret)?)))
+            }
+            TypeExprKind::Option(inner) => Ok(MirTy::ptr(MirTy::Enum(format!(
+                "Option<{}>",
+                self.resolve_type_expr(inner)?
+            )))),
+            TypeExprKind::Error => Ok(MirTy::Unit),
+            TypeExprKind::Path { path, args } => {
+                let Some(last) = path.segments.last() else {
+                    return Err("empty type path".to_string());
+                };
+                let name = last.name.as_str();
+                let arg_tys = args
+                    .iter()
+                    .map(|arg| self.resolve_type_expr(arg))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(match name {
+                    "Unit" | "Void" => MirTy::Unit,
+                    "Bool" => MirTy::Bool,
+                    "Char" => MirTy::Char,
+                    "String" => MirTy::String,
+                    "Int" => MirTy::I64,
+                    "Float" => MirTy::F64,
+                    other if IntTy::from_name(other).is_some() => {
+                        int_ty(IntTy::from_name(other).unwrap())
+                    }
+                    "Float32" => MirTy::F32,
+                    "Float64" => MirTy::F64,
+                    "Option" => MirTy::ptr(MirTy::Enum(format!(
+                        "Option<{}>",
+                        arg_tys
+                            .first()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| "unit".to_string())
+                    ))),
+                    "Result" => MirTy::ptr(MirTy::Enum(format!(
+                        "Result<{},{}>",
+                        arg_tys
+                            .first()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| "unit".to_string()),
+                        arg_tys
+                            .get(1)
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| "unit".to_string())
+                    ))),
+                    "Self" => match &self.self_type {
+                        Some(name) => MirTy::ptr(MirTy::Struct(name.clone())),
+                        None => return Err("`Self` is only valid inside an impl block".to_string()),
+                    },
+                    other => {
+                        let canonical = canonical_type_name(other, &arg_tys);
+                        if self.decls.enums.contains_key(other) {
+                            MirTy::ptr(MirTy::Enum(canonical))
+                        } else {
+                            // Types validated by the checker but not declared in
+                            // this source (prelude/runtime types such as
+                            // `Error`) are represented as opaque heap values.
+                            MirTy::ptr(MirTy::Struct(canonical))
+                        }
+                    }
+                })
+            }
+        }
+    }
+
+    fn mir_ty_from_ty(&self, ty: &Ty) -> Option<MirTy> {
+        Some(match ty {
+            Ty::Unit => MirTy::Unit,
+            Ty::Bool => MirTy::Bool,
+            Ty::Char => MirTy::Char,
+            Ty::String => MirTy::String,
+            Ty::Int(int) => int_ty(*int),
+            Ty::Float(FloatTy::F32) => MirTy::F32,
+            Ty::Float(FloatTy::F64) => MirTy::F64,
+            Ty::Array(inner) => MirTy::ptr(MirTy::Array(Box::new(self.mir_ty_from_ty(inner)?))),
+            Ty::ArrayN(inner, len) => {
+                MirTy::ptr(MirTy::ArrayN(Box::new(self.mir_ty_from_ty(inner)?), *len))
+            }
+            Ty::Option(inner) => MirTy::ptr(MirTy::Enum(format!(
+                "Option<{}>",
+                self.mir_ty_from_ty(inner)?
+            ))),
+            Ty::Result(ok, err) => MirTy::ptr(MirTy::Enum(format!(
+                "Result<{},{}>",
+                self.mir_ty_from_ty(ok)?,
+                self.mir_ty_from_ty(err)?
+            ))),
+            Ty::Ref { inner, .. } => MirTy::ptr(self.mir_ty_from_ty(inner)?),
+            Ty::Fn(params, ret) => MirTy::FnPtr(
+                params
+                    .iter()
+                    .map(|param| self.mir_ty_from_ty(param))
+                    .collect::<Option<Vec<_>>>()?,
+                Box::new(self.mir_ty_from_ty(ret)?),
+            ),
+            Ty::Struct(name, args) => MirTy::ptr(MirTy::Struct(canonical_type_name(
+                base_type_name(name),
+                &args
+                    .iter()
+                    .filter_map(|arg| self.mir_ty_from_ty(arg))
+                    .collect::<Vec<_>>(),
+            ))),
+            Ty::Enum(name, args) => MirTy::ptr(MirTy::Enum(canonical_type_name(
+                base_type_name(name),
+                &args
+                    .iter()
+                    .filter_map(|arg| self.mir_ty_from_ty(arg))
+                    .collect::<Vec<_>>(),
+            ))),
+            Ty::Generic(_) | Ty::Var(_) | Ty::Error => return None,
+        })
+    }
+
+    /// Payload types for a variant pattern. User enums come from their
+    /// declaration; `Option`/`Result` payloads come from the checker's resolved
+    /// type for the scrutinee.
+    fn variant_payload_types(
+        &self,
+        enum_name: &str,
+        variant: &str,
+        scrutinee_ast_ty: Option<&Ty>,
+    ) -> Option<Vec<MirTy>> {
+        let base = base_type_name(enum_name);
+        if let Some(definition) = self.decls.enums.get(base) {
+            let (_, payload) = definition
+                .variants
+                .iter()
+                .find(|(name, _)| name == variant)?;
+            return payload
+                .iter()
+                .map(|ty| self.resolve_type_expr(ty))
+                .collect::<Result<Vec<_>, _>>()
+                .ok();
+        }
+        match (base, variant) {
+            ("Option", "Some") => match scrutinee_ast_ty {
+                Some(Ty::Option(inner)) => Some(vec![self.mir_ty_from_ty(inner)?]),
+                _ => None,
+            },
+            ("Option", "None") => Some(Vec::new()),
+            ("Result", "Ok") => match scrutinee_ast_ty {
+                Some(Ty::Result(ok, _)) => Some(vec![self.mir_ty_from_ty(ok)?]),
+                _ => None,
+            },
+            ("Result", "Err") => match scrutinee_ast_ty {
+                Some(Ty::Result(_, err)) => Some(vec![self.mir_ty_from_ty(err)?]),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn expr_ty(&self, expr: &Expr, hint: Option<&MirTy>) -> Option<MirTy> {
+        self.table
+            .get(expr)
+            .and_then(|ty| self.mir_ty_from_ty(&ty))
+            .or_else(|| hint.cloned())
+    }
+
+    // -- statements --------------------------------------------------------
+
+    fn lower_block(&mut self, block: &Block, new_scope: bool) -> Result<(), Diagnostic> {
+        if new_scope {
+            self.scopes.push(HashMap::new());
+        }
+        for stmt in &block.stmts {
+            if self.is_terminated() {
+                break;
+            }
+            self.lower_stmt(stmt)?;
+        }
+        if new_scope {
+            self.scopes.pop();
+        }
+        Ok(())
+    }
+
+    fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), Diagnostic> {
+        match stmt {
+            Stmt::Let(item) => {
+                let hint = item
+                    .ty
+                    .as_ref()
+                    .map(|ty| self.resolve_type_expr(ty))
+                    .transpose()
+                    .map_err(|message| Diagnostic::error("E4008", message, item.span))?;
+                let value = self.lower_expr(&item.value, hint.as_ref())?;
+                let ty = hint
+                    .or_else(|| self.expr_ty(&item.value, None))
+                    .ok_or_else(|| {
+                        Diagnostic::error(
+                            "E4008",
+                            format!(
+                                "cannot determine the MIR type of `{}` (M18 initial cut)",
+                                item.name.name
+                            ),
+                            item.span,
+                        )
+                    })?;
+                let slot = self.alloc_slot(ty.clone(), item.name.name.clone());
+                self.scopes.last_mut().expect("scope").insert(
+                    item.name.name.clone(),
+                    VarInfo {
+                        slot,
+                        ty: ty.clone(),
+                    },
+                );
+                let addr = self.emit_stack_addr(slot, ty.clone(), item.span);
+                self.emit(MirInstr::Store {
+                    ty,
+                    ptr: addr,
+                    value,
+                });
+                Ok(())
+            }
+            Stmt::Expr(item) => {
+                self.lower_expr(&item.expr, None)?;
+                Ok(())
+            }
+            Stmt::Assign(item) => self.lower_assign(item),
+            Stmt::If(item) => self.lower_if(item),
+            Stmt::While(item) => self.lower_while(item),
+            Stmt::For(item) => self.lower_for(item),
+            Stmt::Match(item) => self.lower_match(item),
+            Stmt::Return(item) => {
+                match &item.value {
+                    Some(value) => {
+                        let hint = self.function.ret.clone();
+                        let value = self.lower_expr(value, Some(&hint))?;
+                        self.terminate(Terminator::Return(Some(value)));
+                    }
+                    None => self.terminate(Terminator::Return(None)),
+                }
+                Ok(())
+            }
+            Stmt::Break(span) => {
+                let Some(context) = self.loops.last() else {
+                    return Err(Diagnostic::error("E2001", "`break` outside a loop", *span));
+                };
+                let target = context.break_block;
+                self.terminate(Terminator::Goto(target));
+                Ok(())
+            }
+            Stmt::Continue(span) => {
+                let Some(context) = self.loops.last() else {
+                    return Err(Diagnostic::error(
+                        "E2001",
+                        "`continue` outside a loop",
+                        *span,
+                    ));
+                };
+                let target = context.continue_block;
+                self.terminate(Terminator::Goto(target));
+                Ok(())
+            }
+            Stmt::Block(block) => self.lower_block(block, true),
+        }
+    }
+
+    fn lower_assign(&mut self, item: &crate::ast::AssignStmt) -> Result<(), Diagnostic> {
+        let (addr, ty) = self.lower_place(&item.target)?;
+        let rhs = self.lower_expr(&item.value, Some(&ty))?;
+        let value = if item.op == AssignOp::Assign {
+            rhs
+        } else {
+            let op = match item.op {
+                AssignOp::AddAssign => BinOp::Add,
+                AssignOp::SubAssign => BinOp::Sub,
+                AssignOp::MulAssign => BinOp::Mul,
+                AssignOp::DivAssign => BinOp::Div,
+                AssignOp::RemAssign => BinOp::Rem,
+                AssignOp::Assign => unreachable!(),
+            };
+            let current = self.temp();
+            self.emit(MirInstr::Load {
+                dst: current,
+                ty: ty.clone(),
+                ptr: addr,
+            });
+            let dst = self.temp();
+            self.emit(MirInstr::Binary {
+                dst,
+                ty: ty.clone(),
+                op,
+                lhs: current,
+                rhs,
+                checked: ty.is_integer() && op.is_checked(),
+            });
+            dst
+        };
+        self.emit(MirInstr::Store {
+            ty,
+            ptr: addr,
+            value,
+        });
+        Ok(())
+    }
+
+    /// Lower an lvalue to its address and value type.
+    fn lower_place(&mut self, expr: &Expr) -> Result<(VReg, MirTy), Diagnostic> {
+        match &expr.kind {
+            ExprKind::Path(path) => {
+                let Some(name) = path.last() else {
+                    return Err(Diagnostic::error(
+                        "E3001",
+                        "empty assignment target",
+                        expr.span,
+                    ));
+                };
+                let Some(info) = self.lookup_var(&name.name) else {
+                    return Err(Diagnostic::error(
+                        "E3001",
+                        format!("`{}` is not defined in MIR lowering", name.name),
+                        expr.span,
+                    ));
+                };
+                let slot = info.slot;
+                let ty = info.ty.clone();
+                let addr = self.emit_stack_addr(slot, ty.clone(), expr.span);
+                Ok((addr, ty))
+            }
+            ExprKind::Field { receiver, field } => {
+                let base = self.lower_expr(receiver, None)?;
+                let base_ty = self.expr_ty(receiver, None).ok_or_else(|| {
+                    Diagnostic::error("E4008", "unknown field receiver type", expr.span)
+                })?;
+                let MirTy::Ptr(inner) = &base_ty else {
+                    return Err(Diagnostic::error(
+                        "E4008",
+                        "field assignment requires a struct receiver",
+                        expr.span,
+                    ));
+                };
+                let MirTy::Struct(type_name) = inner.as_ref() else {
+                    return Err(Diagnostic::error(
+                        "E4008",
+                        "field assignment requires a struct receiver",
+                        expr.span,
+                    ));
+                };
+                let offset = self
+                    .decls
+                    .field_offset(type_name, &field.name)
+                    .ok_or_else(|| {
+                        Diagnostic::error(
+                            "E4008",
+                            format!("unknown field `{}` on `{type_name}`", field.name),
+                            expr.span,
+                        )
+                    })?;
+                let field_ty = self
+                    .decls
+                    .field_type(type_name, &field.name)
+                    .map(|ty| self.resolve_type_expr(ty))
+                    .transpose()
+                    .map_err(|message| Diagnostic::error("E4008", message, expr.span))?
+                    .unwrap_or(MirTy::I64);
+                let addr = self.temp();
+                self.emit(MirInstr::PtrOffset {
+                    dst: addr,
+                    ty: MirTy::ptr(field_ty.clone()),
+                    base,
+                    offset,
+                });
+                Ok((addr, field_ty))
+            }
+            ExprKind::Index { target, index } => {
+                let array = self.lower_expr(target, None)?;
+                let index = self.lower_expr(index, Some(&MirTy::I64))?;
+                let array_ty = self
+                    .expr_ty(target, None)
+                    .ok_or_else(|| Diagnostic::error("E4008", "unknown array type", expr.span))?;
+                let elem = array_element_ty(&array_ty).ok_or_else(|| {
+                    Diagnostic::error("E4008", "index assignment requires an array", expr.span)
+                })?;
+                // The array element address is not modelled explicitly yet; M18
+                // only supports whole-element updates through `array_set`.
+                let _ = (array, index, elem);
+                Err(Diagnostic::error(
+                    "E4008",
+                    "index assignment is not yet supported by MIR lowering (M18 initial cut)",
+                    expr.span,
+                ))
+            }
+            _ => Err(Diagnostic::error(
+                "E4008",
+                "unsupported assignment target in MIR lowering",
+                expr.span,
+            )),
+        }
+    }
+
+    fn lower_if(&mut self, item: &IfStmt) -> Result<(), Diagnostic> {
+        let join = self.new_block();
+        self.lower_if_into(item, join)?;
+        self.switch_to(join);
+        Ok(())
+    }
+
+    fn lower_if_into(&mut self, item: &IfStmt, join: BlockId) -> Result<(), Diagnostic> {
+        let cond = self.lower_expr(&item.cond, Some(&MirTy::Bool))?;
+        let then_block = self.new_block();
+        let else_block = self.new_block();
+        self.terminate(Terminator::CondBr {
+            cond,
+            then_block,
+            else_block,
+        });
+
+        self.switch_to(then_block);
+        self.lower_block(&item.then_block, true)?;
+        if !self.is_terminated() {
+            self.terminate(Terminator::Goto(join));
+        }
+
+        self.switch_to(else_block);
+        match &item.else_branch {
+            None => {
+                if !self.is_terminated() {
+                    self.terminate(Terminator::Goto(join));
+                }
+            }
+            Some(ElseBranch::Else(block)) => {
+                self.lower_block(block, true)?;
+                if !self.is_terminated() {
+                    self.terminate(Terminator::Goto(join));
+                }
+            }
+            Some(ElseBranch::ElseIf(nested)) => {
+                self.lower_if_into(nested, join)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_while(&mut self, item: &WhileStmt) -> Result<(), Diagnostic> {
+        let cond_block = self.new_block();
+        let body_block = self.new_block();
+        let exit_block = self.new_block();
+        self.terminate(Terminator::Goto(cond_block));
+        self.switch_to(cond_block);
+        let cond = self.lower_expr(&item.cond, Some(&MirTy::Bool))?;
+        self.terminate(Terminator::CondBr {
+            cond,
+            then_block: body_block,
+            else_block: exit_block,
+        });
+        self.switch_to(body_block);
+        self.loops.push(LoopContext {
+            break_block: exit_block,
+            continue_block: cond_block,
+        });
+        self.lower_block(&item.body, true)?;
+        self.loops.pop();
+        if !self.is_terminated() {
+            self.terminate(Terminator::Goto(cond_block));
+        }
+        self.switch_to(exit_block);
+        Ok(())
+    }
+
+    fn lower_for(&mut self, item: &ForStmt) -> Result<(), Diagnostic> {
+        let Some(end) = &item.range_end else {
+            return self.lower_for_iterable(item);
+        };
+        let start_value = self.lower_expr(&item.iter, Some(&MirTy::I64))?;
+        let end_value = self.lower_expr(end, Some(&MirTy::I64))?;
+        self.scopes.push(HashMap::new());
+        let slot = self.alloc_slot(MirTy::I64, item.var.name.clone());
+        self.scopes.last_mut().expect("scope").insert(
+            item.var.name.clone(),
+            VarInfo {
+                slot,
+                ty: MirTy::I64,
+            },
+        );
+        let var_addr = self.emit_stack_addr(slot, MirTy::I64, item.span);
+        self.emit(MirInstr::Store {
+            ty: MirTy::I64,
+            ptr: var_addr,
+            value: start_value,
+        });
+
+        let cond_block = self.new_block();
+        let body_block = self.new_block();
+        let increment_block = self.new_block();
+        let exit_block = self.new_block();
+        self.terminate(Terminator::Goto(cond_block));
+
+        self.switch_to(cond_block);
+        let var_addr = self.emit_stack_addr(slot, MirTy::I64, item.span);
+        let current = self.temp();
+        self.emit(MirInstr::Load {
+            dst: current,
+            ty: MirTy::I64,
+            ptr: var_addr,
+        });
+        let cond = self.temp();
+        self.emit(MirInstr::Compare {
+            dst: cond,
+            ty: MirTy::I64,
+            pred: CmpPred::Lt,
+            lhs: current,
+            rhs: end_value,
+        });
+        self.terminate(Terminator::CondBr {
+            cond,
+            then_block: body_block,
+            else_block: exit_block,
+        });
+
+        self.switch_to(body_block);
+        self.loops.push(LoopContext {
+            break_block: exit_block,
+            continue_block: increment_block,
+        });
+        self.lower_block(&item.body, true)?;
+        self.loops.pop();
+        if !self.is_terminated() {
+            self.terminate(Terminator::Goto(increment_block));
+        }
+
+        self.switch_to(increment_block);
+        let var_addr = self.emit_stack_addr(slot, MirTy::I64, item.span);
+        let current = self.temp();
+        self.emit(MirInstr::Load {
+            dst: current,
+            ty: MirTy::I64,
+            ptr: var_addr,
+        });
+        let one = self.temp();
+        self.emit(MirInstr::Const {
+            dst: one,
+            ty: MirTy::I64,
+            value: Const::Int(1),
+        });
+        let next = self.temp();
+        self.emit(MirInstr::Binary {
+            dst: next,
+            ty: MirTy::I64,
+            op: BinOp::Add,
+            lhs: current,
+            rhs: one,
+            checked: true,
+        });
+        let var_addr = self.emit_stack_addr(slot, MirTy::I64, item.span);
+        self.emit(MirInstr::Store {
+            ty: MirTy::I64,
+            ptr: var_addr,
+            value: next,
+        });
+        self.terminate(Terminator::Goto(cond_block));
+
+        self.scopes.pop();
+        self.switch_to(exit_block);
+        Ok(())
+    }
+
+    /// `for (x in array)` — index-based iteration so the element type can be
+    /// loaded with an explicit `array_get`.
+    fn lower_for_iterable(&mut self, item: &ForStmt) -> Result<(), Diagnostic> {
+        let mut array = self.lower_expr(&item.iter, None)?;
+        let mut array_ty = self
+            .expr_ty(&item.iter, None)
+            .ok_or_else(|| Diagnostic::error("E4008", "unknown iterable type", item.iter.span))?;
+        // `for (x in &array)` iterates through a reference: load the array
+        // pointer once before the loop.
+        if let MirTy::Ptr(inner) = array_ty.clone() {
+            if matches!(inner.as_ref(), MirTy::Ptr(elem)
+                if matches!(elem.as_ref(), MirTy::Array(_) | MirTy::ArrayN(_, _)))
+            {
+                let loaded = self.temp();
+                let loaded_ty = inner.as_ref().clone();
+                self.emit(MirInstr::Load {
+                    dst: loaded,
+                    ty: loaded_ty.clone(),
+                    ptr: array,
+                });
+                array = loaded;
+                array_ty = loaded_ty;
+            }
+        }
+        let elem_ty = array_element_ty(&array_ty).ok_or_else(|| {
+            Diagnostic::error("E4008", "`for` requires an array iterable", item.iter.span)
+        })?;
+        let len = self.temp();
+        self.emit(MirInstr::ArrayLen {
+            dst: len,
+            ty: MirTy::I64,
+            array,
+        });
+
+        self.scopes.push(HashMap::new());
+        let index_slot = self.alloc_slot(MirTy::I64, format!("{}_index", item.var.name));
+        let var_slot = self.alloc_slot(elem_ty.clone(), item.var.name.clone());
+        self.scopes.last_mut().expect("scope").insert(
+            item.var.name.clone(),
+            VarInfo {
+                slot: var_slot,
+                ty: elem_ty.clone(),
+            },
+        );
+        let zero = self.temp();
+        self.emit(MirInstr::Const {
+            dst: zero,
+            ty: MirTy::I64,
+            value: Const::Int(0),
+        });
+        let index_addr = self.emit_stack_addr(index_slot, MirTy::I64, item.span);
+        self.emit(MirInstr::Store {
+            ty: MirTy::I64,
+            ptr: index_addr,
+            value: zero,
+        });
+
+        let cond_block = self.new_block();
+        let body_block = self.new_block();
+        let increment_block = self.new_block();
+        let exit_block = self.new_block();
+        self.terminate(Terminator::Goto(cond_block));
+
+        self.switch_to(cond_block);
+        let index_addr = self.emit_stack_addr(index_slot, MirTy::I64, item.span);
+        let current = self.temp();
+        self.emit(MirInstr::Load {
+            dst: current,
+            ty: MirTy::I64,
+            ptr: index_addr,
+        });
+        let cond = self.temp();
+        self.emit(MirInstr::Compare {
+            dst: cond,
+            ty: MirTy::I64,
+            pred: CmpPred::Lt,
+            lhs: current,
+            rhs: len,
+        });
+        self.terminate(Terminator::CondBr {
+            cond,
+            then_block: body_block,
+            else_block: exit_block,
+        });
+
+        self.switch_to(body_block);
+        let index_addr = self.emit_stack_addr(index_slot, MirTy::I64, item.span);
+        let current = self.temp();
+        self.emit(MirInstr::Load {
+            dst: current,
+            ty: MirTy::I64,
+            ptr: index_addr,
+        });
+        let value = self.temp();
+        self.emit(MirInstr::ArrayGet {
+            dst: value,
+            ty: elem_ty.clone(),
+            array,
+            index: current,
+        });
+        let var_addr = self.emit_stack_addr(var_slot, elem_ty.clone(), item.span);
+        self.emit(MirInstr::Store {
+            ty: elem_ty.clone(),
+            ptr: var_addr,
+            value,
+        });
+        self.loops.push(LoopContext {
+            break_block: exit_block,
+            continue_block: increment_block,
+        });
+        self.lower_block(&item.body, true)?;
+        self.loops.pop();
+        if !self.is_terminated() {
+            self.terminate(Terminator::Goto(increment_block));
+        }
+
+        self.switch_to(increment_block);
+        let index_addr = self.emit_stack_addr(index_slot, MirTy::I64, item.span);
+        let current = self.temp();
+        self.emit(MirInstr::Load {
+            dst: current,
+            ty: MirTy::I64,
+            ptr: index_addr,
+        });
+        let one = self.temp();
+        self.emit(MirInstr::Const {
+            dst: one,
+            ty: MirTy::I64,
+            value: Const::Int(1),
+        });
+        let next = self.temp();
+        self.emit(MirInstr::Binary {
+            dst: next,
+            ty: MirTy::I64,
+            op: BinOp::Add,
+            lhs: current,
+            rhs: one,
+            checked: true,
+        });
+        let index_addr = self.emit_stack_addr(index_slot, MirTy::I64, item.span);
+        self.emit(MirInstr::Store {
+            ty: MirTy::I64,
+            ptr: index_addr,
+            value: next,
+        });
+        self.terminate(Terminator::Goto(cond_block));
+
+        self.scopes.pop();
+        self.switch_to(exit_block);
+        Ok(())
+    }
+
+    fn lower_match(&mut self, item: &MatchStmt) -> Result<(), Diagnostic> {
+        let scrutinee = self.lower_expr(&item.scrutinee, None)?;
+        let scrutinee_ty = self
+            .expr_ty(&item.scrutinee, None)
+            .ok_or_else(|| Diagnostic::error("E4008", "unknown match value type", item.span))?;
+        let scrutinee_ast_ty = self.table.get(&item.scrutinee);
+        let join = self.new_block();
+        let mut has_default = false;
+
+        let arm_count = item.arms.len();
+        for (index, arm) in item.arms.iter().enumerate() {
+            let is_last = index + 1 == arm_count;
+            let body_block = self.new_block();
+            let next_block = if is_last {
+                None
+            } else {
+                Some(self.new_block())
+            };
+            let mut payload_bindings: Vec<(String, MirTy, u32)> = Vec::new();
+
+            match &arm.pattern {
+                None
+                | Some(Pattern {
+                    kind: PatternKind::Wildcard,
+                    ..
+                }) => {
+                    has_default = true;
+                    self.terminate(Terminator::Goto(body_block));
+                }
+                Some(pattern) => match &pattern.kind {
+                    PatternKind::Wildcard => {
+                        has_default = true;
+                        self.terminate(Terminator::Goto(body_block));
+                    }
+                    PatternKind::Literal(literal) => {
+                        let literal_value = self.lower_expr(literal, Some(&scrutinee_ty))?;
+                        let cond = self.temp();
+                        self.emit(MirInstr::Compare {
+                            dst: cond,
+                            ty: scrutinee_ty.clone(),
+                            pred: CmpPred::Eq,
+                            lhs: scrutinee,
+                            rhs: literal_value,
+                        });
+                        let fallthrough = next_block.unwrap_or_else(|| self.new_block());
+                        self.terminate(Terminator::CondBr {
+                            cond,
+                            then_block: body_block,
+                            else_block: fallthrough,
+                        });
+                    }
+                    PatternKind::None => {
+                        let tag = self.temp();
+                        self.emit(MirInstr::EnumTag {
+                            dst: tag,
+                            ty: MirTy::I64,
+                            value: scrutinee,
+                        });
+                        let one = self.temp();
+                        self.emit(MirInstr::Const {
+                            dst: one,
+                            ty: MirTy::I64,
+                            value: Const::Int(1),
+                        });
+                        let cond = self.temp();
+                        self.emit(MirInstr::Compare {
+                            dst: cond,
+                            ty: MirTy::I64,
+                            pred: CmpPred::Eq,
+                            lhs: tag,
+                            rhs: one,
+                        });
+                        let fallthrough = next_block.unwrap_or_else(|| self.new_block());
+                        self.terminate(Terminator::CondBr {
+                            cond,
+                            then_block: body_block,
+                            else_block: fallthrough,
+                        });
+                    }
+                    PatternKind::Variant { name, args } => {
+                        let enum_name = match &scrutinee_ty {
+                            MirTy::Ptr(inner) => match inner.as_ref() {
+                                MirTy::Enum(name) => name.clone(),
+                                _ => {
+                                    return Err(Diagnostic::error(
+                                        "E4008",
+                                        "match on a non-enum value",
+                                        pattern.span,
+                                    ))
+                                }
+                            },
+                            _ => {
+                                return Err(Diagnostic::error(
+                                    "E4008",
+                                    "match on a non-enum value",
+                                    pattern.span,
+                                ))
+                            }
+                        };
+                        let tag_value =
+                            self.decls.enum_tag(&enum_name, &name.name).ok_or_else(|| {
+                                Diagnostic::error(
+                                    "E4008",
+                                    format!("unknown variant `{}` for `{enum_name}`", name.name),
+                                    pattern.span,
+                                )
+                            })?;
+                        if let Some(arg_patterns) = args {
+                            let payload_types = self
+                                .variant_payload_types(
+                                    &enum_name,
+                                    &name.name,
+                                    scrutinee_ast_ty.as_ref(),
+                                )
+                                .ok_or_else(|| {
+                                    Diagnostic::error(
+                                        "E4008",
+                                        format!(
+                                            "cannot determine payload types for `{enum_name}::{}` in MIR lowering",
+                                            name.name
+                                        ),
+                                        pattern.span,
+                                    )
+                                })?;
+                            if payload_types.len() != arg_patterns.len() {
+                                return Err(Diagnostic::error(
+                                    "E4008",
+                                    format!(
+                                        "variant `{}` binds {} payload(s), expected {}",
+                                        name.name,
+                                        arg_patterns.len(),
+                                        payload_types.len()
+                                    ),
+                                    pattern.span,
+                                ));
+                            }
+                            for (payload_index, arg) in arg_patterns.iter().enumerate() {
+                                match &arg.kind {
+                                    PatternKind::Variant {
+                                        name: binding,
+                                        args: None,
+                                    } => payload_bindings.push((
+                                        binding.name.clone(),
+                                        payload_types[payload_index].clone(),
+                                        payload_index as u32,
+                                    )),
+                                    PatternKind::Wildcard => {}
+                                    _ => {
+                                        return Err(Diagnostic::error(
+                                            "E4008",
+                                            "nested match payload patterns are not yet supported by MIR lowering (M18 initial cut)",
+                                            arg.span,
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                        let tag = self.temp();
+                        self.emit(MirInstr::EnumTag {
+                            dst: tag,
+                            ty: MirTy::I64,
+                            value: scrutinee,
+                        });
+                        let expected = self.temp();
+                        self.emit(MirInstr::Const {
+                            dst: expected,
+                            ty: MirTy::I64,
+                            value: Const::Int(tag_value as i64),
+                        });
+                        let cond = self.temp();
+                        self.emit(MirInstr::Compare {
+                            dst: cond,
+                            ty: MirTy::I64,
+                            pred: CmpPred::Eq,
+                            lhs: tag,
+                            rhs: expected,
+                        });
+                        let fallthrough = next_block.unwrap_or_else(|| self.new_block());
+                        self.terminate(Terminator::CondBr {
+                            cond,
+                            then_block: body_block,
+                            else_block: fallthrough,
+                        });
+                    }
+                    PatternKind::Error => {
+                        return Err(Diagnostic::error(
+                            "E4008",
+                            "invalid match pattern",
+                            pattern.span,
+                        ));
+                    }
+                },
+            }
+
+            self.switch_to(body_block);
+            self.scopes.push(HashMap::new());
+            for (binding, ty, payload_index) in payload_bindings {
+                let value = self.temp();
+                self.emit(MirInstr::EnumPayload {
+                    dst: value,
+                    ty: ty.clone(),
+                    value: scrutinee,
+                    index: payload_index,
+                });
+                let slot = self.alloc_slot(ty.clone(), binding.clone());
+                let address = self.emit_stack_addr(slot, ty.clone(), arm.span);
+                self.emit(MirInstr::Store {
+                    ty: ty.clone(),
+                    ptr: address,
+                    value,
+                });
+                self.scopes
+                    .last_mut()
+                    .expect("scope")
+                    .insert(binding, VarInfo { slot, ty });
+            }
+            self.lower_block(&arm.body, true)?;
+            self.scopes.pop();
+            if !self.is_terminated() {
+                self.terminate(Terminator::Goto(join));
+            }
+
+            match next_block {
+                Some(next) => self.switch_to(next),
+                None => break,
+            }
+        }
+
+        if !has_default {
+            // Exhaustiveness is the checker's job; the final fallthrough is
+            // unreachable.
+            if !self.is_terminated() {
+                self.terminate(Terminator::Unreachable);
+            }
+        }
+        self.switch_to(join);
+        Ok(())
+    }
+
+    // -- expressions -------------------------------------------------------
+
+    fn lower_expr(&mut self, expr: &Expr, hint: Option<&MirTy>) -> Result<VReg, Diagnostic> {
+        match &expr.kind {
+            ExprKind::Int(raw) => self.lower_int(raw, expr.span, hint),
+            ExprKind::Float(raw) => self.lower_float(raw, expr.span, hint),
+            ExprKind::Str(text) => {
+                let dst = self.temp();
+                self.emit(MirInstr::Const {
+                    dst,
+                    ty: MirTy::String,
+                    value: Const::Str(text.clone()),
+                });
+                Ok(dst)
+            }
+            ExprKind::Char(value) => {
+                let dst = self.temp();
+                self.emit(MirInstr::Const {
+                    dst,
+                    ty: MirTy::Char,
+                    value: Const::Char(*value),
+                });
+                Ok(dst)
+            }
+            ExprKind::Bool(value) => {
+                let dst = self.temp();
+                self.emit(MirInstr::Const {
+                    dst,
+                    ty: MirTy::Bool,
+                    value: Const::Bool(*value),
+                });
+                Ok(dst)
+            }
+            ExprKind::Unit => {
+                let dst = self.temp();
+                self.emit(MirInstr::Const {
+                    dst,
+                    ty: MirTy::Unit,
+                    value: Const::Unit,
+                });
+                Ok(dst)
+            }
+            ExprKind::None => {
+                let ty = self
+                    .expr_ty(expr, hint)
+                    .ok_or_else(|| Diagnostic::error("E4008", "unknown `None` type", expr.span))?;
+                let dst = self.temp();
+                self.emit(MirInstr::EnumNew {
+                    dst,
+                    ty,
+                    tag: 1,
+                    payload: Vec::new(),
+                });
+                Ok(dst)
+            }
+            ExprKind::SelfExpr => self.load_var("self", expr.span),
+            ExprKind::Path(path) => {
+                let Some(last) = path.last() else {
+                    return Err(Diagnostic::error("E3001", "empty path", expr.span));
+                };
+                if self.lookup_var(&last.name).is_some() {
+                    return self.load_var(&last.name, expr.span);
+                }
+                if path.segments.len() >= 2 {
+                    let enum_name = path.segments[path.segments.len() - 2].name.clone();
+                    if let Some(tag) = self.decls.enum_tag(&enum_name, &last.name) {
+                        let ty = self.expr_ty(expr, hint).ok_or_else(|| {
+                            Diagnostic::error(
+                                "E4008",
+                                "unknown enum variant type in MIR lowering",
+                                expr.span,
+                            )
+                        })?;
+                        let dst = self.temp();
+                        self.emit(MirInstr::EnumNew {
+                            dst,
+                            ty,
+                            tag,
+                            payload: Vec::new(),
+                        });
+                        return Ok(dst);
+                    }
+                }
+                Err(Diagnostic::error(
+                    "E4008",
+                    format!(
+                        "function or constant value `{}` is not supported as a first-class MIR value yet",
+                        last.name
+                    ),
+                    expr.span,
+                ))
+            }
+            ExprKind::Call { callee, args } => self.lower_call(expr, callee, args),
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => self.lower_method_call(expr, receiver, &method.name, args),
+            ExprKind::Field { receiver, field } => self.lower_field(expr, receiver, &field.name),
+            ExprKind::Index { target, index } => self.lower_index(expr, target, index),
+            ExprKind::Unary { op, operand } => self.lower_unary(expr, *op, operand),
+            ExprKind::Binary { left, op, right } => self.lower_binary(expr, left, *op, right),
+            ExprKind::Cast {
+                expr: inner,
+                ty,
+                unchecked,
+            } => self.lower_cast(expr, inner, ty, *unchecked),
+            ExprKind::Try(inner) => {
+                let _ = inner;
+                Err(Diagnostic::error(
+                    "E4008",
+                    "`?` propagation is not yet supported by MIR lowering (M18 initial cut)",
+                    expr.span,
+                ))
+            }
+            ExprKind::Array(elements) => self.lower_array(expr, elements),
+            ExprKind::ArrayRepeat { elem, len } => self.lower_array_repeat(expr, elem, len),
+            ExprKind::StructLiteral { ty, fields } => self.lower_struct_literal(expr, ty, fields),
+            ExprKind::Lambda { .. } => Err(Diagnostic::error(
+                "E4008",
+                "closures are not yet supported by MIR lowering (M18 initial cut)",
+                expr.span,
+            )),
+            ExprKind::Paren(inner) => self.lower_expr(inner, hint),
+            ExprKind::UnsafeBlock(block) => {
+                self.lower_block(block, true)?;
+                let dst = self.temp();
+                self.emit(MirInstr::Const {
+                    dst,
+                    ty: MirTy::Unit,
+                    value: Const::Unit,
+                });
+                Ok(dst)
+            }
+            ExprKind::Error => Err(Diagnostic::error(
+                "E4008",
+                "erroneous expression",
+                expr.span,
+            )),
+        }
+    }
+
+    fn lower_int(
+        &mut self,
+        raw: &str,
+        span: Span,
+        hint: Option<&MirTy>,
+    ) -> Result<VReg, Diagnostic> {
+        let (value, suffix) = parse_int_literal(raw).ok_or_else(|| {
+            Diagnostic::error("E1004", format!("invalid integer literal `{raw}`"), span)
+        })?;
+        let ty = match suffix {
+            Some(int) => int_ty(int),
+            None => match hint {
+                Some(ty) if ty.is_integer() => ty.clone(),
+                _ => MirTy::I64,
+            },
+        };
+        let dst = self.temp();
+        let value = match (&ty, value) {
+            (MirTy::U8 | MirTy::U16 | MirTy::U32 | MirTy::U64, value) => Const::UInt(value as u64),
+            (_, value) => Const::Int(value as i64),
+        };
+        self.emit(MirInstr::Const { dst, ty, value });
+        Ok(dst)
+    }
+
+    fn lower_float(
+        &mut self,
+        raw: &str,
+        span: Span,
+        hint: Option<&MirTy>,
+    ) -> Result<VReg, Diagnostic> {
+        let (value, suffix) = parse_float_literal(raw).ok_or_else(|| {
+            Diagnostic::error("E1004", format!("invalid float literal `{raw}`"), span)
+        })?;
+        let ty = match suffix {
+            Some(FloatTy::F32) => MirTy::F32,
+            Some(FloatTy::F64) => MirTy::F64,
+            None => match hint {
+                Some(ty) if ty.is_float() => ty.clone(),
+                _ => MirTy::F64,
+            },
+        };
+        let dst = self.temp();
+        let value = match ty {
+            MirTy::F32 => Const::Float32((value as f32).to_bits()),
+            _ => Const::Float64(value.to_bits()),
+        };
+        self.emit(MirInstr::Const { dst, ty, value });
+        Ok(dst)
+    }
+
+    fn lower_call(
+        &mut self,
+        expr: &Expr,
+        callee: &Expr,
+        args: &[Expr],
+    ) -> Result<VReg, Diagnostic> {
+        let ret = self
+            .expr_ty(expr, None)
+            .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
+        let mut lowered_args = Vec::with_capacity(args.len());
+        for arg in args {
+            lowered_args.push(self.lower_expr(arg, None)?);
+        }
+
+        match &callee.kind {
+            ExprKind::Path(path) => {
+                // `Type::Variant(args)` is an enum constructor, not a call.
+                if path.segments.len() >= 2 {
+                    let variant = path.segments.last().map(|segment| segment.name.clone());
+                    let enum_name = path.segments[path.segments.len() - 2].name.clone();
+                    if let Some(variant) = variant {
+                        if let Some(tag) = self.decls.enum_tag(&enum_name, &variant) {
+                            let dst = self.temp();
+                            self.emit(MirInstr::EnumNew {
+                                dst,
+                                ty: ret.clone(),
+                                tag,
+                                payload: lowered_args,
+                            });
+                            return Ok(dst);
+                        }
+                    }
+                }
+                let symbol = call_symbol(path, self.decls);
+                let dst = if matches!(ret, MirTy::Unit) {
+                    None
+                } else {
+                    Some(self.temp())
+                };
+                self.emit(MirInstr::Call {
+                    dst,
+                    symbol,
+                    args: lowered_args,
+                    ret: ret.clone(),
+                });
+                Ok(match dst {
+                    Some(dst) => dst,
+                    None => {
+                        let dst = self.temp();
+                        self.emit(MirInstr::Const {
+                            dst,
+                            ty: MirTy::Unit,
+                            value: Const::Unit,
+                        });
+                        dst
+                    }
+                })
+            }
+            _ => {
+                let callee_reg = self.lower_expr(callee, None)?;
+                let params = args
+                    .iter()
+                    .map(|arg| self.expr_ty(arg, None).unwrap_or(MirTy::I64))
+                    .collect::<Vec<_>>();
+                let dst = if matches!(ret, MirTy::Unit) {
+                    None
+                } else {
+                    Some(self.temp())
+                };
+                self.emit(MirInstr::CallIndirect {
+                    dst,
+                    callee: callee_reg,
+                    args: lowered_args,
+                    params,
+                    ret: ret.clone(),
+                });
+                Ok(dst.unwrap_or_else(|| {
+                    let dst = self.temp();
+                    self.emit(MirInstr::Const {
+                        dst,
+                        ty: MirTy::Unit,
+                        value: Const::Unit,
+                    });
+                    dst
+                }))
+            }
+        }
+    }
+
+    fn lower_method_call(
+        &mut self,
+        expr: &Expr,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<VReg, Diagnostic> {
+        let receiver_reg = self.lower_expr(receiver, None)?;
+        let receiver_ty = self
+            .expr_ty(receiver, None)
+            .ok_or_else(|| Diagnostic::error("E4008", "unknown receiver type", expr.span))?;
+        let ret = self
+            .expr_ty(expr, None)
+            .ok_or_else(|| Diagnostic::error("E4008", "unknown method result type", expr.span))?;
+        let mut lowered_args = vec![receiver_reg];
+        for arg in args {
+            lowered_args.push(self.lower_expr(arg, None)?);
+        }
+        let symbol = format!(
+            "tess_m_{}_{}",
+            sanitize(&render_mir_ty_name(&receiver_ty)),
+            method
+        );
+        let dst = if matches!(ret, MirTy::Unit) {
+            None
+        } else {
+            Some(self.temp())
+        };
+        self.emit(MirInstr::Call {
+            dst,
+            symbol,
+            args: lowered_args,
+            ret: ret.clone(),
+        });
+        Ok(dst.unwrap_or_else(|| {
+            let dst = self.temp();
+            self.emit(MirInstr::Const {
+                dst,
+                ty: MirTy::Unit,
+                value: Const::Unit,
+            });
+            dst
+        }))
+    }
+
+    fn lower_field(
+        &mut self,
+        expr: &Expr,
+        receiver: &Expr,
+        field_name: &str,
+    ) -> Result<VReg, Diagnostic> {
+        let base = self.lower_expr(receiver, None)?;
+        let base_ty = self
+            .expr_ty(receiver, None)
+            .ok_or_else(|| Diagnostic::error("E4008", "unknown field receiver type", expr.span))?;
+        let MirTy::Ptr(inner) = &base_ty else {
+            return Err(Diagnostic::error(
+                "E4008",
+                "field access requires a struct receiver",
+                expr.span,
+            ));
+        };
+        let MirTy::Struct(type_name) = inner.as_ref() else {
+            return Err(Diagnostic::error(
+                "E4008",
+                "field access requires a struct receiver",
+                expr.span,
+            ));
+        };
+        let offset = self
+            .decls
+            .field_offset(type_name, field_name)
+            .ok_or_else(|| {
+                Diagnostic::error(
+                    "E4008",
+                    format!("unknown field `{field_name}` on `{type_name}`"),
+                    expr.span,
+                )
+            })?;
+        let field_ty = self
+            .decls
+            .field_type(type_name, field_name)
+            .map(|ty| self.resolve_type_expr(ty))
+            .transpose()
+            .map_err(|message| Diagnostic::error("E4008", message, expr.span))?
+            .unwrap_or_else(|| self.expr_ty(expr, None).unwrap_or(MirTy::I64));
+        let dst = self.temp();
+        self.emit(MirInstr::FieldGet {
+            dst,
+            ty: field_ty,
+            base,
+            offset,
+        });
+        Ok(dst)
+    }
+
+    fn lower_index(
+        &mut self,
+        expr: &Expr,
+        target: &Expr,
+        index: &Expr,
+    ) -> Result<VReg, Diagnostic> {
+        let array = self.lower_expr(target, None)?;
+        let index = self.lower_expr(index, Some(&MirTy::I64))?;
+        let array_ty = self
+            .expr_ty(target, None)
+            .ok_or_else(|| Diagnostic::error("E4008", "unknown indexed value type", expr.span))?;
+        let elem = array_element_ty(&array_ty)
+            .ok_or_else(|| Diagnostic::error("E4008", "indexing requires an array", expr.span))?;
+        let dst = self.temp();
+        self.emit(MirInstr::ArrayGet {
+            dst,
+            ty: elem,
+            array,
+            index,
+        });
+        Ok(dst)
+    }
+
+    fn lower_unary(
+        &mut self,
+        expr: &Expr,
+        op: UnaryOp,
+        operand: &Expr,
+    ) -> Result<VReg, Diagnostic> {
+        match op {
+            UnaryOp::Pos => self.lower_expr(operand, None),
+            UnaryOp::Ref { .. } => match &operand.kind {
+                ExprKind::Path(_) | ExprKind::Field { .. } => {
+                    let (address, _) = self.lower_place(operand)?;
+                    Ok(address)
+                }
+                _ => Err(Diagnostic::error(
+                    "E4008",
+                    "MIR lowering only supports `&` on variables and fields",
+                    expr.span,
+                )),
+            },
+            UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot => {
+                let ty = self.expr_ty(expr, None).ok_or_else(|| {
+                    Diagnostic::error("E4008", "unknown unary result type", expr.span)
+                })?;
+                match op {
+                    UnaryOp::Neg if !ty.is_numeric() => {
+                        return Err(Diagnostic::error(
+                            "E4008",
+                            format!("unary `-` requires a numeric operand, found `{ty}`"),
+                            expr.span,
+                        ))
+                    }
+                    UnaryOp::BitNot if !ty.is_integer() => {
+                        return Err(Diagnostic::error(
+                            "E4008",
+                            format!("unary `~` requires an integer operand, found `{ty}`"),
+                            expr.span,
+                        ))
+                    }
+                    UnaryOp::Not if ty != MirTy::Bool => {
+                        return Err(Diagnostic::error(
+                            "E4008",
+                            format!("unary `!` requires `Bool`, found `{ty}`"),
+                            expr.span,
+                        ))
+                    }
+                    _ => {}
+                }
+                let value = self.lower_expr(operand, Some(&ty))?;
+                let op = match op {
+                    UnaryOp::Neg => UnOp::Neg,
+                    UnaryOp::Not => UnOp::Not,
+                    UnaryOp::BitNot => UnOp::BitNot,
+                    UnaryOp::Pos => unreachable!(),
+                    UnaryOp::Ref { .. } => unreachable!(),
+                };
+                let dst = self.temp();
+                self.emit(MirInstr::Unary { dst, ty, op, value });
+                Ok(dst)
+            }
+        }
+    }
+
+    fn lower_binary(
+        &mut self,
+        expr: &Expr,
+        left: &Expr,
+        op: BinaryOp,
+        right: &Expr,
+    ) -> Result<VReg, Diagnostic> {
+        let operand_ty = self
+            .expr_ty(left, None)
+            .or_else(|| self.expr_ty(right, None))
+            .ok_or_else(|| Diagnostic::error("E4008", "unknown binary operand type", expr.span))?;
+
+        // String concatenation and comparison are runtime operations, not
+        // machine arithmetic.
+        if operand_ty == MirTy::String {
+            let lhs = self.lower_expr(left, Some(&operand_ty))?;
+            let rhs = self.lower_expr(right, Some(&operand_ty))?;
+            return match op {
+                BinaryOp::Add => {
+                    let dst = self.temp();
+                    self.emit(MirInstr::Call {
+                        dst: Some(dst),
+                        symbol: "tess_str_concat".to_string(),
+                        args: vec![lhs, rhs],
+                        ret: MirTy::String,
+                    });
+                    Ok(dst)
+                }
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge => {
+                    let predicate = match op {
+                        BinaryOp::Eq => CmpPred::Eq,
+                        BinaryOp::Ne => CmpPred::Ne,
+                        BinaryOp::Lt => CmpPred::Lt,
+                        BinaryOp::Le => CmpPred::Le,
+                        BinaryOp::Gt => CmpPred::Gt,
+                        BinaryOp::Ge => CmpPred::Ge,
+                        _ => unreachable!(),
+                    };
+                    let ordering = self.temp();
+                    self.emit(MirInstr::Call {
+                        dst: Some(ordering),
+                        symbol: "tess_str_cmp".to_string(),
+                        args: vec![lhs, rhs],
+                        ret: MirTy::I64,
+                    });
+                    let zero = self.temp();
+                    self.emit(MirInstr::Const {
+                        dst: zero,
+                        ty: MirTy::I64,
+                        value: Const::Int(0),
+                    });
+                    let dst = self.temp();
+                    self.emit(MirInstr::Compare {
+                        dst,
+                        ty: MirTy::I64,
+                        pred: predicate,
+                        lhs: ordering,
+                        rhs: zero,
+                    });
+                    Ok(dst)
+                }
+                _ => Err(Diagnostic::error(
+                    "E4008",
+                    format!("unsupported String operator `{op:?}` in MIR lowering"),
+                    expr.span,
+                )),
+            };
+        }
+
+        if !operand_ty.is_numeric() && !matches!(operand_ty, MirTy::Bool | MirTy::Char) {
+            return Err(Diagnostic::error(
+                "E4008",
+                format!("unsupported binary operand type `{operand_ty}` in MIR lowering"),
+                expr.span,
+            ));
+        }
+        if matches!(
+            op,
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr
+        ) && !operand_ty.is_integer()
+        {
+            return Err(Diagnostic::error(
+                "E4008",
+                "bitwise operators require integer operands in MIR lowering",
+                expr.span,
+            ));
+        }
+
+        let lhs = self.lower_expr(left, Some(&operand_ty))?;
+        let rhs = self.lower_expr(right, Some(&operand_ty))?;
+        match op {
+            BinaryOp::And | BinaryOp::Or => {
+                // Short-circuit lowering: the result lives in a stack slot so
+                // that both predecessors can define it without violating SSA.
+                let slot = self.alloc_slot(MirTy::Bool, "short_circuit".to_string());
+                let addr = self.emit_stack_addr(slot, MirTy::Bool, expr.span);
+                self.emit(MirInstr::Store {
+                    ty: MirTy::Bool,
+                    ptr: addr,
+                    value: lhs,
+                });
+                let join = self.new_block();
+                let rhs_block = self.new_block();
+                if op == BinaryOp::And {
+                    self.terminate(Terminator::CondBr {
+                        cond: lhs,
+                        then_block: rhs_block,
+                        else_block: join,
+                    });
+                } else {
+                    self.terminate(Terminator::CondBr {
+                        cond: lhs,
+                        then_block: join,
+                        else_block: rhs_block,
+                    });
+                }
+                self.switch_to(rhs_block);
+                let value = self.lower_expr(right, Some(&MirTy::Bool))?;
+                let addr = self.emit_stack_addr(slot, MirTy::Bool, expr.span);
+                self.emit(MirInstr::Store {
+                    ty: MirTy::Bool,
+                    ptr: addr,
+                    value,
+                });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+                let addr = self.emit_stack_addr(slot, MirTy::Bool, expr.span);
+                let dst = self.temp();
+                self.emit(MirInstr::Load {
+                    dst,
+                    ty: MirTy::Bool,
+                    ptr: addr,
+                });
+                Ok(dst)
+            }
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => {
+                let pred = match op {
+                    BinaryOp::Eq => CmpPred::Eq,
+                    BinaryOp::Ne => CmpPred::Ne,
+                    BinaryOp::Lt => CmpPred::Lt,
+                    BinaryOp::Le => CmpPred::Le,
+                    BinaryOp::Gt => CmpPred::Gt,
+                    BinaryOp::Ge => CmpPred::Ge,
+                    _ => unreachable!(),
+                };
+                let dst = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst,
+                    ty: operand_ty,
+                    pred,
+                    lhs,
+                    rhs,
+                });
+                Ok(dst)
+            }
+            _ => {
+                let bin = match op {
+                    BinaryOp::Add => BinOp::Add,
+                    BinaryOp::Sub => BinOp::Sub,
+                    BinaryOp::Mul => BinOp::Mul,
+                    BinaryOp::Div => BinOp::Div,
+                    BinaryOp::Rem => BinOp::Rem,
+                    BinaryOp::BitAnd => BinOp::And,
+                    BinaryOp::BitOr => BinOp::Or,
+                    BinaryOp::BitXor => BinOp::Xor,
+                    BinaryOp::Shl => BinOp::Shl,
+                    BinaryOp::Shr => BinOp::Shr,
+                    _ => unreachable!(),
+                };
+                let dst = self.temp();
+                self.emit(MirInstr::Binary {
+                    dst,
+                    ty: operand_ty.clone(),
+                    op: bin,
+                    lhs,
+                    rhs,
+                    checked: operand_ty.is_integer() && bin.is_checked(),
+                });
+                Ok(dst)
+            }
+        }
+    }
+
+    fn lower_cast(
+        &mut self,
+        expr: &Expr,
+        inner: &Expr,
+        ty: &TypeExpr,
+        unchecked: bool,
+    ) -> Result<VReg, Diagnostic> {
+        let to = self
+            .resolve_type_expr(ty)
+            .map_err(|message| Diagnostic::error("E4008", message, ty.span))?;
+        let from = self
+            .expr_ty(inner, None)
+            .ok_or_else(|| Diagnostic::error("E4008", "unknown cast source type", expr.span))?;
+        let value = self.lower_expr(inner, Some(&from))?;
+        let kind = cast_kind(&from, &to).ok_or_else(|| {
+            Diagnostic::error(
+                "E4008",
+                format!("unsupported MIR cast from {from} to {to}"),
+                expr.span,
+            )
+        })?;
+        if !unchecked && from.is_integer() && to.is_integer() && int_width(&to) < int_width(&from) {
+            // Narrowing casts are still emitted; the runtime range check is a
+            // later-stage concern. We record the truncation explicitly.
+        }
+        let dst = self.temp();
+        self.emit(MirInstr::Cast {
+            dst,
+            from,
+            to,
+            kind,
+            value,
+        });
+        Ok(dst)
+    }
+
+    fn lower_array(&mut self, expr: &Expr, elements: &[Expr]) -> Result<VReg, Diagnostic> {
+        let ty = self
+            .expr_ty(expr, None)
+            .ok_or_else(|| Diagnostic::error("E4008", "unknown array type", expr.span))?;
+        let elem_ty = array_element_ty(&ty)
+            .ok_or_else(|| Diagnostic::error("E4008", "invalid array type", expr.span))?;
+        let mut lowered = Vec::with_capacity(elements.len());
+        for element in elements {
+            lowered.push(self.lower_expr(element, Some(&elem_ty))?);
+        }
+        let dst = self.temp();
+        self.emit(MirInstr::ArrayNew {
+            dst,
+            ty,
+            elems: lowered,
+        });
+        Ok(dst)
+    }
+
+    fn lower_array_repeat(
+        &mut self,
+        expr: &Expr,
+        elem: &Expr,
+        len: &Expr,
+    ) -> Result<VReg, Diagnostic> {
+        let ty = self
+            .expr_ty(expr, None)
+            .ok_or_else(|| Diagnostic::error("E4008", "unknown array type", expr.span))?;
+        let elem_ty = array_element_ty(&ty)
+            .ok_or_else(|| Diagnostic::error("E4008", "invalid array type", expr.span))?;
+        let value = self.lower_expr(elem, Some(&elem_ty))?;
+        let ExprKind::Int(raw) = &len.kind else {
+            return Err(Diagnostic::error(
+                "E4008",
+                "MIR lowering only supports literal repeat counts (M18 initial cut)",
+                len.span,
+            ));
+        };
+        let Some((count, _)) = parse_int_literal(raw) else {
+            return Err(Diagnostic::error("E1004", "invalid repeat count", len.span));
+        };
+        if count < 0 || count > 4096 {
+            return Err(Diagnostic::error(
+                "E4008",
+                "repeat count out of range for MIR lowering",
+                len.span,
+            ));
+        }
+        let dst = self.temp();
+        self.emit(MirInstr::ArrayNew {
+            dst,
+            ty,
+            elems: vec![value; count as usize],
+        });
+        Ok(dst)
+    }
+
+    fn lower_struct_literal(
+        &mut self,
+        expr: &Expr,
+        path: &Path,
+        fields: &[FieldInit],
+    ) -> Result<VReg, Diagnostic> {
+        let Some(name) = path.segments.last().map(|ident| ident.name.as_str()) else {
+            return Err(Diagnostic::error(
+                "E4008",
+                "empty struct type path",
+                expr.span,
+            ));
+        };
+        let ty = self
+            .expr_ty(expr, None)
+            .ok_or_else(|| Diagnostic::error("E4008", "unknown struct literal type", expr.span))?;
+        let Some(definition) = self.decls.structs.get(name) else {
+            return Err(Diagnostic::error(
+                "E4008",
+                format!("unknown struct `{name}` in MIR lowering"),
+                expr.span,
+            ));
+        };
+        // Clone the declaration data so the immutable borrow of `self.decls`
+        // ends before lowering the initialisers (which needs `&mut self`).
+        let field_specs = definition
+            .fields
+            .iter()
+            .map(|(field_name, field_ty, default)| {
+                (field_name.clone(), field_ty.clone(), default.clone())
+            })
+            .collect::<Vec<_>>();
+        let mut field_types = Vec::with_capacity(field_specs.len());
+        for (field_name, field_ty, default) in field_specs {
+            let ty = self
+                .resolve_type_expr(&field_ty)
+                .map_err(|message| Diagnostic::error("E4008", message, expr.span))?;
+            field_types.push((field_name, ty, default));
+        }
+        let mut lowered = Vec::with_capacity(field_types.len());
+        for (field_name, field_ty, default) in &field_types {
+            let init = fields.iter().find(|init| &init.name.name == field_name);
+            let value = match init {
+                Some(init) => self.lower_expr(&init.value, Some(field_ty))?,
+                None => match default {
+                    Some(default) => self.lower_expr(default, Some(field_ty))?,
+                    None => {
+                        return Err(Diagnostic::error(
+                            "E2001",
+                            format!("missing field `{field_name}` in struct literal"),
+                            expr.span,
+                        ))
+                    }
+                },
+            };
+            lowered.push(value);
+        }
+        let dst = self.temp();
+        self.emit(MirInstr::StructNew {
+            dst,
+            ty,
+            fields: lowered,
+        });
+        Ok(dst)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn int_ty(int: IntTy) -> MirTy {
+    match int {
+        IntTy::I8 => MirTy::I8,
+        IntTy::I16 => MirTy::I16,
+        IntTy::I32 => MirTy::I32,
+        IntTy::I64 => MirTy::I64,
+        IntTy::U8 => MirTy::U8,
+        IntTy::U16 => MirTy::U16,
+        IntTy::U32 => MirTy::U32,
+        IntTy::U64 => MirTy::U64,
+    }
+}
+
+fn canonical_type_name(name: &str, args: &[MirTy]) -> String {
+    if args.is_empty() {
+        name.to_string()
+    } else {
+        format!(
+            "{name}<{}>",
+            args.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+}
+
+fn array_element_ty(ty: &MirTy) -> Option<MirTy> {
+    match ty {
+        MirTy::Ptr(inner) => match inner.as_ref() {
+            MirTy::Array(elem) => Some(elem.as_ref().clone()),
+            MirTy::ArrayN(elem, _) => Some(elem.as_ref().clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn int_width(ty: &MirTy) -> u32 {
+    match ty {
+        MirTy::I8 | MirTy::U8 => 8,
+        MirTy::I16 | MirTy::U16 => 16,
+        MirTy::I32 | MirTy::U32 => 32,
+        _ => 64,
+    }
+}
+
+fn cast_kind(from: &MirTy, to: &MirTy) -> Option<CastKind> {
+    if from == to {
+        return Some(CastKind::Bitcast);
+    }
+    if from.is_integer() && to.is_integer() {
+        return Some(if int_width(to) < int_width(from) {
+            CastKind::Trunc
+        } else if from.is_signed() {
+            CastKind::SExt
+        } else {
+            CastKind::ZExt
+        });
+    }
+    if from.is_integer() && to.is_float() {
+        return Some(CastKind::IntToFloat);
+    }
+    if from.is_float() && to.is_integer() {
+        return Some(CastKind::FloatToInt);
+    }
+    if from.is_float() && to.is_float() {
+        return Some(CastKind::Bitcast);
+    }
+    None
+}
+
+fn sanitize(name: &str) -> String {
+    name.chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect()
+}
+
+fn render_mir_ty_name(ty: &MirTy) -> String {
+    match ty {
+        MirTy::String => "String".to_string(),
+        MirTy::Ptr(inner) => match inner.as_ref() {
+            MirTy::Struct(name) | MirTy::Enum(name) => name.clone(),
+            other => other.to_string(),
+        },
+        other => other.to_string(),
+    }
+}
+
+fn call_symbol(path: &Path, decls: &DeclInfo) -> String {
+    let segments = path
+        .segments
+        .iter()
+        .map(|segment| segment.name.as_str())
+        .collect::<Vec<_>>();
+    match segments.as_slice() {
+        [name] => {
+            if decls.functions.contains_key(*name) {
+                format!("tess_fn_{name}")
+            } else {
+                // Built-in runtime primitive (print/format/panic/…).
+                (*name).to_string()
+            }
+        }
+        _ => segments.join("::"),
+    }
+}
+
+fn parse_int_literal(raw: &str) -> Option<(i128, Option<IntTy>)> {
+    let raw = raw.replace('_', "");
+    let mut digits = raw.as_str();
+    let mut suffix = None;
+    // Match only the known integer suffixes so that hex digits such as `f` in
+    // `0x1f` are not mistaken for a suffix.
+    for candidate in ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"] {
+        if let Some(prefix) = digits.strip_suffix(candidate) {
+            digits = prefix;
+            suffix = IntTy::from_suffix(candidate);
+            break;
+        }
+    }
+    let (radix, body) = if let Some(rest) = digits.strip_prefix("0x") {
+        (16, rest)
+    } else if let Some(rest) = digits.strip_prefix("0b") {
+        (2, rest)
+    } else if let Some(rest) = digits.strip_prefix("0o") {
+        (8, rest)
+    } else {
+        (10, digits)
+    };
+    let value = i128::from_str_radix(body, radix).ok()?;
+    Some((value, suffix))
+}
+
+fn parse_float_literal(raw: &str) -> Option<(f64, Option<FloatTy>)> {
+    let raw = raw.replace('_', "");
+    let (digits, suffix) = if let Some(value) = raw.strip_suffix("f32") {
+        (value, Some(FloatTy::F32))
+    } else if let Some(value) = raw.strip_suffix("f64") {
+        (value, Some(FloatTy::F64))
+    } else {
+        (raw.as_str(), None)
+    };
+    digits.parse::<f64>().ok().map(|value| (value, suffix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check_source_typed;
+
+    fn lower_source(source: &str) -> MirProgram {
+        let (outcome, table) = check_source_typed(source);
+        assert!(
+            outcome.diagnostics.is_empty(),
+            "diagnostics: {:?}",
+            outcome.diagnostics
+        );
+        lower_program(&outcome.program, &table, "x86_64-unknown-linux-gnu")
+            .expect("lowering succeeds")
+    }
+
+    #[test]
+    fn lowers_arithmetic_function() {
+        let program = lower_source("fn add(a: Int, b: Int) -> Int {\n    return a + b;\n}\n");
+        assert_eq!(program.functions.len(), 1);
+        let function = &program.functions[0];
+        assert_eq!(function.symbol, "tess_fn_add");
+        assert_eq!(function.ret, MirTy::I64);
+        assert_eq!(function.params.len(), 2);
+        assert!(
+            program.verify().is_empty(),
+            "verify: {:?}",
+            program.verify()
+        );
+        let text = program.render();
+        assert!(text.contains(".func tess_fn_add (i64 v0, i64 v1) -> i64 {"));
+        assert!(text.contains("add.checked"));
+    }
+
+    #[test]
+    fn rejects_generic_function() {
+        let (outcome, table) =
+            check_source_typed("fn id<T>(value: T) -> T {\n    return value;\n}\n");
+        assert!(outcome.diagnostics.is_empty());
+        let error = lower_program(&outcome.program, &table, "x86_64-unknown-linux-gnu")
+            .expect_err("generic functions are rejected");
+        assert!(error.iter().any(|diagnostic| diagnostic.code == "E4008"));
+    }
+}

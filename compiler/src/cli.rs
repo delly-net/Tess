@@ -91,6 +91,8 @@ struct Options {
     json: bool,
     syntax_only: bool,
     emit_llvm: bool,
+    emit_mir: bool,
+    no_link: bool,
     llvm_only: bool,
     debug: bool,
     json_errors: bool,
@@ -128,7 +130,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M17)");
+                println!("tessc {VERSION} (M0-M18)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -143,6 +145,8 @@ fn run(args: &[String]) -> Result<u8, String> {
             }
             "--syntax-only" => options.syntax_only = true,
             "--emit-llvm" => options.emit_llvm = true,
+            "--emit-mir" => options.emit_mir = true,
+            "--no-link" => options.no_link = true,
             "--llvm-only" => options.llvm_only = true,
             "--debug" => options.debug = true,
             "--json-errors" => options.json_errors = true,
@@ -746,6 +750,49 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
         .output
         .clone()
         .unwrap_or_else(|| default_output(&source_path));
+
+    // M18: emit the target-independent MIR before the existing LLVM pipeline.
+    // `--emit-mir` is intentionally additive: the program is still built with
+    // the current default backend, so existing behaviour is unchanged.
+    if options.emit_mir {
+        let target = crate::plugin::target_triple();
+        match crate::lower::lower_program(&checked.loaded.graph.lowered, &checked.table, &target) {
+            Ok(module) => {
+                let errors = module.verify();
+                if !errors.is_empty() {
+                    eprintln!(
+                        "tessc: internal MIR verification failed ({} error(s))",
+                        errors.len()
+                    );
+                    for error in errors.iter().take(20) {
+                        eprintln!("tessc:   {error}");
+                    }
+                    return Ok(2);
+                }
+                let mir_path = output.with_extension("mir");
+                fs::write(&mir_path, module.render())
+                    .map_err(|err| format!("cannot write {}: {err}", mir_path.display()))?;
+                println!("emitted {}", mir_path.display());
+            }
+            Err(diagnostics) => {
+                let mapped = diagnostics
+                    .into_iter()
+                    .map(|diagnostic| checked.loaded.graph.map_lowered_diagnostic(diagnostic))
+                    .collect::<Vec<_>>();
+                print_module_diagnostics(&mapped, &checked.loaded.graph, options.json);
+                return Ok(1);
+            }
+        }
+    }
+
+    // `--no-link` stops after the highest requested artifact. In this M18 cut
+    // the only target-independent artifact is the `.mir` file.
+    if options.no_link {
+        if !options.emit_mir && !options.emit_llvm {
+            return Err("`--no-link` requires `--emit-mir` or `--emit-llvm`".to_string());
+        }
+        return Ok(0);
+    }
 
     let plugin_status = prepare_plugins(&mut checked, options, &roots)?;
     if plugin_status != 0 {
@@ -1863,12 +1910,13 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M17)
-         
+        "tessc {VERSION} — Tess compiler (M0-M18)
+
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
-           tessc build [-o <output>] [--link-arg <arg>]... [--emit-llvm] [--debug] [--json-errors]
-                       [--manifest <path>] [--plugin-mode=dynamic|static] <file.tess>
+           tessc build [-o <output>] [--link-arg <arg>]... [--emit-llvm] [--emit-mir]
+                       [--no-link] [--debug] [--json-errors] [--manifest <path>]
+                       [--plugin-mode=dynamic|static] <file.tess>
            tessc run [--debug] [--json-errors] [--manifest <path>]
                      [--plugin-mode=dynamic|static] <file.tess> [-- <program args>...]
            tessc test [--format=tap|json] [--emit-llvm] <file-or-directory>...
@@ -1889,6 +1937,8 @@ fn print_help() {
            -o, --output <path>     Output path for `build` or output directory for `doc`
            --link-arg <arg>        Extra argument for the `clang` link step (repeatable)
            --emit-llvm             Also write the generated LLVM IR (`.ll`)
+           --emit-mir              Also write the target-independent MIR (`.mir`, M18)
+           --no-link               Stop after the highest requested artifact (`--emit-*`)
            --debug                 Emit DWARF line tables and compile at -O0
            --json-errors           Report runtime panics as JSON Lines (§7.3)
            --check                 `fmt`: report files that would change, exit 1

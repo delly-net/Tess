@@ -274,6 +274,7 @@ The manifest exports `tess_clib_add` as `TessStatus tess_clib_add(int64_t a, int
 | **Declarations** | Functions (including recursion), `let`/`var`, `const`, `type` aliases, `struct` + `impl`, `enum`, `trait` (static dispatch), generic functions/types with monomorphization, non-capturing lambdas, and `unsafe` blocks. |
 | **Modules (v0.4)** | Relative-path file imports (`import "util.tess" as util;`), `pub` visibility, a static module graph, module-keyed type identity and symbols, and configurable standard library roots (`--stdlib-dir`, `TESS_STDLIB`, `tess stdlib`). Implemented in both the Rust reference compiler (`tessc`) and the bootstrap compiler (`compiler-tess`), with matching error codes and spans. |
 | **Plugins (v0.3)** | `tess.toml` plugins, compiler-injected `plugin::<alias>` modules, lazy `LoadLibraryW`/`dlopen`, `R1101`–`R1105`, source plugins, and `--plugin-mode=dynamic|static`. Implemented in both `tessc` and `compiler-tess`. |
+| **MIR (v0.5 M18)** | Target-independent MIR with an SSA verifier (definition dominance, block terminators, typed operands, call signatures), deterministic `.mir` text, and `--emit-mir`/`--no-link`. Lowering covers non-generic functions, structs/enums, arrays, `match` (including single-payload bindings), and references; generic functions, closures, and `?` are rejected with `E4008`. LLVM remains the default code generator while M19–M24 are implemented. |
 | **Control flow** | `if`/`else if`/`else`, `while`, `for` over ranges and arrays, `break`, `continue`, `return`, `match` with exhaustiveness checking. |
 | **Error handling** | `Option`, `Result`, `?` propagation, `unwrap`/`is_some`/`is_none`/`is_ok`/`is_err`/`unwrap_err`. |
 | **Collections** | Fixed and dynamic arrays, `len`, `is_empty`, `get`, `push`, `set`, `pop`, `slice`, `contains`, `sort`; COW value semantics. |
@@ -298,6 +299,7 @@ The manifest exports `tess_clib_add` as `TessStatus tess_clib_add(int64_t a, int
 | **v0.2** | Runtime correctness, behavior alignment, and semantics/UX improvements ([plan](design/plan/v0.2升级计划.md)). | ✅ |
 | **v0.3** | Dynamic libraries and type-safe dynamic modules: stable C ABI, `tess.toml` export manifest, generated headers/ABI contracts, and L2 plugins with dynamic/static build modes. M10–M12B are implemented in both `tessc` and `compiler-tess` ([plan](design/plan/v0.3升级计划.md)). | ✅ |
 | **v0.4** | File imports: explicit relative-path module imports, `pub` visibility, static module graph, cross-module type identity, and configurable standard library roots. M13–M17 are implemented in both the Rust reference compiler (`tessc`) and the bootstrap compiler ([plan](design/plan/v0.4升级计划.md)). | ✅ |
+| **v0.5** | Fully self-hosted compiler (AI-friendly): self-built MIR, x86-64 backend, COFF/ELF encoder, `tess-link`, and a Tess runtime, removing LLVM/clang. **M18 (MIR, verifier, `--emit-mir`/`--no-link`) is implemented in `tessc`**; M19–M24 (backend, object files, runtime, linker, bootstrap mirror, LLVM removal) remain planned ([plan](design/plan/v0.5升级计划.md)). | 🚧 |
 
 Status: ✅ shipped · 🚧 in progress · 📋 planned.
 
@@ -368,11 +370,13 @@ Every diagnostic carries a 1-based line/column span. Diagnostics are sorted dete
 - [v0.2 upgrade plan](design/plan/v0.2升级计划.md) — completed runtime correctness, behavior alignment, and UX work.
 - [v0.3 upgrade plan](design/plan/v0.3升级计划.md) — stable C ABI exports, generated headers/ABI contracts, and L2 plugins with dynamic/static build modes (M10–M12B in both `tessc` and `compiler-tess`).
 - [v0.4 upgrade plan](design/plan/v0.4升级计划.md) — explicit relative-path file imports, `pub` visibility, a static multi-file module graph, and configurable standard library roots (implemented in both `tessc` and `compiler-tess`).
+- [v0.5 upgrade plan](design/plan/v0.5升级计划.md) — self-built MIR, x86-64 backend, COFF/ELF object files, `tess-link`, and a Tess runtime; M18 (`--emit-mir`) is implemented, M19–M24 are planned.
 - [Hello-world demo](demo/hello/hello.tess) — smallest executable program.
 - [C ABI cross-language demo](demo/clib/README.md) — an `add` function exported as a cdylib and loaded from Rust, Python, and C#.
 
 ## Known Limitations
 
+- **v0.5 MIR lowering is an initial M18 cut.** `--emit-mir` lowers non-generic functions, structs/enums, arrays, `match`, and references, and the LLVM backend remains the default. Generic functions, closures, and `?` propagation are rejected with `E4008`; M19–M24 (x86-64 backend, object files, Tess runtime, `tess-link`, bootstrap mirror, LLVM removal) are not implemented yet.
 - **Borrow checking is conservative.** It covers assignment-target mutability, `&var` validity, conflicting borrows within a single call, references only as function parameters (storing a borrow in a local binding is rejected), and liveness of stored borrows across statements within their scope. Control-flow-sensitive analysis is not implemented.
 - **Multi-file modules are supported by both compilers.** Each compiler loads a static module graph: relative-path imports (`import "util.tess" as util;`), `pub` visibility (`E3002`), cycle/alias diagnostics (`E3007`/`E3008`), module-keyed types and symbols, and `E3010`/`E3011`. `--stdlib-dir <dir>` (repeatable, absolute) or `TESS_STDLIB` (semicolon-separated) resolves `import std::<name>;` from `<root>/<name>.tess`; `tess stdlib [std::<name>]` reports the resolution. `compiler-tess` mirrors the same rules and uses imports to connect its own sources ([plan](design/plan/v0.4升级计划.md)).
 - **Some language features have limited support.** `unsafe` blocks and non-capturing lambdas are supported; lambdas that capture outer variables are rejected with `E4008`, and `std::map`/`std::json` are not implemented. Float and character literals (including arithmetic, comparisons, casts, and formatting) are supported.

@@ -1,4 +1,4 @@
-# tessc — Tess 编译器（M0–M17：前端、语义、代码生成、工具链、自举、v0.3 动态库与 L2 插件、v0.4 文件引入）
+# tessc — Tess 编译器（M0–M18：前端、语义、代码生成、工具链、自举、v0.3 动态库与 L2 插件、v0.4 文件引入、v0.5 M18 MIR）
 
 Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/grammar/Tess基础语法规范.md)）的 Rust 参考实现。当前完成 **M0 前端骨架**、**M1 语义检查**、**M2 原生代码生成**、**M3 完整语言（含最小标准库与 `tess test`）**、**M4 工具链** 与 **M5 性能与前端自举**：
 
@@ -11,11 +11,15 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
 - **match 穷尽性（E6001）**：枚举、`Option`、`Result`、`Bool` 与兜底分支检查。
 - **可变性与借用（E5xxx）**：赋值目标可变性、`&var` 借用合法性、同一调用内的可变借用冲突、引用类型仅限函数参数。
 - 结构化诊断：E1xxx（词法）/ E2xxx（语法）/ E3xxx–E6xxx（语义），1-based 行列 span，人类可读与 JSON Lines（§7.3）两种输出。
-- **M2 原生代码生成**：AST 直接降级为 LLVM IR（暂无独立 MIR），由 `clang` 编译并与 C 运行时链接为原生可执行文件。
+- **M2 原生代码生成**：AST 直接降级为 LLVM IR（M18 另提供目标无关 MIR 与 `--emit-mir`，但默认构建仍走此路径），由 `clang` 编译并与 C 运行时链接为原生可执行文件。
   - 支持：`Int8/16/32/64`、`UInt8/16/32/64`（`Int` 默认 `Int64`）、`Bool`、`String`、函数（含递归）、`let`/`var`、赋值与复合赋值、`if`/`else if`/`else`、`while`、`break`/`continue`、`return`、算术（带溢出/除零检查）、比较、短路逻辑、数值 `as` 转换（含有无符号互转，收窄越界 panic）；整数字面量按目标类型范围校验。
   - 内置：`print`/`eprint`/`eprintln`/`format`/`panic`/`assert`；String 方法 `len`/`contains`/`starts_with`/`ends_with`/`trim`/`to_upper`/`to_lower`/`to_string`；M5 增加 `String + String` 拼接与 `chars()`。
   - 运行时：`String` 采用 ARC 引用计数 + 值语义；编译器在作用域退出、重赋值、`return`/`break`/`continue` 处插入 retain/release。
   - `tessc build` 产出原生可执行文件，`tessc run` 构建后运行并透传退出码；`tess` 为同一实现的别名。
+- **M18 目标无关 MIR（v0.5 初始切片）**：新增 `mir`（`MirTy`、基本块、SSA 虚拟寄存器、终结符与确定性 `.mir` 文本）、`mir::verify`（定义支配、基本块终结、跳转目标、操作数类型与调用签名）与 `lower`（AST→MIR）。`tessc build --emit-mir` 先写 `<output>.mir` 再继续既有流程；`--no-link` 在最高请求产物处停止。
+  - 降级覆盖：非泛型函数与 impl 方法、标量/`String`/数组/结构体/枚举、`let`/`var`/赋值/复合赋值、`if`/`while`/`for`（区间与数组）、`match`（字面量、`none`、变体与单载荷绑定）、字段/索引、一元/二元运算、`as` 转换、数组/结构体字面量、引用 `&x`。
+  - 尚未覆盖：泛型函数、闭包、`?` 传播（报 `E4008`，不做静默降级）。
+  - LLVM 仍是默认代码生成后端；M19–M24（x86-64 后端、目标文件、Tess runtime、`tess-link`、自举镜像、删除 LLVM）尚未实现。
 - **M3 完整语言**：复用 M1 的表达式类型表（`check::TypeTable`）驱动代码生成，不再重复推导。
   - struct / enum / `match`（字面量、通配、`none`、变体与嵌套绑定、`default`）。
   - 定长与动态数组 `[T]`/`[T; N]`、数组字面量、索引、`for ... in` 与 `for (i in a..b)`；数组方法 `len`/`is_empty`/`get`/`push`/`set`/`pop`。

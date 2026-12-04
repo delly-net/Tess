@@ -23,6 +23,10 @@
 //! - M13–M17 (v0.4): relative-path file imports, a static module graph,
 //!   cross-module `pub` visibility and type identity, and configurable
 //!   standard library roots (see `module`).
+//! - M18 (v0.5): a target-independent MIR with an SSA verifier and a
+//!   deterministic printer (see `mir`), AST-to-MIR lowering (see `lower`), and
+//!   the `--emit-mir`/`--no-link` CLI options. LLVM remains the default code
+//!   generator until M19–M24 replace it.
 //! - M10/M11 (v0.3): `tess.toml` export contracts, FFI-safe signature checks,
 //!   deterministic `tess_abi.h` / `<name>.h` / `<name>.tessabi.json`
 //!   generation, and cdylib code generation with a C ABI (see `abi`).
@@ -116,6 +120,8 @@ pub mod doc;
 pub mod fmt;
 pub mod json;
 pub mod lexer;
+pub mod lower;
+pub mod mir;
 pub mod module;
 pub mod parser;
 pub mod plugin;

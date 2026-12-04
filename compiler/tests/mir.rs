@@ -1,0 +1,106 @@
+//! M18 MIR lowering tests.
+//!
+//! These tests do not need LLVM or clang: they run the typed frontend and the
+//! AST→MIR lowering directly through the library API.
+
+use std::fs;
+use std::path::Path;
+
+use tessc::lower::lower_program;
+use tessc::mir::MirProgram;
+
+fn fixture_path(relative: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(relative)
+}
+
+fn fixture(relative: &str) -> String {
+    let path = fixture_path(relative);
+    fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+}
+
+fn lower(source: &str) -> MirProgram {
+    let (outcome, table) = tessc::check_source_typed(source);
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "frontend diagnostics: {:?}",
+        outcome.diagnostics
+    );
+    let program = lower_program(&outcome.program, &table, "x86_64-unknown-linux-gnu")
+        .expect("lowering succeeds");
+    let errors = program.verify();
+    assert!(errors.is_empty(), "MIR verify errors: {errors:?}");
+    program
+}
+
+#[test]
+fn hello_world_lowers_to_mir() {
+    let program = lower(&fixture("run/ok/hello.tess"));
+    let text = program.render();
+    assert!(text.contains(".func tess_fn_main () -> unit {"));
+    assert!(text.contains("call print("), "text:\n{text}");
+    assert!(text.contains(".string .Lstr0 = \"Hello, Tess!\""));
+}
+
+#[test]
+fn arithmetic_fixture_lowers_and_verifies() {
+    let program = lower(&fixture("run/ok/arith.tess"));
+    let text = program.render();
+    assert!(text.contains(".func tess_fn_add (i64 v0, i64 v1) -> i64 {"));
+    assert!(text.contains(".func tess_fn_fib (i64 v0) -> i64 {"));
+    assert!(text.contains("add.checked i64"));
+    assert!(text.contains("div.checked i64"));
+    assert!(text.contains("rem.checked i64"));
+    assert!(text.contains("cmp.lt i64"));
+}
+
+#[test]
+fn mir_output_is_deterministic() {
+    let program = lower(&fixture("run/ok/arith.tess"));
+    let first = program.render();
+    let second = program.render();
+    assert_eq!(first, second);
+    assert!(!first.contains(env!("CARGO_MANIFEST_DIR")));
+}
+
+#[test]
+fn control_flow_lowers() {
+    let program = lower(&fixture("run/ok/control.tess"));
+    let text = program.render();
+    assert!(text.contains("cond_br"));
+    assert!(text.contains("br bb"));
+}
+
+#[test]
+fn cli_emits_mir_without_linking() {
+    let dir = std::env::temp_dir().join(format!("tess-mir-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let output = dir.join("hello");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_tessc"))
+        .arg("build")
+        .arg("--emit-mir")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output)
+        .arg(fixture_path("run/ok/hello.tess"))
+        .status()
+        .expect("run tessc");
+    assert!(status.success(), "tessc exited with {status}");
+    let mir = fs::read_to_string(output.with_extension("mir")).expect("read .mir");
+    assert!(mir.starts_with(".mir mir-v1\n"));
+    assert!(mir.contains("call print("));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn generic_function_is_rejected_with_e4008() {
+    let (outcome, table) =
+        tessc::check_source_typed("fn id<T>(value: T) -> T {\n    return value;\n}\n");
+    assert!(outcome.diagnostics.is_empty());
+    let errors = lower_program(&outcome.program, &table, "x86_64-unknown-linux-gnu")
+        .expect_err("generic functions are not lowered yet");
+    assert!(errors.iter().any(|diagnostic| diagnostic.code == "E4008"));
+}
