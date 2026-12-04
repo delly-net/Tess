@@ -183,7 +183,9 @@ Tess/
 │   ├── plan/v0.3升级计划.md          # v0.3 动态库升级计划
 │   ├── plan/v0.4升级计划.md          # v0.4 文件引入升级计划
 │   └── icon/                     # 项目 logo（tess.svg 矢量源、tess.png 导出、tess.ico 资源）
-├── demo/hello/                  # Hello-world 示例与生成产物
+├── demo/
+│   ├── hello/                   # Hello-world 示例与生成产物
+│   └── clib/                    # C ABI cdylib 示例与 Rust/Python/C# 消费端
 ├── output/                      # 生成的文档
 ├── LICENSE                      # MIT
 └── README.md
@@ -247,6 +249,22 @@ tess build --plugin-mode=static  host.tess  # 单个 exe，插件源码编入
 ```
 
 编译器根据 `.tessabi.json` 重建 `plugin::<别名>` 调用面，无需新增语法即可保持类型安全。`dynamic` 在首次调用时惰性加载，失败给出 `R1101`/`R1102`/`R1103`/`R1104`；`static` 把插件源码加入宿主模块图并只产一个可执行文件。缺项一律以 `E9007`/`E9008` 失败，不静默回退。
+
+### C ABI 示例：从 Rust、Python、C# 调用 Tess
+
+[`demo/clib/`](demo/clib/) 用 Tess 编写 `add`，由自举编译器构建为 cdylib，并由 Rust、Python、C# 三个消费端在运行时加载同一个库：
+
+```bash
+compiler-tess/build.sh            # Windows：compiler-tess\build.ps1
+cd demo/clib
+./build.sh                        # Windows：.\build.ps1 -> build/tess_clib/
+
+python python/add_demo.py
+cargo run --manifest-path rust/Cargo.toml
+dotnet run --project csharp
+```
+
+清单把 `tess_clib_add` 导出为 `TessStatus tess_clib_add(int64_t a, int64_t b, int64_t *out_ret)`：`Int` 映射为 `int64_t`，结果经 `out_ret` 写出。三个消费端都先检查状态码；整数溢出（`INT64_MAX + 1`）表现为状态码 `1`（panic），而不是补码回绕。该示例仅在 Windows 验证；Unix 脚本已提供但尚未在本仓库验证，详见 [`demo/clib/README.md`](demo/clib/README.md)。
 
 ## 能力总览
 
@@ -333,7 +351,9 @@ Tess 使用稳定分段的错误码：
 | `E4xxx` | 类型推导与类型检查 |
 | `E5xxx` | 可变性与借用 |
 | `E6xxx` | `match` 穷尽性 |
+| `E9xxx` | FFI / 动态库契约（`E9001`–`E9008`） |
 | `R1xxx` | 运行期 panic（溢出、除零、越界、收窄转换） |
+| `R11xx` | 动态库运行期（`R1101`–`R1105`） |
 
 每条诊断都携带 1-based 行列区间，按确定性规则排序并去重，提供两种格式：
 
@@ -349,6 +369,7 @@ Tess 使用稳定分段的错误码：
 - [v0.3 升级计划](design/plan/v0.3升级计划.md) —— 稳定 C ABI 导出、生成头文件/ABI 契约，以及 dynamic/static 双模式的 L2 插件（M10–M12B 已在 `tessc` 与 `compiler-tess` 双端落地）。
 - [v0.4 升级计划](design/plan/v0.4升级计划.md) —— 显式相对路径文件引入、`pub` 可见性、静态多文件模块图与可配置标准库根（`tessc` 与 `compiler-tess` 均已实现）。
 - [Hello-world 示例](demo/hello/hello.tess) —— 最小的可执行程序。
+- [C ABI 跨语言示例](demo/clib/README.md) —— Tess 导出的 `add` cdylib 由 Rust、Python、C# 运行时加载调用。
 
 ## 已知限制
 

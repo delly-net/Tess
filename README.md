@@ -183,7 +183,9 @@ Tess/
 │   ├── plan/v0.3升级计划.md          # v0.3 dynamic-library upgrade plan
 │   ├── plan/v0.4升级计划.md          # v0.4 file-import upgrade plan
 │   └── icon/                     # Project logo (tess.svg source, tess.png export, tess.ico resource)
-├── demo/hello/                  # Hello-world sample and generated artifacts
+├── demo/
+│   ├── hello/                   # Hello-world sample and generated artifacts
+│   └── clib/                    # C ABI cdylib demo with Rust/Python/C# consumers
 ├── output/                      # Generated documentation
 ├── LICENSE                      # MIT
 └── README.md
@@ -248,6 +250,22 @@ tess build --plugin-mode=static  host.tess  # single exe; plugin sources bundled
 
 The compiler rebuilds the `plugin::<alias>` call surface from `.tessabi.json`, so calls stay type-safe without new syntax. `dynamic` loads lazily on first call and reports `R1101`/`R1102`/`R1103`/`R1104`; `static` links the plugin source into the host module graph and produces one executable. Never fall back silently: missing inputs fail with `E9007`/`E9008`.
 
+### C ABI Demo: Tess from Rust, Python, and C#
+
+[`demo/clib/`](demo/clib/) writes an `add` function in Tess, builds it as a cdylib with the bootstrap compiler, and loads the same library at runtime from Rust, Python, and C# consumers:
+
+```bash
+compiler-tess/build.sh            # Windows: compiler-tess\build.ps1
+cd demo/clib
+./build.sh                        # Windows: .\build.ps1 -> build/tess_clib/
+
+python python/add_demo.py
+cargo run --manifest-path rust/Cargo.toml
+dotnet run --project csharp
+```
+
+The manifest exports `tess_clib_add` as `TessStatus tess_clib_add(int64_t a, int64_t b, int64_t *out_ret)`: `Int` maps to `int64_t` and the result is written through `out_ret`. All three consumers check the status code before reading the result; integer overflow (`INT64_MAX + 1`) surfaces as status `1` (panic) rather than two's-complement wraparound. The demo is verified on Windows; Unix scripts are provided but not yet verified in this repository — see [`demo/clib/README.md`](demo/clib/README.md) for details.
+
 ## Capabilities Overview
 
 | Area | Supported today |
@@ -262,7 +280,7 @@ The compiler rebuilds the `plugin::<alias>` call surface from `.tessabi.json`, s
 | **Strings** | ARC value semantics, concatenation, `len`, `contains`, `starts_with`, `ends_with`, `trim`, `to_upper`, `to_lower`, `to_string`, `chars`, `split`, `parse_int`. |
 | **Standard library** | `std::cli`, `std::fs`, `std::io`, `std::process`, `std::path` (CLI-oriented subset); `std::dynlib` inspection API in `tessc`. |
 | **Toolchain** | `check`, `build`, `run`, `test`, `fmt`, `doc`, `dap`; directory recursion; optional LLVM IR output (`--emit-llvm`); debug info; structured panic reports. |
-| **Diagnostics** | `E1xxx`–`E6xxx` compile diagnostics and `R1xxx` runtime panics, human-readable and JSON Lines. |
+| **Diagnostics** | `E1xxx`–`E9xxx` compile diagnostics and `R1xxx`/`R11xx` runtime errors, human-readable and JSON Lines. |
 
 ## Milestones & Roadmap
 
@@ -333,7 +351,9 @@ Tess diagnostics use stable, segmented error codes:
 | `E4xxx` | Type inference and type checking |
 | `E5xxx` | Mutability and borrowing |
 | `E6xxx` | `match` exhaustiveness |
+| `E9xxx` | FFI and dynamic-library contracts (`E9001`–`E9008`) |
 | `R1xxx` | Runtime panics (overflow, division by zero, bounds, narrowing conversions) |
+| `R11xx` | Dynamic-library runtime (`R1101`–`R1105`) |
 
 Every diagnostic carries a 1-based line/column span. Diagnostics are sorted deterministically, deduplicated, and available in two formats:
 
@@ -349,6 +369,7 @@ Every diagnostic carries a 1-based line/column span. Diagnostics are sorted dete
 - [v0.3 upgrade plan](design/plan/v0.3升级计划.md) — stable C ABI exports, generated headers/ABI contracts, and L2 plugins with dynamic/static build modes (M10–M12B in both `tessc` and `compiler-tess`).
 - [v0.4 upgrade plan](design/plan/v0.4升级计划.md) — explicit relative-path file imports, `pub` visibility, a static multi-file module graph, and configurable standard library roots (implemented in both `tessc` and `compiler-tess`).
 - [Hello-world demo](demo/hello/hello.tess) — smallest executable program.
+- [C ABI cross-language demo](demo/clib/README.md) — an `add` function exported as a cdylib and loaded from Rust, Python, and C#.
 
 ## Known Limitations
 
