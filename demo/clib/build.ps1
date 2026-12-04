@@ -51,13 +51,32 @@ try {
     }
 
     $buildDir = Join-Path $root 'build'
-    # Always start from a clean directory. compiler-tess 0.4.2 leaves a stray
-    # "<package> " directory when `-o` already exists on Windows (its cmd mkdir
-    # helper adds a trailing space, then falls back to mkdir -p). Building into
-    # a non-existent directory avoids that and keeps -Clean/rebuilds reliable.
-    if (Test-Path $buildDir) {
-        Remove-Item -Recurse -Force $buildDir
+    # Always start from a clean directory. compiler-tess 0.4.2 may leave a
+    # stray "<package> " directory (trailing space) under build/; PowerShell's
+    # Remove-Item cannot delete such a name on Windows (Win32 path
+    # normalization reports "the system cannot find the file specified"), so
+    # fall back to `cmd /c rd /s /q`, which removes it reliably.
+    if (Test-Path -LiteralPath $buildDir) {
+        try {
+            Remove-Item -LiteralPath $buildDir -Recurse -Force -ErrorAction Stop
+        }
+        catch {
+            & cmd.exe /c ('rd /s /q "' + $buildDir + '"')
+        }
     }
+    if (Test-Path -LiteralPath $buildDir) {
+        [Console]::Error.WriteLine("error: cannot remove build directory: $buildDir")
+        exit 2
+    }
+
+    # Pre-create the output layout (`build/` and `build/tess_clib/`). tess 0.4.2
+    # creates them itself through `cmd /c mkdir "<dir>"`, which fails when the
+    # parent directory is missing (tess then reports
+    # "cannot write .../build/tess_abi.h") and leaves a trailing-space
+    # "<package> " directory when the `-o` directory already exists. Creating
+    # them up front makes tess's abi_mkdir a no-op.
+    $packageDir = Join-Path $buildDir 'tess_clib'
+    New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
 
     $manifest = Join-Path $root 'tess.toml'
     & $tessExe build --lib --manifest $manifest -o $buildDir

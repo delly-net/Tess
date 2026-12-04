@@ -48,13 +48,15 @@ if [ ! -x "$tess_bin" ]; then
     exit 2
 fi
 
-# Always start from a clean directory. compiler-tess 0.4.2 leaves a stray
-# "<package> " directory when `-o` already exists (its cmd mkdir helper adds a
-# trailing space, then falls back to mkdir -p). Building into a non-existent
-# directory avoids that and keeps --clean/rebuilds reliable.
 if [ -d build ]; then
     rm -rf build
 fi
+
+# Pre-create the output layout (`build/` and `build/tess_clib/`) so tess's
+# internal mkdir helper (compiler-tess 0.4.2 abi_mkdir) is a no-op. On Windows
+# it can fail when the parent is missing and leave a trailing-space
+# "<package> " directory when `-o` already exists; see build.ps1.
+mkdir -p build/tess_clib
 
 "$tess_bin" build --lib --manifest tess.toml -o build
 

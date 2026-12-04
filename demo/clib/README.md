@@ -89,6 +89,12 @@ build/
 
 注意 Unix 产物为 `tess_clib.so` / `tess_clib.dylib`，没有 `lib` 前缀。
 
+构建脚本会先清理 `build/` 并预创建 `build/tess_clib/`：compiler-tess 0.4.2
+内部通过 `cmd /c mkdir` 创建输出目录，父目录不存在时会失败（表现为
+`tess: cannot write .../build/tess_abi.h: No such file or directory`），而
+`-o` 目录已存在时还会留下名为 `tess_clib `（尾随空格）的残留目录。预创建目录
+后 Tess 直接复用已有目录；旧残留目录也会由脚本自动清理。
+
 ## 调用示例
 
 三个示例都在 `demo/clib` 目录下运行；均支持显式传入库路径，也支持
