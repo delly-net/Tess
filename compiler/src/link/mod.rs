@@ -33,6 +33,8 @@ pub struct LinkOptions {
     pub target: String,
     pub entry: Option<String>,
     pub print_map: bool,
+    /// Write an `ET_DYN` shared object instead of an executable (M22F).
+    pub shared: bool,
 }
 
 /// Result of a successful link.
@@ -47,6 +49,10 @@ pub struct LinkSummary {
     pub symbols: Vec<(String, u64)>,
     /// libc imports resolved through the PLT, name-sorted (empty for static).
     pub dynamic_imports: Vec<String>,
+    /// Whether the output is an `ET_DYN` shared object (M22F).
+    pub shared: bool,
+    /// Exported symbols written to `.dynsym` for shared objects, name-sorted.
+    pub exports: Vec<String>,
 }
 
 impl LinkSummary {
@@ -129,6 +135,28 @@ struct DynamicTables {
 
 const DYNAMIC_ENTRIES: u64 = 14;
 
+/// Reserved regions for the M22F shared-object dynamic tables.
+#[derive(Debug)]
+struct SharedTables {
+    imports: Vec<String>,
+    exports: Vec<String>,
+    plt_offset: u64,
+    dynstr_offset: u64,
+    dynstr_len: u64,
+    dynsym_offset: u64,
+    dynsym_count: u64,
+    rela_plt_offset: u64,
+    rela_dyn_offset: u64,
+    rela_dyn_count: u64,
+    hash_offset: u64,
+    dynamic_offset: u64,
+    dynamic_count: u64,
+    got_offset: u64,
+    export_name_offsets: Vec<u32>,
+    import_name_offsets: Vec<u32>,
+    libc_name_offset: u32,
+}
+
 const PAGE: u64 = 0x1000;
 const BASE_ADDRESS: u64 = 0x400000;
 const HOST_TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -139,6 +167,8 @@ const INTERP_PATH: &[u8] = b"/lib64/ld-linux-x86-64.so.2\0";
 const LIBC_SONAME: &str = "libc.so.6";
 /// `R_X86_64_JUMP_SLOT` (`.rela.plt`).
 const R_X86_64_JUMP_SLOT: u64 = 7;
+/// `R_X86_64_RELATIVE` (`.rela.dyn`, shared objects only).
+const R_X86_64_RELATIVE: u64 = 8;
 /// Number of reserved GOT entries before the per-import slots.
 const GOT_RESERVED: u64 = 3;
 
@@ -159,6 +189,8 @@ const DT_FLAGS_1: u64 = 0x6fff_fffb;
 const DF_BIND_NOW: u64 = 0x8;
 const DF_1_NOW: u64 = 0x1;
 const DT_RELA: u64 = 7;
+const DT_RELASZ: u64 = 8;
+const DT_RELAENT: u64 = 9;
 /// SysV hash bucket count (a conventional prime keeps lookups short).
 const HASH_BUCKETS: u64 = 101;
 
@@ -208,6 +240,9 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         }
     }
 
+    // Objects listed on the command line come first; archive members appended
+    // below are internal to the link and never exported from a shared object.
+    let input_object_count = loaded.len();
     let mut defined: BTreeMap<String, SymbolLocation> = BTreeMap::new();
     for index in 0..loaded.len() {
         define_object_symbols(
@@ -218,14 +253,20 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         )?;
     }
 
-    let entry = options
-        .entry
-        .clone()
-        .unwrap_or_else(|| "_start".to_string());
+    let entry = if options.shared {
+        options.entry.clone()
+    } else {
+        Some(
+            options
+                .entry
+                .clone()
+                .unwrap_or_else(|| "_start".to_string()),
+        )
+    };
 
     // Pull archive members until every needed symbol is defined.
     loop {
-        let needed = collect_needed(&entry, &loaded);
+        let needed = collect_needed(entry.as_deref(), &loaded);
         let mut pulled = false;
         for name in needed {
             if defined.contains_key(&name) {
@@ -250,7 +291,7 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         }
     }
 
-    let needed = collect_needed(&entry, &loaded);
+    let needed = collect_needed(entry.as_deref(), &loaded);
     let missing: Vec<String> = needed
         .into_iter()
         .filter(|name| !defined.contains_key(name))
@@ -268,6 +309,23 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         return Err(format!("undefined symbol: {}", hard_missing.join(", ")));
     }
     let dynamic = !dynamic_imports.is_empty();
+    let shared_exports: Vec<String> = if options.shared {
+        let mut names: Vec<String> = defined
+            .iter()
+            .filter(|(_, location)| location.object < input_object_count)
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    } else {
+        Vec::new()
+    };
+    if options.shared && shared_exports.is_empty() {
+        return Err(
+            "shared object has no exported symbols (no global definitions in the input objects)"
+                .to_string(),
+        );
+    }
 
     // Merge input sections into `.text` / `.rodata` / `.data`.
     let mut outputs = [
@@ -349,46 +407,105 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         extra_placements.push(placement);
     }
 
-    // Reserve M22B dynamic tables (PLT, .interp, .dynstr/.dynsym/.rela.plt/
-    // .hash/.dynamic, .got.plt) before layout. Address-dependent fields are
-    // filled once segment addresses are known.
-    let dynamic_tables = if dynamic {
+    // Count the absolute 64-bit sites that need `R_X86_64_RELATIVE` in a
+    // shared object before the tables are reserved.
+    let rela_dyn_count = if options.shared {
+        let mut count = 0u64;
+        for (object_index, loaded_object) in loaded.iter().enumerate() {
+            for section_index in 0..loaded_object.object.sections.len() {
+                if placements[object_index][section_index].is_none() {
+                    continue;
+                }
+                let section = &loaded_object.object.sections[section_index];
+                count += section
+                    .relocs
+                    .iter()
+                    .filter(|reloc| reloc.kind == RelocKind::Abs64)
+                    .count() as u64;
+            }
+        }
+        count
+    } else {
+        0
+    };
+
+    // Reserve dynamic tables before layout. Address-dependent fields are filled
+    // once segment addresses are known.
+    let dynamic_tables = if dynamic && !options.shared {
         Some(prepare_dynamic_tables(&mut outputs, &dynamic_imports))
     } else {
         None
     };
+    let shared_tables = if options.shared {
+        Some(prepare_shared_tables(
+            &mut outputs,
+            &shared_exports,
+            &dynamic_imports,
+            rela_dyn_count,
+        ))
+    } else {
+        None
+    };
 
-    // Lay out segments: header, then page-aligned RX / R / RW segments.
+    // Lay out segments: header, then page-aligned RX / R / RW segments. Shared
+    // objects use a zero base so the loader supplies the load bias.
+    let base_address = if options.shared { 0 } else { BASE_ADDRESS };
     let text_size = outputs[0].data.len() as u64;
     let rodata_size = outputs[1].data.len() as u64;
     let data_size = outputs[2].data.len() as u64;
     let load_count = (!outputs[0].data.is_empty()) as u64
         + (!outputs[1].data.is_empty()) as u64
         + (!outputs[2].data.is_empty()) as u64;
-    let phnum = load_count + 1 + (dynamic_tables.is_some() as u64) * 3; // header PT_LOAD + PT_INTERP + PT_DYNAMIC + PT_GNU_STACK
+    let phnum = if options.shared {
+        load_count + 3 // header PT_LOAD + PT_DYNAMIC + PT_GNU_STACK
+    } else {
+        load_count + 1 + (dynamic_tables.is_some() as u64) * 3 // header PT_LOAD + PT_INTERP + PT_DYNAMIC + PT_GNU_STACK
+    };
     let mut cursor = align_up(64 + phnum * 56, PAGE);
     if text_size > 0 {
         outputs[0].offset = cursor;
-        outputs[0].vaddr = BASE_ADDRESS + cursor;
+        outputs[0].vaddr = base_address + cursor;
         cursor = align_up(cursor + text_size, PAGE);
     }
     if rodata_size > 0 {
         outputs[1].offset = cursor;
-        outputs[1].vaddr = BASE_ADDRESS + cursor;
+        outputs[1].vaddr = base_address + cursor;
         cursor = align_up(cursor + rodata_size, PAGE);
     }
     if data_size > 0 {
         outputs[2].offset = cursor;
-        outputs[2].vaddr = BASE_ADDRESS + cursor;
+        outputs[2].vaddr = base_address + cursor;
+    }
+
+    // Section indices of the mapped output sections, used as `st_shndx` for
+    // exported dynamic symbols.
+    let mut output_section_index = [0u16; 3];
+    let mut next_section = 1u16;
+    for (index, output) in outputs.iter().enumerate() {
+        if !output.data.is_empty() {
+            output_section_index[index] = next_section;
+            next_section += 1;
+        }
     }
 
     // Fill the dynamic tables and PLT stubs now that addresses are known.
-    let plt_addresses = match &dynamic_tables {
-        Some(tables) => finalize_dynamic_tables(&mut outputs, tables)?,
-        None => BTreeMap::new(),
+    let plt_addresses = if let Some(tables) = &shared_tables {
+        finalize_shared_tables(
+            &mut outputs,
+            tables,
+            &defined,
+            &placements,
+            output_section_index,
+        )?
+    } else if let Some(tables) = &dynamic_tables {
+        finalize_dynamic_tables(&mut outputs, tables)?
+    } else {
+        BTreeMap::new()
     };
 
-    // Resolve symbol addresses and apply relocations.
+    // Resolve symbol addresses and apply relocations. Shared objects collect
+    // absolute 64-bit sites into `.rela.dyn` (`R_X86_64_RELATIVE`).
+    let mut relative_relocations: Vec<(u64, u64)> = Vec::new();
     for (object_index, loaded_object) in loaded.iter().enumerate() {
         for section_index in 0..loaded_object.object.sections.len() {
             let Some(&Some((output_index, base_offset))) =
@@ -445,8 +562,22 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
                         })?;
                         narrow as i64 as u64
                     }
-                    RelocKind::Abs64 => address.wrapping_add(reloc.addend as u64),
+                    RelocKind::Abs64 => {
+                        if options.shared {
+                            relative_relocations.push((
+                                output.vaddr + patch_offset,
+                                address.wrapping_add(reloc.addend as u64),
+                            ));
+                        }
+                        address.wrapping_add(reloc.addend as u64)
+                    }
                     RelocKind::Abs32 | RelocKind::Abs32Nb => {
+                        if options.shared {
+                            return Err(format!(
+                                "absolute 32-bit relocation for `{}` in {} is not supported in shared objects",
+                                reloc.symbol, loaded_object.origin
+                            ));
+                        }
                         let absolute = address as i64 + reloc.addend;
                         u32::try_from(absolute).map_err(|_| {
                             format!(
@@ -529,13 +660,34 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         }
     }
 
-    let entry_address = defined
-        .get(&entry)
-        .and_then(|location| {
-            let (output_index, offset) = placements[location.object][location.section]?;
-            Some(outputs[output_index].vaddr + offset + location.value)
-        })
-        .ok_or_else(|| format!("undefined entry symbol `{entry}`"))?;
+    // Fill `.rela.dyn` for shared objects once all absolute sites are known.
+    if let Some(tables) = &shared_tables {
+        if tables.rela_dyn_count != relative_relocations.len() as u64 {
+            return Err("internal: relative relocation count mismatch".to_string());
+        }
+        if !relative_relocations.is_empty() {
+            relative_relocations.sort_by_key(|(offset, _)| *offset);
+            let mut rela = vec![0u8; 24 * relative_relocations.len()];
+            for (index, (offset, addend)) in relative_relocations.iter().enumerate() {
+                let at = 24 * index;
+                put_u64(&mut rela, at, *offset);
+                put_u64(&mut rela, at + 8, R_X86_64_RELATIVE); // symbol index 0
+                put_u64(&mut rela, at + 16, *addend);
+            }
+            write_at(&mut outputs[1].data, tables.rela_dyn_offset, &rela)?;
+        }
+    }
+
+    let entry_address = match &entry {
+        Some(symbol) => defined
+            .get(symbol)
+            .and_then(|location| {
+                let (output_index, offset) = placements[location.object][location.section]?;
+                Some(outputs[output_index].vaddr + offset + location.value)
+            })
+            .ok_or_else(|| format!("undefined entry symbol `{symbol}`"))?,
+        None => 0,
+    };
 
     let mut segments = Vec::new();
     for (index, output) in outputs.iter().enumerate() {
@@ -565,24 +717,149 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
             data: extra.data.clone(),
         })
         .collect();
-    let image = match &dynamic_tables {
-        Some(tables) => elf::write_dynamic_executable_with_sections(
+    let image = if let Some(tables) = &shared_tables {
+        if !file_sections.is_empty() {
+            return Err(
+                "debug/unwind sections are not supported in shared objects yet".to_string(),
+            );
+        }
+        let has_imports = !tables.imports.is_empty();
+        let load_sections = outputs
+            .iter()
+            .filter(|output| !output.data.is_empty())
+            .count() as u32;
+        let dynsym_index = 1 + load_sections + 1;
+        let dynstr_index = dynsym_index + 1;
+
+        let mut specs: Vec<elf::SectionSpec> = Vec::new();
+        for (index, output) in outputs.iter().enumerate() {
+            if output.data.is_empty() {
+                continue;
+            }
+            let (name, flags, align) = match index {
+                0 => (".text", 0x6u64, 16u64),
+                1 => (".rodata", 0x2u64, 8u64),
+                _ => (".data", 0x3u64, 8u64),
+            };
+            specs.push(elf::SectionSpec {
+                name: name.to_string(),
+                sh_type: 1, // SHT_PROGBITS
+                sh_flags: flags,
+                addr: output.vaddr,
+                offset: output.offset,
+                size: output.data.len() as u64,
+                link: 0,
+                info: 0,
+                align,
+                entsize: 0,
+            });
+        }
+        specs.push(elf::SectionSpec {
+            name: ".dynamic".to_string(),
+            sh_type: 6, // SHT_DYNAMIC
+            sh_flags: 0x2,
+            addr: outputs[1].vaddr + tables.dynamic_offset,
+            offset: outputs[1].offset + tables.dynamic_offset,
+            size: 16 * tables.dynamic_count,
+            link: dynstr_index,
+            info: 0,
+            align: 8,
+            entsize: 16,
+        });
+        specs.push(elf::SectionSpec {
+            name: ".dynsym".to_string(),
+            sh_type: 11, // SHT_DYNSYM
+            sh_flags: 0x2,
+            addr: outputs[1].vaddr + tables.dynsym_offset,
+            offset: outputs[1].offset + tables.dynsym_offset,
+            size: 24 * tables.dynsym_count,
+            link: dynstr_index,
+            info: 1,
+            align: 8,
+            entsize: 24,
+        });
+        specs.push(elf::SectionSpec {
+            name: ".dynstr".to_string(),
+            sh_type: 3, // SHT_STRTAB
+            sh_flags: 0x2,
+            addr: outputs[1].vaddr + tables.dynstr_offset,
+            offset: outputs[1].offset + tables.dynstr_offset,
+            size: tables.dynstr_len,
+            link: 0,
+            info: 0,
+            align: 1,
+            entsize: 0,
+        });
+        specs.push(elf::SectionSpec {
+            name: ".hash".to_string(),
+            sh_type: 5, // SHT_HASH
+            sh_flags: 0x2,
+            addr: outputs[1].vaddr + tables.hash_offset,
+            offset: outputs[1].offset + tables.hash_offset,
+            size: 4 * (2 + HASH_BUCKETS + tables.dynsym_count),
+            link: dynsym_index,
+            info: 0,
+            align: 4,
+            entsize: 4,
+        });
+        if has_imports {
+            specs.push(elf::SectionSpec {
+                name: ".rela.plt".to_string(),
+                sh_type: 4, // SHT_RELA
+                sh_flags: 0x2,
+                addr: outputs[1].vaddr + tables.rela_plt_offset,
+                offset: outputs[1].offset + tables.rela_plt_offset,
+                size: 24 * tables.imports.len() as u64,
+                link: dynsym_index,
+                info: 0,
+                align: 8,
+                entsize: 24,
+            });
+        }
+        if tables.rela_dyn_count > 0 {
+            specs.push(elf::SectionSpec {
+                name: ".rela.dyn".to_string(),
+                sh_type: 4, // SHT_RELA
+                sh_flags: 0x2,
+                addr: outputs[1].vaddr + tables.rela_dyn_offset,
+                offset: outputs[1].offset + tables.rela_dyn_offset,
+                size: 24 * tables.rela_dyn_count,
+                link: dynsym_index,
+                info: 0,
+                align: 8,
+                entsize: 24,
+            });
+        }
+        elf::write_shared_object(
             entry_address,
             &segments,
-            BASE_ADDRESS,
-            elf::AuxRegion {
-                offset: outputs[1].offset + tables.interp_offset,
-                vaddr: outputs[1].vaddr + tables.interp_offset,
-                filesz: INTERP_PATH.len() as u64,
-            },
             elf::AuxRegion {
                 offset: outputs[1].offset + tables.dynamic_offset,
                 vaddr: outputs[1].vaddr + tables.dynamic_offset,
-                filesz: 16 * DYNAMIC_ENTRIES,
+                filesz: 16 * tables.dynamic_count,
             },
-            &file_sections,
-        )?,
-        None => elf::write_executable_with_sections(entry_address, &segments, &file_sections)?,
+            &specs,
+        )?
+    } else {
+        match &dynamic_tables {
+            Some(tables) => elf::write_dynamic_executable_with_sections(
+                entry_address,
+                &segments,
+                BASE_ADDRESS,
+                elf::AuxRegion {
+                    offset: outputs[1].offset + tables.interp_offset,
+                    vaddr: outputs[1].vaddr + tables.interp_offset,
+                    filesz: INTERP_PATH.len() as u64,
+                },
+                elf::AuxRegion {
+                    offset: outputs[1].offset + tables.dynamic_offset,
+                    vaddr: outputs[1].vaddr + tables.dynamic_offset,
+                    filesz: 16 * DYNAMIC_ENTRIES,
+                },
+                &file_sections,
+            )?,
+            None => elf::write_executable_with_sections(entry_address, &segments, &file_sections)?,
+        }
     };
     if let Some(parent) = options.output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -607,13 +884,15 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     symbols.sort_by(|left, right| left.0.cmp(&right.0));
 
     Ok(LinkSummary {
-        entry,
+        entry: entry.unwrap_or_default(),
         entry_address,
         text_size,
         rodata_size,
         data_size,
         symbols,
         dynamic_imports,
+        shared: options.shared,
+        exports: shared_exports,
     })
 }
 
@@ -793,6 +1072,239 @@ fn finalize_dynamic_tables(
     Ok(plt_addresses)
 }
 
+/// Reserve the M22F shared-object dynamic tables inside the output sections.
+fn prepare_shared_tables(
+    outputs: &mut [OutputSection],
+    exports: &[String],
+    imports: &[String],
+    rela_dyn_count: u64,
+) -> SharedTables {
+    let export_count = exports.len() as u64;
+    let import_count = imports.len() as u64;
+
+    let plt_offset = align_up(outputs[0].data.len() as u64, 16);
+    outputs[0]
+        .data
+        .resize((plt_offset + 16 * import_count) as usize, 0);
+    outputs[0].align = outputs[0].align.max(16);
+
+    let mut dynstr: Vec<u8> = vec![0];
+    let mut export_name_offsets = Vec::with_capacity(exports.len());
+    for name in exports {
+        export_name_offsets.push(dynstr.len() as u32);
+        dynstr.extend_from_slice(name.as_bytes());
+        dynstr.push(0);
+    }
+    let mut import_name_offsets = Vec::with_capacity(imports.len());
+    for name in imports {
+        import_name_offsets.push(dynstr.len() as u32);
+        dynstr.extend_from_slice(name.as_bytes());
+        dynstr.push(0);
+    }
+    let libc_name_offset = dynstr.len() as u32;
+    dynstr.extend_from_slice(LIBC_SONAME.as_bytes());
+    dynstr.push(0);
+
+    let ro = &mut outputs[1];
+    let dynstr_offset = ro.data.len() as u64;
+    let dynstr_len = dynstr.len() as u64;
+    ro.data.extend_from_slice(&dynstr);
+
+    let dynsym_count = 1 + export_count + import_count;
+    let dynsym_offset = align_up(ro.data.len() as u64, 8);
+    ro.data
+        .resize((dynsym_offset + 24 * dynsym_count) as usize, 0);
+
+    let rela_plt_offset = align_up(ro.data.len() as u64, 8);
+    ro.data
+        .resize((rela_plt_offset + 24 * import_count) as usize, 0);
+
+    let rela_dyn_offset = align_up(ro.data.len() as u64, 8);
+    ro.data
+        .resize((rela_dyn_offset + 24 * rela_dyn_count) as usize, 0);
+
+    let hash_offset = align_up(ro.data.len() as u64, 4);
+    ro.data.resize(
+        (hash_offset + 4 * (2 + HASH_BUCKETS + dynsym_count)) as usize,
+        0,
+    );
+
+    let dynamic_count =
+        6 + if import_count > 0 { 8 } else { 0 } + if rela_dyn_count > 0 { 3 } else { 0 };
+    let dynamic_offset = align_up(ro.data.len() as u64, 8);
+    ro.data
+        .resize((dynamic_offset + 16 * dynamic_count) as usize, 0);
+    ro.align = ro.align.max(8);
+
+    let got_offset = align_up(outputs[2].data.len() as u64, 8);
+    if import_count > 0 {
+        outputs[2]
+            .data
+            .resize((got_offset + 8 * (GOT_RESERVED + import_count)) as usize, 0);
+        outputs[2].align = outputs[2].align.max(8);
+    }
+
+    SharedTables {
+        imports: imports.to_vec(),
+        exports: exports.to_vec(),
+        plt_offset,
+        dynstr_offset,
+        dynstr_len,
+        dynsym_offset,
+        dynsym_count,
+        rela_plt_offset,
+        rela_dyn_offset,
+        rela_dyn_count,
+        hash_offset,
+        dynamic_offset,
+        dynamic_count,
+        got_offset,
+        export_name_offsets,
+        import_name_offsets,
+        libc_name_offset,
+    }
+}
+
+/// Fill the M22F shared-object dynamic tables once segment addresses are known.
+fn finalize_shared_tables(
+    outputs: &mut [OutputSection],
+    tables: &SharedTables,
+    defined: &BTreeMap<String, SymbolLocation>,
+    placements: &[Vec<Option<(usize, u64)>>],
+    output_section_index: [u16; 3],
+) -> Result<BTreeMap<String, u64>, String> {
+    let export_count = tables.exports.len() as u64;
+    let import_count = tables.imports.len() as u64;
+    let dynstr_vaddr = outputs[1].vaddr + tables.dynstr_offset;
+    let dynsym_vaddr = outputs[1].vaddr + tables.dynsym_offset;
+    let rela_plt_vaddr = outputs[1].vaddr + tables.rela_plt_offset;
+    let rela_dyn_vaddr = outputs[1].vaddr + tables.rela_dyn_offset;
+    let hash_vaddr = outputs[1].vaddr + tables.hash_offset;
+    let got_base = outputs[2].vaddr + tables.got_offset;
+
+    // `.dynsym`: a null entry, then the exported definitions, then imports.
+    let mut dynsym = vec![0u8; (24 * tables.dynsym_count) as usize];
+    for (index, name) in tables.exports.iter().enumerate() {
+        let location = defined
+            .get(name)
+            .ok_or_else(|| format!("internal: exported symbol `{name}` has no definition"))?;
+        let (output_index, offset) = placements[location.object][location.section]
+            .ok_or_else(|| format!("internal: exported symbol `{name}` has no placement"))?;
+        let address = outputs[output_index].vaddr + offset + location.value;
+        let at = 24 * (index + 1);
+        put_u32(&mut dynsym, at, tables.export_name_offsets[index]);
+        dynsym[at + 4] = 0x10 | if output_index == 0 { 2 } else { 1 }; // STB_GLOBAL + FUNC/OBJECT
+        put_u16(&mut dynsym, at + 6, output_section_index[output_index]);
+        put_u64(&mut dynsym, at + 8, address);
+    }
+    for (index, _name) in tables.imports.iter().enumerate() {
+        let at = 24 * (export_count as usize + 1 + index);
+        put_u32(&mut dynsym, at, tables.import_name_offsets[index]);
+        dynsym[at + 4] = 0x12; // STB_GLOBAL | STT_FUNC
+    }
+    write_at(&mut outputs[1].data, tables.dynsym_offset, &dynsym)?;
+
+    // `.rela.plt`: one R_X86_64_JUMP_SLOT per import.
+    let mut rela_plt = vec![0u8; (24 * import_count) as usize];
+    for index in 0..tables.imports.len() {
+        let at = 24 * index;
+        put_u64(
+            &mut rela_plt,
+            at,
+            got_base + 8 * (GOT_RESERVED + index as u64),
+        );
+        let symbol = 1 + export_count + index as u64;
+        put_u64(&mut rela_plt, at + 8, (symbol << 32) | R_X86_64_JUMP_SLOT);
+    }
+    write_at(&mut outputs[1].data, tables.rela_plt_offset, &rela_plt)?;
+
+    // SysV `.hash` over every dynamic symbol (exports and imports).
+    let mut buckets = vec![0u32; HASH_BUCKETS as usize];
+    let mut chains = vec![0u32; tables.dynsym_count as usize];
+    for index in 0..(export_count + import_count) {
+        let name = if index < export_count {
+            &tables.exports[index as usize]
+        } else {
+            &tables.imports[(index - export_count) as usize]
+        };
+        let symbol = index as u32 + 1;
+        let bucket = (elf_hash(name) % HASH_BUCKETS as u32) as usize;
+        chains[symbol as usize] = buckets[bucket];
+        buckets[bucket] = symbol;
+    }
+    let mut hash = vec![0u8; (4 * (2 + HASH_BUCKETS + tables.dynsym_count)) as usize];
+    put_u32(&mut hash, 0, HASH_BUCKETS as u32);
+    put_u32(&mut hash, 4, tables.dynsym_count as u32);
+    for (index, value) in buckets.iter().enumerate() {
+        put_u32(&mut hash, 8 + 4 * index, *value);
+    }
+    let chain_at = 8 + 4 * HASH_BUCKETS as usize;
+    for (index, value) in chains.iter().enumerate() {
+        put_u32(&mut hash, chain_at + 4 * index, *value);
+    }
+    write_at(&mut outputs[1].data, tables.hash_offset, &hash)?;
+
+    // `.dynamic`: describe the tables, libc dependency and PLT relocations.
+    let mut entries: Vec<(u64, u64)> = vec![
+        (DT_HASH, hash_vaddr),
+        (DT_STRTAB, dynstr_vaddr),
+        (DT_SYMTAB, dynsym_vaddr),
+        (DT_STRSZ, tables.dynstr_len),
+        (DT_SYMENT, 24),
+    ];
+    if import_count > 0 {
+        entries.push((DT_NEEDED, tables.libc_name_offset as u64));
+        entries.push((DT_PLTGOT, got_base));
+        entries.push((DT_JMPREL, rela_plt_vaddr));
+        entries.push((DT_PLTRELSZ, 24 * import_count));
+        entries.push((DT_PLTREL, DT_RELA));
+        entries.push((DT_FLAGS, DF_BIND_NOW));
+        entries.push((DT_BIND_NOW, 0));
+        entries.push((DT_FLAGS_1, DF_1_NOW));
+    }
+    if tables.rela_dyn_count > 0 {
+        entries.push((DT_RELA, rela_dyn_vaddr));
+        entries.push((DT_RELASZ, 24 * tables.rela_dyn_count));
+        entries.push((DT_RELAENT, 24));
+    }
+    entries.push((DT_NULL, 0));
+    if entries.len() as u64 != tables.dynamic_count {
+        return Err("internal: shared dynamic entry count mismatch".to_string());
+    }
+    let mut dynamic = vec![0u8; (16 * tables.dynamic_count) as usize];
+    for (index, (tag, value)) in entries.iter().enumerate() {
+        put_u64(&mut dynamic, 16 * index, *tag);
+        put_u64(&mut dynamic, 16 * index + 8, *value);
+    }
+    write_at(&mut outputs[1].data, tables.dynamic_offset, &dynamic)?;
+
+    // PLT stubs jump through their GOT slot (`ff 25 disp32`); `DF_BIND_NOW`
+    // makes the loader resolve the slots before control reaches the code.
+    let mut plt_addresses = BTreeMap::new();
+    for (index, name) in tables.imports.iter().enumerate() {
+        let plt_address = outputs[0].vaddr + tables.plt_offset + 16 * index as u64;
+        let got_address = got_base + 8 * (GOT_RESERVED + index as u64);
+        let displacement = got_address as i64 - (plt_address + 6) as i64;
+        let narrow = i32::try_from(displacement)
+            .map_err(|_| format!("PLT displacement for `{name}` does not fit in 32 bits"))?;
+        let at = tables.plt_offset + 16 * index as u64;
+        let mut stub = [0x90u8; 16];
+        stub[0] = 0xff;
+        stub[1] = 0x25;
+        stub[2..6].copy_from_slice(&narrow.to_le_bytes());
+        write_at(&mut outputs[0].data, at, &stub)?;
+
+        let mut slot = [0u8; 8];
+        slot.copy_from_slice(&(plt_address + 6).to_le_bytes());
+        let got_at = tables.got_offset + 8 * (GOT_RESERVED + index as u64);
+        write_at(&mut outputs[2].data, got_at, &slot)?;
+
+        plt_addresses.insert(name.clone(), plt_address);
+    }
+
+    Ok(plt_addresses)
+}
+
 fn elf_hash(name: &str) -> u32 {
     let mut hash: u32 = 0;
     for byte in name.bytes() {
@@ -816,6 +1328,10 @@ fn write_at(data: &mut [u8], offset: u64, bytes: &[u8]) -> Result<(), String> {
     }
     data[start..end].copy_from_slice(bytes);
     Ok(())
+}
+
+fn put_u16(out: &mut [u8], at: usize, value: u16) {
+    out[at..at + 2].copy_from_slice(&value.to_le_bytes());
 }
 
 fn put_u32(out: &mut [u8], at: usize, value: u32) {
@@ -858,7 +1374,7 @@ fn validate_target(target: &str) -> Result<(), String> {
     }
     if !cfg!(all(target_arch = "x86_64", target_os = "linux")) || target != HOST_TARGET {
         return Err(format!(
-            "E4020: `tess-link` currently supports the `x86_64-unknown-linux-gnu` ELF target (static and libc dynamic imports) on a Linux x86-64 host only (requested `{target}`); PE/COFF, shared libraries and cross targets are M22 follow-up work"
+            "E4020: `tess-link` currently supports the `x86_64-unknown-linux-gnu` ELF target (static executables, libc dynamic imports and shared objects) on a Linux x86-64 host only (requested `{target}`); PE/COFF and cross targets are M22 follow-up work"
         ));
     }
     Ok(())
@@ -913,9 +1429,11 @@ fn define_object_symbols(
     Ok(())
 }
 
-fn collect_needed(entry: &str, loaded: &[LoadedObject]) -> BTreeSet<String> {
+fn collect_needed(entry: Option<&str>, loaded: &[LoadedObject]) -> BTreeSet<String> {
     let mut needed = BTreeSet::new();
-    needed.insert(entry.to_string());
+    if let Some(entry) = entry {
+        needed.insert(entry.to_string());
+    }
     for loaded_object in loaded {
         for symbol in &loaded_object.object.symbols {
             if symbol.section.is_none() && !symbol.name.is_empty() {

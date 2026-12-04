@@ -570,6 +570,7 @@ fn self_hosted_link(
         target,
         entry: None,
         print_map: false,
+        shared: false,
     };
     let result = crate::link::link(&link_options)
         .map_err(|message| BuildError::Message(format!("tess-link: error: {message}")));

@@ -20,6 +20,7 @@ const PT_INTERP: u32 = 3;
 const PT_LOAD: u32 = 1;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
 const ELF_HEADER_SIZE: usize = 64;
 const PROGRAM_HEADER_SIZE: usize = 56;
@@ -107,6 +108,198 @@ pub fn write_dynamic_executable_with_sections(
         Some(dynamic),
         sections,
     )
+}
+
+/// One mapped section described by the shared-library section table.
+#[derive(Debug, Clone)]
+pub struct SectionSpec {
+    pub name: String,
+    pub sh_type: u32,
+    pub sh_flags: u64,
+    pub addr: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub link: u32,
+    pub info: u32,
+    pub align: u64,
+    pub entsize: u64,
+}
+
+/// Encode an `ET_DYN` shared object (v0.5 M22F).
+///
+/// The ELF header and program headers are covered by a read-only `PT_LOAD` at
+/// virtual address 0 so the loader derives a standard load bias. A
+/// `PT_DYNAMIC` points at `dynamic`, which must already live inside a loadable
+/// segment; `sections` describes the section header table (mapped sections point
+/// into the load segments). No `PT_INTERP`, timestamp or build-id is written.
+pub fn write_shared_object(
+    entry: u64,
+    segments: &[LoadSegment],
+    dynamic: AuxRegion,
+    sections: &[SectionSpec],
+) -> Result<Vec<u8>, String> {
+    if segments.is_empty() {
+        return Err("no loadable segments (input objects contain no .text/.data)".to_string());
+    }
+    let phnum = segments.len() + 3; // header PT_LOAD + PT_DYNAMIC + PT_GNU_STACK
+    let header_end = ELF_HEADER_SIZE + phnum * PROGRAM_HEADER_SIZE;
+
+    for segment in segments {
+        if segment.data.len() as u64 != segment.filesz {
+            return Err("internal: segment data length does not match filesz".to_string());
+        }
+        if segment.filesz > segment.memsz {
+            return Err("internal: segment filesz exceeds memsz".to_string());
+        }
+        if segment.offset < header_end as u64 {
+            return Err(format!(
+                "segment at {:#x} overlaps the ELF header/program headers",
+                segment.offset
+            ));
+        }
+        if segment.offset % PAGE != segment.vaddr % PAGE {
+            return Err("segment offset and address are not page-congruent".to_string());
+        }
+    }
+    if dynamic.filesz == 0 || dynamic.offset < header_end as u64 {
+        return Err("dynamic region is empty or overlaps the headers".to_string());
+    }
+    let inside = segments.iter().any(|segment| {
+        dynamic.offset >= segment.offset
+            && dynamic.offset + dynamic.filesz <= segment.offset + segment.filesz
+    });
+    if !inside {
+        return Err("dynamic region is not covered by a PT_LOAD segment".to_string());
+    }
+
+    let mut file = vec![0u8; header_end];
+
+    // ELF header: shared object.
+    file[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+    file[4] = 2; // ELFCLASS64
+    file[5] = 1; // little endian
+    file[6] = 1; // version
+    file[7] = 0; // System V ABI
+    put_u16(&mut file, 16, ET_DYN);
+    put_u16(&mut file, 18, EM_X86_64);
+    put_u32(&mut file, 20, 1); // e_version
+    put_u64(&mut file, 24, entry);
+    put_u64(&mut file, 32, ELF_HEADER_SIZE as u64); // e_phoff
+    put_u64(&mut file, 40, 0); // e_shoff (patched below)
+    put_u32(&mut file, 48, 0); // e_flags
+    put_u16(&mut file, 52, ELF_HEADER_SIZE as u16);
+    put_u16(&mut file, 54, PROGRAM_HEADER_SIZE as u16);
+    put_u16(&mut file, 56, phnum as u16);
+    put_u16(&mut file, 58, 64); // e_shentsize
+    put_u16(&mut file, 60, 0); // e_shnum (patched below)
+    put_u16(&mut file, 62, 0); // e_shstrndx (patched below)
+
+    let mut offset = ELF_HEADER_SIZE;
+    write_program_header(
+        &mut file[offset..offset + PROGRAM_HEADER_SIZE],
+        PT_LOAD,
+        PF_R,
+        0,
+        0,
+        header_end as u64,
+        header_end as u64,
+        PAGE,
+    );
+    offset += PROGRAM_HEADER_SIZE;
+    for segment in segments {
+        write_program_header(
+            &mut file[offset..offset + PROGRAM_HEADER_SIZE],
+            PT_LOAD,
+            segment.flags,
+            segment.offset,
+            segment.vaddr,
+            segment.filesz,
+            segment.memsz,
+            PAGE,
+        );
+        offset += PROGRAM_HEADER_SIZE;
+    }
+    write_program_header(
+        &mut file[offset..offset + PROGRAM_HEADER_SIZE],
+        PT_DYNAMIC,
+        PF_R,
+        dynamic.offset,
+        dynamic.vaddr,
+        dynamic.filesz,
+        dynamic.filesz,
+        8,
+    );
+    offset += PROGRAM_HEADER_SIZE;
+    write_program_header(
+        &mut file[offset..offset + PROGRAM_HEADER_SIZE],
+        PT_GNU_STACK,
+        PF_R | PF_W,
+        0,
+        0,
+        0,
+        0,
+        0x10,
+    );
+
+    for segment in segments {
+        let start = segment.offset as usize;
+        let end = start
+            .checked_add(segment.data.len())
+            .ok_or_else(|| "segment offset overflow".to_string())?;
+        if file.len() < end {
+            file.resize(end, 0);
+        }
+        file[start..end].copy_from_slice(&segment.data);
+    }
+
+    // Section header table for the mapped segments and dynamic tables.
+    let mut shstrtab = vec![0u8];
+    let mut name_offsets = Vec::with_capacity(sections.len());
+    for section in sections {
+        name_offsets.push(shstrtab.len() as u32);
+        shstrtab.extend_from_slice(section.name.as_bytes());
+        shstrtab.push(0);
+    }
+    let shstrtab_name = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".shstrtab\0");
+    let shstrtab_offset = file.len() as u64;
+    file.extend_from_slice(&shstrtab);
+
+    let section_table_offset = align_up_usize(file.len(), 8);
+    let count = 1 + sections.len() + 1;
+    file.resize(section_table_offset + count * 64, 0);
+    put_u64(&mut file, 40, section_table_offset as u64);
+    put_u16(&mut file, 60, count as u16);
+    put_u16(&mut file, 62, (count - 1) as u16);
+
+    let base = section_table_offset;
+    for (index, section) in sections.iter().enumerate() {
+        if section.offset + section.size > file.len() as u64 {
+            return Err(format!(
+                "section `{}` extends past the rebuilt file",
+                section.name
+            ));
+        }
+        let header = base + (index + 1) * 64;
+        put_u32(&mut file, header, name_offsets[index]);
+        put_u32(&mut file, header + 4, section.sh_type);
+        put_u64(&mut file, header + 8, section.sh_flags);
+        put_u64(&mut file, header + 16, section.addr);
+        put_u64(&mut file, header + 24, section.offset);
+        put_u64(&mut file, header + 32, section.size);
+        put_u32(&mut file, header + 40, section.link);
+        put_u32(&mut file, header + 44, section.info);
+        put_u64(&mut file, header + 48, section.align.max(1));
+        put_u64(&mut file, header + 56, section.entsize);
+    }
+    let shstr_header = base + (count - 1) * 64;
+    put_u32(&mut file, shstr_header, shstrtab_name);
+    put_u32(&mut file, shstr_header + 4, 3); // SHT_STRTAB
+    put_u64(&mut file, shstr_header + 24, shstrtab_offset);
+    put_u64(&mut file, shstr_header + 32, shstrtab.len() as u64);
+    put_u64(&mut file, shstr_header + 48, 1);
+
+    Ok(file)
 }
 
 fn write_image(

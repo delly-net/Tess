@@ -116,6 +116,7 @@ struct Options {
     target: Option<String>,
     entry: Option<String>,
     print_map: bool,
+    shared: bool,
 }
 
 fn run(args: &[String]) -> Result<u8, String> {
@@ -140,7 +141,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M22E)");
+                println!("tessc {VERSION} (M0-M22F)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -176,6 +177,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 options.entry = Some(arg["--entry=".len()..].to_string());
             }
             "--print-map" => options.print_map = true,
+            "--shared" => options.shared = true,
             "--target" => {
                 index += 1;
                 let value = args
@@ -1484,6 +1486,7 @@ fn run_link(paths: &[String], options: &Options) -> Result<u8, String> {
         target,
         entry: options.entry.clone(),
         print_map: options.print_map,
+        shared: options.shared,
     };
     match crate::link::link(&link_options) {
         Ok(summary) => {
@@ -2548,7 +2551,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M22E, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22F, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
@@ -2567,7 +2570,7 @@ fn print_help() {
            tessc abi diff <a.json> <b.json>
            tessc build-runtime [--target <triple>] [-o <archive>]
            tessc link [-o <output>] [--entry <symbol>] [--target <triple>]
-                      [--print-map] <object-or-archive>...
+                      [--shared] [--print-map] <object-or-archive>...
 
          Options:
            -h, --help              Print this help
@@ -2593,6 +2596,7 @@ fn print_help() {
            --library <path>         `abi verify`: cross-check a loaded library (M12)
            --target <triple>        `build-runtime`/`link`: target triple (M22A: x86_64-unknown-linux-gnu)
            --entry <symbol>         `link`: entry symbol (default `_start`, M22A)
+           --shared                 `link`: emit an ET_DYN shared object (`.so`, M22F)
            --print-map              `link`: print the resolved symbol map (M22A)
 "
     );

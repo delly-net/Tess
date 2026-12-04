@@ -1,4 +1,4 @@
-//! `tess-link` — self-hosted ELF64 linker (v0.5 M22A/M22B).
+//! `tess-link` — self-hosted ELF64 linker (v0.5 M22A/M22B/M22F).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -60,6 +60,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 options.target = arg["--target=".len()..].to_string();
             }
             "--print-map" => options.print_map = true,
+            "--shared" => options.shared = true,
             _ if arg.starts_with('-') => return Err(format!("unknown option `{arg}`")),
             _ => options.inputs.push(PathBuf::from(arg)),
         }
@@ -89,17 +90,18 @@ fn run(args: &[String]) -> Result<u8, String> {
 
 fn print_help() {
     println!(
-        "tess-link — Tess self-hosted ELF64 linker (v0.5 M22A/M22B)
+        "tess-link — Tess self-hosted ELF64 linker (v0.5 M22A/M22B/M22F)
 
          Usage:
            tess-link [-o <output>] [--entry <symbol>] [--target <triple>]
-                     [--print-map] <object-or-archive>...
+                     [--shared] [--print-map] <object-or-archive>...
 
          Options:
            -h, --help              Print this help
            -o, --output <path>     Output executable (default `a.out`)
            --entry <symbol>        Entry symbol (default `_start`)
-           --target <triple>       Target triple (M22A/M22B: x86_64-unknown-linux-gnu)
+           --target <triple>       Target triple (M22A/M22B/M22F: x86_64-unknown-linux-gnu)
+           --shared                Emit an ET_DYN shared object (M22F)
            --print-map             Print the resolved symbol map
 "
     );
