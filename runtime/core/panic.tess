@@ -9,6 +9,9 @@
 //     `span`, `notes`, `fixes` and `stack`;
 //   * both exit the process with status 1 through the shim's `tess_rt_exit`.
 //
+// M21H: when a C ABI wrapper has armed the FFI guard, the panic is recorded as
+// an FFI error and longjmps back to the wrapper instead of exiting.
+//
 // Frame names and the source file are C string pointers (the v0.4 logical
 // paths emitted by the compiler), matching `runtime.c`. All output goes
 // through raw `write(2)` system calls, so no libc symbol is referenced.
@@ -51,6 +54,15 @@ fn __tess_rt_frame_lines() -> Int {
 }
 
 fn __tess_rt_scratch() -> Int {
+}
+
+fn __tess_rt_ffi_guard_active() -> Int {
+}
+
+fn __tess_rt_ffi_guard_jump() -> Unit {
+}
+
+fn __tess_ffi_set_guard_error(code: Int, code_length: Int, message: Int, length: Int) -> Unit {
 }
 
 fn rt_load(address: Int) -> Int {
@@ -199,6 +211,17 @@ fn rt_frame_line(index: Int) -> Int {
 }
 
 fn rt_report_panic(code: String, message: Int, length: Int) -> Unit {
+    // At a C ABI boundary the guard records the code/message and longjmps
+    // back to the wrapper's setjmp; the normal report below is skipped.
+    if (__tess_rt_ffi_guard_active() != 0) {
+        __tess_ffi_set_guard_error(
+            __tess_str_data(code),
+            __tess_str_len(code),
+            message,
+            length
+        );
+        __tess_rt_ffi_guard_jump();
+    }
     let state: Int = __tess_rt_panic_state();
     let file: Int = rt_load(state);
     let line: Int = rt_load(state + 8);

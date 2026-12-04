@@ -1,7 +1,8 @@
-//! Integration tests for v0.5 M21A–M21G: unsafe memory intrinsics, the
+//! Integration tests for v0.5 M21A–M21H: unsafe memory intrinsics, the
 //! self-hosted runtime archive, the mmap-backed allocator, core string and
 //! array primitives, scalar/floating-point formatting, panic/io/path/fs/cli,
-//! process pipes and the FFI boundary (views, error records, Result builders).
+//! process pipes, the FFI boundary (views, error records, Result builders) and
+//! the FFI guard (armed panics longjmp back to the C wrapper).
 //!
 //! The archive/allocator tests require a Linux x86-64 host (the M21
 //! `build-runtime` slice); the `cc` link tests are skipped when no C compiler
@@ -137,6 +138,10 @@ fn build_runtime_archive_is_deterministic() {
     assert!(text.contains("cli.o/"), "archive is missing cli.o");
     assert!(text.contains("process.o/"), "archive is missing process.o");
     assert!(text.contains("ffi.o/"), "archive is missing ffi.o");
+    assert!(
+        text.contains("ffi_guard.o/"),
+        "archive is missing ffi_guard.o"
+    );
     assert!(text.contains("shim.o/"), "archive is missing shim.o");
     assert!(text.contains("start.o/"), "archive is missing start.o");
 }
@@ -1148,6 +1153,126 @@ int main(void) {
         run.status.code(),
         Some(0),
         "ffi harness failed with status {:?}: stdout={} stderr={}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn runtime_ffi_guard_link_and_run() {
+    let Some(cc) = tessc::codegen::find_cc() else {
+        eprintln!("skipping runtime ffi guard probe: no C compiler (`cc`) found");
+        return;
+    };
+    let dir = temp_dir("ffi-guard");
+    let archive = dir.join("libtessrt.a");
+    build_runtime(&archive);
+
+    let harness = dir.join("ffi_guard.c");
+    fs::write(
+        &harness,
+        r#"#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+typedef struct { const unsigned char *data; int64_t len; } View;
+
+extern jmp_buf *tess_ffi_jmp_buffer(void);
+extern void tess_ffi_guard_arm(void);
+extern void tess_ffi_guard_disarm(void);
+extern View tess_abi_last_error(void);
+extern void tess_panic_overflow(void);
+extern void tess_panic_div_zero(void);
+extern void tess_panic_bounds(int64_t index, int64_t length);
+
+static int check(View view, const char *expect) {
+    size_t length = strlen(expect);
+    if (view.len != (int64_t)length) return 0;
+    return memcmp(view.data, expect, length) == 0;
+}
+
+int main(void) {
+    volatile int jumped = 0;
+    volatile int code = 0;
+
+    code = setjmp(*tess_ffi_jmp_buffer());
+    if (code != 0) {
+        jumped = code;
+    } else {
+        tess_ffi_guard_arm();
+        tess_panic_overflow();
+        return 90;
+    }
+    if (jumped == 0) return 1;
+    if (!check(tess_abi_last_error(), "{\"code\":\"R1001\",\"message\":\"integer overflow\"}")) return 2;
+
+    /* A second arm/longjmp cycle reuses the same buffer. */
+    jumped = 0;
+    code = setjmp(*tess_ffi_jmp_buffer());
+    if (code != 0) {
+        jumped = code;
+    } else {
+        tess_ffi_guard_arm();
+        tess_panic_div_zero();
+        return 91;
+    }
+    if (jumped == 0) return 3;
+    if (!check(tess_abi_last_error(), "{\"code\":\"R1003\",\"message\":\"division by zero\"}")) return 4;
+
+    /* The formatted bounds message crosses the guard unchanged. */
+    jumped = 0;
+    code = setjmp(*tess_ffi_jmp_buffer());
+    if (code != 0) {
+        jumped = code;
+    } else {
+        tess_ffi_guard_arm();
+        tess_panic_bounds(7, 3);
+        return 92;
+    }
+    if (jumped == 0) return 5;
+    if (!check(tess_abi_last_error(), "{\"code\":\"R1002\",\"message\":\"index out of bounds: index 7, length 3\"}")) return 6;
+
+    /* After longjmp the guard is disarmed: an unarmed panic exits 1. */
+    pid_t child = fork();
+    if (child == 0) {
+        tess_panic_overflow();
+        _exit(93);
+    }
+    if (child < 0) return 7;
+    int status = 0;
+    if (waitpid(child, &status, 0) != child) return 8;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 1) return 9;
+
+    return 0;
+}
+"#,
+    )
+    .expect("write guard harness");
+
+    let executable = dir.join("harness");
+    let link = Command::new(&cc)
+        .arg("-o")
+        .arg(&executable)
+        .arg(&harness)
+        .arg(&archive)
+        .output()
+        .expect("link harness");
+    assert!(
+        link.status.success(),
+        "linking libtessrt.a failed: {}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+
+    let run = Command::new(&executable).output().expect("run harness");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "ffi guard harness failed with status {:?}: stdout={} stderr={}",
         run.status.code(),
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)

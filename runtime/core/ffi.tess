@@ -25,8 +25,10 @@
 //   TessResult { int64_t tag; void *payload; ... }                 (24 bytes)
 //   TessError  { int64_t code; TessStr *message; }                 (16 bytes)
 //
-// Not covered by this slice: `tess_ffi_jmp_buffer` and the setjmp/longjmp
-// guard (they must be wired into `panic.tess` first) and the plugin runtime
+// M21H adds the guard error record used when a panic crosses an FFI boundary:
+// `tess_ffi_set_guard_error` stores `{"code":"R1xxx","message":"..."}` while
+// `panic.tess` performs the longjmp. The guard buffer/arm/disarm symbols live
+// in `runtime/platform/linux/ffi_guard.s`. Not covered yet: the plugin runtime
 // (`tess_plugin_*`, SHA-256, dlopen), which depends on M22's libc dynamic
 // linking.
 
@@ -201,17 +203,58 @@ fn rt_build_error(code: Int, message: Int, length: Int) -> Int {
     return result;
 }
 
-fn rt_set_error(code: Int, message: Int, length: Int) -> Unit {
+/// Build `{"code":"<code>","message":"..."}` for a panic raised at an FFI
+/// boundary. `code` is a C byte string such as `R1001`; runtime.c keeps the
+/// code quoted, unlike the numeric `tess_ffi_set_error` form.
+fn rt_build_error_literal(
+    code: Int,
+    code_length: Int,
+    message: Int,
+    length: Int,
+) -> Int {
+    var text_length: Int = length;
+    if (text_length < 0) {
+        text_length = 0;
+    }
+    var literal_length: Int = code_length;
+    if (literal_length < 0) {
+        literal_length = 0;
+    }
+    let capacity: Int = 64 + literal_length + text_length * 6 + 1;
+    let buffer: Int = __tess_alloc(capacity);
+    if (buffer == 0) {
+        return 0;
+    }
+    var at: Int = 0;
+    at = rt_put_text(buffer, at, "{\"code\":\"");
+    if (literal_length > 0 && code != 0) {
+        rt_copy(buffer + at, code, literal_length);
+        at = at + literal_length;
+    }
+    at = rt_put_text(buffer, at, "\",\"message\":\"");
+    at = rt_put_escaped(buffer, at, message, text_length);
+    at = rt_put_text(buffer, at, "\"}");
+    let result: Int = __tess_str_new(buffer, at);
+    __tess_free(buffer);
+    return result;
+}
+
+/// Release the previous error record and store `text` (0 clears it).
+fn rt_set_error_text(text: Int) -> Unit {
     let state: Int = __tess_rt_ffi_state();
     let previous: Int = rt_load(state);
     if (previous != 0) {
         __tess_str_release(previous);
         rt_store(state, 0);
     }
-    let text: Int = rt_build_error(code, message, length);
     if (text != 0) {
         rt_store(state, text);
     }
+    return;
+}
+
+fn rt_set_error(code: Int, message: Int, length: Int) -> Unit {
+    rt_set_error_text(rt_build_error(code, message, length));
     return;
 }
 
@@ -242,6 +285,18 @@ pub fn tess_ffi_set_error_from_handle(code: Int, message: Int) -> Unit {
 /// Record error 9002 (invalid argument) with a NUL-terminated message.
 pub fn tess_ffi_set_invalid(message: Int) -> Unit {
     rt_set_error(9002, message, rt_cstring_length(message));
+    return;
+}
+
+/// Record a panic raised at an FFI boundary as `{"code":"R1xxx",...}`.
+/// `panic.tess` calls this before jumping back to the armed C wrapper.
+pub fn tess_ffi_set_guard_error(
+    code: Int,
+    code_length: Int,
+    message: Int,
+    length: Int,
+) -> Unit {
+    rt_set_error_text(rt_build_error_literal(code, code_length, message, length));
     return;
 }
 

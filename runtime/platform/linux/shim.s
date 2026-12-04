@@ -54,12 +54,16 @@ tess_cli_state_area:
 tess_error_area:
 	.zero 512
 
-# FFI boundary state: recorded error TessStr pointer, guard flag, guard buffer
-# (the setjmp/longjmp equivalent is deferred until panic.tess is wired to it).
+# FFI boundary state: recorded error TessStr pointer, guard flag, longjmp hook
+# and the jmp_buf-sized guard buffer. The first two quads are the M21G layout;
+# the guard hook/buffer are appended so ffi.tess offsets stay unchanged.
+# glibc's jmp_buf is 200 bytes on x86-64; 256 is kept for headroom.
+	.globl tess_ffi_state_area
 tess_ffi_state_area:
 	.quad 0
 	.quad 0
-	.zero 64
+	.quad 0
+	.zero 256
 
 # Returned by `tess_abi_last_error` when no error has been recorded.
 tess_ffi_empty_string:
@@ -186,6 +190,34 @@ tess_rt_envp:
 	.type tess_rt_ffi_state, @function
 tess_rt_ffi_state:
 	leaq tess_ffi_state_area(%rip), %rax
+	ret
+
+# tess_rt_ffi_guard_active() -> 1 while a C ABI wrapper has armed the guard.
+	.globl tess_rt_ffi_guard_active
+	.type tess_rt_ffi_guard_active, @function
+tess_rt_ffi_guard_active:
+	leaq tess_ffi_state_area(%rip), %rax
+	movq 8(%rax), %rax
+	ret
+
+# tess_rt_ffi_guard_jump(): called by panic.tess after recording the guard
+# error. When armed, clear the flag and jump through the hook installed by
+# `ffi_guard.o`; otherwise return so the normal panic report runs. This unit
+# stays libc-free: the longjmp thunk lives in the separately pulled member.
+	.globl tess_rt_ffi_guard_jump
+	.type tess_rt_ffi_guard_jump, @function
+tess_rt_ffi_guard_jump:
+	leaq tess_ffi_state_area(%rip), %rax
+	movq 8(%rax), %rdx
+	testq %rdx, %rdx
+	je .Ltess_ffi_guard_jump_done
+	movq 16(%rax), %rcx
+	testq %rcx, %rcx
+	je .Ltess_ffi_guard_jump_done
+	xorl %edx, %edx
+	movq %rdx, 8(%rax)
+	call *%rcx
+.Ltess_ffi_guard_jump_done:
 	ret
 
 # The 16-byte C ABI views below return {data, len} in rax:rdx (SysV), which the
