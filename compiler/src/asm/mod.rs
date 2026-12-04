@@ -1078,19 +1078,34 @@ fn encode_mov_extend(
         _ => return Err(format!("unsupported extension `{mnemonic}`")),
     };
     let (source, destination) = (&operands[0], &operands[1]);
-    let (source_number, actual_width) =
-        gpr(source).ok_or_else(|| format!("`{mnemonic}` source must be a register"))?;
-    if actual_width != source_width {
-        return Err(format!(
-            "`{mnemonic}` source width mismatch (got {actual_width} bytes)"
-        ));
-    }
     let (destination_number, destination_width) =
         gpr(destination).ok_or_else(|| format!("`{mnemonic}` destination must be a register"))?;
     let expected_destination = if wide { 8 } else { 4 };
     if destination_width != expected_destination {
         return Err(format!("`{mnemonic}` destination width mismatch"));
     }
+    let source_number = match source {
+        Operand::Reg(Reg::Gpr(number, actual_width)) => {
+            if *actual_width != source_width {
+                return Err(format!(
+                    "`{mnemonic}` source width mismatch (got {actual_width} bytes)"
+                ));
+            }
+            *number
+        }
+        Operand::Mem(mem) => {
+            // The mnemonic fixes the loaded width; the memory operand carries
+            // no width of its own.
+            emit_rex(out, wide, destination_number, 0, mem.base.unwrap_or(0));
+            if instruction > 0xff {
+                out.bytes.push((instruction >> 8) as u8);
+            }
+            out.bytes.push(instruction as u8);
+            emit_mem(out, mem, destination_number, &Labels::new(), 0, 0);
+            return Ok(());
+        }
+        _ => return Err(format!("`{mnemonic}` source must be a register or memory")),
+    };
     emit_rex(out, wide, destination_number, 0, source_number);
     if instruction > 0xff {
         out.bytes.push((instruction >> 8) as u8);

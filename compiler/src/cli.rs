@@ -139,7 +139,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M22A)");
+                println!("tessc {VERSION} (M0-M21B)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -927,10 +927,10 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
     }
 }
 
-/// Build the Tess runtime static archive (v0.5 M21A).
+/// Build the Tess runtime static archive (v0.5 M21B).
 ///
-/// M21A compiles `runtime/core/mem.tess` with the self-hosted assembler and
-/// archives it together with `runtime/platform/linux/shim.s`; M22A adds
+/// M21B compiles `runtime/core/{mem,string,format}.tess`, each as its own root
+/// module, and archives them with `runtime/platform/linux/shim.s`; M22A adds
 /// `runtime/platform/linux/start.s` (`_start`/`tess_exit`/`tess_set_args`) to
 /// the same archive so `tessc link` can produce a static executable. Only the
 /// host Linux x86_64 target is supported in this slice; the default link path
@@ -951,13 +951,6 @@ fn run_build_runtime(options: &Options) -> Result<u8, String> {
     let runtime_dir = env::var_os("TESS_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("runtime"));
-    let core = runtime_dir.join("core").join("mem.tess");
-    if !core.is_file() {
-        return Err(format!(
-            "runtime source not found: {} (set TESS_RUNTIME_DIR or run from the repository root)",
-            core.display()
-        ));
-    }
     let shim = runtime_dir.join("platform").join("linux").join("shim.s");
     if !shim.is_file() {
         return Err(format!("platform shim not found: {}", shim.display()));
@@ -967,101 +960,138 @@ fn run_build_runtime(options: &Options) -> Result<u8, String> {
         return Err(format!("entry shim not found: {}", start.display()));
     }
 
-    let mut extern_names = std::collections::HashSet::new();
-    let mut extern_symbols: HashMap<String, String> = HashMap::new();
-    for (surface, symbol) in [
-        ("__tess_rt_state", "tess_rt_state"),
-        ("__tess_rt_arena", "tess_rt_arena"),
-        ("__tess_rt_arena_len", "tess_rt_arena_len"),
-    ] {
-        extern_names.insert(surface.to_string());
-        extern_symbols.insert(surface.to_string(), symbol.to_string());
-    }
+    // Each runtime source is compiled as its own root module. Cross-module
+    // dependencies are compiler-injected externs that lower to the C ABI
+    // symbols exported by the sibling modules, so no code is concatenated and
+    // each archive member keeps its own local labels.
+    let modules: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        (
+            "mem.tess",
+            vec![
+                ("__tess_rt_state", "tess_rt_state"),
+                ("__tess_rt_mmap", "tess_rt_mmap"),
+                ("__tess_rt_munmap", "tess_rt_munmap"),
+            ],
+        ),
+        (
+            "string.tess",
+            vec![("__tess_alloc", "tess_alloc"), ("__tess_free", "tess_free")],
+        ),
+        (
+            "format.tess",
+            vec![
+                ("__tess_alloc", "tess_alloc"),
+                ("__tess_free", "tess_free"),
+                ("__tess_str_new", "tess_str_new"),
+            ],
+        ),
+    ];
 
-    let loaded = module::load_graph(&core, &module::StdlibRoots::default())?;
-    let (loaded, table, diagnostics) = analyze_loaded(loaded, &extern_names);
-    let errors = print_module_diagnostics(&diagnostics, &loaded.graph, options.json);
-    if errors > 0 {
-        return Ok(1);
-    }
+    let object_format = crate::obj::ObjectFormat::host();
+    let extension = object_format.extension();
+    let mut members: Vec<(String, Vec<u8>)> = Vec::new();
+    for (file, extern_pairs) in &modules {
+        let source = runtime_dir.join("core").join(file);
+        if !source.is_file() {
+            return Err(format!(
+                "runtime source not found: {} (set TESS_RUNTIME_DIR or run from the repository root)",
+                source.display()
+            ));
+        }
 
-    let mut mir = match crate::lower::lower_program_with_externs(
-        &loaded.graph.lowered,
-        &table,
-        &target,
-        &extern_names,
-        &extern_symbols,
-    ) {
-        Ok(mir) => mir,
-        Err(diagnostics) => {
-            let mapped = diagnostics
-                .into_iter()
-                .map(|diagnostic| loaded.graph.map_lowered_diagnostic(diagnostic))
-                .collect::<Vec<_>>();
-            print_module_diagnostics(&mapped, &loaded.graph, options.json);
+        let mut extern_names = std::collections::HashSet::new();
+        let mut extern_symbols: HashMap<String, String> = HashMap::new();
+        for (surface, symbol) in extern_pairs {
+            extern_names.insert((*surface).to_string());
+            extern_symbols.insert((*surface).to_string(), (*symbol).to_string());
+        }
+
+        let loaded = module::load_graph(&source, &module::StdlibRoots::default())?;
+        let (loaded, table, diagnostics) = analyze_loaded(loaded, &extern_names);
+        let errors = print_module_diagnostics(&diagnostics, &loaded.graph, options.json);
+        if errors > 0 {
             return Ok(1);
         }
-    };
 
-    // Expose `pub fn tess_alloc` as the C ABI symbol `tess_alloc` required by
-    // generated code and C consumers. Non-root module functions would need
-    // mangled names; M21A keeps the runtime in the root module.
-    let mut renames: HashMap<String, String> = HashMap::new();
-    for decl in &loaded.graph.lowered.decls {
-        if let crate::ast::Decl::Fn(function) = decl {
-            if matches!(function.visibility, crate::ast::Visibility::Public) {
-                renames.insert(
-                    format!("tess_fn_{}", function.name.name),
-                    function.name.name.clone(),
-                );
+        let mut mir = match crate::lower::lower_program_with_externs(
+            &loaded.graph.lowered,
+            &table,
+            &target,
+            &extern_names,
+            &extern_symbols,
+        ) {
+            Ok(mir) => mir,
+            Err(diagnostics) => {
+                let mapped = diagnostics
+                    .into_iter()
+                    .map(|diagnostic| loaded.graph.map_lowered_diagnostic(diagnostic))
+                    .collect::<Vec<_>>();
+                print_module_diagnostics(&mapped, &loaded.graph, options.json);
+                return Ok(1);
+            }
+        };
+
+        // Expose every `pub fn` under its bare C ABI name. Runtime modules are
+        // roots here, but stripping a `module::` prefix keeps this correct if a
+        // future source switches to the module graph.
+        let mut renames: HashMap<String, String> = HashMap::new();
+        for decl in &loaded.graph.lowered.decls {
+            if let crate::ast::Decl::Fn(function) = decl {
+                if matches!(function.visibility, crate::ast::Visibility::Public) {
+                    let declared = function.name.name.clone();
+                    let bare = declared
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(declared.as_str())
+                        .to_string();
+                    renames.insert(format!("tess_fn_{declared}"), bare);
+                }
             }
         }
-    }
-    crate::lower::rename_symbols(&mut mir, &renames);
+        crate::lower::rename_symbols(&mut mir, &renames);
 
-    let verify_errors = mir.verify();
-    if !verify_errors.is_empty() {
-        eprintln!(
-            "tessc: internal MIR verification failed for runtime ({} error(s))",
-            verify_errors.len()
-        );
-        for error in verify_errors.iter().take(20) {
-            eprintln!("tessc:   {error}");
+        let verify_errors = mir.verify();
+        if !verify_errors.is_empty() {
+            eprintln!(
+                "tessc: internal MIR verification failed for runtime module `{file}` ({} error(s))",
+                verify_errors.len()
+            );
+            for error in verify_errors.iter().take(20) {
+                eprintln!("tessc:   {error}");
+            }
+            return Ok(2);
         }
-        return Ok(2);
-    }
 
-    let assembly = crate::backend::x86_64::emit_module(&mir, options.json_errors)
-        .map_err(|message| format!("tessc: runtime code generation failed: {message}"))?;
-    let format = crate::obj::ObjectFormat::host();
-    let core_object = crate::asm::assemble(&assembly, format)
-        .map_err(|message| format!("tess-asm: runtime error: {message}"))?;
-    let core_bytes = core_object
-        .write()
-        .map_err(|message| format!("tess-obj: runtime error: {message}"))?;
+        let assembly =
+            crate::backend::x86_64::emit_module(&mir, options.json_errors).map_err(|message| {
+                format!("tessc: runtime module `{file}` code generation failed: {message}")
+            })?;
+        let object = crate::asm::assemble(&assembly, object_format)
+            .map_err(|message| format!("tess-asm: {file}: {message}"))?;
+        let bytes = object
+            .write()
+            .map_err(|message| format!("tess-obj: {file}: {message}"))?;
+        let stem = file.strip_suffix(".tess").unwrap_or(file);
+        members.push((format!("{stem}.{extension}"), bytes));
+    }
 
     let shim_source = fs::read_to_string(&shim)
         .map_err(|err| format!("cannot read {}: {err}", shim.display()))?;
-    let shim_object = crate::asm::assemble(&shim_source, format)
+    let shim_object = crate::asm::assemble(&shim_source, object_format)
         .map_err(|message| format!("tess-asm: shim error: {message}"))?;
     let shim_bytes = shim_object
         .write()
         .map_err(|message| format!("tess-obj: shim error: {message}"))?;
+    members.push((format!("shim.{extension}"), shim_bytes));
 
     let start_source = fs::read_to_string(&start)
         .map_err(|err| format!("cannot read {}: {err}", start.display()))?;
-    let start_object = crate::asm::assemble(&start_source, format)
+    let start_object = crate::asm::assemble(&start_source, object_format)
         .map_err(|message| format!("tess-asm: start error: {message}"))?;
     let start_bytes = start_object
         .write()
         .map_err(|message| format!("tess-obj: start error: {message}"))?;
-
-    let extension = format.extension();
-    let members = vec![
-        (format!("mem.{extension}"), core_bytes),
-        (format!("shim.{extension}"), shim_bytes),
-        (format!("start.{extension}"), start_bytes),
-    ];
+    members.push((format!("start.{extension}"), start_bytes));
     let archive = crate::obj::archive::write_archive(&members)
         .map_err(|message| format!("tess-ar: error: {message}"))?;
 
@@ -2136,7 +2166,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M22A, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M21B, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...

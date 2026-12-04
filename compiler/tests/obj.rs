@@ -249,6 +249,10 @@ corpus:\n\
 \tleaq -8(%rbp), %rax\n\
 \tleaq 8(%rax), %rax\n\
 \tmovsbq %al, %rax\n\
+\tmovzbq (%rcx), %rax\n\
+\tmovsbq 8(%rcx), %rax\n\
+\tmovzwq (%rcx), %rax\n\
+\tmovslq (%rcx), %rax\n\
 \tmovzwq %ax, %rax\n\
 \tmovslq %eax, %rax\n\
 \tmovzbl %al, %eax\n\

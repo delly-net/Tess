@@ -1,9 +1,10 @@
-//! Integration tests for v0.5 M21A: unsafe memory intrinsics, the self-hosted
-//! runtime archive and the first Tess allocator module.
+//! Integration tests for v0.5 M21A/M21B: unsafe memory intrinsics, the
+//! self-hosted runtime archive, the mmap-backed allocator, core string
+//! primitives and scalar formatting.
 //!
-//! The archive/allocator tests require a Linux x86-64 host (the M21A
-//! `build-runtime` slice); the `cc` link test is skipped when no C compiler is
-//! available, matching the existing toolchain-probe tests.
+//! The archive/allocator tests require a Linux x86-64 host (the M21A/M21B
+//! `build-runtime` slice); the `cc` link tests are skipped when no C compiler
+//! is available, matching the existing toolchain-probe tests.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -124,7 +125,10 @@ fn build_runtime_archive_is_deterministic() {
     assert!(first_bytes.starts_with(b"!<arch>\n"));
     let text = String::from_utf8_lossy(&first_bytes);
     assert!(text.contains("mem.o/"), "archive is missing mem.o");
+    assert!(text.contains("string.o/"), "archive is missing string.o");
+    assert!(text.contains("format.o/"), "archive is missing format.o");
     assert!(text.contains("shim.o/"), "archive is missing shim.o");
+    assert!(text.contains("start.o/"), "archive is missing start.o");
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -152,11 +156,18 @@ int main(void) {
     *(long *)b = 456;
     if (*(long *)a != 123 || *(long *)b != 456) return 2;
     tess_free(a);
+    tess_free(b);
     long c = tess_alloc(16);
     if (c == 0) return 3;
     if (c != a) return 4;
-    tess_free(b);
     tess_free(c);
+    /* Large requests use a dedicated mmap and are returned to the OS. */
+    long big = tess_alloc(200000);
+    if (big == 0) return 5;
+    ((char *)big)[0] = 7;
+    ((char *)big)[199999] = 9;
+    if (((char *)big)[0] != 7 || ((char *)big)[199999] != 9) return 6;
+    tess_free(big);
     return 0;
 }
 "#,
@@ -182,6 +193,130 @@ int main(void) {
         run.status.code(),
         Some(0),
         "allocator harness failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn runtime_strings_and_format_link_and_run() {
+    let Some(cc) = tessc::codegen::find_cc() else {
+        eprintln!("skipping runtime string probe: no C compiler (`cc`) found");
+        return;
+    };
+    let dir = temp_dir("strings");
+    let archive = dir.join("libtessrt.a");
+    build_runtime(&archive);
+
+    let harness = dir.join("strings.c");
+    fs::write(
+        &harness,
+        r#"#include <stdint.h>
+#include <string.h>
+
+typedef struct { int64_t rc; int64_t len; char *data; } TessStr;
+extern void *tess_alloc(long);
+extern void tess_free(void *);
+extern TessStr *tess_str_new(const char *, long);
+extern TessStr *tess_str_retain(TessStr *);
+extern void tess_str_release(TessStr *);
+extern long tess_str_len(TessStr *);
+extern TessStr *tess_str_concat(TessStr *, TessStr *);
+extern long tess_str_eq(TessStr *, TessStr *);
+extern long tess_str_cmp(TessStr *, TessStr *);
+extern long tess_str_contains(TessStr *, TessStr *);
+extern long tess_str_starts_with(TessStr *, TessStr *);
+extern long tess_str_ends_with(TessStr *, TessStr *);
+extern TessStr *tess_str_trim(TessStr *);
+extern TessStr *tess_str_to_upper(TessStr *);
+extern TessStr *tess_str_to_lower(TessStr *);
+extern TessStr *tess_i64_to_str(long);
+extern TessStr *tess_bool_to_str(long);
+extern TessStr *tess_char_to_str(long);
+
+static int eq(TessStr *s, const char *lit) {
+    long n = (long)strlen(lit);
+    return s != 0 && s->len == n && memcmp(s->data, lit, (size_t)n) == 0;
+}
+
+int main(void) {
+    /* Force several 64 KiB heap chunks, then free everything. */
+    void *blocks[512];
+    for (int i = 0; i < 512; i++) {
+        blocks[i] = tess_alloc(256);
+        if (!blocks[i]) return 1;
+        memset(blocks[i], i & 0xFF, 256);
+    }
+    for (int i = 0; i < 512; i++) {
+        if (((unsigned char *)blocks[i])[255] != (unsigned char)(i & 0xFF)) return 2;
+        tess_free(blocks[i]);
+    }
+
+    TessStr *hello = tess_str_new("hello", 5);
+    TessStr *world = tess_str_new("world", 5);
+    if (!hello || !world) return 10;
+    if (tess_str_len(hello) != 5) return 11;
+    TessStr *both = tess_str_concat(hello, world);
+    if (!eq(both, "helloworld")) return 12;
+    if (tess_str_eq(hello, world) != 0) return 13;
+    if (tess_str_eq(both, both) != 1) return 14;
+    if (tess_str_cmp(hello, world) >= 0) return 15;
+    if (tess_str_contains(both, world) != 1) return 16;
+    if (tess_str_starts_with(both, hello) != 1) return 17;
+    if (tess_str_ends_with(both, world) != 1) return 18;
+    TessStr *padded = tess_str_new("  Hi\t\n", 6);
+    TessStr *trimmed = tess_str_trim(padded);
+    if (!eq(trimmed, "Hi")) return 19;
+    TessStr *upper = tess_str_to_upper(hello);
+    TessStr *lower = tess_str_to_lower(world);
+    if (!eq(upper, "HELLO")) return 20;
+    if (!eq(lower, "world")) return 21;
+    tess_str_release(tess_str_retain(hello));
+    tess_str_release(hello);
+    tess_str_release(world);
+    tess_str_release(both);
+    tess_str_release(padded);
+    tess_str_release(trimmed);
+    tess_str_release(upper);
+    tess_str_release(lower);
+
+    if (!eq(tess_i64_to_str(0), "0")) return 30;
+    if (!eq(tess_i64_to_str(42), "42")) return 31;
+    if (!eq(tess_i64_to_str(-42), "-42")) return 32;
+    if (!eq(tess_i64_to_str(INT64_MIN), "-9223372036854775808")) return 33;
+    if (!eq(tess_bool_to_str(1), "true")) return 34;
+    if (!eq(tess_bool_to_str(0), "false")) return 35;
+    if (!eq(tess_char_to_str(65), "A")) return 36;
+    TessStr *zhong = tess_char_to_str(20013);
+    if (!eq(zhong, "\xE4\xB8\xAD")) return 37;
+    if (!eq(tess_char_to_str(0xD800), "\xEF\xBF\xBD")) return 38;
+    return 0;
+}
+"#,
+    )
+    .expect("write string harness");
+
+    let executable = dir.join("strings");
+    let link = Command::new(&cc)
+        .arg("-o")
+        .arg(&executable)
+        .arg(&harness)
+        .arg(&archive)
+        .output()
+        .expect("link string harness");
+    assert!(
+        link.status.success(),
+        "linking libtessrt.a failed: {}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+
+    let run = Command::new(&executable)
+        .output()
+        .expect("run string harness");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "runtime string harness failed: {}",
         String::from_utf8_lossy(&run.stderr)
     );
 }

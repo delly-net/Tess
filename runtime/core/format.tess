@@ -1,0 +1,129 @@
+// Tess runtime — core scalar formatting (v0.5 M21B).
+//
+// Compiled by `tessc build-runtime`. The injected externs map to the allocator
+// (`runtime/core/mem.tess`) and the string constructor
+// (`runtime/core/string.tess`) C ABI symbols.
+//
+// M21B covers integers, booleans and chars. Floating-point formatting needs
+// the fixed-precision decimal algorithm from the v0.5 plan and remains M21
+// follow-up work; `tess_f32_to_str`/`tess_f64_to_str` are intentionally not
+// defined yet, so callers linked against this archive fail at link time rather
+// than silently printing a wrong value.
+
+fn __tess_alloc(size: Int) -> Int {
+}
+
+fn __tess_free(pointer: Int) -> Unit {
+}
+
+fn __tess_str_new(data: Int, length: Int) -> Int {
+}
+
+/// Format a signed 64-bit integer. INT64_MIN is handled without negating the
+/// value: each remainder is made positive individually before it is emitted.
+pub fn tess_i64_to_str(value: Int) -> Int {
+    let buffer: Int = __tess_alloc(32);
+    if (buffer == 0) {
+        return 0;
+    }
+    var magnitude: Int = value;
+    var negative: Int = 0;
+    if (magnitude < 0) {
+        negative = 1;
+    }
+    var position: Int = 32;
+    if (magnitude == 0) {
+        position = 31;
+        unsafe {
+            store_u8(buffer + position, 48);
+        };
+    } else {
+        while (magnitude != 0) {
+            var digit: Int = magnitude % 10;
+            if (digit < 0) {
+                digit = 0 - digit;
+            }
+            position = position - 1;
+            unsafe {
+                store_u8(buffer + position, 48 + digit);
+            };
+            magnitude = magnitude / 10;
+        }
+        if (negative == 1) {
+            position = position - 1;
+            unsafe {
+                store_u8(buffer + position, 45);
+            };
+        }
+    }
+    let result: Int = __tess_str_new(buffer + position, 32 - position);
+    __tess_free(buffer);
+    return result;
+}
+
+pub fn tess_bool_to_str(value: Int) -> Int {
+    let buffer: Int = __tess_alloc(5);
+    if (buffer == 0) {
+        return 0;
+    }
+    var length: Int = 0;
+    if (value != 0) {
+        unsafe {
+            store_u8(buffer, 116);
+            store_u8(buffer + 1, 114);
+            store_u8(buffer + 2, 117);
+            store_u8(buffer + 3, 101);
+        };
+        length = 4;
+    } else {
+        unsafe {
+            store_u8(buffer, 102);
+            store_u8(buffer + 1, 97);
+            store_u8(buffer + 2, 108);
+            store_u8(buffer + 3, 115);
+            store_u8(buffer + 4, 101);
+        };
+        length = 5;
+    }
+    let result: Int = __tess_str_new(buffer, length);
+    __tess_free(buffer);
+    return result;
+}
+
+/// Encode one Unicode scalar value as UTF-8. Out-of-range and surrogate
+/// code points become U+FFFD, matching `runtime.c`.
+pub fn tess_char_to_str(value: Int) -> Int {
+    var code: Int = value;
+    if (code < 0 || code > 1114111 || (code >= 55296 && code <= 57343)) {
+        code = 65533;
+    }
+    let buffer: Int = __tess_alloc(4);
+    if (buffer == 0) {
+        return 0;
+    }
+    var length: Int = 0;
+    unsafe {
+        if (code <= 127) {
+            store_u8(buffer, code);
+            length = 1;
+        } else if (code <= 2047) {
+            store_u8(buffer, 192 + (code >> 6));
+            store_u8(buffer + 1, 128 + (code & 63));
+            length = 2;
+        } else if (code <= 65535) {
+            store_u8(buffer, 224 + (code >> 12));
+            store_u8(buffer + 1, 128 + ((code >> 6) & 63));
+            store_u8(buffer + 2, 128 + (code & 63));
+            length = 3;
+        } else {
+            store_u8(buffer, 240 + (code >> 18));
+            store_u8(buffer + 1, 128 + ((code >> 12) & 63));
+            store_u8(buffer + 2, 128 + ((code >> 6) & 63));
+            store_u8(buffer + 3, 128 + (code & 63));
+            length = 4;
+        }
+    };
+    let result: Int = __tess_str_new(buffer, length);
+    __tess_free(buffer);
+    return result;
+}
