@@ -234,3 +234,54 @@ tess_rt_getdents64:
 	movl $217, %eax
 	syscall
 	ret
+
+# tess_rt_pipe(fds) -> 0, or a negative errno on failure.
+# Writes the read/write descriptors as two consecutive int32 values.
+	.globl tess_rt_pipe
+	.type tess_rt_pipe, @function
+tess_rt_pipe:
+	movl $22, %eax
+	syscall
+	ret
+
+# tess_rt_fork() -> child pid in the parent, 0 in the child, or negated errno.
+	.globl tess_rt_fork
+	.type tess_rt_fork, @function
+tess_rt_fork:
+	movl $57, %eax
+	syscall
+	ret
+
+# tess_rt_dup2(oldfd, newfd) -> newfd, or a negative errno on failure.
+	.globl tess_rt_dup2
+	.type tess_rt_dup2, @function
+tess_rt_dup2:
+	movl $33, %eax
+	syscall
+	ret
+
+# tess_rt_execve(path, argv, envp) -> only returns on failure (negated errno).
+	.globl tess_rt_execve
+	.type tess_rt_execve, @function
+tess_rt_execve:
+	movl $59, %eax
+	syscall
+	ret
+
+# tess_rt_wait4(pid, status, options, rusage) -> pid or a negative errno.
+	.globl tess_rt_wait4
+	.type tess_rt_wait4, @function
+tess_rt_wait4:
+	# Syscall ABI takes the fourth argument in r10, not the C ABI's rcx.
+	movq %rcx, %r10
+	movl $61, %eax
+	syscall
+	ret
+
+# tess_rt_poll(fds, nfds, timeout_ms) -> ready count or a negative errno.
+	.globl tess_rt_poll
+	.type tess_rt_poll, @function
+tess_rt_poll:
+	movl $7, %eax
+	syscall
+	ret

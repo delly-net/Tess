@@ -100,6 +100,7 @@ struct Options {
     emit_mir: bool,
     emit_obj: bool,
     no_link: bool,
+    rebuild_runtime: bool,
     debug: bool,
     json_errors: bool,
     check: bool,
@@ -139,7 +140,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M21E)");
+                println!("tessc {VERSION} (M0-M21F)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -163,6 +164,7 @@ fn run(args: &[String]) -> Result<u8, String> {
             "--emit-mir" => options.emit_mir = true,
             "--emit-obj" => options.emit_obj = true,
             "--no-link" => options.no_link = true,
+            "--rebuild-runtime" => options.rebuild_runtime = true,
             "--entry" => {
                 index += 1;
                 let value = args
@@ -775,7 +777,23 @@ fn prepare_plugins(
     Ok(0)
 }
 
+/// `--rebuild-runtime`: refresh the prebuilt archive before a compile. The
+/// default link path still uses `runtime.c`; M22 switches it to `tess-link`.
+fn rebuild_runtime_if_requested(options: &Options) -> Result<Option<u8>, String> {
+    if !options.rebuild_runtime {
+        return Ok(None);
+    }
+    let code = build_runtime_archive(options, None)?;
+    if code != 0 {
+        return Ok(Some(code));
+    }
+    Ok(None)
+}
+
 fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
+    if let Some(code) = rebuild_runtime_if_requested(options)? {
+        return Ok(code);
+    }
     if options.lib {
         return run_build_lib(options);
     }
@@ -937,6 +955,16 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
 /// supported in this slice; the default link path still uses `runtime.c`, so
 /// this command is additive.
 fn run_build_runtime(options: &Options) -> Result<u8, String> {
+    build_runtime_archive(options, options.output.clone())
+}
+
+/// Rebuild the runtime archive. `explicit_output` overrides the default
+/// `runtime/prebuilt/<triple>/libtessrt.a`; `--rebuild-runtime` passes `None`
+/// so a user `-o` program path is never mistaken for the archive path.
+fn build_runtime_archive(
+    options: &Options,
+    explicit_output: Option<PathBuf>,
+) -> Result<u8, String> {
     let target = options
         .target
         .clone()
@@ -1066,6 +1094,28 @@ fn run_build_runtime(options: &Options) -> Result<u8, String> {
                 ("__tess_rt_envp", "tess_rt_envp"),
             ],
         ),
+        (
+            "process.tess",
+            vec![
+                ("__tess_alloc", "tess_alloc"),
+                ("__tess_free", "tess_free"),
+                ("__tess_str_new", "tess_str_new"),
+                ("__tess_str_data", "tess_str_data"),
+                ("__tess_str_len", "tess_str_len"),
+                ("__tess_rt_read", "tess_rt_read"),
+                ("__tess_rt_write", "tess_rt_write"),
+                ("__tess_rt_close", "tess_rt_close"),
+                ("__tess_rt_pipe", "tess_rt_pipe"),
+                ("__tess_rt_fork", "tess_rt_fork"),
+                ("__tess_rt_dup2", "tess_rt_dup2"),
+                ("__tess_rt_execve", "tess_rt_execve"),
+                ("__tess_rt_exit", "tess_rt_exit"),
+                ("__tess_rt_wait4", "tess_rt_wait4"),
+                ("__tess_rt_poll", "tess_rt_poll"),
+                ("__tess_rt_envp", "tess_rt_envp"),
+                ("__tess_rt_error_buffer", "tess_rt_error_buffer"),
+            ],
+        ),
     ];
 
     let object_format = crate::obj::ObjectFormat::host();
@@ -1176,7 +1226,7 @@ fn run_build_runtime(options: &Options) -> Result<u8, String> {
     let archive = crate::obj::archive::write_archive(&members)
         .map_err(|message| format!("tess-ar: error: {message}"))?;
 
-    let output = options.output.clone().unwrap_or_else(|| {
+    let output = explicit_output.unwrap_or_else(|| {
         runtime_dir
             .join("prebuilt")
             .join(&target)
@@ -1225,6 +1275,9 @@ fn run_link(paths: &[String], options: &Options) -> Result<u8, String> {
 }
 
 fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
+    if let Some(code) = rebuild_runtime_if_requested(options)? {
+        return Ok(code);
+    }
     let source_path = single_source(paths)?;
     let roots = stdlib_roots(options)?;
     let Some(mut checked) = load_and_check(&source_path, options, &roots)? else {
@@ -1297,6 +1350,9 @@ struct TestSuite {
 }
 
 fn run_test(paths: &[String], options: &Options) -> Result<u8, String> {
+    if let Some(code) = rebuild_runtime_if_requested(options)? {
+        return Ok(code);
+    }
     let test_format = TestFormat::parse(options.format.as_deref().unwrap_or("tap"))?;
     let files = collect_tess_files(paths)?;
     if files.is_empty() {
@@ -2247,12 +2303,12 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M21E, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M21F, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
            tessc build [-o <output>] [--link-arg <arg>]... [--emit-asm] [--emit-mir] [--emit-obj]
-                       [--no-link] [--debug] [--json-errors] [--manifest <path>]
+                       [--no-link] [--rebuild-runtime] [--debug] [--json-errors] [--manifest <path>]
                        [--plugin-mode=dynamic|static] <file.tess>
            tessc run [--debug] [--json-errors] [--manifest <path>]
                      [--plugin-mode=dynamic|static] <file.tess> [-- <program args>...]
@@ -2280,6 +2336,7 @@ fn print_help() {
            --emit-mir              Also write the target-independent MIR (`.mir`, M18)
            --emit-obj              Also write the object file (`.o`/`.obj`, M20)
            --no-link               Stop after the highest requested artifact (`--emit-*`)
+           --rebuild-runtime       Rebuild `runtime/prebuilt/<triple>/libtessrt.a` first (M21F)
            --debug                 Emit DWARF line tables and compile at -O0
            --json-errors           Report runtime panics as JSON Lines (§7.3)
            --check                 `fmt`: report files that would change, exit 1

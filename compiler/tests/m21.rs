@@ -134,6 +134,7 @@ fn build_runtime_archive_is_deterministic() {
     assert!(text.contains("path.o/"), "archive is missing path.o");
     assert!(text.contains("fs.o/"), "archive is missing fs.o");
     assert!(text.contains("cli.o/"), "archive is missing cli.o");
+    assert!(text.contains("process.o/"), "archive is missing process.o");
     assert!(text.contains("shim.o/"), "archive is missing shim.o");
     assert!(text.contains("start.o/"), "archive is missing start.o");
 }
@@ -863,5 +864,150 @@ int main(int argc, char **argv) {
         run.status.code(),
         Some(0),
         "runtime fs/cli harness failed: {stderr}"
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn runtime_process_link_and_run() {
+    let Some(cc) = tessc::codegen::find_cc() else {
+        eprintln!("skipping runtime process probe: no C compiler (`cc`) found");
+        return;
+    };
+    let dir = temp_dir("process");
+    let archive = dir.join("libtessrt.a");
+    build_runtime(&archive);
+
+    let harness = dir.join("process.c");
+    fs::write(
+        &harness,
+        r#"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef struct { int64_t len; void *data; } TessArray;
+typedef struct { int64_t rc; int64_t len; char *data; } TessStr;
+typedef struct { int64_t code; TessStr *out; TessStr *err; } ProcResult;
+
+extern ProcResult *tess_process_run(const char *, int64_t, TessArray *);
+extern int64_t tess_proc_spawn(const char *, int64_t, TessArray *);
+extern TessStr *tess_proc_read_chunk(int64_t, int64_t, int64_t *);
+extern int32_t tess_proc_write_str(int64_t, TessStr *);
+extern void tess_proc_close_stdin(int64_t);
+extern int64_t tess_proc_wait(int64_t);
+extern int32_t tess_stdio_poll(int64_t, int32_t);
+extern TessStr *tess_stdin_read_chunk(int64_t, int64_t *);
+extern int32_t tess_stdout_write_str(TessStr *);
+extern int64_t tess_array_buf_new(int64_t, int64_t, int32_t);
+extern TessStr *tess_str_new(const char *, int64_t);
+
+static int64_t slen(const char *s) { return (int64_t)strlen(s); }
+
+static TessArray *make_args(int count, const char **items) {
+    int64_t buf = tess_array_buf_new(count, 8, 1);
+    if (buf == 0) return NULL;
+    TessStr **slots = (TessStr **)(void *)buf;
+    for (int i = 0; i < count; i++) {
+        slots[i] = tess_str_new(items[i], slen(items[i]));
+    }
+    TessArray *array = (TessArray *)malloc(sizeof(TessArray));
+    if (array == NULL) return NULL;
+    array->len = count;
+    array->data = (void *)buf;
+    return array;
+}
+
+static size_t read_all(int64_t handle, char *out, size_t cap) {
+    size_t used = 0;
+    for (;;) {
+        int64_t got = -1;
+        TessStr *chunk = tess_proc_read_chunk(handle, 4096, &got);
+        if (chunk == NULL || got <= 0) break;
+        if (used + (size_t)got < cap) {
+            memcpy(out + used, chunk->data, (size_t)got);
+            used += (size_t)got;
+        }
+    }
+    if (cap > 0) out[used < cap ? used : cap - 1] = '\0';
+    return used;
+}
+
+int main(void) {
+    const char *script[] = {"-c", "echo out; echo err >&2; exit 3"};
+    TessArray *args = make_args(2, script);
+    if (args == NULL) return 1;
+    ProcResult *run = tess_process_run("/bin/sh", 7, args);
+    if (run == NULL) return 2;
+    if (run->code != 3) return 3;
+    if (run->out == NULL || run->out->len != 4 ||
+        memcmp(run->out->data, "out\n", 4) != 0) return 4;
+    if (run->err == NULL || run->err->len != 4 ||
+        memcmp(run->err->data, "err\n", 4) != 0) return 5;
+
+    const char *hello[] = {"hello"};
+    TessArray *hello_args = make_args(1, hello);
+    if (hello_args == NULL) return 10;
+    int64_t echo = tess_proc_spawn("/bin/echo", 9, hello_args);
+    if (echo == 0) return 11;
+    int32_t mask = 0;
+    for (int attempt = 0; attempt < 200; attempt++) {
+        mask = tess_stdio_poll(echo, 20);
+        if ((mask & 2) != 0 || (mask & 4) != 0) break;
+        usleep(2000);
+    }
+    if ((mask & 2) == 0) return 12;
+    char out[64];
+    read_all(echo, out, sizeof out);
+    if (strcmp(out, "hello\n") != 0) return 13;
+    if (tess_proc_wait(echo) != 0) return 14;
+
+    int64_t cat = tess_proc_spawn("/bin/cat", 8, NULL);
+    if (cat == 0) return 20;
+    TessStr *payload = tess_str_new("abc\n", 4);
+    if (payload == NULL) return 21;
+    if (tess_proc_write_str(cat, payload) != 0) return 22;
+    tess_proc_close_stdin(cat);
+    char back[64];
+    read_all(cat, back, sizeof back);
+    if (strcmp(back, "abc\n") != 0) return 23;
+    if (tess_proc_wait(cat) != 0) return 24;
+
+    int64_t empty_len = -1;
+    TessStr *empty = tess_stdin_read_chunk(16, &empty_len);
+    if (empty == NULL || empty_len != 0) return 30;
+
+    TessStr *stdout_text = tess_str_new("stdout-probe\n", 13);
+    if (stdout_text == NULL) return 40;
+    if (tess_stdout_write_str(stdout_text) != 0) return 41;
+    return 0;
+}
+"#,
+    )
+    .expect("write harness");
+
+    let executable = dir.join("harness");
+    let link = Command::new(&cc)
+        .arg("-o")
+        .arg(&executable)
+        .arg(&harness)
+        .arg(&archive)
+        .output()
+        .expect("link harness");
+    assert!(
+        link.status.success(),
+        "linking libtessrt.a failed: {}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+
+    let run = Command::new(&executable).output().expect("run harness");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "process harness failed with status {:?}: stdout={} stderr={}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
     );
 }

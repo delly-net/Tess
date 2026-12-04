@@ -1,0 +1,946 @@
+// Tess runtime — process primitives (v0.5 M21F).
+//
+// Compiled by `tessc build-runtime`. Mirrors the `tess_process_run` /
+// `tess_proc_*` / `tess_stdio_poll` functions of `compiler/src/runtime.c`,
+// but every operation goes through raw Linux syscalls provided by the
+// platform shim — no libc, no `system(3)`:
+//
+//   * `pipe(2)`, `fork(2)`, `dup2(2)`, `execve(2)`, `wait4(2)`, `poll(2)`;
+//   * `read(0)` / `write(1)` / `close(3)` shared with the other modules.
+//
+// `tess_process_run` keeps the C runtime semantics: the command string is
+// executed by `/bin/sh -c` and stdout/stderr are captured separately, with
+// single-quote escaping matching `tess_append_text` on POSIX.
+//
+// `tess_proc_spawn` matches `execvp` by launching
+// `sh -c 'exec "$0" "$@"' <program> <args...>`, so PATH lookup works without
+// reimplementing it in Tess. The returned handle is an opaque, internally
+// laid out TessProc block (pid/in_fd/out_fd/exited/status, 8-byte fields).
+
+fn __tess_alloc(size: Int) -> Int {
+}
+
+fn __tess_free(pointer: Int) -> Unit {
+}
+
+fn __tess_str_new(data: Int, length: Int) -> Int {
+}
+
+fn __tess_str_data(value: String) -> Int {
+}
+
+fn __tess_str_len(value: String) -> Int {
+}
+
+fn __tess_rt_read(fd: Int, data: Int, length: Int) -> Int {
+}
+
+fn __tess_rt_write(fd: Int, data: Int, length: Int) -> Int {
+}
+
+fn __tess_rt_close(fd: Int) -> Int {
+}
+
+fn __tess_rt_pipe(fds: Int) -> Int {
+}
+
+fn __tess_rt_fork() -> Int {
+}
+
+fn __tess_rt_dup2(oldfd: Int, newfd: Int) -> Int {
+}
+
+fn __tess_rt_execve(path: Int, argv: Int, envp: Int) -> Int {
+}
+
+fn __tess_rt_exit(code: Int) -> Unit {
+}
+
+fn __tess_rt_wait4(pid: Int, status: Int, options: Int, rusage: Int) -> Int {
+}
+
+fn __tess_rt_poll(fds: Int, nfds: Int, timeout_ms: Int) -> Int {
+}
+
+fn __tess_rt_envp() -> Int {
+}
+
+fn __tess_rt_error_buffer() -> Int {
+}
+
+fn rt_load(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_i64(address);
+    };
+    return value;
+}
+
+fn rt_store(address: Int, value: Int) -> Unit {
+    unsafe {
+        store_i64(address, value);
+    };
+    return;
+}
+
+fn rt_byte(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_u8(address);
+    };
+    return value;
+}
+
+fn rt_put_byte(address: Int, value: Int) -> Unit {
+    unsafe {
+        store_u8(address, value);
+    };
+    return;
+}
+
+fn rt_free(pointer: Int) -> Unit {
+    if (pointer != 0) {
+        __tess_free(pointer);
+    }
+    return;
+}
+
+fn rt_str_length(value: Int) -> Int {
+    if (value == 0) {
+        return 0;
+    }
+    return rt_load(value + 8);
+}
+
+fn rt_str_payload(value: Int) -> Int {
+    if (value == 0) {
+        return 0;
+    }
+    return rt_load(value + 16);
+}
+
+/// Copy `length` bytes into a fresh NUL-terminated buffer.
+fn rt_dup_bytes(data: Int, length: Int) -> Int {
+    var size: Int = length;
+    if (size < 0) {
+        size = 0;
+    }
+    let buffer: Int = __tess_alloc(size + 1);
+    if (buffer == 0) {
+        return 0;
+    }
+    if (size > 0 && data != 0) {
+        unsafe {
+            memcpy(buffer, data, size);
+        };
+    }
+    rt_put_byte(buffer + size, 0);
+    return buffer;
+}
+
+/// Copy a Tess string literal into a fresh NUL-terminated C string.
+fn rt_dup_text(text: String) -> Int {
+    return rt_dup_bytes(__tess_str_data(text), __tess_str_len(text));
+}
+
+/// Copy a UTF-8 message into the shared `tess_last_error` buffer.
+fn rt_set_error(text: String) -> Unit {
+    let buffer: Int = __tess_rt_error_buffer();
+    if (buffer == 0) {
+        return;
+    }
+    let source: Int = __tess_str_data(text);
+    let length: Int = __tess_str_len(text);
+    var index: Int = 0;
+    while (index < length && index < 511) {
+        rt_put_byte(buffer + index, rt_byte(source + index));
+        index = index + 1;
+    }
+    rt_put_byte(buffer + index, 0);
+    return;
+}
+
+// Dynamic byte buffer: descriptor { len, cap, data }.
+fn rt_buf_new() -> Int {
+    let descriptor: Int = __tess_alloc(24);
+    if (descriptor == 0) {
+        return 0;
+    }
+    let capacity: Int = 256;
+    let data: Int = __tess_alloc(capacity);
+    if (data == 0) {
+        __tess_free(descriptor);
+        return 0;
+    }
+    rt_store(descriptor, 0);
+    rt_store(descriptor + 8, capacity);
+    rt_store(descriptor + 16, data);
+    rt_put_byte(data, 0);
+    return descriptor;
+}
+
+fn rt_buf_length(descriptor: Int) -> Int {
+    return rt_load(descriptor);
+}
+
+fn rt_buf_capacity(descriptor: Int) -> Int {
+    return rt_load(descriptor + 8);
+}
+
+fn rt_buf_data(descriptor: Int) -> Int {
+    return rt_load(descriptor + 16);
+}
+
+fn rt_buf_free(descriptor: Int) -> Unit {
+    if (descriptor == 0) {
+        return;
+    }
+    __tess_free(rt_buf_data(descriptor));
+    __tess_free(descriptor);
+    return;
+}
+
+fn rt_buf_reserve(descriptor: Int, extra: Int) -> Int {
+    let needed: Int = rt_buf_length(descriptor) + extra + 1;
+    var capacity: Int = rt_buf_capacity(descriptor);
+    if (needed <= capacity) {
+        return 1;
+    }
+    while (capacity < needed) {
+        capacity = capacity * 2;
+    }
+    let grown: Int = __tess_alloc(capacity);
+    if (grown == 0) {
+        return 0;
+    }
+    let length: Int = rt_buf_length(descriptor);
+    if (length > 0) {
+        unsafe {
+            memcpy(grown, rt_buf_data(descriptor), length);
+        };
+    }
+    __tess_free(rt_buf_data(descriptor));
+    rt_store(descriptor + 8, capacity);
+    rt_store(descriptor + 16, grown);
+    return 1;
+}
+
+fn rt_buf_put(descriptor: Int, value: Int) -> Unit {
+    if (rt_buf_reserve(descriptor, 1) == 0) {
+        return;
+    }
+    let length: Int = rt_buf_length(descriptor);
+    let data: Int = rt_buf_data(descriptor);
+    rt_put_byte(data + length, value);
+    rt_store(descriptor, length + 1);
+    rt_put_byte(data + length + 1, 0);
+    return;
+}
+
+fn rt_buf_put_bytes(descriptor: Int, source: Int, length: Int) -> Unit {
+    if (length <= 0 || source == 0) {
+        return;
+    }
+    if (rt_buf_reserve(descriptor, length) == 0) {
+        return;
+    }
+    let at: Int = rt_buf_length(descriptor);
+    let data: Int = rt_buf_data(descriptor);
+    unsafe {
+        memcpy(data + at, source, length);
+    };
+    rt_store(descriptor, at + length);
+    rt_put_byte(data + at + length, 0);
+    return;
+}
+
+/// Append one shell-quoted argument, prefixing a space after the first.
+/// Matches `tess_append_text` with `'` quoting on POSIX.
+fn rt_buf_put_quoted(descriptor: Int, source: Int, length: Int) -> Unit {
+    var size: Int = length;
+    if (size < 0) {
+        size = 0;
+    }
+    if (rt_buf_length(descriptor) > 0) {
+        rt_buf_put(descriptor, 32);
+    }
+    rt_buf_put(descriptor, 39);
+    var index: Int = 0;
+    if (source != 0) {
+        while (index < size) {
+            let ch: Int = rt_byte(source + index);
+            if (ch == 39) {
+                rt_buf_put(descriptor, 39);
+                rt_buf_put(descriptor, 92);
+                rt_buf_put(descriptor, 39);
+                rt_buf_put(descriptor, 39);
+            } else {
+                rt_buf_put(descriptor, ch);
+            }
+            index = index + 1;
+        }
+    }
+    rt_buf_put(descriptor, 39);
+    return;
+}
+
+fn rt_arg_count(args: Int) -> Int {
+    if (args == 0) {
+        return 0;
+    }
+    return rt_load(args);
+}
+
+fn rt_arg_item(args: Int, index: Int) -> Int {
+    if (args == 0) {
+        return 0;
+    }
+    let data: Int = rt_load(args + 8);
+    if (data == 0) {
+        return 0;
+    }
+    return rt_load(data + index * 8);
+}
+
+fn rt_pipe_read(fds: Int) -> Int {
+    return rt_load(fds) & 4294967295;
+}
+
+fn rt_pipe_write(fds: Int) -> Int {
+    return (rt_load(fds) >> 32) & 4294967295;
+}
+
+/// Decode a wait status the way `tess_exit_status` does: exit code for a
+/// normal exit, -1 for a signal.
+fn rt_exit_code(status: Int) -> Int {
+    if ((status & 127) == 0) {
+        return (status >> 8) & 255;
+    }
+    return 0 - 1;
+}
+
+fn rt_poll_events(entry: Int) -> Int {
+    return (entry >> 48) & 65535;
+}
+
+/// Build one `{fd, events=POLLIN}` pollfd entry.
+fn rt_poll_entry(fd: Int) -> Int {
+    return fd | 4294967296;
+}
+
+fn rt_envp_value() -> Int {
+    let inherited: Int = __tess_rt_envp();
+    return inherited;
+}
+
+/// Allocate an empty envp array when the C harness did not call
+/// `tess_set_args`.
+fn rt_empty_envp() -> Int {
+    let empty: Int = __tess_alloc(8);
+    if (empty != 0) {
+        rt_store(empty, 0);
+    }
+    return empty;
+}
+
+/// Poll both capture pipes until EOF and append the bytes to their buffers.
+fn rt_capture_pipes(out_fd: Int, err_fd: Int, out_buf: Int, err_buf: Int) -> Unit {
+    let fds: Int = __tess_alloc(16);
+    let chunk: Int = __tess_alloc(4096);
+    if (fds == 0 || chunk == 0) {
+        rt_free(fds);
+        rt_free(chunk);
+        return;
+    }
+    var out_done: Int = 0;
+    var err_done: Int = 0;
+    while (out_done == 0 || err_done == 0) {
+        var out_entry: Int = 0 - 1;
+        var err_entry: Int = 0 - 1;
+        if (out_done == 0) {
+            out_entry = rt_poll_entry(out_fd);
+        }
+        if (err_done == 0) {
+            err_entry = rt_poll_entry(err_fd);
+        }
+        rt_store(fds, out_entry);
+        rt_store(fds + 8, err_entry);
+        let ready: Int = __tess_rt_poll(fds, 2, 0 - 1);
+        if (ready < 0) {
+            if (ready == 0 - 4) {
+                // EINTR: retry.
+            } else {
+                out_done = 1;
+                err_done = 1;
+            }
+        } else {
+            if (out_done == 0 && rt_poll_events(rt_load(fds)) != 0) {
+                let got: Int = __tess_rt_read(out_fd, chunk, 4096);
+                if (got > 0) {
+                    rt_buf_put_bytes(out_buf, chunk, got);
+                } else {
+                    if (got != 0 - 4) {
+                        out_done = 1;
+                    }
+                }
+            }
+            if (err_done == 0 && rt_poll_events(rt_load(fds + 8)) != 0) {
+                let got: Int = __tess_rt_read(err_fd, chunk, 4096);
+                if (got > 0) {
+                    rt_buf_put_bytes(err_buf, chunk, got);
+                } else {
+                    if (got != 0 - 4) {
+                        err_done = 1;
+                    }
+                }
+            }
+        }
+    }
+    __tess_free(fds);
+    __tess_free(chunk);
+    return;
+}
+
+fn rt_free_spawn_argv(argv: Int, count: Int) -> Unit {
+    if (argv == 0) {
+        return;
+    }
+    var index: Int = 0;
+    while (index < count + 4) {
+        rt_free(rt_load(argv + index * 8));
+        index = index + 1;
+    }
+    __tess_free(argv);
+    return;
+}
+
+/// Run a shell command and capture stdout/stderr separately.
+/// Returns a `{code, out, err}` block, or 0 after recording `tess_last_error`.
+pub fn tess_process_run(program_data: Int, program_len: Int, args: Int) -> Int {
+    if (program_data == 0 || program_len <= 0) {
+        rt_set_error("missing program");
+        return 0;
+    }
+    let command: Int = rt_buf_new();
+    if (command == 0) {
+        rt_set_error("out of memory");
+        return 0;
+    }
+    rt_buf_put_quoted(command, program_data, program_len);
+    let count: Int = rt_arg_count(args);
+    var index: Int = 0;
+    while (index < count) {
+        let item: Int = rt_arg_item(args, index);
+        if (item != 0) {
+            rt_buf_put_quoted(command, rt_str_payload(item), rt_str_length(item));
+        }
+        index = index + 1;
+    }
+
+    let out_pipe: Int = __tess_alloc(8);
+    let err_pipe: Int = __tess_alloc(8);
+    let argv: Int = __tess_alloc(32);
+    if (out_pipe == 0 || err_pipe == 0 || argv == 0) {
+        rt_free(out_pipe);
+        rt_free(err_pipe);
+        rt_free(argv);
+        rt_buf_free(command);
+        rt_set_error("out of memory");
+        return 0;
+    }
+    if (__tess_rt_pipe(out_pipe) != 0) {
+        rt_free(out_pipe);
+        rt_free(err_pipe);
+        rt_free(argv);
+        rt_buf_free(command);
+        rt_set_error("cannot create stdout pipe");
+        return 0;
+    }
+    if (__tess_rt_pipe(err_pipe) != 0) {
+        __tess_rt_close(rt_pipe_read(out_pipe));
+        __tess_rt_close(rt_pipe_write(out_pipe));
+        rt_free(out_pipe);
+        rt_free(err_pipe);
+        rt_free(argv);
+        rt_buf_free(command);
+        rt_set_error("cannot create stdout pipe");
+        return 0;
+    }
+    let out_r: Int = rt_pipe_read(out_pipe);
+    let out_w: Int = rt_pipe_write(out_pipe);
+    let err_r: Int = rt_pipe_read(err_pipe);
+    let err_w: Int = rt_pipe_write(err_pipe);
+
+    var slot: Int = 0;
+    while (slot < 4) {
+        rt_store(argv + slot * 8, 0);
+        slot = slot + 1;
+    }
+    let sh: Int = rt_dup_text("sh");
+    let dashc: Int = rt_dup_text("-c");
+    let sh_path: Int = rt_dup_text("/bin/sh");
+    var envp: Int = rt_envp_value();
+    var envp_owned: Int = 0;
+    if (envp == 0) {
+        envp = rt_empty_envp();
+        envp_owned = 1;
+    }
+    if (sh == 0 || dashc == 0 || sh_path == 0) {
+        __tess_rt_close(out_r);
+        __tess_rt_close(out_w);
+        __tess_rt_close(err_r);
+        __tess_rt_close(err_w);
+        rt_free(sh);
+        rt_free(dashc);
+        rt_free(sh_path);
+        rt_free(argv);
+        rt_buf_free(command);
+        if (envp_owned != 0) {
+            rt_free(envp);
+        }
+        rt_set_error("out of memory");
+        return 0;
+    }
+    rt_store(argv, sh);
+    rt_store(argv + 8, dashc);
+    rt_store(argv + 16, rt_buf_data(command));
+    rt_store(argv + 24, 0);
+
+    let out_buf: Int = rt_buf_new();
+    let err_buf: Int = rt_buf_new();
+    let status_ptr: Int = __tess_alloc(8);
+    let result: Int = __tess_alloc(24);
+    if (out_buf == 0 || err_buf == 0 || status_ptr == 0 || result == 0) {
+        __tess_rt_close(out_r);
+        __tess_rt_close(out_w);
+        __tess_rt_close(err_r);
+        __tess_rt_close(err_w);
+        rt_free(sh);
+        rt_free(dashc);
+        rt_free(sh_path);
+        rt_free(argv);
+        rt_free(out_buf);
+        rt_free(err_buf);
+        rt_free(status_ptr);
+        rt_free(result);
+        rt_buf_free(command);
+        if (envp_owned != 0) {
+            rt_free(envp);
+        }
+        rt_set_error("out of memory");
+        return 0;
+    }
+
+    let pid: Int = __tess_rt_fork();
+    if (pid == 0) {
+        __tess_rt_dup2(out_w, 1);
+        __tess_rt_dup2(err_w, 2);
+        __tess_rt_close(out_r);
+        __tess_rt_close(out_w);
+        __tess_rt_close(err_r);
+        __tess_rt_close(err_w);
+        __tess_rt_execve(sh_path, argv, envp);
+        __tess_rt_exit(127);
+        return 0;
+    }
+    __tess_rt_close(out_w);
+    __tess_rt_close(err_w);
+    if (pid < 0) {
+        __tess_rt_close(out_r);
+        __tess_rt_close(err_r);
+        rt_free(sh);
+        rt_free(dashc);
+        rt_free(sh_path);
+        rt_free(argv);
+        rt_free(out_buf);
+        rt_free(err_buf);
+        rt_free(status_ptr);
+        rt_free(result);
+        rt_buf_free(command);
+        if (envp_owned != 0) {
+            rt_free(envp);
+        }
+        rt_set_error("cannot start process");
+        return 0;
+    }
+
+    rt_capture_pipes(out_r, err_r, out_buf, err_buf);
+    __tess_rt_close(out_r);
+    __tess_rt_close(err_r);
+    var code: Int = 0 - 1;
+    if (__tess_rt_wait4(pid, status_ptr, 0, 0) >= 0) {
+        code = rt_exit_code(rt_load(status_ptr));
+    }
+    rt_store(result, code);
+    rt_store(result + 8, __tess_str_new(rt_buf_data(out_buf), rt_buf_length(out_buf)));
+    rt_store(result + 16, __tess_str_new(rt_buf_data(err_buf), rt_buf_length(err_buf)));
+
+    rt_free(sh);
+    rt_free(dashc);
+    rt_free(sh_path);
+    rt_free(argv);
+    rt_free(status_ptr);
+    rt_buf_free(out_buf);
+    rt_buf_free(err_buf);
+    rt_buf_free(command);
+    if (envp_owned != 0) {
+        rt_free(envp);
+    }
+    return result;
+}
+
+/// Start a child process with stdin/stdout pipes. The child is launched via
+/// `sh -c 'exec "$0" "$@"'`, matching `execvp` PATH lookup and argv layout.
+pub fn tess_proc_spawn(program_data: Int, program_len: Int, args: Int) -> Int {
+    if (program_data == 0 || program_len <= 0) {
+        rt_set_error("missing program");
+        return 0;
+    }
+    let in_pipe: Int = __tess_alloc(8);
+    let out_pipe: Int = __tess_alloc(8);
+    if (in_pipe == 0 || out_pipe == 0) {
+        rt_free(in_pipe);
+        rt_free(out_pipe);
+        rt_set_error("out of memory");
+        return 0;
+    }
+    if (__tess_rt_pipe(in_pipe) != 0) {
+        rt_free(in_pipe);
+        rt_free(out_pipe);
+        rt_set_error("cannot create stdin pipe");
+        return 0;
+    }
+    if (__tess_rt_pipe(out_pipe) != 0) {
+        __tess_rt_close(rt_pipe_read(in_pipe));
+        __tess_rt_close(rt_pipe_write(in_pipe));
+        rt_free(in_pipe);
+        rt_free(out_pipe);
+        rt_set_error("cannot create stdout pipe");
+        return 0;
+    }
+    let in_r: Int = rt_pipe_read(in_pipe);
+    let in_w: Int = rt_pipe_write(in_pipe);
+    let out_r: Int = rt_pipe_read(out_pipe);
+    let out_w: Int = rt_pipe_write(out_pipe);
+
+    let count: Int = rt_arg_count(args);
+    let total: Int = count + 5;
+    let argv: Int = __tess_alloc(total * 8);
+    if (argv == 0) {
+        __tess_rt_close(in_r);
+        __tess_rt_close(in_w);
+        __tess_rt_close(out_r);
+        __tess_rt_close(out_w);
+        rt_free(in_pipe);
+        rt_free(out_pipe);
+        rt_set_error("out of memory");
+        return 0;
+    }
+    var slot: Int = 0;
+    while (slot < total) {
+        rt_store(argv + slot * 8, 0);
+        slot = slot + 1;
+    }
+    let sh: Int = rt_dup_text("sh");
+    let dashc: Int = rt_dup_text("-c");
+    let script: Int = rt_dup_text("exec \"$0\" \"$@\"");
+    let program: Int = rt_dup_bytes(program_data, program_len);
+    let sh_path: Int = rt_dup_text("/bin/sh");
+    if (sh == 0 || dashc == 0 || script == 0 || program == 0 || sh_path == 0) {
+        __tess_rt_close(in_r);
+        __tess_rt_close(in_w);
+        __tess_rt_close(out_r);
+        __tess_rt_close(out_w);
+        rt_free(sh);
+        rt_free(dashc);
+        rt_free(script);
+        rt_free(program);
+        rt_free(sh_path);
+        __tess_free(argv);
+        rt_free(in_pipe);
+        rt_free(out_pipe);
+        rt_set_error("out of memory");
+        return 0;
+    }
+    rt_store(argv, sh);
+    rt_store(argv + 8, dashc);
+    rt_store(argv + 16, script);
+    rt_store(argv + 24, program);
+    var index: Int = 0;
+    var exhausted: Int = 0;
+    while (index < count) {
+        let item: Int = rt_arg_item(args, index);
+        if (item != 0 && exhausted == 0) {
+            let copy: Int = rt_dup_bytes(rt_str_payload(item), rt_str_length(item));
+            if (copy == 0) {
+                exhausted = 1;
+            } else {
+                rt_store(argv + 32 + index * 8, copy);
+            }
+        }
+        index = index + 1;
+    }
+    if (exhausted != 0) {
+        __tess_rt_close(in_r);
+        __tess_rt_close(in_w);
+        __tess_rt_close(out_r);
+        __tess_rt_close(out_w);
+        rt_free_spawn_argv(argv, count);
+        rt_free(sh_path);
+        rt_free(in_pipe);
+        rt_free(out_pipe);
+        rt_set_error("out of memory");
+        return 0;
+    }
+    rt_store(argv + 32 + count * 8, 0);
+
+    var envp: Int = rt_envp_value();
+    var envp_owned: Int = 0;
+    if (envp == 0) {
+        envp = rt_empty_envp();
+        envp_owned = 1;
+    }
+
+    let pid: Int = __tess_rt_fork();
+    if (pid == 0) {
+        __tess_rt_dup2(in_r, 0);
+        __tess_rt_dup2(out_w, 1);
+        __tess_rt_close(in_r);
+        __tess_rt_close(in_w);
+        __tess_rt_close(out_r);
+        __tess_rt_close(out_w);
+        __tess_rt_execve(sh_path, argv, envp);
+        __tess_rt_exit(127);
+        return 0;
+    }
+    __tess_rt_close(in_r);
+    __tess_rt_close(out_w);
+    rt_free(sh_path);
+    rt_free_spawn_argv(argv, count);
+    rt_free(in_pipe);
+    rt_free(out_pipe);
+    if (envp_owned != 0) {
+        rt_free(envp);
+    }
+    if (pid < 0) {
+        __tess_rt_close(in_w);
+        __tess_rt_close(out_r);
+        rt_set_error("cannot start process");
+        return 0;
+    }
+    let proc: Int = __tess_alloc(40);
+    if (proc == 0) {
+        __tess_rt_close(in_w);
+        __tess_rt_close(out_r);
+        return 0;
+    }
+    rt_store(proc, pid);
+    rt_store(proc + 8, in_w);
+    rt_store(proc + 16, out_r);
+    rt_store(proc + 24, 0);
+    rt_store(proc + 32, 0);
+    return proc;
+}
+
+/// Read up to `max` bytes from the child's stdout. Always returns a TessStr
+/// (empty on EOF/error) and writes the byte count through `out_len`.
+pub fn tess_proc_read_chunk(handle: Int, max: Int, out_len: Int) -> Int {
+    if (out_len != 0) {
+        rt_store(out_len, 0);
+    }
+    if (handle == 0) {
+        return __tess_str_new(0, 0);
+    }
+    var limit: Int = max;
+    if (limit <= 0 || limit > 65536) {
+        limit = 65536;
+    }
+    let buffer: Int = __tess_alloc(limit);
+    if (buffer == 0) {
+        return __tess_str_new(0, 0);
+    }
+    let fd: Int = rt_load(handle + 16);
+    var got: Int = 0 - 4;
+    while (got == 0 - 4) {
+        got = __tess_rt_read(fd, buffer, limit);
+    }
+    var length: Int = 0;
+    if (got > 0) {
+        length = got;
+    }
+    let result: Int = __tess_str_new(buffer, length);
+    __tess_free(buffer);
+    if (out_len != 0) {
+        rt_store(out_len, length);
+    }
+    return result;
+}
+
+/// Write a Tess string to the child's stdin. Returns 0 or -1.
+pub fn tess_proc_write_str(handle: Int, data: Int) -> Int {
+    if (handle == 0 || data == 0) {
+        return 0;
+    }
+    let length: Int = rt_str_length(data);
+    if (length <= 0) {
+        return 0;
+    }
+    let fd: Int = rt_load(handle + 8);
+    let payload: Int = rt_str_payload(data);
+    var written: Int = 0;
+    while (written < length) {
+        let chunk: Int = __tess_rt_write(fd, payload + written, length - written);
+        if (chunk != 0 - 4) {
+            if (chunk <= 0) {
+                return 0 - 1;
+            }
+            written = written + chunk;
+        }
+    }
+    return 0;
+}
+
+/// Close the child's stdin pipe.
+pub fn tess_proc_close_stdin(handle: Int) -> Unit {
+    if (handle == 0) {
+        return;
+    }
+    let fd: Int = rt_load(handle + 8);
+    if (fd >= 0) {
+        __tess_rt_close(fd);
+        rt_store(handle + 8, 0 - 1);
+    }
+    return;
+}
+
+/// Wait for the child, close both pipe ends, and release the handle.
+/// Returns the exit code, or -1 when the child was signalled/unknown.
+pub fn tess_proc_wait(handle: Int) -> Int {
+    if (handle == 0) {
+        return 1;
+    }
+    let pid: Int = rt_load(handle);
+    let status_ptr: Int = __tess_alloc(8);
+    var status: Int = 0;
+    var waited: Int = 0;
+    if (rt_load(handle + 24) != 0) {
+        status = rt_load(handle + 32);
+        waited = 1;
+    } else {
+        if (status_ptr != 0) {
+            let child: Int = __tess_rt_wait4(pid, status_ptr, 0, 0);
+            if (child == pid) {
+                status = rt_load(status_ptr);
+                waited = 1;
+            }
+        }
+    }
+    rt_free(status_ptr);
+    let in_fd: Int = rt_load(handle + 8);
+    let out_fd: Int = rt_load(handle + 16);
+    if (in_fd >= 0) {
+        __tess_rt_close(in_fd);
+    }
+    if (out_fd >= 0) {
+        __tess_rt_close(out_fd);
+    }
+    __tess_free(handle);
+    if (waited == 0) {
+        return 0 - 1;
+    }
+    return rt_exit_code(status);
+}
+
+/// Poll stdin, the child's stdout, and child exit status.
+/// Bit 1 = stdin readable, bit 2 = child stdout readable, bit 4 = exited.
+pub fn tess_stdio_poll(handle: Int, timeout_ms: Int) -> Int {
+    if (handle == 0) {
+        return 0;
+    }
+    let fds: Int = __tess_alloc(16);
+    if (fds == 0) {
+        return 0;
+    }
+    let out_fd: Int = rt_load(handle + 16);
+    rt_store(fds, rt_poll_entry(0));
+    rt_store(fds + 8, rt_poll_entry(out_fd));
+    let ready: Int = __tess_rt_poll(fds, 2, timeout_ms);
+    var mask: Int = 0;
+    if (ready > 0) {
+        if (rt_poll_events(rt_load(fds)) != 0) {
+            mask = mask | 1;
+        }
+        if (rt_poll_events(rt_load(fds + 8)) != 0) {
+            mask = mask | 2;
+        }
+    }
+    __tess_free(fds);
+    if (rt_load(handle + 24) == 0) {
+        let status_ptr: Int = __tess_alloc(8);
+        if (status_ptr != 0) {
+            let pid: Int = rt_load(handle);
+            let child: Int = __tess_rt_wait4(pid, status_ptr, 1, 0);
+            if (child == pid) {
+                rt_store(handle + 24, 1);
+                rt_store(handle + 32, rt_load(status_ptr));
+            }
+            __tess_free(status_ptr);
+        }
+    }
+    if (rt_load(handle + 24) != 0) {
+        mask = mask | 4;
+    }
+    return mask;
+}
+
+/// Read up to `max` bytes from stdin (fd 0).
+pub fn tess_stdin_read_chunk(max: Int, out_len: Int) -> Int {
+    if (out_len != 0) {
+        rt_store(out_len, 0);
+    }
+    var limit: Int = max;
+    if (limit <= 0 || limit > 65536) {
+        limit = 65536;
+    }
+    let buffer: Int = __tess_alloc(limit);
+    if (buffer == 0) {
+        return __tess_str_new(0, 0);
+    }
+    var got: Int = 0 - 4;
+    while (got == 0 - 4) {
+        got = __tess_rt_read(0, buffer, limit);
+    }
+    var length: Int = 0;
+    if (got > 0) {
+        length = got;
+    }
+    let result: Int = __tess_str_new(buffer, length);
+    __tess_free(buffer);
+    if (out_len != 0) {
+        rt_store(out_len, length);
+    }
+    return result;
+}
+
+/// Write a Tess string to stdout (fd 1). Returns 0 or -1.
+pub fn tess_stdout_write_str(data: Int) -> Int {
+    if (data == 0) {
+        return 0;
+    }
+    let length: Int = rt_str_length(data);
+    if (length <= 0) {
+        return 0;
+    }
+    let payload: Int = rt_str_payload(data);
+    var written: Int = 0;
+    while (written < length) {
+        let chunk: Int = __tess_rt_write(1, payload + written, length - written);
+        if (chunk != 0 - 4) {
+            if (chunk <= 0) {
+                return 0 - 1;
+            }
+            written = written + chunk;
+        }
+    }
+    return 0;
+}
