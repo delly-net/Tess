@@ -25,9 +25,40 @@ use crate::obj::{ObjectFile, ObjectFormat, RelocKind, Relocation, SectionKind, S
 
 /// Assemble a complete assembly unit into an object file.
 pub fn assemble(source: &str, format: ObjectFormat) -> Result<ObjectFile, String> {
+    Ok(assemble_with_debug(source, format)?.0)
+}
+
+/// One `.loc` marker, resolved to a section-relative offset (v0.5 M22E).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DebugLineEntry {
+    pub section: usize,
+    pub offset: u64,
+    pub line: u32,
+    pub column: u32,
+}
+
+/// Source file and line markers collected while assembling.
+#[derive(Debug, Clone, Default)]
+pub struct DebugInfo {
+    pub file: Option<String>,
+    pub lines: Vec<DebugLineEntry>,
+}
+
+/// Assemble and return the line-table markers emitted by `.file`/`.loc`.
+pub fn assemble_with_debug(
+    source: &str,
+    format: ObjectFormat,
+) -> Result<(ObjectFile, DebugInfo), String> {
     let mut parsed = parse(source, format)?;
     let labels = layout(&mut parsed)?;
-    encode_all(&parsed, labels)
+    let object = encode_all(&parsed, labels)?;
+    Ok((
+        object,
+        DebugInfo {
+            file: parsed.debug_file.clone(),
+            lines: parsed.debug_lines.clone(),
+        },
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -75,6 +106,11 @@ enum ItemKind {
     Bytes(Vec<u8>),
     Quad(Quad),
     Align(u64),
+    /// `.loc <file> <line> <column>` marker (v0.5 M22E).
+    Loc {
+        line: u32,
+        column: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +127,10 @@ struct Parsed {
     functions: BTreeSet<String>,
     /// Label name -> (object section index, offset).
     labels: BTreeMap<String, (usize, u64)>,
+    /// Source file from `.file 1 "..."` (v0.5 M22E).
+    debug_file: Option<String>,
+    /// Resolved `.loc` markers (v0.5 M22E).
+    debug_lines: Vec<DebugLineEntry>,
 }
 
 fn parse(source: &str, format: ObjectFormat) -> Result<Parsed, String> {
@@ -98,6 +138,7 @@ fn parse(source: &str, format: ObjectFormat) -> Result<Parsed, String> {
     let mut items = Vec::new();
     let mut globals = BTreeSet::new();
     let mut functions = BTreeSet::new();
+    let mut debug_file: Option<String> = None;
     let mut section = object.section_index(".text", SectionKind::Text);
 
     for (line_index, raw) in source.lines().enumerate() {
@@ -212,7 +253,33 @@ fn parse(source: &str, format: ObjectFormat) -> Result<Parsed, String> {
                         section,
                     });
                 }
-                "size" | "ident" | "file" | "local" | "weak" | "hidden" => {}
+                "file" => {
+                    // `.file <index> "path"`; only one source file is emitted.
+                    if let Some(start) = rest.find('"') {
+                        let after = &rest[start + 1..];
+                        if let Some(end) = after.find('"') {
+                            debug_file = Some(after[..end].replace("\\\"", "\""));
+                        }
+                    }
+                }
+                "loc" => {
+                    // `.loc <file> <line> <column>`
+                    let mut parts = rest.split_whitespace();
+                    let _file = parts.next();
+                    let line: u32 = parts
+                        .next()
+                        .and_then(|value| value.parse().ok())
+                        .ok_or_else(|| format!("line {line_number}: bad .loc line"))?;
+                    let column: u32 = parts
+                        .next()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(0);
+                    items.push(Item {
+                        kind: ItemKind::Loc { line, column },
+                        section,
+                    });
+                }
+                "size" | "ident" | "local" | "weak" | "hidden" => {}
                 other => {
                     return Err(format!(
                         "line {line_number}: unsupported directive `.{other}`"
@@ -250,6 +317,8 @@ fn parse(source: &str, format: ObjectFormat) -> Result<Parsed, String> {
         globals,
         functions,
         labels: BTreeMap::new(),
+        debug_file,
+        debug_lines: Vec::new(),
     })
 }
 
@@ -261,6 +330,7 @@ fn section_kind(name: &str) -> SectionKind {
         ".bss" => SectionKind::Bss,
         ".pdata" => SectionKind::Pdata,
         ".xdata" => SectionKind::Xdata,
+        ".eh_frame" => SectionKind::EhFrame,
         ".note.GNU-stack" => SectionKind::NoteGnuStack,
         _ => SectionKind::Debug,
     }
@@ -523,6 +593,7 @@ fn parse_symbol_reference(text: &str) -> Result<(String, i64), ()> {
 fn layout(parsed: &mut Parsed) -> Result<BTreeMap<String, (usize, u64)>, String> {
     let mut offsets = vec![0u64; parsed.object.sections.len()];
     let mut labels: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+    let mut debug_lines: Vec<DebugLineEntry> = Vec::new();
     let empty = BTreeMap::new();
 
     // Materialise section data buffers so `.byte` sizes are visible.
@@ -552,6 +623,14 @@ fn layout(parsed: &mut Parsed) -> Result<BTreeMap<String, (usize, u64)>, String>
             ItemKind::Align(align) => {
                 offsets[section] = (offsets[section] + align - 1) & !(align - 1);
             }
+            ItemKind::Loc { line, column } => {
+                debug_lines.push(DebugLineEntry {
+                    section,
+                    offset: offsets[section],
+                    line: *line,
+                    column: *column,
+                });
+            }
         }
         let _ = index;
     }
@@ -559,6 +638,7 @@ fn layout(parsed: &mut Parsed) -> Result<BTreeMap<String, (usize, u64)>, String>
         section.data = vec![0u8; offsets[index] as usize];
     }
     parsed.labels = labels.clone();
+    parsed.debug_lines = debug_lines;
     Ok(labels)
 }
 
@@ -661,6 +741,7 @@ fn encode_all(
                 let aligned = (offsets[section] + align - 1) & !(align - 1);
                 offsets[section] = aligned;
             }
+            ItemKind::Loc { .. } => {}
         }
     }
 

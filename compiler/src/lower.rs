@@ -53,7 +53,36 @@ pub fn lower_program_with_externs(
     extern_names: &HashSet<String>,
     extern_symbols: &HashMap<String, String>,
 ) -> Result<MirProgram, Vec<Diagnostic>> {
-    lower_program_impl(program, table, target, extern_names, extern_symbols, false)
+    lower_program_impl(
+        program,
+        table,
+        target,
+        extern_names,
+        extern_symbols,
+        false,
+        false,
+    )
+}
+
+/// Lower a typed program with MIR `source_loc` markers (v0.5 M22E).
+///
+/// The markers are consumed by the self-hosted DWARF line-table writer and are
+/// not emitted for ordinary builds, so `--emit-mir` output is unchanged unless
+/// `--debug` is requested.
+pub fn lower_program_debug(
+    program: &Program,
+    table: &TypeTable,
+    target: &str,
+) -> Result<MirProgram, Vec<Diagnostic>> {
+    lower_program_impl(
+        program,
+        table,
+        target,
+        &HashSet::new(),
+        &HashMap::new(),
+        false,
+        true,
+    )
 }
 
 /// Lower a typed program for `tessc test` (v0.5 M22C).
@@ -74,6 +103,24 @@ pub fn lower_test_program(
         &HashSet::new(),
         &HashMap::new(),
         true,
+        false,
+    )
+}
+
+/// Lower root-module test blocks with MIR `source_loc` markers (v0.5 M22E).
+pub fn lower_test_program_debug(
+    program: &Program,
+    table: &TypeTable,
+    target: &str,
+) -> Result<MirProgram, Vec<Diagnostic>> {
+    lower_program_impl(
+        program,
+        table,
+        target,
+        &HashSet::new(),
+        &HashMap::new(),
+        true,
+        true,
     )
 }
 
@@ -84,6 +131,7 @@ fn lower_program_impl(
     extern_names: &HashSet<String>,
     extern_symbols: &HashMap<String, String>,
     include_tests: bool,
+    debug_locs: bool,
 ) -> Result<MirProgram, Vec<Diagnostic>> {
     let decls = DeclInfo::collect(program);
     let mut module = MirProgram::new(target);
@@ -105,6 +153,7 @@ fn lower_program_impl(
                     extern_symbols,
                     &mut module,
                     &mut diagnostics,
+                    debug_locs,
                 );
             }
             Decl::Impl(implementation) => {
@@ -119,6 +168,7 @@ fn lower_program_impl(
                         extern_symbols,
                         &mut module,
                         &mut diagnostics,
+                        debug_locs,
                     );
                 }
             }
@@ -132,6 +182,7 @@ fn lower_program_impl(
                     extern_symbols,
                     &mut module,
                     &mut diagnostics,
+                    debug_locs,
                 );
                 test_index += 1;
             }
@@ -312,6 +363,22 @@ fn base_type_name(name: &str) -> &str {
     name.split('<').next().unwrap_or(name).trim()
 }
 
+/// Start span of a statement, used for MIR `source_loc` markers (M22E).
+fn stmt_span(stmt: &Stmt) -> Span {
+    match stmt {
+        Stmt::Let(item) => item.span,
+        Stmt::Expr(item) => item.span,
+        Stmt::Assign(item) => item.span,
+        Stmt::If(item) => item.span,
+        Stmt::While(item) => item.span,
+        Stmt::For(item) => item.span,
+        Stmt::Match(item) => item.span,
+        Stmt::Return(item) => item.span,
+        Stmt::Break(span) | Stmt::Continue(span) => *span,
+        Stmt::Block(block) => block.span,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-function lowering
 // ---------------------------------------------------------------------------
@@ -340,6 +407,8 @@ struct Lowerer<'a> {
     unsafe_depth: usize,
     /// Compiler-injected extern name -> platform symbol (build-runtime only).
     extern_symbols: &'a HashMap<String, String>,
+    /// Emit `MirInstr::SourceLoc` markers for the DWARF line table (M22E).
+    debug_locs: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -352,6 +421,7 @@ fn lower_function(
     extern_symbols: &HashMap<String, String>,
     module: &mut MirProgram,
     diagnostics: &mut Vec<Diagnostic>,
+    debug_locs: bool,
 ) {
     let _ = program;
     if function.generics.is_some() {
@@ -395,6 +465,7 @@ fn lower_function(
         },
         unsafe_depth: 0,
         extern_symbols,
+        debug_locs,
     };
 
     // Resolve the return type first.
@@ -458,6 +529,11 @@ fn lower_function(
             .expect("root scope")
             .insert(name, VarInfo { slot, ty });
     }
+    if debug_locs {
+        lowerer.emit(MirInstr::SourceLoc {
+            span: function.span,
+        });
+    }
 
     if let Err(diagnostic) = lowerer.lower_block(&function.body, true) {
         diagnostics.push(diagnostic);
@@ -490,6 +566,7 @@ fn lower_test(
     extern_symbols: &HashMap<String, String>,
     module: &mut MirProgram,
     diagnostics: &mut Vec<Diagnostic>,
+    debug_locs: bool,
 ) {
     let _ = program;
     let mut lowerer = Lowerer {
@@ -516,7 +593,11 @@ fn lower_test(
         },
         unsafe_depth: 0,
         extern_symbols,
+        debug_locs,
     };
+    if debug_locs {
+        lowerer.emit(MirInstr::SourceLoc { span: test.span });
+    }
 
     if let Err(diagnostic) = lowerer.lower_block(&test.body, true) {
         diagnostics.push(diagnostic);
@@ -786,6 +867,11 @@ impl<'a> Lowerer<'a> {
         for stmt in &block.stmts {
             if self.is_terminated() {
                 break;
+            }
+            if self.debug_locs {
+                self.emit(MirInstr::SourceLoc {
+                    span: stmt_span(stmt),
+                });
             }
             self.lower_stmt(stmt)?;
         }

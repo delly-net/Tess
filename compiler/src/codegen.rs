@@ -177,7 +177,11 @@ pub fn generate_assembly(
     options: &CodegenOptions,
 ) -> Result<String, Vec<Diagnostic>> {
     let target = crate::plugin::target_triple();
-    let module = lower::lower_program(program, table, &target)?;
+    let module = if options.debug {
+        lower::lower_program_debug(program, table, &target)?
+    } else {
+        lower::lower_program(program, table, &target)?
+    };
     let errors = module.verify();
     if !errors.is_empty() {
         let mut message = format!(
@@ -190,8 +194,16 @@ pub fn generate_assembly(
         }
         return Err(vec![Diagnostic::error("E4008", message, program.span)]);
     }
-    backend::x86_64::emit_program(&module, options.json_errors)
-        .map_err(|message| vec![Diagnostic::error("E4008", message, program.span)])
+    if options.debug {
+        backend::x86_64::emit_program_debug(
+            &module,
+            options.json_errors,
+            &crate::debug::display_file(&options.source_file),
+        )
+    } else {
+        backend::x86_64::emit_program(&module, options.json_errors)
+    }
+    .map_err(|message| vec![Diagnostic::error("E4008", message, program.span)])
 }
 
 /// Assemble `program` into an ELF64/COFF object without linking (M20).
@@ -202,8 +214,13 @@ pub fn emit_object_file(
     options: &CodegenOptions,
 ) -> Result<PathBuf, BuildError> {
     let assembly = generate_assembly(program, table, options).map_err(BuildError::Diagnostics)?;
-    let object = crate::asm::assemble(&assembly, crate::obj::ObjectFormat::host())
-        .map_err(|message| BuildError::Message(format!("tess-asm: error: {message}")))?;
+    let (mut object, debug_info) =
+        crate::asm::assemble_with_debug(&assembly, crate::obj::ObjectFormat::host())
+            .map_err(|message| BuildError::Message(format!("tess-asm: error: {message}")))?;
+    if options.debug {
+        crate::debug::attach(&mut object, &debug_info)
+            .map_err(|message| BuildError::Message(format!("tess-debug: error: {message}")))?;
+    }
     let bytes = object
         .write()
         .map_err(|message| BuildError::Message(format!("tess-obj: error: {message}")))?;
@@ -363,8 +380,13 @@ pub fn build_test_executable_with(
         .iter()
         .filter(|decl| matches!(decl, crate::ast::Decl::Test(_)))
         .count();
-    let module = lower::lower_test_program(program, table, &crate::plugin::target_triple())
-        .map_err(BuildError::Diagnostics)?;
+    let target = crate::plugin::target_triple();
+    let module = if options.debug {
+        lower::lower_test_program_debug(program, table, &target)
+    } else {
+        lower::lower_test_program(program, table, &target)
+    }
+    .map_err(BuildError::Diagnostics)?;
     let errors = module.verify();
     if !errors.is_empty() {
         let mut message = format!(
@@ -381,10 +403,19 @@ pub fn build_test_executable_with(
             program.span,
         )]));
     }
-    let assembly = backend::x86_64::emit_test_program(&module, options.json_errors, test_count)
-        .map_err(|message| {
-            BuildError::Diagnostics(vec![Diagnostic::error("E4008", message, program.span)])
-        })?;
+    let assembly = if options.debug {
+        backend::x86_64::emit_test_program_debug(
+            &module,
+            options.json_errors,
+            test_count,
+            &crate::debug::display_file(&options.source_file),
+        )
+    } else {
+        backend::x86_64::emit_test_program(&module, options.json_errors, test_count)
+    }
+    .map_err(|message| {
+        BuildError::Diagnostics(vec![Diagnostic::error("E4008", message, program.span)])
+    })?;
     build_assembly(&assembly, output, emit_asm, options)
 }
 
@@ -501,8 +532,13 @@ fn self_hosted_link(
                 .to_string(),
         ));
     }
-    let object = crate::asm::assemble(assembly, crate::obj::ObjectFormat::host())
-        .map_err(|message| BuildError::Message(format!("tess-asm: error: {message}")))?;
+    let (mut object, debug_info) =
+        crate::asm::assemble_with_debug(assembly, crate::obj::ObjectFormat::host())
+            .map_err(|message| BuildError::Message(format!("tess-asm: error: {message}")))?;
+    if options.debug {
+        crate::debug::attach(&mut object, &debug_info)
+            .map_err(|message| BuildError::Message(format!("tess-debug: error: {message}")))?;
+    }
     let bytes = object
         .write()
         .map_err(|message| BuildError::Message(format!("tess-obj: error: {message}")))?;

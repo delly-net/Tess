@@ -55,6 +55,8 @@ pub enum SectionKind {
     Bss,
     Pdata,
     Xdata,
+    /// `.eh_frame` unwind information (v0.5 M22E).
+    EhFrame,
     NoteGnuStack,
     Debug,
 }
@@ -69,8 +71,9 @@ impl SectionKind {
             SectionKind::Bss => 3,
             SectionKind::Pdata => 4,
             SectionKind::Xdata => 5,
-            SectionKind::Debug => 6,
-            SectionKind::NoteGnuStack => 7,
+            SectionKind::EhFrame => 6,
+            SectionKind::Debug => 7,
+            SectionKind::NoteGnuStack => 8,
         }
     }
 }

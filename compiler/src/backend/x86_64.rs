@@ -41,13 +41,22 @@ enum Wrapper {
 
 /// Emit a complete assembly unit for `program`.
 pub fn emit_program(program: &MirProgram, json_errors: bool) -> Result<String, String> {
-    emit_program_impl(program, json_errors, Wrapper::Main)
+    emit_program_impl(program, json_errors, Wrapper::Main, None)
+}
+
+/// Emit a program unit with `.file`/`.loc` directives for DWARF (v0.5 M22E).
+pub fn emit_program_debug(
+    program: &MirProgram,
+    json_errors: bool,
+    source_file: &str,
+) -> Result<String, String> {
+    emit_program_impl(program, json_errors, Wrapper::Main, Some(source_file))
 }
 
 /// Emit a library/module assembly unit (no `main` entry point or wrapper).
 /// Used by `tessc build-runtime` (M21A).
 pub fn emit_module(program: &MirProgram, json_errors: bool) -> Result<String, String> {
-    emit_program_impl(program, json_errors, Wrapper::None)
+    emit_program_impl(program, json_errors, Wrapper::None, None)
 }
 
 /// Emit a `tess test` executable (v0.5 M22C): the `test_count`
@@ -58,13 +67,29 @@ pub fn emit_test_program(
     json_errors: bool,
     test_count: usize,
 ) -> Result<String, String> {
-    emit_program_impl(program, json_errors, Wrapper::Tests(test_count))
+    emit_program_impl(program, json_errors, Wrapper::Tests(test_count), None)
+}
+
+/// Emit a test executable with `.file`/`.loc` directives (v0.5 M22E).
+pub fn emit_test_program_debug(
+    program: &MirProgram,
+    json_errors: bool,
+    test_count: usize,
+    source_file: &str,
+) -> Result<String, String> {
+    emit_program_impl(
+        program,
+        json_errors,
+        Wrapper::Tests(test_count),
+        Some(source_file),
+    )
 }
 
 fn emit_program_impl(
     program: &MirProgram,
     json_errors: bool,
     wrapper: Wrapper,
+    source_file: Option<&str>,
 ) -> Result<String, String> {
     validate_target(&program.target)?;
     if matches!(wrapper, Wrapper::Main) {
@@ -91,6 +116,9 @@ fn emit_program_impl(
 
     let strings = collect_strings(program);
     let mut out = String::new();
+    if let Some(file) = source_file {
+        writeln!(out, "\t.file 1 \"{}\"", escape_debug_path(file)).ok();
+    }
     out.push_str("\t.text\n");
     emit_strings(&mut out, &strings);
     emit_globals(&mut out, program, &strings)?;
@@ -99,7 +127,7 @@ fn emit_program_impl(
     let mut functions: Vec<&MirFunction> = program.functions.iter().collect();
     functions.sort_by(|left, right| left.symbol.cmp(&right.symbol));
     for function in functions {
-        FnEmitter::new(function, &strings)?.emit(&mut out)?;
+        FnEmitter::new(function, &strings, source_file.is_some())?.emit(&mut out)?;
     }
 
     match wrapper {
@@ -267,6 +295,16 @@ fn emit_test_wrapper(out: &mut String, json_errors: bool, test_count: usize) {
 /// uses `tess_fn_<module>::<name>`, which GNU `as` cannot parse; `::` and any
 /// other punctuation become `_`. Definitions and references are sanitized by
 /// the same rule, so calls still resolve.
+fn escape_debug_path(path: &str) -> String {
+    path.chars()
+        .flat_map(|ch| match ch {
+            '\\' => "\\\\".chars().collect::<Vec<_>>(),
+            '"' => "\\\"".chars().collect(),
+            _ => vec![ch],
+        })
+        .collect()
+}
+
 fn sanitize_symbol(symbol: &str) -> Result<String, String> {
     if symbol.is_empty() {
         return Err("E4008: empty symbol in MIR".to_string());
@@ -296,12 +334,15 @@ struct FnEmitter<'a> {
     local_count: usize,
     unique: usize,
     epilogue: String,
+    /// Emit `.loc` directives from `MirInstr::SourceLoc` (v0.5 M22E).
+    debug: bool,
 }
 
 impl<'a> FnEmitter<'a> {
     fn new(
         function: &'a MirFunction,
         strings: &'a BTreeMap<String, usize>,
+        debug: bool,
     ) -> Result<Self, String> {
         let symbol = sanitize_symbol(&function.symbol)?;
         let mut types: HashMap<VReg, MirTy> = HashMap::new();
@@ -338,6 +379,7 @@ impl<'a> FnEmitter<'a> {
             local_count: function.locals.len(),
             unique: 0,
             epilogue: String::new(),
+            debug,
         })
     }
 
@@ -688,7 +730,18 @@ impl<'a> FnEmitter<'a> {
                 args,
                 ret,
             } => self.emit_call(out, symbol, args, *dst, ret, None),
-            MirInstr::SourceLoc { .. } => Ok(()),
+            MirInstr::SourceLoc { span } => {
+                if self.debug {
+                    writeln!(
+                        out,
+                        "\t.loc 1 {} {}",
+                        span.start.line.max(1),
+                        span.start.column.max(1)
+                    )
+                    .ok();
+                }
+                Ok(())
+            }
         }
     }
 

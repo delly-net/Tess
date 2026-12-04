@@ -39,7 +39,7 @@ fn characteristics(kind: SectionKind, align: u64) -> u32 {
             SCN_INITIALIZED_DATA | SCN_READ
         }
         SectionKind::Bss => SCN_UNINITIALIZED_DATA | SCN_READ | SCN_WRITE,
-        SectionKind::Debug => SCN_INITIALIZED_DATA | SCN_READ,
+        SectionKind::Debug | SectionKind::EhFrame => SCN_INITIALIZED_DATA | SCN_READ,
         SectionKind::NoteGnuStack => 0,
     };
     let align_bits = align_bits(align);
@@ -573,6 +573,7 @@ fn kind_from_name(name: &str) -> SectionKind {
         ".bss" => SectionKind::Bss,
         ".pdata" => SectionKind::Pdata,
         ".xdata" => SectionKind::Xdata,
+        ".eh_frame" => SectionKind::EhFrame,
         _ => SectionKind::Debug,
     }
 }

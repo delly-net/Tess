@@ -102,6 +102,14 @@ struct OutputSection {
     offset: u64,
 }
 
+/// File-only sections (`.debug_*`, `.eh_frame`) carried into the executable.
+#[derive(Debug)]
+struct ExtraSection {
+    name: String,
+    align: u64,
+    data: Vec<u8>,
+}
+
 /// Reserved regions for the M22B dynamic tables inside the output sections.
 #[derive(Debug)]
 struct DynamicTables {
@@ -303,6 +311,44 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         placements.push(placement);
     }
 
+    // Merge file-only sections (`.debug_*`, `.eh_frame`) by name. They are not
+    // loaded into memory; `tess-link` patches address operands with the final
+    // virtual addresses and writes them after the load segments.
+    let mut extras: Vec<ExtraSection> = Vec::new();
+    let mut extra_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut extra_placements: Vec<Vec<Option<(usize, u64)>>> = Vec::with_capacity(loaded.len());
+    for loaded_object in &loaded {
+        let object = &loaded_object.object;
+        let mut placement = vec![None; object.sections.len()];
+        for section_index in object.ordered_sections() {
+            let section = &object.sections[section_index];
+            if !matches!(section.kind, SectionKind::Debug | SectionKind::EhFrame) {
+                continue;
+            }
+            let extra = match extra_index.get(&section.name) {
+                Some(index) => *index,
+                None => {
+                    extras.push(ExtraSection {
+                        name: section.name.clone(),
+                        align: 1,
+                        data: Vec::new(),
+                    });
+                    let index = extras.len() - 1;
+                    extra_index.insert(section.name.clone(), index);
+                    index
+                }
+            };
+            let output = &mut extras[extra];
+            let align = section.align.max(1);
+            output.align = output.align.max(align);
+            let offset = align_up(output.data.len() as u64, align);
+            output.data.resize(offset as usize, 0);
+            placement[section_index] = Some((extra, offset));
+            output.data.extend_from_slice(&section.data);
+        }
+        extra_placements.push(placement);
+    }
+
     // Reserve M22B dynamic tables (PLT, .interp, .dynstr/.dynsym/.rela.plt/
     // .hash/.dynamic, .got.plt) before layout. Address-dependent fields are
     // filled once segment addresses are known.
@@ -421,6 +467,68 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         }
     }
 
+    // Resolve relocations inside file-only sections against the final
+    // addresses computed above.
+    for (object_index, loaded_object) in loaded.iter().enumerate() {
+        for section_index in 0..loaded_object.object.sections.len() {
+            let Some(&Some((extra_index, base_offset))) =
+                extra_placements[object_index].get(section_index)
+            else {
+                continue;
+            };
+            let section = &loaded_object.object.sections[section_index];
+            let extra = &mut extras[extra_index];
+            for reloc in &section.relocs {
+                let address = resolve_address(
+                    &reloc.symbol,
+                    object_index,
+                    &loaded,
+                    &placements,
+                    &outputs,
+                    &defined,
+                )
+                .ok_or_else(|| {
+                    format!(
+                        "undefined symbol `{}` referenced by debug section {} in {}",
+                        reloc.symbol, section.name, loaded_object.origin
+                    )
+                })?;
+                let patch_offset = base_offset
+                    .checked_add(reloc.offset)
+                    .ok_or_else(|| "debug relocation offset overflow".to_string())?;
+                let value = match reloc.kind {
+                    RelocKind::Abs64 => address.wrapping_add(reloc.addend as u64),
+                    RelocKind::Pc32 | RelocKind::Plt32 => {
+                        // File-only sections have no virtual address; use the
+                        // section-relative field offset as the encoding
+                        // origin, matching a reader that treats the section
+                        // address as zero (`.eh_frame` FDEs only).
+                        let displacement = address as i64 + reloc.addend - patch_offset as i64;
+                        i32::try_from(displacement).map_err(|_| {
+                            format!(
+                                "relocation overflow for `{}` in {}",
+                                reloc.symbol, loaded_object.origin
+                            )
+                        })? as i64 as u64
+                    }
+                    _ => {
+                        return Err(format!(
+                            "unsupported relocation kind in debug section {}",
+                            section.name
+                        ));
+                    }
+                };
+                write_patched(
+                    &mut extra.data,
+                    patch_offset as usize,
+                    reloc.kind,
+                    value,
+                    &reloc.symbol,
+                )?;
+            }
+        }
+    }
+
     let entry_address = defined
         .get(&entry)
         .and_then(|location| {
@@ -449,8 +557,16 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         });
     }
 
+    let file_sections: Vec<elf::FileSection> = extras
+        .iter()
+        .map(|extra| elf::FileSection {
+            name: extra.name.clone(),
+            align: extra.align.max(1),
+            data: extra.data.clone(),
+        })
+        .collect();
     let image = match &dynamic_tables {
-        Some(tables) => elf::write_dynamic_executable(
+        Some(tables) => elf::write_dynamic_executable_with_sections(
             entry_address,
             &segments,
             BASE_ADDRESS,
@@ -464,8 +580,9 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
                 vaddr: outputs[1].vaddr + tables.dynamic_offset,
                 filesz: 16 * DYNAMIC_ENTRIES,
             },
+            &file_sections,
         )?,
-        None => elf::write_executable(entry_address, &segments)?,
+        None => elf::write_executable_with_sections(entry_address, &segments, &file_sections)?,
     };
     if let Some(parent) = options.output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -833,7 +950,7 @@ fn output_index_for_kind(kind: SectionKind) -> Option<usize> {
         SectionKind::Text => Some(0),
         SectionKind::Rodata | SectionKind::Pdata | SectionKind::Xdata => Some(1),
         SectionKind::Data | SectionKind::Bss => Some(2),
-        SectionKind::Debug | SectionKind::NoteGnuStack => None,
+        SectionKind::Debug | SectionKind::EhFrame | SectionKind::NoteGnuStack => None,
     }
 }
 

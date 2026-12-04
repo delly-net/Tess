@@ -50,6 +50,7 @@ pub mod check;
 pub mod cli;
 pub mod codegen;
 pub mod dap;
+pub mod debug;
 pub mod diagnostic;
 pub mod doc;
 pub mod fmt;

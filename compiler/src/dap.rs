@@ -121,11 +121,20 @@ fn build_debug_binary(
         "program"
     });
 
+    // v0.5 M22E: on the supported Linux x86-64 host the debug build uses the
+    // self-hosted assembler/linker and emits DWARF, so `tess dap` no longer
+    // needs GNU `as` or a C compiler. Other hosts keep the transitional path.
+    let runtime_archive = if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        Some(crate::cli::host_runtime_archive().map_err(DapBuildError::Tool)?)
+    } else {
+        None
+    };
     let codegen_options = CodegenOptions {
         debug: true,
         json_errors: false,
         source_file: source.to_string_lossy().to_string(),
         module_ids: loaded.graph.module_ids.clone(),
+        runtime_archive,
         ..CodegenOptions::default()
     };
     codegen::build_executable_typed_with(

@@ -45,9 +45,26 @@ pub struct AuxRegion {
     pub filesz: u64,
 }
 
+/// One file-only section written after the load segments (v0.5 M22E).
+#[derive(Debug, Clone)]
+pub struct FileSection {
+    pub name: String,
+    pub align: u64,
+    pub data: Vec<u8>,
+}
+
 /// Encode a static `ET_EXEC` image (no interpreter, no dynamic segment).
 pub fn write_executable(entry: u64, segments: &[LoadSegment]) -> Result<Vec<u8>, String> {
-    write_image(entry, segments, None, None, None)
+    write_image(entry, segments, None, None, None, &[])
+}
+
+/// Static image plus file-only debug/unwind sections (v0.5 M22E).
+pub fn write_executable_with_sections(
+    entry: u64,
+    segments: &[LoadSegment],
+    sections: &[FileSection],
+) -> Result<Vec<u8>, String> {
+    write_image(entry, segments, None, None, None, sections)
 }
 
 /// Encode a dynamically linked `ET_EXEC` image with `PT_INTERP` and
@@ -69,6 +86,26 @@ pub fn write_dynamic_executable(
         Some(header_vaddr),
         Some(interp),
         Some(dynamic),
+        &[],
+    )
+}
+
+/// Dynamic image plus file-only debug/unwind sections (v0.5 M22E).
+pub fn write_dynamic_executable_with_sections(
+    entry: u64,
+    segments: &[LoadSegment],
+    header_vaddr: u64,
+    interp: AuxRegion,
+    dynamic: AuxRegion,
+    sections: &[FileSection],
+) -> Result<Vec<u8>, String> {
+    write_image(
+        entry,
+        segments,
+        Some(header_vaddr),
+        Some(interp),
+        Some(dynamic),
+        sections,
     )
 }
 
@@ -78,6 +115,7 @@ fn write_image(
     header_vaddr: Option<u64>,
     interp: Option<AuxRegion>,
     dynamic: Option<AuxRegion>,
+    sections: &[FileSection],
 ) -> Result<Vec<u8>, String> {
     if segments.is_empty() {
         return Err("no loadable segments (input objects contain no .text/.data)".to_string());
@@ -136,14 +174,14 @@ fn write_image(
     put_u32(&mut file, 20, 1); // e_version
     put_u64(&mut file, 24, entry);
     put_u64(&mut file, 32, ELF_HEADER_SIZE as u64); // e_phoff
-    put_u64(&mut file, 40, 0); // e_shoff
+    put_u64(&mut file, 40, 0); // e_shoff (patched when sections are present)
     put_u32(&mut file, 48, 0); // e_flags
     put_u16(&mut file, 52, ELF_HEADER_SIZE as u16);
     put_u16(&mut file, 54, PROGRAM_HEADER_SIZE as u16);
     put_u16(&mut file, 56, phnum as u16);
-    put_u16(&mut file, 58, 0); // e_shentsize
-    put_u16(&mut file, 60, 0); // e_shnum
-    put_u16(&mut file, 62, 0); // e_shstrndx
+    put_u16(&mut file, 58, if sections.is_empty() { 0 } else { 64 }); // e_shentsize
+    put_u16(&mut file, 60, 0); // e_shnum (patched below)
+    put_u16(&mut file, 62, 0); // e_shstrndx (patched below)
 
     // Program headers: interpreter first, then loads, dynamic table, stack.
     let mut offset = ELF_HEADER_SIZE;
@@ -221,7 +259,65 @@ fn write_image(
         file[start..end].copy_from_slice(&segment.data);
     }
 
+    if !sections.is_empty() {
+        // File-only sections are appended after the load segments and
+        // described by a section header table so debuggers can find them.
+        let mut offsets = Vec::with_capacity(sections.len());
+        for section in sections {
+            let align = section.align.max(1) as usize;
+            let offset = align_up_usize(file.len(), align);
+            file.resize(offset, 0);
+            file.extend_from_slice(&section.data);
+            offsets.push(offset as u64);
+        }
+
+        let mut shstrtab = vec![0u8];
+        let mut name_offsets = Vec::with_capacity(sections.len());
+        for section in sections {
+            name_offsets.push(shstrtab.len() as u32);
+            shstrtab.extend_from_slice(section.name.as_bytes());
+            shstrtab.push(0);
+        }
+        let shstrtab_name = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".shstrtab\0");
+        let shstrtab_offset = file.len() as u64;
+        file.extend_from_slice(&shstrtab);
+
+        let section_table_offset = align_up_usize(file.len(), 8);
+        let count = 1 + sections.len() + 1;
+        file.resize(section_table_offset + count * 64, 0);
+        put_u64(&mut file, 40, section_table_offset as u64);
+        put_u16(&mut file, 60, count as u16);
+        put_u16(&mut file, 62, (count - 1) as u16);
+
+        let base = section_table_offset;
+        for (index, section) in sections.iter().enumerate() {
+            let header = base + (index + 1) * 64;
+            put_u32(&mut file, header, name_offsets[index]);
+            put_u32(&mut file, header + 4, 1); // SHT_PROGBITS
+            put_u64(&mut file, header + 8, 0); // sh_flags
+            put_u64(&mut file, header + 16, 0); // sh_addr
+            put_u64(&mut file, header + 24, offsets[index]);
+            put_u64(&mut file, header + 32, section.data.len() as u64);
+            put_u64(&mut file, header + 48, section.align.max(1));
+        }
+        let shstr_header = base + (count - 1) * 64;
+        put_u32(&mut file, shstr_header, shstrtab_name);
+        put_u32(&mut file, shstr_header + 4, 3); // SHT_STRTAB
+        put_u64(&mut file, shstr_header + 24, shstrtab_offset);
+        put_u64(&mut file, shstr_header + 32, shstrtab.len() as u64);
+        put_u64(&mut file, shstr_header + 48, 1);
+    }
+
     Ok(file)
+}
+
+fn align_up_usize(value: usize, align: usize) -> usize {
+    if align <= 1 {
+        value
+    } else {
+        (value + align - 1) & !(align - 1)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

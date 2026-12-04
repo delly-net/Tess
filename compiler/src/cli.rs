@@ -140,7 +140,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M22D)");
+                println!("tessc {VERSION} (M0-M22E)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -1425,6 +1425,11 @@ fn ensure_runtime_archive(options: &Options) -> Result<PathBuf, String> {
     }
 }
 
+/// Resolve the host runtime archive for callers outside the CLI (`tess dap`).
+pub(crate) fn host_runtime_archive() -> Result<PathBuf, String> {
+    ensure_runtime_archive(&Options::default())
+}
+
 /// True when `archive` exists and is at least as new as every runtime source.
 fn archive_is_fresh(runtime_dir: &Path, archive: &Path) -> bool {
     let Ok(archive_meta) = fs::metadata(archive) else {
@@ -2543,7 +2548,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M22D, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22E, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
@@ -2577,7 +2582,7 @@ fn print_help() {
            --emit-obj              Also write the object file (`.o`/`.obj`, M20)
            --no-link               Stop after the highest requested artifact (`--emit-*`)
            --rebuild-runtime       Rebuild `runtime/prebuilt/<triple>/libtessrt.a` first (M21F/M21H)
-           --debug                 Emit DWARF line tables and compile at -O0
+           --debug                 Emit DWARF line/info tables and .eh_frame (self-hosted)
            --json-errors           Report runtime panics as JSON Lines (§7.3)
            --check                 `fmt`: report files that would change, exit 1
            --format=tap|json       Test report format (default tap)
