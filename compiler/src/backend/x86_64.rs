@@ -92,6 +92,7 @@ fn emit_program_impl(
     source_file: Option<&str>,
 ) -> Result<String, String> {
     validate_target(&program.target)?;
+    let mut result_main = false;
     if matches!(wrapper, Wrapper::Main) {
         let Some(main) = program
             .functions
@@ -106,11 +107,18 @@ fn emit_program_impl(
                     .to_string(),
             );
         }
-        if main.ret != MirTy::Unit {
-            return Err(
-                "E4008: the MIR backend only supports `main` returning `Unit` (Result mains are pending)"
-                    .to_string(),
-            );
+        match &main.ret {
+            MirTy::Unit => {}
+            MirTy::Ptr(inner)
+                if matches!(inner.as_ref(), MirTy::Enum(name) if name.starts_with("Result<")) =>
+            {
+                result_main = true;
+            }
+            other => {
+                return Err(format!(
+                    "E4008: the MIR backend supports `main` returning `Unit` or `Result<Unit, Error>`, found `{other}`"
+                ))
+            }
         }
     }
 
@@ -131,7 +139,7 @@ fn emit_program_impl(
     }
 
     match wrapper {
-        Wrapper::Main => emit_main_wrapper(&mut out, json_errors),
+        Wrapper::Main => emit_main_wrapper(&mut out, json_errors, result_main),
         Wrapper::None => {}
         Wrapper::Tests(count) => emit_test_wrapper(&mut out, json_errors, count),
     }
@@ -247,17 +255,32 @@ fn emit_globals(
     Ok(())
 }
 
-fn emit_main_wrapper(out: &mut String, json_errors: bool) {
+fn emit_main_wrapper(out: &mut String, json_errors: bool, result_main: bool) {
     out.push_str("\t.text\n");
     out.push_str("\t.globl main\n\t.type main, @function\nmain:\n");
-    out.push_str("\tpushq %rbp\n\tmovq %rsp, %rbp\n");
+    out.push_str("\tpushq %rbp\n\tmovq %rsp, %rbp\n\tsubq $16, %rsp\n");
     // `argc` (edi) and `argv` (rsi) are already in place per the SysV ABI.
     out.push_str("\tcall tess_set_args\n");
     if json_errors {
         out.push_str("\tmovl $1, %edi\n\tcall tess_set_json_errors\n");
     }
     out.push_str("\tcall tess_fn_main\n");
-    out.push_str("\txorl %edi, %edi\n\tcall tess_exit\n");
+    if result_main {
+        // `Result<Unit, Error>` main: tag 0 exits 0; tag 1 prints
+        // `error: <message>` on stderr and exits 1 (grammar §6).
+        out.push_str("\tmovq %rax, -8(%rbp)\n");
+        out.push_str("\ttestq %rax, %rax\n\tje .Ltess_main_error\n");
+        out.push_str("\tmovq (%rax), %rcx\n\ttestq %rcx, %rcx\n\tjne .Ltess_main_error\n");
+        out.push_str("\txorl %edi, %edi\n\tcall tess_exit\n");
+        out.push_str(".Ltess_main_error:\n");
+        out.push_str("\tmovq -8(%rbp), %rax\n\ttestq %rax, %rax\n\tje .Ltess_main_exit1\n");
+        out.push_str("\tmovq 8(%rax), %rax\n\ttestq %rax, %rax\n\tje .Ltess_main_exit1\n");
+        out.push_str("\tmovq 8(%rax), %rdi\n\tcall tess_report_error\n");
+        out.push_str(".Ltess_main_exit1:\n");
+        out.push_str("\tmovl $1, %edi\n\tcall tess_exit\n");
+    } else {
+        out.push_str("\txorl %edi, %edi\n\tcall tess_exit\n");
+    }
     out.push_str("\tleave\n\tret\n");
 }
 

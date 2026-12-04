@@ -141,7 +141,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M22G)");
+                println!("tessc {VERSION} (M0-M22H)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -325,14 +325,7 @@ struct PluginContext {
     mode: Option<crate::plugin::PluginMode>,
     specs: Vec<crate::plugin::PluginSpec>,
     externs: HashMap<String, String>,
-    bridge: Option<String>,
     manifest_dir: Option<PathBuf>,
-}
-
-impl PluginContext {
-    fn dynamic(&self) -> bool {
-        self.mode == Some(crate::plugin::PluginMode::Dynamic) && !self.specs.is_empty()
-    }
 }
 
 fn stdlib_roots(options: &Options) -> Result<module::StdlibRoots, String> {
@@ -679,7 +672,8 @@ fn prepare_plugins(
         return Ok(0);
     };
     if mode == crate::plugin::PluginMode::Static {
-        checked.plugins.bridge = Some(crate::plugin::bridge_source(&checked.plugins.specs, mode));
+        // The bridge is generated as MIR during code generation (M22H); the
+        // bundled plugin source is already part of the module graph.
         return Ok(0);
     }
     let manifest_dir = checked
@@ -720,6 +714,12 @@ fn prepare_plugins(
             return Ok(1);
         }
         let artifacts = abi::generate_artifacts(&manifest, exports, structs);
+        // Auto-built plugins are loaded from the library just produced, so the
+        // bridge must pass the generated contract hash/version rather than a
+        // stale checked-in `.tessabi.json` (M22H). Explicit `path` plugins keep
+        // the manifest values.
+        checked.plugins.specs[index].contract.hash = artifacts.hash.clone();
+        checked.plugins.specs[index].contract.abi_version = artifacts.abi_version;
         let dist_root = options
             .output
             .clone()
@@ -774,7 +774,6 @@ fn prepare_plugins(
         let absolute = fs::canonicalize(&lib_path).unwrap_or(lib_path);
         checked.plugins.specs[index].lib_path = Some(absolute);
     }
-    checked.plugins.bridge = Some(crate::plugin::bridge_source(&checked.plugins.specs, mode));
     Ok(0)
 }
 
@@ -812,7 +811,15 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
     // M18: optionally emit the target-independent MIR before assembly.
     if options.emit_mir {
         let target = crate::plugin::target_triple();
-        match crate::lower::lower_program(&checked.loaded.graph.lowered, &checked.table, &target) {
+        let externs: std::collections::HashSet<String> =
+            checked.plugins.externs.keys().cloned().collect();
+        match crate::lower::lower_program_with_externs(
+            &checked.loaded.graph.lowered,
+            &checked.table,
+            &target,
+            &externs,
+            &checked.plugins.externs,
+        ) {
             Ok(module) => {
                 let errors = module.verify();
                 if !errors.is_empty() {
@@ -1786,8 +1793,13 @@ fn codegen_options(
         cdylib: false,
         module_ids: module_ids.clone(),
         extern_symbols: plugins.externs.clone(),
-        bridge_c: plugins.bridge.clone(),
-        dynamic_plugins: plugins.dynamic(),
+        plugin: plugins
+            .mode
+            .filter(|_| !plugins.specs.is_empty())
+            .map(|mode| crate::bridge::PluginBuild {
+                mode,
+                specs: plugins.specs.clone(),
+            }),
         runtime_archive: None,
     }
 }
@@ -2237,8 +2249,7 @@ fn run_build_lib(options: &Options) -> Result<u8, String> {
         cdylib: true,
         module_ids: project.module_ids.clone(),
         extern_symbols: HashMap::new(),
-        bridge_c: None,
-        dynamic_plugins: false,
+        plugin: None,
         runtime_archive: None,
     };
 
@@ -2550,7 +2561,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M22G, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22H, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...

@@ -38,14 +38,16 @@
 //!
 //! Backend coverage is intentionally narrower than the previous LLVM path:
 //! features the MIR lowering does not model (generics, dynamic trait dispatch,
-//! closures, `?` propagation, `format`, `assert`), cdylib/plugin builds, the
-//! `tess test` runner and DWARF debugging fail with explicit `E4008` errors
-//! and are tracked in the v0.5 migration list.
+//! closures), Windows targets and remaining migration items fail with explicit
+//! `E4008`/`E4020` errors. `?` propagation, `Result<Unit, Error>` main,
+//! cdylib/plugin builds, the `tess test` runner and DWARF debugging are
+//! supported on Linux x86-64 (M22C–M22H).
 
 pub mod abi;
 pub mod asm;
 pub mod ast;
 pub mod backend;
+pub mod bridge;
 pub mod cdylib;
 pub mod check;
 pub mod cli;

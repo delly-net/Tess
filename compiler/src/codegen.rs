@@ -3,12 +3,13 @@
 //! The pipeline is:
 //!
 //! ```text
-//! typed AST -> MIR (lower) -> x86-64 assembly -> `as` -> `cc` (runtime + link)
+//! typed AST -> MIR (lower) -> x86-64 assembly -> self-hosted assembler/`tess-link`
 //! ```
 //!
-//! No LLVM component is used: the assembly emitter lives in [`crate::backend`]
-//! and the only external tools are the GNU assembler and the system C
-//! compiler, which also compiles the Tess runtime (`runtime.c`).
+//! No LLVM component is used: the assembly emitter lives in [`crate::backend`].
+//! The default Linux x86-64 path encodes with [`crate::asm`] and links with
+//! [`crate::link`] against `libtessrt.a`; the transitional `as`+`cc` path only
+//! remains for API callers that opt out of `runtime_archive`.
 //!
 //! `--emit-obj` (M20) bypasses the external assembler: [`crate::asm`] encodes
 //! the emitted assembly directly and [`crate::obj`] writes an ELF64 or COFF x64
@@ -19,9 +20,9 @@
 //! constructs that the M18 MIR lowering supports can be built and run;
 //! `tess test` lowers test blocks to `tess_test_<n>` and emits a dispatch
 //! wrapper (M22C). Since M22G cdylib builds are produced by [`crate::cdylib`]
-//! with the self-hosted assembler and `tess-link --shared`; plugin bridge
-//! builds and Windows DLLs still fail with explicit errors instead of falling
-//! back to any other backend.
+//! with the self-hosted assembler and `tess-link --shared`; M22H generates the
+//! plugin bridge in [`crate::bridge`]. Windows targets still fail with
+//! explicit errors instead of falling back to any other backend.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -79,12 +80,11 @@ pub struct CodegenOptions {
     pub cdylib: bool,
     /// v0.4 module key -> module id (reserved for the M20 backend).
     pub module_ids: HashMap<String, u32>,
-    /// Compiler-generated extern declarations (reserved).
+    /// Compiler-injected extern name -> platform symbol mapping (M21A) and the
+    /// plugin bridge symbol mapping (M22H).
     pub extern_symbols: HashMap<String, String>,
-    /// Generated C bridge (reserved).
-    pub bridge_c: Option<String>,
-    /// Host loads plugins dynamically (reserved).
-    pub dynamic_plugins: bool,
+    /// Plugin bridge request (v0.5 M22H): mode plus validated specs.
+    pub plugin: Option<crate::bridge::PluginBuild>,
     /// Runtime archive for the self-hosted link path (v0.5 M22D).
     ///
     /// When `Some`, [`build_executable_typed_with`] and
@@ -178,11 +178,40 @@ pub fn generate_assembly(
     options: &CodegenOptions,
 ) -> Result<String, Vec<Diagnostic>> {
     let target = crate::plugin::target_triple();
-    let module = if options.debug {
+    if options.plugin.is_some() && options.debug {
+        return Err(vec![Diagnostic::error(
+            "E4020",
+            "debug information is not supported for plugin bridge builds yet (M22H)",
+            program.span,
+        )]);
+    }
+    let mut module = if options.debug {
         lower::lower_program_debug(program, table, &target)?
+    } else if options.plugin.is_some() {
+        let externs: std::collections::HashSet<String> =
+            options.extern_symbols.keys().cloned().collect();
+        lower::lower_program_with_externs(
+            program,
+            table,
+            &target,
+            &externs,
+            &options.extern_symbols,
+        )?
     } else {
         lower::lower_program(program, table, &target)?
     };
+    let mut extra = String::new();
+    if let Some(plugin) = &options.plugin {
+        extra =
+            crate::bridge::append(&mut module, plugin, program.span).map_err(
+                |error| match error {
+                    BuildError::Diagnostics(diagnostics) => diagnostics,
+                    BuildError::Message(message) => {
+                        vec![Diagnostic::error("E4008", message, program.span)]
+                    }
+                },
+            )?;
+    }
     let errors = module.verify();
     if !errors.is_empty() {
         let mut message = format!(
@@ -195,7 +224,7 @@ pub fn generate_assembly(
         }
         return Err(vec![Diagnostic::error("E4008", message, program.span)]);
     }
-    if options.debug {
+    let mut assembly = if options.debug {
         backend::x86_64::emit_program_debug(
             &module,
             options.json_errors,
@@ -204,7 +233,9 @@ pub fn generate_assembly(
     } else {
         backend::x86_64::emit_program(&module, options.json_errors)
     }
-    .map_err(|message| vec![Diagnostic::error("E4008", message, program.span)])
+    .map_err(|message| vec![Diagnostic::error("E4008", message, program.span)])?;
+    assembly.push_str(&extra);
+    Ok(assembly)
 }
 
 /// Assemble `program` into an ELF64/COFF object without linking (M20).
@@ -288,13 +319,14 @@ pub fn build_executable_typed_with(
 ) -> Result<PathBuf, BuildError> {
     if options.cdylib {
         return Err(BuildError::Message(
-            "E4008: cdylib builds are not supported by the MIR backend yet (M20+ migration item)"
+            "E4008: cdylib builds are not supported here; use `tessc build --lib` (M22G)"
                 .to_string(),
         ));
     }
-    if options.bridge_c.is_some() || options.dynamic_plugins || !options.extern_symbols.is_empty() {
+    if options.plugin.is_some() && options.runtime_archive.is_none() {
         return Err(BuildError::Message(
-            "E4008: plugin builds are not supported by the MIR backend yet (M23 migration item)"
+            "E4020: plugin host builds require the self-hosted runtime archive (`libtessrt.a`); \
+             the `as`/`cc` fallback is no longer supported (M22H)"
                 .to_string(),
         ));
     }
@@ -370,10 +402,9 @@ pub fn build_test_executable_with(
     emit_asm: bool,
     options: &CodegenOptions,
 ) -> Result<PathBuf, BuildError> {
-    if options.cdylib || options.bridge_c.is_some() || options.dynamic_plugins {
+    if options.cdylib || options.plugin.is_some() {
         return Err(BuildError::Message(
-            "E4008: plugin/cdylib test builds are not supported by the MIR backend yet (M23 migration item)"
-                .to_string(),
+            "E4008: plugin/cdylib test builds are not supported by the MIR backend yet".to_string(),
         ));
     }
     let test_count = program

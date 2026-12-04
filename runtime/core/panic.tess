@@ -356,6 +356,22 @@ pub fn tess_panic(message: Int) -> Unit {
     return;
 }
 
+/// Report an `Err` returned by `main` (v0.5 M22H).
+///
+/// Mirrors `runtime.c::tess_report_error`: `error: <message>\n` on stderr.
+/// The message is a `TessStr *` carried as an `Int` address; 0 prints an
+/// empty message. The caller exits with status 1.
+pub fn tess_report_error(message: Int) -> Unit {
+    rt_write_string(2, "error: ");
+    if (message != 0) {
+        let length: Int = rt_load(message + 8);
+        let data: Int = rt_load(message + 16);
+        rt_write(2, data, length);
+    }
+    rt_write_byte(2, 10);
+    return;
+}
+
 pub fn tess_panic_overflow() -> Unit {
     rt_report_literal("R1001", "integer overflow");
     return;

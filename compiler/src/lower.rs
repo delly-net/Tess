@@ -14,9 +14,10 @@
 //! * literals, paths, direct/indirect calls, method calls, field access,
 //!   indexing, unary/binary operators, casts, array/struct literals.
 //!
-//! Constructs that need monomorphisation (generic functions), closures and
-//! `?` propagation are rejected with `E4008` instead of being silently
-//! degraded, matching the "no silent fallback" rule of the v0.5 plan.
+//! Constructs that need monomorphisation (generic functions) and closures are
+//! rejected with `E4008` instead of being silently degraded, matching the
+//! "no silent fallback" rule of the v0.5 plan. `?` propagation lowers to a
+//! tag check with an early `return` (M22H).
 //!
 //! Addressable locals are stack slots; every expression result is a
 //! single-assignment virtual register. ARC insertion is intentionally deferred
@@ -328,12 +329,14 @@ impl DeclInfo {
                 .position(|(name, _)| name == variant)
                 .map(|index| index as u32);
         }
-        // Built-in `Option`/`Result` follow the v0.3 tag convention.
+        // Built-in `Option`/`Result` follow the v0.3 tag convention. The
+        // checker spells match arms with lowercase variants (`some`/`none`,
+        // `ok`/`err`); both spellings are accepted here for MIR lowering.
         match (base, variant) {
-            ("Option", "Some") => Some(0),
-            ("Option", "None") => Some(1),
-            ("Result", "Ok") => Some(0),
-            ("Result", "Err") => Some(1),
+            ("Option", "Some" | "some") => Some(0),
+            ("Option", "None" | "none") => Some(1),
+            ("Result", "Ok" | "ok") => Some(0),
+            ("Result", "Err" | "err") => Some(1),
             _ => None,
         }
     }
@@ -834,16 +837,16 @@ impl<'a> Lowerer<'a> {
                 .ok();
         }
         match (base, variant) {
-            ("Option", "Some") => match scrutinee_ast_ty {
+            ("Option", "Some" | "some") => match scrutinee_ast_ty {
                 Some(Ty::Option(inner)) => Some(vec![self.mir_ty_from_ty(inner)?]),
                 _ => None,
             },
-            ("Option", "None") => Some(Vec::new()),
-            ("Result", "Ok") => match scrutinee_ast_ty {
+            ("Option", "None" | "none") => Some(Vec::new()),
+            ("Result", "Ok" | "ok") => match scrutinee_ast_ty {
                 Some(Ty::Result(ok, _)) => Some(vec![self.mir_ty_from_ty(ok)?]),
                 _ => None,
             },
-            ("Result", "Err") => match scrutinee_ast_ty {
+            ("Result", "Err" | "err") => match scrutinee_ast_ty {
                 Some(Ty::Result(_, err)) => Some(vec![self.mir_ty_from_ty(err)?]),
                 _ => None,
             },
@@ -856,6 +859,109 @@ impl<'a> Lowerer<'a> {
             .get(expr)
             .and_then(|ty| self.mir_ty_from_ty(&ty))
             .or_else(|| hint.cloned())
+    }
+
+    /// Lower `expr?` (v0.5 M22H).
+    ///
+    /// The value is an `Option<T>`/`Result<T, E>` pointer; tag 0 is
+    /// `Some`/`Ok` and tag 1 is `None`/`Err`. On the error path the original
+    /// value is returned from the current function (a bitcast keeps the
+    /// `{tag, payload}` layout intact); otherwise the payload is extracted and
+    /// evaluation continues in the fallthrough block.
+    fn lower_try(&mut self, expr: &Expr, inner: &Expr) -> Result<VReg, Diagnostic> {
+        let value = self.lower_expr(inner, None)?;
+        let value_ty = self.expr_ty(inner, None).ok_or_else(|| {
+            Diagnostic::error(
+                "E4008",
+                "cannot determine the type of the `?` operand in MIR lowering",
+                expr.span,
+            )
+        })?;
+        let ast_ty = self.table.get(inner);
+        let payload_ty = match ast_ty {
+            Some(Ty::Result(ok, _)) => self.mir_ty_from_ty(&ok).ok_or_else(|| {
+                Diagnostic::error(
+                    "E4008",
+                    "`?` result payload is not representable in MIR",
+                    expr.span,
+                )
+            })?,
+            Some(Ty::Option(ok)) => self.mir_ty_from_ty(&ok).ok_or_else(|| {
+                Diagnostic::error(
+                    "E4008",
+                    "`?` option payload is not representable in MIR",
+                    expr.span,
+                )
+            })?,
+            _ => {
+                return Err(Diagnostic::error(
+                    "E4008",
+                    "`?` lowering expects an `Option`/`Result` operand",
+                    expr.span,
+                ))
+            }
+        };
+        let return_ty = self.function.ret.clone();
+        if !matches!(return_ty, MirTy::Ptr(_)) {
+            return Err(Diagnostic::error(
+                "E4008",
+                format!(
+                    "`?` propagation requires the enclosing function to return `Option`/`Result`, found `{return_ty}`"
+                ),
+                expr.span,
+            ));
+        }
+        let tag = self.temp();
+        self.emit(MirInstr::EnumTag {
+            dst: tag,
+            ty: MirTy::I64,
+            value,
+        });
+        let one = self.temp();
+        self.emit(MirInstr::Const {
+            dst: one,
+            ty: MirTy::I64,
+            value: Const::Int(1),
+        });
+        let is_err = self.temp();
+        self.emit(MirInstr::Compare {
+            dst: is_err,
+            ty: MirTy::I64,
+            pred: CmpPred::Eq,
+            lhs: tag,
+            rhs: one,
+        });
+        let err_block = self.new_block();
+        let ok_block = self.new_block();
+        self.terminate(Terminator::CondBr {
+            cond: is_err,
+            then_block: err_block,
+            else_block: ok_block,
+        });
+        self.switch_to(err_block);
+        let returned = if value_ty == return_ty {
+            value
+        } else {
+            let returned = self.temp();
+            self.emit(MirInstr::Cast {
+                dst: returned,
+                from: value_ty,
+                to: return_ty,
+                kind: CastKind::Bitcast,
+                value,
+            });
+            returned
+        };
+        self.terminate(Terminator::Return(Some(returned)));
+        self.switch_to(ok_block);
+        let payload = self.temp();
+        self.emit(MirInstr::EnumPayload {
+            dst: payload,
+            ty: payload_ty,
+            value,
+            index: 0,
+        });
+        Ok(payload)
     }
 
     // -- statements --------------------------------------------------------
@@ -1776,14 +1882,7 @@ impl<'a> Lowerer<'a> {
                 ty,
                 unchecked,
             } => self.lower_cast(expr, inner, ty, *unchecked),
-            ExprKind::Try(inner) => {
-                let _ = inner;
-                Err(Diagnostic::error(
-                    "E4008",
-                    "`?` propagation is not yet supported by MIR lowering (M18 initial cut)",
-                    expr.span,
-                ))
-            }
+            ExprKind::Try(inner) => self.lower_try(expr, inner),
             ExprKind::Array(elements) => self.lower_array(expr, elements),
             ExprKind::ArrayRepeat { elem, len } => self.lower_array_repeat(expr, elem, len),
             ExprKind::StructLiteral { ty, fields } => self.lower_struct_literal(expr, ty, fields),
@@ -2787,6 +2886,70 @@ impl<'a> Lowerer<'a> {
                 });
                 Ok(value)
             }
+            ("Result", "unwrap_err") if args.is_empty() => {
+                let slot = self.alloc_slot(ret.clone(), "unwrap_err".to_string());
+                let tag = self.temp();
+                self.emit(MirInstr::EnumTag {
+                    dst: tag,
+                    ty: MirTy::I64,
+                    value: receiver,
+                });
+                let one = self.temp();
+                self.emit(MirInstr::Const {
+                    dst: one,
+                    ty: MirTy::I64,
+                    value: Const::Int(1),
+                });
+                let is_err = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: is_err,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Eq,
+                    lhs: tag,
+                    rhs: one,
+                });
+                let ok_block = self.new_block();
+                let fail_block = self.new_block();
+                let join = self.new_block();
+                self.terminate(Terminator::CondBr {
+                    cond: is_err,
+                    then_block: ok_block,
+                    else_block: fail_block,
+                });
+                self.switch_to(fail_block);
+                let message = self.string_const("called `unwrap_err` on an `Ok` value");
+                self.emit(MirInstr::Call {
+                    dst: None,
+                    symbol: "tess_panic".to_string(),
+                    args: vec![message],
+                    ret: MirTy::Unit,
+                });
+                self.terminate(Terminator::Unreachable);
+                self.switch_to(ok_block);
+                let payload = self.temp();
+                self.emit(MirInstr::EnumPayload {
+                    dst: payload,
+                    ty: ret.clone(),
+                    value: receiver,
+                    index: 0,
+                });
+                let address = self.emit_stack_addr(slot, ret.clone(), span);
+                self.emit(MirInstr::Store {
+                    ty: ret.clone(),
+                    ptr: address,
+                    value: payload,
+                });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+                let address = self.emit_stack_addr(slot, ret.clone(), span);
+                let value = self.temp();
+                self.emit(MirInstr::Load {
+                    dst: value,
+                    ty: ret.clone(),
+                    ptr: address,
+                });
+                Ok(value)
+            }
             _ => Err(Diagnostic::error(
                 "E4008",
                 format!("`{base}` method `{method}` is not supported by the MIR backend yet"),
@@ -2834,6 +2997,29 @@ impl<'a> Lowerer<'a> {
                 expr.span,
             ));
         };
+        // The prelude `Error` type is opaque (`{i64 code, TessStr *message}`),
+        // matching the runtime FFI layout (M22H).
+        let (offset, opaque_ty) = if type_name == "Error" {
+            match field_name {
+                "code" => (0, Some(MirTy::I64)),
+                "message" => (8, Some(MirTy::String)),
+                _ => (0, None),
+            }
+        } else {
+            (0, None)
+        };
+        if type_name == "Error" {
+            if let Some(field_ty) = opaque_ty {
+                let dst = self.temp();
+                self.emit(MirInstr::FieldGet {
+                    dst,
+                    ty: field_ty,
+                    base,
+                    offset,
+                });
+                return Ok(dst);
+            }
+        }
         let offset = self
             .decls
             .field_offset(type_name, field_name)

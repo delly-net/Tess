@@ -64,9 +64,9 @@ pub(crate) fn build(
     options: &CodegenOptions,
     artifacts: &AbiArtifacts,
 ) -> Result<PathBuf, BuildError> {
-    if options.bridge_c.is_some() || options.dynamic_plugins {
+    if options.plugin.is_some() {
         return Err(BuildError::Message(
-            "E4008: plugin bridge code generation is not supported by the M22G cdylib backend yet (M22H migration item)".to_string(),
+            "E4008: cdylib builds must not request a plugin bridge (M22H)".to_string(),
         ));
     }
     if options.debug {
