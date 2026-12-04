@@ -140,7 +140,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M21I)");
+                println!("tessc {VERSION} (M0-M22B)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -1326,7 +1326,10 @@ fn build_runtime_archive(
     Ok(0)
 }
 
-/// Link objects and archives with the self-hosted ELF64 linker (v0.5 M22A).
+/// Link objects and archives with the self-hosted ELF64 linker (v0.5 M22A/M22B).
+///
+/// Programs that reference the runtime libc allowlist are linked dynamically
+/// against `libc.so.6`; all other undefined symbols fail closed.
 fn run_link(paths: &[String], options: &Options) -> Result<u8, String> {
     let target = options
         .target
@@ -2387,7 +2390,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M21I, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22B, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...

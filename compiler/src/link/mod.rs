@@ -1,13 +1,20 @@
-//! Self-hosted static ELF64 linker (v0.5 M22A).
+//! Self-hosted ELF64 linker (v0.5 M22A/M22B).
 //!
 //! `tess-link` consumes ELF64 `ET_REL` objects and GNU `ar` archives, resolves
 //! global symbols (pulling archive members on demand), applies the relocation
-//! kinds emitted by the M20 assembler and writes a static `ET_EXEC` image. No
-//! system linker, `cc` or `ld` is invoked.
+//! kinds emitted by the M20 assembler and writes an `ET_EXEC` image. No system
+//! linker, `cc` or `ld` is invoked.
 //!
-//! Scope: Linux x86-64 only. PE/COFF, dynamic imports and shared libraries are
-//! M22 follow-up work and fail closed with `E4020` instead of falling back to a
-//! system tool.
+//! Programs that reference the runtime's libc dependencies (`dlopen`, `dlsym`,
+//! `dlerror`, `dlclose`, `longjmp`) are linked dynamically against
+//! `libc.so.6`: a `PT_INTERP`, a `PT_DYNAMIC`, SysV `.hash`, `.dynsym`/`.dynstr`,
+//! `.rela.plt` and PLT/GOT are emitted. All other undefined symbols fail the
+//! link. Pure programs keep the static M22A image with no interpreter and no
+//! `DT_NEEDED`.
+//!
+//! Scope: Linux x86-64 only. PE/COFF, shared libraries and lazy binding are M22
+//! follow-up work and fail closed with `E4020` or a stable `tess-link: error:`
+//! message instead of falling back to a system tool.
 
 pub mod elf;
 
@@ -38,6 +45,8 @@ pub struct LinkSummary {
     pub data_size: u64,
     /// Defined global symbols with their final virtual addresses, name-sorted.
     pub symbols: Vec<(String, u64)>,
+    /// libc imports resolved through the PLT, name-sorted (empty for static).
+    pub dynamic_imports: Vec<String>,
 }
 
 impl LinkSummary {
@@ -52,6 +61,9 @@ impl LinkSummary {
             "segments text={} rodata={} data={}\n",
             self.text_size, self.rodata_size, self.data_size
         ));
+        if !self.dynamic_imports.is_empty() {
+            out.push_str(&format!("imports {}\n", self.dynamic_imports.join(",")));
+        }
         for (name, address) in &self.symbols {
             out.push_str(&format!("  0x{address:016x} {name}\n"));
         }
@@ -90,9 +102,65 @@ struct OutputSection {
     offset: u64,
 }
 
+/// Reserved regions for the M22B dynamic tables inside the output sections.
+#[derive(Debug)]
+struct DynamicTables {
+    imports: Vec<String>,
+    plt_offset: u64,
+    interp_offset: u64,
+    dynstr_offset: u64,
+    dynstr_len: u64,
+    dynsym_offset: u64,
+    rela_offset: u64,
+    hash_offset: u64,
+    dynamic_offset: u64,
+    got_offset: u64,
+    name_offsets: Vec<u32>,
+    libc_name_offset: u32,
+}
+
+const DYNAMIC_ENTRIES: u64 = 14;
+
 const PAGE: u64 = 0x1000;
 const BASE_ADDRESS: u64 = 0x400000;
 const HOST_TARGET: &str = "x86_64-unknown-linux-gnu";
+
+/// Linux interpreter used by dynamically linked executables.
+const INTERP_PATH: &[u8] = b"/lib64/ld-linux-x86-64.so.2\0";
+/// Dynamic library the runtime imports from.
+const LIBC_SONAME: &str = "libc.so.6";
+/// `R_X86_64_JUMP_SLOT` (`.rela.plt`).
+const R_X86_64_JUMP_SLOT: u64 = 7;
+/// Number of reserved GOT entries before the per-import slots.
+const GOT_RESERVED: u64 = 3;
+
+const DT_NULL: u64 = 0;
+const DT_NEEDED: u64 = 1;
+const DT_PLTRELSZ: u64 = 2;
+const DT_PLTGOT: u64 = 3;
+const DT_HASH: u64 = 4;
+const DT_STRTAB: u64 = 5;
+const DT_SYMTAB: u64 = 6;
+const DT_STRSZ: u64 = 10;
+const DT_SYMENT: u64 = 11;
+const DT_BIND_NOW: u64 = 24;
+const DT_PLTREL: u64 = 20;
+const DT_JMPREL: u64 = 23;
+const DT_FLAGS: u64 = 30;
+const DT_FLAGS_1: u64 = 0x6fff_fffb;
+const DF_BIND_NOW: u64 = 0x8;
+const DF_1_NOW: u64 = 0x1;
+const DT_RELA: u64 = 7;
+/// SysV hash bucket count (a conventional prime keeps lookups short).
+const HASH_BUCKETS: u64 = 101;
+
+/// libc symbols the Tess runtime may import. Undefined symbols outside this set
+/// still fail the link (fail closed).
+const LIBC_IMPORTS: &[&str] = &["dlclose", "dlerror", "dlopen", "dlsym", "longjmp"];
+
+fn is_libc_import(name: &str) -> bool {
+    LIBC_IMPORTS.contains(&name)
+}
 
 /// Link the configured inputs into a static ELF64 executable.
 pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
@@ -179,9 +247,19 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         .into_iter()
         .filter(|name| !defined.contains_key(name))
         .collect();
-    if !missing.is_empty() {
-        return Err(format!("undefined symbol: {}", missing.join(", ")));
+    let mut dynamic_imports: Vec<String> = Vec::new();
+    let mut hard_missing: Vec<String> = Vec::new();
+    for name in missing {
+        if is_libc_import(&name) {
+            dynamic_imports.push(name);
+        } else {
+            hard_missing.push(name);
+        }
     }
+    if !hard_missing.is_empty() {
+        return Err(format!("undefined symbol: {}", hard_missing.join(", ")));
+    }
+    let dynamic = !dynamic_imports.is_empty();
 
     // Merge input sections into `.text` / `.rodata` / `.data`.
     let mut outputs = [
@@ -225,6 +303,15 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         placements.push(placement);
     }
 
+    // Reserve M22B dynamic tables (PLT, .interp, .dynstr/.dynsym/.rela.plt/
+    // .hash/.dynamic, .got.plt) before layout. Address-dependent fields are
+    // filled once segment addresses are known.
+    let dynamic_tables = if dynamic {
+        Some(prepare_dynamic_tables(&mut outputs, &dynamic_imports))
+    } else {
+        None
+    };
+
     // Lay out segments: header, then page-aligned RX / R / RW segments.
     let text_size = outputs[0].data.len() as u64;
     let rodata_size = outputs[1].data.len() as u64;
@@ -232,7 +319,7 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     let load_count = (!outputs[0].data.is_empty()) as u64
         + (!outputs[1].data.is_empty()) as u64
         + (!outputs[2].data.is_empty()) as u64;
-    let phnum = load_count + 1; // PT_GNU_STACK always present
+    let phnum = load_count + 1 + (dynamic_tables.is_some() as u64) * 3; // header PT_LOAD + PT_INTERP + PT_DYNAMIC + PT_GNU_STACK
     let mut cursor = align_up(64 + phnum * 56, PAGE);
     if text_size > 0 {
         outputs[0].offset = cursor;
@@ -249,6 +336,12 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         outputs[2].vaddr = BASE_ADDRESS + cursor;
     }
 
+    // Fill the dynamic tables and PLT stubs now that addresses are known.
+    let plt_addresses = match &dynamic_tables {
+        Some(tables) => finalize_dynamic_tables(&mut outputs, tables)?,
+        None => BTreeMap::new(),
+    };
+
     // Resolve symbol addresses and apply relocations.
     for (object_index, loaded_object) in loaded.iter().enumerate() {
         for section_index in 0..loaded_object.object.sections.len() {
@@ -259,20 +352,35 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
             };
             let section = &loaded_object.object.sections[section_index];
             for reloc in &section.relocs {
-                let address = resolve_address(
+                let address = match resolve_address(
                     &reloc.symbol,
                     object_index,
                     &loaded,
                     &placements,
                     &outputs,
                     &defined,
-                )
-                .ok_or_else(|| {
-                    format!(
-                        "undefined symbol `{}` referenced by {}",
-                        reloc.symbol, loaded_object.origin
-                    )
-                })?;
+                ) {
+                    Some(address) => address,
+                    None => match plt_addresses.get(&reloc.symbol) {
+                        Some(address)
+                            if matches!(reloc.kind, RelocKind::Pc32 | RelocKind::Plt32) =>
+                        {
+                            *address
+                        }
+                        Some(_) => {
+                            return Err(format!(
+                                "dynamic import `{}` referenced by a data relocation in {} (only call-site imports are supported)",
+                                reloc.symbol, loaded_object.origin
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "undefined symbol `{}` referenced by {}",
+                                reloc.symbol, loaded_object.origin
+                            ));
+                        }
+                    },
+                };
                 let place = output_index_check(output_index)?;
                 let output = &mut outputs[place];
                 let patch_offset = base_offset
@@ -341,7 +449,24 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         });
     }
 
-    let image = elf::write_executable(entry_address, &segments)?;
+    let image = match &dynamic_tables {
+        Some(tables) => elf::write_dynamic_executable(
+            entry_address,
+            &segments,
+            BASE_ADDRESS,
+            elf::AuxRegion {
+                offset: outputs[1].offset + tables.interp_offset,
+                vaddr: outputs[1].vaddr + tables.interp_offset,
+                filesz: INTERP_PATH.len() as u64,
+            },
+            elf::AuxRegion {
+                offset: outputs[1].offset + tables.dynamic_offset,
+                vaddr: outputs[1].vaddr + tables.dynamic_offset,
+                filesz: 16 * DYNAMIC_ENTRIES,
+            },
+        )?,
+        None => elf::write_executable(entry_address, &segments)?,
+    };
     if let Some(parent) = options.output.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -371,7 +496,217 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         rodata_size,
         data_size,
         symbols,
+        dynamic_imports,
     })
+}
+
+/// Reserve the dynamic table regions inside the output sections.
+fn prepare_dynamic_tables(outputs: &mut [OutputSection], imports: &[String]) -> DynamicTables {
+    let count = imports.len() as u64;
+
+    let text = &mut outputs[0];
+    let plt_offset = align_up(text.data.len() as u64, 16);
+    text.data.resize((plt_offset + count * 16) as usize, 0);
+    text.align = text.align.max(16);
+
+    let ro = &mut outputs[1];
+    let interp_offset = ro.data.len() as u64;
+    ro.data.extend_from_slice(INTERP_PATH);
+
+    let mut dynstr: Vec<u8> = vec![0];
+    let mut name_offsets = Vec::with_capacity(imports.len());
+    for name in imports {
+        name_offsets.push(dynstr.len() as u32);
+        dynstr.extend_from_slice(name.as_bytes());
+        dynstr.push(0);
+    }
+    let libc_name_offset = dynstr.len() as u32;
+    dynstr.extend_from_slice(LIBC_SONAME.as_bytes());
+    dynstr.push(0);
+
+    let dynstr_offset = ro.data.len() as u64;
+    let dynstr_len = dynstr.len() as u64;
+    ro.data.extend_from_slice(&dynstr);
+
+    let dynsym_offset = align_up(ro.data.len() as u64, 8);
+    ro.data
+        .resize((dynsym_offset + 24 * (count + 1)) as usize, 0);
+
+    let rela_offset = align_up(ro.data.len() as u64, 8);
+    ro.data.resize((rela_offset + 24 * count) as usize, 0);
+
+    let hash_offset = align_up(ro.data.len() as u64, 4);
+    ro.data.resize(
+        (hash_offset + 4 * (2 + HASH_BUCKETS + count + 1)) as usize,
+        0,
+    );
+
+    let dynamic_offset = align_up(ro.data.len() as u64, 8);
+    ro.data
+        .resize((dynamic_offset + 16 * DYNAMIC_ENTRIES) as usize, 0);
+    ro.align = ro.align.max(8);
+
+    let data = &mut outputs[2];
+    let got_offset = align_up(data.data.len() as u64, 8);
+    data.data
+        .resize((got_offset + 8 * (GOT_RESERVED + count)) as usize, 0);
+    data.align = data.align.max(8);
+
+    DynamicTables {
+        imports: imports.to_vec(),
+        plt_offset,
+        interp_offset,
+        dynstr_offset,
+        dynstr_len,
+        dynsym_offset,
+        rela_offset,
+        hash_offset,
+        dynamic_offset,
+        got_offset,
+        name_offsets,
+        libc_name_offset,
+    }
+}
+
+/// Fill the dynamic tables and PLT/GOT once segment addresses are known.
+fn finalize_dynamic_tables(
+    outputs: &mut [OutputSection],
+    tables: &DynamicTables,
+) -> Result<BTreeMap<String, u64>, String> {
+    let imports = &tables.imports;
+    let count = imports.len() as u64;
+    let plt_base = outputs[0].vaddr + tables.plt_offset;
+    let dynstr_vaddr = outputs[1].vaddr + tables.dynstr_offset;
+    let dynsym_vaddr = outputs[1].vaddr + tables.dynsym_offset;
+    let rela_vaddr = outputs[1].vaddr + tables.rela_offset;
+    let hash_vaddr = outputs[1].vaddr + tables.hash_offset;
+    let got_base = outputs[2].vaddr + tables.got_offset;
+
+    // `.dynsym`: a null entry followed by one undefined function per import.
+    let mut dynsym = vec![0u8; (24 * (count + 1)) as usize];
+    for (index, name_offset) in tables.name_offsets.iter().enumerate() {
+        let at = 24 * (index + 1);
+        put_u32(&mut dynsym, at, *name_offset);
+        dynsym[at + 4] = 0x12; // STB_GLOBAL | STT_FUNC
+    }
+    write_at(&mut outputs[1].data, tables.dynsym_offset, &dynsym)?;
+
+    // `.rela.plt`: one R_X86_64_JUMP_SLOT per import, resolving a GOT slot.
+    let mut rela = vec![0u8; (24 * count) as usize];
+    for index in 0..imports.len() {
+        let at = 24 * index;
+        put_u64(&mut rela, at, got_base + 8 * (GOT_RESERVED + index as u64));
+        put_u64(
+            &mut rela,
+            at + 8,
+            ((index as u64 + 1) << 32) | R_X86_64_JUMP_SLOT,
+        );
+    }
+    write_at(&mut outputs[1].data, tables.rela_offset, &rela)?;
+
+    // SysV `.hash`: DT_HASH bucket/chain tables for dynamic symbol lookup.
+    let mut buckets = vec![0u32; HASH_BUCKETS as usize];
+    let mut chains = vec![0u32; imports.len() + 1];
+    for (index, name) in imports.iter().enumerate() {
+        let symbol = index as u32 + 1;
+        let bucket = (elf_hash(name) % HASH_BUCKETS as u32) as usize;
+        chains[symbol as usize] = buckets[bucket];
+        buckets[bucket] = symbol;
+    }
+    let mut hash = vec![0u8; (4 * (2 + HASH_BUCKETS + count + 1)) as usize];
+    put_u32(&mut hash, 0, HASH_BUCKETS as u32);
+    put_u32(&mut hash, 4, imports.len() as u32 + 1);
+    for (index, value) in buckets.iter().enumerate() {
+        put_u32(&mut hash, 8 + 4 * index, *value);
+    }
+    let chain_at = 8 + 4 * HASH_BUCKETS as usize;
+    for (index, value) in chains.iter().enumerate() {
+        put_u32(&mut hash, chain_at + 4 * index, *value);
+    }
+    write_at(&mut outputs[1].data, tables.hash_offset, &hash)?;
+
+    // `.dynamic`: names libc, points at the tables, and requests eager binding.
+    let entries: [(u64, u64); DYNAMIC_ENTRIES as usize] = [
+        (DT_NEEDED, tables.libc_name_offset as u64),
+        (DT_HASH, hash_vaddr),
+        (DT_STRTAB, dynstr_vaddr),
+        (DT_SYMTAB, dynsym_vaddr),
+        (DT_STRSZ, tables.dynstr_len),
+        (DT_SYMENT, 24),
+        (DT_PLTGOT, got_base),
+        (DT_JMPREL, rela_vaddr),
+        (DT_PLTRELSZ, 24 * count),
+        (DT_PLTREL, DT_RELA),
+        (DT_FLAGS, DF_BIND_NOW),
+        (DT_BIND_NOW, 0),
+        (DT_FLAGS_1, DF_1_NOW),
+        (DT_NULL, 0),
+    ];
+    let mut dynamic = vec![0u8; (16 * DYNAMIC_ENTRIES) as usize];
+    for (index, (tag, value)) in entries.iter().enumerate() {
+        put_u64(&mut dynamic, 16 * index, *tag);
+        put_u64(&mut dynamic, 16 * index + 8, *value);
+    }
+    write_at(&mut outputs[1].data, tables.dynamic_offset, &dynamic)?;
+
+    // PLT stubs jump through their GOT slot (`ff 25 disp32`), which the loader
+    // overwrites under DF_BIND_NOW before transferring control to `_start`.
+    let mut plt_addresses = BTreeMap::new();
+    for (index, name) in imports.iter().enumerate() {
+        let plt_address = plt_base + 16 * index as u64;
+        let got_address = got_base + 8 * (GOT_RESERVED + index as u64);
+        let displacement = got_address as i64 - (plt_address + 6) as i64;
+        let narrow = i32::try_from(displacement)
+            .map_err(|_| format!("PLT displacement for `{name}` does not fit in 32 bits"))?;
+        let at = (tables.plt_offset + 16 * index as u64) as usize;
+        let mut stub = [0x90u8; 16];
+        stub[0] = 0xff;
+        stub[1] = 0x25;
+        stub[2..6].copy_from_slice(&narrow.to_le_bytes());
+        write_at(&mut outputs[0].data, at as u64, &stub)?;
+
+        let mut slot = [0u8; 8];
+        slot.copy_from_slice(&(plt_address + 6).to_le_bytes());
+        let got_at = tables.got_offset + 8 * (GOT_RESERVED + index as u64);
+        write_at(&mut outputs[2].data, got_at, &slot)?;
+
+        plt_addresses.insert(name.clone(), plt_address);
+    }
+
+    Ok(plt_addresses)
+}
+
+fn elf_hash(name: &str) -> u32 {
+    let mut hash: u32 = 0;
+    for byte in name.bytes() {
+        hash = (hash << 4).wrapping_add(byte as u32);
+        let high = hash & 0xf000_0000;
+        if high != 0 {
+            hash ^= high >> 24;
+        }
+        hash &= !high;
+    }
+    hash
+}
+
+fn write_at(data: &mut [u8], offset: u64, bytes: &[u8]) -> Result<(), String> {
+    let start = offset as usize;
+    let end = start
+        .checked_add(bytes.len())
+        .ok_or_else(|| "internal: dynamic table write overflow".to_string())?;
+    if end > data.len() {
+        return Err("internal: dynamic table write out of bounds".to_string());
+    }
+    data[start..end].copy_from_slice(bytes);
+    Ok(())
+}
+
+fn put_u32(out: &mut [u8], at: usize, value: u32) {
+    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(out: &mut [u8], at: usize, value: u64) {
+    out[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
 fn resolve_address(
@@ -406,7 +741,7 @@ fn validate_target(target: &str) -> Result<(), String> {
     }
     if !cfg!(all(target_arch = "x86_64", target_os = "linux")) || target != HOST_TARGET {
         return Err(format!(
-            "E4020: `tess-link` currently supports the static `x86_64-unknown-linux-gnu` ELF target on a Linux x86-64 host only (requested `{target}`); PE/COFF and cross targets are M22 follow-up work"
+            "E4020: `tess-link` currently supports the `x86_64-unknown-linux-gnu` ELF target (static and libc dynamic imports) on a Linux x86-64 host only (requested `{target}`); PE/COFF, shared libraries and cross targets are M22 follow-up work"
         ));
     }
     Ok(())

@@ -1,9 +1,12 @@
-//! Static ELF64 executable writer for `tess-link` (v0.5 M22A).
+//! ELF64 executable writer for `tess-link` (v0.5 M22A/M22B).
 //!
-//! The image is a non-PIE `ET_EXEC` with page-aligned `PT_LOAD` segments and a
-//! single `PT_GNU_STACK` (read/write, non-executable). No interpreter, dynamic
-//! section, section table, timestamp or build-id is written, so identical
-//! inputs produce byte-identical output.
+//! Static images are non-PIE `ET_EXEC` with page-aligned `PT_LOAD` segments and
+//! a single `PT_GNU_STACK` (read/write, non-executable); no interpreter or
+//! dynamic section is written. When the link pulls libc imports (M22B) an
+//! additional `PT_INTERP` and `PT_DYNAMIC` describe the interpreter path and
+//! dynamic table already placed inside the read-only segment. No section table,
+//! timestamp or build-id is written, so identical inputs produce byte-identical
+//! output.
 
 /// ELF program header flag: executable.
 pub const PF_X: u32 = 0x1;
@@ -12,6 +15,8 @@ pub const PF_W: u32 = 0x2;
 /// ELF program header flag: readable.
 pub const PF_R: u32 = 0x4;
 
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
 const PT_LOAD: u32 = 1;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const ET_EXEC: u16 = 2;
@@ -31,12 +36,55 @@ pub struct LoadSegment {
     pub data: Vec<u8>,
 }
 
-/// Encode an `ET_EXEC` image.
+/// Location of an auxiliary header region (interpreter path or dynamic table)
+/// that already lives inside one of the [`LoadSegment`]s.
+#[derive(Debug, Clone, Copy)]
+pub struct AuxRegion {
+    pub offset: u64,
+    pub vaddr: u64,
+    pub filesz: u64,
+}
+
+/// Encode a static `ET_EXEC` image (no interpreter, no dynamic segment).
 pub fn write_executable(entry: u64, segments: &[LoadSegment]) -> Result<Vec<u8>, String> {
+    write_image(entry, segments, None, None, None)
+}
+
+/// Encode a dynamically linked `ET_EXEC` image with `PT_INTERP` and
+/// `PT_DYNAMIC`.
+///
+/// `header_vaddr` maps the ELF header and program headers as a read-only
+/// `PT_LOAD`; the kernel derives `AT_PHDR` from the first loadable segment, and
+/// the dynamic loader reads the program headers through it.
+pub fn write_dynamic_executable(
+    entry: u64,
+    segments: &[LoadSegment],
+    header_vaddr: u64,
+    interp: AuxRegion,
+    dynamic: AuxRegion,
+) -> Result<Vec<u8>, String> {
+    write_image(
+        entry,
+        segments,
+        Some(header_vaddr),
+        Some(interp),
+        Some(dynamic),
+    )
+}
+
+fn write_image(
+    entry: u64,
+    segments: &[LoadSegment],
+    header_vaddr: Option<u64>,
+    interp: Option<AuxRegion>,
+    dynamic: Option<AuxRegion>,
+) -> Result<Vec<u8>, String> {
     if segments.is_empty() {
         return Err("no loadable segments (input objects contain no .text/.data)".to_string());
     }
-    let phnum = segments.len() + 1; // one PT_GNU_STACK
+    let auxiliary = interp.is_some() as usize + dynamic.is_some() as usize;
+    let header_load = header_vaddr.is_some() as usize;
+    let phnum = segments.len() + 1 + auxiliary + header_load; // one PT_GNU_STACK
     let header_end = ELF_HEADER_SIZE + phnum * PROGRAM_HEADER_SIZE;
 
     for segment in segments {
@@ -54,6 +102,23 @@ pub fn write_executable(entry: u64, segments: &[LoadSegment]) -> Result<Vec<u8>,
         }
         if segment.offset % PAGE != segment.vaddr % PAGE {
             return Err("segment offset and address are not page-congruent".to_string());
+        }
+    }
+    for (label, region) in [("interpreter", interp), ("dynamic", dynamic)]
+        .into_iter()
+        .filter_map(|(label, region)| region.map(|region| (label, region)))
+    {
+        if region.filesz == 0 || region.offset < header_end as u64 {
+            return Err(format!("{label} region is empty or overlaps the headers"));
+        }
+        let inside = segments.iter().any(|segment| {
+            region.offset >= segment.offset
+                && region.offset + region.filesz <= segment.offset + segment.filesz
+        });
+        if !inside {
+            return Err(format!(
+                "{label} region is not covered by a PT_LOAD segment"
+            ));
         }
     }
 
@@ -80,8 +145,34 @@ pub fn write_executable(entry: u64, segments: &[LoadSegment]) -> Result<Vec<u8>,
     put_u16(&mut file, 60, 0); // e_shnum
     put_u16(&mut file, 62, 0); // e_shstrndx
 
-    // Program headers.
+    // Program headers: interpreter first, then loads, dynamic table, stack.
     let mut offset = ELF_HEADER_SIZE;
+    if let Some(region) = interp {
+        write_program_header(
+            &mut file[offset..offset + PROGRAM_HEADER_SIZE],
+            PT_INTERP,
+            PF_R,
+            region.offset,
+            region.vaddr,
+            region.filesz,
+            region.filesz,
+            1,
+        );
+        offset += PROGRAM_HEADER_SIZE;
+    }
+    if let Some(vaddr) = header_vaddr {
+        write_program_header(
+            &mut file[offset..offset + PROGRAM_HEADER_SIZE],
+            PT_LOAD,
+            PF_R,
+            0,
+            vaddr,
+            header_end as u64,
+            header_end as u64,
+            PAGE,
+        );
+        offset += PROGRAM_HEADER_SIZE;
+    }
     for segment in segments {
         write_program_header(
             &mut file[offset..offset + PROGRAM_HEADER_SIZE],
@@ -92,6 +183,19 @@ pub fn write_executable(entry: u64, segments: &[LoadSegment]) -> Result<Vec<u8>,
             segment.filesz,
             segment.memsz,
             PAGE,
+        );
+        offset += PROGRAM_HEADER_SIZE;
+    }
+    if let Some(region) = dynamic {
+        write_program_header(
+            &mut file[offset..offset + PROGRAM_HEADER_SIZE],
+            PT_DYNAMIC,
+            PF_R,
+            region.offset,
+            region.vaddr,
+            region.filesz,
+            region.filesz,
+            8,
         );
         offset += PROGRAM_HEADER_SIZE;
     }

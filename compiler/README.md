@@ -1,4 +1,4 @@
-# tessc — Tess 编译器（M0–M22A：前端、语义、MIR + x86-64 后端、目标文件、runtime 先行切片、ELF 静态链接器、工具链、自举、v0.3 动态库与 L2 插件、v0.4 文件引入）
+# tessc — Tess 编译器（M0–M22B：前端、语义、MIR + x86-64 后端、目标文件、runtime 先行切片、ELF 静态链接器、工具链、自举、v0.3 动态库与 L2 插件、v0.4 文件引入）
 
 Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/grammar/Tess基础语法规范.md)）的 Rust 参考实现。当前完成 **M0 前端骨架**、**M1 语义检查**、**M2 原生代码生成**、**M3 完整语言（含最小标准库与 `tess test`）**、**M4 工具链** 与 **M5 性能与前端自举**：
 
@@ -19,11 +19,12 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
 - **M18 目标无关 MIR（v0.5 初始切片）**：新增 `mir`（`MirTy`、基本块、SSA 虚拟寄存器、终结符与确定性 `.mir` 文本）、`mir::verify`（定义支配、基本块终结、跳转目标、操作数类型与调用签名）与 `lower`（AST→MIR）。`tessc build --emit-mir` 先写 `<output>.mir` 再继续既有流程；`--no-link` 在最高请求产物处停止。
   - 降级覆盖：非泛型函数与 impl 方法、标量/`String`/数组/结构体/枚举、`let`/`var`/赋值/复合赋值、`if`/`while`/`for`（区间与数组）、`match`（字面量、`none`、变体与单载荷绑定）、字段/索引、一元/二元运算、`as` 转换、数组/结构体字面量、引用 `&x`。
   - 尚未覆盖：泛型函数、闭包、`?` 传播（报 `E4008`，不做静默降级）。
-  - M19 已实现自研 x86-64 汇编后端并接入默认 `build`/`run`（Linux x86-64）；M20 已实现自研汇编器与 ELF64/COFF x64 目标文件写入/读取，M21A 已实现 unsafe 内存内建、归档库与首个 Tess runtime 模块，M21B 已实现 mmap 分配器、字符串与标量格式化模块，M21C 已实现数组 COW 缓冲与浮点格式化模块，M21D 已实现 panic/io/path 模块，M21E 已实现文件系统与命令行模块并把进程参数传入 `main`，M21F 已实现 process 模块与 `--rebuild-runtime`，M21G 已实现 FFI 边界模块（错误记录/array 收编/Result 构造与 16 字节 ABI 视图），M21H 已实现 FFI 边界守卫（panic 接线、`ffi_guard.o` 按需拉取的 longjmp thunk），M21I 已实现 plugin 模块（`plugin.tess`、`plugin_os.s` 与 SHA-256），M22A 已实现 Linux ELF64 自研静态链接器与 `_start` 启动垫片（见下）；M21 其余项与 M22 其余项（Windows 垫片、PE/COFF 链接、默认链接切换、`tess-res`）及 M23–M24（自举镜像、DWARF/Windows 资源）尚未实现。
+  - M19 已实现自研 x86-64 汇编后端并接入默认 `build`/`run`（Linux x86-64）；M20 已实现自研汇编器与 ELF64/COFF x64 目标文件写入/读取，M21A 已实现 unsafe 内存内建、归档库与首个 Tess runtime 模块，M21B 已实现 mmap 分配器、字符串与标量格式化模块，M21C 已实现数组 COW 缓冲与浮点格式化模块，M21D 已实现 panic/io/path 模块，M21E 已实现文件系统与命令行模块并把进程参数传入 `main`，M21F 已实现 process 模块与 `--rebuild-runtime`，M21G 已实现 FFI 边界模块（错误记录/array 收编/Result 构造与 16 字节 ABI 视图），M21H 已实现 FFI 边界守卫（panic 接线、`ffi_guard.o` 按需拉取的 longjmp thunk），M21I 已实现 plugin 模块（`plugin.tess`、`plugin_os.s` 与 SHA-256），M22A 已实现 Linux ELF64 自研静态链接器与 `_start` 启动垫片，M22B 已实现 libc 动态导入（`PT_INTERP`/`PT_DYNAMIC`/PLT/GOT，见下）；M21 其余项与 M22 其余项（Windows 垫片、PE/COFF 链接、共享库、默认链接切换、`tess-res`）及 M23–M24（自举镜像、DWARF/Windows 资源）尚未实现。
 - **M20 自研汇编器与目标文件**：新增 `asm`（解析 M19 发射的 AT&T 子集并编码 x86-64 机器码，两级布局，同节本地标签直接解析）、`obj`（共享对象模型 + ELF64 `ET_REL` 与 COFF x64 写入/读取）、`bin/tess-objdump`（不依赖 binutils 打印节区/符号/重定位）。`tessc build --emit-obj [--no-link]` 产出 `.o`/`.obj`；COFF 输出为每个函数合成 `.pdata`/`.xdata` 最小 unwind 信息。目标文件确定性：两遍构建逐字节一致。
   - 验证边界：ELF 产物在 Linux 上由系统 `cc` 链接并运行；COFF 仅做结构与回读单测，未做 PE 运行验证；默认 `build` 仍使用 GNU `as` + `cc`，M22 才切换自研链接器。
 - **M22A 自研 ELF64 静态链接器（0.5.3）**：新增 `link`（读取 ELF64 `ET_REL` 与 GNU `ar`，全局符号解析、按需拉取归档成员、`Pc32`/`Plt32`/`Abs64`/`Abs32` 重定位、静态 `ET_EXEC` 与 `PT_LOAD`/`PT_GNU_STACK` 写出）、`bin/tess-link` 与 `tessc link`（`--entry`、`--print-map`）；`obj::archive::read_archive` 回读归档；`asm` 新增 `syscall` 编码；`runtime/platform/linux/start.s` 提供 `_start`/`tess_exit`（`tess_set_args` 自 M21E 起位于 shim.s），`build-runtime` 将其作为 `start.o` 编入 `libtessrt.a`。验收：`--emit-obj --no-link` + `build-runtime` + `link` 不经 `cc`/`ld` 产出可运行可执行文件，两遍逐字节一致。
-  - `tessc link [-o <out>] [--entry <symbol>] [--print-map] <object-or-archive>...` 使用自研链接器；仅 Linux x86-64 静态 ELF，Windows/PE 与交叉目标报 `E4020`；不切换默认 `build`/`run` 的 `as`+`cc` 路径。
+  - `tessc link [-o <out>] [--entry <symbol>] [--print-map] <object-or-archive>...` 使用自研链接器；仅 Linux x86-64（静态与 M22B libc 动态导入），Windows/PE、共享库与交叉目标报 `E4020`；不切换默认 `build`/`run` 的 `as`+`cc` 路径。
+- **M22B libc 动态导入（0.5.12）**：`link` 把未定义符号中的 runtime libc 依赖（`dlopen`/`dlsym`/`dlerror`/`dlclose`/`longjmp`）解析为动态导入，生成头部 `PT_LOAD`（映射 ELF/程序头供 `AT_PHDR`）、`PT_INTERP`（`/lib64/ld-linux-x86-64.so.2`）、`PT_DYNAMIC`、`DT_NEEDED=libc.so.6`、SysV `.hash`、`.dynsym`/`.dynstr`、`.rela.plt`（`R_X86_64_JUMP_SLOT`）与 `DF_BIND_NOW` 的 PLT/GOT（6 字节 PLT 桩）；仅允许调用点（`Plt32`/`Pc32`）引用动态符号，数据类重定位明确报错，白名单外的未定义符号仍按 `undefined symbol` 失败闭合。纯程序保持 M22A 静态镜像，不含 `.interp`/`DT_NEEDED`。验收：`dlerror`、`dlopen("libc.so.6")` 与引用 `plugin_os.o` 的 runtime 插件加载对象均可经 `tessc link` 链接运行，动态产物两遍逐字节一致。
 - **M21A runtime 先行切片（0.5.2）**：新增 `unsafe` 内存内建（`ptr_from_int`/`ptr_to_int`/`ptr_add`/`load_u8`/`store_u8`/`load_i64`/`store_i64`/`memcpy`/`memmove`/`memset`，块外使用报 `E4008`）、MIR `MemCopy`/`MemMove`/`MemSet` 与宽窄 `load`/`store`、`obj::archive`（确定性 GNU `ar` 写入器，含符号索引）、`tessc build-runtime`、`runtime/core/mem.tess`（固定 64 KiB 竞技场 + 首次适配空闲链表）与 `runtime/platform/linux/shim.s`。
   - `tessc build-runtime --target x86_64-unknown-linux-gnu [-o <archive>]` 产出 `runtime/prebuilt/<triple>/libtessrt.a`；仅支持 Linux x86-64 宿主，Windows/交叉目标报 `E4020`。
   - 默认 `build`/`run` 仍编译并链接 `runtime.c`。
@@ -38,11 +39,11 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
 - **M21F runtime 第六切片（0.5.8）**：新增 `runtime/core/process.tess`——`tess_process_run` 经 `/bin/sh -c` 执行并分别捕获 stdout/stderr，返回 `{code,out,err}`；`tess_proc_spawn` 用 `sh -c 'exec "$0" "$@"'` 保持 `execvp` 的 PATH 查找与 argv 语义；`tess_proc_read_chunk`/`tess_proc_write_str`/`tess_proc_close_stdin`/`tess_proc_wait`/`tess_stdio_poll`/`tess_stdin_read_chunk`/`tess_stdout_write_str` 全部基于 raw `pipe`/`fork`/`dup2`/`execve`/`wait4`/`poll`，不依赖 libc。`shim.s` 新增对应系统调用封装（`wait4` 的第四参数按 syscall ABI 移入 `r10`），归档新增 `process.o`。新增 `build`/`run`/`test --rebuild-runtime`：编译前重建 `runtime/prebuilt/<triple>/libtessrt.a`，忽略 `-o`；默认链接仍使用 `runtime.c`。C 探针覆盖 shell 捕获（code/out/err）、spawn+stdout poll+wait、stdin 写入+close+EOF、stdin EOF 与 stdout 写入。
   - 已声明边界：`tess_process_run` 的 shell 语义与 `runtime.c` 一致（经系统 shell）；`TessProc` 为不透明句柄，内部采用 8 字节字段布局；本切片不含 ffi/plugin、Windows 与默认链接切换。
 - **M21G runtime 第七切片（0.5.9）**：新增 `runtime/core/ffi.tess`——`tess_ffi_set_error`/`tess_ffi_set_error_from_handle`/`tess_ffi_set_invalid` 按 `runtime.c` 的转义规则构造 `{"code":N,"message":"..."}` 错误记录，`tess_array_from_view` 把借用 C 切片收编为自有 `TessArray`，`tess_abi_string_release`/`tess_abi_array_release` 释放跨界对象，`tess_abi_result_ok`/`tess_abi_result_from_status` 构造 Result/Error 堆对象并做最小 JSON 字段扫描（`message`/`code`，512 字节截断）。`runtime/platform/linux/shim.s` 新增 FFI 状态区与 `tess_abi_last_error`/`tess_abi_string_view`/`tess_abi_array_view`：Tess 内部聚合返回走隐藏 sret，无法表达 C ABI 的 16 字节寄存器返回，故这三个视图由垫片按 SysV `rax:rdx` 实现；归档新增 `ffi.o`。C 探针覆盖字符串/数组视图（含 NULL）、错误 JSON 转义、handle/invalid 错误、`array_from_view` 数据复制与释放、Result 状态 1/2/3/4/其它。
-  - 已声明边界：FFI 守卫已由 M21H 交付；plugin 模块已由 M21I 交付，但其 libc `dlopen` 依赖默认 `as`/`cc` 路径与 C 探针，`tessc link` 的 libc 动态导入仍待 M22。默认 `build`/`run` 仍链接 `runtime.c`。
+  - 已声明边界：FFI 守卫已由 M21H 交付；plugin 模块已由 M21I 交付，M22B 起 `tessc link` 已支持其 libc `dlopen`/`dlsym`/`dlerror` 动态导入，无需默认 `as`/`cc` 路径。默认 `build`/`run` 仍链接 `runtime.c`。
 - **M21H runtime 第八切片（0.5.10）**：新增 `runtime/platform/linux/ffi_guard.s`（`tess_ffi_jmp_buffer`/`tess_ffi_guard_arm`/`tess_ffi_guard_disarm` 与 `longjmp` thunk，独立归档成员 `ffi_guard.o`；仅引用守卫符号的 cdylib/插件包装会拉取它，纯程序不继承 libc）；`shim.s` 把 FFI 状态区扩展为「error 指针 + guard 标志 + jump hook + 256 字节 jmp_buf 缓冲区」，新增无 libc 的 `tess_rt_ffi_guard_active`/`tess_rt_ffi_guard_jump`（经 hook 间接跳转）；`ffi.tess` 新增 `tess_ffi_set_guard_error` 构造 `{"code":"R1xxx","message":"..."}`；`panic.tess` 在报告前接线：守卫激活时记录错误并 longjmp 回 C 包装的 `setjmp`，未激活时保持原人类可读/JSON 报告与退出码 1。C 探针覆盖 overflow/div_zero/bounds 的 longjmp 落回、错误 JSON 精确匹配、二次 arm 复用缓冲区与未 arm 时 panic 仍退出 1。
   - 已声明边界：生成的 C ABI 包装继续在调用现场使用平台 `setjmp`（C 标准要求），`ffi_guard.o` 提供配套 `longjmp`；`tessc link` 的 libc 动态导入、Windows 垫片与默认链接切换仍留后续。默认 `build`/`run` 仍链接 `runtime.c`。
 - **M21I runtime 第九切片（0.5.11）**：新增 `runtime/core/plugin.tess`——按 path 缓存插件句柄，`tess_plugin_open` 可选校验文件 SHA-256，经 `dlopen` 加载后检查 `tess_abi_version` 与 `tess_abi_info` 的 `schema`/`layout`/`hash`，错误码对齐 `runtime.c` 的 1101/1102/1103/1105；`tess_plugin_symbol` 解析符号，`tess_plugin_error_result`/`tess_plugin_panic_result` 构造 Result/Error。新增 `runtime/platform/linux/plugin_os.s`：`dlopen`/`dlsym`/`dlerror` 封装、dlsym 函数指针 thunk（Tess 无函数指针类型）、SHA-256 K 表、plugin 状态区与 `tess_plugin_string_view`/`tess_plugin_array_view` 的 16 字节 SysV 视图。`plugin_os.o` 为独立归档成员，仅 `plugin.o` 引用时拉取，纯程序仍无 libc；归档新增 `plugin.o`/`plugin_os.o`。修复后端 `reg_count` 未统计末尾“定义但未使用”的 VReg，避免其帧槽与局部槽 0 冲突。C 探针覆盖 SHA-256 空串/`abc` 向量、文件摘要、插件打开/句柄缓存/缺符号/版本/contract/sha256 错误。
-  - 已声明边界：`tessc link` 尚不支持 libc 动态导入，引用 plugin 的可执行文件目前只能由默认 `as`/`cc` 路径或 C 探针链接；plugin 程序会拉取 libc（`dlopen`），纯程序不受影响。默认 `build`/`run` 仍链接 `runtime.c`。
+  - 已声明边界：M22B 起 `tessc link` 支持 libc 动态导入，引用 plugin 的可执行文件可直接由自研链接器产出；plugin 程序会拉取 libc（`dlopen`），纯程序不受影响。默认 `build`/`run` 仍链接 `runtime.c`。
 - **M3 完整语言**：复用 M1 的表达式类型表（`check::TypeTable`）驱动代码生成，不再重复推导。
   - struct / enum / `match`（字面量、通配、`none`、变体与嵌套绑定、`default`）。
   - 定长与动态数组 `[T]`/`[T; N]`、数组字面量、索引、`for ... in` 与 `for (i in a..b)`；数组方法 `len`/`is_empty`/`get`/`push`/`set`/`pop`。
@@ -160,9 +161,9 @@ compiler/
 │   ├── backend/        # M19：自研 x86-64 System V 汇编发射器
 │   ├── asm/            # M20：AT&T 子集解析与 x86-64 机器码编码
 │   ├── obj/            # M20：对象模型 + ELF64/COFF x64 写入与读取；M21A 归档库读写
-│   ├── link/           # M22A：ELF64 自研静态链接器（符号解析/重定位/ET_EXEC 写出）
+│   ├── link/           # M22A/M22B：ELF64 自研链接器（符号解析/重定位/ET_EXEC；libc 动态导入、PT_INTERP/DYNAMIC、PLT/GOT）
 │   ├── bin/tess-objdump.rs # M20：只读对象查看器
-│   ├── bin/tess-link.rs # M22A：自研链接器入口
+│   ├── bin/tess-link.rs # M22A/M22B：自研链接器入口
 │   ├── runtime.c       # M2–M4 运行时：ARC String、panic 位置/栈、数组/标准库/测试辅助
 │   ├── diagnostic.rs   # 诊断结构与人类/JSON 渲染
 │   └── json.rs         # 手写 JSON 转义
@@ -172,7 +173,7 @@ compiler/
     ├── backend.rs      # M19 MIR 后端端到端测试（hello/算术/控制流/结构体/枚举/数组）
     ├── obj.rs          # M20 汇编器/目标文件测试（as 字节对拍、链接运行、COFF .pdata、确定性）
     ├── m21.rs          # M21A–M21I：unsafe 内建、build-runtime 归档、分配器/字符串/数组/panic/io/path/fs/cli/process/ffi/FFI 守卫/plugin 链接运行
-    ├── link.rs         # M22A：tess-link 端到端链接运行、确定性、未定义/重复符号/目标负例
+    ├── link.rs         # M22A/M22B：tess-link 静态与动态导入端到端运行、确定性、未定义/重复符号/目标负例
     ├── m3.rs           # M3 端到端测试（聚合/泛型/标准库/tess test）
     ├── m4.rs           # M4 端到端测试（fmt/doc/DWARF/panic/DAP/标准库）
     └── fixtures/

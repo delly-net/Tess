@@ -215,6 +215,184 @@ fn rejects_undefined_symbols() {
 }
 
 #[test]
+fn links_libc_import_dynamically_and_runs() {
+    let dir = temp_dir("dynamic-import");
+    let object = write_object(
+        &dir,
+        "dlerror.o",
+        ".text\n.globl _start\n.type _start, @function\n_start:\n\tcall dlerror\n\txorq %rdi, %rdi\n\tmovl $231, %eax\n\tsyscall\n",
+    );
+    let executable = dir.join("program");
+    let summary = link(&LinkOptions {
+        inputs: vec![object],
+        output: executable.clone(),
+        target: "x86_64-unknown-linux-gnu".to_string(),
+        entry: None,
+        print_map: false,
+    })
+    .expect("dynamic link");
+    assert_eq!(summary.dynamic_imports, vec!["dlerror".to_string()]);
+    assert!(
+        summary.map_text().contains("imports dlerror\n"),
+        "{}",
+        summary.map_text()
+    );
+
+    let status = Command::new(&executable)
+        .status()
+        .expect("run dynamically linked executable");
+    assert_eq!(status.code(), Some(0));
+
+    let bytes = fs::read(&executable).expect("read executable");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains("/lib64/ld-linux-x86-64.so.2"),
+        "dynamic executable is missing PT_INTERP path"
+    );
+    assert!(text.contains("libc.so.6"), "missing DT_NEEDED name");
+}
+
+#[test]
+fn links_dlopen_and_calls_into_libc() {
+    let dir = temp_dir("dlopen");
+    let source = ".text\n.globl _start\n.type _start, @function\n_start:\n\tleaq path(%rip), %rdi\n\tmovl $2, %esi\n\tcall dlopen\n\ttestq %rax, %rax\n\tje fail\n\txorq %rdi, %rdi\n\tmovl $231, %eax\n\tsyscall\nfail:\n\tmovl $1, %edi\n\tmovl $231, %eax\n\tsyscall\n.data\npath:\n\t.byte 108, 105, 98, 99, 46, 115, 111, 46, 54, 0\n";
+    let object = write_object(&dir, "dlopen.o", source);
+    let executable = dir.join("program");
+    let summary = link(&LinkOptions {
+        inputs: vec![object],
+        output: executable.clone(),
+        target: "x86_64-unknown-linux-gnu".to_string(),
+        entry: None,
+        print_map: false,
+    })
+    .expect("dynamic link");
+    assert_eq!(summary.dynamic_imports, vec!["dlopen".to_string()]);
+
+    let status = Command::new(&executable)
+        .status()
+        .expect("run dlopen executable");
+    assert_eq!(status.code(), Some(0), "dlopen returned NULL");
+}
+
+#[test]
+fn dynamic_link_output_is_deterministic() {
+    let dir = temp_dir("dynamic-determinism");
+    let object = write_object(
+        &dir,
+        "dlerror.o",
+        ".text\n.globl _start\n.type _start, @function\n_start:\n\tcall dlerror\n\txorq %rdi, %rdi\n\tmovl $231, %eax\n\tsyscall\n",
+    );
+    let first = dir.join("first");
+    let second = dir.join("second");
+    for output in [&first, &second] {
+        link(&LinkOptions {
+            inputs: vec![object.clone()],
+            output: output.clone(),
+            target: "x86_64-unknown-linux-gnu".to_string(),
+            entry: None,
+            print_map: false,
+        })
+        .expect("dynamic link");
+    }
+    assert_eq!(
+        fs::read(&first).expect("read first"),
+        fs::read(&second).expect("read second")
+    );
+}
+
+#[test]
+fn links_runtime_plugin_os_dynamically() {
+    let Some(cc) = tessc::codegen::find_cc() else {
+        eprintln!("skipping runtime plugin dynamic link: no C compiler (`cc`) found");
+        return;
+    };
+    let dir = temp_dir("dynamic-plugin");
+    let plugin_source = dir.join("plug.c");
+    fs::write(
+        &plugin_source,
+        "int plugin_add(int a, int b) { return a + b; }\n",
+    )
+    .expect("write plugin source");
+    let plugin = dir.join("libplug.so");
+    let build = Command::new(&cc)
+        .arg("-shared")
+        .arg("-fPIC")
+        .arg("-o")
+        .arg(&plugin)
+        .arg(&plugin_source)
+        .status()
+        .expect("build plugin");
+    assert!(build.success(), "building plugin failed");
+
+    let archive = dir.join("libtessrt.a");
+    run_ok(
+        tessc()
+            .env("TESS_RUNTIME_DIR", runtime_dir())
+            .arg("build-runtime")
+            .arg("-o")
+            .arg(&archive),
+    );
+
+    let path_hex = plugin
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .map(|byte| byte.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let assembly = format!(
+        ".text\n.globl _start\n.type _start, @function\n_start:\n\tleaq plugin_path(%rip), %rdi\n\tcall tess_rt_plugin_os_open\n\ttestq %rax, %rax\n\tje fail\n\txorq %rdi, %rdi\n\tmovl $231, %eax\n\tsyscall\nfail:\n\tmovl $1, %edi\n\tmovl $231, %eax\n\tsyscall\n.data\nplugin_path:\n\t.byte {path_hex}, 0\n"
+    );
+    let object = write_object(&dir, "load_plugin.o", &assembly);
+    let executable = dir.join("program");
+    let summary = link(&LinkOptions {
+        inputs: vec![object, archive],
+        output: executable.clone(),
+        target: "x86_64-unknown-linux-gnu".to_string(),
+        entry: None,
+        print_map: false,
+    })
+    .expect("dynamic plugin link");
+    assert_eq!(
+        summary.dynamic_imports,
+        vec![
+            "dlerror".to_string(),
+            "dlopen".to_string(),
+            "dlsym".to_string()
+        ]
+    );
+
+    let status = Command::new(&executable)
+        .status()
+        .expect("run plugin loader");
+    assert_eq!(status.code(), Some(0), "dlopen of runtime plugin failed");
+}
+
+#[test]
+fn static_program_has_no_interp() {
+    let dir = temp_dir("static-no-interp");
+    let object = write_object(
+        &dir,
+        "static.o",
+        ".text\n.globl _start\n.type _start, @function\n_start:\n\txorq %rdi, %rdi\n\tmovl $231, %eax\n\tsyscall\n",
+    );
+    let executable = dir.join("program");
+    let summary = link(&LinkOptions {
+        inputs: vec![object],
+        output: executable.clone(),
+        target: "x86_64-unknown-linux-gnu".to_string(),
+        entry: None,
+        print_map: false,
+    })
+    .expect("static link");
+    assert!(summary.dynamic_imports.is_empty());
+    let bytes = fs::read(&executable).expect("read executable");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains("/lib64/ld-linux-x86-64.so.2"));
+    assert!(!text.contains("libc.so.6"));
+}
+
+#[test]
 fn rejects_duplicate_strong_symbols() {
     let dir = temp_dir("duplicate");
     let source = ".text\n.globl dup\n.type dup, @function\ndup:\n\tret\n";

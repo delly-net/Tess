@@ -1,4 +1,4 @@
-//! `tess-link` — self-hosted static ELF64 linker (v0.5 M22A).
+//! `tess-link` — self-hosted ELF64 linker (v0.5 M22A/M22B).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -89,7 +89,7 @@ fn run(args: &[String]) -> Result<u8, String> {
 
 fn print_help() {
     println!(
-        "tess-link — Tess self-hosted static ELF64 linker (v0.5 M22A)
+        "tess-link — Tess self-hosted ELF64 linker (v0.5 M22A/M22B)
 
          Usage:
            tess-link [-o <output>] [--entry <symbol>] [--target <triple>]
@@ -99,7 +99,7 @@ fn print_help() {
            -h, --help              Print this help
            -o, --output <path>     Output executable (default `a.out`)
            --entry <symbol>        Entry symbol (default `_start`)
-           --target <triple>       Target triple (M22A: x86_64-unknown-linux-gnu)
+           --target <triple>       Target triple (M22A/M22B: x86_64-unknown-linux-gnu)
            --print-map             Print the resolved symbol map
 "
     );
