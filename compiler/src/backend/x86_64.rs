@@ -29,24 +29,45 @@ const FP_REGS: [&str; 8] = [
     "%xmm0", "%xmm1", "%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7",
 ];
 
+/// Which entry wrapper to emit after lowering the MIR functions.
+enum Wrapper {
+    /// Ordinary executable: `main` calls `tess_fn_main`.
+    Main,
+    /// Library/module unit with no entry point (`tessc build-runtime`).
+    None,
+    /// Test executable: `main` dispatches `argv[1]` to `tess_test_<n>`.
+    Tests(usize),
+}
+
 /// Emit a complete assembly unit for `program`.
 pub fn emit_program(program: &MirProgram, json_errors: bool) -> Result<String, String> {
-    emit_program_impl(program, json_errors, true)
+    emit_program_impl(program, json_errors, Wrapper::Main)
 }
 
 /// Emit a library/module assembly unit (no `main` entry point or wrapper).
 /// Used by `tessc build-runtime` (M21A).
 pub fn emit_module(program: &MirProgram, json_errors: bool) -> Result<String, String> {
-    emit_program_impl(program, json_errors, false)
+    emit_program_impl(program, json_errors, Wrapper::None)
+}
+
+/// Emit a `tess test` executable (v0.5 M22C): the `test_count`
+/// `tess_test_<index>` functions are selected through `tess_test_index`.
+/// No `main` function is required in the source for test files.
+pub fn emit_test_program(
+    program: &MirProgram,
+    json_errors: bool,
+    test_count: usize,
+) -> Result<String, String> {
+    emit_program_impl(program, json_errors, Wrapper::Tests(test_count))
 }
 
 fn emit_program_impl(
     program: &MirProgram,
     json_errors: bool,
-    require_main: bool,
+    wrapper: Wrapper,
 ) -> Result<String, String> {
     validate_target(&program.target)?;
-    if require_main {
+    if matches!(wrapper, Wrapper::Main) {
         let Some(main) = program
             .functions
             .iter()
@@ -81,8 +102,10 @@ fn emit_program_impl(
         FnEmitter::new(function, &strings)?.emit(&mut out)?;
     }
 
-    if require_main {
-        emit_main_wrapper(&mut out, json_errors);
+    match wrapper {
+        Wrapper::Main => emit_main_wrapper(&mut out, json_errors),
+        Wrapper::None => {}
+        Wrapper::Tests(count) => emit_test_wrapper(&mut out, json_errors, count),
     }
     out.push_str("\t.section .note.GNU-stack,\"\",@progbits\n");
     Ok(out)
@@ -207,6 +230,36 @@ fn emit_main_wrapper(out: &mut String, json_errors: bool) {
     }
     out.push_str("\tcall tess_fn_main\n");
     out.push_str("\txorl %edi, %edi\n\tcall tess_exit\n");
+    out.push_str("\tleave\n\tret\n");
+}
+
+/// `tess test` entry wrapper (v0.5 M22C).
+///
+/// `argc`/`argv` are saved before calling `tess_set_args` because the C ABI does
+/// not preserve `rdi`/`rsi` across that call. `tess_test_index` reads
+/// `argv[1]`; the selected `tess_test_<n>` runs in its own process, and an
+/// out-of-range/missing selector exits 2 (never a silent pass).
+fn emit_test_wrapper(out: &mut String, json_errors: bool, test_count: usize) {
+    out.push_str("\t.text\n");
+    out.push_str("\t.globl main\n\t.type main, @function\nmain:\n");
+    out.push_str("\tpushq %rbp\n\tmovq %rsp, %rbp\n\tsubq $16, %rsp\n");
+    out.push_str("\tmovl %edi, -4(%rbp)\n\tmovq %rsi, -16(%rbp)\n");
+    out.push_str("\tcall tess_set_args\n");
+    if json_errors {
+        out.push_str("\tmovl $1, %edi\n\tcall tess_set_json_errors\n");
+    }
+    out.push_str("\tmovl -4(%rbp), %edi\n\tmovq -16(%rbp), %rsi\n\tcall tess_test_index\n");
+    for index in 0..test_count {
+        writeln!(out, "\tcmpq ${index}, %rax\n\tje .Ltess_test_case{index}").ok();
+    }
+    out.push_str("\tmovl $2, %edi\n\tcall tess_exit\n");
+    for index in 0..test_count {
+        writeln!(
+            out,
+            ".Ltess_test_case{index}:\n\tcall tess_test_{index}\n\txorl %edi, %edi\n\tcall tess_exit"
+        )
+        .ok();
+    }
     out.push_str("\tleave\n\tret\n");
 }
 

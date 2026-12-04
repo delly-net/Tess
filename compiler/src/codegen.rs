@@ -16,10 +16,11 @@
 //!
 //! Scope of this first backend cut is documented in
 //! `design/plan/v0.5升级计划.md` and the project README: core language
-//! constructs that the M18 MIR lowering supports can be built and run.
-//! cdylib/plugin builds, the `tess test` runner and DWARF debug information
-//! are not implemented yet and fail with explicit errors instead of falling
-//! back to any other backend.
+//! constructs that the M18 MIR lowering supports can be built and run;
+//! `tess test` lowers test blocks to `tess_test_<n>` and emits a dispatch
+//! wrapper (M22C). cdylib/plugin builds and DWARF debug information are not
+//! implemented yet and fail with explicit errors instead of falling back to
+//! any other backend.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -128,18 +129,36 @@ pub fn generate_test_runner(
     generate_test_runner_with(program, module_name, table, &CodegenOptions::default())
 }
 
-/// Retained for API compatibility; see [`generate_test_runner`].
+/// Generate the test-runner assembly unit (v0.5 M22C).
+///
+/// Mirrors [`generate_assembly`] for the `tess test` entry point: test blocks
+/// become `tess_test_<index>` and the wrapper selects one through `argv[1]`.
 pub fn generate_test_runner_with(
     program: &Program,
     _module_name: &str,
-    _table: &TypeTable,
-    _options: &CodegenOptions,
+    table: &TypeTable,
+    options: &CodegenOptions,
 ) -> Result<String, Vec<Diagnostic>> {
-    Err(vec![Diagnostic::error(
-        "E4008",
-        "`tess test` is not supported by the MIR backend yet (M20+ migration item)",
-        program.span,
-    )])
+    let module = lower::lower_test_program(program, table, &crate::plugin::target_triple())?;
+    let errors = module.verify();
+    if !errors.is_empty() {
+        let mut message = format!(
+            "internal MIR verification failed ({} error(s)):",
+            errors.len()
+        );
+        for error in errors.iter().take(8) {
+            message.push_str("\n  ");
+            message.push_str(&error.to_string());
+        }
+        return Err(vec![Diagnostic::error("E4008", message, program.span)]);
+    }
+    let test_count = program
+        .decls
+        .iter()
+        .filter(|decl| matches!(decl, crate::ast::Decl::Test(_)))
+        .count();
+    backend::x86_64::emit_test_program(&module, options.json_errors, test_count)
+        .map_err(|message| vec![Diagnostic::error("E4008", message, program.span)])
 }
 
 /// Generate x86-64 assembly for a typed program.
@@ -290,7 +309,7 @@ pub fn build_shared_library_typed_with(
     ))
 }
 
-/// Retained for API compatibility; the test runner is not implemented yet.
+/// Build a `tess test` executable with default options.
 pub fn build_test_executable(
     program: &Program,
     table: &TypeTable,
@@ -311,19 +330,53 @@ pub fn build_test_executable(
     )
 }
 
-/// Retained for API compatibility; the test runner is not implemented yet.
+/// Build a `tess test` executable (v0.5 M22C).
+///
+/// Root-module `test` blocks are lowered to `tess_test_<index>` in source
+/// order and the backend emits a `main` that dispatches `argv[1]`. The CLI
+/// keeps one subprocess per case and the existing TAP/JSON summaries.
 pub fn build_test_executable_with(
-    _program: &Program,
-    _table: &TypeTable,
+    program: &Program,
+    table: &TypeTable,
     _source_path: &Path,
-    _output: &Path,
-    _emit_asm: bool,
-    _options: &CodegenOptions,
+    output: &Path,
+    emit_asm: bool,
+    options: &CodegenOptions,
 ) -> Result<PathBuf, BuildError> {
-    Err(BuildError::Message(
-        "E4008: `tess test` is not supported by the MIR backend yet (M20+ migration item)"
-            .to_string(),
-    ))
+    if options.cdylib || options.bridge_c.is_some() || options.dynamic_plugins {
+        return Err(BuildError::Message(
+            "E4008: plugin/cdylib test builds are not supported by the MIR backend yet (M23 migration item)"
+                .to_string(),
+        ));
+    }
+    let test_count = program
+        .decls
+        .iter()
+        .filter(|decl| matches!(decl, crate::ast::Decl::Test(_)))
+        .count();
+    let module = lower::lower_test_program(program, table, &crate::plugin::target_triple())
+        .map_err(BuildError::Diagnostics)?;
+    let errors = module.verify();
+    if !errors.is_empty() {
+        let mut message = format!(
+            "internal MIR verification failed ({} error(s)):",
+            errors.len()
+        );
+        for error in errors.iter().take(8) {
+            message.push_str("\n  ");
+            message.push_str(&error.to_string());
+        }
+        return Err(BuildError::Diagnostics(vec![Diagnostic::error(
+            "E4008",
+            message,
+            program.span,
+        )]));
+    }
+    let assembly = backend::x86_64::emit_test_program(&module, options.json_errors, test_count)
+        .map_err(|message| {
+            BuildError::Diagnostics(vec![Diagnostic::error("E4008", message, program.span)])
+        })?;
+    build_assembly(&assembly, output, emit_asm, options)
 }
 
 // ---------------------------------------------------------------------------

@@ -53,9 +53,42 @@ pub fn lower_program_with_externs(
     extern_names: &HashSet<String>,
     extern_symbols: &HashMap<String, String>,
 ) -> Result<MirProgram, Vec<Diagnostic>> {
+    lower_program_impl(program, table, target, extern_names, extern_symbols, false)
+}
+
+/// Lower a typed program for `tessc test` (v0.5 M22C).
+///
+/// Root-module `test` blocks become `tess_test_<index>` MIR functions in source
+/// order; ordinary `build`/`run` keeps using [`lower_program`], which skips
+/// them. The test index matches the order the CLI reports in its TAP/JSON
+/// summary and is passed to the executable as `argv[1]`.
+pub fn lower_test_program(
+    program: &Program,
+    table: &TypeTable,
+    target: &str,
+) -> Result<MirProgram, Vec<Diagnostic>> {
+    lower_program_impl(
+        program,
+        table,
+        target,
+        &HashSet::new(),
+        &HashMap::new(),
+        true,
+    )
+}
+
+fn lower_program_impl(
+    program: &Program,
+    table: &TypeTable,
+    target: &str,
+    extern_names: &HashSet<String>,
+    extern_symbols: &HashMap<String, String>,
+    include_tests: bool,
+) -> Result<MirProgram, Vec<Diagnostic>> {
     let decls = DeclInfo::collect(program);
     let mut module = MirProgram::new(target);
     let mut diagnostics = Vec::new();
+    let mut test_index = 0usize;
 
     for decl in &program.decls {
         match decl {
@@ -88,6 +121,19 @@ pub fn lower_program_with_externs(
                         &mut diagnostics,
                     );
                 }
+            }
+            Decl::Test(test) if include_tests => {
+                lower_test(
+                    program,
+                    table,
+                    &decls,
+                    test_index,
+                    test,
+                    extern_symbols,
+                    &mut module,
+                    &mut diagnostics,
+                );
+                test_index += 1;
             }
             Decl::Const(_)
             | Decl::TypeAlias(_)
@@ -425,6 +471,60 @@ fn lower_function(
         lowerer.terminate(Terminator::Return(None));
     }
 
+    module.functions.push(lowerer.function);
+}
+
+/// Lower one root-module `test` block into `tess_test_<index>` (v0.5 M22C).
+///
+/// Test bodies are ordinary blocks: parameters are absent, the return type is
+/// `Unit`, and the function is not exported. The index is the block's position
+/// among root `Decl::Test` declarations, matching the CLI's TAP/JSON order and
+/// the `argv[1]` case selector in the backend test wrapper.
+#[allow(clippy::too_many_arguments)]
+fn lower_test(
+    program: &Program,
+    table: &TypeTable,
+    decls: &DeclInfo,
+    index: usize,
+    test: &TestDecl,
+    extern_symbols: &HashMap<String, String>,
+    module: &mut MirProgram,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let _ = program;
+    let mut lowerer = Lowerer {
+        table,
+        decls,
+        self_type: None,
+        current: 0,
+        next_reg: 0,
+        next_slot: 0,
+        scopes: vec![HashMap::new()],
+        loops: Vec::new(),
+        function: MirFunction {
+            symbol: format!("tess_test_{index}"),
+            params: Vec::new(),
+            ret: MirTy::Unit,
+            blocks: vec![MirBlock {
+                label: 0,
+                instrs: Vec::new(),
+                terminator: Terminator::Unreachable,
+            }],
+            locals: Vec::new(),
+            span: test.span,
+            export: false,
+        },
+        unsafe_depth: 0,
+        extern_symbols,
+    };
+
+    if let Err(diagnostic) = lowerer.lower_block(&test.body, true) {
+        diagnostics.push(diagnostic);
+        return;
+    }
+    if !lowerer.is_terminated() {
+        lowerer.terminate(Terminator::Return(None));
+    }
     module.functions.push(lowerer.function);
 }
 
@@ -3207,6 +3307,56 @@ mod tests {
         let text = program.render();
         assert!(text.contains(".func tess_fn_add (i64 v0, i64 v1) -> i64 {"));
         assert!(text.contains("add.checked"));
+    }
+
+    #[test]
+    fn lower_test_program_emits_indexed_test_functions() {
+        let source = concat!(
+            "test \"first\" {\n",
+            "    assert(true, \"ok\");\n",
+            "}\n\n",
+            "test \"second\" {\n",
+            "    assert(true, \"ok\");\n",
+            "}\n",
+        );
+        let (outcome, table) = check_source_typed(source);
+        assert!(
+            outcome.diagnostics.is_empty(),
+            "diagnostics: {:?}",
+            outcome.diagnostics
+        );
+
+        // Ordinary builds skip test blocks entirely.
+        let ordinary = lower_program(&outcome.program, &table, "x86_64-unknown-linux-gnu")
+            .expect("ordinary lowering succeeds");
+        assert!(
+            ordinary
+                .functions
+                .iter()
+                .all(|function| !function.symbol.starts_with("tess_test_")),
+            "{:?}",
+            ordinary
+                .functions
+                .iter()
+                .map(|function| &function.symbol)
+                .collect::<Vec<_>>()
+        );
+
+        let tests = lower_test_program(&outcome.program, &table, "x86_64-unknown-linux-gnu")
+            .expect("test lowering succeeds");
+        assert!(tests.verify().is_empty(), "verify: {:?}", tests.verify());
+        let mut functions: Vec<_> = tests.functions.iter().collect();
+        functions.sort_by(|left, right| left.symbol.cmp(&right.symbol));
+        let symbols: Vec<&str> = functions
+            .iter()
+            .map(|function| function.symbol.as_str())
+            .collect();
+        assert_eq!(symbols, ["tess_test_0", "tess_test_1"]);
+        for function in functions {
+            assert_eq!(function.ret, MirTy::Unit);
+            assert!(function.params.is_empty());
+            assert!(!function.export);
+        }
     }
 
     #[test]
