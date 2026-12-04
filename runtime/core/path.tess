@@ -1,0 +1,194 @@
+// Tess runtime — core path helpers (v0.5 M21D).
+//
+// Compiled by `tessc build-runtime`. Pure string manipulation matching the
+// `tess_path_*` functions of `compiler/src/runtime.c`: both `/` and `\` are
+// treated as separators, results are freshly allocated `TessStr *` values,
+// and `tess_path_extension` returns 0 (NULL) when there is no extension.
+
+fn __tess_alloc(size: Int) -> Int {
+}
+
+fn __tess_free(pointer: Int) -> Unit {
+}
+
+fn __tess_str_new(data: Int, length: Int) -> Int {
+}
+
+fn rt_load(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_i64(address);
+    };
+    return value;
+}
+
+fn rt_byte(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_u8(address);
+    };
+    return value;
+}
+
+fn rt_str_length(value: Int) -> Int {
+    if (value == 0) {
+        return 0;
+    }
+    return rt_load(value + 8);
+}
+
+fn rt_str_data(value: Int) -> Int {
+    if (value == 0) {
+        return 0;
+    }
+    return rt_load(value + 16);
+}
+
+fn rt_is_separator(ch: Int) -> Int {
+    if (ch == 47) {
+        return 1;
+    }
+    if (ch == 92) {
+        return 1;
+    }
+    return 0;
+}
+
+fn rt_one_char(byte: Int) -> Int {
+    let buffer: Int = __tess_alloc(2);
+    if (buffer == 0) {
+        return 0;
+    }
+    unsafe {
+        store_u8(buffer, byte);
+        store_u8(buffer + 1, 0);
+    };
+    let result: Int = __tess_str_new(buffer, 1);
+    __tess_free(buffer);
+    return result;
+}
+
+pub fn tess_path_join(a: Int, b: Int) -> Int {
+    let a_length: Int = rt_str_length(a);
+    let b_length: Int = rt_str_length(b);
+    var need_separator: Int = 0;
+    if (a_length > 0) {
+        if (rt_is_separator(rt_byte(rt_str_data(a) + a_length - 1)) == 0) {
+            need_separator = 1;
+        }
+    }
+    let total: Int = a_length + b_length + need_separator;
+    let buffer: Int = __tess_alloc(total + 1);
+    if (buffer == 0) {
+        return 0;
+    }
+    if (a_length > 0) {
+        unsafe {
+            memcpy(buffer, rt_str_data(a), a_length);
+        };
+    }
+    var at: Int = a_length;
+    if (need_separator == 1) {
+        unsafe {
+            store_u8(buffer + at, 47);
+        };
+        at = at + 1;
+    }
+    if (b_length > 0) {
+        unsafe {
+            memcpy(buffer + at, rt_str_data(b), b_length);
+        };
+    }
+    unsafe {
+        store_u8(buffer + total, 0);
+    };
+    let result: Int = __tess_str_new(buffer, total);
+    __tess_free(buffer);
+    return result;
+}
+
+pub fn tess_path_basename(path: Int) -> Int {
+    if (path == 0) {
+        return __tess_str_new(0, 0);
+    }
+    let data: Int = rt_str_data(path);
+    let length: Int = rt_str_length(path);
+    var end: Int = length;
+    while (end > 1) {
+        if (rt_is_separator(rt_byte(data + end - 1)) == 0) {
+            break;
+        }
+        end = end - 1;
+    }
+    var start: Int = end;
+    while (start > 0) {
+        if (rt_is_separator(rt_byte(data + start - 1)) != 0) {
+            break;
+        }
+        start = start - 1;
+    }
+    return __tess_str_new(data + start, end - start);
+}
+
+pub fn tess_path_dirname(path: Int) -> Int {
+    if (path == 0 || rt_str_length(path) == 0) {
+        return rt_one_char(46);
+    }
+    let data: Int = rt_str_data(path);
+    let length: Int = rt_str_length(path);
+    var end: Int = length;
+    while (end > 1) {
+        if (rt_is_separator(rt_byte(data + end - 1)) == 0) {
+            break;
+        }
+        end = end - 1;
+    }
+    while (end > 0) {
+        if (rt_is_separator(rt_byte(data + end - 1)) != 0) {
+            break;
+        }
+        end = end - 1;
+    }
+    while (end > 1) {
+        if (rt_is_separator(rt_byte(data + end - 1)) == 0) {
+            break;
+        }
+        end = end - 1;
+    }
+    if (end == 0) {
+        return rt_one_char(46);
+    }
+    return __tess_str_new(data, end);
+}
+
+pub fn tess_path_extension(path: Int) -> Int {
+    if (path == 0) {
+        return 0;
+    }
+    let data: Int = rt_str_data(path);
+    let length: Int = rt_str_length(path);
+    var end: Int = length;
+    while (end > 1) {
+        if (rt_is_separator(rt_byte(data + end - 1)) == 0) {
+            break;
+        }
+        end = end - 1;
+    }
+    var dot: Int = 0 - 1;
+    var index: Int = end;
+    while (index > 0) {
+        let ch: Int = rt_byte(data + index - 1);
+        if (rt_is_separator(ch) != 0) {
+            break;
+        }
+        if (ch == 46) {
+            dot = index - 1;
+            break;
+        }
+        index = index - 1;
+    }
+    if (dot < 0 || dot + 1 >= end) {
+        return 0;
+    }
+    return __tess_str_new(data + dot + 1, end - dot - 1);
+}

@@ -1,0 +1,354 @@
+// Tess runtime — core panic reporting (v0.5 M21D).
+//
+// Compiled by `tessc build-runtime`. Panic output mirrors
+// `compiler/src/runtime.c`:
+//
+//   * human mode: `panic[R1xxx]: message`, optional `--> file:line:col`,
+//     optional `stack:` with one line per frame, then a trailing blank line;
+//   * JSON mode: one JSON Lines object with `code`, `severity`, `message`,
+//     `span`, `notes`, `fixes` and `stack`;
+//   * both exit the process with status 1 through the shim's `tess_rt_exit`.
+//
+// Frame names and the source file are C string pointers (the v0.4 logical
+// paths emitted by the compiler), matching `runtime.c`. All output goes
+// through raw `write(2)` system calls, so no libc symbol is referenced.
+//
+// `tess_panic` receives a `TessStr *` (carried as an `Int` address). The
+// internal literal/concatenation helpers use `String` in their signatures only
+// to accept Tess string literals; the machine ABI is the same pointer.
+
+fn __tess_alloc(size: Int) -> Int {
+}
+
+fn __tess_free(pointer: Int) -> Unit {
+}
+
+fn __tess_i64_to_str(value: Int) -> String {
+}
+
+fn __tess_str_data(value: String) -> Int {
+}
+
+fn __tess_str_len(value: String) -> Int {
+}
+
+fn __tess_str_concat(left: String, right: String) -> String {
+}
+
+fn __tess_rt_write(fd: Int, data: Int, length: Int) -> Int {
+}
+
+fn __tess_rt_exit(code: Int) -> Unit {
+}
+
+fn __tess_rt_panic_state() -> Int {
+}
+
+fn __tess_rt_frame_names() -> Int {
+}
+
+fn __tess_rt_frame_lines() -> Int {
+}
+
+fn __tess_rt_scratch() -> Int {
+}
+
+fn rt_load(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_i64(address);
+    };
+    return value;
+}
+
+fn rt_store(address: Int, value: Int) -> Unit {
+    if (address == 0) {
+        return;
+    }
+    unsafe {
+        store_i64(address, value);
+    };
+    return;
+}
+
+fn rt_byte(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_u8(address);
+    };
+    return value;
+}
+
+fn rt_put_byte(address: Int, value: Int) -> Unit {
+    unsafe {
+        store_u8(address, value);
+    };
+    return;
+}
+
+/// Write `length` bytes, retrying short writes. Returns bytes written.
+fn rt_write(fd: Int, data: Int, length: Int) -> Int {
+    var written: Int = 0;
+    if (data == 0 || length <= 0) {
+        return 0;
+    }
+    while (written < length) {
+        let chunk: Int = __tess_rt_write(fd, data + written, length - written);
+        if (chunk <= 0) {
+            return written;
+        }
+        written = written + chunk;
+    }
+    return written;
+}
+
+fn rt_write_byte(fd: Int, value: Int) -> Int {
+    let scratch: Int = __tess_rt_scratch();
+    rt_put_byte(scratch, value);
+    return rt_write(fd, scratch, 1);
+}
+
+fn rt_write_string(fd: Int, text: String) -> Unit {
+    let length: Int = __tess_str_len(text);
+    if (length > 0) {
+        rt_write(fd, __tess_str_data(text), length);
+    }
+    return;
+}
+
+fn rt_cstring_length(text: Int) -> Int {
+    var length: Int = 0;
+    if (text == 0) {
+        return 0;
+    }
+    while (rt_byte(text + length) != 0) {
+        length = length + 1;
+    }
+    return length;
+}
+
+fn rt_write_cstring(fd: Int, text: Int) -> Unit {
+    if (text == 0) {
+        return;
+    }
+    rt_write(fd, text, rt_cstring_length(text));
+    return;
+}
+
+fn rt_write_i64(fd: Int, value: Int) -> Unit {
+    rt_write_string(fd, __tess_i64_to_str(value));
+    return;
+}
+
+fn rt_hex_digit(value: Int) -> Int {
+    if (value < 10) {
+        return 48 + value;
+    }
+    return 87 + value;
+}
+
+/// Write a JSON string literal with `runtime.c`'s escaping rules.
+fn rt_write_json_bytes(fd: Int, data: Int, length: Int) -> Unit {
+    rt_write_byte(fd, 34);
+    var index: Int = 0;
+    while (index < length) {
+        let ch: Int = rt_byte(data + index);
+        if (ch == 34) {
+            rt_write_string(fd, "\\\"");
+        } else if (ch == 92) {
+            rt_write_string(fd, "\\\\");
+        } else if (ch == 10) {
+            rt_write_string(fd, "\\n");
+        } else if (ch == 13) {
+            rt_write_string(fd, "\\r");
+        } else if (ch == 9) {
+            rt_write_string(fd, "\\t");
+        } else if (ch < 32) {
+            rt_write_string(fd, "\\u00");
+            rt_write_byte(fd, rt_hex_digit(ch / 16));
+            rt_write_byte(fd, rt_hex_digit(ch % 16));
+        } else {
+            rt_write_byte(fd, ch);
+        }
+        index = index + 1;
+    }
+    rt_write_byte(fd, 34);
+    return;
+}
+
+fn rt_write_json_string(fd: Int, text: String) -> Unit {
+    rt_write_json_bytes(fd, __tess_str_data(text), __tess_str_len(text));
+    return;
+}
+
+fn rt_write_json_cstring(fd: Int, text: Int) -> Unit {
+    if (text == 0) {
+        rt_write_json_bytes(fd, 0, 0);
+        return;
+    }
+    rt_write_json_bytes(fd, text, rt_cstring_length(text));
+    return;
+}
+
+fn rt_frame_name(index: Int) -> Int {
+    return rt_load(__tess_rt_frame_names() + index * 8);
+}
+
+fn rt_frame_line(index: Int) -> Int {
+    return rt_load(__tess_rt_frame_lines() + index * 8);
+}
+
+fn rt_report_panic(code: String, message: Int, length: Int) -> Unit {
+    let state: Int = __tess_rt_panic_state();
+    let file: Int = rt_load(state);
+    let line: Int = rt_load(state + 8);
+    let column: Int = rt_load(state + 16);
+    let json: Int = rt_load(state + 24);
+    let frames: Int = rt_load(state + 32);
+
+    if (json != 0) {
+        rt_write_string(2, "{\"code\":");
+        rt_write_json_string(2, code);
+        rt_write_string(2, ",\"severity\":\"error\",\"message\":");
+        rt_write_json_bytes(2, message, length);
+        rt_write_string(2, ",\"span\":{\"file\":");
+        rt_write_json_cstring(2, file);
+        rt_write_string(2, ",\"start\":{\"line\":");
+        rt_write_i64(2, line);
+        rt_write_string(2, ",\"column\":");
+        rt_write_i64(2, column);
+        rt_write_string(2, "},\"end\":{\"line\":");
+        rt_write_i64(2, line);
+        rt_write_string(2, ",\"column\":");
+        rt_write_i64(2, column);
+        rt_write_string(2, "}},\"notes\":[],\"fixes\":[],\"stack\":[");
+        var frame: Int = 0;
+        while (frame < frames) {
+            if (frame > 0) {
+                rt_write_byte(2, 44);
+            }
+            rt_write_string(2, "{\"function\":");
+            rt_write_json_cstring(2, rt_frame_name(frame));
+            rt_write_string(2, ",\"line\":");
+            rt_write_i64(2, rt_frame_line(frame));
+            rt_write_byte(2, 125);
+            frame = frame + 1;
+        }
+        rt_write_string(2, "]}\n");
+        __tess_rt_exit(1);
+    }
+
+    rt_write_string(2, "panic[");
+    rt_write_string(2, code);
+    rt_write_string(2, "]: ");
+    rt_write(2, message, length);
+    if (file != 0 && line > 0) {
+        rt_write_string(2, "\n  --> ");
+        rt_write_cstring(2, file);
+        rt_write_byte(2, 58);
+        rt_write_i64(2, line);
+        rt_write_byte(2, 58);
+        rt_write_i64(2, column);
+    }
+    if (frames > 0) {
+        rt_write_string(2, "\nstack:\n");
+        var frame: Int = 0;
+        while (frame < frames) {
+            rt_write_string(2, "  ");
+            let name: Int = rt_frame_name(frame);
+            if (name != 0) {
+                rt_write_cstring(2, name);
+            } else {
+                rt_write_byte(2, 63);
+            }
+            let frame_line: Int = rt_frame_line(frame);
+            if (file != 0 && frame_line > 0) {
+                rt_write_string(2, " at ");
+                rt_write_cstring(2, file);
+                rt_write_byte(2, 58);
+                rt_write_i64(2, frame_line);
+            }
+            rt_write_string(2, "\n");
+            frame = frame + 1;
+        }
+    }
+    rt_write_string(2, "\n");
+    __tess_rt_exit(1);
+    return;
+}
+
+fn rt_report_literal(code: String, message: String) -> Unit {
+    rt_report_panic(code, __tess_str_data(message), __tess_str_len(message));
+    return;
+}
+
+/// Record the v0.4 logical source location. `file` is a C string pointer.
+pub fn tess_set_loc(file: Int, line: Int, column: Int) -> Unit {
+    let state: Int = __tess_rt_panic_state();
+    if (file != 0) {
+        rt_store(state, file);
+    }
+    rt_store(state + 8, line);
+    rt_store(state + 16, column);
+    return;
+}
+
+/// Switch panic reports between human-readable and JSON Lines output.
+pub fn tess_set_json_errors(enabled: Int) -> Unit {
+    rt_store(__tess_rt_panic_state() + 24, enabled);
+    return;
+}
+
+/// Push a Tess-level stack frame (`name` is a C string pointer).
+pub fn tess_frame_push(name: Int, line: Int) -> Unit {
+    let state: Int = __tess_rt_panic_state();
+    let count: Int = rt_load(state + 32);
+    if (count >= 64) {
+        return;
+    }
+    rt_store(__tess_rt_frame_names() + count * 8, name);
+    rt_store(__tess_rt_frame_lines() + count * 8, line);
+    rt_store(state + 32, count + 1);
+    return;
+}
+
+pub fn tess_frame_pop() -> Unit {
+    let state: Int = __tess_rt_panic_state();
+    let count: Int = rt_load(state + 32);
+    if (count > 0) {
+        rt_store(state + 32, count - 1);
+    }
+    return;
+}
+
+/// Panic with a `TessStr *` message (0 means an empty message).
+pub fn tess_panic(message: Int) -> Unit {
+    if (message == 0) {
+        rt_report_panic("R1003", 0, 0);
+        return;
+    }
+    let length: Int = rt_load(message + 8);
+    let data: Int = rt_load(message + 16);
+    rt_report_panic("R1003", data, length);
+    return;
+}
+
+pub fn tess_panic_overflow() -> Unit {
+    rt_report_literal("R1001", "integer overflow");
+    return;
+}
+
+pub fn tess_panic_div_zero() -> Unit {
+    rt_report_literal("R1003", "division by zero");
+    return;
+}
+
+pub fn tess_panic_bounds(index: Int, length: Int) -> Unit {
+    let prefix: String = __tess_str_concat(
+        __tess_str_concat("index out of bounds: index ", __tess_i64_to_str(index)),
+        ", length "
+    );
+    let message: String = __tess_str_concat(prefix, __tess_i64_to_str(length));
+    rt_report_literal("R1002", message);
+    return;
+}

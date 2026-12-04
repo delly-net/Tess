@@ -1,0 +1,153 @@
+// Tess runtime — core standard I/O (v0.5 M21D).
+//
+// Compiled by `tessc build-runtime`. Mirrors the `tess_io_*` functions from
+// `compiler/src/runtime.c`, but uses raw Linux `read(2)`/`write(2)` through
+// the platform shim instead of libc's stdio. Streams are the process file
+// descriptors 1 (stdout) and 2 (stderr); 0 is stdin for `read_line`.
+//
+// `tess_io_read_line` returns a runtime-allocated, NUL-terminated byte buffer
+// and writes its length through `out_len`, exactly like the C runtime. The
+// caller copies it into a `TessStr` with `tess_str_new` and releases the
+// buffer with `tess_free`.
+
+fn __tess_alloc(size: Int) -> Int {
+}
+
+fn __tess_free(pointer: Int) -> Unit {
+}
+
+fn __tess_rt_write(fd: Int, data: Int, length: Int) -> Int {
+}
+
+fn __tess_rt_read(fd: Int, data: Int, length: Int) -> Int {
+}
+
+fn rt_load(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_i64(address);
+    };
+    return value;
+}
+
+fn rt_byte(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_u8(address);
+    };
+    return value;
+}
+
+fn rt_write_all(fd: Int, data: Int, length: Int) -> Int {
+    var written: Int = 0;
+    while (written < length) {
+        let chunk: Int = __tess_rt_write(fd, data + written, length - written);
+        if (chunk <= 0) {
+            return written;
+        }
+        written = written + chunk;
+    }
+    return written;
+}
+
+pub fn tess_io_std_handle(which: Int) -> Int {
+    return which;
+}
+
+/// Write `text` to fd 1 or 2. Returns -1 for any other stream.
+pub fn tess_io_write(fd: Int, text: Int) -> Int {
+    if (fd != 1 && fd != 2) {
+        return 0 - 1;
+    }
+    if (text == 0) {
+        return 0;
+    }
+    let length: Int = rt_load(text + 8);
+    let data: Int = rt_load(text + 16);
+    if (length > 0) {
+        rt_write_all(fd, data, length);
+    }
+    return 0;
+}
+
+/// Raw system calls do not buffer, so flushing always succeeds for fd 1/2.
+pub fn tess_io_flush(fd: Int) -> Int {
+    if (fd == 1 || fd == 2) {
+        return 0;
+    }
+    return 0 - 1;
+}
+
+/// Read one line from stdin (fd 0), stripping a trailing `\r`.
+/// Returns 0 at end of input or on allocation failure; `out_len` is set to 0
+/// in both cases.
+pub fn tess_io_read_line(out_len: Int) -> Int {
+    var capacity: Int = 128;
+    var length: Int = 0;
+    var buffer: Int = __tess_alloc(capacity);
+    if (buffer == 0) {
+        if (out_len != 0) {
+            unsafe {
+                store_i64(out_len, 0);
+            };
+        }
+        return 0;
+    }
+    var any: Int = 0;
+    var done: Int = 0;
+    while (done == 0) {
+        let got: Int = __tess_rt_read(0, buffer + length, 1);
+        if (got <= 0) {
+            done = 1;
+        } else {
+            let ch: Int = rt_byte(buffer + length);
+            if (ch == 10) {
+                done = 1;
+            } else {
+                any = 1;
+                length = length + 1;
+                if (length + 1 >= capacity) {
+                    let grown: Int = __tess_alloc(capacity * 2);
+                    if (grown == 0) {
+                        __tess_free(buffer);
+                        if (out_len != 0) {
+                            unsafe {
+                                store_i64(out_len, 0);
+                            };
+                        }
+                        return 0;
+                    }
+                    unsafe {
+                        memcpy(grown, buffer, length);
+                    };
+                    __tess_free(buffer);
+                    buffer = grown;
+                    capacity = capacity * 2;
+                }
+            }
+        }
+    }
+    if (any == 0) {
+        __tess_free(buffer);
+        if (out_len != 0) {
+            unsafe {
+                store_i64(out_len, 0);
+            };
+        }
+        return 0;
+    }
+    if (length > 0) {
+        if (rt_byte(buffer + length - 1) == 13) {
+            length = length - 1;
+        }
+    }
+    unsafe {
+        store_u8(buffer + length, 0);
+    };
+    if (out_len != 0) {
+        unsafe {
+            store_i64(out_len, length);
+        };
+    }
+    return buffer;
+}

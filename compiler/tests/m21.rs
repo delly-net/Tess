@@ -7,8 +7,9 @@
 //! is available, matching the existing toolchain-probe tests.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn repo_root() -> PathBuf {
@@ -128,6 +129,9 @@ fn build_runtime_archive_is_deterministic() {
     assert!(text.contains("string.o/"), "archive is missing string.o");
     assert!(text.contains("format.o/"), "archive is missing format.o");
     assert!(text.contains("array.o/"), "archive is missing array.o");
+    assert!(text.contains("panic.o/"), "archive is missing panic.o");
+    assert!(text.contains("io.o/"), "archive is missing io.o");
+    assert!(text.contains("path.o/"), "archive is missing path.o");
     assert!(text.contains("shim.o/"), "archive is missing shim.o");
     assert!(text.contains("start.o/"), "archive is missing start.o");
 }
@@ -497,5 +501,202 @@ int main(void) {
         Some(0),
         "runtime array harness failed: {}",
         String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn runtime_panic_io_and_path_link_and_run() {
+    let Some(cc) = tessc::codegen::find_cc() else {
+        eprintln!("skipping runtime panic/io/path probe: no C compiler (`cc`) found");
+        return;
+    };
+    let dir = temp_dir("panic-io-path");
+    let archive = dir.join("libtessrt.a");
+    build_runtime(&archive);
+
+    let harness = dir.join("panic_io_path.c");
+    fs::write(
+        &harness,
+        r#"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+typedef struct { int64_t rc; int64_t len; char *data; } TessStr;
+
+extern TessStr *tess_str_new(const char *, long);
+extern void tess_str_release(TessStr *);
+extern void tess_free(void *);
+extern long tess_io_std_handle(int32_t);
+extern int32_t tess_io_write(int64_t, TessStr *);
+extern int32_t tess_io_flush(int64_t);
+extern char *tess_io_read_line(int64_t *);
+extern TessStr *tess_path_join(TessStr *, TessStr *);
+extern TessStr *tess_path_basename(TessStr *);
+extern TessStr *tess_path_dirname(TessStr *);
+extern TessStr *tess_path_extension(TessStr *);
+extern void tess_set_loc(const char *, int32_t, int32_t);
+extern void tess_set_json_errors(int32_t);
+extern void tess_frame_push(const char *, int32_t);
+extern void tess_frame_pop(void);
+extern void tess_panic_overflow(void);
+extern void tess_panic_bounds(int64_t, int64_t);
+
+static int eq(TessStr *s, const char *lit) {
+    long n = (long)strlen(lit);
+    return s != 0 && s->len == n && memcmp(s->data, lit, (size_t)n) == 0;
+}
+
+static int wait_status(pid_t pid) {
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) return -1;
+    if (!WIFEXITED(status)) return -2;
+    return WEXITSTATUS(status);
+}
+
+int main(void) {
+    TessStr *hello = tess_str_new("hello\n", 6);
+    if (!hello) return 1;
+    if (tess_io_std_handle(2) != 2) return 2;
+    if (tess_io_write(1, hello) != 0) return 3;
+    if (tess_io_flush(1) != 0) return 4;
+    if (tess_io_write(3, hello) != -1) return 5;
+    if (tess_io_flush(3) != -1) return 6;
+    tess_str_release(hello);
+
+    int64_t n = -1;
+    char *line = tess_io_read_line(&n);
+    if (!line || n != 3 || memcmp(line, "abc", 3) != 0) return 7;
+    char *eof = tess_io_read_line(&n);
+    if (eof != 0 || n != 0) return 8;
+    tess_free(line);
+
+    TessStr *a = tess_str_new("a", 1);
+    TessStr *b = tess_str_new("b", 1);
+    TessStr *a_slash = tess_str_new("a/", 2);
+    TessStr *empty = tess_str_new("", 0);
+    TessStr *path = tess_str_new("/a/b.txt", 8);
+    TessStr *plain = tess_str_new("abc", 3);
+    TessStr *trailing = tess_str_new("/a/", 3);
+    if (!a || !b || !a_slash || !empty || !path || !plain || !trailing) return 9;
+
+    TessStr *j1 = tess_path_join(a, b);
+    TessStr *j2 = tess_path_join(a_slash, b);
+    TessStr *j3 = tess_path_join(empty, b);
+    if (!eq(j1, "a/b")) return 10;
+    if (!eq(j2, "a/b")) return 11;
+    if (!eq(j3, "b")) return 12;
+    if (!eq(tess_path_basename(path), "b.txt")) return 13;
+    if (!eq(tess_path_basename(plain), "abc")) return 14;
+    if (!eq(tess_path_dirname(path), "/a")) return 15;
+    if (!eq(tess_path_dirname(plain), ".")) return 16;
+    if (!eq(tess_path_dirname(trailing), "/")) return 17;
+    if (!eq(tess_path_extension(path), "txt")) return 18;
+    if (tess_path_extension(plain) != 0) return 19;
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        tess_set_loc("demo.tess", 7, 3);
+        tess_frame_push("main", 7);
+        tess_frame_push("helper", 4);
+        tess_panic_overflow();
+        _exit(99);
+    }
+    if (pid < 0) return 20;
+    if (wait_status(pid) != 1) return 21;
+
+    pid = fork();
+    if (pid == 0) {
+        tess_set_json_errors(1);
+        tess_set_loc("demo.tess", 9, 5);
+        tess_frame_push("main", 9);
+        tess_panic_bounds(5, 3);
+        _exit(99);
+    }
+    if (pid < 0) return 22;
+    if (wait_status(pid) != 1) return 23;
+
+    tess_str_release(a);
+    tess_str_release(b);
+    tess_str_release(a_slash);
+    tess_str_release(empty);
+    tess_str_release(path);
+    tess_str_release(plain);
+    tess_str_release(trailing);
+    return 0;
+}
+"#,
+    )
+    .expect("write panic/io/path harness");
+
+    let executable = dir.join("panic_io_path");
+    let link = Command::new(&cc)
+        .arg("-o")
+        .arg(&executable)
+        .arg(&harness)
+        .arg(&archive)
+        .output()
+        .expect("link panic/io/path harness");
+    assert!(
+        link.status.success(),
+        "linking libtessrt.a failed: {}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+
+    let mut child = Command::new(&executable)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn panic/io/path harness");
+    child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(b"abc\r\n")
+        .expect("write stdin");
+    let run = child.wait_with_output().expect("run panic/io/path harness");
+    let stderr = normalize(&String::from_utf8_lossy(&run.stderr));
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "runtime panic/io/path harness failed: {stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "hello\n",
+        "unexpected stdout, stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("panic[R1001]: integer overflow"),
+        "missing human panic message: {stderr}"
+    );
+    assert!(
+        stderr.contains("  --> demo.tess:7:3"),
+        "missing panic location: {stderr}"
+    );
+    assert!(stderr.contains("stack:"), "missing stack header: {stderr}");
+    assert!(
+        stderr.contains("  main at demo.tess:7"),
+        "missing frame `main`: {stderr}"
+    );
+    assert!(
+        stderr.contains("  helper at demo.tess:4"),
+        "missing frame `helper`: {stderr}"
+    );
+    assert!(
+        stderr.contains("\"code\":\"R1002\""),
+        "missing JSON panic code: {stderr}"
+    );
+    assert!(
+        stderr.contains("\"message\":\"index out of bounds: index 5, length 3\""),
+        "missing JSON panic message: {stderr}"
+    );
+    assert!(
+        stderr.contains("\"stack\":[{\"function\":\"main\",\"line\":9}]"),
+        "missing JSON stack: {stderr}"
     );
 }

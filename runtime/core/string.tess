@@ -126,6 +126,13 @@ pub fn tess_str_len(value: Int) -> Int {
     return rt_str_length(value);
 }
 
+/// Raw payload pointer (`NULL` for the null string). Matches `runtime.c`'s
+/// `tess_str_data`; used by `core/io.tess` and `core/panic.tess` when they
+/// emit bytes.
+pub fn tess_str_data(value: Int) -> Int {
+    return rt_str_data(value);
+}
+
 pub fn tess_str_concat(left: Int, right: Int) -> Int {
     let left_length: Int = rt_str_length(left);
     let right_length: Int = rt_str_length(right);
