@@ -139,7 +139,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M21D)");
+                println!("tessc {VERSION} (M0-M21E)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -1029,6 +1029,41 @@ fn run_build_runtime(options: &Options) -> Result<u8, String> {
                 ("__tess_alloc", "tess_alloc"),
                 ("__tess_free", "tess_free"),
                 ("__tess_str_new", "tess_str_new"),
+            ],
+        ),
+        (
+            "fs.tess",
+            vec![
+                ("__tess_alloc", "tess_alloc"),
+                ("__tess_free", "tess_free"),
+                ("__tess_str_new", "tess_str_new"),
+                ("__tess_str_data", "tess_str_data"),
+                ("__tess_str_len", "tess_str_len"),
+                ("__tess_array_buf_new", "tess_array_buf_new"),
+                ("__tess_array_buf_reserve", "tess_array_buf_reserve"),
+                ("__tess_array_sort", "tess_array_sort"),
+                ("__tess_rt_open", "tess_rt_open"),
+                ("__tess_rt_close", "tess_rt_close"),
+                ("__tess_rt_lseek", "tess_rt_lseek"),
+                ("__tess_rt_read", "tess_rt_read"),
+                ("__tess_rt_write", "tess_rt_write"),
+                ("__tess_rt_unlink", "tess_rt_unlink"),
+                ("__tess_rt_rmdir", "tess_rt_rmdir"),
+                ("__tess_rt_getdents64", "tess_rt_getdents64"),
+                ("__tess_rt_error_buffer", "tess_rt_error_buffer"),
+                ("__tess_rt_error_default", "tess_rt_error_default"),
+            ],
+        ),
+        (
+            "cli.tess",
+            vec![
+                ("__tess_alloc", "tess_alloc"),
+                ("__tess_array_buf_new", "tess_array_buf_new"),
+                ("__tess_str_new", "tess_str_new"),
+                ("__tess_rt_exit", "tess_rt_exit"),
+                ("__tess_rt_argc", "tess_rt_argc"),
+                ("__tess_rt_argv", "tess_rt_argv"),
+                ("__tess_rt_envp", "tess_rt_envp"),
             ],
         ),
     ];
@@ -2212,7 +2247,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M21D, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M21E, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...

@@ -132,6 +132,8 @@ fn build_runtime_archive_is_deterministic() {
     assert!(text.contains("panic.o/"), "archive is missing panic.o");
     assert!(text.contains("io.o/"), "archive is missing io.o");
     assert!(text.contains("path.o/"), "archive is missing path.o");
+    assert!(text.contains("fs.o/"), "archive is missing fs.o");
+    assert!(text.contains("cli.o/"), "archive is missing cli.o");
     assert!(text.contains("shim.o/"), "archive is missing shim.o");
     assert!(text.contains("start.o/"), "archive is missing start.o");
 }
@@ -698,5 +700,168 @@ int main(void) {
     assert!(
         stderr.contains("\"stack\":[{\"function\":\"main\",\"line\":9}]"),
         "missing JSON stack: {stderr}"
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn runtime_fs_and_cli_link_and_run() {
+    let Some(cc) = tessc::codegen::find_cc() else {
+        eprintln!("skipping runtime fs/cli probe: no C compiler (`cc`) found");
+        return;
+    };
+    let dir = temp_dir("fs-cli");
+    let archive = dir.join("libtessrt.a");
+    build_runtime(&archive);
+
+    let work = dir.join("work");
+    fs::create_dir_all(&work).expect("create work dir");
+    fs::write(work.join(".hidden"), b"ignored").expect("write hidden file");
+
+    let harness = dir.join("fs_cli.c");
+    fs::write(
+        &harness,
+        r#"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+typedef struct { int64_t len; void *data; } TessArray;
+typedef struct { int64_t rc; int64_t len; char *data; } TessStr;
+
+extern char *tess_fs_read_text(const char *, int64_t, int64_t *);
+extern int32_t tess_fs_write_text(const char *, int64_t, const char *, int64_t);
+extern int32_t tess_fs_copy(const char *, int64_t, const char *, int64_t);
+extern int32_t tess_fs_exists(const char *, int64_t);
+extern int32_t tess_fs_is_dir(const char *, int64_t);
+extern int32_t tess_fs_remove(const char *, int64_t);
+extern TessArray *tess_fs_list_dir(const char *, int64_t);
+extern const char *tess_last_error(void);
+extern void tess_free(void *);
+extern void tess_array_release(TessArray *);
+extern TessStr *tess_str_new(const char *, int64_t);
+extern void tess_str_release(TessStr *);
+extern TessArray *tess_cli_args(void);
+extern TessStr *tess_cli_env(TessStr *);
+extern void tess_set_args(int, char **);
+extern int64_t tess_test_index(int, char **);
+extern void tess_exit(int32_t);
+
+static int64_t slen(const char *s) { return (int64_t)strlen(s); }
+
+static int wait_status(pid_t pid) {
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -1;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 90;
+    char file[4096], copy[4096], hidden[4096], dir[4096], missing[4096];
+    snprintf(dir, sizeof dir, "%s", argv[1]);
+    snprintf(file, sizeof file, "%s/a.txt", dir);
+    snprintf(copy, sizeof copy, "%s/b.txt", dir);
+    snprintf(hidden, sizeof hidden, "%s/.hidden", dir);
+    snprintf(missing, sizeof missing, "%s/nope.txt", dir);
+
+    const char *text = "hello\r\nworld";
+    if (tess_fs_write_text(file, slen(file), text, slen(text)) != 0) return 1;
+    int64_t len = -1;
+    char *read = tess_fs_read_text(file, slen(file), &len);
+    if (read == NULL || len != (int64_t)strlen(text)) return 2;
+    if (memcmp(read, text, (size_t)len) != 0) return 3;
+    if (read[len] != '\0') return 4;
+    tess_free(read);
+
+    if (tess_fs_exists(file, slen(file)) != 1) return 5;
+    if (tess_fs_exists(missing, slen(missing)) != 0) return 6;
+    if (tess_fs_is_dir(dir, slen(dir)) != 1) return 7;
+    if (tess_fs_is_dir(file, slen(file)) != 0) return 8;
+
+    if (tess_fs_copy(file, slen(file), copy, slen(copy)) != 0) return 9;
+    read = tess_fs_read_text(copy, slen(copy), &len);
+    if (read == NULL || len != (int64_t)strlen(text)) return 10;
+    tess_free(read);
+
+    TessArray *entries = tess_fs_list_dir(dir, slen(dir));
+    if (entries == NULL || entries->len != 2) return 11;
+    TessStr **items = (TessStr **)entries->data;
+    if (items[0]->len != 5 || memcmp(items[0]->data, "a.txt", 5) != 0) return 12;
+    if (items[1]->len != 5 || memcmp(items[1]->data, "b.txt", 5) != 0) return 13;
+    tess_array_release(entries);
+
+    if (tess_fs_read_text(missing, slen(missing), &len) != NULL) return 14;
+    if (strncmp(tess_last_error(), "open `", 6) != 0) return 15;
+    if (strstr(tess_last_error(), "No such file or directory") == NULL) return 16;
+
+    if (tess_fs_remove(hidden, slen(hidden)) != 0) return 17;
+    if (tess_fs_remove(copy, slen(copy)) != 0) return 18;
+    if (tess_fs_remove(file, slen(file)) != 0) return 19;
+    if (tess_fs_remove(dir, slen(dir)) != 0) return 20;
+    if (tess_fs_exists(file, slen(file)) != 0) return 21;
+
+    tess_set_args(argc, argv);
+    TessArray *args = tess_cli_args();
+    if (args == NULL || args->len != argc) return 22;
+    TessStr **arg_items = (TessStr **)args->data;
+    if (arg_items[0]->len != (int64_t)strlen(argv[0])) return 23;
+    if (arg_items[1]->len != slen(dir)) return 24;
+    tess_array_release(args);
+
+    TessStr *name = tess_str_new("PATH", 4);
+    TessStr *value = tess_cli_env(name);
+    if (value == NULL || value->len <= 0) return 25;
+    tess_str_release(value);
+    tess_str_release(name);
+    TessStr *absent = tess_str_new("TESS_NOT_SET_12345", 18);
+    if (tess_cli_env(absent) != NULL) return 26;
+    tess_str_release(absent);
+
+    if (tess_test_index(argc, argv) != 0) return 27;
+    char *fake_argv[3];
+    fake_argv[0] = argv[0];
+    fake_argv[1] = (char *)"  42";
+    fake_argv[2] = NULL;
+    if (tess_test_index(2, fake_argv) != 42) return 28;
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        tess_exit(7);
+        _exit(99);
+    }
+    if (pid < 0) return 29;
+    if (wait_status(pid) != 7) return 30;
+    return 0;
+}
+"#,
+    )
+    .expect("write fs/cli harness");
+
+    let executable = dir.join("fs_cli");
+    let link = Command::new(&cc)
+        .arg("-o")
+        .arg(&executable)
+        .arg(&harness)
+        .arg(&archive)
+        .output()
+        .expect("link fs/cli harness");
+    assert!(
+        link.status.success(),
+        "linking libtessrt.a failed: {}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+
+    let run = Command::new(&executable)
+        .arg(&work)
+        .output()
+        .expect("run fs/cli harness");
+    let stderr = normalize(&String::from_utf8_lossy(&run.stderr));
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "runtime fs/cli harness failed: {stderr}"
     );
 }

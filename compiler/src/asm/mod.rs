@@ -870,7 +870,7 @@ fn emit_mem(
     let base = mem.base;
     let index = mem.index;
     let (b, x) = (base.unwrap_or(0), index.unwrap_or(0));
-    let (mut mode, needs_sib) = if index.is_some() || base == Some(4) || base == Some(12) {
+    let (mode, needs_sib) = if index.is_some() || base == Some(4) || base == Some(12) {
         let mode = if mem.disp == 0 && base != Some(5) && base != Some(13) {
             0
         } else if (-128..=127).contains(&mem.disp) {
@@ -894,10 +894,9 @@ fn emit_mem(
         // Absolute address through SIB with no base.
         (0, true)
     };
-    // SIB base rsp/r12 cannot use mod=00 (it would mean "no base").
-    if needs_sib && mode == 0 && matches!(base, Some(4) | Some(12)) {
-        mode = 1;
-    }
+    // SIB with base rsp/r12 at mod=00 is the canonical no-displacement form
+    // (`(%rsp)`, `(%r12)`); only rbp/r13 require an explicit disp8 there,
+    // which the mode computation above already selects.
 
     modrm(
         out,

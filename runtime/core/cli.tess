@@ -1,0 +1,209 @@
+// Tess runtime — core command-line helpers (v0.5 M21E).
+//
+// Compiled by `tessc build-runtime`. Mirrors the `tess_cli_*` /
+// `tess_test_index` / `tess_exit` functions of `compiler/src/runtime.c`,
+// reading argc/argv/envp from the platform shim instead of libc:
+//
+//   * `tess_set_args` (shim.s) stores the process arguments;
+//   * `tess_cli_args` builds a `[String]` from argv;
+//   * `tess_cli_env` scans envp for `NAME=value` (no `getenv`);
+//   * `tess_exit` calls `exit_group(2)`;
+//   * `tess_test_index` parses `argv[1]` as a decimal test index.
+//
+// The 16-byte TessArray shell and its `is_string` buffer match runtime.c, so
+// both implementations release through `tess_array_release`.
+
+fn __tess_alloc(size: Int) -> Int {
+}
+
+fn __tess_array_buf_new(length: Int, elem_size: Int, is_string: Int) -> Int {
+}
+
+fn __tess_str_new(data: Int, length: Int) -> Int {
+}
+
+fn __tess_rt_exit(code: Int) -> Unit {
+}
+
+fn __tess_rt_argc() -> Int {
+}
+
+fn __tess_rt_argv() -> Int {
+}
+
+fn __tess_rt_envp() -> Int {
+}
+
+fn rt_load(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_i64(address);
+    };
+    return value;
+}
+
+fn rt_store(address: Int, value: Int) -> Unit {
+    unsafe {
+        store_i64(address, value);
+    };
+    return;
+}
+
+fn rt_byte(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_u8(address);
+    };
+    return value;
+}
+
+fn rt_cstring_length(text: Int) -> Int {
+    var length: Int = 0;
+    if (text == 0) {
+        return 0;
+    }
+    while (rt_byte(text + length) != 0) {
+        length = length + 1;
+    }
+    return length;
+}
+
+fn rt_empty_array() -> Int {
+    let array: Int = __tess_alloc(16);
+    if (array == 0) {
+        return 0;
+    }
+    rt_store(array, 0);
+    rt_store(array + 8, 0);
+    return array;
+}
+
+/// Build a `[String]` from the process arguments captured by `tess_set_args`.
+pub fn tess_cli_args() -> Int {
+    let argc: Int = __tess_rt_argc();
+    let argv: Int = __tess_rt_argv();
+    if (argc <= 0 || argv == 0) {
+        return rt_empty_array();
+    }
+    let array: Int = __tess_alloc(16);
+    if (array == 0) {
+        return 0;
+    }
+    let data: Int = __tess_array_buf_new(argc, 8, 1);
+    if (data == 0) {
+        rt_store(array, 0);
+        rt_store(array + 8, 0);
+        return array;
+    }
+    var index: Int = 0;
+    while (index < argc) {
+        let text: Int = rt_load(argv + index * 8);
+        let length: Int = rt_cstring_length(text);
+        let item: Int = __tess_str_new(text, length);
+        if (item != 0) {
+            rt_store(data + index * 8, item);
+        }
+        index = index + 1;
+    }
+    rt_store(array, argc);
+    rt_store(array + 8, data);
+    return array;
+}
+
+/// Return the value of environment variable `name` (`TessStr *`, carried as an
+/// `Int` address), or 0 when unset. Mirrors `getenv` semantics: names that
+/// contain `=` or are empty never match.
+pub fn tess_cli_env(name: Int) -> Int {
+    if (name == 0) {
+        return 0;
+    }
+    let length: Int = rt_load(name + 8);
+    let data: Int = rt_load(name + 16);
+    if (length <= 0 || data == 0) {
+        return 0;
+    }
+    var probe: Int = 0;
+    while (probe < length) {
+        if (rt_byte(data + probe) == 61) {
+            return 0;
+        }
+        probe = probe + 1;
+    }
+    let envp: Int = __tess_rt_envp();
+    if (envp == 0) {
+        return 0;
+    }
+    var entry_index: Int = 0;
+    var entry: Int = rt_load(envp);
+    while (entry != 0) {
+        var matches: Int = 1;
+        var index: Int = 0;
+        while (index < length) {
+            if (rt_byte(entry + index) != rt_byte(data + index)) {
+                matches = 0;
+                break;
+            }
+            index = index + 1;
+        }
+        if (matches == 1 && rt_byte(entry + length) == 61) {
+            let value: Int = entry + length + 1;
+            return __tess_str_new(value, rt_cstring_length(value));
+        }
+        entry_index = entry_index + 1;
+        entry = rt_load(envp + entry_index * 8);
+    }
+    return 0;
+}
+
+/// Terminate the process with `code` through `exit_group(2)`.
+pub fn tess_exit(code: Int) -> Unit {
+    __tess_rt_exit(code);
+    return;
+}
+
+/// Parse `argv[1]` as a decimal test index; mirrors `strtoll` followed by the
+/// runtime.c checks (missing argument -> -1, no digits -> 0).
+pub fn tess_test_index(argc: Int, argv: Int) -> Int {
+    if (argc < 2 || argv == 0) {
+        return 0 - 1;
+    }
+    let text: Int = rt_load(argv + 8);
+    if (text == 0) {
+        return 0 - 1;
+    }
+    var index: Int = 0;
+    var scanning: Int = 1;
+    while (scanning == 1) {
+        let ch: Int = rt_byte(text + index);
+        if (ch == 32 || (ch >= 9 && ch <= 13)) {
+            index = index + 1;
+        } else {
+            scanning = 0;
+        }
+    }
+    var sign: Int = 1;
+    let lead: Int = rt_byte(text + index);
+    if (lead == 45) {
+        sign = 0 - 1;
+        index = index + 1;
+    } else if (lead == 43) {
+        index = index + 1;
+    }
+    var value: Int = 0;
+    var digits: Int = 0;
+    var parsing: Int = 1;
+    while (parsing == 1) {
+        let ch: Int = rt_byte(text + index);
+        if (ch < 48 || ch > 57) {
+            parsing = 0;
+        } else {
+            value = value * 10 + (ch - 48);
+            digits = digits + 1;
+            index = index + 1;
+        }
+    }
+    if (digits == 0) {
+        return 0;
+    }
+    return sign * value;
+}

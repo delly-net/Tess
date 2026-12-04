@@ -1,15 +1,18 @@
-# Tess runtime — Linux x86-64 platform shim (v0.5 M21D).
+# Tess runtime — Linux x86-64 platform shim (v0.5 M21E).
 #
 # Provides the runtime state block, the anonymous mmap/munmap primitives used
 # by runtime/core/mem.tess, raw read/write/exit system calls for
-# runtime/core/{io,panic}.tess, and the panic state/frame storage.
+# runtime/core/{io,panic}.tess, the panic state/frame storage, and the file /
+# process entry / error-buffer support used by runtime/core/{fs,cli}.tess.
 # Written in the AT&T subset understood by the self-hosted assembler
-# (`movq`/`movl`/`xorl`/`syscall`, RIP-relative `leaq`).
+# (`movq`/`movl`/`xorl`/`syscall`, RIP-relative `leaq`, SIB indexed `leaq`).
 #
 # The allocator keeps its address-sorted free list head in the first quad of
 # `tess_rt_state_area`; the remaining quads are reserved for later runtime
 # state. The panic state lives in a separate area so a panic can be reported
-# even while the allocator is mid-operation.
+# even while the allocator is mid-operation. `tess_set_args` lives here rather
+# than in start.s so a C harness can pull it from libtessrt.a without also
+# pulling the `_start` definition.
 
 	.data
 	.p2align 3
@@ -40,6 +43,20 @@ tess_panic_frame_lines:
 # One-byte scratch used by the panic reporter's byte-wise writers.
 tess_panic_scratch:
 	.zero 8
+
+# CLI state: argc, argv and envp captured by `tess_set_args`.
+tess_cli_state_area:
+	.quad 0
+	.quad 0
+	.quad 0
+
+# `tess_last_error` storage (512 bytes, mirrors runtime.c's static buffer).
+tess_error_area:
+	.zero 512
+
+# Returned when no error has been recorded yet.
+tess_error_default_text:
+	.byte 117, 110, 107, 110, 111, 119, 110, 32, 101, 114, 114, 111, 114, 0
 
 	.text
 	.globl tess_rt_state
@@ -118,3 +135,102 @@ tess_rt_exit:
 	movl $231, %eax
 	syscall
 	ud2
+
+# tess_set_args(argc, argv) -> Unit
+# Stores argc/argv and derives envp as `argv + (argc + 1) * 8`. Called by the
+# generated `main` wrapper; `_start` passes the kernel stack values along.
+	.globl tess_set_args
+	.type tess_set_args, @function
+tess_set_args:
+	leaq tess_cli_state_area(%rip), %rax
+	movq %rdi, (%rax)
+	movq %rsi, 8(%rax)
+	leaq 8(%rsi,%rdi,8), %rdx
+	movq %rdx, 16(%rax)
+	ret
+
+	.globl tess_rt_argc
+	.type tess_rt_argc, @function
+tess_rt_argc:
+	leaq tess_cli_state_area(%rip), %rax
+	movq (%rax), %rax
+	ret
+
+	.globl tess_rt_argv
+	.type tess_rt_argv, @function
+tess_rt_argv:
+	leaq tess_cli_state_area(%rip), %rax
+	movq 8(%rax), %rax
+	ret
+
+	.globl tess_rt_envp
+	.type tess_rt_envp, @function
+tess_rt_envp:
+	leaq tess_cli_state_area(%rip), %rax
+	movq 16(%rax), %rax
+	ret
+
+# tess_rt_error_buffer() -> address of the 512-byte last-error buffer.
+	.globl tess_rt_error_buffer
+	.type tess_rt_error_buffer, @function
+tess_rt_error_buffer:
+	leaq tess_error_area(%rip), %rax
+	ret
+
+# tess_rt_error_default() -> address of the "unknown error" C string.
+	.globl tess_rt_error_default
+	.type tess_rt_error_default, @function
+tess_rt_error_default:
+	leaq tess_error_default_text(%rip), %rax
+	ret
+
+# tess_rt_open(path, flags) -> fd, or a negative errno on failure.
+# Mode 0666 is only consulted with O_CREAT and is subject to the process umask.
+	.globl tess_rt_open
+	.type tess_rt_open, @function
+tess_rt_open:
+	movl $2, %eax
+	movl $438, %edx
+	syscall
+	ret
+
+# tess_rt_close(fd) -> 0, or a negative errno on failure.
+	.globl tess_rt_close
+	.type tess_rt_close, @function
+tess_rt_close:
+	movl $3, %eax
+	syscall
+	ret
+
+# tess_rt_lseek(fd, offset, whence) -> new offset, or a negative errno.
+	.globl tess_rt_lseek
+	.type tess_rt_lseek, @function
+tess_rt_lseek:
+	movl $8, %eax
+	syscall
+	ret
+
+# tess_rt_unlink(path) -> 0, or a negative errno on failure.
+	.globl tess_rt_unlink
+	.type tess_rt_unlink, @function
+tess_rt_unlink:
+	movl $87, %eax
+	syscall
+	ret
+
+# tess_rt_rmdir(path) -> 0, or a negative errno on failure.
+	.globl tess_rt_rmdir
+	.type tess_rt_rmdir, @function
+tess_rt_rmdir:
+	movl $84, %eax
+	syscall
+	ret
+
+# tess_rt_getdents64(fd, buffer, length) -> bytes written, 0 at end, or a
+# negative errno on failure.
+	.globl tess_rt_getdents64
+	.type tess_rt_getdents64, @function
+tess_rt_getdents64:
+	movl $217, %eax
+	syscall
+	ret

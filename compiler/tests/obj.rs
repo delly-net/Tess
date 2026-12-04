@@ -241,6 +241,12 @@ corpus:\n\
 \tmovq %rcx, %rdx\n\
 \tmovq %rax, (%rcx)\n\
 \tmovq (%rcx), %rax\n\
+\tmovq (%rsp), %rdi\n\
+\tmovq %rdi, (%rax)\n\
+\tmovq (%rax), %rcx\n\
+\tleaq 8(%rsp), %rsi\n\
+\tleaq 8(%rsi,%rdi,8), %rax\n\
+\tleaq 1(%rsi,%rdx,4), %rcx\n\
 \tmovq $5, %rax\n\
 \tmovq $0, (%r11)\n\
 \tmovabsq $0x1122334455667788, %rax\n\
