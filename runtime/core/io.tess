@@ -70,6 +70,34 @@ pub fn tess_io_write(fd: Int, text: Int) -> Int {
     return 0;
 }
 
+/// Builtin `print`: write `text` to stdout (fd 1). Mirrors `tess_print` in
+/// `compiler/src/runtime.c`; a null/empty string writes nothing.
+pub fn tess_print(text: Int) -> Unit {
+    tess_io_write(1, text);
+    return;
+}
+
+/// Builtin `eprint`: write `text` to stderr (fd 2). Mirrors `tess_eprint`.
+pub fn tess_eprint(text: Int) -> Unit {
+    tess_io_write(2, text);
+    return;
+}
+
+/// Builtin `eprintln`: write `text` then a single `\n` to stderr. Mirrors
+/// `tess_eprintln`; the newline goes through the same raw `write(2)` path.
+pub fn tess_eprintln(text: Int) -> Unit {
+    tess_io_write(2, text);
+    let scratch: Int = __tess_alloc(1);
+    if (scratch != 0) {
+        unsafe {
+            store_u8(scratch, 10);
+        };
+        rt_write_all(2, scratch, 1);
+        __tess_free(scratch);
+    }
+    return;
+}
+
 /// Raw system calls do not buffer, so flushing always succeeds for fd 1/2.
 pub fn tess_io_flush(fd: Int) -> Int {
     if (fd == 1 || fd == 2) {

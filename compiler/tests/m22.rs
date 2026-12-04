@@ -52,11 +52,6 @@ fn run_test(path: &Path, extra: &[&str]) -> (i32, String, String) {
 
 #[test]
 fn test_runner_reports_tap_and_exit_codes() {
-    if !cc_available() {
-        eprintln!("skipping: no C compiler (cc/gcc) available");
-        return;
-    }
-
     let (code, stdout, stderr) = run_test(&fixture("test/ok.tess"), &[]);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stdout.starts_with("TAP version 13\n1..2\n"), "{stdout}");
@@ -73,10 +68,6 @@ fn test_runner_reports_tap_and_exit_codes() {
 
 #[test]
 fn test_runner_reports_json() {
-    if !cc_available() {
-        eprintln!("skipping: no C compiler (cc/gcc) available");
-        return;
-    }
     let (code, stdout, stderr) = run_test(&fixture("test/fail.tess"), &["--format=json"]);
     assert_eq!(code, 1, "stderr: {stderr}");
     assert_eq!(stdout.matches("\"status\":\"ok\"").count(), 2, "{stdout}");
@@ -89,10 +80,6 @@ fn test_runner_reports_json() {
 
 #[test]
 fn test_runner_handles_helpers_strings_and_arrays() {
-    if !cc_available() {
-        eprintln!("skipping: no C compiler (cc/gcc) available");
-        return;
-    }
     let dir = temp_dir("helpers");
     let source = dir.join("suite.tess");
     fs::write(
@@ -130,10 +117,6 @@ fn test_runner_handles_helpers_strings_and_arrays() {
 
 #[test]
 fn ordinary_build_does_not_include_tests() {
-    if !cc_available() {
-        eprintln!("skipping: no C compiler (cc/gcc) available");
-        return;
-    }
     let dir = temp_dir("no-tests");
     let source = dir.join("app.tess");
     fs::write(

@@ -84,6 +84,15 @@ pub struct CodegenOptions {
     pub bridge_c: Option<String>,
     /// Host loads plugins dynamically (reserved).
     pub dynamic_plugins: bool,
+    /// Runtime archive for the self-hosted link path (v0.5 M22D).
+    ///
+    /// When `Some`, [`build_executable_typed_with`] and
+    /// [`build_test_executable_with`] assemble the program with the
+    /// self-hosted encoder and link it with [`crate::link`] against this
+    /// archive plus the Linux entry shim, without invoking `as`, `cc` or
+    /// compiling `runtime.c`. When `None`, the transitional `as`+`cc` path is
+    /// used (API callers that need the old path, e.g. DAP debug builds).
+    pub runtime_archive: Option<PathBuf>,
 }
 
 /// `generate_llvm` is retained for API compatibility. LLVM IR generation was
@@ -396,6 +405,10 @@ fn build_assembly(
         })?;
     }
 
+    if let Some(archive) = &options.runtime_archive {
+        return self_hosted_link(assembly, output, archive, options);
+    }
+
     let assembler = find_tool("as", "TESS_AS").ok_or_else(|| {
         BuildError::Message(
             "assembler `as` not found; install GNU binutils or set TESS_AS".to_string(),
@@ -469,6 +482,64 @@ fn build_assembly(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Self-hosted link path (v0.5 M22D).
+///
+/// Encodes the emitted AT&T assembly with [`crate::asm`], writes an ELF64
+/// object, and links it with [`crate::link`] against the Tess runtime archive
+/// plus the Linux `_start` shim. No external assembler or C compiler is run.
+fn self_hosted_link(
+    assembly: &str,
+    output: &Path,
+    archive: &Path,
+    options: &CodegenOptions,
+) -> Result<PathBuf, BuildError> {
+    if !options.link_args.is_empty() {
+        return Err(BuildError::Message(
+            "E4020: `--link-arg` is not supported by the self-hosted linker yet (M22 follow-up work)"
+                .to_string(),
+        ));
+    }
+    let object = crate::asm::assemble(assembly, crate::obj::ObjectFormat::host())
+        .map_err(|message| BuildError::Message(format!("tess-asm: error: {message}")))?;
+    let bytes = object
+        .write()
+        .map_err(|message| BuildError::Message(format!("tess-obj: error: {message}")))?;
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join(format!("tess-link-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&temp_dir).map_err(|err| {
+        BuildError::Message(format!("cannot create {}: {err}", temp_dir.display()))
+    })?;
+    let object_path = temp_dir.join("program.o");
+    fs::write(&object_path, bytes).map_err(|err| {
+        BuildError::Message(format!("cannot write {}: {err}", object_path.display()))
+    })?;
+
+    let output_abs = if output.is_absolute() {
+        output.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(output))
+            .unwrap_or_else(|_| output.to_path_buf())
+    };
+    let target = crate::plugin::target_triple().to_string();
+    let link_options = crate::link::LinkOptions {
+        inputs: vec![object_path, archive.to_path_buf()],
+        output: output_abs.clone(),
+        target,
+        entry: None,
+        print_map: false,
+    };
+    let result = crate::link::link(&link_options)
+        .map_err(|message| BuildError::Message(format!("tess-link: error: {message}")));
+    let _ = fs::remove_dir_all(&temp_dir);
+    result?;
+    Ok(output_abs)
 }
 
 fn run_tool<const N: usize>(

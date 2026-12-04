@@ -17,6 +17,12 @@ fn __tess_alloc(size: Int) -> Int {
 fn __tess_free(pointer: Int) -> Unit {
 }
 
+// Compiler-injected extern mapped to `tess_array_buf_new` from
+// `runtime/core/array.tess`; used by `tess_str_split`/`tess_str_chars` to
+// allocate the `[String]` payload buffer with the shared COW header layout.
+fn __tess_array_buf_new(length: Int, elem_size: Int, is_string: Int) -> Int {
+}
+
 fn rt_str_alloc(length: Int) -> Int {
     let header: Int = __tess_alloc(24);
     if (header == 0) {
@@ -329,4 +335,150 @@ pub fn tess_str_to_lower(value: Int) -> Int {
         index = index + 1;
     }
     return result;
+}
+
+/// Split `text` on `separator` (`String::split`). An empty separator splits
+/// into one single-byte string per byte, matching `tess_str_split` in
+/// `compiler/src/runtime.c`. Returns a `{len, data}` array shell whose buffer
+/// owns its `[String]` payload (is_string=1).
+pub fn tess_str_split(text: Int, separator: Int) -> Int {
+    let text_length: Int = rt_str_length(text);
+    let text_data: Int = rt_str_data(text);
+    let sep_length: Int = rt_str_length(separator);
+    let sep_data: Int = rt_str_data(separator);
+    var count: Int = 1;
+    if (sep_length <= 0) {
+        count = text_length;
+    } else {
+        var scan: Int = 0;
+        while (scan + sep_length <= text_length) {
+            if (rt_bytes_equal(text_data + scan, sep_data, sep_length) == 1) {
+                count = count + 1;
+                scan = scan + sep_length;
+            } else {
+                scan = scan + 1;
+            }
+        }
+    }
+    let array: Int = __tess_alloc(16);
+    if (array == 0) {
+        return 0;
+    }
+    if (count <= 0) {
+        unsafe {
+            store_i64(array, 0);
+            store_i64(array + 8, 0);
+        };
+        return array;
+    }
+    let items: Int = __tess_array_buf_new(count, 8, 1);
+    if (items == 0) {
+        __tess_free(array);
+        return 0;
+    }
+    var written: Int = 0;
+    if (sep_length <= 0) {
+        var index: Int = 0;
+        while (index < text_length) {
+            unsafe {
+                store_i64(items + index * 8, tess_str_new(text_data + index, 1));
+            };
+            index = index + 1;
+        }
+        written = text_length;
+    } else {
+        var start: Int = 0;
+        var scan: Int = 0;
+        while (scan + sep_length <= text_length) {
+            if (rt_bytes_equal(text_data + scan, sep_data, sep_length) == 1) {
+                unsafe {
+                    store_i64(items + written * 8, tess_str_new(text_data + start, scan - start));
+                };
+                written = written + 1;
+                scan = scan + sep_length;
+                start = scan;
+            } else {
+                scan = scan + 1;
+            }
+        }
+        unsafe {
+            store_i64(items + written * 8, tess_str_new(text_data + start, text_length - start));
+        };
+        written = written + 1;
+    }
+    unsafe {
+        store_i64(array, written);
+        store_i64(array + 8, items);
+    };
+    return array;
+}
+
+/// Split a UTF-8 string into one single-scalar string per element
+/// (`String::chars`). Invalid byte sequences degrade to one byte per element so
+/// callers never observe partial scalars, matching `tess_str_chars` in
+/// `compiler/src/runtime.c`.
+pub fn tess_str_chars(text: Int) -> Int {
+    let length: Int = rt_str_length(text);
+    let data: Int = rt_str_data(text);
+    let array: Int = __tess_alloc(16);
+    if (array == 0) {
+        return 0;
+    }
+    if (length <= 0) {
+        unsafe {
+            store_i64(array, 0);
+            store_i64(array + 8, 0);
+        };
+        return array;
+    }
+    let items: Int = __tess_array_buf_new(length, 8, 1);
+    if (items == 0) {
+        __tess_free(array);
+        return 0;
+    }
+    var index: Int = 0;
+    var count: Int = 0;
+    while (index < length) {
+        var byte: Int = 0;
+        unsafe {
+            byte = load_u8(data + index);
+        };
+        var step: Int = 1;
+        if (byte >= 192 && byte < 224) {
+            step = 2;
+        } else if (byte >= 224 && byte < 240) {
+            step = 3;
+        } else if (byte >= 240 && byte < 248) {
+            step = 4;
+        }
+        if (index + step > length) {
+            step = 1;
+        } else if (step > 1) {
+            var k: Int = 1;
+            while (k < step) {
+                var cont: Int = 0;
+                unsafe {
+                    let b: Int = load_u8(data + index + k);
+                    if (b >= 128 && b < 192) {
+                        cont = 1;
+                    }
+                };
+                if (cont == 0) {
+                    step = 1;
+                    break;
+                }
+                k = k + 1;
+            }
+        }
+        unsafe {
+            store_i64(items + count * 8, tess_str_new(data + index, step));
+        };
+        count = count + 1;
+        index = index + step;
+    }
+    unsafe {
+        store_i64(array, count);
+        store_i64(array + 8, items);
+    };
+    return array;
 }

@@ -140,7 +140,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M22C)");
+                println!("tessc {VERSION} (M0-M22D)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -783,7 +783,7 @@ fn rebuild_runtime_if_requested(options: &Options) -> Result<Option<u8>, String>
     if !options.rebuild_runtime {
         return Ok(None);
     }
-    let code = build_runtime_archive(options, None)?;
+    let code = build_runtime_archive(options, None, true)?;
     if code != 0 {
         return Ok(Some(code));
     }
@@ -908,18 +908,19 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
         return Ok(plugin_status);
     }
 
+    let build_options = linked_codegen_options(
+        options,
+        &source_path,
+        &checked.loaded.graph.module_ids,
+        &checked.plugins,
+    )?;
     match codegen::build_executable_typed_with(
         &checked.loaded.graph.lowered,
         &checked.table,
         &source_path,
         &output,
         options.emit_asm,
-        &codegen_options(
-            options,
-            &source_path,
-            &checked.loaded.graph.module_ids,
-            &checked.plugins,
-        ),
+        &build_options,
     ) {
         Ok(output) => {
             println!("built {}", output.display());
@@ -959,7 +960,7 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
 /// host Linux x86_64 target is supported in this slice; the default link path
 /// still uses `runtime.c`, so this command is additive.
 fn run_build_runtime(options: &Options) -> Result<u8, String> {
-    build_runtime_archive(options, options.output.clone())
+    build_runtime_archive(options, options.output.clone(), true)
 }
 
 /// Rebuild the runtime archive. `explicit_output` overrides the default
@@ -968,6 +969,7 @@ fn run_build_runtime(options: &Options) -> Result<u8, String> {
 fn build_runtime_archive(
     options: &Options,
     explicit_output: Option<PathBuf>,
+    announce: bool,
 ) -> Result<u8, String> {
     let target = options
         .target
@@ -981,9 +983,7 @@ fn build_runtime_archive(
         ));
     }
 
-    let runtime_dir = env::var_os("TESS_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("runtime"));
+    let runtime_dir = runtime_dir()?;
     let shim = runtime_dir.join("platform").join("linux").join("shim.s");
     if !shim.is_file() {
         return Err(format!("platform shim not found: {}", shim.display()));
@@ -1022,7 +1022,11 @@ fn build_runtime_archive(
         ),
         (
             "string.tess",
-            vec![("__tess_alloc", "tess_alloc"), ("__tess_free", "tess_free")],
+            vec![
+                ("__tess_alloc", "tess_alloc"),
+                ("__tess_free", "tess_free"),
+                ("__tess_array_buf_new", "tess_array_buf_new"),
+            ],
         ),
         (
             "format.tess",
@@ -1322,8 +1326,138 @@ fn build_runtime_archive(
     }
     fs::write(&output, archive)
         .map_err(|err| format!("cannot write {}: {err}", output.display()))?;
-    println!("built {}", output.display());
+    if announce {
+        println!("built {}", output.display());
+    }
     Ok(0)
+}
+
+/// Locate the runtime source tree.
+///
+/// `TESS_RUNTIME_DIR` wins. Otherwise try the historical `runtime/` relative to
+/// the current directory, then the repository layout used by integration tests
+/// (package root `compiler/`) and by the built executable
+/// (`target/release/tessc`).
+fn runtime_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = env::var_os("TESS_RUNTIME_DIR") {
+        let dir = PathBuf::from(dir);
+        if dir.join("core").join("mem.tess").is_file() {
+            return Ok(dir);
+        }
+        return Err(format!(
+            "TESS_RUNTIME_DIR does not contain `core/mem.tess`: {}",
+            dir.display()
+        ));
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = env::current_dir() {
+        candidates.push(cwd.join("runtime"));
+        candidates.push(cwd.join("..").join("runtime"));
+        candidates.push(cwd.join("compiler").join("runtime"));
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("runtime"));
+            candidates.push(dir.join("..").join("..").join("runtime"));
+            candidates.push(dir.join("..").join("..").join("..").join("runtime"));
+        }
+    }
+    for candidate in candidates {
+        if candidate.join("core").join("mem.tess").is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(
+        "runtime sources not found; set TESS_RUNTIME_DIR or run from the repository root"
+            .to_string(),
+    )
+}
+
+/// Ensure `runtime/prebuilt/<target>/libtessrt.a` exists and is newer than the
+/// runtime sources, rebuilding it atomically when necessary (v0.5 M22D).
+///
+/// The archive is written to a unique temporary file in the same directory and
+/// renamed into place, so concurrent `tessc` builds never observe a partial
+/// archive. Rebuilds are silent: the stable build stdout keeps only the
+/// `emitted`/`built` lines.
+fn ensure_runtime_archive(options: &Options) -> Result<PathBuf, String> {
+    let target = options
+        .target
+        .clone()
+        .unwrap_or_else(|| crate::plugin::target_triple().to_string());
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux"))
+        || target != "x86_64-unknown-linux-gnu"
+    {
+        return Err(format!(
+            "E4020: the self-hosted link path currently supports `x86_64-unknown-linux-gnu` on a Linux x86-64 host only (requested `{target}`)"
+        ));
+    }
+    let dir = runtime_dir()?;
+    let archive = dir.join("prebuilt").join(&target).join("libtessrt.a");
+    if archive_is_fresh(&dir, &archive) {
+        return Ok(archive);
+    }
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp = archive.with_file_name(format!(".libtessrt-{}-{stamp}.tmp", std::process::id()));
+    let code = build_runtime_archive(options, Some(temp.clone()), false)?;
+    if code != 0 {
+        let _ = fs::remove_file(&temp);
+        return Err("failed to build the Tess runtime archive".to_string());
+    }
+    if let Some(parent) = archive.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    }
+    match fs::rename(&temp, &archive) {
+        Ok(()) => Ok(archive),
+        Err(_) if archive.is_file() => {
+            let _ = fs::remove_file(&temp);
+            Ok(archive)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&temp);
+            Err(format!("cannot install {}: {err}", archive.display()))
+        }
+    }
+}
+
+/// True when `archive` exists and is at least as new as every runtime source.
+fn archive_is_fresh(runtime_dir: &Path, archive: &Path) -> bool {
+    let Ok(archive_meta) = fs::metadata(archive) else {
+        return false;
+    };
+    let Ok(archive_time) = archive_meta.modified() else {
+        return false;
+    };
+    let mut sources: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = fs::read_dir(runtime_dir.join("core")) {
+        for entry in entries.flatten() {
+            if entry.path().extension().is_some_and(|ext| ext == "tess") {
+                sources.push(entry.path());
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(runtime_dir.join("platform").join("linux")) {
+        for entry in entries.flatten() {
+            if entry.path().extension().is_some_and(|ext| ext == "s") {
+                sources.push(entry.path());
+            }
+        }
+    }
+    for source in sources {
+        if let Ok(meta) = fs::metadata(&source) {
+            if let Ok(modified) = meta.modified() {
+                if modified > archive_time {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Link objects and archives with the self-hosted ELF64 linker (v0.5 M22A/M22B).
@@ -1388,18 +1522,19 @@ fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
         "program"
     });
 
+    let build_options = linked_codegen_options(
+        options,
+        &source_path,
+        &checked.loaded.graph.module_ids,
+        &checked.plugins,
+    )?;
     let build_result = codegen::build_executable_typed_with(
         &checked.loaded.graph.lowered,
         &checked.table,
         &source_path,
         &executable,
         options.emit_asm,
-        &codegen_options(
-            options,
-            &source_path,
-            &checked.loaded.graph.module_ids,
-            &checked.plugins,
-        ),
+        &build_options,
     );
     if let Err(error) = build_result {
         let _ = fs::remove_dir_all(&temp_dir);
@@ -1525,18 +1660,19 @@ fn run_test(paths: &[String], options: &Options) -> Result<u8, String> {
         fs::create_dir_all(&temp_dir)
             .map_err(|err| format!("cannot create {}: {err}", temp_dir.display()))?;
         let executable = temp_dir.join(if cfg!(windows) { "tests.exe" } else { "tests" });
+        let build_options = linked_codegen_options(
+            options,
+            &suite.file,
+            &loaded.graph.module_ids,
+            &PluginContext::default(),
+        )?;
         let build = codegen::build_test_executable_with(
             &loaded.graph.lowered,
             &suite.table,
             &suite.file,
             &executable,
             options.emit_asm,
-            &codegen_options(
-                options,
-                &suite.file,
-                &loaded.graph.module_ids,
-                &PluginContext::default(),
-            ),
+            &build_options,
         );
         if let Err(error) = build {
             let _ = fs::remove_dir_all(&temp_dir);
@@ -1613,6 +1749,21 @@ fn emit_test_line(
     }
 }
 
+/// Codegen options for the default self-hosted link path (v0.5 M22D): the
+/// runtime archive is resolved (and rebuilt when stale) before codegen.
+fn linked_codegen_options(
+    options: &Options,
+    source_path: &Path,
+    module_ids: &HashMap<String, u32>,
+    plugins: &PluginContext,
+) -> Result<CodegenOptions, String> {
+    let archive = ensure_runtime_archive(options)?;
+    Ok(CodegenOptions {
+        runtime_archive: Some(archive),
+        ..codegen_options(options, source_path, module_ids, plugins)
+    })
+}
+
 fn codegen_options(
     options: &Options,
     source_path: &Path,
@@ -1629,6 +1780,7 @@ fn codegen_options(
         extern_symbols: plugins.externs.clone(),
         bridge_c: plugins.bridge.clone(),
         dynamic_plugins: plugins.dynamic(),
+        runtime_archive: None,
     }
 }
 
@@ -2079,6 +2231,7 @@ fn run_build_lib(options: &Options) -> Result<u8, String> {
         extern_symbols: HashMap::new(),
         bridge_c: None,
         dynamic_plugins: false,
+        runtime_archive: None,
     };
 
     match codegen::build_shared_library_typed_with(
@@ -2390,7 +2543,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M22C, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22D, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
@@ -2418,7 +2571,7 @@ fn print_help() {
            --diagnostics=human     Emit human-readable diagnostics (default)
            --syntax-only           Only lex and parse (skip M1 semantic checks)
            -o, --output <path>     Output path for `build` or output directory for `doc`
-           --link-arg <arg>        Extra argument for the `cc` link step (repeatable)
+           --link-arg <arg>        Extra argument for the legacy `cc` link step (unsupported by `tess-link`)
            --emit-asm              Also write the generated x86-64 assembly (`.s`)
            --emit-mir              Also write the target-independent MIR (`.mir`, M18)
            --emit-obj              Also write the object file (`.o`/`.obj`, M20)
