@@ -140,7 +140,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M21H)");
+                println!("tessc {VERSION} (M0-M21I)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -947,11 +947,13 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
 
 /// Build the Tess runtime static archive (v0.5 M21D onward).
 ///
-/// Compiles every `runtime/core/*.tess` module (through M21H: mem, string,
-/// format, array, panic, io, path, fs, cli, process, ffi), each as its own root
-/// module, and archives them with `runtime/platform/linux/shim.s`; M21H adds
-/// `runtime/platform/linux/ffi_guard.s` as a separately pulled member so pure
-/// programs do not inherit its libc `longjmp`; M22A adds
+/// Compiles every `runtime/core/*.tess` module (through M21I: mem, string,
+/// format, array, panic, io, path, fs, cli, process, ffi, plugin), each as its
+/// own root module, and archives them with `runtime/platform/linux/shim.s`;
+/// M21H adds `runtime/platform/linux/ffi_guard.s` as a separately pulled member
+/// so pure programs do not inherit its libc `longjmp`; M21I adds
+/// `runtime/platform/linux/plugin_os.s` (dlopen/dlsym/dlerror) the same way:
+/// only `plugin.o` references it, so pure programs stay libc-free. M22A adds
 /// `runtime/platform/linux/start.s` (`_start`/`tess_exit`/`tess_set_args`) to
 /// the same archive so `tessc link` can produce a static executable. Only the
 /// host Linux x86_64 target is supported in this slice; the default link path
@@ -996,6 +998,13 @@ fn build_runtime_archive(
         .join("ffi_guard.s");
     if !ffi_guard.is_file() {
         return Err(format!("FFI guard shim not found: {}", ffi_guard.display()));
+    }
+    let plugin_os = runtime_dir
+        .join("platform")
+        .join("linux")
+        .join("plugin_os.s");
+    if !plugin_os.is_file() {
+        return Err(format!("plugin OS shim not found: {}", plugin_os.display()));
     }
 
     // Each runtime source is compiled as its own root module. Cross-module
@@ -1143,6 +1152,36 @@ fn build_runtime_archive(
                 ("__tess_rt_ffi_state", "tess_rt_ffi_state"),
             ],
         ),
+        (
+            "plugin.tess",
+            vec![
+                ("__tess_alloc", "tess_alloc"),
+                ("__tess_free", "tess_free"),
+                ("__tess_i64_to_str", "tess_i64_to_str"),
+                ("__tess_str_new", "tess_str_new"),
+                ("__tess_str_release", "tess_str_release"),
+                ("__tess_str_data", "tess_str_data"),
+                ("__tess_str_len", "tess_str_len"),
+                ("__tess_rt_ffi_state", "tess_rt_ffi_state"),
+                (
+                    "__tess_abi_result_from_status",
+                    "tess_abi_result_from_status",
+                ),
+                ("__tess_rt_plugin_state", "tess_rt_plugin_state"),
+                ("__tess_rt_sha256_k", "tess_rt_sha256_k"),
+                ("__tess_rt_plugin_os_open", "tess_rt_plugin_os_open"),
+                ("__tess_rt_plugin_os_symbol", "tess_rt_plugin_os_symbol"),
+                ("__tess_rt_plugin_os_error", "tess_rt_plugin_os_error"),
+                (
+                    "__tess_rt_plugin_call_version",
+                    "tess_rt_plugin_call_version",
+                ),
+                ("__tess_rt_plugin_call_info", "tess_rt_plugin_call_info"),
+                ("__tess_rt_open", "tess_rt_open"),
+                ("__tess_rt_close", "tess_rt_close"),
+                ("__tess_rt_read", "tess_rt_read"),
+            ],
+        ),
     ];
 
     let object_format = crate::obj::ObjectFormat::host();
@@ -1250,6 +1289,15 @@ fn build_runtime_archive(
         .write()
         .map_err(|message| format!("tess-obj: ffi guard error: {message}"))?;
     members.push((format!("ffi_guard.{extension}"), ffi_guard_bytes));
+
+    let plugin_os_source = fs::read_to_string(&plugin_os)
+        .map_err(|err| format!("cannot read {}: {err}", plugin_os.display()))?;
+    let plugin_os_object = crate::asm::assemble(&plugin_os_source, object_format)
+        .map_err(|message| format!("tess-asm: plugin OS shim error: {message}"))?;
+    let plugin_os_bytes = plugin_os_object
+        .write()
+        .map_err(|message| format!("tess-obj: plugin OS shim error: {message}"))?;
+    members.push((format!("plugin_os.{extension}"), plugin_os_bytes));
 
     let start_source = fs::read_to_string(&start)
         .map_err(|err| format!("cannot read {}: {err}", start.display()))?;
@@ -2339,7 +2387,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M21H, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M21I, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...

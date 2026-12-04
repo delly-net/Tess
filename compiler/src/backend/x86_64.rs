@@ -261,6 +261,11 @@ impl<'a> FnEmitter<'a> {
             for instr in &block.instrs {
                 if let Some((reg, ty)) = instr.dst() {
                     types.insert(reg, ty);
+                    // A definition must count even when its result is never
+                    // used (for example a trailing `const unit`). Otherwise
+                    // `reg_count` under-counts and the last VReg's frame slot
+                    // collides with local slot 0.
+                    max_reg = Some(max_reg.map_or(reg, |current| current.max(reg)));
                 }
                 for reg in instr.uses() {
                     max_reg = Some(max_reg.map_or(reg, |current| current.max(reg)));

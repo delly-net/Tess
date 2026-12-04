@@ -142,6 +142,11 @@ fn build_runtime_archive_is_deterministic() {
         text.contains("ffi_guard.o/"),
         "archive is missing ffi_guard.o"
     );
+    assert!(text.contains("plugin.o/"), "archive is missing plugin.o");
+    assert!(
+        text.contains("plugin_os.o/"),
+        "archive is missing plugin_os.o"
+    );
     assert!(text.contains("shim.o/"), "archive is missing shim.o");
     assert!(text.contains("start.o/"), "archive is missing start.o");
 }
@@ -1273,6 +1278,159 @@ int main(void) {
         run.status.code(),
         Some(0),
         "ffi guard harness failed with status {:?}: stdout={} stderr={}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn runtime_plugin_link_and_run() {
+    let Some(cc) = tessc::codegen::find_cc() else {
+        eprintln!("skipping runtime plugin probe: no C compiler (`cc`) found");
+        return;
+    };
+    let dir = temp_dir("plugin");
+    let archive = dir.join("libtessrt.a");
+    build_runtime(&archive);
+
+    let plugin_source = dir.join("plugin.c");
+    fs::write(
+        &plugin_source,
+        r#"#include <stdint.h>
+#include <string.h>
+
+typedef struct { const unsigned char *data; int64_t len; } View;
+
+uint32_t tess_abi_version(void) { return 1; }
+
+View tess_abi_info(void) {
+    static const char *json = "{\"schema\":\"tess-abi/1\",\"layout\":\"tess-rt/1\",\"hash\":\"abc\"}";
+    View view;
+    view.data = (const unsigned char *)json;
+    view.len = (int64_t)strlen(json);
+    return view;
+}
+
+View tess_abi_last_error(void) {
+    View view;
+    view.data = 0;
+    view.len = 0;
+    return view;
+}
+
+int64_t plugin_add(int64_t a, int64_t b) { return a + b; }
+"#,
+    )
+    .expect("write plugin source");
+
+    let plugin = dir.join("libplug.so");
+    let build = Command::new(&cc)
+        .arg("-shared")
+        .arg("-fPIC")
+        .arg("-o")
+        .arg(&plugin)
+        .arg(&plugin_source)
+        .output()
+        .expect("build plugin");
+    assert!(
+        build.status.success(),
+        "building plugin failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let bad_sha = dir.join("libplug-bad-sha.so");
+    let bad_version = dir.join("libplug-bad-version.so");
+    let bad_hash = dir.join("libplug-bad-hash.so");
+    fs::copy(&plugin, &bad_sha).expect("copy bad sha plugin");
+    fs::copy(&plugin, &bad_version).expect("copy bad version plugin");
+    fs::copy(&plugin, &bad_hash).expect("copy bad hash plugin");
+
+    let harness = dir.join("plugin_harness.c");
+    fs::write(
+        &harness,
+        r#"#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct { const unsigned char *data; int64_t len; } View;
+typedef struct { int64_t tag; void *payload; } Result;
+typedef struct { int64_t code; void *message; } Error;
+
+extern void tess_sha256_hex(const void *data, long len, char *out);
+extern int tess_sha256_file(const char *path, char *out);
+extern void *tess_plugin_open(const char *alias, const char *path, long abi_version,
+                              const char *expected_hash, const char *expected_sha256);
+extern void *tess_plugin_symbol(void *plugin, const char *name);
+extern void *tess_plugin_error_result(void);
+
+static int expect_error(void *value, long code) {
+    if (value != NULL) return 0;
+    Result *result = (Result *)tess_plugin_error_result();
+    if (result == NULL || result->tag != 1) return 0;
+    Error *error = (Error *)result->payload;
+    if (error == NULL || error->code != code) return 0;
+    return error->message != NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 5) return 1;
+    char out[65];
+    tess_sha256_hex("", 0, out);
+    if (strcmp(out, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") != 0) return 2;
+    tess_sha256_hex("abc", 3, out);
+    if (strcmp(out, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") != 0) return 3;
+
+    char hash[65];
+    if (tess_sha256_file(argv[1], hash) != 1) return 4;
+
+    void *plugin = tess_plugin_open("p", argv[1], 1, "abc", hash);
+    if (plugin == NULL) return 5;
+    int64_t (*add)(int64_t, int64_t) =
+        (int64_t (*)(int64_t, int64_t))tess_plugin_symbol(plugin, "plugin_add");
+    if (add == NULL || add(2, 3) != 5) return 6;
+    if (tess_plugin_open("p", argv[1], 1, "abc", hash) != plugin) return 7;
+
+    if (!expect_error(tess_plugin_open("p2", argv[2], 1, "abc",
+        "0000000000000000000000000000000000000000000000000000000000000000"), 1105)) return 8;
+    if (!expect_error(tess_plugin_open("p3", argv[3], 2, "abc", hash), 1103)) return 9;
+    if (!expect_error(tess_plugin_open("p4", argv[4], 1, "nope", hash), 1103)) return 10;
+    if (!expect_error(tess_plugin_open("p5", "./definitely-missing-tess-plugin.so", 1, "abc", NULL), 1101)) return 11;
+    if (tess_plugin_symbol(plugin, "missing_symbol") != NULL) return 12;
+    if (!expect_error(NULL, 1102)) return 13;
+
+    return 0;
+}
+"#,
+    )
+    .expect("write plugin harness");
+
+    let executable = dir.join("harness");
+    let link = Command::new(&cc)
+        .arg("-o")
+        .arg(&executable)
+        .arg(&harness)
+        .arg(&archive)
+        .output()
+        .expect("link harness");
+    assert!(
+        link.status.success(),
+        "linking libtessrt.a failed: {}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+
+    let run = Command::new(&executable)
+        .arg(&plugin)
+        .arg(&bad_sha)
+        .arg(&bad_version)
+        .arg(&bad_hash)
+        .output()
+        .expect("run harness");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "plugin harness failed with status {:?}: stdout={} stderr={}",
         run.status.code(),
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)

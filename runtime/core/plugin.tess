@@ -1,0 +1,1022 @@
+// Tess runtime — core plugin loader (v0.5 M21I).
+//
+// Compiled by `tessc build-runtime`. Mirrors the M12 plugin runtime of
+// `compiler/src/runtime.c`:
+//
+//   * `tess_plugin_open` caches handles by path, optionally verifies the
+//     file SHA-256, dlopen()s it, and checks `tess_abi_version` /
+//     `tess_abi_info` (`schema`/`layout`/`hash`).
+//   * `tess_plugin_symbol` resolves a symbol from the loaded handle.
+//   * `tess_plugin_error_result` / `tess_plugin_panic_result` build the
+//     `Result<_, Error>` values consumed by the generated C ABI wrappers.
+//
+// Platform calls live in `runtime/platform/linux/plugin_os.s` (dlopen/dlsym/
+// dlerror and the dlsym'd function-pointer thunks). That file is archived as
+// `plugin_os.o`; only programs that reference `tess_plugin_*` pull it, so pure
+// programs keep the libc-free archive path. `tessc link` does not implement
+// dynamic imports yet (M22 follow-up), so plugin-enabled static links report
+// undefined `dlopen`; the default `as`/`cc` path and C probes resolve it.
+//
+// SHA-256 is implemented here with 64-bit `Int` arithmetic masked to 32 bits
+// after every operation. The K table lives in `plugin_os.o`.
+
+fn __tess_alloc(size: Int) -> Int {
+}
+
+fn __tess_free(pointer: Int) -> Unit {
+}
+
+fn __tess_i64_to_str(value: Int) -> String {
+}
+
+fn __tess_str_new(data: Int, length: Int) -> Int {
+}
+
+fn __tess_str_release(value: Int) -> Unit {
+}
+
+fn __tess_str_data(value: String) -> Int {
+}
+
+fn __tess_str_len(value: String) -> Int {
+}
+
+fn __tess_rt_ffi_state() -> Int {
+}
+
+fn __tess_abi_result_from_status(status: Int, json: Int, length: Int) -> Int {
+}
+
+fn __tess_rt_plugin_state() -> Int {
+}
+
+fn __tess_rt_sha256_k() -> Int {
+}
+
+fn __tess_rt_plugin_os_open(path: Int) -> Int {
+}
+
+fn __tess_rt_plugin_os_symbol(handle: Int, name: Int) -> Int {
+}
+
+fn __tess_rt_plugin_os_error() -> Int {
+}
+
+fn __tess_rt_plugin_call_version(handle: Int) -> Int {
+}
+
+fn __tess_rt_plugin_call_info(handle: Int, out: Int) -> Int {
+}
+
+fn __tess_rt_open(path: Int, flags: Int) -> Int {
+}
+
+fn __tess_rt_close(fd: Int) -> Int {
+}
+
+fn __tess_rt_read(fd: Int, data: Int, length: Int) -> Int {
+}
+
+// ---------------------------------------------------------------------------
+// Raw memory helpers.
+// ---------------------------------------------------------------------------
+
+fn rt_load(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_i64(address);
+    };
+    return value;
+}
+
+fn rt_store(address: Int, value: Int) -> Unit {
+    if (address == 0) {
+        return;
+    }
+    unsafe {
+        store_i64(address, value);
+    };
+    return;
+}
+
+fn rt_byte(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_u8(address);
+    };
+    return value;
+}
+
+fn rt_put_byte(address: Int, value: Int) -> Unit {
+    unsafe {
+        store_u8(address, value);
+    };
+    return;
+}
+
+fn rt_copy(destination: Int, source: Int, length: Int) -> Unit {
+    if (destination == 0 || source == 0 || length <= 0) {
+        return;
+    }
+    unsafe {
+        memcpy(destination, source, length);
+    };
+    return;
+}
+
+fn rt_bytes_equal(left: Int, right: Int, length: Int) -> Int {
+    var index: Int = 0;
+    while (index < length) {
+        if (rt_byte(left + index) != rt_byte(right + index)) {
+            return 0;
+        }
+        index = index + 1;
+    }
+    return 1;
+}
+
+fn rt_cstring_length(text: Int) -> Int {
+    var length: Int = 0;
+    if (text == 0) {
+        return 0;
+    }
+    while (rt_byte(text + length) != 0) {
+        length = length + 1;
+    }
+    return length;
+}
+
+fn rt_cstr_equal(left: Int, right: Int) -> Int {
+    if (left == 0) {
+        return 0;
+    }
+    if (right == 0) {
+        if (rt_byte(left) == 0) {
+            return 1;
+        }
+        return 0;
+    }
+    var index: Int = 0;
+    while (index >= 0) {
+        let left_byte: Int = rt_byte(left + index);
+        let right_byte: Int = rt_byte(right + index);
+        if (left_byte != right_byte) {
+            return 0;
+        }
+        if (left_byte == 0) {
+            return 1;
+        }
+        index = index + 1;
+    }
+    return 0;
+}
+
+fn rt_cstr_equals_text(left: Int, text: String) -> Int {
+    let length: Int = __tess_str_len(text);
+    let data: Int = __tess_str_data(text);
+    if (rt_bytes_equal(left, data, length) == 0) {
+        return 0;
+    }
+    if (rt_byte(left + length) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+fn rt_put_text(buffer: Int, at: Int, text: String) -> Int {
+    let length: Int = __tess_str_len(text);
+    if (length > 0) {
+        rt_copy(buffer + at, __tess_str_data(text), length);
+    }
+    return at + length;
+}
+
+fn rt_put_cstr(buffer: Int, at: Int, text: Int) -> Int {
+    if (text == 0) {
+        return at;
+    }
+    let length: Int = rt_cstring_length(text);
+    rt_copy(buffer + at, text, length);
+    return at + length;
+}
+
+fn rt_dup_cstr(text: Int) -> Int {
+    let length: Int = rt_cstring_length(text);
+    let memory: Int = __tess_alloc(length + 1);
+    if (memory == 0) {
+        return 0;
+    }
+    rt_copy(memory, text, length);
+    rt_put_byte(memory + length, 0);
+    return memory;
+}
+
+// ---------------------------------------------------------------------------
+// Plugin error state (handles at +0, code at +8, TessStr *message at +16).
+// ---------------------------------------------------------------------------
+
+fn rt_clear_error() -> Unit {
+    let state: Int = __tess_rt_plugin_state();
+    let previous: Int = rt_load(state + 16);
+    if (previous != 0) {
+        __tess_str_release(previous);
+        rt_store(state + 16, 0);
+    }
+    rt_store(state + 8, 0);
+    return;
+}
+
+fn rt_set_error(code: Int, data: Int, length: Int) -> Unit {
+    rt_clear_error();
+    let state: Int = __tess_rt_plugin_state();
+    rt_store(state + 8, code);
+    rt_store(state + 16, __tess_str_new(data, length));
+    return;
+}
+
+fn rt_set_error_literal(code: Int, text: String) -> Unit {
+    rt_set_error(code, __tess_str_data(text), __tess_str_len(text));
+    return;
+}
+
+fn rt_set_error_alias_path(
+    code: Int,
+    prefix: String,
+    alias: Int,
+    between: String,
+    path: Int,
+    suffix: String,
+) -> Unit {
+    let buffer: Int = __tess_alloc(4096);
+    if (buffer == 0) {
+        rt_set_error_literal(1101, "out of memory while loading plugin");
+        return;
+    }
+    var at: Int = 0;
+    at = rt_put_text(buffer, at, prefix);
+    at = rt_put_cstr(buffer, at, alias);
+    at = rt_put_text(buffer, at, between);
+    at = rt_put_cstr(buffer, at, path);
+    at = rt_put_text(buffer, at, suffix);
+    rt_set_error(code, buffer, at);
+    __tess_free(buffer);
+    return;
+}
+
+fn rt_set_error_alias_path_cstr(
+    code: Int,
+    prefix: String,
+    alias: Int,
+    between: String,
+    path: Int,
+    suffix: Int,
+) -> Unit {
+    let buffer: Int = __tess_alloc(4096);
+    if (buffer == 0) {
+        rt_set_error_literal(1101, "out of memory while loading plugin");
+        return;
+    }
+    var at: Int = 0;
+    at = rt_put_text(buffer, at, prefix);
+    at = rt_put_cstr(buffer, at, alias);
+    at = rt_put_text(buffer, at, between);
+    at = rt_put_cstr(buffer, at, path);
+    at = rt_put_text(buffer, at, ": ");
+    at = rt_put_cstr(buffer, at, suffix);
+    rt_set_error(code, buffer, at);
+    __tess_free(buffer);
+    return;
+}
+
+fn rt_set_error_alias_path_hash(
+    code: Int,
+    prefix: String,
+    alias: Int,
+    between: String,
+    path: Int,
+    middle: String,
+    expected_hash: Int,
+) -> Unit {
+    let buffer: Int = __tess_alloc(4096);
+    if (buffer == 0) {
+        rt_set_error_literal(1101, "out of memory while loading plugin");
+        return;
+    }
+    var at: Int = 0;
+    at = rt_put_text(buffer, at, prefix);
+    at = rt_put_cstr(buffer, at, alias);
+    at = rt_put_text(buffer, at, between);
+    at = rt_put_cstr(buffer, at, path);
+    at = rt_put_text(buffer, at, middle);
+    at = rt_put_cstr(buffer, at, expected_hash);
+    rt_set_error(code, buffer, at);
+    __tess_free(buffer);
+    return;
+}
+
+fn rt_set_error_alias(code: Int, prefix: String, alias: Int, suffix: String) -> Unit {
+    let buffer: Int = __tess_alloc(2048);
+    if (buffer == 0) {
+        rt_set_error_literal(1101, "out of memory while loading plugin");
+        return;
+    }
+    var at: Int = 0;
+    at = rt_put_text(buffer, at, prefix);
+    at = rt_put_cstr(buffer, at, alias);
+    at = rt_put_text(buffer, at, suffix);
+    rt_set_error(code, buffer, at);
+    __tess_free(buffer);
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal JSON string-field scanning (same subset as ffi.tess).
+// ---------------------------------------------------------------------------
+
+fn rt_json_skip_ws(json: Int, at: Int, end: Int) -> Int {
+    var index: Int = at;
+    while (index < end) {
+        let ch: Int = rt_byte(json + index);
+        if (ch != 32 && ch != 9 && ch != 13 && ch != 10) {
+            return index;
+        }
+        index = index + 1;
+    }
+    return index;
+}
+
+fn rt_json_match_key(json: Int, at: Int, end: Int, key: String) -> Int {
+    let key_length: Int = __tess_str_len(key);
+    if (end - at < key_length + 2) {
+        return 0;
+    }
+    if (rt_byte(json + at) != 34) {
+        return 0;
+    }
+    if (rt_bytes_equal(json + at + 1, __tess_str_data(key), key_length) == 0) {
+        return 0;
+    }
+    if (rt_byte(json + at + 1 + key_length) != 34) {
+        return 0;
+    }
+    let colon: Int = rt_json_skip_ws(json, at + 2 + key_length, end);
+    if (colon >= end) {
+        return 0;
+    }
+    if (rt_byte(json + colon) == 58) {
+        return 1;
+    }
+    return 0;
+}
+
+fn rt_json_value_start(json: Int, at: Int, end: Int) -> Int {
+    var scan: Int = at;
+    while (scan < end && rt_byte(json + scan) != 58) {
+        scan = scan + 1;
+    }
+    if (scan >= end) {
+        return 0 - 1;
+    }
+    let start: Int = rt_json_skip_ws(json, scan + 1, end);
+    if (start >= end) {
+        return 0 - 1;
+    }
+    return start;
+}
+
+fn rt_hex_value(value: Int) -> Int {
+    if (value >= 48 && value <= 57) {
+        return value - 48;
+    }
+    if (value >= 97 && value <= 102) {
+        return value - 87;
+    }
+    if (value >= 65 && value <= 70) {
+        return value - 55;
+    }
+    return 0;
+}
+
+fn rt_json_string_field(
+    json: Int,
+    length: Int,
+    key: String,
+    out: Int,
+    cap: Int,
+) -> Int {
+    if (json == 0 || length <= 0 || out == 0 || cap <= 0) {
+        return 0;
+    }
+    let end: Int = length;
+    var at: Int = 0;
+    while (at < end) {
+        if (rt_byte(json + at) == 34 && rt_json_match_key(json, at, end, key) != 0) {
+            let start: Int = rt_json_value_start(json, at, end);
+            if (start < 0 || rt_byte(json + start) != 34) {
+                return 0;
+            }
+            var position: Int = start + 1;
+            var written: Int = 0;
+            while (position < end && rt_byte(json + position) != 34) {
+                var ch: Int = rt_byte(json + position);
+                position = position + 1;
+                if (ch == 92 && position < end) {
+                    let escape: Int = rt_byte(json + position);
+                    position = position + 1;
+                    if (escape == 110) {
+                        ch = 10;
+                    } else if (escape == 114) {
+                        ch = 13;
+                    } else if (escape == 116) {
+                        ch = 9;
+                    } else if (escape == 98) {
+                        ch = 8;
+                    } else if (escape == 102) {
+                        ch = 12;
+                    } else if (escape == 117) {
+                        var code: Int = 0;
+                        var digit: Int = 0;
+                        while (digit < 4 && position < end) {
+                            code = code * 16 + rt_hex_value(rt_byte(json + position));
+                            position = position + 1;
+                            digit = digit + 1;
+                        }
+                        if (code < 128) {
+                            ch = code;
+                        } else {
+                            ch = 63;
+                        }
+                    } else {
+                        ch = escape;
+                    }
+                }
+                if (written + 1 < cap) {
+                    rt_put_byte(out + written, ch);
+                    written = written + 1;
+                }
+            }
+            if (written < cap) {
+                rt_put_byte(out + written, 0);
+            }
+            return 1;
+        }
+        at = at + 1;
+    }
+    return 0;
+}
+
+fn rt_json_has_string(json: Int, length: Int, key: String, expected: String) -> Int {
+    let out: Int = __tess_alloc(512);
+    if (out == 0) {
+        return 0;
+    }
+    var result: Int = 0;
+    if (rt_json_string_field(json, length, key, out, 512) != 0) {
+        result = rt_cstr_equals_text(out, expected);
+    }
+    __tess_free(out);
+    return result;
+}
+
+fn rt_contract_ok(json: Int, length: Int, expected_hash: Int) -> Int {
+    if (rt_json_has_string(json, length, "schema", "tess-abi/1") == 0) {
+        return 0;
+    }
+    if (rt_json_has_string(json, length, "layout", "tess-rt/1") == 0) {
+        return 0;
+    }
+    let out: Int = __tess_alloc(512);
+    if (out == 0) {
+        return 0;
+    }
+    var result: Int = 0;
+    if (rt_json_string_field(json, length, "hash", out, 512) != 0) {
+        result = rt_cstr_equal(out, expected_hash);
+    }
+    __tess_free(out);
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256. Context layout:
+//   +0..63   state H[0..7] (8 quads)
+//   +64..127 block buffer (64 bytes)
+//   +128     buffered byte count
+//   +136     total bit count
+//   +144..   message schedule W[0..63] (512 bytes)
+// ---------------------------------------------------------------------------
+
+fn rt_sha256_rotr(value: Int, count: Int) -> Int {
+    let mask: Int = 4294967295;
+    let left: Int = (value << (32 - count)) & mask;
+    let right: Int = value >> count;
+    return (left | right) & mask;
+}
+
+fn rt_sha256_init(ctx: Int) -> Unit {
+    rt_store(ctx, 1779033703);
+    rt_store(ctx + 8, 3144134277);
+    rt_store(ctx + 16, 1013904242);
+    rt_store(ctx + 24, 2773480762);
+    rt_store(ctx + 32, 1359893119);
+    rt_store(ctx + 40, 2600822924);
+    rt_store(ctx + 48, 528734635);
+    rt_store(ctx + 56, 1541459225);
+    rt_store(ctx + 128, 0);
+    rt_store(ctx + 136, 0);
+    return;
+}
+
+fn rt_sha256_block(ctx: Int) -> Unit {
+    let mask: Int = 4294967295;
+    let w: Int = ctx + 144;
+    var index: Int = 0;
+    while (index < 16) {
+        let base: Int = ctx + 64 + index * 4;
+        let word: Int = (rt_byte(base) << 24)
+            | (rt_byte(base + 1) << 16)
+            | (rt_byte(base + 2) << 8)
+            | rt_byte(base + 3);
+        rt_store(w + index * 8, word);
+        index = index + 1;
+    }
+    index = 16;
+    while (index < 64) {
+        let x: Int = rt_load(w + (index - 15) * 8);
+        let y: Int = rt_load(w + (index - 2) * 8);
+        let s0: Int = rt_sha256_rotr(x, 7) ^ rt_sha256_rotr(x, 18) ^ (x >> 3);
+        let s1: Int = rt_sha256_rotr(y, 17) ^ rt_sha256_rotr(y, 19) ^ (y >> 10);
+        let sum: Int = (s1
+            + rt_load(w + (index - 7) * 8)
+            + s0
+            + rt_load(w + (index - 16) * 8)) & mask;
+        rt_store(w + index * 8, sum);
+        index = index + 1;
+    }
+
+    var a: Int = rt_load(ctx);
+    var b: Int = rt_load(ctx + 8);
+    var c: Int = rt_load(ctx + 16);
+    var d: Int = rt_load(ctx + 24);
+    var e: Int = rt_load(ctx + 32);
+    var f: Int = rt_load(ctx + 40);
+    var g: Int = rt_load(ctx + 48);
+    var h: Int = rt_load(ctx + 56);
+    let ktable: Int = __tess_rt_sha256_k();
+
+    index = 0;
+    while (index < 64) {
+        let s1: Int = rt_sha256_rotr(e, 6) ^ rt_sha256_rotr(e, 11) ^ rt_sha256_rotr(e, 25);
+        let choose: Int = (e & f) ^ ((e ^ mask) & g);
+        let t1: Int = (h
+            + s1
+            + choose
+            + rt_load(ktable + index * 8)
+            + rt_load(w + index * 8)) & mask;
+        let s0: Int = rt_sha256_rotr(a, 2) ^ rt_sha256_rotr(a, 13) ^ rt_sha256_rotr(a, 22);
+        let majority: Int = (a & b) ^ (a & c) ^ (b & c);
+        let t2: Int = (s0 + majority) & mask;
+        h = g;
+        g = f;
+        f = e;
+        e = (d + t1) & mask;
+        d = c;
+        c = b;
+        b = a;
+        a = (t1 + t2) & mask;
+        index = index + 1;
+    }
+
+    rt_store(ctx, (rt_load(ctx) + a) & mask);
+    rt_store(ctx + 8, (rt_load(ctx + 8) + b) & mask);
+    rt_store(ctx + 16, (rt_load(ctx + 16) + c) & mask);
+    rt_store(ctx + 24, (rt_load(ctx + 24) + d) & mask);
+    rt_store(ctx + 32, (rt_load(ctx + 32) + e) & mask);
+    rt_store(ctx + 40, (rt_load(ctx + 40) + f) & mask);
+    rt_store(ctx + 48, (rt_load(ctx + 48) + g) & mask);
+    rt_store(ctx + 56, (rt_load(ctx + 56) + h) & mask);
+    return;
+}
+
+fn rt_sha256_update(ctx: Int, data: Int, length: Int) -> Unit {
+    if (length <= 0) {
+        return;
+    }
+    rt_store(ctx + 136, rt_load(ctx + 136) + length * 8);
+    var remaining: Int = length;
+    var offset: Int = 0;
+    while (remaining > 0) {
+        let used: Int = rt_load(ctx + 128);
+        let room: Int = 64 - used;
+        var take: Int = remaining;
+        if (take > room) {
+            take = room;
+        }
+        rt_copy(ctx + 64 + used, data + offset, take);
+        let next: Int = used + take;
+        rt_store(ctx + 128, next);
+        offset = offset + take;
+        remaining = remaining - take;
+        if (next == 64) {
+            rt_sha256_block(ctx);
+            rt_store(ctx + 128, 0);
+        }
+    }
+    return;
+}
+
+fn rt_sha256_final(ctx: Int, out: Int) -> Unit {
+    let bits: Int = rt_load(ctx + 136);
+    let used: Int = rt_load(ctx + 128);
+    rt_put_byte(ctx + 64 + used, 128);
+    rt_store(ctx + 128, used + 1);
+    if (rt_load(ctx + 128) > 56) {
+        var fill: Int = rt_load(ctx + 128);
+        while (fill < 64) {
+            rt_put_byte(ctx + 64 + fill, 0);
+            fill = fill + 1;
+        }
+        rt_sha256_block(ctx);
+        rt_store(ctx + 128, 0);
+    }
+    var at: Int = rt_load(ctx + 128);
+    while (at < 56) {
+        rt_put_byte(ctx + 64 + at, 0);
+        at = at + 1;
+    }
+    var index: Int = 0;
+    while (index < 8) {
+        let shift: Int = (7 - index) * 8;
+        rt_put_byte(ctx + 64 + 56 + index, (bits >> shift) & 255);
+        index = index + 1;
+    }
+    rt_sha256_block(ctx);
+    index = 0;
+    while (index < 8) {
+        let word: Int = rt_load(ctx + index * 8);
+        rt_put_byte(out + index * 4, (word >> 24) & 255);
+        rt_put_byte(out + index * 4 + 1, (word >> 16) & 255);
+        rt_put_byte(out + index * 4 + 2, (word >> 8) & 255);
+        rt_put_byte(out + index * 4 + 3, word & 255);
+        index = index + 1;
+    }
+    return;
+}
+
+fn rt_sha256_hex_digit(value: Int) -> Int {
+    if (value < 10) {
+        return 48 + value;
+    }
+    return 87 + value;
+}
+
+fn rt_sha256_hex_encode(digest: Int, out: Int, length: Int) -> Unit {
+    var index: Int = 0;
+    while (index < length) {
+        let value: Int = rt_byte(digest + index);
+        rt_put_byte(out + index * 2, rt_sha256_hex_digit(value / 16));
+        rt_put_byte(out + index * 2 + 1, rt_sha256_hex_digit(value % 16));
+        index = index + 1;
+    }
+    rt_put_byte(out + length * 2, 0);
+    return;
+}
+
+/// Hash `length` bytes at `data` into 64 lowercase hex characters plus NUL.
+pub fn tess_sha256_hex(data: Int, length: Int, out: Int) -> Unit {
+    let ctx: Int = __tess_alloc(656);
+    if (ctx == 0) {
+        return;
+    }
+    let digest: Int = __tess_alloc(32);
+    if (digest == 0) {
+        __tess_free(ctx);
+        return;
+    }
+    rt_sha256_init(ctx);
+    rt_sha256_update(ctx, data, length);
+    rt_sha256_final(ctx, digest);
+    rt_sha256_hex_encode(digest, out, 32);
+    __tess_free(digest);
+    __tess_free(ctx);
+    return;
+}
+
+/// Hash a file into 64 lowercase hex characters plus NUL. Returns 1 on
+/// success, 0 when the file cannot be read.
+pub fn tess_sha256_file(path: Int, out: Int) -> Int {
+    let fd: Int = __tess_rt_open(path, 0);
+    if (fd < 0) {
+        return 0;
+    }
+    let ctx: Int = __tess_alloc(656);
+    let buffer: Int = __tess_alloc(8192);
+    if (ctx == 0 || buffer == 0) {
+        __tess_rt_close(fd);
+        if (ctx != 0) {
+            __tess_free(ctx);
+        }
+        if (buffer != 0) {
+            __tess_free(buffer);
+        }
+        return 0;
+    }
+    rt_sha256_init(ctx);
+    var failure: Int = 0;
+    var done: Int = 0;
+    while (done == 0) {
+        let chunk: Int = __tess_rt_read(fd, buffer, 8192);
+        if (chunk < 0) {
+            failure = 1;
+            done = 1;
+        } else if (chunk == 0) {
+            done = 1;
+        } else {
+            rt_sha256_update(ctx, buffer, chunk);
+        }
+    }
+    __tess_rt_close(fd);
+    __tess_free(buffer);
+    if (failure != 0) {
+        __tess_free(ctx);
+        return 0;
+    }
+    let digest: Int = __tess_alloc(32);
+    if (digest == 0) {
+        __tess_free(ctx);
+        return 0;
+    }
+    rt_sha256_final(ctx, digest);
+    rt_sha256_hex_encode(digest, out, 32);
+    __tess_free(digest);
+    __tess_free(ctx);
+    return 1;
+}
+
+fn rt_hash_equal(actual: Int, expected: Int) -> Int {
+    if (actual == 0 || expected == 0) {
+        return 0;
+    }
+    var index: Int = 0;
+    while (index < 64) {
+        var right: Int = rt_byte(expected + index);
+        if (right >= 65 && right <= 90) {
+            right = right + 32;
+        }
+        if (rt_byte(actual + index) != right) {
+            return 0;
+        }
+        index = index + 1;
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Plugin handle list (next at +0, alias at +8, path at +16, os handle at +24).
+// ---------------------------------------------------------------------------
+
+fn rt_find_handle(state: Int, path: Int) -> Int {
+    var current: Int = rt_load(state);
+    while (current != 0) {
+        if (rt_cstr_equal(rt_load(current + 16), path) != 0) {
+            return current;
+        }
+        current = rt_load(current);
+    }
+    return 0;
+}
+
+/// Load a plugin with the runtime.c contract. Returns an opaque handle or 0
+/// with the error state set (1101 load, 1102 symbol, 1103 contract, 1105
+/// sha256).
+pub fn tess_plugin_open(
+    alias: Int,
+    path: Int,
+    abi_version: Int,
+    expected_hash: Int,
+    expected_sha256: Int,
+) -> Int {
+    let state: Int = __tess_rt_plugin_state();
+    let cached: Int = rt_find_handle(state, path);
+    if (cached != 0) {
+        return cached;
+    }
+    rt_clear_error();
+
+    if (expected_sha256 != 0) {
+        let actual: Int = __tess_alloc(65);
+        if (actual == 0) {
+            rt_set_error_literal(1101, "out of memory while loading plugin");
+            return 0;
+        }
+        if (tess_sha256_file(path, actual) == 0) {
+            rt_set_error_alias_path(
+                1101,
+                "cannot read plugin `",
+                alias,
+                "` at ",
+                path,
+                " for sha256 verification",
+            );
+            __tess_free(actual);
+            return 0;
+        }
+        if (rt_hash_equal(actual, expected_sha256) == 0) {
+            let buffer: Int = __tess_alloc(4096);
+            if (buffer != 0) {
+                var at: Int = 0;
+                at = rt_put_text(buffer, at, "sha256 mismatch for plugin `");
+                at = rt_put_cstr(buffer, at, alias);
+                at = rt_put_text(buffer, at, "` at ");
+                at = rt_put_cstr(buffer, at, path);
+                at = rt_put_text(buffer, at, ": expected ");
+                at = rt_put_cstr(buffer, at, expected_sha256);
+                at = rt_put_text(buffer, at, ", found ");
+                at = rt_put_cstr(buffer, at, actual);
+                rt_set_error(1105, buffer, at);
+                __tess_free(buffer);
+            } else {
+                rt_set_error_literal(1101, "out of memory while loading plugin");
+            }
+            __tess_free(actual);
+            return 0;
+        }
+        __tess_free(actual);
+    }
+
+    let os: Int = __tess_rt_plugin_os_open(path);
+    if (os == 0) {
+        rt_set_error_alias_path_cstr(
+            1101,
+            "cannot load plugin `",
+            alias,
+            "` at ",
+            path,
+            __tess_rt_plugin_os_error(),
+        );
+        return 0;
+    }
+
+    let version: Int = __tess_rt_plugin_call_version(os);
+    if (version < 0) {
+        rt_set_error_alias(
+            1103,
+            "plugin `",
+            alias,
+            "` does not export the Tess ABI symbols",
+        );
+        return 0;
+    }
+
+    let scratch: Int = __tess_alloc(16);
+    if (scratch == 0) {
+        rt_set_error_literal(1101, "out of memory while loading plugin");
+        return 0;
+    }
+    if (__tess_rt_plugin_call_info(os, scratch) == 0) {
+        __tess_free(scratch);
+        rt_set_error_alias(
+            1103,
+            "plugin `",
+            alias,
+            "` does not export the Tess ABI symbols",
+        );
+        return 0;
+    }
+
+    if (version != abi_version) {
+        let buffer: Int = __tess_alloc(2048);
+        if (buffer == 0) {
+            __tess_free(scratch);
+            rt_set_error_literal(1101, "out of memory while loading plugin");
+            return 0;
+        }
+        var at: Int = 0;
+        at = rt_put_text(buffer, at, "ABI version mismatch for plugin `");
+        at = rt_put_cstr(buffer, at, alias);
+        at = rt_put_text(buffer, at, "` at ");
+        at = rt_put_cstr(buffer, at, path);
+        at = rt_put_text(buffer, at, ": expected ");
+        at = rt_put_text(buffer, at, __tess_i64_to_str(abi_version));
+        at = rt_put_text(buffer, at, ", found ");
+        at = rt_put_text(buffer, at, __tess_i64_to_str(version));
+        rt_set_error(1103, buffer, at);
+        __tess_free(buffer);
+        __tess_free(scratch);
+        return 0;
+    }
+
+    let info_data: Int = rt_load(scratch);
+    let info_len: Int = rt_load(scratch + 8);
+    if (rt_contract_ok(info_data, info_len, expected_hash) == 0) {
+        __tess_free(scratch);
+        rt_set_error_alias_path_hash(
+            1103,
+            "ABI contract mismatch for plugin `",
+            alias,
+            "` at ",
+            path,
+            ": expected hash ",
+            expected_hash,
+        );
+        return 0;
+    }
+    __tess_free(scratch);
+
+    let handle: Int = __tess_alloc(32);
+    if (handle == 0) {
+        rt_set_error_literal(1101, "out of memory while loading plugin");
+        return 0;
+    }
+    let alias_copy: Int = rt_dup_cstr(alias);
+    let path_copy: Int = rt_dup_cstr(path);
+    if (alias_copy == 0 || path_copy == 0) {
+        if (alias_copy != 0) {
+            __tess_free(alias_copy);
+        }
+        if (path_copy != 0) {
+            __tess_free(path_copy);
+        }
+        __tess_free(handle);
+        rt_set_error_literal(1101, "out of memory while loading plugin");
+        return 0;
+    }
+    rt_store(handle, rt_load(state));
+    rt_store(handle + 8, alias_copy);
+    rt_store(handle + 16, path_copy);
+    rt_store(handle + 24, os);
+    rt_store(state, handle);
+    return handle;
+}
+
+/// Resolve `name` from a loaded plugin. Error 1101 on a null handle, 1102
+/// when the symbol is missing.
+pub fn tess_plugin_symbol(plugin: Int, name: Int) -> Int {
+    if (plugin == 0) {
+        rt_set_error_literal(1101, "plugin handle is null");
+        return 0;
+    }
+    let symbol: Int = __tess_rt_plugin_os_symbol(rt_load(plugin + 24), name);
+    if (symbol == 0) {
+        let buffer: Int = __tess_alloc(4096);
+        if (buffer == 0) {
+            rt_set_error_literal(1101, "out of memory while loading plugin");
+            return 0;
+        }
+        var at: Int = 0;
+        at = rt_put_text(buffer, at, "plugin `");
+        at = rt_put_cstr(buffer, at, rt_load(plugin + 8));
+        at = rt_put_text(buffer, at, "` at ");
+        at = rt_put_cstr(buffer, at, rt_load(plugin + 16));
+        at = rt_put_text(buffer, at, " has no symbol `");
+        at = rt_put_cstr(buffer, at, name);
+        at = rt_put_text(buffer, at, "`");
+        rt_set_error(1102, buffer, at);
+        __tess_free(buffer);
+        return 0;
+    }
+    return symbol;
+}
+
+/// Build the error Result consumed by a generated wrapper after a failed
+/// load/symbol lookup. Returns a 24-byte {tag=1, Error*} or 0 on OOM.
+pub fn tess_plugin_error_result() -> Int {
+    let state: Int = __tess_rt_plugin_state();
+    var code: Int = rt_load(state + 8);
+    if (code == 0) {
+        code = 1101;
+    }
+    let stored: Int = rt_load(state + 16);
+    let result: Int = __tess_alloc(24);
+    if (result == 0) {
+        return 0;
+    }
+    let error: Int = __tess_alloc(16);
+    if (error == 0) {
+        __tess_free(result);
+        return 0;
+    }
+    rt_store(result, 1);
+    rt_store(result + 8, error);
+    rt_store(error, code);
+    if (stored != 0) {
+        rt_store(
+            error + 8,
+            __tess_str_new(rt_load(stored + 16), rt_load(stored + 8)),
+        );
+    } else {
+        rt_store(error + 8, __tess_str_new(__tess_str_data("plugin load failed"), 18));
+    }
+    return result;
+}
+
+/// Convert a plugin panic into the FFI error Result (status 1), reusing the
+/// M21G `tess_abi_result_from_status` behaviour.
+pub fn tess_plugin_panic_result() -> Int {
+    let state: Int = __tess_rt_ffi_state();
+    let error: Int = rt_load(state);
+    if (error == 0) {
+        return __tess_abi_result_from_status(1, 0, 0);
+    }
+    return __tess_abi_result_from_status(1, rt_load(error + 16), rt_load(error + 8));
+}
