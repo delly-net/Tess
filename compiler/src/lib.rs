@@ -46,6 +46,7 @@ pub mod abi;
 pub mod asm;
 pub mod ast;
 pub mod backend;
+pub mod cdylib;
 pub mod check;
 pub mod cli;
 pub mod codegen;

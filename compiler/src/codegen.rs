@@ -18,9 +18,10 @@
 //! `design/plan/v0.5升级计划.md` and the project README: core language
 //! constructs that the M18 MIR lowering supports can be built and run;
 //! `tess test` lowers test blocks to `tess_test_<n>` and emits a dispatch
-//! wrapper (M22C). cdylib/plugin builds and DWARF debug information are not
-//! implemented yet and fail with explicit errors instead of falling back to
-//! any other backend.
+//! wrapper (M22C). Since M22G cdylib builds are produced by [`crate::cdylib`]
+//! with the self-hosted assembler and `tess-link --shared`; plugin bridge
+//! builds and Windows DLLs still fail with explicit errors instead of falling
+//! back to any other backend.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -301,8 +302,8 @@ pub fn build_executable_typed_with(
     build_assembly(&assembly, output, emit_asm, options)
 }
 
-/// Retained for API compatibility; shared-library generation is not
-/// implemented by the MIR backend.
+/// Retained for API compatibility; LLVM IR generation was removed in v0.5.
+/// Shared objects are produced by [`build_shared_library_typed_with`].
 pub fn generate_library_ir(
     program: &Program,
     _module_name: &str,
@@ -311,28 +312,28 @@ pub fn generate_library_ir(
 ) -> Result<String, Vec<Diagnostic>> {
     Err(vec![Diagnostic::error(
         "E4008",
-        "cdylib code generation is not supported by the MIR backend yet (M20+ migration item)",
+        "LLVM IR generation was removed in v0.5; cdylibs are built with `tessc build --lib` (M22G)",
         program.span,
     )])
 }
 
-/// Retained for API compatibility; shared-library generation is not
-/// implemented by the MIR backend.
+/// Build a Linux x86-64 cdylib from the manifest's export contract (M22G).
+///
+/// The generated C ABI wrappers, `tess_abi_version` and `tess_abi_info` are
+/// produced by [`crate::cdylib`] and linked with `tess-link --shared` against
+/// `libtessrt.a`; no clang/LLVM/`as`/`cc` is invoked. `source_path` is kept for
+/// call-site compatibility (diagnostics use [`CodegenOptions::source_file`]).
 #[allow(clippy::too_many_arguments)]
 pub fn build_shared_library_typed_with(
-    _program: &Program,
-    _table: &TypeTable,
+    program: &Program,
+    table: &TypeTable,
     _source_path: &Path,
-    _output: &Path,
-    _emit_asm: bool,
-    _options: &CodegenOptions,
-    _export_c: &str,
-    _info_c: &str,
+    output: &Path,
+    emit_asm: bool,
+    options: &CodegenOptions,
+    artifacts: &crate::abi::AbiArtifacts,
 ) -> Result<PathBuf, BuildError> {
-    Err(BuildError::Message(
-        "E4008: cdylib builds are not supported by the MIR backend yet (M20+ migration item)"
-            .to_string(),
-    ))
+    crate::cdylib::build(program, table, output, emit_asm, options, artifacts)
 }
 
 /// Build a `tess test` executable with default options.
@@ -571,6 +572,7 @@ fn self_hosted_link(
         entry: None,
         print_map: false,
         shared: false,
+        exports: Vec::new(),
     };
     let result = crate::link::link(&link_options)
         .map_err(|message| BuildError::Message(format!("tess-link: error: {message}")));

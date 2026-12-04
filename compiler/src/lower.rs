@@ -1026,10 +1026,26 @@ impl<'a> Lowerer<'a> {
                 Ok((addr, ty))
             }
             ExprKind::Field { receiver, field } => {
-                let base = self.lower_expr(receiver, None)?;
-                let base_ty = self.expr_ty(receiver, None).ok_or_else(|| {
+                let mut base = self.lower_expr(receiver, None)?;
+                let mut base_ty = self.expr_ty(receiver, None).ok_or_else(|| {
                     Diagnostic::error("E4008", "unknown field receiver type", expr.span)
                 })?;
+                // A `&Struct` receiver is the address of a slot holding the
+                // heap pointer (`ptr<ptr<struct>>`); load once to reach the
+                // struct before applying the field offset.
+                if let MirTy::Ptr(inner) = &base_ty {
+                    if matches!(inner.as_ref(), MirTy::Ptr(inner2) if matches!(inner2.as_ref(), MirTy::Struct(_)))
+                    {
+                        let loaded = self.temp();
+                        self.emit(MirInstr::Load {
+                            dst: loaded,
+                            ty: (**inner).clone(),
+                            ptr: base,
+                        });
+                        base = loaded;
+                        base_ty = (**inner).clone();
+                    }
+                }
                 let MirTy::Ptr(inner) = &base_ty else {
                     return Err(Diagnostic::error(
                         "E4008",
@@ -1869,6 +1885,34 @@ impl<'a> Lowerer<'a> {
                     _ => {}
                 }
             }
+            // Built-in `Error::new(message)` constructs the v0.3 runtime
+            // record `{i64 code, TessStr *message}` (M22G cdylib exports).
+            if path.segments.len() == 2
+                && path.segments[0].name == "Error"
+                && path.segments[1].name == "new"
+            {
+                if args.len() != 1 {
+                    return Err(Diagnostic::error(
+                        "E4002",
+                        "`Error::new` expects 1 argument",
+                        expr.span,
+                    ));
+                }
+                let message = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let code = self.temp();
+                self.emit(MirInstr::Const {
+                    dst: code,
+                    ty: MirTy::I64,
+                    value: Const::Int(0),
+                });
+                let dst = self.temp();
+                self.emit(MirInstr::StructNew {
+                    dst,
+                    ty: MirTy::ptr(MirTy::Struct("Error".to_string())),
+                    fields: vec![code, message],
+                });
+                return Ok(dst);
+            }
         }
         let ret = self
             .expr_ty(expr, None)
@@ -2146,8 +2190,8 @@ impl<'a> Lowerer<'a> {
         method: &str,
         args: &[Expr],
     ) -> Result<VReg, Diagnostic> {
-        let receiver_reg = self.lower_expr(receiver, None)?;
-        let receiver_ty = self
+        let mut receiver_reg = self.lower_expr(receiver, None)?;
+        let mut receiver_ty = self
             .expr_ty(receiver, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown receiver type", expr.span))?;
         let ret = self
@@ -2160,6 +2204,35 @@ impl<'a> Lowerer<'a> {
             self.lower_builtin_method(receiver_reg, &receiver_ty, method, args, &ret, expr.span)?
         {
             return Ok(value);
+        }
+        // Auto-dereference built-in method receivers: `&String` is a pointer
+        // to the string slot, and `&[T]` is a pointer to the array pointer.
+        // Load once so `name.len()` / `xs.len()` reach the built-in dispatch
+        // (M22G cdylib exports).
+        if let MirTy::Ptr(inner) = &receiver_ty {
+            let retry = match inner.as_ref() {
+                MirTy::String => true,
+                MirTy::Ptr(pointee) => matches!(
+                    pointee.as_ref(),
+                    MirTy::Array(_) | MirTy::ArrayN(_, _) | MirTy::Enum(_)
+                ),
+                _ => false,
+            };
+            if retry {
+                let loaded = self.temp();
+                self.emit(MirInstr::Load {
+                    dst: loaded,
+                    ty: (**inner).clone(),
+                    ptr: receiver_reg,
+                });
+                if let Some(value) =
+                    self.lower_builtin_method(loaded, inner, method, args, &ret, expr.span)?
+                {
+                    return Ok(value);
+                }
+                receiver_reg = loaded;
+                receiver_ty = (**inner).clone();
+            }
         }
         let mut lowered_args = vec![receiver_reg];
         for arg in args {
@@ -2728,10 +2801,25 @@ impl<'a> Lowerer<'a> {
         receiver: &Expr,
         field_name: &str,
     ) -> Result<VReg, Diagnostic> {
-        let base = self.lower_expr(receiver, None)?;
-        let base_ty = self
+        let mut base = self.lower_expr(receiver, None)?;
+        let mut base_ty = self
             .expr_ty(receiver, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown field receiver type", expr.span))?;
+        // See `lower_place`: a `&Struct` receiver is the address of a slot
+        // holding the heap pointer, so load once before the field read.
+        if let MirTy::Ptr(inner) = &base_ty {
+            if matches!(inner.as_ref(), MirTy::Ptr(inner2) if matches!(inner2.as_ref(), MirTy::Struct(_)))
+            {
+                let loaded = self.temp();
+                self.emit(MirInstr::Load {
+                    dst: loaded,
+                    ty: (**inner).clone(),
+                    ptr: base,
+                });
+                base = loaded;
+                base_ty = (**inner).clone();
+            }
+        }
         let MirTy::Ptr(inner) = &base_ty else {
             return Err(Diagnostic::error(
                 "E4008",

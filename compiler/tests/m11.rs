@@ -94,8 +94,7 @@ fn build_lib(name: &str, dir: &Path) -> Built {
         &lib,
         false,
         &options,
-        &artifacts.export_c,
-        &artifacts.info_c,
+        &artifacts,
     )
     .expect("build shared library");
 

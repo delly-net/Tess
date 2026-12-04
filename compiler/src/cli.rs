@@ -141,7 +141,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M22F)");
+                println!("tessc {VERSION} (M0-M22G)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -757,8 +757,7 @@ fn prepare_plugins(
             &lib_path,
             options.emit_asm,
             &plugin_options,
-            &artifacts.export_c,
-            &artifacts.info_c,
+            &artifacts,
         )
         .map_err(|error| match error {
             codegen::BuildError::Diagnostics(diagnostics) => {
@@ -1487,6 +1486,7 @@ fn run_link(paths: &[String], options: &Options) -> Result<u8, String> {
         entry: options.entry.clone(),
         print_map: options.print_map,
         shared: options.shared,
+        exports: Vec::new(),
     };
     match crate::link::link(&link_options) {
         Ok(summary) => {
@@ -2249,8 +2249,7 @@ fn run_build_lib(options: &Options) -> Result<u8, String> {
         &lib_path,
         options.emit_asm,
         &codegen_options,
-        &artifacts.export_c,
-        &artifacts.info_c,
+        &artifacts,
     ) {
         Ok(output) => {
             println!("built {}", output.display());
@@ -2551,7 +2550,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M22F, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22G, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...

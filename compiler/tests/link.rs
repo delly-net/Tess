@@ -209,6 +209,7 @@ fn rejects_undefined_symbols() {
         entry: None,
         print_map: false,
         shared: false,
+        exports: Vec::new(),
     })
     .expect_err("undefined symbol must fail");
     assert!(output.contains("undefined symbol"), "{output}");
@@ -231,6 +232,7 @@ fn links_libc_import_dynamically_and_runs() {
         entry: None,
         print_map: false,
         shared: false,
+        exports: Vec::new(),
     })
     .expect("dynamic link");
     assert_eq!(summary.dynamic_imports, vec!["dlerror".to_string()]);
@@ -267,6 +269,7 @@ fn links_dlopen_and_calls_into_libc() {
         entry: None,
         print_map: false,
         shared: false,
+        exports: Vec::new(),
     })
     .expect("dynamic link");
     assert_eq!(summary.dynamic_imports, vec!["dlopen".to_string()]);
@@ -295,6 +298,7 @@ fn dynamic_link_output_is_deterministic() {
             entry: None,
             print_map: false,
             shared: false,
+            exports: Vec::new(),
         })
         .expect("dynamic link");
     }
@@ -356,6 +360,7 @@ fn links_runtime_plugin_os_dynamically() {
         entry: None,
         print_map: false,
         shared: false,
+        exports: Vec::new(),
     })
     .expect("dynamic plugin link");
     assert_eq!(
@@ -389,6 +394,7 @@ fn static_program_has_no_interp() {
         entry: None,
         print_map: false,
         shared: false,
+        exports: Vec::new(),
     })
     .expect("static link");
     assert!(summary.dynamic_imports.is_empty());
@@ -411,6 +417,7 @@ fn rejects_duplicate_strong_symbols() {
         entry: Some("dup".to_string()),
         print_map: false,
         shared: false,
+        exports: Vec::new(),
     })
     .expect_err("duplicate symbol must fail");
     assert!(output.contains("duplicate symbol"), "{output}");
@@ -427,6 +434,7 @@ fn rejects_non_linux_targets_with_e4020() {
         entry: None,
         print_map: false,
         shared: false,
+        exports: Vec::new(),
     })
     .expect_err("windows target must fail");
     assert!(output.starts_with("E4020"), "{output}");

@@ -35,6 +35,9 @@ pub struct LinkOptions {
     pub print_map: bool,
     /// Write an `ET_DYN` shared object instead of an executable (M22F).
     pub shared: bool,
+    /// Extra symbols to pull from archives and export from a shared object
+    /// (M22G cdylib ABI helpers). Ignored for executable links.
+    pub exports: Vec<String>,
 }
 
 /// Result of a successful link.
@@ -196,7 +199,7 @@ const HASH_BUCKETS: u64 = 101;
 
 /// libc symbols the Tess runtime may import. Undefined symbols outside this set
 /// still fail the link (fail closed).
-const LIBC_IMPORTS: &[&str] = &["dlclose", "dlerror", "dlopen", "dlsym", "longjmp"];
+const LIBC_IMPORTS: &[&str] = &["dlclose", "dlerror", "dlopen", "dlsym", "longjmp", "setjmp"];
 
 fn is_libc_import(name: &str) -> bool {
     LIBC_IMPORTS.contains(&name)
@@ -265,8 +268,14 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     };
 
     // Pull archive members until every needed symbol is defined.
+    let mut requested_exports: Vec<String> = options.exports.clone();
+    requested_exports.sort();
+    requested_exports.dedup();
     loop {
-        let needed = collect_needed(entry.as_deref(), &loaded);
+        let mut needed = collect_needed(entry.as_deref(), &loaded);
+        if options.shared {
+            needed.extend(requested_exports.iter().cloned());
+        }
         let mut pulled = false;
         for name in needed {
             if defined.contains_key(&name) {
@@ -291,7 +300,10 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         }
     }
 
-    let needed = collect_needed(entry.as_deref(), &loaded);
+    let mut needed = collect_needed(entry.as_deref(), &loaded);
+    if options.shared {
+        needed.extend(requested_exports.iter().cloned());
+    }
     let missing: Vec<String> = needed
         .into_iter()
         .filter(|name| !defined.contains_key(name))
@@ -310,13 +322,20 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     }
     let dynamic = !dynamic_imports.is_empty();
     let shared_exports: Vec<String> = if options.shared {
-        let mut names: Vec<String> = defined
+        let mut names: std::collections::BTreeSet<String> = defined
             .iter()
             .filter(|(_, location)| location.object < input_object_count)
             .map(|(name, _)| name.clone())
             .collect();
-        names.sort();
-        names
+        // Runtime ABI helpers requested by cdylib code generation live in
+        // archive members; they are exported explicitly without exposing any
+        // other internal runtime symbol (M22G).
+        for name in &requested_exports {
+            if defined.contains_key(name) {
+                names.insert(name.clone());
+            }
+        }
+        names.into_iter().collect()
     } else {
         Vec::new()
     };
