@@ -54,6 +54,17 @@ tess_cli_state_area:
 tess_error_area:
 	.zero 512
 
+# FFI boundary state: recorded error TessStr pointer, guard flag, guard buffer
+# (the setjmp/longjmp equivalent is deferred until panic.tess is wired to it).
+tess_ffi_state_area:
+	.quad 0
+	.quad 0
+	.zero 64
+
+# Returned by `tess_abi_last_error` when no error has been recorded.
+tess_ffi_empty_string:
+	.byte 0
+
 # Returned when no error has been recorded yet.
 tess_error_default_text:
 	.byte 117, 110, 107, 110, 111, 119, 110, 32, 101, 114, 114, 111, 114, 0
@@ -168,6 +179,61 @@ tess_rt_argv:
 tess_rt_envp:
 	leaq tess_cli_state_area(%rip), %rax
 	movq 16(%rax), %rax
+	ret
+
+# tess_rt_ffi_state() -> address of the FFI state area.
+	.globl tess_rt_ffi_state
+	.type tess_rt_ffi_state, @function
+tess_rt_ffi_state:
+	leaq tess_ffi_state_area(%rip), %rax
+	ret
+
+# The 16-byte C ABI views below return {data, len} in rax:rdx (SysV), which the
+# internal Tess ABI (hidden sret pointer) cannot express. They only read the
+# layouts shared with runtime.c and never allocate.
+
+# tess_abi_last_error() -> {TessStr *error->data, error->len}; empty when unset.
+	.globl tess_abi_last_error
+	.type tess_abi_last_error, @function
+tess_abi_last_error:
+	leaq tess_ffi_state_area(%rip), %rcx
+	movq (%rcx), %rax
+	testq %rax, %rax
+	je .Ltess_abi_last_error_empty
+	movq 8(%rax), %rdx
+	movq 16(%rax), %rax
+	ret
+.Ltess_abi_last_error_empty:
+	leaq tess_ffi_empty_string(%rip), %rax
+	xorl %edx, %edx
+	ret
+
+# tess_abi_string_view(TessStr *s) -> {s->data, s->len}, or {NULL, 0}.
+	.globl tess_abi_string_view
+	.type tess_abi_string_view, @function
+tess_abi_string_view:
+	testq %rdi, %rdi
+	je .Ltess_abi_string_view_null
+	movq 8(%rdi), %rdx
+	movq 16(%rdi), %rax
+	ret
+.Ltess_abi_string_view_null:
+	xorq %rax, %rax
+	xorq %rdx, %rdx
+	ret
+
+# tess_abi_array_view(TessArray *a) -> {a->data, a->len}, or {NULL, 0}.
+	.globl tess_abi_array_view
+	.type tess_abi_array_view, @function
+tess_abi_array_view:
+	testq %rdi, %rdi
+	je .Ltess_abi_array_view_null
+	movq (%rdi), %rdx
+	movq 8(%rdi), %rax
+	ret
+.Ltess_abi_array_view_null:
+	xorq %rax, %rax
+	xorq %rdx, %rdx
 	ret
 
 # tess_rt_error_buffer() -> address of the 512-byte last-error buffer.

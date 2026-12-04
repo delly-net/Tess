@@ -1,0 +1,594 @@
+// Tess runtime — core FFI boundary support (v0.5 M21G).
+//
+// Compiled by `tessc build-runtime`. The `__tess_*` declarations at the top are
+// compiler-injected externs: their empty bodies are skipped by the checker and
+// their calls are mapped to the C ABI symbols exported by the sibling runtime
+// modules. No libc symbol is referenced.
+//
+// This module mirrors the FFI half of `compiler/src/runtime.c`:
+//
+//   * `tess_ffi_set_error` / `tess_ffi_set_error_from_handle` /
+//     `tess_ffi_set_invalid` record a JSON error string
+//     `{"code":N,"message":"..."}` using runtime.c's escaping rules;
+//   * `tess_array_from_view` adopts a borrowed C slice into an owned TessArray;
+//   * `tess_abi_result_ok` / `tess_abi_result_from_status` build the Result/Error
+//     heap objects consumed by cdylib and plugin wrappers;
+//   * the 16-byte view functions (`tess_abi_last_error`, `tess_abi_string_view`,
+//     `tess_abi_array_view`) must return `{data,len}` in `rax:rdx`, which the
+//     internal Tess ABI (hidden sret pointer) cannot express, so they live in
+//     `runtime/platform/linux/shim.s` and read the same layouts.
+//
+// Layouts, byte for byte compatible with runtime.c:
+//
+//   TessStr    { int64_t rc; int64_t len; char *data; }            (24 bytes)
+//   TessArray  { int64_t len; void *data; }                        (16 bytes)
+//   TessResult { int64_t tag; void *payload; ... }                 (24 bytes)
+//   TessError  { int64_t code; TessStr *message; }                 (16 bytes)
+//
+// Not covered by this slice: `tess_ffi_jmp_buffer` and the setjmp/longjmp
+// guard (they must be wired into `panic.tess` first) and the plugin runtime
+// (`tess_plugin_*`, SHA-256, dlopen), which depends on M22's libc dynamic
+// linking.
+
+fn __tess_alloc(size: Int) -> Int {
+}
+
+fn __tess_free(pointer: Int) -> Unit {
+}
+
+fn __tess_i64_to_str(value: Int) -> String {
+}
+
+fn __tess_str_new(data: Int, length: Int) -> Int {
+}
+
+fn __tess_str_release(value: Int) -> Unit {
+}
+
+fn __tess_str_data(value: String) -> Int {
+}
+
+fn __tess_str_len(value: String) -> Int {
+}
+
+fn __tess_array_buf_new(length: Int, elem_size: Int, is_string: Int) -> Int {
+}
+
+fn __tess_array_release(array: Int) -> Unit {
+}
+
+fn __tess_rt_ffi_state() -> Int {
+}
+
+fn rt_load(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_i64(address);
+    };
+    return value;
+}
+
+fn rt_store(address: Int, value: Int) -> Unit {
+    if (address == 0) {
+        return;
+    }
+    unsafe {
+        store_i64(address, value);
+    };
+    return;
+}
+
+fn rt_byte(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_u8(address);
+    };
+    return value;
+}
+
+fn rt_put_byte(address: Int, value: Int) -> Unit {
+    unsafe {
+        store_u8(address, value);
+    };
+    return;
+}
+
+fn rt_copy(destination: Int, source: Int, length: Int) -> Unit {
+    if (destination == 0 || source == 0 || length <= 0) {
+        return;
+    }
+    unsafe {
+        memcpy(destination, source, length);
+    };
+    return;
+}
+
+fn rt_bytes_equal(left: Int, right: Int, length: Int) -> Int {
+    var index: Int = 0;
+    while (index < length) {
+        if (rt_byte(left + index) != rt_byte(right + index)) {
+            return 0;
+        }
+        index = index + 1;
+    }
+    return 1;
+}
+
+fn rt_cstring_length(text: Int) -> Int {
+    var length: Int = 0;
+    if (text == 0) {
+        return 0;
+    }
+    while (rt_byte(text + length) != 0) {
+        length = length + 1;
+    }
+    return length;
+}
+
+/// Copy a Tess string into `buffer` at `at`; returns the next offset.
+fn rt_put_text(buffer: Int, at: Int, text: String) -> Int {
+    let length: Int = __tess_str_len(text);
+    if (length > 0) {
+        rt_copy(buffer + at, __tess_str_data(text), length);
+    }
+    return at + length;
+}
+
+/// Copy the decimal form of `value` into `buffer`; returns the next offset.
+fn rt_put_i64(buffer: Int, at: Int, value: Int) -> Int {
+    return rt_put_text(buffer, at, __tess_i64_to_str(value));
+}
+
+fn rt_hex_digit(value: Int) -> Int {
+    if (value < 10) {
+        return 48 + value;
+    }
+    return 87 + value;
+}
+
+/// Append `length` bytes from `data` escaped with runtime.c's JSON rules.
+fn rt_put_escaped(buffer: Int, at: Int, data: Int, length: Int) -> Int {
+    var cursor: Int = at;
+    var index: Int = 0;
+    while (index < length) {
+        let ch: Int = rt_byte(data + index);
+        if (ch == 34) {
+            cursor = rt_put_text(buffer, cursor, "\\\"");
+        } else if (ch == 92) {
+            cursor = rt_put_text(buffer, cursor, "\\\\");
+        } else if (ch == 10) {
+            cursor = rt_put_text(buffer, cursor, "\\n");
+        } else if (ch == 13) {
+            cursor = rt_put_text(buffer, cursor, "\\r");
+        } else if (ch == 9) {
+            cursor = rt_put_text(buffer, cursor, "\\t");
+        } else if (ch < 32) {
+            rt_put_byte(buffer + cursor, 92);
+            rt_put_byte(buffer + cursor + 1, 117);
+            rt_put_byte(buffer + cursor + 2, 48);
+            rt_put_byte(buffer + cursor + 3, 48);
+            rt_put_byte(buffer + cursor + 4, rt_hex_digit(ch / 16));
+            rt_put_byte(buffer + cursor + 5, rt_hex_digit(ch % 16));
+            cursor = cursor + 6;
+        } else {
+            rt_put_byte(buffer + cursor, ch);
+            cursor = cursor + 1;
+        }
+        index = index + 1;
+    }
+    return cursor;
+}
+
+/// Build `{"code":N,"message":"..."}` and return a new TessStr pointer.
+fn rt_build_error(code: Int, message: Int, length: Int) -> Int {
+    var text_length: Int = length;
+    if (text_length < 0) {
+        text_length = 0;
+    }
+    let capacity: Int = 64 + text_length * 6 + 1;
+    let buffer: Int = __tess_alloc(capacity);
+    if (buffer == 0) {
+        return 0;
+    }
+    var at: Int = 0;
+    at = rt_put_text(buffer, at, "{\"code\":");
+    at = rt_put_i64(buffer, at, code);
+    at = rt_put_text(buffer, at, ",\"message\":\"");
+    at = rt_put_escaped(buffer, at, message, text_length);
+    at = rt_put_text(buffer, at, "\"}");
+    let result: Int = __tess_str_new(buffer, at);
+    __tess_free(buffer);
+    return result;
+}
+
+fn rt_set_error(code: Int, message: Int, length: Int) -> Unit {
+    let state: Int = __tess_rt_ffi_state();
+    let previous: Int = rt_load(state);
+    if (previous != 0) {
+        __tess_str_release(previous);
+        rt_store(state, 0);
+    }
+    let text: Int = rt_build_error(code, message, length);
+    if (text != 0) {
+        rt_store(state, text);
+    }
+    return;
+}
+
+/// Record an FFI error with a numeric status code and a C byte string.
+pub fn tess_ffi_set_error(code: Int, message: Int, length: Int) -> Unit {
+    rt_set_error(code, message, length);
+    return;
+}
+
+/// Record an FFI error whose message is a Tess string handle.
+pub fn tess_ffi_set_error_from_handle(code: Int, message: Int) -> Unit {
+    if (message == 0) {
+        rt_set_error(code, 0, 0);
+        return;
+    }
+    var data: Int = rt_load(message + 16);
+    var length: Int = rt_load(message + 8);
+    if (length < 0) {
+        length = 0;
+    }
+    if (data == 0) {
+        length = 0;
+    }
+    rt_set_error(code, data, length);
+    return;
+}
+
+/// Record error 9002 (invalid argument) with a NUL-terminated message.
+pub fn tess_ffi_set_invalid(message: Int) -> Unit {
+    rt_set_error(9002, message, rt_cstring_length(message));
+    return;
+}
+
+/// Release a Tess string produced across the C ABI boundary.
+pub fn tess_abi_string_release(value: Int) -> Unit {
+    __tess_str_release(value);
+    return;
+}
+
+/// Release a Tess array produced across the C ABI boundary.
+pub fn tess_abi_array_release(array: Int) -> Unit {
+    __tess_array_release(array);
+    return;
+}
+
+/// Adopt a borrowed C slice into an owned TessArray.
+///
+/// Mirrors runtime.c: `[String]` payloads are copied as raw pointers without an
+/// extra retain, so the ownership contract is unchanged.
+pub fn tess_array_from_view(data: Int, length: Int, elem_size: Int, is_string: Int) -> Int {
+    let array: Int = __tess_alloc(16);
+    if (array == 0) {
+        return 0;
+    }
+    var len: Int = length;
+    if (len < 0) {
+        len = 0;
+    }
+    rt_store(array, len);
+    let buffer: Int = __tess_array_buf_new(len, elem_size, is_string);
+    rt_store(array + 8, buffer);
+    if (buffer != 0 && data != 0 && len > 0) {
+        rt_copy(buffer, data, len * elem_size);
+    }
+    return array;
+}
+
+fn rt_result_alloc() -> Int {
+    let result: Int = __tess_alloc(24);
+    if (result != 0) {
+        rt_store(result, 0);
+        rt_store(result + 8, 0);
+        rt_store(result + 16, 0);
+    }
+    return result;
+}
+
+fn rt_error_value(code: Int, message: Int, length: Int) -> Int {
+    let error: Int = __tess_alloc(16);
+    if (error == 0) {
+        return 0;
+    }
+    var text_length: Int = length;
+    if (text_length < 0) {
+        text_length = 0;
+    }
+    if (message == 0) {
+        text_length = 0;
+    }
+    rt_store(error, code);
+    rt_store(error + 8, __tess_str_new(message, text_length));
+    return error;
+}
+
+fn rt_result_err(code: Int, message: Int, length: Int) -> Int {
+    let result: Int = rt_result_alloc();
+    if (result == 0) {
+        return 0;
+    }
+    let error: Int = rt_error_value(code, message, length);
+    rt_store(result, 1);
+    rt_store(result + 8, error);
+    return result;
+}
+
+fn rt_result_err_cstring(code: Int, message: Int) -> Int {
+    return rt_result_err(code, message, rt_cstring_length(message));
+}
+
+/// Build a successful `Result<Int, Error>` object: `{tag: 0, payload}`.
+pub fn tess_abi_result_ok(payload: Int, has_payload: Int) -> Int {
+    let result: Int = rt_result_alloc();
+    if (result == 0) {
+        return 0;
+    }
+    if (has_payload != 0) {
+        rt_store(result + 8, payload);
+    }
+    return result;
+}
+
+fn rt_json_skip_ws(json: Int, at: Int, end: Int) -> Int {
+    var index: Int = at;
+    while (index < end) {
+        let ch: Int = rt_byte(json + index);
+        if (ch != 32 && ch != 9 && ch != 13 && ch != 10) {
+            return index;
+        }
+        index = index + 1;
+    }
+    return index;
+}
+
+/// Check that `at` starts a `"key"` followed by `:` (after whitespace).
+fn rt_json_match_key(json: Int, at: Int, end: Int, key: String) -> Int {
+    let key_length: Int = __tess_str_len(key);
+    if (end - at < key_length + 2) {
+        return 0;
+    }
+    if (rt_byte(json + at) != 34) {
+        return 0;
+    }
+    if (rt_bytes_equal(json + at + 1, __tess_str_data(key), key_length) == 0) {
+        return 0;
+    }
+    if (rt_byte(json + at + 1 + key_length) != 34) {
+        return 0;
+    }
+    let colon: Int = rt_json_skip_ws(json, at + 2 + key_length, end);
+    if (colon >= end) {
+        return 0;
+    }
+    if (rt_byte(json + colon) == 58) {
+        return 1;
+    }
+    return 0;
+}
+
+fn rt_json_value_start(json: Int, at: Int, end: Int) -> Int {
+    var scan: Int = at;
+    while (scan < end && rt_byte(json + scan) != 58) {
+        scan = scan + 1;
+    }
+    if (scan >= end) {
+        return -1;
+    }
+    let start: Int = rt_json_skip_ws(json, scan + 1, end);
+    if (start >= end) {
+        return -1;
+    }
+    return start;
+}
+
+fn rt_hex_value(value: Int) -> Int {
+    if (value >= 48 && value <= 57) {
+        return value - 48;
+    }
+    if (value >= 97 && value <= 102) {
+        return value - 87;
+    }
+    if (value >= 65 && value <= 70) {
+        return value - 55;
+    }
+    return 0;
+}
+
+/// Extract a JSON string field into `out` (NUL-terminated, truncated to `cap`).
+fn rt_json_string_field(json: Int, length: Int, key: String, out: Int, cap: Int) -> Int {
+    if (json == 0 || length <= 0 || out == 0 || cap <= 0) {
+        return 0;
+    }
+    let end: Int = json + length;
+    var at: Int = json;
+    while (at < end) {
+        if (rt_byte(at) == 34 && rt_json_match_key(json, at - json, end - json, key) != 0) {
+            let start: Int = rt_json_value_start(json, at - json, end - json);
+            if (start < 0 || rt_byte(json + start) != 34) {
+                return 0;
+            }
+            var position: Int = start + 1;
+            var written: Int = 0;
+            while (position < end - json && rt_byte(json + position) != 34) {
+                var ch: Int = rt_byte(json + position);
+                position = position + 1;
+                if (ch == 92 && position < end - json) {
+                    let escape: Int = rt_byte(json + position);
+                    position = position + 1;
+                    if (escape == 110) {
+                        ch = 10;
+                    } else if (escape == 114) {
+                        ch = 13;
+                    } else if (escape == 116) {
+                        ch = 9;
+                    } else if (escape == 98) {
+                        ch = 8;
+                    } else if (escape == 102) {
+                        ch = 12;
+                    } else if (escape == 117) {
+                        var code: Int = 0;
+                        var digit: Int = 0;
+                        while (digit < 4 && position < end - json) {
+                            code = code * 16 + rt_hex_value(rt_byte(json + position));
+                            position = position + 1;
+                            digit = digit + 1;
+                        }
+                        if (code < 128) {
+                            ch = code;
+                        } else {
+                            ch = 63;
+                        }
+                    } else {
+                        ch = escape;
+                    }
+                }
+                if (written + 1 < cap) {
+                    rt_put_byte(out + written, ch);
+                    written = written + 1;
+                }
+            }
+            if (written < cap) {
+                rt_put_byte(out + written, 0);
+            } else {
+                rt_put_byte(out + cap - 1, 0);
+            }
+            return 1;
+        }
+        at = at + 1;
+    }
+    return 0;
+}
+
+/// Extract a JSON integer field into the 8-byte cell at `out`.
+fn rt_json_int_field(json: Int, length: Int, key: String, out: Int) -> Int {
+    if (json == 0 || length <= 0 || out == 0) {
+        return 0;
+    }
+    let end: Int = json + length;
+    var at: Int = json;
+    while (at < end) {
+        if (rt_byte(at) == 34 && rt_json_match_key(json, at - json, end - json, key) != 0) {
+            var start: Int = rt_json_value_start(json, at - json, end - json);
+            if (start < 0) {
+                return 0;
+            }
+            var position: Int = start;
+            var negative: Int = 0;
+            if (rt_byte(json + position) == 45) {
+                negative = 1;
+                position = position + 1;
+            }
+            if (position >= end - json) {
+                return 0;
+            }
+            let first: Int = rt_byte(json + position);
+            if (first < 48 || first > 57) {
+                return 0;
+            }
+            var value: Int = 0;
+            while (position < end - json) {
+                let ch: Int = rt_byte(json + position);
+                if (ch < 48 || ch > 57) {
+                    position = end - json;
+                } else {
+                    value = value * 10 + (ch - 48);
+                    position = position + 1;
+                }
+            }
+            if (negative != 0) {
+                value = 0 - value;
+            }
+            rt_store(out, value);
+            return 1;
+        }
+        at = at + 1;
+    }
+    return 0;
+}
+
+fn rt_status_panic_result(json: Int, length: Int) -> Int {
+    let capacity: Int = 1024;
+    let buffer: Int = __tess_alloc(capacity);
+    if (buffer == 0) {
+        return 0;
+    }
+    var at: Int = rt_put_text(buffer, 0, "plugin panic: ");
+    var index: Int = 0;
+    while (index < length && at < capacity - 1) {
+        rt_put_byte(buffer + at, rt_byte(json + index));
+        at = at + 1;
+        index = index + 1;
+    }
+    rt_put_byte(buffer + at, 0);
+    let result: Int = rt_result_err(1104, buffer, at);
+    __tess_free(buffer);
+    return result;
+}
+
+fn rt_status_message_result(status: Int, json: Int, length: Int) -> Int {
+    if (status == 1) {
+        return rt_status_panic_result(json, length);
+    }
+    let buffer: Int = __tess_alloc(512);
+    if (buffer == 0) {
+        return 0;
+    }
+    if (status == 2) {
+        if (rt_json_string_field(json, length, "message", buffer, 512) == 0) {
+            let fallback: String = "plugin rejected the arguments";
+            rt_copy(buffer, __tess_str_data(fallback), __tess_str_len(fallback));
+            rt_put_byte(buffer + __tess_str_len(fallback), 0);
+        }
+        let result: Int = rt_result_err_cstring(9002, buffer);
+        __tess_free(buffer);
+        return result;
+    }
+    if (status == 3) {
+        var code: Int = 3;
+        let cell: Int = __tess_alloc(8);
+        if (cell != 0) {
+            rt_store(cell, 3);
+            if (rt_json_int_field(json, length, "code", cell) != 0) {
+                code = rt_load(cell);
+            }
+            __tess_free(cell);
+        }
+        if (rt_json_string_field(json, length, "message", buffer, 512) == 0) {
+            let fallback: String = "plugin returned an error";
+            rt_copy(buffer, __tess_str_data(fallback), __tess_str_len(fallback));
+            rt_put_byte(buffer + __tess_str_len(fallback), 0);
+        }
+        let result: Int = rt_result_err_cstring(code, buffer);
+        __tess_free(buffer);
+        return result;
+    }
+    if (rt_json_string_field(json, length, "message", buffer, 512) != 0) {
+        let result: Int = rt_result_err_cstring(status, buffer);
+        __tess_free(buffer);
+        return result;
+    }
+    let fallback: String = "plugin internal error (status ";
+    var at: Int = rt_put_text(buffer, 0, fallback);
+    at = rt_put_i64(buffer, at, status);
+    rt_put_byte(buffer + at, 41);
+    rt_put_byte(buffer + at + 1, 0);
+    let result: Int = rt_result_err_cstring(status, buffer);
+    __tess_free(buffer);
+    return result;
+}
+
+/// Build a Result object from a plugin wrapper's numeric status and JSON text.
+pub fn tess_abi_result_from_status(status: Int, json: Int, length: Int) -> Int {
+    var text_length: Int = length;
+    if (text_length < 0) {
+        text_length = 0;
+    }
+    if (json == 0) {
+        text_length = 0;
+    }
+    return rt_status_message_result(status, json, text_length);
+}

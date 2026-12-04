@@ -140,7 +140,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M21F)");
+                println!("tessc {VERSION} (M0-M21G)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -945,15 +945,15 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
     }
 }
 
-/// Build the Tess runtime static archive (v0.5 M21D).
+/// Build the Tess runtime static archive (v0.5 M21D onward).
 ///
-/// M21D compiles `runtime/core/{mem,string,format,array,panic,io,path}.tess`,
-/// each as its own root module, and archives them with
-/// `runtime/platform/linux/shim.s`; M22A adds `runtime/platform/linux/start.s`
-/// (`_start`/`tess_exit`/`tess_set_args`) to the same archive so `tessc link`
-/// can produce a static executable. Only the host Linux x86_64 target is
-/// supported in this slice; the default link path still uses `runtime.c`, so
-/// this command is additive.
+/// Compiles every `runtime/core/*.tess` module (through M21G: mem, string,
+/// format, array, panic, io, path, fs, cli, process, ffi), each as its own root
+/// module, and archives them with `runtime/platform/linux/shim.s`; M22A adds
+/// `runtime/platform/linux/start.s` (`_start`/`tess_exit`/`tess_set_args`) to
+/// the same archive so `tessc link` can produce a static executable. Only the
+/// host Linux x86_64 target is supported in this slice; the default link path
+/// still uses `runtime.c`, so this command is additive.
 fn run_build_runtime(options: &Options) -> Result<u8, String> {
     build_runtime_archive(options, options.output.clone())
 }
@@ -1114,6 +1114,21 @@ fn build_runtime_archive(
                 ("__tess_rt_poll", "tess_rt_poll"),
                 ("__tess_rt_envp", "tess_rt_envp"),
                 ("__tess_rt_error_buffer", "tess_rt_error_buffer"),
+            ],
+        ),
+        (
+            "ffi.tess",
+            vec![
+                ("__tess_alloc", "tess_alloc"),
+                ("__tess_free", "tess_free"),
+                ("__tess_i64_to_str", "tess_i64_to_str"),
+                ("__tess_str_new", "tess_str_new"),
+                ("__tess_str_release", "tess_str_release"),
+                ("__tess_str_data", "tess_str_data"),
+                ("__tess_str_len", "tess_str_len"),
+                ("__tess_array_buf_new", "tess_array_buf_new"),
+                ("__tess_array_release", "tess_array_release"),
+                ("__tess_rt_ffi_state", "tess_rt_ffi_state"),
             ],
         ),
     ];
@@ -2303,7 +2318,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M21F, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M21G, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
@@ -2336,7 +2351,7 @@ fn print_help() {
            --emit-mir              Also write the target-independent MIR (`.mir`, M18)
            --emit-obj              Also write the object file (`.o`/`.obj`, M20)
            --no-link               Stop after the highest requested artifact (`--emit-*`)
-           --rebuild-runtime       Rebuild `runtime/prebuilt/<triple>/libtessrt.a` first (M21F)
+           --rebuild-runtime       Rebuild `runtime/prebuilt/<triple>/libtessrt.a` first (M21F/M21G)
            --debug                 Emit DWARF line tables and compile at -O0
            --json-errors           Report runtime panics as JSON Lines (§7.3)
            --check                 `fmt`: report files that would change, exit 1

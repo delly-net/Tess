@@ -1,6 +1,7 @@
-//! Integration tests for v0.5 M21A–M21C: unsafe memory intrinsics, the
+//! Integration tests for v0.5 M21A–M21G: unsafe memory intrinsics, the
 //! self-hosted runtime archive, the mmap-backed allocator, core string and
-//! array primitives, and scalar/floating-point formatting.
+//! array primitives, scalar/floating-point formatting, panic/io/path/fs/cli,
+//! process pipes and the FFI boundary (views, error records, Result builders).
 //!
 //! The archive/allocator tests require a Linux x86-64 host (the M21
 //! `build-runtime` slice); the `cc` link tests are skipped when no C compiler
@@ -135,6 +136,7 @@ fn build_runtime_archive_is_deterministic() {
     assert!(text.contains("fs.o/"), "archive is missing fs.o");
     assert!(text.contains("cli.o/"), "archive is missing cli.o");
     assert!(text.contains("process.o/"), "archive is missing process.o");
+    assert!(text.contains("ffi.o/"), "archive is missing ffi.o");
     assert!(text.contains("shim.o/"), "archive is missing shim.o");
     assert!(text.contains("start.o/"), "archive is missing start.o");
 }
@@ -1006,6 +1008,146 @@ int main(void) {
         run.status.code(),
         Some(0),
         "process harness failed with status {:?}: stdout={} stderr={}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn runtime_ffi_link_and_run() {
+    let Some(cc) = tessc::codegen::find_cc() else {
+        eprintln!("skipping runtime ffi probe: no C compiler (`cc`) found");
+        return;
+    };
+    let dir = temp_dir("ffi");
+    let archive = dir.join("libtessrt.a");
+    build_runtime(&archive);
+
+    let harness = dir.join("ffi.c");
+    fs::write(
+        &harness,
+        r#"#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct { const unsigned char *data; int64_t len; } View;
+typedef struct { int64_t len; void *data; } TessArray;
+typedef struct { int64_t rc; int64_t len; char *data; } TessStr;
+typedef struct { int64_t tag; void *payload; } Result;
+typedef struct { int64_t code; void *message; } Error;
+
+extern TessStr *tess_str_new(const char *, long);
+extern View tess_abi_last_error(void);
+extern View tess_abi_string_view(const TessStr *);
+extern View tess_abi_array_view(const TessArray *);
+extern void tess_abi_string_release(void *);
+extern void tess_abi_array_release(void *);
+extern TessArray *tess_array_from_view(const void *, long, long, int);
+extern void tess_ffi_set_error(int, const char *, long);
+extern void tess_ffi_set_error_from_handle(int, TessStr *);
+extern void tess_ffi_set_invalid(const char *);
+extern void *tess_abi_result_ok(long, int);
+extern void *tess_abi_result_from_status(int, const unsigned char *, long);
+
+static int check(View view, const char *expect) {
+    size_t length = strlen(expect);
+    if (view.len != (int64_t)length) {
+        fprintf(stderr, "view length %ld, expected %zu\n", (long)view.len, length);
+        return 0;
+    }
+    return memcmp(view.data, expect, length) == 0;
+}
+
+int main(void) {
+    View empty = tess_abi_last_error();
+    if (empty.len != 0 || empty.data == NULL) return 1;
+
+    TessStr *text = tess_str_new("hi", 2);
+    if (text == NULL) return 2;
+    if (!check(tess_abi_string_view(text), "hi")) return 3;
+    View null_string = tess_abi_string_view(NULL);
+    if (null_string.data != NULL || null_string.len != 0) return 4;
+
+    const char *raw = "a\"b\n\\";
+    tess_ffi_set_error(7, raw, (long)strlen(raw));
+    if (!check(tess_abi_last_error(), "{\"code\":7,\"message\":\"a\\\"b\\n\\\\\"}")) return 5;
+    tess_ffi_set_error_from_handle(42, text);
+    if (!check(tess_abi_last_error(), "{\"code\":42,\"message\":\"hi\"}")) return 6;
+    tess_ffi_set_invalid("bad arg");
+    if (!check(tess_abi_last_error(), "{\"code\":9002,\"message\":\"bad arg\"}")) return 7;
+    tess_abi_string_release(text);
+
+    int64_t source[3] = {11, 22, 33};
+    TessArray *array = tess_array_from_view(source, 3, 8, 0);
+    if (array == NULL) return 8;
+    View array_view = tess_abi_array_view(array);
+    if (array_view.len != 3 || memcmp(array_view.data, source, sizeof source) != 0) return 9;
+    tess_abi_array_release(array);
+    View null_array = tess_abi_array_view(NULL);
+    if (null_array.data != NULL || null_array.len != 0) return 10;
+
+    Result *ok = tess_abi_result_ok(99, 1);
+    if (ok == NULL || ok->tag != 0 || ok->payload != (void *)99) return 11;
+    Result *ok_empty = tess_abi_result_ok(7, 0);
+    if (ok_empty == NULL || ok_empty->tag != 0 || ok_empty->payload != 0) return 12;
+
+    const char *invalid_json = "{\"message\":\"x\\ny\"}";
+    Result *invalid = tess_abi_result_from_status(2, (const unsigned char *)invalid_json, (long)strlen(invalid_json));
+    if (invalid == NULL || invalid->tag != 1) return 13;
+    Error *invalid_error = (Error *)invalid->payload;
+    if (invalid_error == NULL || invalid_error->code != 9002) return 14;
+    if (!check(tess_abi_string_view((TessStr *)invalid_error->message), "x\ny")) return 15;
+
+    const char *error_json = "{\"code\":7,\"message\":\"boom\"}";
+    Result *failure = tess_abi_result_from_status(3, (const unsigned char *)error_json, (long)strlen(error_json));
+    Error *failure_error = (Error *)failure->payload;
+    if (failure_error == NULL || failure_error->code != 7) return 16;
+    if (!check(tess_abi_string_view((TessStr *)failure_error->message), "boom")) return 17;
+
+    const char *panic_text = "R1003: bad";
+    Result *panicked = tess_abi_result_from_status(1, (const unsigned char *)panic_text, (long)strlen(panic_text));
+    Error *panic_error = (Error *)panicked->payload;
+    if (panic_error == NULL || panic_error->code != 1104) return 18;
+    if (!check(tess_abi_string_view((TessStr *)panic_error->message), "plugin panic: R1003: bad")) return 19;
+
+    const char *nope_json = "{\"message\":\"nope\"}";
+    Result *status4 = tess_abi_result_from_status(4, (const unsigned char *)nope_json, (long)strlen(nope_json));
+    Error *status4_error = (Error *)status4->payload;
+    if (status4_error == NULL || status4_error->code != 4) return 20;
+    if (!check(tess_abi_string_view((TessStr *)status4_error->message), "nope")) return 21;
+
+    Result *status5 = tess_abi_result_from_status(5, (const unsigned char *)"", 0);
+    Error *status5_error = (Error *)status5->payload;
+    if (status5_error == NULL || status5_error->code != 5) return 22;
+    if (!check(tess_abi_string_view((TessStr *)status5_error->message), "plugin internal error (status 5)")) return 23;
+
+    return 0;
+}
+"#,
+    )
+    .expect("write harness");
+
+    let executable = dir.join("harness");
+    let link = Command::new(&cc)
+        .arg("-o")
+        .arg(&executable)
+        .arg(&harness)
+        .arg(&archive)
+        .output()
+        .expect("link harness");
+    assert!(
+        link.status.success(),
+        "linking libtessrt.a failed: {}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+
+    let run = Command::new(&executable).output().expect("run harness");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "ffi harness failed with status {:?}: stdout={} stderr={}",
         run.status.code(),
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
