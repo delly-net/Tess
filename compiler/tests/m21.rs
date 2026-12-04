@@ -1,8 +1,8 @@
-//! Integration tests for v0.5 M21A/M21B: unsafe memory intrinsics, the
-//! self-hosted runtime archive, the mmap-backed allocator, core string
-//! primitives and scalar formatting.
+//! Integration tests for v0.5 M21A–M21C: unsafe memory intrinsics, the
+//! self-hosted runtime archive, the mmap-backed allocator, core string and
+//! array primitives, and scalar/floating-point formatting.
 //!
-//! The archive/allocator tests require a Linux x86-64 host (the M21A/M21B
+//! The archive/allocator tests require a Linux x86-64 host (the M21
 //! `build-runtime` slice); the `cc` link tests are skipped when no C compiler
 //! is available, matching the existing toolchain-probe tests.
 
@@ -127,6 +127,7 @@ fn build_runtime_archive_is_deterministic() {
     assert!(text.contains("mem.o/"), "archive is missing mem.o");
     assert!(text.contains("string.o/"), "archive is missing string.o");
     assert!(text.contains("format.o/"), "archive is missing format.o");
+    assert!(text.contains("array.o/"), "archive is missing array.o");
     assert!(text.contains("shim.o/"), "archive is missing shim.o");
     assert!(text.contains("start.o/"), "archive is missing start.o");
 }
@@ -317,6 +318,184 @@ int main(void) {
         run.status.code(),
         Some(0),
         "runtime string harness failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn runtime_arrays_and_floats_link_and_run() {
+    let Some(cc) = tessc::codegen::find_cc() else {
+        eprintln!("skipping runtime array probe: no C compiler (`cc`) found");
+        return;
+    };
+    let dir = temp_dir("arrays");
+    let archive = dir.join("libtessrt.a");
+    build_runtime(&archive);
+
+    let harness = dir.join("arrays.c");
+    fs::write(
+        &harness,
+        r#"#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct { int64_t rc; int64_t len; char *data; } TessStr;
+typedef struct { int64_t len; void *data; } TessArray;
+
+extern void *tess_mir_alloc(long);
+extern TessArray *tess_mir_array_new(long, long, int32_t);
+extern void tess_mir_array_push(TessArray *, long);
+extern TessArray *tess_array_clone(TessArray *, long);
+extern void tess_array_ensure_unique(TessArray *, long, int32_t);
+extern void tess_array_release(TessArray *);
+extern void tess_array_release_temp(TessArray *);
+extern TessArray *tess_array_slice(TessArray *, long, long, long, int32_t);
+extern long tess_array_contains_int(TessArray *, long, long);
+extern long tess_array_contains_str(TessArray *, TessStr *);
+extern long tess_array_contains_ptr(TessArray *, void *);
+extern void tess_array_sort(TessArray *, long, int32_t);
+extern TessStr *tess_str_new(const char *, long);
+extern void tess_str_release(TessStr *);
+extern TessStr *tess_f64_to_str(double);
+extern TessStr *tess_f32_to_str(float);
+
+static int eq(TessStr *s, const char *lit) {
+    long n = (long)strlen(lit);
+    return s != 0 && s->len == n && memcmp(s->data, lit, (size_t)n) == 0;
+}
+
+static int check_f64(double value) {
+    char buffer[64];
+    snprintf(buffer, sizeof(buffer), "%.15g", value);
+    TessStr *s = tess_f64_to_str(value);
+    int ok = eq(s, buffer);
+    if (!ok) {
+        fprintf(stderr, "f64 %.17g -> `%.*s`, expected `%s`\n", value,
+                s ? (int)s->len : 0, s ? s->data : "", buffer);
+    }
+    tess_str_release(s);
+    return ok;
+}
+
+static int check_f32(float value) {
+    char buffer[64];
+    snprintf(buffer, sizeof(buffer), "%.7g", (double)value);
+    TessStr *s = tess_f32_to_str(value);
+    int ok = eq(s, buffer);
+    if (!ok) {
+        fprintf(stderr, "f32 %.9g -> `%.*s`, expected `%s`\n", (double)value,
+                s ? (int)s->len : 0, s ? s->data : "", buffer);
+    }
+    tess_str_release(s);
+    return ok;
+}
+
+int main(void) {
+    double values[] = {0.0, -0.0, 1.0, -1.0, 0.5, 0.1, 1.5, 3.141592653589793,
+                       123.456, 123456789012345.0, 1e15, 1e16, 1e20, 1e-5,
+                       1e-4, 0.00012345, 1e-7, 1e300, -2.5e-10, 2.5e-10,
+                       -123.456, 100000.0, 999999.0, 1234.5678, 0.0001,
+                       1e-300, 42.0, 1.7976931348623157e308, 6.25, 0.0078125};
+    for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        if (!check_f64(values[i])) return 1;
+    }
+    if (!eq(tess_f64_to_str(NAN), "nan")) return 2;
+    if (!eq(tess_f64_to_str(INFINITY), "inf")) return 3;
+    if (!eq(tess_f64_to_str(-INFINITY), "-inf")) return 4;
+
+    float floats[] = {0.1f, 1.5f, 3.1415927f, 1e-7f, 1e20f, -123.456f, 0.5f,
+                      2.0f, 0.0f, -0.0f, 1e-30f, 1.234567f};
+    for (unsigned i = 0; i < sizeof(floats) / sizeof(floats[0]); i++) {
+        if (!check_f32(floats[i])) return 5;
+    }
+    if (!eq(tess_f32_to_str(NAN), "nan")) return 6;
+
+    long *zeros = (long *)tess_mir_alloc(32);
+    if (!zeros || zeros[0] != 0 || zeros[3] != 0) return 10;
+
+    TessArray *array = tess_mir_array_new(0, 8, 0);
+    if (!array || array->len != 0) return 11;
+    tess_mir_array_push(array, 3);
+    tess_mir_array_push(array, 1);
+    tess_mir_array_push(array, 2);
+    tess_mir_array_push(array, 9);
+    int64_t *items = (int64_t *)array->data;
+    if (array->len != 4 || items[0] != 3 || items[3] != 9) return 12;
+    if (!tess_array_contains_int(array, 9, 8)) return 13;
+    if (tess_array_contains_int(array, 7, 8)) return 14;
+    tess_array_sort(array, 8, 0);
+    items = (int64_t *)array->data;
+    if (items[0] != 1 || items[1] != 2 || items[2] != 3 || items[3] != 9) return 15;
+
+    TessArray *copy = tess_array_clone(array, 8);
+    if (!copy || copy->data != array->data || copy->len != 4) return 16;
+    tess_array_ensure_unique(copy, 8, 0);
+    if (copy->data == array->data) return 17;
+    int64_t *copied = (int64_t *)copy->data;
+    if (copied[0] != 1 || copied[3] != 9) return 18;
+    copied[0] = 40;
+    items = (int64_t *)array->data;
+    if (items[0] != 1) return 19;
+
+    TessArray *slice = tess_array_slice(array, 1, 3, 8, 0);
+    if (!slice || slice->len != 2) return 20;
+    int64_t *sliced = (int64_t *)slice->data;
+    if (sliced[0] != 2 || sliced[1] != 3) return 21;
+
+    TessStr *alpha = tess_str_new("alpha", 5);
+    TessStr *beta = tess_str_new("beta", 4);
+    TessStr *missing = tess_str_new("nope", 4);
+    TessArray *strings = tess_mir_array_new(2, 8, 1);
+    if (!strings) return 22;
+    ((TessStr **)strings->data)[0] = alpha;
+    ((TessStr **)strings->data)[1] = beta;
+    if (!tess_array_contains_str(strings, alpha)) return 23;
+    if (tess_array_contains_str(strings, missing)) return 24;
+    if (!tess_array_contains_ptr(strings, beta)) return 25;
+    tess_array_sort(strings, 8, 2);
+    if (((TessStr **)strings->data)[0] != alpha) return 26;
+    TessArray *string_slice = tess_array_slice(strings, 0, 1, 8, 1);
+    if (!string_slice || string_slice->len != 1) return 27;
+
+    tess_array_release_temp(string_slice);
+    tess_array_release(slice);
+    tess_array_release(strings);
+    if (strings->data != NULL) return 28;
+    tess_array_release(copy);
+    tess_array_release(array);
+    tess_str_release(alpha);
+    tess_str_release(beta);
+    tess_str_release(missing);
+    return 0;
+}
+"#,
+    )
+    .expect("write array harness");
+
+    let executable = dir.join("arrays");
+    let link = Command::new(&cc)
+        .arg("-o")
+        .arg(&executable)
+        .arg(&harness)
+        .arg(&archive)
+        .arg("-lm")
+        .output()
+        .expect("link array harness");
+    assert!(
+        link.status.success(),
+        "linking libtessrt.a failed: {}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+
+    let run = Command::new(&executable)
+        .output()
+        .expect("run array harness");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "runtime array harness failed: {}",
         String::from_utf8_lossy(&run.stderr)
     );
 }

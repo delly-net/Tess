@@ -127,3 +127,252 @@ pub fn tess_char_to_str(value: Int) -> Int {
     __tess_free(buffer);
     return result;
 }
+
+// ---------------------------------------------------------------------------
+// Floating-point formatting (v0.5 M21C)
+//
+// `tess_f64_to_str`/`tess_f32_to_str` produce the same `%g`-style output as
+// `printf("%.15g")`/`printf("%.7g")` without calling into libc. Tess cannot
+// read the IEEE-754 bit pattern, so the conversion is done in floating-point
+// arithmetic: normalize the magnitude into [1, 10) with chunked scaling
+// (1e16/100/10), scale by 10^(digits-1), round the significand half-to-even,
+// then apply the C `%g` style rules (exponential form when the decimal
+// exponent is below -4 or at least `digits`; trailing zeros removed; exponent
+// padded to two digits).
+//
+// Declared boundary: denormals and values within a few ulps of a rounding
+// boundary may differ from glibc's correctly rounded output in the last digit.
+// ---------------------------------------------------------------------------
+
+/// Build a string from up to four ASCII bytes.
+fn rt_ascii4(a: Int, b: Int, c: Int, d: Int, length: Int) -> Int {
+    let buffer: Int = __tess_alloc(4);
+    if (buffer == 0) {
+        return 0;
+    }
+    unsafe {
+        store_u8(buffer, a);
+        store_u8(buffer + 1, b);
+        store_u8(buffer + 2, c);
+        store_u8(buffer + 3, d);
+    };
+    let result: Int = __tess_str_new(buffer, length);
+    __tess_free(buffer);
+    return result;
+}
+
+fn rt_fmt_float(value: Float64, digits: Int) -> Int {
+    let zero: Float64 = 0.0;
+    if (value != value) {
+        return rt_ascii4(110, 97, 110, 0, 3);
+    }
+    if (value > 1.7976931348623157e308) {
+        return rt_ascii4(105, 110, 102, 0, 3);
+    }
+    if (value < -1.7976931348623157e308) {
+        return rt_ascii4(45, 105, 110, 102, 4);
+    }
+    if (value == zero) {
+        if ((1.0 / value) < zero) {
+            return rt_ascii4(45, 48, 0, 0, 2);
+        }
+        return rt_ascii4(48, 0, 0, 0, 1);
+    }
+
+    var negative: Int = 0;
+    var mantissa: Float64 = value;
+    if (mantissa < zero) {
+        negative = 1;
+        mantissa = -mantissa;
+    }
+
+    // Normalize into [1, 10) and track the decimal exponent.
+    var exponent: Int = 0;
+    while (mantissa >= 1.0e16) {
+        mantissa = mantissa / 1.0e16;
+        exponent = exponent + 16;
+    }
+    while (mantissa >= 100.0) {
+        mantissa = mantissa / 100.0;
+        exponent = exponent + 2;
+    }
+    while (mantissa >= 10.0) {
+        mantissa = mantissa / 10.0;
+        exponent = exponent + 1;
+    }
+    while (mantissa < 1.0e-16) {
+        mantissa = mantissa * 1.0e16;
+        exponent = exponent - 16;
+    }
+    while (mantissa < 1.0e-2) {
+        mantissa = mantissa * 100.0;
+        exponent = exponent - 2;
+    }
+    while (mantissa < 1.0) {
+        mantissa = mantissa * 10.0;
+        exponent = exponent - 1;
+    }
+
+    // Round to `digits` significant digits, half to even.
+    var int_scale: Int = 1;
+    var scale: Float64 = 1.0;
+    var step: Int = 1;
+    while (step < digits) {
+        int_scale = int_scale * 10;
+        scale = scale * 10.0;
+        step = step + 1;
+    }
+    let scaled: Float64 = mantissa * scale;
+    var significand: Int = scaled as Int;
+    let fraction: Float64 = scaled - (significand as Float64);
+    if (fraction > 0.5) {
+        significand = significand + 1;
+    } else if (fraction == 0.5) {
+        if (significand % 2 != 0) {
+            significand = significand + 1;
+        }
+    }
+    if (significand >= int_scale * 10) {
+        // Rounding carried into a new decimal place.
+        significand = int_scale;
+        exponent = exponent + 1;
+    }
+
+    let digits_buf: Int = __tess_alloc(24);
+    if (digits_buf == 0) {
+        return 0;
+    }
+    var remaining: Int = significand;
+    var index: Int = digits - 1;
+    unsafe {
+        while (index >= 0) {
+            store_u8(digits_buf + index, 48 + (remaining % 10));
+            remaining = remaining / 10;
+            index = index - 1;
+        }
+    };
+
+    // Strip trailing zeros, keeping at least one digit.
+    var significant: Int = digits;
+    while (significant > 1) {
+        var last: Int = 0;
+        unsafe {
+            last = load_u8(digits_buf + significant - 1);
+        };
+        if (last != 48) {
+            break;
+        }
+        significant = significant - 1;
+    }
+
+    let buffer: Int = __tess_alloc(32);
+    if (buffer == 0) {
+        __tess_free(digits_buf);
+        return 0;
+    }
+    var position: Int = 0;
+    unsafe {
+        if (negative != 0) {
+            store_u8(buffer + position, 45);
+            position = position + 1;
+        }
+        if (exponent < -4 || exponent >= digits) {
+            // Exponential form: d[.ddd]e±XX
+            store_u8(buffer + position, load_u8(digits_buf));
+            position = position + 1;
+            if (significant > 1) {
+                store_u8(buffer + position, 46);
+                position = position + 1;
+                var k: Int = 1;
+                while (k < significant) {
+                    store_u8(buffer + position, load_u8(digits_buf + k));
+                    position = position + 1;
+                    k = k + 1;
+                }
+            }
+            store_u8(buffer + position, 101);
+            position = position + 1;
+            var exp_value: Int = exponent;
+            if (exp_value < 0) {
+                store_u8(buffer + position, 45);
+                exp_value = -exp_value;
+            } else {
+                store_u8(buffer + position, 43);
+            }
+            position = position + 1;
+            var exp_digits: Int = 2;
+            if (exp_value >= 100) {
+                exp_digits = 3;
+            }
+            if (exp_value >= 1000) {
+                exp_digits = 4;
+            }
+            var place: Int = 1;
+            var place_step: Int = 1;
+            while (place_step < exp_digits) {
+                place = place * 10;
+                place_step = place_step + 1;
+            }
+            while (place > 0) {
+                store_u8(buffer + position, 48 + ((exp_value / place) % 10));
+                position = position + 1;
+                place = place / 10;
+            }
+        } else if (exponent >= 0) {
+            // Fixed form with the decimal point after `exponent + 1` digits.
+            let integer_digits: Int = exponent + 1;
+            var k: Int = 0;
+            while (k < integer_digits) {
+                var digit: Int = 48;
+                if (k < significant) {
+                    digit = load_u8(digits_buf + k);
+                }
+                store_u8(buffer + position, digit);
+                position = position + 1;
+                k = k + 1;
+            }
+            if (significant > integer_digits) {
+                store_u8(buffer + position, 46);
+                position = position + 1;
+                k = integer_digits;
+                while (k < significant) {
+                    store_u8(buffer + position, load_u8(digits_buf + k));
+                    position = position + 1;
+                    k = k + 1;
+                }
+            }
+        } else {
+            // Fixed form below one: 0.00ddd
+            store_u8(buffer + position, 48);
+            position = position + 1;
+            store_u8(buffer + position, 46);
+            position = position + 1;
+            var zeros: Int = -exponent - 1;
+            while (zeros > 0) {
+                store_u8(buffer + position, 48);
+                position = position + 1;
+                zeros = zeros - 1;
+            }
+            var k: Int = 0;
+            while (k < significant) {
+                store_u8(buffer + position, load_u8(digits_buf + k));
+                position = position + 1;
+                k = k + 1;
+            }
+        }
+    };
+    let result: Int = __tess_str_new(buffer, position);
+    __tess_free(buffer);
+    __tess_free(digits_buf);
+    return result;
+}
+
+/// Format an `f64` with 15 significant digits (`%g` style).
+pub fn tess_f64_to_str(value: Float64) -> Int {
+    return rt_fmt_float(value, 15);
+}
+
+/// Format an `f32` with 7 significant digits (`%g` style).
+pub fn tess_f32_to_str(value: Float32) -> Int {
+    return rt_fmt_float(value as Float64, 7);
+}

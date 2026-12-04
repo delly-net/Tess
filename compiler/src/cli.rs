@@ -139,7 +139,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M21B)");
+                println!("tessc {VERSION} (M0-M21C)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -927,10 +927,10 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
     }
 }
 
-/// Build the Tess runtime static archive (v0.5 M21B).
+/// Build the Tess runtime static archive (v0.5 M21C).
 ///
-/// M21B compiles `runtime/core/{mem,string,format}.tess`, each as its own root
-/// module, and archives them with `runtime/platform/linux/shim.s`; M22A adds
+/// M21C compiles `runtime/core/{mem,string,format,array}.tess`, each as its own
+/// root module, and archives them with `runtime/platform/linux/shim.s`; M22A adds
 /// `runtime/platform/linux/start.s` (`_start`/`tess_exit`/`tess_set_args`) to
 /// the same archive so `tessc link` can produce a static executable. Only the
 /// host Linux x86_64 target is supported in this slice; the default link path
@@ -983,6 +983,17 @@ fn run_build_runtime(options: &Options) -> Result<u8, String> {
                 ("__tess_alloc", "tess_alloc"),
                 ("__tess_free", "tess_free"),
                 ("__tess_str_new", "tess_str_new"),
+            ],
+        ),
+        (
+            "array.tess",
+            vec![
+                ("__tess_alloc", "tess_alloc"),
+                ("__tess_free", "tess_free"),
+                ("__tess_str_retain", "tess_str_retain"),
+                ("__tess_str_release", "tess_str_release"),
+                ("__tess_str_eq", "tess_str_eq"),
+                ("__tess_str_cmp", "tess_str_cmp"),
             ],
         ),
     ];
@@ -2166,7 +2177,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M21B, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M21C, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...

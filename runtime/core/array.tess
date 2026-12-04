@@ -1,0 +1,504 @@
+// Tess runtime — core array buffers (v0.5 M21C).
+//
+// Compiled by `tessc build-runtime`. The `__tess_*` declarations at the top are
+// compiler-injected externs: their empty bodies are skipped by the checker and
+// their calls are mapped to the C ABI symbols exported by the sibling runtime
+// modules. No libc symbol is referenced.
+//
+// Layout is byte-for-byte compatible with `compiler/src/runtime.c`:
+//
+//   TessArray    { int64_t len; void *data; }                      (16 bytes)
+//   TessArrayBuf { int64_t rc; int64_t elem_size; int64_t cap;
+//                  int32_t is_string; int32_t reserved; }         (32 bytes)
+//
+// `data` points just past the buffer header. Copies share the buffer (rc++);
+// writers call `tess_array_ensure_unique` first. Growing a buffer allocates a
+// fresh one and leaves the old buffer alive, matching runtime.c: a shallow
+// copy of a composite value may still hold the previous buffer.
+//
+// The allocator hands back reused blocks without zeroing, so every fresh
+// buffer is cleared explicitly with the inline `memset` intrinsic.
+
+fn __tess_alloc(size: Int) -> Int {
+}
+
+fn __tess_free(pointer: Int) -> Unit {
+}
+
+fn __tess_str_retain(value: Int) -> Int {
+}
+
+fn __tess_str_release(value: Int) -> Unit {
+}
+
+fn __tess_str_eq(left: Int, right: Int) -> Int {
+}
+
+fn __tess_str_cmp(left: Int, right: Int) -> Int {
+}
+
+fn rt_load(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_i64(address);
+    };
+    return value;
+}
+
+fn rt_store(address: Int, value: Int) -> Unit {
+    unsafe {
+        store_i64(address, value);
+    };
+    return;
+}
+
+fn rt_zero(address: Int, bytes: Int) -> Unit {
+    if (bytes <= 0) {
+        return;
+    }
+    unsafe {
+        memset(address, 0, bytes);
+    };
+    return;
+}
+
+/// Header fields, addressed from the payload pointer `data`.
+/// rc @ data-32, elem_size @ data-24, cap @ data-16, is_string @ data-8.
+fn rt_buf_rc(data: Int) -> Int {
+    return rt_load(data - 32);
+}
+
+fn rt_buf_cap(data: Int) -> Int {
+    return rt_load(data - 16);
+}
+
+fn rt_buf_is_string(data: Int) -> Int {
+    return rt_load(data - 8);
+}
+
+fn rt_buf_set_rc(data: Int, value: Int) -> Unit {
+    rt_store(data - 32, value);
+    return;
+}
+
+/// Allocate a zeroed buffer of `length` elements. Returns 0 on invalid input
+/// or when the allocator refuses the request.
+fn rt_buf_new(length: Int, elem_size: Int, is_string: Int) -> Int {
+    if (length <= 0 || elem_size <= 0) {
+        return 0;
+    }
+    let bytes: Int = 32 + length * elem_size;
+    let header: Int = __tess_alloc(bytes);
+    if (header == 0) {
+        return 0;
+    }
+    rt_zero(header, bytes);
+    rt_store(header, 1);
+    rt_store(header + 8, elem_size);
+    rt_store(header + 16, length);
+    rt_store(header + 24, is_string);
+    return header + 32;
+}
+
+/// Drop one reference; at zero release the `[String]` payload and the block.
+fn rt_buf_release(data: Int, live_len: Int) -> Unit {
+    if (data == 0) {
+        return;
+    }
+    let remaining: Int = rt_buf_rc(data) - 1;
+    rt_buf_set_rc(data, remaining);
+    if (remaining > 0) {
+        return;
+    }
+    if (rt_buf_is_string(data) != 0) {
+        var index: Int = 0;
+        while (index < live_len) {
+            __tess_str_release(rt_load(data + index * 8));
+            index = index + 1;
+        }
+    }
+    __tess_free(data - 32);
+    return;
+}
+
+/// Allocate a buffer. Mirrors `tess_array_buf_new` in runtime.c.
+pub fn tess_array_buf_new(length: Int, elem_size: Int, is_string: Int) -> Int {
+    return rt_buf_new(length, elem_size, is_string);
+}
+
+/// Ensure `data` can hold at least `min_cap` elements and return the payload
+/// pointer to use. Capacity doubles so repeated `push` is amortised O(1).
+/// The old buffer is intentionally not released: shallow copies of composite
+/// values may still point at it (see the nested-array limitation in README).
+pub fn tess_array_buf_reserve(
+    data: Int,
+    live_len: Int,
+    min_cap: Int,
+    elem_size: Int,
+    is_string: Int,
+) -> Int {
+    if (min_cap <= 0 || elem_size <= 0) {
+        return data;
+    }
+    if (data == 0) {
+        var initial: Int = min_cap;
+        if (initial < 4) {
+            initial = 4;
+        }
+        return rt_buf_new(initial, elem_size, is_string);
+    }
+    if (rt_buf_cap(data) >= min_cap) {
+        return data;
+    }
+    var new_cap: Int = rt_buf_cap(data);
+    if (new_cap <= 0) {
+        new_cap = 1;
+    }
+    while (new_cap < min_cap) {
+        if (new_cap > 4611686018427387903) {
+            new_cap = min_cap;
+            break;
+        }
+        new_cap = new_cap * 2;
+    }
+    if (new_cap < 4) {
+        new_cap = 4;
+    }
+    let grown: Int = rt_buf_new(new_cap, elem_size, is_string);
+    if (grown == 0) {
+        return 0;
+    }
+    if (live_len > 0) {
+        unsafe {
+            memcpy(grown, data, live_len * elem_size);
+        };
+    }
+    return grown;
+}
+
+/// Release the shared buffer held by one array value. The 16-byte shell is not
+/// freed (composites keep process-lifetime shells); only the buffer and its
+/// `[String]` payload are reclaimed.
+pub fn tess_array_release(array: Int) -> Unit {
+    if (array == 0) {
+        return;
+    }
+    let data: Int = rt_load(array + 8);
+    if (data == 0) {
+        return;
+    }
+    rt_buf_release(data, rt_load(array));
+    rt_store(array + 8, 0);
+    return;
+}
+
+/// Release and free an array shell owned by a `for ... in` loop snapshot.
+pub fn tess_array_release_temp(array: Int) -> Unit {
+    if (array == 0) {
+        return;
+    }
+    tess_array_release(array);
+    __tess_free(array);
+    return;
+}
+
+/// O(1) shallow copy: both shells share the same buffer (rc++).
+pub fn tess_array_clone(source: Int, elem_size: Int) -> Int {
+    if (source == 0) {
+        return 0;
+    }
+    let copy: Int = __tess_alloc(16);
+    if (copy == 0) {
+        return 0;
+    }
+    let data: Int = rt_load(source + 8);
+    rt_store(copy, rt_load(source));
+    rt_store(copy + 8, data);
+    if (data != 0) {
+        rt_buf_set_rc(data, rt_buf_rc(data) + 1);
+    }
+    return copy;
+}
+
+/// Make `array->data` exclusively owned before a write. Shared buffers are
+/// copied; `[String]` elements are retained by the new buffer before the old
+/// reference is released.
+pub fn tess_array_ensure_unique(array: Int, elem_size: Int, is_string: Int) -> Unit {
+    if (array == 0) {
+        return;
+    }
+    let data: Int = rt_load(array + 8);
+    if (data == 0) {
+        return;
+    }
+    if (rt_buf_rc(data) <= 1) {
+        return;
+    }
+    let length: Int = rt_load(array);
+    let copy: Int = rt_buf_new(length, elem_size, is_string);
+    if (copy == 0) {
+        return;
+    }
+    if (length > 0) {
+        unsafe {
+            memcpy(copy, data, length * elem_size);
+        };
+    }
+    if (is_string != 0) {
+        var index: Int = 0;
+        while (index < length) {
+            __tess_str_retain(rt_load(copy + index * 8));
+            index = index + 1;
+        }
+    }
+    rt_buf_release(data, length);
+    rt_store(array + 8, copy);
+    return;
+}
+
+/// Allocate zeroed storage for an aggregate value (MIR `stack`/aggregate
+/// lowering). Mirrors `tess_mir_alloc` in runtime.c.
+pub fn tess_mir_alloc(bytes: Int) -> Int {
+    var size: Int = bytes;
+    if (size <= 0) {
+        size = 1;
+    }
+    let memory: Int = __tess_alloc(size);
+    if (memory == 0) {
+        return 0;
+    }
+    rt_zero(memory, size);
+    return memory;
+}
+
+/// Allocate a `{len, data}` array shell plus its shared buffer. Every MIR
+/// array element occupies `elem_size` bytes (currently 8).
+pub fn tess_mir_array_new(length: Int, elem_size: Int, is_string: Int) -> Int {
+    let array: Int = tess_mir_alloc(16);
+    if (array == 0) {
+        return 0;
+    }
+    rt_store(array, length);
+    rt_store(array + 8, rt_buf_new(length, elem_size, is_string));
+    return array;
+}
+
+/// Append one 8-byte element, growing the shared buffer as needed.
+pub fn tess_mir_array_push(array: Int, value: Int) -> Unit {
+    if (array == 0) {
+        return;
+    }
+    let length: Int = rt_load(array);
+    let data: Int = tess_array_buf_reserve(rt_load(array + 8), length, length + 1, 8, 0);
+    if (data == 0) {
+        return;
+    }
+    rt_store(array + 8, data);
+    unsafe {
+        store_i64(data + length * 8, value);
+    };
+    rt_store(array, length + 1);
+    return;
+}
+
+/// Copy `[start, end)` into a fresh array. Bounds are clamped; `[String]`
+/// payloads are retained when `retain_strings` is non-zero.
+pub fn tess_array_slice(
+    source: Int,
+    start: Int,
+    end: Int,
+    elem_size: Int,
+    retain_strings: Int,
+) -> Int {
+    let copy: Int = __tess_alloc(16);
+    if (copy == 0) {
+        return 0;
+    }
+    var length: Int = 0;
+    if (source != 0) {
+        length = rt_load(source);
+    }
+    var from: Int = start;
+    if (from < 0) {
+        from = 0;
+    }
+    var to: Int = end;
+    if (to > length) {
+        to = length;
+    }
+    if (to < from) {
+        to = from;
+    }
+    let count: Int = to - from;
+    rt_store(copy, count);
+    if (count <= 0 || source == 0 || elem_size <= 0) {
+        rt_store(copy + 8, 0);
+        return copy;
+    }
+    let data: Int = rt_load(source + 8);
+    if (data == 0) {
+        rt_store(copy + 8, 0);
+        return copy;
+    }
+    let sliced: Int = rt_buf_new(count, elem_size, retain_strings);
+    if (sliced == 0) {
+        rt_store(copy + 8, 0);
+        return copy;
+    }
+    unsafe {
+        memcpy(sliced, data + from * elem_size, count * elem_size);
+    };
+    if (retain_strings != 0) {
+        var index: Int = 0;
+        while (index < count) {
+            __tess_str_retain(rt_load(sliced + index * 8));
+            index = index + 1;
+        }
+    }
+    rt_store(copy + 8, sliced);
+    return copy;
+}
+
+/// Load one element of `elem_size` bytes, sign-extending unless `unsigned`.
+fn rt_load_element(address: Int, elem_size: Int, unsigned: Int) -> Int {
+    if (elem_size >= 8) {
+        return rt_load(address);
+    }
+    var value: Int = 0;
+    var index: Int = elem_size - 1;
+    unsafe {
+        while (index >= 0) {
+            value = (value << 8) | load_u8(address + index);
+            index = index - 1;
+        }
+    };
+    if (unsigned == 0) {
+        let shift: Int = (8 - elem_size) * 8;
+        value = (value << shift) >> shift;
+    }
+    return value;
+}
+
+/// Compare two element addresses. `kind` matches runtime.c: 0 signed integer,
+/// 1 unsigned integer, 2 string pointer.
+fn rt_compare_elements(left: Int, right: Int, elem_size: Int, kind: Int) -> Int {
+    if (kind == 2) {
+        return __tess_str_cmp(rt_load(left), rt_load(right));
+    }
+    var unsigned: Int = 0;
+    if (kind == 1) {
+        unsigned = 1;
+    }
+    let a: Int = rt_load_element(left, elem_size, unsigned);
+    let b: Int = rt_load_element(right, elem_size, unsigned);
+    if (a == b) {
+        return 0;
+    }
+    if (a < b) {
+        return -1;
+    }
+    return 1;
+}
+
+pub fn tess_array_contains_int(array: Int, value: Int, elem_size: Int) -> Int {
+    if (array == 0 || elem_size <= 0) {
+        return 0;
+    }
+    let data: Int = rt_load(array + 8);
+    if (data == 0) {
+        return 0;
+    }
+    let length: Int = rt_load(array);
+    var index: Int = 0;
+    while (index < length) {
+        if (rt_load_element(data + index * elem_size, elem_size, 0) == value) {
+            return 1;
+        }
+        index = index + 1;
+    }
+    return 0;
+}
+
+pub fn tess_array_contains_str(array: Int, value: Int) -> Int {
+    if (array == 0) {
+        return 0;
+    }
+    let data: Int = rt_load(array + 8);
+    if (data == 0) {
+        return 0;
+    }
+    let length: Int = rt_load(array);
+    var index: Int = 0;
+    while (index < length) {
+        if (__tess_str_eq(rt_load(data + index * 8), value) != 0) {
+            return 1;
+        }
+        index = index + 1;
+    }
+    return 0;
+}
+
+pub fn tess_array_contains_ptr(array: Int, value: Int) -> Int {
+    if (array == 0) {
+        return 0;
+    }
+    let data: Int = rt_load(array + 8);
+    if (data == 0) {
+        return 0;
+    }
+    let length: Int = rt_load(array);
+    var index: Int = 0;
+    while (index < length) {
+        if (rt_load(data + index * 8) == value) {
+            return 1;
+        }
+        index = index + 1;
+    }
+    return 0;
+}
+
+/// Stable insertion sort over elements of at most 8 bytes. Mirrors
+/// `tess_array_sort` in runtime.c (`kind`: 0 signed, 1 unsigned, 2 string).
+pub fn tess_array_sort(array: Int, elem_size: Int, kind: Int) -> Unit {
+    if (array == 0 || elem_size <= 0 || elem_size > 8) {
+        return;
+    }
+    let data: Int = rt_load(array + 8);
+    let length: Int = rt_load(array);
+    if (data == 0 || length < 2) {
+        return;
+    }
+    let temp: Int = __tess_alloc(8);
+    if (temp == 0) {
+        return;
+    }
+    rt_zero(temp, 8);
+    var i: Int = 1;
+    while (i < length) {
+        unsafe {
+            memcpy(temp, data + i * elem_size, elem_size);
+        };
+        var j: Int = i - 1;
+        var moving: Int = 1;
+        while (moving != 0) {
+            if (j < 0) {
+                moving = 0;
+            } else {
+                if (rt_compare_elements(data + j * elem_size, temp, elem_size, kind) > 0) {
+                    unsafe {
+                        memcpy(data + (j + 1) * elem_size, data + j * elem_size, elem_size);
+                    };
+                    j = j - 1;
+                } else {
+                    moving = 0;
+                }
+            }
+        }
+        unsafe {
+            memcpy(data + (j + 1) * elem_size, temp, elem_size);
+        };
+        i = i + 1;
+    }
+    __tess_free(temp);
+    return;
+}
