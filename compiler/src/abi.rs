@@ -19,6 +19,7 @@ use std::fmt::Write as _;
 use crate::ast::*;
 use crate::diagnostic::Diagnostic;
 use crate::json;
+use crate::obj::elf::DynamicImage;
 use crate::span::{Pos, Span};
 use crate::ty::{FloatTy, IntTy, Ty};
 
@@ -2609,6 +2610,165 @@ pub fn verify_manifest_json(source: &str) -> VerifyOutcome {
         ok: true,
         message: format!("ok: schema={SCHEMA} abiVersion={abi_version} hash={recorded_hash}"),
     }
+}
+
+/// Result of cross-checking a parsed manifest against a dynamic ELF image
+/// (v0.5 M22I).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryVerifyOutcome {
+    pub ok: bool,
+    pub message: String,
+}
+
+const STT_FUNC: u8 = 2;
+const ABI_MANIFEST_MARKERS: [&[u8]; 2] =
+    [b"\"schema\": \"tess-abi/1\"", b"\"schema\":\"tess-abi/1\""];
+
+/// Statically cross-check a `.tessabi.json` contract against an ELF shared
+/// object read by [`crate::obj::elf::read_dynamic`]. The image is never
+/// executed and no C compiler is involved.
+pub fn verify_contract_in_image(contract: &Contract, image: &DynamicImage) -> LibraryVerifyOutcome {
+    let required = ["tess_abi_version", "tess_abi_info"];
+    if required
+        .iter()
+        .any(|name| image.export(name).map(|export| export.kind) != Some(STT_FUNC))
+    {
+        return LibraryVerifyOutcome {
+            ok: false,
+            message: "library does not export tess_abi_version/tess_abi_info".to_string(),
+        };
+    }
+
+    let Some(embedded_text) = find_embedded_manifest(image) else {
+        return LibraryVerifyOutcome {
+            ok: false,
+            message: "library does not embed an ABI manifest".to_string(),
+        };
+    };
+    let embedded = match parse_contract_json(&embedded_text) {
+        Ok(embedded) => embedded,
+        Err(message) => {
+            return LibraryVerifyOutcome {
+                ok: false,
+                message: format!("library ABI manifest is invalid: {message}"),
+            }
+        }
+    };
+
+    if embedded.abi_version != contract.abi_version {
+        return LibraryVerifyOutcome {
+            ok: false,
+            message: format!(
+                "ABI version mismatch: manifest {}, library {}",
+                contract.abi_version, embedded.abi_version
+            ),
+        };
+    }
+    if embedded.hash != contract.hash {
+        return LibraryVerifyOutcome {
+            ok: false,
+            message: "library ABI info does not match the manifest".to_string(),
+        };
+    }
+    for export in &contract.exports {
+        if image.export(&export.symbol).is_none() {
+            return LibraryVerifyOutcome {
+                ok: false,
+                message: format!("library does not export `{}`", export.symbol),
+            };
+        }
+    }
+
+    let expected: std::collections::BTreeSet<&str> = contract
+        .exports
+        .iter()
+        .map(|export| export.symbol.as_str())
+        .collect();
+    let found: std::collections::BTreeSet<&str> = embedded
+        .exports
+        .iter()
+        .map(|export| export.symbol.as_str())
+        .collect();
+    if expected != found {
+        return LibraryVerifyOutcome {
+            ok: false,
+            message: "library ABI manifest exports do not match the manifest".to_string(),
+        };
+    }
+
+    LibraryVerifyOutcome {
+        ok: true,
+        message: format!(
+            "ok: library abiVersion={} hash={} exports={}",
+            contract.abi_version,
+            contract.hash,
+            contract.exports.len()
+        ),
+    }
+}
+
+/// Locate the ABI manifest JSON embedded in a shared object. `.rodata` and
+/// `.data` are searched first; a marker plus brace matching avoids depending on
+/// the exact indentation written by [`Json::render`].
+fn find_embedded_manifest(image: &DynamicImage) -> Option<String> {
+    let mut ordered: Vec<&crate::obj::elf::DynamicSection> = Vec::new();
+    for name in [".rodata", ".data"] {
+        if let Some(section) = image.section(name) {
+            ordered.push(section);
+        }
+    }
+    for section in &image.sections {
+        if section.name != ".rodata" && section.name != ".data" {
+            ordered.push(section);
+        }
+    }
+    ordered
+        .into_iter()
+        .find_map(|section| extract_manifest_object(&section.data))
+}
+
+fn extract_manifest_object(data: &[u8]) -> Option<String> {
+    let position = ABI_MANIFEST_MARKERS
+        .iter()
+        .find_map(|marker| find_subslice(data, marker))?;
+    let start = data[..position].iter().rposition(|byte| *byte == b'{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, byte) in data[start..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if *byte == b'\\' {
+                escaped = true;
+            } else if *byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    let end = start + offset + 1;
+                    return String::from_utf8(data[start..end].to_vec()).ok();
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 #[derive(Debug, Default)]

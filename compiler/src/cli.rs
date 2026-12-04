@@ -141,7 +141,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M22H)");
+                println!("tessc {VERSION} (M0-M22I)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -2335,9 +2335,8 @@ fn run_abi(paths: &[String], options: &Options) -> Result<u8, String> {
     }
 }
 
-/// Cross-check a manifest against a real shared library by compiling a tiny
-/// C probe (zero Rust dependencies) that calls `tess_abi_version` and
-/// `tess_abi_info`.
+/// Statically cross-check a manifest against an ELF shared object (v0.5 M22I).
+/// The image is read, never executed, and no C compiler is required.
 fn verify_with_library(manifest_text: &str, library: &Path) -> Result<u8, String> {
     let contract = match abi::parse_contract_json(manifest_text) {
         Ok(contract) => contract,
@@ -2346,133 +2345,32 @@ fn verify_with_library(manifest_text: &str, library: &Path) -> Result<u8, String
             return Ok(1);
         }
     };
-    let Some(clang) = codegen::find_cc() else {
-        eprintln!(
-            "abi verify: C compiler not found; cannot inspect `{}`",
-            library.display()
-        );
-        return Ok(2);
+    let bytes = match fs::read(library) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("abi verify: cannot read `{}`: {err}", library.display());
+            return Ok(2);
+        }
     };
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("tess-abi-verify-{}-{stamp}", std::process::id()));
-    fs::create_dir_all(&dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
-    let source_path = dir.join("probe.c");
-    let exe_path = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
-    fs::write(&source_path, ABI_PROBE_C).map_err(|err| format!("cannot write probe: {err}"))?;
-    let mut command = Command::new(&clang);
-    command.arg("-o").arg(&exe_path).arg(&source_path);
-    if !cfg!(windows) && !cfg!(target_os = "macos") {
-        command.arg("-ldl");
-    }
-    let compile = command
-        .output()
-        .map_err(|err| format!("cannot run C compiler: {err}"))?;
-    if !compile.status.success() {
-        let _ = fs::remove_dir_all(&dir);
-        eprintln!(
-            "abi verify: cannot build probe: {}",
-            String::from_utf8_lossy(&compile.stderr)
-        );
-        return Ok(2);
-    }
-    let run = Command::new(&exe_path)
-        .arg(library)
-        .output()
-        .map_err(|err| format!("cannot run probe: {err}"))?;
-    let _ = fs::remove_dir_all(&dir);
-    if !run.status.success() {
-        let text = String::from_utf8_lossy(&run.stdout);
-        let message = match text.trim() {
-            "LOAD_ERROR" => "library could not be loaded",
-            "SYMBOL_ERROR" => "library does not export tess_abi_version/tess_abi_info",
-            _ => "probe failed",
-        };
-        eprintln!("abi verify: {message}");
-        return Ok(1);
-    }
-    let output = String::from_utf8_lossy(&run.stdout);
-    let mut lines = output.lines();
-    let version_line = lines.next().unwrap_or("");
-    let info_line = lines.next().unwrap_or("");
-    let Ok(version) = version_line
-        .strip_prefix("VERSION ")
-        .unwrap_or("")
-        .trim()
-        .parse::<i64>()
-    else {
-        eprintln!("abi verify: malformed probe output");
-        return Ok(2);
+    let image = match crate::obj::elf::read_dynamic(&bytes) {
+        Ok(image) => image,
+        Err(message) => {
+            eprintln!(
+                "abi verify: cannot inspect `{}`: {message}",
+                library.display()
+            );
+            return Ok(2);
+        }
     };
-    let Some(length) = info_line
-        .strip_prefix("INFO ")
-        .and_then(|value| value.trim().parse::<usize>().ok())
-    else {
-        eprintln!("abi verify: malformed probe output");
-        return Ok(2);
-    };
-    let info: String = lines.collect::<Vec<_>>().join("\n");
-    let bytes = info.as_bytes();
-    let info = if bytes.len() >= length {
-        String::from_utf8_lossy(&bytes[..length]).to_string()
+    let outcome = abi::verify_contract_in_image(&contract, &image);
+    if outcome.ok {
+        println!("{}", outcome.message);
+        Ok(0)
     } else {
-        info
-    };
-    if version != contract.abi_version {
-        eprintln!(
-            "abi verify: ABI version mismatch: manifest {}, library {}",
-            contract.abi_version, version
-        );
-        return Ok(1);
+        eprintln!("abi verify: {}", outcome.message);
+        Ok(1)
     }
-    if !info.contains(&contract.hash) || !info.contains("tess-abi/1") || !info.contains("tess-rt/1")
-    {
-        eprintln!("abi verify: library ABI info does not match the manifest");
-        return Ok(1);
-    }
-    println!("ok: library abiVersion={version} hash={}", contract.hash);
-    Ok(0)
 }
-
-const ABI_PROBE_C: &str = r#"#include <stdint.h>
-#include <stdio.h>
-#include <stddef.h>
-typedef struct { const unsigned char *data; int64_t len; } View;
-#ifdef _WIN32
-#include <windows.h>
-#include <io.h>
-#include <fcntl.h>
-int main(int argc, char **argv) {
-    _setmode(_fileno(stdout), _O_BINARY);
-    if (argc < 2) { return 2; }
-    HMODULE h = LoadLibraryA(argv[1]);
-    if (!h) { printf("LOAD_ERROR\n"); return 1; }
-    uint32_t (*version)(void) = (uint32_t (*)(void))GetProcAddress(h, "tess_abi_version");
-    View (*info)(void) = (View (*)(void))GetProcAddress(h, "tess_abi_info");
-    if (!version || !info) { printf("SYMBOL_ERROR\n"); return 1; }
-    View view = info();
-    printf("VERSION %u\nINFO %lld\n", (unsigned)version(), (long long)view.len);
-    fwrite(view.data, 1, (size_t)view.len, stdout);
-    return 0;
-}
-#else
-#include <dlfcn.h>
-int main(int argc, char **argv) {
-    if (argc < 2) { return 2; }
-    void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    if (!h) { printf("LOAD_ERROR\n"); return 1; }
-    uint32_t (*version)(void) = (uint32_t (*)(void))dlsym(h, "tess_abi_version");
-    View (*info)(void) = (View (*)(void))dlsym(h, "tess_abi_info");
-    if (!version || !info) { printf("SYMBOL_ERROR\n"); return 1; }
-    View view = info();
-    printf("VERSION %u\nINFO %lld\n", (unsigned)version(), (long long)view.len);
-    fwrite(view.data, 1, (size_t)view.len, stdout);
-    return 0;
-}
-#endif
-"#;
 
 fn single_source(paths: &[String]) -> Result<PathBuf, String> {
     if paths.len() != 1 {
@@ -2561,7 +2459,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M22H, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22I, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
@@ -2603,7 +2501,7 @@ fn print_help() {
            --lib                    Build/check a cdylib from `tess.toml`
            --manifest <path>        Manifest path for `--lib` or host plugins (default `tess.toml`)
            --plugin-mode=MODE       `build`/`run`: dynamic|static (overrides `[build] plugin-mode`)
-           --library <path>         `abi verify`: cross-check a loaded library (M12)
+           --library <path>         `abi verify`: statically read ELF shared-object exports (M22I)
            --target <triple>        `build-runtime`/`link`: target triple (M22A: x86_64-unknown-linux-gnu)
            --entry <symbol>         `link`: entry symbol (default `_start`, M22A)
            --shared                 `link`: emit an ET_DYN shared object (`.so`, M22F)

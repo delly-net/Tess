@@ -19,7 +19,9 @@ const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
+const SHT_DYNAMIC: u32 = 6;
 const SHT_NOBITS: u32 = 8;
+const SHT_DYNSYM: u32 = 11;
 
 const SHF_WRITE: u64 = 0x1;
 const SHF_ALLOC: u64 = 0x2;
@@ -27,8 +29,12 @@ const SHF_EXECINSTR: u64 = 0x4;
 
 const STB_LOCAL: u8 = 0;
 const STB_GLOBAL: u8 = 1;
+const STB_WEAK: u8 = 2;
 const STT_NOTYPE: u8 = 0;
 const STT_FUNC: u8 = 2;
+
+const SHN_UNDEF: u16 = 0;
+const DT_NEEDED: i64 = 1;
 
 const R_X86_64_64: u32 = 1;
 const R_X86_64_PC32: u32 = 2;
@@ -38,6 +44,7 @@ const R_X86_64_32S: u32 = 11;
 
 const EM_X86_64: u16 = 62;
 const ET_REL: u16 = 1;
+const ET_DYN: u16 = 3;
 
 #[derive(Debug, Default)]
 struct OutSection {
@@ -513,6 +520,220 @@ pub fn read(bytes: &[u8]) -> Result<ObjectFile, String> {
     }
     object.symbols = symbol_list;
     Ok(object)
+}
+
+/// A symbol exported by a dynamic ELF image (`.dynsym`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicExport {
+    pub name: String,
+    pub value: u64,
+    pub size: u64,
+    pub binding: u8,
+    pub kind: u8,
+}
+
+/// One section of a dynamic ELF image, with its file contents.
+#[derive(Debug, Clone)]
+pub struct DynamicSection {
+    pub name: String,
+    pub sh_type: u32,
+    pub addr: u64,
+    pub data: Vec<u8>,
+}
+
+/// Read-only view of an ELF64 `ET_DYN` shared object (v0.5 M22I).
+#[derive(Debug, Clone)]
+pub struct DynamicImage {
+    /// `DT_NEEDED` library names, deduplicated and sorted.
+    pub needed: Vec<String>,
+    /// Sections in section-table order.
+    pub sections: Vec<DynamicSection>,
+    /// Defined global/weak symbols from `.dynsym`, sorted by name.
+    pub exports: Vec<DynamicExport>,
+}
+
+impl DynamicImage {
+    /// Look up a section by name.
+    pub fn section(&self, name: &str) -> Option<&DynamicSection> {
+        self.sections.iter().find(|section| section.name == name)
+    }
+
+    /// Look up an exported symbol by name.
+    pub fn export(&self, name: &str) -> Option<&DynamicExport> {
+        self.exports.iter().find(|export| export.name == name)
+    }
+}
+
+/// Read an ELF64 `ET_DYN` shared object's sections, dynamic exports and
+/// `DT_NEEDED` entries without executing it or calling a C compiler.
+///
+/// Only Linux x86-64 images with a section header table are accepted; the
+/// `M22I` `abi verify` path relies on `.dynsym`/`.dynstr` and the embedded ABI
+/// manifest in `.rodata`. Errors are user-facing (stable `abi verify:` prefix).
+pub fn read_dynamic(bytes: &[u8]) -> Result<DynamicImage, String> {
+    if bytes.len() < 4 {
+        return Err("truncated ELF header".to_string());
+    }
+    if &bytes[0..4] != b"\x7fELF" {
+        return Err("not an ELF file".to_string());
+    }
+    if bytes.len() < 64 {
+        return Err("truncated ELF header".to_string());
+    }
+    if bytes[4] != 2 || bytes[5] != 1 {
+        return Err("unsupported ELF class or endianness".to_string());
+    }
+    let machine = read_u16(bytes, 18)?;
+    if machine != EM_X86_64 {
+        return Err(format!("unsupported ELF machine 0x{machine:04x}"));
+    }
+    let e_type = read_u16(bytes, 16)?;
+    if e_type != ET_DYN {
+        return Err(format!(
+            "expected an ELF shared object (ET_DYN), found ELF type {e_type}"
+        ));
+    }
+    let section_offset = read_u64(bytes, 40)? as usize;
+    let section_size = read_u16(bytes, 58)? as usize;
+    let section_count = read_u16(bytes, 60)? as usize;
+    let shstr_index = read_u16(bytes, 62)? as usize;
+    if section_offset == 0 || section_count == 0 {
+        return Err("ELF shared object has no section header table".to_string());
+    }
+    if section_size < 64 {
+        return Err("invalid ELF section header size".to_string());
+    }
+    let table_end = section_offset
+        .checked_add(
+            section_count
+                .checked_mul(section_size)
+                .ok_or_else(|| "ELF section table overflow".to_string())?,
+        )
+        .ok_or_else(|| "ELF section table overflow".to_string())?;
+    if table_end > bytes.len() {
+        return Err("truncated ELF section header table".to_string());
+    }
+
+    let mut raw = Vec::with_capacity(section_count);
+    for index in 0..section_count {
+        let base = section_offset + index * section_size;
+        raw.push(RawSection {
+            name_offset: read_u32(bytes, base)?,
+            sh_type: read_u32(bytes, base + 4)?,
+            flags: read_u64(bytes, base + 8)?,
+            offset: read_u64(bytes, base + 24)? as usize,
+            size: read_u64(bytes, base + 32)? as usize,
+            link: read_u32(bytes, base + 40)? as usize,
+            info: read_u32(bytes, base + 44)? as usize,
+            align: read_u64(bytes, base + 48)?,
+        });
+    }
+    let shstr_header = raw
+        .get(shstr_index)
+        .ok_or_else(|| "missing section name table".to_string())?;
+    let shstr = bytes
+        .get(shstr_header.offset..shstr_header.offset + shstr_header.size)
+        .ok_or_else(|| "truncated section name table".to_string())?;
+
+    let mut sections = Vec::with_capacity(section_count.saturating_sub(1));
+    for (index, section) in raw.iter().enumerate() {
+        if index == 0 {
+            continue;
+        }
+        let name = if (section.name_offset as usize) < shstr.len() {
+            cstr_at(shstr, section.name_offset as usize)
+        } else {
+            String::new()
+        };
+        let data = if section.sh_type == SHT_NOBITS {
+            Vec::new()
+        } else {
+            bytes
+                .get(section.offset..section.offset + section.size)
+                .ok_or_else(|| format!("truncated section `{name}`"))?
+                .to_vec()
+        };
+        sections.push(DynamicSection {
+            name,
+            sh_type: section.sh_type,
+            addr: 0,
+            data,
+        });
+    }
+    // Preserve `sh_addr` for consumers that resolve virtual addresses.
+    for (index, _section) in raw.iter().enumerate().skip(1) {
+        sections[index - 1].addr = read_u64(bytes, section_offset + index * section_size + 16)?;
+    }
+
+    let dynsym_index = raw
+        .iter()
+        .position(|section| section.sh_type == SHT_DYNSYM)
+        .ok_or_else(|| "ELF shared object has no .dynsym table".to_string())?;
+    let dynsym = &raw[dynsym_index];
+    let dynstr = raw
+        .get(dynsym.link)
+        .and_then(|section| bytes.get(section.offset..section.offset + section.size))
+        .ok_or_else(|| "missing dynamic symbol string table".to_string())?;
+
+    let mut exports = Vec::new();
+    let entry_count = dynsym.size / 24;
+    for index in 0..entry_count {
+        let base = dynsym.offset + index * 24;
+        if base + 24 > bytes.len() {
+            return Err("truncated dynamic symbol table".to_string());
+        }
+        let name_offset = read_u32(bytes, base)? as usize;
+        let info = bytes[base + 4];
+        let shndx = read_u16(bytes, base + 6)?;
+        let binding = info >> 4;
+        let kind = info & 0xf;
+        if index == 0 || shndx == SHN_UNDEF || name_offset >= dynstr.len() {
+            continue;
+        }
+        if !matches!(binding, STB_GLOBAL | STB_WEAK) {
+            continue;
+        }
+        let name = cstr_at(dynstr, name_offset);
+        if name.is_empty() {
+            continue;
+        }
+        exports.push(DynamicExport {
+            name,
+            value: read_u64(bytes, base + 8)?,
+            size: read_u64(bytes, base + 16)?,
+            binding,
+            kind,
+        });
+    }
+    exports.sort_by(|left, right| left.name.cmp(&right.name));
+
+    let mut needed = Vec::new();
+    if let Some(dynamic) = raw.iter().find(|section| section.sh_type == SHT_DYNAMIC) {
+        let dynamic_data = bytes
+            .get(dynamic.offset..dynamic.offset + dynamic.size)
+            .ok_or_else(|| "truncated dynamic section".to_string())?;
+        for entry in dynamic_data.chunks_exact(16) {
+            let tag = i64::from_le_bytes(entry[0..8].try_into().unwrap());
+            if tag != DT_NEEDED {
+                continue;
+            }
+            let offset = u64::from_le_bytes(entry[8..16].try_into().unwrap()) as usize;
+            if offset < dynstr.len() {
+                let name = cstr_at(dynstr, offset);
+                if !name.is_empty() {
+                    needed.push(name);
+                }
+            }
+        }
+    }
+    needed.sort();
+    needed.dedup();
+
+    Ok(DynamicImage {
+        needed,
+        sections,
+        exports,
+    })
 }
 
 #[derive(Debug)]

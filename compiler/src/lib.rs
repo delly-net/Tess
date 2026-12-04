@@ -40,8 +40,9 @@
 //! features the MIR lowering does not model (generics, dynamic trait dispatch,
 //! closures), Windows targets and remaining migration items fail with explicit
 //! `E4008`/`E4020` errors. `?` propagation, `Result<Unit, Error>` main,
-//! cdylib/plugin builds, the `tess test` runner and DWARF debugging are
-//! supported on Linux x86-64 (M22C–M22H).
+//! cdylib/plugin builds, the `tess test` runner, DWARF debugging and static
+//! ELF ABI verification (`abi verify --library`, no C compiler) are supported
+//! on Linux x86-64 (M22C–M22I).
 
 pub mod abi;
 pub mod asm;
