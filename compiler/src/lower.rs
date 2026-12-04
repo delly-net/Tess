@@ -369,6 +369,13 @@ fn lower_function(
         return;
     }
 
+    // The body may simply fall off the end. `Unit` functions get an implicit
+    // `return;`; value-returning functions without a `return` keep the
+    // `unreachable` terminator (the checker reports the missing return).
+    if !lowerer.is_terminated() && lowerer.function.ret == MirTy::Unit {
+        lowerer.terminate(Terminator::Return(None));
+    }
+
     module.functions.push(lowerer.function);
 }
 
@@ -1610,6 +1617,18 @@ impl<'a> Lowerer<'a> {
         callee: &Expr,
         args: &[Expr],
     ) -> Result<VReg, Diagnostic> {
+        // `format` and `assert` need AST-level handling (template splitting and
+        // control flow), so they are intercepted before the arguments are
+        // lowered.
+        if let ExprKind::Path(path) = &callee.kind {
+            if path.segments.len() == 1 {
+                match path.segments[0].name.as_str() {
+                    "format" => return self.lower_format(expr, args),
+                    "assert" => return self.lower_assert(expr, args),
+                    _ => {}
+                }
+            }
+        }
         let ret = self
             .expr_ty(expr, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
@@ -1635,6 +1654,31 @@ impl<'a> Lowerer<'a> {
                             });
                             return Ok(dst);
                         }
+                    }
+                }
+                if path.segments.len() == 1 {
+                    let name = path.segments[0].name.as_str();
+                    let tag = match name {
+                        "some" | "ok" => Some(0u32),
+                        "err" => Some(1u32),
+                        _ => None,
+                    };
+                    if let Some(tag) = tag {
+                        if lowered_args.len() != 1 {
+                            return Err(Diagnostic::error(
+                                "E4002",
+                                format!("`{name}` expects 1 argument"),
+                                expr.span,
+                            ));
+                        }
+                        let dst = self.temp();
+                        self.emit(MirInstr::EnumNew {
+                            dst,
+                            ty: ret.clone(),
+                            tag,
+                            payload: lowered_args,
+                        });
+                        return Ok(dst);
                     }
                 }
                 let symbol = call_symbol(path, self.decls);
@@ -1707,6 +1751,14 @@ impl<'a> Lowerer<'a> {
         let ret = self
             .expr_ty(expr, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown method result type", expr.span))?;
+        // Built-in methods on `String`, arrays, primitive scalars and
+        // `Option`/`Result` map onto runtime primitives / MIR instructions
+        // instead of user-defined `tess_m_*` symbols.
+        if let Some(value) =
+            self.lower_builtin_method(receiver_reg, &receiver_ty, method, args, &ret, expr.span)?
+        {
+            return Ok(value);
+        }
         let mut lowered_args = vec![receiver_reg];
         for arg in args {
             lowered_args.push(self.lower_expr(arg, None)?);
@@ -1736,6 +1788,536 @@ impl<'a> Lowerer<'a> {
             });
             dst
         }))
+    }
+
+    // -- built-in calls and methods ---------------------------------------
+
+    fn call_value(&mut self, symbol: &str, args: Vec<VReg>, ret: MirTy) -> VReg {
+        let dst = self.temp();
+        self.emit(MirInstr::Call {
+            dst: Some(dst),
+            symbol: symbol.to_string(),
+            args,
+            ret,
+        });
+        dst
+    }
+
+    fn call_void(&mut self, symbol: &str, args: Vec<VReg>) -> VReg {
+        self.emit(MirInstr::Call {
+            dst: None,
+            symbol: symbol.to_string(),
+            args,
+            ret: MirTy::Unit,
+        });
+        let dst = self.temp();
+        self.emit(MirInstr::Const {
+            dst,
+            ty: MirTy::Unit,
+            value: Const::Unit,
+        });
+        dst
+    }
+
+    fn string_const(&mut self, text: &str) -> VReg {
+        let dst = self.temp();
+        self.emit(MirInstr::Const {
+            dst,
+            ty: MirTy::String,
+            value: Const::Str(text.to_string()),
+        });
+        dst
+    }
+
+    fn lower_format(&mut self, expr: &Expr, args: &[Expr]) -> Result<VReg, Diagnostic> {
+        let Some(first) = args.first() else {
+            return Err(Diagnostic::error(
+                "E4002",
+                "`format` expects a format string",
+                expr.span,
+            ));
+        };
+        let ExprKind::Str(template) = &first.kind else {
+            return Err(Diagnostic::error(
+                "E4008",
+                "`format` requires a string literal template",
+                first.span,
+            ));
+        };
+        let parts = parse_format_template(template);
+        let holes = parts
+            .iter()
+            .filter(|part| matches!(part, FormatPart::Hole))
+            .count();
+        if holes != args.len().saturating_sub(1) {
+            return Err(Diagnostic::error(
+                "E4002",
+                format!(
+                    "format template has {holes} placeholder(s), but {} value(s) were provided",
+                    args.len() - 1
+                ),
+                expr.span,
+            ));
+        }
+        let mut result: Option<VReg> = None;
+        let mut hole = 1usize;
+        for part in parts {
+            let piece = match part {
+                FormatPart::Text(text) => self.string_const(&text),
+                FormatPart::Hole => {
+                    let value = self.lower_format_argument(&args[hole])?;
+                    hole += 1;
+                    value
+                }
+            };
+            result = match result {
+                None => Some(piece),
+                Some(previous) => {
+                    Some(self.call_value("tess_str_concat", vec![previous, piece], MirTy::String))
+                }
+            };
+        }
+        Ok(result.unwrap_or_else(|| self.string_const("")))
+    }
+
+    fn lower_format_argument(&mut self, argument: &Expr) -> Result<VReg, Diagnostic> {
+        let ty = self
+            .expr_ty(argument, None)
+            .ok_or_else(|| Diagnostic::error("E4001", "cannot format this value", argument.span))?;
+        let value = self.lower_expr(argument, Some(&ty))?;
+        match ty {
+            MirTy::String => Ok(value),
+            ty if ty.is_integer() => {
+                let widened = if ty == MirTy::I64 {
+                    value
+                } else {
+                    let dst = self.temp();
+                    self.emit(MirInstr::Cast {
+                        dst,
+                        kind: if ty.is_signed() {
+                            CastKind::SExt
+                        } else {
+                            CastKind::ZExt
+                        },
+                        from: ty,
+                        to: MirTy::I64,
+                        value,
+                    });
+                    dst
+                };
+                Ok(self.call_value("tess_i64_to_str", vec![widened], MirTy::String))
+            }
+            MirTy::Bool => Ok(self.call_value("tess_bool_to_str", vec![value], MirTy::String)),
+            MirTy::F32 => Ok(self.call_value("tess_f32_to_str", vec![value], MirTy::String)),
+            MirTy::F64 => Ok(self.call_value("tess_f64_to_str", vec![value], MirTy::String)),
+            MirTy::Char => Ok(self.call_value("tess_char_to_str", vec![value], MirTy::String)),
+            other => Err(Diagnostic::error(
+                "E4001",
+                format!("cannot format a value of type `{other}`"),
+                argument.span,
+            )),
+        }
+    }
+
+    fn lower_assert(&mut self, expr: &Expr, args: &[Expr]) -> Result<VReg, Diagnostic> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(Diagnostic::error(
+                "E4002",
+                "`assert` expects 1 or 2 arguments",
+                expr.span,
+            ));
+        }
+        if self.expr_ty(&args[0], None) != Some(MirTy::Bool) {
+            return Err(Diagnostic::error(
+                "E4001",
+                "`assert` expects a Bool",
+                args[0].span,
+            ));
+        }
+        let condition = self.lower_expr(&args[0], Some(&MirTy::Bool))?;
+        let ok_block = self.new_block();
+        let fail_block = self.new_block();
+        self.terminate(Terminator::CondBr {
+            cond: condition,
+            then_block: ok_block,
+            else_block: fail_block,
+        });
+        self.switch_to(fail_block);
+        let message = match args.get(1) {
+            Some(message) => self.lower_expr(message, Some(&MirTy::String))?,
+            None => self.string_const("assertion failed"),
+        };
+        self.emit(MirInstr::Call {
+            dst: None,
+            symbol: "tess_panic".to_string(),
+            args: vec![message],
+            ret: MirTy::Unit,
+        });
+        self.terminate(Terminator::Unreachable);
+        self.switch_to(ok_block);
+        let dst = self.temp();
+        self.emit(MirInstr::Const {
+            dst,
+            ty: MirTy::Unit,
+            value: Const::Unit,
+        });
+        Ok(dst)
+    }
+
+    fn lower_builtin_method(
+        &mut self,
+        receiver: VReg,
+        receiver_ty: &MirTy,
+        method: &str,
+        args: &[Expr],
+        ret: &MirTy,
+        span: Span,
+    ) -> Result<Option<VReg>, Diagnostic> {
+        if matches!(receiver_ty, MirTy::String) {
+            return self
+                .lower_string_method(receiver, method, args, ret, span)
+                .map(Some);
+        }
+        if let MirTy::Ptr(inner) = receiver_ty {
+            if matches!(inner.as_ref(), MirTy::Array(_) | MirTy::ArrayN(_, _)) {
+                return self
+                    .lower_array_method(receiver, receiver_ty, method, args, ret, span)
+                    .map(Some);
+            }
+        }
+        if let MirTy::Ptr(inner) = receiver_ty {
+            if let MirTy::Enum(name) = inner.as_ref() {
+                let base = base_type_name(name);
+                if base == "Option" || base == "Result" {
+                    return self
+                        .lower_option_method(receiver, method, args, ret, base, span)
+                        .map(Some);
+                }
+            }
+        }
+        if method == "to_string" && args.is_empty() {
+            if receiver_ty.is_integer()
+                || receiver_ty.is_float()
+                || matches!(receiver_ty, MirTy::Bool | MirTy::Char)
+            {
+                return Ok(Some(self.lower_to_string(receiver, receiver_ty)?));
+            }
+        }
+        Ok(None)
+    }
+
+    fn lower_to_string(&mut self, receiver: VReg, ty: &MirTy) -> Result<VReg, Diagnostic> {
+        let symbol = match ty {
+            ty if ty.is_integer() => "tess_i64_to_str",
+            MirTy::Bool => "tess_bool_to_str",
+            MirTy::F32 => "tess_f32_to_str",
+            MirTy::F64 => "tess_f64_to_str",
+            MirTy::Char => "tess_char_to_str",
+            other => {
+                return Err(Diagnostic::error(
+                    "E4008",
+                    format!("`to_string` is not supported for `{other}`"),
+                    Span::default(),
+                ))
+            }
+        };
+        let value = if ty.is_integer() && *ty != MirTy::I64 {
+            let dst = self.temp();
+            self.emit(MirInstr::Cast {
+                dst,
+                kind: if ty.is_signed() {
+                    CastKind::SExt
+                } else {
+                    CastKind::ZExt
+                },
+                from: ty.clone(),
+                to: MirTy::I64,
+                value: receiver,
+            });
+            dst
+        } else {
+            receiver
+        };
+        Ok(self.call_value(symbol, vec![value], MirTy::String))
+    }
+
+    fn lower_string_method(
+        &mut self,
+        receiver: VReg,
+        method: &str,
+        args: &[Expr],
+        ret: &MirTy,
+        span: Span,
+    ) -> Result<VReg, Diagnostic> {
+        match method {
+            "len" if args.is_empty() => {
+                Ok(self.call_value("tess_str_len", vec![receiver], ret.clone()))
+            }
+            "trim" | "to_upper" | "to_lower" if args.is_empty() => {
+                let symbol = match method {
+                    "trim" => "tess_str_trim",
+                    "to_upper" => "tess_str_to_upper",
+                    _ => "tess_str_to_lower",
+                };
+                Ok(self.call_value(symbol, vec![receiver], MirTy::String))
+            }
+            "to_string" if args.is_empty() => Ok(receiver),
+            "contains" | "starts_with" | "ends_with" if args.len() == 1 => {
+                let needle = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let symbol = match method {
+                    "contains" => "tess_str_contains",
+                    "starts_with" => "tess_str_starts_with",
+                    _ => "tess_str_ends_with",
+                };
+                Ok(self.call_value(symbol, vec![receiver, needle], ret.clone()))
+            }
+            "split" if args.len() == 1 => {
+                let separator = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                Ok(self.call_value("tess_str_split", vec![receiver, separator], ret.clone()))
+            }
+            "chars" if args.is_empty() => {
+                Ok(self.call_value("tess_str_chars", vec![receiver], ret.clone()))
+            }
+            _ => Err(Diagnostic::error(
+                "E4008",
+                format!("String method `{method}` is not supported by the MIR backend yet"),
+                span,
+            )),
+        }
+    }
+
+    fn lower_array_method(
+        &mut self,
+        receiver: VReg,
+        receiver_ty: &MirTy,
+        method: &str,
+        args: &[Expr],
+        ret: &MirTy,
+        span: Span,
+    ) -> Result<VReg, Diagnostic> {
+        let elem = array_element_ty(receiver_ty)
+            .ok_or_else(|| Diagnostic::error("E4008", "invalid array receiver", span))?;
+        match method {
+            "len" if args.is_empty() => {
+                let dst = self.temp();
+                self.emit(MirInstr::ArrayLen {
+                    dst,
+                    ty: receiver_ty.clone(),
+                    array: receiver,
+                });
+                Ok(dst)
+            }
+            "is_empty" if args.is_empty() => {
+                let len = self.temp();
+                self.emit(MirInstr::ArrayLen {
+                    dst: len,
+                    ty: receiver_ty.clone(),
+                    array: receiver,
+                });
+                let zero = self.temp();
+                self.emit(MirInstr::Const {
+                    dst: zero,
+                    ty: MirTy::I64,
+                    value: Const::Int(0),
+                });
+                let dst = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Eq,
+                    lhs: len,
+                    rhs: zero,
+                });
+                Ok(dst)
+            }
+            "push" if args.len() == 1 => {
+                let value = self.lower_expr(&args[0], Some(&elem))?;
+                Ok(self.call_void("tess_mir_array_push", vec![receiver, value]))
+            }
+            "set" if args.len() == 2 => {
+                let index = self.lower_expr(&args[0], Some(&MirTy::I64))?;
+                let value = self.lower_expr(&args[1], Some(&elem))?;
+                self.emit(MirInstr::ArraySet {
+                    ty: elem.clone(),
+                    array: receiver,
+                    index,
+                    value,
+                });
+                let dst = self.temp();
+                self.emit(MirInstr::Const {
+                    dst,
+                    ty: MirTy::Unit,
+                    value: Const::Unit,
+                });
+                Ok(dst)
+            }
+            "contains" if args.len() == 1 => {
+                let value = self.lower_expr(&args[0], Some(&elem))?;
+                let (symbol, mut call_args) = match &elem {
+                    MirTy::String => ("tess_array_contains_str", vec![receiver, value]),
+                    ty if ty.is_float() => {
+                        let bits = self.temp();
+                        self.emit(MirInstr::Cast {
+                            dst: bits,
+                            kind: CastKind::Bitcast,
+                            from: ty.clone(),
+                            to: MirTy::I64,
+                            value,
+                        });
+                        ("tess_array_contains_int", vec![receiver, bits])
+                    }
+                    ty if ty.is_integer() || matches!(ty, MirTy::Bool | MirTy::Char) => {
+                        ("tess_array_contains_int", vec![receiver, value])
+                    }
+                    _ => ("tess_array_contains_ptr", vec![receiver, value]),
+                };
+                if symbol == "tess_array_contains_int" {
+                    let eight = self.temp();
+                    self.emit(MirInstr::Const {
+                        dst: eight,
+                        ty: MirTy::I64,
+                        value: Const::Int(8),
+                    });
+                    call_args.push(eight);
+                }
+                Ok(self.call_value(symbol, call_args, ret.clone()))
+            }
+            "slice" if args.len() == 2 => {
+                let start = self.lower_expr(&args[0], Some(&MirTy::I64))?;
+                let end = self.lower_expr(&args[1], Some(&MirTy::I64))?;
+                let eight = self.temp();
+                self.emit(MirInstr::Const {
+                    dst: eight,
+                    ty: MirTy::I64,
+                    value: Const::Int(8),
+                });
+                let retain = self.temp();
+                self.emit(MirInstr::Const {
+                    dst: retain,
+                    ty: MirTy::I64,
+                    value: Const::Int(if matches!(elem, MirTy::String) { 1 } else { 0 }),
+                });
+                Ok(self.call_value(
+                    "tess_array_slice",
+                    vec![receiver, start, end, eight, retain],
+                    ret.clone(),
+                ))
+            }
+            _ => Err(Diagnostic::error(
+                "E4008",
+                format!("array method `{method}` is not supported by the MIR backend yet"),
+                span,
+            )),
+        }
+    }
+
+    fn lower_option_method(
+        &mut self,
+        receiver: VReg,
+        method: &str,
+        args: &[Expr],
+        ret: &MirTy,
+        base: &str,
+        span: Span,
+    ) -> Result<VReg, Diagnostic> {
+        let tag_is = |this: &mut Self, expected: i64| {
+            let tag = this.temp();
+            this.emit(MirInstr::EnumTag {
+                dst: tag,
+                ty: MirTy::I64,
+                value: receiver,
+            });
+            let constant = this.temp();
+            this.emit(MirInstr::Const {
+                dst: constant,
+                ty: MirTy::I64,
+                value: Const::Int(expected),
+            });
+            let dst = this.temp();
+            this.emit(MirInstr::Compare {
+                dst,
+                ty: MirTy::I64,
+                pred: CmpPred::Eq,
+                lhs: tag,
+                rhs: constant,
+            });
+            dst
+        };
+        match (base, method) {
+            ("Option", "is_some") if args.is_empty() => Ok(tag_is(self, 0)),
+            ("Option", "is_none") if args.is_empty() => Ok(tag_is(self, 1)),
+            ("Result", "is_ok") if args.is_empty() => Ok(tag_is(self, 0)),
+            ("Result", "is_err") if args.is_empty() => Ok(tag_is(self, 1)),
+            (_, "unwrap") if args.is_empty() => {
+                let slot = self.alloc_slot(ret.clone(), "unwrap".to_string());
+                let tag = self.temp();
+                self.emit(MirInstr::EnumTag {
+                    dst: tag,
+                    ty: MirTy::I64,
+                    value: receiver,
+                });
+                let zero = self.temp();
+                self.emit(MirInstr::Const {
+                    dst: zero,
+                    ty: MirTy::I64,
+                    value: Const::Int(0),
+                });
+                let ok = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: ok,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Eq,
+                    lhs: tag,
+                    rhs: zero,
+                });
+                let ok_block = self.new_block();
+                let fail_block = self.new_block();
+                let join = self.new_block();
+                self.terminate(Terminator::CondBr {
+                    cond: ok,
+                    then_block: ok_block,
+                    else_block: fail_block,
+                });
+                self.switch_to(fail_block);
+                let message = self.string_const("called `unwrap` on an empty value");
+                self.emit(MirInstr::Call {
+                    dst: None,
+                    symbol: "tess_panic".to_string(),
+                    args: vec![message],
+                    ret: MirTy::Unit,
+                });
+                self.terminate(Terminator::Unreachable);
+                self.switch_to(ok_block);
+                let payload = self.temp();
+                self.emit(MirInstr::EnumPayload {
+                    dst: payload,
+                    ty: ret.clone(),
+                    value: receiver,
+                    index: 0,
+                });
+                let address = self.emit_stack_addr(slot, ret.clone(), span);
+                self.emit(MirInstr::Store {
+                    ty: ret.clone(),
+                    ptr: address,
+                    value: payload,
+                });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+                let address = self.emit_stack_addr(slot, ret.clone(), span);
+                let value = self.temp();
+                self.emit(MirInstr::Load {
+                    dst: value,
+                    ty: ret.clone(),
+                    ptr: address,
+                });
+                Ok(value)
+            }
+            _ => Err(Diagnostic::error(
+                "E4008",
+                format!("`{base}` method `{method}` is not supported by the MIR backend yet"),
+                span,
+            )),
+        }
     }
 
     fn lower_field(
@@ -2420,4 +3002,51 @@ mod tests {
             .expect_err("generic functions are rejected");
         assert!(error.iter().any(|diagnostic| diagnostic.code == "E4008"));
     }
+}
+
+/// A piece of a `format` template (see `parse_format_template`).
+enum FormatPart {
+    Text(String),
+    Hole,
+}
+
+/// Split a `format` template into literal text and `{}` placeholders.
+/// `{{` and `}}` are escapes for literal braces, matching the previous LLVM
+/// code generator.
+fn parse_format_template(template: &str) -> Vec<FormatPart> {
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    let mut chars = template.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' => match chars.peek() {
+                Some('{') => {
+                    chars.next();
+                    text.push('{');
+                }
+                Some('}') => {
+                    chars.next();
+                    if !text.is_empty() {
+                        parts.push(FormatPart::Text(std::mem::take(&mut text)));
+                    }
+                    parts.push(FormatPart::Hole);
+                }
+                _ => text.push('{'),
+            },
+            '}' => match chars.peek() {
+                Some('}') => {
+                    chars.next();
+                    text.push('}');
+                }
+                _ => text.push('}'),
+            },
+            other => text.push(other),
+        }
+    }
+
+    if !text.is_empty() {
+        parts.push(FormatPart::Text(text));
+    }
+    parts
 }

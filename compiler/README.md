@@ -1,4 +1,4 @@
-# tessc — Tess 编译器（M0–M18：前端、语义、代码生成、工具链、自举、v0.3 动态库与 L2 插件、v0.4 文件引入、v0.5 M18 MIR）
+# tessc — Tess 编译器（M0–M19：前端、语义、MIR + x86-64 后端、工具链、自举、v0.3 动态库与 L2 插件、v0.4 文件引入）
 
 Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/grammar/Tess基础语法规范.md)）的 Rust 参考实现。当前完成 **M0 前端骨架**、**M1 语义检查**、**M2 原生代码生成**、**M3 完整语言（含最小标准库与 `tess test`）**、**M4 工具链** 与 **M5 性能与前端自举**：
 
@@ -11,7 +11,7 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
 - **match 穷尽性（E6001）**：枚举、`Option`、`Result`、`Bool` 与兜底分支检查。
 - **可变性与借用（E5xxx）**：赋值目标可变性、`&var` 借用合法性、同一调用内的可变借用冲突、引用类型仅限函数参数。
 - 结构化诊断：E1xxx（词法）/ E2xxx（语法）/ E3xxx–E6xxx（语义），1-based 行列 span，人类可读与 JSON Lines（§7.3）两种输出。
-- **M2 原生代码生成**：AST 直接降级为 LLVM IR（M18 另提供目标无关 MIR 与 `--emit-mir`，但默认构建仍走此路径），由 `clang` 编译并与 C 运行时链接为原生可执行文件。
+- **M2/M19 原生代码生成**：AST 先降级为目标无关 MIR，再由自研 x86-64 System V 汇编后端生成 AT&T 汇编，交由 GNU `as` 汇编、系统 `cc` 编译 Tess runtime（`runtime.c`）并链接为原生可执行文件。Rust 编译器不再依赖 LLVM、`inkwell`、`llvm-sys` 或 `clang`。
   - 支持：`Int8/16/32/64`、`UInt8/16/32/64`（`Int` 默认 `Int64`）、`Bool`、`String`、函数（含递归）、`let`/`var`、赋值与复合赋值、`if`/`else if`/`else`、`while`、`break`/`continue`、`return`、算术（带溢出/除零检查）、比较、短路逻辑、数值 `as` 转换（含有无符号互转，收窄越界 panic）；整数字面量按目标类型范围校验。
   - 内置：`print`/`eprint`/`eprintln`/`format`/`panic`/`assert`；String 方法 `len`/`contains`/`starts_with`/`ends_with`/`trim`/`to_upper`/`to_lower`/`to_string`；M5 增加 `String + String` 拼接与 `chars()`。
   - 运行时：`String` 采用 ARC 引用计数 + 值语义；编译器在作用域退出、重赋值、`return`/`break`/`continue` 处插入 retain/release。
@@ -19,7 +19,7 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
 - **M18 目标无关 MIR（v0.5 初始切片）**：新增 `mir`（`MirTy`、基本块、SSA 虚拟寄存器、终结符与确定性 `.mir` 文本）、`mir::verify`（定义支配、基本块终结、跳转目标、操作数类型与调用签名）与 `lower`（AST→MIR）。`tessc build --emit-mir` 先写 `<output>.mir` 再继续既有流程；`--no-link` 在最高请求产物处停止。
   - 降级覆盖：非泛型函数与 impl 方法、标量/`String`/数组/结构体/枚举、`let`/`var`/赋值/复合赋值、`if`/`while`/`for`（区间与数组）、`match`（字面量、`none`、变体与单载荷绑定）、字段/索引、一元/二元运算、`as` 转换、数组/结构体字面量、引用 `&x`。
   - 尚未覆盖：泛型函数、闭包、`?` 传播（报 `E4008`，不做静默降级）。
-  - LLVM 仍是默认代码生成后端；M19–M24（x86-64 后端、目标文件、Tess runtime、`tess-link`、自举镜像、删除 LLVM）尚未实现。
+  - M19 已实现自研 x86-64 汇编后端并接入默认 `build`/`run`（Linux x86-64）；M20–M24（目标文件编码、Tess runtime 自举、`tess-link`、自举镜像、DWARF/Windows 资源）尚未实现。
 - **M3 完整语言**：复用 M1 的表达式类型表（`check::TypeTable`）驱动代码生成，不再重复推导。
   - struct / enum / `match`（字面量、通配、`none`、变体与嵌套绑定、`default`）。
   - 定长与动态数组 `[T]`/`[T; N]`、数组字面量、索引、`for ... in` 与 `for (i in a..b)`；数组方法 `len`/`is_empty`/`get`/`push`/`set`/`pop`。
@@ -32,7 +32,7 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
 - **M5 性能与前端自举**：
   - 动态数组 `[T]` 改为**引用计数缓冲 + 写时复制（COW）**：值拷贝 O(1) 共享缓冲，`push`/`set`/`sort`/索引赋值前自动 `ensure_unique`；数组局部变量在作用域退出/重赋值时释放缓冲，`[String]` 缓冲归零时递归释放全部字符串载荷。
   - `for ... in` 迭代期间持有缓冲引用，循环体内重赋值不会使迭代失效。
-  - 非 debug 构建由 clang `-O2` 提供内联、标量替换与逃逸分析（M5 文档明确此分工）。
+  - M19 后端采用栈槽式寄存器分配，暂无内联、标量替换、逃逸分析与优化 pass（留待 v0.6）。
   - 新增 `String + String` 拼接与 `String::chars()` 代码生成，支撑用 Tess 编写字符级前端。
   - **前端自举**：[`../compiler-tess/`](../compiler-tess/) 用 Tess 重写词法 + 语法分析前端（E1xxx/E2xxx、JSONL 诊断），由 `tessc` 构建为 `tess`，在全部语法 fixtures 上与参考实现**错误码 + 行列区间一致**，并能检查自身源码。
 - **M4 工具链**：
@@ -43,16 +43,13 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
   - **`tess doc`**：读取 `///` 文档注释生成 Markdown/HTML API 文档。
   - **标准库补全（CLI 子集）**：`std::cli::env`、`std::io::{read_line,stdin,stdout,stderr,write,flush}`、`std::fs::{remove,list_dir}`、`std::process::run + Output`、`String::{split,parse_int}`、`[T]::{slice,contains,sort}`、`std::path::{join,basename,dirname,extension}`。
   - **自举工具链原语**：为 `compiler-tess` 的目录递归与 DAP 代理补充 `std::fs::is_dir`、`std::string::{byte_slice,byte_find}`、`std::process::{spawn,poll,read,write,wait,close_stdin,stdin_read,stdout_write}`，对应 `runtime.c` 的字节级字符串操作与进程管道原语。
-- 零第三方依赖的约束在 M2 被放宽：引入 `inkwell 0.11` / `llvm-sys 231`（LLVM 23.1）。
+- Rust 编译器无第三方依赖；外部工具链仅需 GNU binutils（`as`）与系统 C 编译器（`cc`/`gcc`）。
 
 ## 环境要求
 
 - Rust 工具链（edition 2021）。
-- **LLVM 23.1**（Windows 可通过 `winget install LLVM.LLVM` 安装，默认位于 `C:\Program Files\LLVM`）。
-  - 官方 Windows 安装包只提供 `LLVM-C.dll` + `LLVM-C.lib`（没有 `llvm-config` 或静态库），因此本项目使用 `no-llvm-linking`，由 `build.rs` 显式链接 `LLVM-C.lib`，并在构建时把 `LLVM-C.dll` 复制到 `target/<profile>`、`deps`、`examples` 目录。
-  - 可通过 `TESS_LLVM_PREFIX` 或 `LLVM_SYS_231_PREFIX` 指定 LLVM 安装前缀。
-  - `tessc build/run` 需要 `clang`：优先 `TESS_CLANG`，其次 LLVM 前缀下的 `bin/clang.exe`，最后从 `PATH` 查找。
-  - Windows（MSVC 目标）构建会把 `design/icon/tess.ico` 与版本信息（产品名 `Tess Language`、作者 `delly-net`、版本 `0.2.11.0`）嵌入 `tessc.exe` 与 `tess.exe`：`build.rs` 生成 `.rc`，调用 LLVM 自带的 `bin/llvm-rc.exe` 编译为 `.res` 后交给链接器。非 Windows 或非 MSVC 目标跳过资源嵌入。
+- **GNU binutils**（`as`）与系统 C 编译器（`cc`/`gcc`）：`tessc build/run` 用 `as --64` 汇编生成的代码，用 `cc` 编译 `runtime.c` 并链接。可通过 `TESS_AS` / `TESS_CC` 指定路径。
+- 不再需要 LLVM、`clang` 或 `LLVM-C`；Windows 图标/VERSIONINFO 资源嵌入随 `llvm-rc` 一并移除，待 M24 用自有资源路径恢复。
 
 ## 构建与运行
 
@@ -70,10 +67,10 @@ cargo run -- check --syntax-only tests/fixtures/ok
 
 # M2：编译并运行
 cargo run -- run tests/fixtures/run/ok/hello.tess
-cargo run -- build -o hello.exe --emit-llvm tests/fixtures/run/ok/hello.tess
+cargo run -- build -o hello --emit-asm tests/fixtures/run/ok/hello.tess
 ./hello.exe
 
-# 透传额外 clang 链接参数（可重复，例如 Windows 资源文件 .res）
+# 透传额外链接参数（可重复）
 cargo run -- build --link-arg hello.res -o hello.exe tests/fixtures/run/ok/hello.tess
 
 # M3：结构体/枚举/泛型/标准库
@@ -88,7 +85,7 @@ cargo run -- test --format=json tests/fixtures/test/fail.tess
 cargo run -- fmt --check tests/fixtures/fmt/messy.expected.tess
 cargo run -- fmt tests/fixtures/fmt/messy.tess
 cargo run -- doc --format=md -o docs tests/fixtures/doc
-cargo run -- build --debug --emit-llvm -o hello.exe tests/fixtures/run/ok/hello.tess
+cargo run -- build --debug --emit-asm -o hello tests/fixtures/run/ok/hello.tess
 cargo run -- dap tests/fixtures/run/ok/hello.tess
 
 # M4：结构化 panic（--json-errors 输出 JSON Lines）
@@ -103,7 +100,7 @@ cargo run -- run tests/fixtures/run/m4/std_fs_more.tess -- <temp-dir>
 cargo run --bin tess -- run tests/fixtures/run/ok/arith.tess
 ```
 
-`tess dap` 需要 `lldb-dap`：优先 `TESS_LLDB_DAP`，其次 LLVM 前缀下 `bin/lldb-dap.exe`，最后从 `PATH` 查找；缺失时以退出码 2 报错。
+`tess dap` 需要可选的外部 `lldb-dap`：优先 `TESS_LLDB_DAP`，其次从 `PATH` 查找；缺失时以退出码 2 报错。调试构建本身仍走 MIR 后端，但 DWARF 行表尚未生成。
 
 退出码：
 
@@ -120,7 +117,7 @@ cargo run --bin tess -- run tests/fixtures/run/ok/arith.tess
 ```
 compiler/
 ├── Cargo.toml
-├── build.rs            # 链接 LLVM-C，并复制 LLVM-C.dll 到构建产物目录
+├── build.rs            # 只声明 rerun-if-changed（已不再链接 LLVM）
 ├── src/
 │   ├── lib.rs          # check_source / check_source_typed / check_source_full
 │   ├── main.rs         # tessc 二进制入口
@@ -136,13 +133,15 @@ compiler/
 │   ├── parser.rs       # 递归下降解析（E2xxx）
 │   ├── ty.rs           # 语义类型 Ty、整数/浮点种类、类型显示
 │   ├── check.rs        # M1：环境收集、名称解析、HM 推导、泛型/trait、穷尽性、借用、TypeTable
-│   ├── codegen.rs      # M2/M3/M4：类型表驱动 + LLVM IR + 单态化 + DWARF + clang 链接
+│   ├── codegen.rs      # M19：MIR → x86-64 汇编 → as/cc 工具链
+│   ├── backend/        # 自研 x86-64 System V 汇编发射器
 │   ├── runtime.c       # M2–M4 运行时：ARC String、panic 位置/栈、数组/标准库/测试辅助
 │   ├── diagnostic.rs   # 诊断结构与人类/JSON 渲染
 │   └── json.rs         # 手写 JSON 转义
 └── tests/
     ├── frontend.rs     # M0/M1 集成测试 + CLI 测试
-    ├── codegen.rs      # M2 端到端测试（无 clang 时跳过）
+    ├── codegen.rs      # 旧 LLVM 时代端到端测试（无 clang 时跳过）
+    ├── backend.rs      # M19 MIR 后端端到端测试（hello/算术/控制流/结构体/枚举/数组）
     ├── m3.rs           # M3 端到端测试（聚合/泛型/标准库/tess test）
     ├── m4.rs           # M4 端到端测试（fmt/doc/DWARF/panic/DAP/标准库）
     └── fixtures/
@@ -191,14 +190,14 @@ JSON Lines 字段与规范 §7.3 一致：`code`、`severity`、`message`、`spa
 - **容量增长**：`push` 在唯一化后调用 `tess_array_buf_reserve`，容量不足时按 `max(需要长度, cap×2)` 分配新缓冲并搬移存活元素，后续 `push` 复用该缓冲；空数组首次 `push` 分配初始容量 4。重复 `push` 摊还为 O(1)，缓冲总占用按几何级数收敛为 O(n)。旧缓冲保留至进程结束，避免浅拷贝复合表示中另一数组壳悬垂（与数组元素为 struct/enum 时字段不递归回收的既有约束一致）。
 - **回收**：数组类型的局部变量与参数在作用域退出、`break`/`continue`/`return` 及重赋值时调用 `tess_array_release`；String 局部变量重赋值时先 `ensure_owned` 新值再 `tess_str_release` 旧值（`s = s` 安全）。缓冲 `rc` 归零时 free，`[String]` 缓冲会逐元素释放字符串。struct/enum 字段中的 String、数组与嵌套 struct/enum（含 enum/Option/Result 载荷）随值复制递归 retain/clone、随作用域退出/重赋值/字段替换递归 release；数组对象壳（16 字节）与数组元素为 struct/enum 时的字段仍不递归释放。
 - **迭代安全**：`for ... in` 迭代共享缓冲的数组快照（`tess_array_clone`），循环体内 `push` 或替换源变量不会造成悬垂，循环结束后释放快照引用。
-- **内联/逃逸分析**：非 debug 构建使用 clang `-O2`，由 LLVM 完成函数内联、标量替换与逃逸分析；编译器前端不重复实现。
+- **优化**：M19 后端采用栈槽式寄存器分配，暂不做内联、逃逸分析与标量替换；优化 pass 留待 v0.6。
 - **语言补充**：新增 `String + String` 拼接与 `String::chars()`（UTF-8 标量数组）。
 - **自举前端**：见 [`../compiler-tess/README.md`](../compiler-tess/README.md)。`tests/m5.rs` 构建该前端并校验其在全部语法 fixtures 上的诊断 `code + 行列区间` 与参考实现一致，同时通过自身源码检查。
 
 ## M3 支持范围与限制
 
 - 复合值（struct/enum/Option/Result/数组）以堆对象 + 指针表示；绑定、按值传参、按值返回与字段读取通过浅拷贝保证值语义；`&`/`&var` 以指针传递，`&var Self` 方法原地修改调用方对象。
-- **内存回收**：String 使用 ARC；M5 起动态数组使用引用计数缓冲 + COW，数组局部变量退出作用域/重赋值时释放缓冲（`push` 按容量翻倍复用缓冲，摊还 O(1)），`[String]` 缓冲归零时递归释放元素；String 局部变量重赋值时释放旧值（先 retain 新值，`s = s` 安全）。数组对象壳（16 字节）以及数组元素为 struct/enum 时的字段仍不递归释放（由进程生命周期回收）；struct/enum 字段本身（含嵌套与 enum 载荷）已递归回收。完整逃逸分析由 LLVM 承担。详见下节 M5 说明。不会产生悬垂或双重释放。
+- **内存回收**：String 使用 ARC；M5 起动态数组使用引用计数缓冲 + COW，数组局部变量退出作用域/重赋值时释放缓冲（`push` 按容量翻倍复用缓冲，摊还 O(1)），`[String]` 缓冲归零时递归释放元素；String 局部变量重赋值时释放旧值（先 retain 新值，`s = s` 安全）。数组对象壳（16 字节）以及数组元素为 struct/enum 时的字段仍不递归释放（由进程生命周期回收）；struct/enum 字段本身（含嵌套与 enum 载荷）已递归回收。MIR 后端尚未插入 ARC 释放点，长循环程序可能保留字符串与数组缓冲（已知限制）。详见下节 M5 说明。不会产生悬垂或双重释放。
 - 泛型单态化按调用点具体类型懒生成；`impl<T>` 的泛型参数由接收者类型实参绑定（泛型 impl 语法受 M1 支持范围限制）。
 - M1 的类型推导限制同样作用于 M3：无法从上下文推断类型实参的裸泛型变体（如 `Maybe::No` 无载荷且无注释）会报 E4003/E4001，需显式标注或构造带载荷的值。
 - `format` 目前要求字面量模板；`{}` 占位符数量必须与参数一致，参数支持 String/Int/Bool/Float/Char。
@@ -218,7 +217,7 @@ cargo test
 - `err/` 下负例断言稳定的词法/语法错误码。
 - `types/ok/` 下全部 fixture 必须零诊断通过 `check_source_full`（含 §9.1–9.6）。
 - `types/err/` 下负例断言稳定的语义错误码。
-- `run/ok/`、`run/err/`、`run/m3/`、`run/m4/` 与 `run/m5/` 在检测到 `clang` 时执行端到端构建/运行断言；未安装 `clang` 时显式跳过。
+- `run/ok/` 的核心用例由 `tests/backend.rs` 走 MIR 后端端到端覆盖；旧 LLVM 时代的 `run/m3/`–`run/m5/` 断言在检测到 `clang` 时执行，未安装时显式跳过。
 - `test/` 用例校验 `tess test` 的 TAP/JSON 输出、失败隔离与退出码。
 - `fmt/` 校验 golden 输出、注释保留、`--check` 退出码与幂等性。
 - `doc/` 校验 Markdown 内容与 HTML 转义。
@@ -226,7 +225,7 @@ cargo test
 - M5 用例覆盖 COW 值语义/重赋值/迭代安全/字符串缓冲回收，以及 `compiler-tess` 的构建、全语料诊断一致性、JSONL 形状与自举自检。
 - CLI 集成测试校验退出码、JSON Lines 输出与 `--syntax-only`。
 - `m13.rs`–`m15.rs` 覆盖文件导入解析、路径/环/别名诊断、跨模块类型与运行输出、符号改写与 IR 确定性；`m17.rs` 覆盖标准库根解析、歧义、内置优先、CLI 覆盖环境变量与逻辑路径。
-- `m10.rs` 校验头文件/清单黄金文件、确定性、`abi verify/diff` 与 E9001–E9006 负例；`m11.rs` 在检测到 `clang` 时构建 cdylib、编译并运行 C 消费夹具（panic 边界 + 10⁵ 次字符串/切片往返 + RSS 增长断言），在检测到 `python` 时运行 `ctypes` 消费者夹具，并用 `llvm-readobj` 检查导出符号集合。`m12a.rs` 用白盒运行时探针覆盖 `R1102` 缺失符号映射。
+- `m10.rs` 校验头文件/清单黄金文件、确定性、`abi verify/diff` 与 E9001–E9006 负例；`m11.rs` 在检测到旧 LLVM 工具链时构建 cdylib、编译并运行 C 消费夹具（panic 边界 + 10⁵ 次字符串/切片往返 + RSS 增长断言），在检测到 `python` 时运行 `ctypes` 消费者夹具，并用 `llvm-readobj` 检查导出符号集合。`m12a.rs` 用白盒运行时探针覆盖 `R1102` 缺失符号映射。
 
 ## v0.3 M10–M11：动态库（C ABI）
 
@@ -285,7 +284,7 @@ cargo run -- stdlib std::math
 | 阶段 | 范围 |
 | --- | --- |
 | M4 ✅ | DWARF、panic 结构化报告、DAP、`tess fmt`/`doc`、标准库补全 |
-| M5 ✅ | 动态数组 COW 与缓冲回收、`String +`/`chars()`、`compiler-tess` 前端自举；内联/逃逸由 LLVM `-O2` 承担 |
+| M5 ✅ | 动态数组 COW 与缓冲回收、`String +`/`chars()`、`compiler-tess` 前端自举（MIR 后端暂未插入 ARC 释放点） |
 | M10 ✅ | `tess.toml` 契约、E9001–E9006、`tess_abi.h` / `<name>.h` / `.tessabi.json` 生成、`check --lib`、`abi verify/diff` |
 | M11 ✅ | cdylib 代码生成、导出包装、可见性、共享链接、panic 边界、句柄释放、C/Python 消费与符号检查 |
 | M12A/M12B ✅（双端） | L2 插件：合成模块、C 桥接、加载器、R11xx、`std::dynlib`、源码插件与 dynamic/static |

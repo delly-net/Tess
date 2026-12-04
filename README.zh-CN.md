@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 2021](https://img.shields.io/badge/rust-2021-orange?logo=rust&logoColor=white)](compiler/)
-[![LLVM 23.1](https://img.shields.io/badge/LLVM-23.1-purple?logo=llvm&logoColor=white)](compiler/)
+[![Backend](https://img.shields.io/badge/backend-MIR%20x86--64-blueviolet)](compiler/)
 [![Milestone: M8 self-hosting](https://img.shields.io/badge/milestone-M8%20self--hosting-brightgreen)](compiler-tess/)
 [![GitHub stars](https://img.shields.io/github/stars/delly-net/Tess?logo=github)](https://github.com/delly-net/Tess/stargazers)
 
@@ -44,8 +44,8 @@ Tess 是一门静态类型、提前编译（AOT）的编程语言，目标是让
 
 - **零歧义、AI 优先的语法。** 每条规则都是局部的、可机械判定的：显式 `{}` 块、`;` 语句终止、条件必须加括号，且不引入自动分号插入。
 - **全量静态类型系统。** 函数体类型全量推导，签名与字段显式声明，泛型单态化，`Option`/`Result` 配合 `?` 让每条失败路径都显式可见。
-- **AOT 原生代码生成。** 编译器降级到 LLVM IR 并由 `clang` 链接为原生可执行文件；没有解释器，也没有运行期 JIT。
-- **可预期的内存管理。** `String` 采用 ARC 引用计数 + 值语义；动态数组使用引用计数缓冲 + 写时复制（COW）。内联、标量替换与逃逸分析交由 `clang -O2` 完成。
+- **AOT 原生代码生成。** 编译器经目标无关 MIR 生成自研 x86-64 汇编，并由系统 C 编译器（`cc`）链接为原生可执行文件；不依赖 LLVM，没有解释器，也没有运行期 JIT。
+- **可预期的内存管理。** `String` 采用 ARC 引用计数 + 值语义；动态数组使用引用计数缓冲 + 写时复制（COW）。MIR 后端尚未插入 ARC 释放点，长循环程序可能保留字符串与数组缓冲。
 - **结构化诊断。** 稳定的错误码分段、1-based 行列区间、确定性排序，并同时提供人类可读与 JSON Lines 两种输出，便于工具链消费。
 - **完整的 CLI 工具链。** 单个二进制即提供 `check`、`build`、`run`、`test`、`fmt`、`doc`、`dap`。
 - **自举能力。** `compiler-tess/` 用 Tess 重写编译器，能够独立生成原生可执行文件，并以完整管线检查自身源码零诊断。
@@ -68,17 +68,15 @@ Tess 不仅**面向** AI 编写的程序，仓库本身也被设计成让 AI Age
 ### 环境要求
 
 - **Rust** 工具链（edition 2021）。
-- **LLVM 23.1**，且同一安装中带有 **`clang`**。
-  - Windows 可执行 `winget install LLVM.LLVM`（默认安装到 `C:\Program Files\LLVM`）。
-  - 官方 Windows 安装包只提供 `LLVM-C.dll` 与 `LLVM-C.lib`，没有 `llvm-config`，也没有静态库。因此构建使用 `no-llvm-linking` 路径，由 `build.rs` 显式链接 `LLVM-C.lib`。
+- **GNU binutils**（`as`）与系统 C 编译器（`cc`/`gcc`），用于汇编、链接生成代码并编译 Tess runtime；无需安装 LLVM 或 `clang`。
 - **`lldb-dap`**（可选），用于 `tess dap`。
 
 相关环境变量：
 
 | 变量 | 用途 |
 | --- | --- |
-| `TESS_LLVM_PREFIX` / `LLVM_SYS_231_PREFIX` | 构建时使用的 LLVM 安装前缀。 |
-| `TESS_CLANG` | 显式指定 `clang` 路径（否则依次使用 LLVM 前缀或 `PATH`）。 |
+| `TESS_AS` | 显式指定 GNU 汇编器（否则使用 `PATH` 中的 `as`）。 |
+| `TESS_CC` | 显式指定 C 编译器（否则依次使用 `PATH` 中的 `cc`、`gcc`）。 |
 | `TESS_LLDB_DAP` | 显式指定 DAP 服务器所需的 `lldb-dap` 路径。 |
 | `TESS_RUNTIME_C` | 覆盖构建可执行文件时使用的运行时 C 源文件。 |
 
@@ -119,8 +117,8 @@ cargo run -- run ../demo/hello/hello.tess
 ```
 
 ```bash
-# 输出 LLVM IR 并构建原生可执行文件
-cargo run -- build --emit-llvm -o hello.exe ../demo/hello/hello.tess
+# 同时输出 x86-64 汇编并构建原生可执行文件
+cargo run -- build --emit-asm -o hello ../demo/hello/hello.tess
 ```
 
 `cargo run --bin tess -- ...` 与 `cargo run -- ...` 等价（`tess` 是 `tessc` 的别名）。
@@ -149,14 +147,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\verify.ps1
 | 命令 | 说明 |
 | --- | --- |
 | `tess check <file\|dir>` | 词法、语法与语义检查。`--syntax-only` 停在语法阶段；`--diagnostics=json` 输出 JSON Lines。 |
-| `tess build <file>` | 经 LLVM IR 与 `clang` 编译为原生可执行文件。支持 `-o`、`--emit-llvm`、`--debug`、`--json-errors`、`--link-arg`。 |
+| `tess build <file>` | 经 MIR 与 x86-64 汇编编译为原生可执行文件，由 `as` + `cc` 汇编链接。支持 `-o`、`--emit-mir`、`--emit-asm`、`--no-link`、`--debug`、`--json-errors`、`--link-arg`。 |
 | `tess check --lib [--manifest <path>]` | 校验 `tess.toml` 导出清单与 FFI 安全签名，不产出代码。 |
 | `tess build --lib [--manifest <path>] [-o <dir>]` | 构建 C ABI 共享库（`.dll`/`.so`/`.dylib`），并生成 `<name>.h` 与 `<name>.tessabi.json` 契约。 |
 | `tess build --plugin-mode=dynamic\|static <file>` | 构建宿主：`dynamic` 产 exe + 插件库并惰性加载，`static` 把插件源码编入单个 exe；CLI 覆盖 `[build] plugin-mode`，默认 `dynamic`。 |
 | `tess abi verify <file.tessabi.json> [--library <path>]` | 校验 schema、ABI 版本与 FNV-1a 内容哈希；带 `--library` 时加载真实库并比对其 `tess_abi_info()`。 |
 | `tess abi diff <a.json> <b.json>` | 输出两份 ABI 清单之间新增、删除或变更的导出。 |
 | `tess run <file> [-- args...]` | 构建并运行，透传参数与程序退出码。 |
-| `tess test <file\|dir>` | 在独立子进程中运行 `test` 块。默认 TAP；`--format=json` 输出 JSON Lines；`--emit-llvm` 额外写出生成的 `.ll`。 |
+| `tess test <file\|dir>` | 在独立子进程中运行 `test` 块。默认 TAP；`--format=json` 输出 JSON Lines。MIR 后端暂不支持（报 `E4008`）。 |
 | `tess fmt <file\|dir>` | token 级规范格式化；`--check` 仅报告将被修改的文件。 |
 | `tess doc <file\|dir>` | 从 `///` 注释生成 Markdown 或 HTML API 文档（`--format=html`、`-o <dir>`）。 |
 | `tess dap <file> [-- args...]` | 构建带调试信息的产物，代理 `lldb-dap` 并注入 `launch` 配置。 |
@@ -168,7 +166,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\verify.ps1
 ```text
 Tess/
 ├── compiler/                    # Rust 参考编译器（crate `tessc`，二进制 `tessc` / `tess`）
-│   ├── src/                     # 词法、语法、AST、语义检查、LLVM 代码生成、CLI
+│   ├── src/                     # 词法、语法、AST、语义检查、MIR + x86-64 后端、CLI
 │   ├── src/runtime.c            # C 运行时：字符串、数组、标准库原语
 │   └── tests/                   # fixtures 与集成测试（M0–M12B 与 v0.4 M13–M17）
 ├── compiler-tess/               # 用 Tess 编写的自举编译器
@@ -274,13 +272,13 @@ dotnet run --project csharp
 | **声明** | 函数（含递归）、`let`/`var`、`const`、`type` 别名、`struct` + `impl`、`enum`、`trait`（静态派发）、泛型函数与泛型类型的单态化、非捕获 lambda、`unsafe` 块。 |
 | **模块（v0.4）** | 相对路径文件引入（`import "util.tess" as util;`）、`pub` 可见性、静态模块图、按模块键限定类型身份与符号，以及可配置标准库根（`--stdlib-dir`、`TESS_STDLIB`、`tess stdlib`）。已在 Rust 参考实现 `tessc` 与自举编译器 `compiler-tess` 双端落地，错误码与行列区间一致。 |
 | **插件（v0.3）** | `tess.toml` 插件声明、编译器注入 `plugin::<别名>` 模块、惰性 `LoadLibraryW`/`dlopen`、`R1101`–`R1105`、源码插件与 `--plugin-mode=dynamic|static`。已在 Rust 参考实现 `tessc` 与自举编译器 `compiler-tess` 双端落地。 |
-| **MIR（v0.5 M18）** | 目标无关 MIR 与 SSA 校验器（定义支配、基本块终结、操作数类型、调用签名），确定性 `.mir` 文本，以及 `--emit-mir`/`--no-link`。降级覆盖非泛型函数、结构体/枚举、数组、`match`（含单载荷绑定）与引用；泛型函数、闭包与 `?` 报 `E4008`。M19–M24 实现期间 LLVM 仍是默认代码生成后端。 |
+| **MIR + x86-64 后端（v0.5 M18–M19）** | 目标无关 MIR 与 SSA 校验器、确定性 `.mir` 文本，以及自研 x86-64 System V 汇编后端，已接入默认 `build`/`run` 流程；支持 `--emit-mir`/`--emit-asm`/`--no-link`，由 GNU `as` 汇编、`cc` 链接。降级覆盖非泛型函数、结构体/枚举、数组、`match`、`String`/数组方法、`Option`/`Result` 的 `unwrap`/`is_*`、`format` 与 `assert`；泛型、动态 trait 派发、闭包与 `?` 报 `E4008`。cdylib/插件、`tess test`、DWARF 仍待实现。 |
 | **控制流** | `if`/`else if`/`else`、`while`、`for`（区间与数组）、`break`、`continue`、`return`、带穷尽性检查的 `match`。 |
 | **错误处理** | `Option`、`Result`、`?` 传播、`unwrap`/`is_some`/`is_none`/`is_ok`/`is_err`/`unwrap_err`。 |
 | **集合** | 定长与动态数组，`len`、`is_empty`、`get`、`push`、`set`、`pop`、`slice`、`contains`、`sort`；COW 值语义。 |
 | **字符串** | ARC 值语义、拼接、`len`、`contains`、`starts_with`、`ends_with`、`trim`、`to_upper`、`to_lower`、`to_string`、`chars`、`split`、`parse_int`。 |
 | **标准库** | `std::cli`、`std::fs`、`std::io`、`std::process`、`std::path`（面向 CLI 的子集）；`tessc` 提供 `std::dynlib` 检查 API。 |
-| **工具链** | `check`、`build`、`run`、`test`、`fmt`、`doc`、`dap`；目录递归；按需输出 LLVM IR（`--emit-llvm`）；调试信息；结构化 panic 报告。 |
+| **工具链** | `check`、`build`、`run`、`test`、`fmt`、`doc`、`dap`；目录递归；按需输出 MIR（`--emit-mir`）与汇编（`--emit-asm`）；结构化 panic 报告。 |
 | **诊断** | `E1xxx`–`E9xxx` 编译诊断与 `R1xxx`/`R11xx` 运行期错误，支持人类可读与 JSON Lines。 |
 
 ## 里程碑与路线图
@@ -289,7 +287,7 @@ dotnet run --project csharp
 | --- | --- | --- |
 | **M0** | 前端骨架：词法、语法、AST、诊断与 `check` CLI。 | ✅ |
 | **M1** | 语义检查：名称解析、HM 类型推导、泛型、trait、借用基础、`match` 穷尽性。 | ✅ |
-| **M2** | 原生代码生成：LLVM IR、ARC 字符串、`build`/`run`。 | ✅ |
+| **M2** | 原生代码生成：ARC 字符串、`build`/`run`（历史 LLVM 路径，现由 M19 MIR 后端替代）。 | ✅ |
 | **M3** | 完整语言代码生成：`struct`/`impl`、`enum`/`match`、泛型、`Option`/`Result`、数组、标准库、`tess test`。 | ✅ |
 | **M4** | 工具链：DWARF、结构化 panic、DAP、`fmt`、`doc`、标准库补全。 | ✅ |
 | **M5** | 性能与自举前端：COW 数组、缓冲回收、`String +`/`chars`、`compiler-tess` 前端。 | ✅ |
@@ -299,7 +297,7 @@ dotnet run --project csharp
 | **v0.2** | 运行时正确性、行为对齐与语义/体验改进（[计划](design/plan/v0.2升级计划.md)）。 | ✅ |
 | **v0.3** | 动态库与类型安全动态模块：稳定 C ABI、`tess.toml` 导出清单、生成的头文件/ABI 契约，以及 dynamic/static 双构建模式的 L2 插件。M10–M12B 已在 `tessc` 与 `compiler-tess` 双端落地（[计划](design/plan/v0.3升级计划.md)）。 | ✅ |
 | **v0.4** | 文件引入：显式相对路径模块导入、`pub` 可见性、静态模块图、跨模块类型身份与可配置标准库根。M13–M17 已在 Rust 参考实现（`tessc`）与自举编译器（`compiler-tess`）双端落地（[计划](design/plan/v0.4升级计划.md)）。 | ✅ |
-| **v0.5** | 完全自主可控编译器（AI 友好）：自研 MIR、x86-64 后端、COFF/ELF 编码器、`tess-link` 与 Tess runtime，移除 LLVM/clang。**M18（MIR、校验器、`--emit-mir`/`--no-link`）已在 `tessc` 落地**；M19–M24（后端、目标文件、runtime、链接器、自举镜像、删除 LLVM）仍为规划（[计划](design/plan/v0.5升级计划.md)）。 | 🚧 |
+| **v0.5** | 完全自主可控编译器（AI 友好）。**M18（MIR/校验器）与 M19 自研 x86-64 汇编后端已在 `tessc` 落地，Rust 编译器已移除 LLVM/inkwell/llvm-sys/clang 依赖。** M20–M24（目标文件编码、runtime 自举、`tess-link`、自举镜像、DWARF/Windows 资源）仍为规划（[计划](design/plan/v0.5升级计划.md)）。 | 🚧 |
 
 状态说明：✅ 已完成 · 🚧 进行中 · 📋 规划中。
 
@@ -307,7 +305,7 @@ dotnet run --project csharp
 
 - 动态数组使用**引用计数缓冲 + 写时复制（COW）**：值拷贝 O(1) 共享缓冲，`push`/`set`/`sort`/索引赋值前先调用 `ensure_unique`。数组局部变量在作用域退出时释放缓冲；`[String]` 缓冲引用计数归零时逐元素释放全部字符串载荷。
 - `for ... in` 迭代共享缓冲快照，循环体内重赋值源变量不会使迭代失效。
-- 内联、标量替换与逃逸分析由 `clang -O2` 提供，编译器前端不重复实现。
+- M19 后端采用栈槽式寄存器分配，暂不做内联、标量替换与逃逸分析；优化 pass 留待 v0.6。
 - 新增 `String + String` 拼接与 `String::chars()`（UTF-8 标量数组），支撑用 Tess 编写字符级前端。
 - **前端自举**：[`compiler-tess/`](compiler-tess/README.md) 用 Tess 重写词法 + 语法分析前端（E1xxx/E2xxx、JSONL 诊断），由 `tessc` 构建；在全部语法 fixtures 上与参考实现保持**错误码 + 行列区间一致**，并能检查自身源码。
 
@@ -376,7 +374,7 @@ Tess 使用稳定分段的错误码：
 
 ## 已知限制
 
-- **v0.5 MIR 降级为 M18 初始切片。** `--emit-mir` 覆盖非泛型函数、结构体/枚举、数组、`match` 与引用，LLVM 仍是默认后端。泛型函数、闭包与 `?` 传播报 `E4008`；M19–M24（x86-64 后端、目标文件、Tess runtime、`tess-link`、自举镜像、删除 LLVM）尚未实现。
+- **v0.5 后端覆盖范围。** 默认 `build`/`run` 现走 MIR + 自研 x86-64 汇编（Linux x86-64；GNU `as` + `cc`）。泛型函数、闭包、`?` 传播、跨模块常量、`std` 宿主 API（如 `std::fs`）、cdylib/插件构建、`tess test`、DWARF 调试信息与 Windows 资源嵌入尚未实现，均以显式错误报出。`compiler-tess` 仍生成文本 LLVM IR，待 M23 自举镜像迁移。
 - **借用检查为保守实现。** 目前覆盖赋值目标可变性、`&var` 合法性、同一调用内的借用冲突、引用仅限函数参数（把借用存入局部变量会被拒绝），以及存储借用在作用域内的跨语句活跃性；不做控制流敏感分析。
 - **多文件模块已由双端支持。** 两个编译器都加载静态模块图：相对路径引入（`import "util.tess" as util;`）、`pub` 可见性（`E3002`）、环/别名诊断（`E3007`/`E3008`）、按模块键限定的类型与符号，以及 `E3010`/`E3011`。`--stdlib-dir <dir>`（可重复、必须绝对路径）或 `TESS_STDLIB`（`;` 分隔）把 `import std::<name>;` 解析为 `<根>/<name>.tess`；`tess stdlib [std::<name>]` 可查看解析结果。`compiler-tess` 镜像同一套规则，并以 `import` 关联自身源码（[计划](design/plan/v0.4升级计划.md)）。
 - **部分语言特性支持有限。** `unsafe` 块与非捕获 lambda 已支持；捕获外层变量的 lambda 仍以 `E4008` 拒绝，`std::map` 与 `std::json` 尚未实现。浮点数与字符字面量（含算术、比较、转换与格式化）已支持。

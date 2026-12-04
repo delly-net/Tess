@@ -1,8 +1,8 @@
 //! `tess dap` — Debug Adapter Protocol entry point (M4).
 //!
-//! Tess does not embed a debugger. Instead this command builds the program
-//! with DWARF metadata and proxies the DAP byte stream to the LLDB adapter
-//! (`lldb-dap`) shipped with LLVM. When a Tess source file is given, `launch`
+//! Tess does not embed a debugger. Instead this command builds the program and
+//! proxies the DAP byte stream to an optional external LLDB adapter
+//! (`lldb-dap`). When a Tess source file is given, `launch`
 //! requests are rewritten to point at the freshly built binary; without a
 //! source file the proxy is transparent and the client supplies `program`.
 
@@ -32,7 +32,7 @@ pub struct DapOptions {
 /// Run the DAP adapter. Returns the adapter's exit code.
 pub fn run(options: &DapOptions) -> Result<u8, String> {
     let lldb_dap = find_lldb_dap().ok_or_else(|| {
-        "lldb-dap not found; install LLVM 23.1 or set TESS_LLDB_DAP to lldb-dap.exe".to_string()
+        "lldb-dap not found; install an LLDB adapter or set TESS_LLDB_DAP".to_string()
     })?;
 
     let mut temp_dir: Option<PathBuf> = None;
@@ -165,7 +165,7 @@ fn build_debug_binary(
     Ok((absolute, temp_dir))
 }
 
-/// Locate `lldb-dap`, which ships with LLVM.
+/// Locate an optional external `lldb-dap` adapter.
 pub fn find_lldb_dap() -> Option<PathBuf> {
     if let Some(path) = env::var_os("TESS_LLDB_DAP") {
         let path = PathBuf::from(path);
@@ -178,24 +178,6 @@ pub fn find_lldb_dap() -> Option<PathBuf> {
     } else {
         &["lldb-dap", "lldb-dap.exe"]
     };
-    for variable in ["TESS_LLVM_PREFIX", "LLVM_SYS_231_PREFIX"] {
-        if let Some(prefix) = env::var_os(variable) {
-            for name in names {
-                let candidate = PathBuf::from(&prefix).join("bin").join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    if cfg!(windows) {
-        for name in names {
-            let candidate = PathBuf::from(r"C:\Program Files\LLVM\bin").join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
     for name in names {
         if let Some(paths) = env::var_os("PATH") {
             for dir in env::split_paths(&paths) {

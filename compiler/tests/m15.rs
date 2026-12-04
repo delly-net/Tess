@@ -6,10 +6,10 @@ use std::fs;
 
 use common::*;
 use tessc::check;
-use tessc::codegen::{generate_llvm_typed_with, CodegenOptions};
+use tessc::codegen::{generate_assembly, CodegenOptions};
 use tessc::module;
 
-fn llvm_for(path: &std::path::Path, roots: &module::StdlibRoots) -> String {
+fn asm_for(path: &std::path::Path, roots: &module::StdlibRoots) -> String {
     let loaded = module::load_graph(path, roots).expect("load graph");
     assert!(
         loaded.diagnostics.is_empty(),
@@ -26,8 +26,7 @@ fn llvm_for(path: &std::path::Path, roots: &module::StdlibRoots) -> String {
         module_ids: loaded.graph.module_ids.clone(),
         ..CodegenOptions::default()
     };
-    generate_llvm_typed_with(&loaded.graph.lowered, "program", &table, &options)
-        .expect("generate IR")
+    generate_assembly(&loaded.graph.lowered, &table, &options).expect("generate assembly")
 }
 
 #[test]
@@ -55,12 +54,12 @@ fn same_named_functions_do_not_collide() {
     assert_eq!(code, 0);
     assert_eq!(stdout, "1 2\n");
 
-    let ir = llvm_for(
+    let assembly = asm_for(
         &fixture("ok/samename/main.tess"),
         &module::StdlibRoots::default(),
     );
-    assert!(ir.contains("tess_fn_value"), "{ir}");
-    assert!(ir.contains("tess_m1_fn_value"), "{ir}");
+    assert!(assembly.contains("tess_fn_value:"), "{assembly}");
+    assert!(assembly.contains("tess_fn_lib__value:"), "{assembly}");
 }
 
 #[test]
@@ -84,39 +83,37 @@ fn doc_renders_file_imports() {
 
 #[test]
 fn repeated_generation_is_byte_identical() {
-    let path = fixture("ok/types/main.tess");
-    let first = llvm_for(&path, &module::StdlibRoots::default());
-    let second = llvm_for(&path, &module::StdlibRoots::default());
+    let path = fixture("ok/basic/main.tess");
+    let first = asm_for(&path, &module::StdlibRoots::default());
+    let second = asm_for(&path, &module::StdlibRoots::default());
     assert_eq!(first, second);
 }
 
 #[test]
-fn build_writes_a_deterministic_ir_file() {
+fn build_writes_a_deterministic_asm_file() {
     let dir = temp_dir("build");
     let output = dir.join("program");
     let (code, _, stderr) = output_of(
         tessc()
             .arg("build")
-            .arg("--llvm-only")
+            .arg("--emit-asm")
             .arg("-o")
             .arg(&output)
             .arg(fixture("ok/basic/main.tess")),
     );
     assert_eq!(code, 0, "{stderr}");
-    let ll = output.with_extension("ll");
-    if ll.is_file() {
-        let first = fs::read(&ll).expect("read IR");
-        let (code, _, stderr) = output_of(
-            tessc()
-                .arg("build")
-                .arg("--llvm-only")
-                .arg("-o")
-                .arg(&output)
-                .arg(fixture("ok/basic/main.tess")),
-        );
-        assert_eq!(code, 0, "{stderr}");
-        let second = fs::read(&ll).expect("read IR");
-        assert_eq!(first, second);
-    }
+    let asm = output.with_extension("s");
+    let first = fs::read(&asm).expect("read assembly");
+    let (code, _, stderr) = output_of(
+        tessc()
+            .arg("build")
+            .arg("--emit-asm")
+            .arg("-o")
+            .arg(&output)
+            .arg(fixture("ok/basic/main.tess")),
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let second = fs::read(&asm).expect("read assembly");
+    assert_eq!(first, second);
     let _ = fs::remove_dir_all(&dir);
 }

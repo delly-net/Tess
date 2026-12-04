@@ -1,0 +1,1068 @@
+//! x86-64 System V assembly emitter (v0.5 M19).
+//!
+//! Consumes the target-independent MIR and emits AT&amp;T assembly for Linux
+//! x86-64. The emitter is deliberately simple: every virtual register and
+//! stack slot gets a fixed 8-byte frame slot, and each instruction loads its
+//! operands from the frame and stores its result back. There is no register
+//! allocator yet; correctness and determinism take priority over speed.
+//!
+//! Aggregate representation matches `lower.rs`:
+//!
+//! * `Struct` is a heap pointer to `8 * field_count` bytes;
+//! * `Enum` is a heap pointer to `{ i64 tag; payload... }`;
+//! * `Array`/`[T; N]` is a pointer to the runtime `TessArray { len, data }`;
+//! * `String` is a pointer to the runtime `TessStr { rc, len, data }`;
+//! * every array element occupies 8 bytes.
+//!
+//! The emitted program is assembled with GNU `as` and linked with `cc`; the
+//! Tess runtime is still compiled from `runtime.c` by the system C compiler.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+
+use crate::mir::*;
+
+const IMMORTAL_STR_RC: &str = "0x7fffffffffffffff";
+
+const GP_REGS: [&str; 6] = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"];
+const FP_REGS: [&str; 8] = [
+    "%xmm0", "%xmm1", "%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7",
+];
+
+/// Emit a complete assembly unit for `program`.
+pub fn emit_program(program: &MirProgram, json_errors: bool) -> Result<String, String> {
+    validate_target(&program.target)?;
+    let Some(main) = program
+        .functions
+        .iter()
+        .find(|function| function.symbol == "tess_fn_main")
+    else {
+        return Err("E3001: missing `main` function".to_string());
+    };
+    if !main.params.is_empty() {
+        return Err(
+            "E4008: `main` signatures with parameters are not supported by the MIR backend"
+                .to_string(),
+        );
+    }
+    if main.ret != MirTy::Unit {
+        return Err(
+            "E4008: the MIR backend only supports `main` returning `Unit` (Result mains are pending)"
+                .to_string(),
+        );
+    }
+
+    let strings = collect_strings(program);
+    let mut out = String::new();
+    out.push_str("\t.text\n");
+    emit_strings(&mut out, &strings);
+    emit_globals(&mut out, program, &strings)?;
+    out.push_str("\t.text\n");
+
+    let mut functions: Vec<&MirFunction> = program.functions.iter().collect();
+    functions.sort_by(|left, right| left.symbol.cmp(&right.symbol));
+    for function in functions {
+        FnEmitter::new(function, &strings)?.emit(&mut out)?;
+    }
+
+    emit_main_wrapper(&mut out, json_errors);
+    out.push_str("\t.section .note.GNU-stack,\"\",@progbits\n");
+    Ok(out)
+}
+
+fn validate_target(target: &str) -> Result<(), String> {
+    if !target.contains("x86_64") {
+        return Err(format!(
+            "E4020: unsupported target `{target}`; the MIR backend currently supports x86-64 only"
+        ));
+    }
+    if target.contains("windows") {
+        return Err(format!(
+            "E4020: Windows x64 (COFF) is not supported by the MIR assembly backend yet; target `{target}` remains on the M23 migration list"
+        ));
+    }
+    Ok(())
+}
+
+fn collect_strings(program: &MirProgram) -> BTreeMap<String, usize> {
+    let mut texts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for function in &program.functions {
+        for block in &function.blocks {
+            for instr in &block.instrs {
+                if let MirInstr::Const {
+                    value: Const::Str(text),
+                    ..
+                } = instr
+                {
+                    texts.insert(text.clone());
+                }
+            }
+        }
+    }
+    for global in &program.globals {
+        if let Const::Str(text) = &global.init {
+            texts.insert(text.clone());
+        }
+    }
+    texts
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| (text, index))
+        .collect()
+}
+
+fn emit_strings(out: &mut String, strings: &BTreeMap<String, usize>) {
+    if strings.is_empty() {
+        return;
+    }
+    out.push_str("\t.section .rodata\n");
+    for (text, index) in strings {
+        writeln!(out, ".Ltess_strdata{index}:").ok();
+        let bytes = text.as_bytes();
+        if bytes.is_empty() {
+            out.push_str("\t.byte 0\n");
+        } else {
+            out.push_str("\t.byte ");
+            for (position, byte) in bytes.iter().enumerate() {
+                if position > 0 {
+                    out.push_str(", ");
+                }
+                write!(out, "{byte}").ok();
+            }
+            out.push('\n');
+        }
+    }
+    out.push_str("\t.data\n");
+    for (text, index) in strings {
+        writeln!(out, "\t.p2align 3\n.Ltess_str{index}:").ok();
+        writeln!(out, "\t.quad {IMMORTAL_STR_RC}").ok();
+        writeln!(out, "\t.quad {}", text.len()).ok();
+        writeln!(out, "\t.quad .Ltess_strdata{index}").ok();
+    }
+}
+
+fn emit_globals(
+    out: &mut String,
+    program: &MirProgram,
+    strings: &BTreeMap<String, usize>,
+) -> Result<(), String> {
+    if program.globals.is_empty() {
+        return Ok(());
+    }
+    out.push_str("\t.data\n");
+    let mut globals: Vec<&MirGlobal> = program.globals.iter().collect();
+    globals.sort_by(|left, right| left.symbol.cmp(&right.symbol));
+    for global in globals {
+        let symbol = sanitize_symbol(&global.symbol)?;
+        writeln!(out, "\t.p2align 3").ok();
+        if global.export {
+            writeln!(out, "\t.globl {symbol}").ok();
+        }
+        writeln!(out, "{symbol}:").ok();
+        match &global.init {
+            Const::Int(value) => writeln!(out, "\t.quad {value}").ok(),
+            Const::UInt(value) => writeln!(out, "\t.quad 0x{value:016x}").ok(),
+            Const::Float32(bits) => writeln!(out, "\t.quad {bits}").ok(),
+            Const::Float64(bits) => writeln!(out, "\t.quad 0x{bits:016x}").ok(),
+            Const::Bool(value) => writeln!(out, "\t.quad {}", u8::from(*value)).ok(),
+            Const::Char(value) => writeln!(out, "\t.quad {}", *value as u32).ok(),
+            Const::Str(text) => {
+                let index = strings
+                    .get(text)
+                    .ok_or_else(|| format!("internal: missing string literal {text:?}"))?;
+                writeln!(out, "\t.quad .Ltess_str{index}").ok()
+            }
+            Const::Unit => writeln!(out, "\t.quad 0").ok(),
+        };
+    }
+    Ok(())
+}
+
+fn emit_main_wrapper(out: &mut String, json_errors: bool) {
+    out.push_str("\t.text\n");
+    out.push_str("\t.globl main\n\t.type main, @function\nmain:\n");
+    out.push_str("\tpushq %rbp\n\tmovq %rsp, %rbp\n");
+    // `argc` (edi) and `argv` (rsi) are already in place per the SysV ABI.
+    out.push_str("\tcall tess_set_args\n");
+    if json_errors {
+        out.push_str("\tmovl $1, %edi\n\tcall tess_set_json_errors\n");
+    }
+    out.push_str("\tcall tess_fn_main\n");
+    out.push_str("\txorl %edi, %edi\n\tcall tess_exit\n");
+    out.push_str("\tleave\n\tret\n");
+}
+
+/// Map a MIR symbol onto a valid assembler identifier. Cross-module lowering
+/// uses `tess_fn_<module>::<name>`, which GNU `as` cannot parse; `::` and any
+/// other punctuation become `_`. Definitions and references are sanitized by
+/// the same rule, so calls still resolve.
+fn sanitize_symbol(symbol: &str) -> Result<String, String> {
+    if symbol.is_empty() {
+        return Err("E4008: empty symbol in MIR".to_string());
+    }
+    Ok(symbol
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '$') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect())
+}
+
+fn align16(value: usize) -> usize {
+    (value + 15) & !15
+}
+
+struct FnEmitter<'a> {
+    function: &'a MirFunction,
+    symbol: String,
+    strings: &'a BTreeMap<String, usize>,
+    types: HashMap<VReg, MirTy>,
+    reg_count: u32,
+    local_count: usize,
+    unique: usize,
+    epilogue: String,
+}
+
+impl<'a> FnEmitter<'a> {
+    fn new(
+        function: &'a MirFunction,
+        strings: &'a BTreeMap<String, usize>,
+    ) -> Result<Self, String> {
+        let symbol = sanitize_symbol(&function.symbol)?;
+        let mut types: HashMap<VReg, MirTy> = HashMap::new();
+        let mut max_reg: Option<VReg> = None;
+        for param in &function.params {
+            types.insert(param.reg, param.ty.clone());
+            max_reg = Some(max_reg.map_or(param.reg, |current| current.max(param.reg)));
+        }
+        for block in &function.blocks {
+            for instr in &block.instrs {
+                if let Some((reg, ty)) = instr.dst() {
+                    types.insert(reg, ty);
+                }
+                for reg in instr.uses() {
+                    max_reg = Some(max_reg.map_or(reg, |current| current.max(reg)));
+                }
+            }
+            for reg in block.terminator.uses() {
+                max_reg = Some(max_reg.map_or(reg, |current| current.max(reg)));
+            }
+        }
+        let reg_count = max_reg.map_or(0, |reg| reg + 1);
+        Ok(Self {
+            function,
+            symbol,
+            strings,
+            types,
+            reg_count,
+            local_count: function.locals.len(),
+            unique: 0,
+            epilogue: String::new(),
+        })
+    }
+
+    fn slot(&self, reg: VReg) -> String {
+        format!("-{}(%rbp)", 8 * (reg as usize + 1))
+    }
+
+    fn local(&self, slot: SlotId) -> String {
+        format!(
+            "-{}(%rbp)",
+            8 * (self.reg_count as usize + slot as usize + 1)
+        )
+    }
+
+    fn fresh(&mut self, label: &str) -> String {
+        self.unique += 1;
+        format!(".L{}_{}_{}", self.symbol, label, self.unique)
+    }
+
+    fn emit(&mut self, out: &mut String) -> Result<(), String> {
+        let frame = align16(8 * (self.reg_count as usize + self.local_count));
+        self.epilogue = format!(".L{}_ret", self.symbol);
+        writeln!(out, "\t.type {}, @function", self.symbol).ok();
+        if self.function.export {
+            writeln!(out, "\t.globl {}", self.symbol).ok();
+        }
+        writeln!(out, "{}:", self.symbol).ok();
+        out.push_str("\tpushq %rbp\n\tmovq %rsp, %rbp\n");
+        if frame > 0 {
+            writeln!(out, "\tsubq ${frame}, %rsp").ok();
+        }
+        self.emit_param_stores(out)?;
+
+        for block in &self.function.blocks {
+            writeln!(out, ".L{}_bb{}:", self.symbol, block.label).ok();
+            for instr in &block.instrs {
+                self.emit_instr(out, instr)?;
+            }
+            self.emit_terminator(out, &block.terminator)?;
+        }
+
+        writeln!(out, "{}:", self.epilogue).ok();
+        out.push_str("\tleave\n\tret\n");
+        Ok(())
+    }
+
+    fn emit_param_stores(&mut self, out: &mut String) -> Result<(), String> {
+        let mut gp_used = 0usize;
+        let mut fp_used = 0usize;
+        let mut stack_index = 0usize;
+        for param in &self.function.params {
+            let slot = self.slot(param.reg);
+            if param.ty.is_float() {
+                if fp_used < FP_REGS.len() {
+                    writeln!(out, "\tmovq {}, %rax", FP_REGS[fp_used]).ok();
+                    fp_used += 1;
+                } else {
+                    writeln!(out, "\tmovq {}(%rbp), %rax", 16 + 8 * stack_index).ok();
+                    stack_index += 1;
+                }
+            } else if gp_used < GP_REGS.len() {
+                writeln!(out, "\tmovq {}, %rax", GP_REGS[gp_used]).ok();
+                gp_used += 1;
+            } else {
+                writeln!(out, "\tmovq {}(%rbp), %rax", 16 + 8 * stack_index).ok();
+                stack_index += 1;
+            }
+            self.normalize(out, &param.ty);
+            writeln!(out, "\tmovq %rax, {slot}").ok();
+        }
+        Ok(())
+    }
+
+    fn normalize(&self, out: &mut String, ty: &MirTy) {
+        match ty {
+            MirTy::I8 => out.push_str("\tmovsbq %al, %rax\n"),
+            MirTy::I16 => out.push_str("\tmovswq %ax, %rax\n"),
+            MirTy::I32 => out.push_str("\tmovslq %eax, %rax\n"),
+            MirTy::U8 => out.push_str("\tmovzbq %al, %rax\n"),
+            MirTy::U16 => out.push_str("\tmovzwq %ax, %rax\n"),
+            MirTy::U32 | MirTy::Char => out.push_str("\tmovl %eax, %eax\n"),
+            MirTy::Bool => out.push_str("\tandl $1, %eax\n"),
+            _ => {}
+        }
+    }
+
+    fn load(&self, out: &mut String, reg: VReg, target: &str) {
+        writeln!(out, "\tmovq {}, {target}", self.slot(reg)).ok();
+    }
+
+    fn store(&self, out: &mut String, reg: VReg, source: &str) {
+        writeln!(out, "\tmovq {source}, {}", self.slot(reg)).ok();
+    }
+
+    fn ty_of(&self, reg: VReg) -> Result<MirTy, String> {
+        self.types
+            .get(&reg)
+            .cloned()
+            .ok_or_else(|| format!("internal: no known type for v{reg}"))
+    }
+
+    fn emit_instr(&mut self, out: &mut String, instr: &MirInstr) -> Result<(), String> {
+        match instr {
+            MirInstr::Const { dst, ty, value } => self.emit_const(out, *dst, ty, value),
+            MirInstr::Copy { dst, src, .. } => {
+                self.load(out, *src, "%rax");
+                self.store(out, *dst, "%rax");
+                Ok(())
+            }
+            MirInstr::StackAddr { dst, slot, .. } => {
+                writeln!(out, "\tleaq {}, %rax", self.local(*slot)).ok();
+                self.store(out, *dst, "%rax");
+                Ok(())
+            }
+            MirInstr::GlobalAddr { dst, symbol, .. } => {
+                let symbol = sanitize_symbol(symbol)?;
+                writeln!(out, "\tleaq {symbol}(%rip), %rax").ok();
+                self.store(out, *dst, "%rax");
+                Ok(())
+            }
+            MirInstr::Load { dst, ptr, .. } => {
+                self.load(out, *ptr, "%rax");
+                out.push_str("\tmovq (%rax), %rax\n");
+                self.store(out, *dst, "%rax");
+                Ok(())
+            }
+            MirInstr::Store { ptr, value, .. } => {
+                self.load(out, *value, "%rax");
+                self.load(out, *ptr, "%rcx");
+                out.push_str("\tmovq %rax, (%rcx)\n");
+                Ok(())
+            }
+            MirInstr::PtrOffset {
+                dst, base, offset, ..
+            } => {
+                self.load(out, *base, "%rax");
+                writeln!(out, "\tleaq {offset}(%rax), %rax").ok();
+                self.store(out, *dst, "%rax");
+                Ok(())
+            }
+            MirInstr::Binary {
+                dst,
+                ty,
+                op,
+                lhs,
+                rhs,
+                checked,
+            } => self.emit_binary(out, *dst, ty, *op, *lhs, *rhs, *checked),
+            MirInstr::Unary { dst, ty, op, value } => self.emit_unary(out, *dst, ty, *op, *value),
+            MirInstr::Compare {
+                dst,
+                ty,
+                pred,
+                lhs,
+                rhs,
+            } => self.emit_compare(out, *dst, ty, *pred, *lhs, *rhs),
+            MirInstr::Cast {
+                dst,
+                from,
+                to,
+                kind,
+                value,
+            } => self.emit_cast(out, *dst, from, to, *kind, *value),
+            MirInstr::Call {
+                dst,
+                symbol,
+                args,
+                ret,
+            } => self.emit_call(out, symbol, args, *dst, ret, None),
+            MirInstr::CallIndirect {
+                dst,
+                callee,
+                args,
+                params,
+                ret,
+            } => {
+                let arg_types: Vec<MirTy> = params.clone();
+                self.emit_call_typed(out, None, args, &arg_types, *dst, ret, Some(*callee))
+            }
+            MirInstr::StructNew { dst, fields, .. } => {
+                let bytes = 8 * fields.len().max(1);
+                writeln!(out, "\tmovq ${bytes}, %rdi\n\tcall tess_mir_alloc").ok();
+                out.push_str("\tmovq %rax, %r11\n");
+                for (index, field) in fields.iter().enumerate() {
+                    writeln!(out, "\tmovq {}, %rcx", self.slot(*field)).ok();
+                    writeln!(out, "\tmovq %rcx, {}(%r11)", index * 8).ok();
+                }
+                self.store(out, *dst, "%r11");
+                Ok(())
+            }
+            MirInstr::FieldGet {
+                dst, base, offset, ..
+            } => {
+                self.load(out, *base, "%rax");
+                writeln!(out, "\tmovq {offset}(%rax), %rax").ok();
+                self.store(out, *dst, "%rax");
+                Ok(())
+            }
+            MirInstr::FieldSet {
+                base,
+                offset,
+                value,
+                ..
+            } => {
+                self.load(out, *base, "%rax");
+                self.load(out, *value, "%rcx");
+                writeln!(out, "\tmovq %rcx, {offset}(%rax)").ok();
+                Ok(())
+            }
+            MirInstr::EnumNew {
+                dst, tag, payload, ..
+            } => {
+                let bytes = 8 * (payload.len() + 1);
+                writeln!(out, "\tmovq ${bytes}, %rdi\n\tcall tess_mir_alloc").ok();
+                out.push_str("\tmovq %rax, %r11\n");
+                writeln!(out, "\tmovq ${tag}, (%r11)").ok();
+                for (index, value) in payload.iter().enumerate() {
+                    writeln!(out, "\tmovq {}, %rcx", self.slot(*value)).ok();
+                    writeln!(out, "\tmovq %rcx, {}(%r11)", 8 * (index + 1)).ok();
+                }
+                self.store(out, *dst, "%r11");
+                Ok(())
+            }
+            MirInstr::EnumTag { dst, value, .. } => {
+                self.load(out, *value, "%rax");
+                out.push_str("\tmovq (%rax), %rax\n");
+                self.store(out, *dst, "%rax");
+                Ok(())
+            }
+            MirInstr::EnumPayload {
+                dst, value, index, ..
+            } => {
+                self.load(out, *value, "%rax");
+                writeln!(out, "\tmovq {}(%rax), %rax", 8 * (index + 1)).ok();
+                self.store(out, *dst, "%rax");
+                Ok(())
+            }
+            MirInstr::ArrayNew { dst, ty, elems } => {
+                let is_string = matches!(elem_ty(ty), Some(MirTy::String));
+                writeln!(
+                    out,
+                    "\tmovq ${}, %rdi\n\tmovq $8, %rsi\n\tmovl ${}, %edx\n\tcall tess_mir_array_new",
+                    elems.len(),
+                    u8::from(is_string)
+                )
+                .ok();
+                self.store(out, *dst, "%rax");
+                out.push_str("\tmovq 8(%rax), %r11\n");
+                for (index, elem) in elems.iter().enumerate() {
+                    writeln!(out, "\tmovq {}, %rcx", self.slot(*elem)).ok();
+                    writeln!(out, "\tmovq %rcx, {}(%r11)", index * 8).ok();
+                }
+                Ok(())
+            }
+            MirInstr::ArrayLen { dst, array, .. } => {
+                self.load(out, *array, "%rax");
+                out.push_str("\tmovq (%rax), %rax\n");
+                self.store(out, *dst, "%rax");
+                Ok(())
+            }
+            MirInstr::ArrayGet {
+                dst, array, index, ..
+            } => {
+                self.load(out, *array, "%rax");
+                out.push_str("\tmovq (%rax), %rdx\n");
+                self.load(out, *index, "%rcx");
+                let ok = self.fresh("bounds");
+                out.push_str("\tcmpq %rdx, %rcx\n");
+                writeln!(out, "\tjb {ok}").ok();
+                out.push_str("\tmovq %rcx, %rdi\n\tmovq %rdx, %rsi\n\tcall tess_panic_bounds\n");
+                writeln!(out, "{ok}:").ok();
+                out.push_str("\tmovq 8(%rax), %rax\n\tmovq (%rax, %rcx, 8), %rax\n");
+                self.store(out, *dst, "%rax");
+                Ok(())
+            }
+            MirInstr::ArraySet {
+                array,
+                index,
+                value,
+                ..
+            } => {
+                self.load(out, *array, "%rax");
+                out.push_str("\tmovq (%rax), %rdx\n");
+                self.load(out, *index, "%rcx");
+                let ok = self.fresh("bounds");
+                out.push_str("\tcmpq %rdx, %rcx\n");
+                writeln!(out, "\tjb {ok}").ok();
+                out.push_str("\tmovq %rcx, %rdi\n\tmovq %rdx, %rsi\n\tcall tess_panic_bounds\n");
+                writeln!(out, "{ok}:").ok();
+                self.load(out, *value, "%r10");
+                out.push_str("\tmovq 8(%rax), %rax\n\tmovq %r10, (%rax, %rcx, 8)\n");
+                Ok(())
+            }
+            MirInstr::RuntimeCall {
+                dst,
+                symbol,
+                args,
+                ret,
+            } => self.emit_call(out, symbol, args, *dst, ret, None),
+            MirInstr::SourceLoc { .. } => Ok(()),
+        }
+    }
+
+    fn emit_const(
+        &mut self,
+        out: &mut String,
+        dst: VReg,
+        ty: &MirTy,
+        value: &Const,
+    ) -> Result<(), String> {
+        match value {
+            Const::Int(value) => {
+                if *value == 0 {
+                    out.push_str("\txorl %eax, %eax\n");
+                } else if i32::try_from(*value).is_ok() {
+                    writeln!(out, "\tmovq ${value}, %rax").ok();
+                } else {
+                    writeln!(out, "\tmovabsq ${value}, %rax").ok();
+                }
+            }
+            Const::UInt(value) => {
+                if *value == 0 {
+                    out.push_str("\txorl %eax, %eax\n");
+                } else if *value <= i32::MAX as u64 {
+                    writeln!(out, "\tmovq ${value}, %rax").ok();
+                } else {
+                    writeln!(out, "\tmovabsq $0x{value:016x}, %rax").ok();
+                }
+            }
+            Const::Float32(bits) => {
+                writeln!(out, "\tmovl $0x{bits:08x}, %eax").ok();
+            }
+            Const::Float64(bits) => {
+                writeln!(out, "\tmovabsq $0x{bits:016x}, %rax").ok();
+            }
+            Const::Bool(value) => {
+                writeln!(out, "\tmovl ${}, %eax", u8::from(*value)).ok();
+            }
+            Const::Char(value) => {
+                writeln!(out, "\tmovl $0x{:x}, %eax", *value as u32).ok();
+            }
+            Const::Str(text) => {
+                let index = self
+                    .strings
+                    .get(text)
+                    .ok_or_else(|| format!("internal: missing string literal {text:?}"))?;
+                writeln!(out, "\tleaq .Ltess_str{index}(%rip), %rax").ok();
+            }
+            Const::Unit => {
+                out.push_str("\txorl %eax, %eax\n");
+            }
+        }
+        let _ = ty;
+        self.store(out, dst, "%rax");
+        Ok(())
+    }
+
+    fn emit_binary(
+        &mut self,
+        out: &mut String,
+        dst: VReg,
+        ty: &MirTy,
+        op: BinOp,
+        lhs: VReg,
+        rhs: VReg,
+        checked: bool,
+    ) -> Result<(), String> {
+        if ty.is_float() {
+            let suffix = if matches!(ty, MirTy::F32) { "ss" } else { "sd" };
+            self.load(out, lhs, "%rax");
+            out.push_str("\tmovq %rax, %xmm0\n");
+            self.load(out, rhs, "%rax");
+            out.push_str("\tmovq %rax, %xmm1\n");
+            match op {
+                BinOp::Add => writeln!(out, "\tadd{suffix} %xmm1, %xmm0").ok(),
+                BinOp::Sub => writeln!(out, "\tsub{suffix} %xmm1, %xmm0").ok(),
+                BinOp::Mul => writeln!(out, "\tmul{suffix} %xmm1, %xmm0").ok(),
+                BinOp::Div => writeln!(out, "\tdiv{suffix} %xmm1, %xmm0").ok(),
+                _ => {
+                    return Err(format!(
+                        "E4008: floating-point operator `{}` is not supported by the MIR backend",
+                        op.name()
+                    ))
+                }
+            };
+            out.push_str("\tmovq %xmm0, %rax\n");
+            self.store(out, dst, "%rax");
+            return Ok(());
+        }
+
+        self.load(out, lhs, "%rax");
+        self.load(out, rhs, "%rcx");
+        let signed = ty.is_signed();
+        let narrow = ty.is_integer() && !matches!(ty, MirTy::I64 | MirTy::U64);
+        match op {
+            BinOp::Add => {
+                out.push_str("\taddq %rcx, %rax\n");
+                if checked {
+                    self.emit_overflow_check(out, signed, false);
+                }
+            }
+            BinOp::Sub => {
+                out.push_str("\tsubq %rcx, %rax\n");
+                if checked {
+                    self.emit_overflow_check(out, signed, false);
+                }
+            }
+            BinOp::Mul => {
+                if signed {
+                    out.push_str("\timulq %rcx, %rax\n");
+                    if checked {
+                        self.emit_overflow_check(out, true, true);
+                    }
+                } else {
+                    out.push_str("\tmulq %rcx\n");
+                    if checked {
+                        let ok = self.fresh("mul_ok");
+                        out.push_str("\ttestq %rdx, %rdx\n");
+                        writeln!(out, "\tje {ok}").ok();
+                        out.push_str("\tcall tess_panic_overflow\n");
+                        writeln!(out, "{ok}:").ok();
+                    }
+                }
+            }
+            BinOp::Div | BinOp::Rem => {
+                let zero_ok = self.fresh("div_ok");
+                out.push_str("\ttestq %rcx, %rcx\n");
+                writeln!(out, "\tjne {zero_ok}").ok();
+                out.push_str("\tcall tess_panic_div_zero\n");
+                writeln!(out, "{zero_ok}:").ok();
+                if signed {
+                    let min_ok = self.fresh("div_min_ok");
+                    out.push_str("\tmovabsq $0x8000000000000000, %rdx\n");
+                    out.push_str("\tcmpq %rdx, %rax\n");
+                    writeln!(out, "\tjne {min_ok}").ok();
+                    out.push_str("\tcmpq $-1, %rcx\n");
+                    writeln!(out, "\tjne {min_ok}").ok();
+                    out.push_str("\tcall tess_panic_overflow\n");
+                    writeln!(out, "{min_ok}:").ok();
+                    out.push_str("\tcqto\n\tidivq %rcx\n");
+                } else {
+                    out.push_str("\txorl %edx, %edx\n\tdivq %rcx\n");
+                }
+                if matches!(op, BinOp::Rem) {
+                    out.push_str("\tmovq %rdx, %rax\n");
+                }
+            }
+            BinOp::And => out.push_str("\tandq %rcx, %rax\n"),
+            BinOp::Or => out.push_str("\torq %rcx, %rax\n"),
+            BinOp::Xor => out.push_str("\txorq %rcx, %rax\n"),
+            BinOp::Shl => out.push_str("\tshlq %cl, %rax\n"),
+            BinOp::Shr => {
+                if signed {
+                    out.push_str("\tsarq %cl, %rax\n");
+                } else {
+                    out.push_str("\tshrq %cl, %rax\n");
+                }
+            }
+        }
+        if narrow {
+            self.normalize(out, ty);
+        }
+        self.store(out, dst, "%rax");
+        Ok(())
+    }
+
+    fn emit_overflow_check(&mut self, out: &mut String, signed: bool, multiply: bool) {
+        let ok = self.fresh("no_overflow");
+        if signed || multiply {
+            writeln!(out, "\tjno {ok}").ok();
+        } else {
+            writeln!(out, "\tjnc {ok}").ok();
+        }
+        out.push_str("\tcall tess_panic_overflow\n");
+        writeln!(out, "{ok}:").ok();
+    }
+
+    fn emit_unary(
+        &mut self,
+        out: &mut String,
+        dst: VReg,
+        ty: &MirTy,
+        op: UnOp,
+        value: VReg,
+    ) -> Result<(), String> {
+        self.load(out, value, "%rax");
+        match op {
+            UnOp::Neg if ty.is_float() => {
+                if matches!(ty, MirTy::F32) {
+                    out.push_str("\txorl $0x80000000, %eax\n");
+                } else {
+                    out.push_str("\tmovabsq $0x8000000000000000, %rcx\n\txorq %rcx, %rax\n");
+                }
+            }
+            UnOp::Neg => {
+                out.push_str("\tnegq %rax\n");
+                self.normalize(out, ty);
+            }
+            UnOp::Not => out.push_str("\txorl $1, %eax\n"),
+            UnOp::BitNot => out.push_str("\tnotq %rax\n"),
+        }
+        self.store(out, dst, "%rax");
+        Ok(())
+    }
+
+    fn emit_compare(
+        &mut self,
+        out: &mut String,
+        dst: VReg,
+        ty: &MirTy,
+        pred: CmpPred,
+        lhs: VReg,
+        rhs: VReg,
+    ) -> Result<(), String> {
+        if ty.is_float() {
+            let suffix = if matches!(ty, MirTy::F32) { "ss" } else { "sd" };
+            self.load(out, lhs, "%rax");
+            out.push_str("\tmovq %rax, %xmm0\n");
+            self.load(out, rhs, "%rax");
+            out.push_str("\tmovq %rax, %xmm1\n");
+            writeln!(out, "\tucomi{suffix} %xmm1, %xmm0").ok();
+            match pred {
+                CmpPred::Eq => out.push_str("\tsete %al\n\tsetnp %cl\n\tandb %cl, %al\n"),
+                CmpPred::Ne => out.push_str("\tsetne %al\n\tsetp %cl\n\torb %cl, %al\n"),
+                CmpPred::Lt => out.push_str("\tsetb %al\n\tsetnp %cl\n\tandb %cl, %al\n"),
+                CmpPred::Le => out.push_str("\tsetbe %al\n\tsetnp %cl\n\tandb %cl, %al\n"),
+                CmpPred::Gt => out.push_str("\tseta %al\n"),
+                CmpPred::Ge => out.push_str("\tsetae %al\n"),
+            };
+            out.push_str("\tmovzbl %al, %eax\n");
+            self.store(out, dst, "%rax");
+            return Ok(());
+        }
+
+        self.load(out, lhs, "%rax");
+        self.load(out, rhs, "%rcx");
+        out.push_str("\tcmpq %rcx, %rax\n");
+        let signed = ty.is_signed();
+        match pred {
+            CmpPred::Eq => out.push_str("\tsete %al\n"),
+            CmpPred::Ne => out.push_str("\tsetne %al\n"),
+            CmpPred::Lt => out.push_str(if signed {
+                "\tsetl %al\n"
+            } else {
+                "\tsetb %al\n"
+            }),
+            CmpPred::Le => out.push_str(if signed {
+                "\tsetle %al\n"
+            } else {
+                "\tsetbe %al\n"
+            }),
+            CmpPred::Gt => out.push_str(if signed {
+                "\tsetg %al\n"
+            } else {
+                "\tseta %al\n"
+            }),
+            CmpPred::Ge => out.push_str(if signed {
+                "\tsetge %al\n"
+            } else {
+                "\tsetae %al\n"
+            }),
+        }
+        out.push_str("\tmovzbl %al, %eax\n");
+        self.store(out, dst, "%rax");
+        Ok(())
+    }
+
+    fn emit_cast(
+        &mut self,
+        out: &mut String,
+        dst: VReg,
+        from: &MirTy,
+        to: &MirTy,
+        kind: CastKind,
+        value: VReg,
+    ) -> Result<(), String> {
+        self.load(out, value, "%rax");
+        match kind {
+            CastKind::Bitcast => {
+                if matches!(from, MirTy::F32) && matches!(to, MirTy::F64) {
+                    out.push_str(
+                        "\tmovq %rax, %xmm0\n\tcvtss2sd %xmm0, %xmm0\n\tmovq %xmm0, %rax\n",
+                    );
+                } else if matches!(from, MirTy::F64) && matches!(to, MirTy::F32) {
+                    out.push_str(
+                        "\tmovq %rax, %xmm0\n\tcvtsd2ss %xmm0, %xmm0\n\tmovq %xmm0, %rax\n",
+                    );
+                }
+            }
+            CastKind::IntToFloat => {
+                if matches!(to, MirTy::F32) {
+                    out.push_str("\tcvtsi2ssq %rax, %xmm0\n\tmovq %xmm0, %rax\n");
+                } else {
+                    out.push_str("\tcvtsi2sdq %rax, %xmm0\n\tmovq %xmm0, %rax\n");
+                }
+            }
+            CastKind::FloatToInt => {
+                if matches!(from, MirTy::F32) {
+                    out.push_str("\tmovq %rax, %xmm0\n\tcvttss2siq %xmm0, %rax\n");
+                } else {
+                    out.push_str("\tmovq %rax, %xmm0\n\tcvttsd2siq %xmm0, %rax\n");
+                }
+                self.normalize(out, to);
+            }
+            CastKind::Trunc | CastKind::SExt | CastKind::ZExt => {
+                if let Some(width) = int_width(to) {
+                    if width < 64 {
+                        match width {
+                            1 => out.push_str("\tandl $0xff, %eax\n"),
+                            2 => out.push_str("\tandl $0xffff, %eax\n"),
+                            4 => out.push_str("\tmovl %eax, %eax\n"),
+                            _ => {}
+                        }
+                        self.normalize(out, to);
+                    }
+                }
+            }
+        }
+        self.store(out, dst, "%rax");
+        Ok(())
+    }
+
+    fn emit_call(
+        &mut self,
+        out: &mut String,
+        symbol: &str,
+        args: &[VReg],
+        dst: Option<VReg>,
+        ret: &MirTy,
+        callee: Option<VReg>,
+    ) -> Result<(), String> {
+        let mut arg_types = Vec::with_capacity(args.len());
+        for arg in args {
+            arg_types.push(self.ty_of(*arg)?);
+        }
+        self.emit_call_typed(out, Some(symbol), args, &arg_types, dst, ret, callee)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_call_typed(
+        &mut self,
+        out: &mut String,
+        symbol: Option<&str>,
+        args: &[VReg],
+        arg_types: &[MirTy],
+        dst: Option<VReg>,
+        ret: &MirTy,
+        callee: Option<VReg>,
+    ) -> Result<(), String> {
+        let symbol = match symbol {
+            Some(symbol) => Some(resolve_symbol(symbol)?),
+            None => None,
+        };
+        let symbol = match symbol {
+            Some(symbol) => Some(sanitize_symbol(&symbol)?),
+            None => None,
+        };
+
+        let mut gp_used = 0usize;
+        let mut fp_used = 0usize;
+        let mut stack_args: Vec<usize> = Vec::new();
+        let mut register_args: Vec<(usize, Option<&'static str>, Option<&'static str>)> =
+            Vec::new();
+        for (index, ty) in arg_types.iter().enumerate() {
+            if ty.is_float() {
+                if fp_used < FP_REGS.len() {
+                    register_args.push((index, None, Some(FP_REGS[fp_used])));
+                    fp_used += 1;
+                } else {
+                    stack_args.push(index);
+                }
+            } else if gp_used < GP_REGS.len() {
+                register_args.push((index, Some(GP_REGS[gp_used]), None));
+                gp_used += 1;
+            } else {
+                stack_args.push(index);
+            }
+        }
+
+        let stack_bytes = align16(8 * stack_args.len());
+        if stack_bytes > 0 {
+            writeln!(out, "\tsubq ${stack_bytes}, %rsp").ok();
+            for (position, index) in stack_args.iter().enumerate() {
+                self.load(out, args[*index], "%rax");
+                writeln!(out, "\tmovq %rax, {}(%rsp)", position * 8).ok();
+            }
+        }
+
+        for (index, gp, fp) in &register_args {
+            self.load(out, args[*index], "%rax");
+            if let Some(reg) = gp {
+                writeln!(out, "\tmovq %rax, {reg}").ok();
+            } else if let Some(reg) = fp {
+                writeln!(out, "\tmovq %rax, {reg}").ok();
+            }
+        }
+
+        match (symbol, callee) {
+            (Some(symbol), _) => {
+                writeln!(out, "\tcall {symbol}").ok();
+            }
+            (None, Some(callee)) => {
+                self.load(out, callee, "%r11");
+                out.push_str("\tcall *%r11\n");
+            }
+            (None, None) => return Err("internal: call without a target".to_string()),
+        }
+
+        if stack_bytes > 0 {
+            writeln!(out, "\taddq ${stack_bytes}, %rsp").ok();
+        }
+
+        if let Some(dst) = dst {
+            if ret.is_float() {
+                out.push_str("\tmovq %xmm0, %rax\n");
+            } else {
+                self.normalize(out, ret);
+            }
+            self.store(out, dst, "%rax");
+        }
+        Ok(())
+    }
+
+    fn emit_terminator(&mut self, out: &mut String, terminator: &Terminator) -> Result<(), String> {
+        match terminator {
+            Terminator::Goto(target) => {
+                writeln!(out, "\tjmp .L{}_bb{target}", self.symbol).ok();
+            }
+            Terminator::CondBr {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                self.load(out, *cond, "%rax");
+                out.push_str("\ttestq %rax, %rax\n");
+                writeln!(
+                    out,
+                    "\tjne .L{}_bb{then_block}\n\tjmp .L{}_bb{else_block}",
+                    self.symbol, self.symbol
+                )
+                .ok();
+            }
+            Terminator::Switch {
+                value,
+                default,
+                cases,
+            } => {
+                self.load(out, *value, "%rax");
+                for (case, target) in cases {
+                    writeln!(out, "\tmovabsq ${case}, %rcx").ok();
+                    out.push_str("\tcmpq %rcx, %rax\n");
+                    writeln!(out, "\tje .L{}_bb{target}", self.symbol).ok();
+                }
+                writeln!(out, "\tjmp .L{}_bb{default}", self.symbol).ok();
+            }
+            Terminator::Return(value) => {
+                if let Some(value) = value {
+                    if !matches!(self.function.ret, MirTy::Unit) {
+                        self.load(out, *value, "%rax");
+                        if self.function.ret.is_float() {
+                            out.push_str("\tmovq %rax, %xmm0\n");
+                        } else {
+                            self.normalize(out, &self.function.ret);
+                        }
+                    }
+                }
+                writeln!(out, "\tjmp {}", self.epilogue).ok();
+            }
+            Terminator::Unreachable => out.push_str("\tud2\n"),
+        }
+        Ok(())
+    }
+}
+
+fn int_width(ty: &MirTy) -> Option<usize> {
+    match ty {
+        MirTy::I8 | MirTy::U8 => Some(1),
+        MirTy::I16 | MirTy::U16 => Some(2),
+        MirTy::I32 | MirTy::U32 | MirTy::Char => Some(4),
+        MirTy::I64 | MirTy::U64 => Some(8),
+        _ => None,
+    }
+}
+
+fn elem_ty(ty: &MirTy) -> Option<&MirTy> {
+    match ty {
+        MirTy::Ptr(inner) => elem_ty(inner),
+        MirTy::Array(inner) | MirTy::ArrayN(inner, _) => Some(inner),
+        _ => None,
+    }
+}
+
+fn resolve_symbol(symbol: &str) -> Result<String, String> {
+    match symbol {
+        "print" => Ok("tess_print".to_string()),
+        "eprint" => Ok("tess_eprint".to_string()),
+        "eprintln" => Ok("tess_eprintln".to_string()),
+        "panic" => Ok("tess_panic".to_string()),
+        "format" | "assert" | "some" | "ok" | "err" => Err(format!(
+            "E4008: builtin `{symbol}` needs AST-level lowering that the MIR backend does not implement yet"
+        )),
+        other => Ok(other.to_string()),
+    }
+}

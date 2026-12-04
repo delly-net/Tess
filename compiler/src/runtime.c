@@ -69,6 +69,49 @@ void *tess_array_buf_new(int64_t len, int64_t elem_size, int32_t is_string) {
     return (void *)(buf + 1);
 }
 
+/* v0.5 MIR backend: zeroed storage for aggregate values (structs, enums).
+ * The assembly emitter calls this instead of open-coding `calloc`. */
+void *tess_mir_alloc(int64_t bytes) {
+    void *memory = calloc(1, bytes > 0 ? (size_t)bytes : 1);
+    if (memory == NULL) {
+        fprintf(stderr, "panic[R1003]: out of memory\n");
+        exit(1);
+    }
+    return memory;
+}
+
+void *tess_array_buf_reserve(
+    void *data,
+    int64_t live_len,
+    int64_t min_cap,
+    int64_t elem_size,
+    int32_t is_string);
+
+/* v0.5 MIR backend: allocate a `{len, data}` array shell and its shared
+ * buffer. Every MIR array element occupies `elem_size` bytes (currently 8). */
+TessArray *tess_mir_array_new(int64_t len, int64_t elem_size, int32_t is_string) {
+    TessArray *array = (TessArray *)calloc(1, sizeof(TessArray));
+    if (array == NULL) {
+        fprintf(stderr, "panic[R1003]: out of memory\n");
+        exit(1);
+    }
+    array->len = len;
+    array->data = tess_array_buf_new(len, elem_size, is_string);
+    return array;
+}
+
+/* v0.5 MIR backend: append one 8-byte element, growing the shared buffer as
+ * needed. MIR arrays use a uniform element size, so no type dispatch is
+ * required here. */
+void tess_mir_array_push(TessArray *array, int64_t value) {
+    if (array == NULL) {
+        return;
+    }
+    array->data = tess_array_buf_reserve(array->data, array->len, array->len + 1, 8, 0);
+    ((int64_t *)array->data)[array->len] = value;
+    array->len += 1;
+}
+
 static TessArrayBuf *tess_array_buf_of(void *data) {
     return data == NULL ? NULL : ((TessArrayBuf *)data) - 1;
 }
@@ -2550,7 +2593,6 @@ typedef struct TessProc {
 #endif
 } TessProc;
 
-#ifdef _WIN32
 static char *tess_dup_n(const char *data, int64_t len) {
     char *out = (char *)malloc((size_t)len + 1);
     if (out == NULL) {
@@ -2562,7 +2604,6 @@ static char *tess_dup_n(const char *data, int64_t len) {
     out[len] = '\0';
     return out;
 }
-#endif
 
 static void tess_binary_stdio(void) {
 #ifdef _WIN32

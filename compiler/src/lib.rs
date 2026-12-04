@@ -8,7 +8,7 @@
 //! - M1: name resolution, HM type inference/checking, generics/traits, match
 //!   exhaustiveness and conservative borrow/mutability checks. Also exports the
 //!   expression type table consumed by code generation.
-//! - M2: direct LLVM IR generation for the core subset (Int/Bool/String,
+//! - M2: native code generation for the core subset (Int/Bool/String,
 //!   functions, control flow) with an ARC-aware C runtime and `build`/`run`
 //!   commands.
 //! - M3: structs, enums, `match`, arrays/`for`, `Option`/`Result`/`?`, generic
@@ -25,92 +25,23 @@
 //!   standard library roots (see `module`).
 //! - M18 (v0.5): a target-independent MIR with an SSA verifier and a
 //!   deterministic printer (see `mir`), AST-to-MIR lowering (see `lower`), and
-//!   the `--emit-mir`/`--no-link` CLI options. LLVM remains the default code
-//!   generator until M19–M24 replace it.
+//!   the `--emit-mir`/`--no-link` CLI options.
+//! - M19 (v0.5): a self-hosted x86-64 System V assembly backend (see
+//!   `backend`), used by `codegen` together with GNU `as` and the system C
+//!   compiler. LLVM (`inkwell`/`llvm-sys`/`clang`) is no longer a dependency.
 //! - M10/M11 (v0.3): `tess.toml` export contracts, FFI-safe signature checks,
 //!   deterministic `tess_abi.h` / `<name>.h` / `<name>.tessabi.json`
 //!   generation, and cdylib code generation with a C ABI (see `abi`).
-
-// The LLVM C API is linked dynamically. The official Windows LLVM package
-// ships only `LLVM-C.dll` + `LLVM-C.lib`, so build.rs adds the library search
-// path and this attribute propagates the link requirement to every binary that
-// depends on this crate.
-#[cfg(windows)]
-#[link(name = "LLVM-C")]
-extern "C" {}
-
-/// Target initialisation wrappers that `llvm-sys` normally compiles from
-/// `wrappers/target.c`. The official LLVM Windows installer ships neither the
-/// C headers nor static libraries, so this crate supplies the wrappers itself
-/// for the x86 target it supports (M2 targets x86_64).
-#[cfg(windows)]
-#[allow(dead_code)]
-mod llvm_target_wrappers {
-    use llvm_sys::prelude::LLVMBool;
-    use llvm_sys::target::{
-        LLVMInitializeX86AsmParser, LLVMInitializeX86AsmPrinter, LLVMInitializeX86Disassembler,
-        LLVMInitializeX86Target, LLVMInitializeX86TargetInfo, LLVMInitializeX86TargetMC,
-    };
-
-    #[no_mangle]
-    pub unsafe extern "C" fn LLVM_InitializeAllTargetInfos() {
-        LLVMInitializeX86TargetInfo();
-    }
-
-    #[no_mangle]
-    pub unsafe extern "C" fn LLVM_InitializeAllTargets() {
-        LLVMInitializeX86Target();
-    }
-
-    #[no_mangle]
-    pub unsafe extern "C" fn LLVM_InitializeAllTargetMCs() {
-        LLVMInitializeX86TargetMC();
-    }
-
-    #[no_mangle]
-    pub unsafe extern "C" fn LLVM_InitializeAllAsmPrinters() {
-        LLVMInitializeX86AsmPrinter();
-    }
-
-    #[no_mangle]
-    pub unsafe extern "C" fn LLVM_InitializeAllAsmParsers() {
-        LLVMInitializeX86AsmParser();
-    }
-
-    #[no_mangle]
-    pub unsafe extern "C" fn LLVM_InitializeAllDisassemblers() {
-        LLVMInitializeX86Disassembler();
-    }
-
-    #[no_mangle]
-    pub unsafe extern "C" fn LLVM_InitializeNativeTarget() -> LLVMBool {
-        LLVMInitializeX86TargetInfo();
-        LLVMInitializeX86Target();
-        LLVMInitializeX86TargetMC();
-        0
-    }
-
-    #[no_mangle]
-    pub unsafe extern "C" fn LLVM_InitializeNativeAsmParser() -> LLVMBool {
-        LLVMInitializeX86AsmParser();
-        0
-    }
-
-    #[no_mangle]
-    pub unsafe extern "C" fn LLVM_InitializeNativeAsmPrinter() -> LLVMBool {
-        LLVMInitializeX86AsmPrinter();
-        0
-    }
-
-    #[no_mangle]
-    pub unsafe extern "C" fn LLVM_InitializeNativeDisassembler() -> LLVMBool {
-        LLVMInitializeX86Disassembler();
-        0
-    }
-}
+//!
+//! Backend coverage is intentionally narrower than the previous LLVM path:
+//! features the MIR lowering does not model (generics, dynamic trait dispatch,
+//! closures, `?` propagation, `format`, `assert`), cdylib/plugin builds, the
+//! `tess test` runner and DWARF debugging fail with explicit `E4008` errors
+//! and are tracked in the v0.5 migration list.
 
 pub mod abi;
 pub mod ast;
+pub mod backend;
 pub mod check;
 pub mod cli;
 pub mod codegen;

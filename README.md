@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 2021](https://img.shields.io/badge/rust-2021-orange?logo=rust&logoColor=white)](compiler/)
-[![LLVM 23.1](https://img.shields.io/badge/LLVM-23.1-purple?logo=llvm&logoColor=white)](compiler/)
+[![Backend](https://img.shields.io/badge/backend-MIR%20x86--64-blueviolet)](compiler/)
 [![Milestone: M8 self-hosting](https://img.shields.io/badge/milestone-M8%20self--hosting-brightgreen)](compiler-tess/)
 [![GitHub stars](https://img.shields.io/github/stars/delly-net/Tess?logo=github)](https://github.com/delly-net/Tess/stargazers)
 
@@ -44,8 +44,8 @@ This repository contains a Rust reference compiler (`tessc`) and a self-hosted c
 
 - **Zero-ambiguity, AI-first grammar.** Every rule is local and mechanically decidable — explicit `{}` blocks, `;` termination, parenthesized conditions, and no automatic semicolon insertion.
 - **Fully static type system.** Function bodies are entirely inferred, signatures and fields are explicit, generics are monomorphized, and `Option`/`Result` with `?` make every failure path visible.
-- **AOT native code generation.** The compiler lowers to LLVM IR and links with `clang`; there is no interpreter and no runtime JIT.
-- **Predictable memory management.** `String` uses automatic reference counting with value semantics; dynamic arrays use reference-counted buffers with copy-on-write. Inlining, scalar replacement, and escape analysis are delegated to `clang -O2`.
+- **AOT native code generation.** The compiler lowers through a target-independent MIR to self-hosted x86-64 assembly and links with the system C compiler (`cc`); no LLVM, no interpreter, and no runtime JIT.
+- **Predictable memory management.** `String` uses automatic reference counting with value semantics; dynamic arrays use reference-counted buffers with copy-on-write. ARC insertion in the MIR backend is not implemented yet, so long-running programs may retain strings and array buffers.
 - **Structured diagnostics.** Stable error-code ranges, 1-based line/column spans, deterministic ordering, and both human-readable and JSON Lines output for tooling.
 - **A complete CLI toolchain.** `check`, `build`, `run`, `test`, `fmt`, `doc`, and `dap` ship in one binary.
 - **Self-hosting.** `compiler-tess/` reimplements the compiler in Tess; it builds native executables and checks its own source with zero diagnostics.
@@ -68,17 +68,15 @@ Tess is written *for* AI-generated programs, and the repository is built so AI a
 ### Prerequisites
 
 - **Rust** toolchain (edition 2021).
-- **LLVM 23.1** with **`clang`** on the same installation.
-  - On Windows: `winget install LLVM.LLVM` (the default location is `C:\Program Files\LLVM`).
-  - The official Windows package ships only `LLVM-C.dll` and `LLVM-C.lib` — no `llvm-config` and no static libraries. The build therefore uses the `no-llvm-linking` path and links `LLVM-C.lib` in `build.rs`.
+- **GNU binutils** (`as`) and a system C compiler (`cc`/`gcc`) for assembling and linking generated code and compiling the Tess runtime. No LLVM or `clang` installation is required.
 - **`lldb-dap`** (optional) for `tess dap`.
 
 Relevant environment variables:
 
 | Variable | Purpose |
 | --- | --- |
-| `TESS_LLVM_PREFIX` / `LLVM_SYS_231_PREFIX` | LLVM installation prefix used for building. |
-| `TESS_CLANG` | Explicit path to `clang` (otherwise the LLVM prefix or `PATH` is used). |
+| `TESS_AS` | Explicit path to the GNU assembler (otherwise `as` on `PATH`). |
+| `TESS_CC` | Explicit path to the C compiler (otherwise `cc`, then `gcc` on `PATH`). |
 | `TESS_LLDB_DAP` | Explicit path to `lldb-dap` for the DAP server. |
 | `TESS_RUNTIME_C` | Override the runtime C source used when building executables. |
 
@@ -119,8 +117,8 @@ cargo run -- run ../demo/hello/hello.tess
 ```
 
 ```bash
-# Emit LLVM IR and build a native executable
-cargo run -- build --emit-llvm -o hello.exe ../demo/hello/hello.tess
+# Also write the generated x86-64 assembly and build a native executable
+cargo run -- build --emit-asm -o hello ../demo/hello/hello.tess
 ```
 
 `cargo run --bin tess -- ...` is equivalent to `cargo run -- ...` (`tess` is an alias of `tessc`).
@@ -149,14 +147,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\verify.ps1
 | Command | Description |
 | --- | --- |
 | `tess check <file\|dir>` | Lexical, syntax, and semantic checking. `--syntax-only` stops after parsing; `--diagnostics=json` emits JSON Lines. |
-| `tess build <file>` | Compile to a native executable via LLVM IR and `clang`. Supports `-o`, `--emit-llvm`, `--debug`, `--json-errors`, and `--link-arg`. |
+| `tess build <file>` | Compile to a native executable via MIR and x86-64 assembly, assembled/linked with `as` + `cc`. Supports `-o`, `--emit-mir`, `--emit-asm`, `--no-link`, `--debug`, `--json-errors`, and `--link-arg`. |
 | `tess check --lib [--manifest <path>]` | Validate a `tess.toml` export manifest and FFI-safe signatures without producing code. |
 | `tess build --lib [--manifest <path>] [-o <dir>]` | Build a C ABI shared library (`.dll`/`.so`/`.dylib`) plus the generated `<name>.h` and `<name>.tessabi.json` contract. |
 | `tess build --plugin-mode=dynamic\|static <file>` | Build a host that loads plugins at runtime (`dynamic`, exe + library) or bundles plugin sources into one executable (`static`). CLI overrides `[build] plugin-mode`; default is `dynamic`. |
 | `tess abi verify <file.tessabi.json> [--library <path>]` | Validate schema/version/hash; with `--library`, also load the shared library and compare its `tess_abi_info()` contract. |
 | `tess abi diff <a.json> <b.json>` | Report added, removed, or changed exports between two ABI manifests. |
 | `tess run <file> [-- args...]` | Build and run, forwarding arguments and the program exit code. |
-| `tess test <file\|dir>` | Run `test` blocks in isolated subprocesses. TAP by default; `--format=json` emits JSON Lines; `--emit-llvm` also writes the generated `.ll`. |
+| `tess test <file\|dir>` | Run `test` blocks in isolated subprocesses. TAP by default; `--format=json` emits JSON Lines. Not yet supported by the MIR backend (reports `E4008`). |
 | `tess fmt <file\|dir>` | Token-level canonical formatting; `--check` reports files that would change. |
 | `tess doc <file\|dir>` | Generate Markdown or HTML API docs from `///` comments (`--format=html`, `-o <dir>`). |
 | `tess dap <file> [-- args...]` | Build with debug information and proxy `lldb-dap` with an injected `launch` configuration. |
@@ -168,7 +166,7 @@ Exit codes follow one convention: `0` success, `1` compilation error or failing 
 ```text
 Tess/
 ├── compiler/                    # Rust reference compiler (crate `tessc`, binary `tessc` / `tess`)
-│   ├── src/                     # Lexer, parser, AST, semantic checks, LLVM codegen, CLI
+│   ├── src/                     # Lexer, parser, AST, semantic checks, MIR + x86-64 backend, CLI
 │   ├── src/runtime.c            # C runtime: strings, arrays, stdlib primitives
 │   └── tests/                   # Fixtures and integration tests (M0–M12B and v0.4 M13–M17)
 ├── compiler-tess/               # Self-hosted compiler written in Tess
@@ -274,13 +272,13 @@ The manifest exports `tess_clib_add` as `TessStatus tess_clib_add(int64_t a, int
 | **Declarations** | Functions (including recursion), `let`/`var`, `const`, `type` aliases, `struct` + `impl`, `enum`, `trait` (static dispatch), generic functions/types with monomorphization, non-capturing lambdas, and `unsafe` blocks. |
 | **Modules (v0.4)** | Relative-path file imports (`import "util.tess" as util;`), `pub` visibility, a static module graph, module-keyed type identity and symbols, and configurable standard library roots (`--stdlib-dir`, `TESS_STDLIB`, `tess stdlib`). Implemented in both the Rust reference compiler (`tessc`) and the bootstrap compiler (`compiler-tess`), with matching error codes and spans. |
 | **Plugins (v0.3)** | `tess.toml` plugins, compiler-injected `plugin::<alias>` modules, lazy `LoadLibraryW`/`dlopen`, `R1101`–`R1105`, source plugins, and `--plugin-mode=dynamic|static`. Implemented in both `tessc` and `compiler-tess`. |
-| **MIR (v0.5 M18)** | Target-independent MIR with an SSA verifier (definition dominance, block terminators, typed operands, call signatures), deterministic `.mir` text, and `--emit-mir`/`--no-link`. Lowering covers non-generic functions, structs/enums, arrays, `match` (including single-payload bindings), and references; generic functions, closures, and `?` are rejected with `E4008`. LLVM remains the default code generator while M19–M24 are implemented. |
+| **MIR + x86-64 backend (v0.5 M18–M19)** | Target-independent MIR with an SSA verifier and deterministic `.mir` text, plus a self-hosted x86-64 System V assembly emitter used by the default `build`/`run` path. `--emit-mir`/`--emit-asm`/`--no-link` are supported; assembly is assembled with GNU `as` and linked with `cc`. Lowering covers non-generic functions, structs/enums, arrays, `match`, `String`/array methods, `Option`/`Result` `unwrap`/`is_*`, `format` and `assert`; generics, dynamic trait dispatch, closures and `?` are rejected with `E4008`. cdylib/plugin builds, `tess test`, and DWARF remain pending. |
 | **Control flow** | `if`/`else if`/`else`, `while`, `for` over ranges and arrays, `break`, `continue`, `return`, `match` with exhaustiveness checking. |
 | **Error handling** | `Option`, `Result`, `?` propagation, `unwrap`/`is_some`/`is_none`/`is_ok`/`is_err`/`unwrap_err`. |
 | **Collections** | Fixed and dynamic arrays, `len`, `is_empty`, `get`, `push`, `set`, `pop`, `slice`, `contains`, `sort`; COW value semantics. |
 | **Strings** | ARC value semantics, concatenation, `len`, `contains`, `starts_with`, `ends_with`, `trim`, `to_upper`, `to_lower`, `to_string`, `chars`, `split`, `parse_int`. |
 | **Standard library** | `std::cli`, `std::fs`, `std::io`, `std::process`, `std::path` (CLI-oriented subset); `std::dynlib` inspection API in `tessc`. |
-| **Toolchain** | `check`, `build`, `run`, `test`, `fmt`, `doc`, `dap`; directory recursion; optional LLVM IR output (`--emit-llvm`); debug info; structured panic reports. |
+| **Toolchain** | `check`, `build`, `run`, `test`, `fmt`, `doc`, `dap`; directory recursion; optional MIR (`--emit-mir`) and assembly (`--emit-asm`) output; structured panic reports. |
 | **Diagnostics** | `E1xxx`–`E9xxx` compile diagnostics and `R1xxx`/`R11xx` runtime errors, human-readable and JSON Lines. |
 
 ## Milestones & Roadmap
@@ -289,7 +287,7 @@ The manifest exports `tess_clib_add` as `TessStatus tess_clib_add(int64_t a, int
 | --- | --- | --- |
 | **M0** | Frontend skeleton: lexer, parser, AST, diagnostics, `check` CLI. | ✅ |
 | **M1** | Semantic analysis: name resolution, HM inference, generics, traits, borrow basics, `match` exhaustiveness. | ✅ |
-| **M2** | Native code generation: LLVM IR, ARC strings, `build`/`run`. | ✅ |
+| **M2** | Native code generation: ARC strings, `build`/`run` (historical LLVM path, now replaced by the M19 MIR backend). | ✅ |
 | **M3** | Full language codegen: `struct`/`impl`, `enum`/`match`, generics, `Option`/`Result`, arrays, standard library, `tess test`. | ✅ |
 | **M4** | Toolchain: DWARF, structured panics, DAP, `fmt`, `doc`, standard-library completion. | ✅ |
 | **M5** | Performance and bootstrap frontend: COW arrays, buffer reclamation, `String +`/`chars`, `compiler-tess` frontend. | ✅ |
@@ -299,7 +297,7 @@ The manifest exports `tess_clib_add` as `TessStatus tess_clib_add(int64_t a, int
 | **v0.2** | Runtime correctness, behavior alignment, and semantics/UX improvements ([plan](design/plan/v0.2升级计划.md)). | ✅ |
 | **v0.3** | Dynamic libraries and type-safe dynamic modules: stable C ABI, `tess.toml` export manifest, generated headers/ABI contracts, and L2 plugins with dynamic/static build modes. M10–M12B are implemented in both `tessc` and `compiler-tess` ([plan](design/plan/v0.3升级计划.md)). | ✅ |
 | **v0.4** | File imports: explicit relative-path module imports, `pub` visibility, static module graph, cross-module type identity, and configurable standard library roots. M13–M17 are implemented in both the Rust reference compiler (`tessc`) and the bootstrap compiler ([plan](design/plan/v0.4升级计划.md)). | ✅ |
-| **v0.5** | Fully self-hosted compiler (AI-friendly): self-built MIR, x86-64 backend, COFF/ELF encoder, `tess-link`, and a Tess runtime, removing LLVM/clang. **M18 (MIR, verifier, `--emit-mir`/`--no-link`) is implemented in `tessc`**; M19–M24 (backend, object files, runtime, linker, bootstrap mirror, LLVM removal) remain planned ([plan](design/plan/v0.5升级计划.md)). | 🚧 |
+| **v0.5** | Fully self-hosted compiler (AI-friendly). **M18 (MIR/verifier) and the M19 self-hosted x86-64 assembly backend are implemented in `tessc`; the LLVM/inkwell/llvm-sys/clang dependency has been removed from the Rust compiler.** M20–M24 (object-file encoder, runtime bootstrapping, `tess-link`, bootstrap mirror, DWARF/Windows resources) remain planned ([plan](design/plan/v0.5升级计划.md)). | 🚧 |
 
 Status: ✅ shipped · 🚧 in progress · 📋 planned.
 
@@ -307,7 +305,7 @@ Status: ✅ shipped · 🚧 in progress · 📋 planned.
 
 - Dynamic arrays use **reference-counted buffers with copy-on-write**: a value copy shares the buffer in O(1), and `push`/`set`/`sort`/indexed assignment call `ensure_unique` first. Array locals release their buffer at scope exit; a `[String]` buffer releases every string payload when its reference count reaches zero.
 - `for ... in` iterates over a shared snapshot, so reassigning the source inside the loop body cannot invalidate the iteration.
-- Inlining, scalar replacement, and escape analysis are provided by `clang -O2`; the compiler frontend does not duplicate them.
+- The M19 backend uses a stack-slot register allocation scheme and performs no inlining, scalar replacement, or escape analysis yet; optimization passes are tracked for v0.6.
 - `String + String` and `String::chars()` (a UTF-8 scalar array) support writing a character-level frontend in Tess.
 - **Frontend bootstrap:** [`compiler-tess/`](compiler-tess/README.md) rewrites the lexer and parser in Tess (E1xxx/E2xxx, JSONL diagnostics), builds with `tessc`, matches the reference implementation on **error code + line/column range** across all syntax fixtures, and checks its own source.
 
@@ -376,7 +374,7 @@ Every diagnostic carries a 1-based line/column span. Diagnostics are sorted dete
 
 ## Known Limitations
 
-- **v0.5 MIR lowering is an initial M18 cut.** `--emit-mir` lowers non-generic functions, structs/enums, arrays, `match`, and references, and the LLVM backend remains the default. Generic functions, closures, and `?` propagation are rejected with `E4008`; M19–M24 (x86-64 backend, object files, Tess runtime, `tess-link`, bootstrap mirror, LLVM removal) are not implemented yet.
+- **v0.5 backend coverage.** The default `build`/`run` path now uses MIR + self-hosted x86-64 assembly (Linux x86-64; GNU `as` + `cc`). Generic functions, closures, `?` propagation, cross-module constants, `std` host APIs (for example `std::fs`), cdylib/plugin builds, `tess test`, DWARF debug info, and Windows resource embedding are not implemented yet and fail with explicit errors. `compiler-tess` still emits textual LLVM IR and is queued for the M23 bootstrap mirror.
 - **Borrow checking is conservative.** It covers assignment-target mutability, `&var` validity, conflicting borrows within a single call, references only as function parameters (storing a borrow in a local binding is rejected), and liveness of stored borrows across statements within their scope. Control-flow-sensitive analysis is not implemented.
 - **Multi-file modules are supported by both compilers.** Each compiler loads a static module graph: relative-path imports (`import "util.tess" as util;`), `pub` visibility (`E3002`), cycle/alias diagnostics (`E3007`/`E3008`), module-keyed types and symbols, and `E3010`/`E3011`. `--stdlib-dir <dir>` (repeatable, absolute) or `TESS_STDLIB` (semicolon-separated) resolves `import std::<name>;` from `<root>/<name>.tess`; `tess stdlib [std::<name>]` reports the resolution. `compiler-tess` mirrors the same rules and uses imports to connect its own sources ([plan](design/plan/v0.4升级计划.md)).
 - **Some language features have limited support.** `unsafe` blocks and non-capturing lambdas are supported; lambdas that capture outer variables are rejected with `E4008`, and `std::map`/`std::json` are not implemented. Float and character literals (including arithmetic, comparisons, casts, and formatting) are supported.

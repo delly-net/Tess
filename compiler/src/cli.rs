@@ -90,10 +90,9 @@ impl TestFormat {
 struct Options {
     json: bool,
     syntax_only: bool,
-    emit_llvm: bool,
+    emit_asm: bool,
     emit_mir: bool,
     no_link: bool,
-    llvm_only: bool,
     debug: bool,
     json_errors: bool,
     check: bool,
@@ -130,7 +129,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M18)");
+                println!("tessc {VERSION} (M0-M19)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -144,10 +143,15 @@ fn run(args: &[String]) -> Result<u8, String> {
                 options.json = parse_diagnostics_format(&arg["--diagnostics=".len()..])?;
             }
             "--syntax-only" => options.syntax_only = true,
-            "--emit-llvm" => options.emit_llvm = true,
+            "--emit-llvm" | "--llvm-only" => {
+                eprintln!(
+                    "tessc: LLVM output was removed in v0.5; use `--emit-mir` or `--emit-asm`"
+                );
+                return Ok(2);
+            }
+            "--emit-asm" => options.emit_asm = true,
             "--emit-mir" => options.emit_mir = true,
             "--no-link" => options.no_link = true,
-            "--llvm-only" => options.llvm_only = true,
             "--debug" => options.debug = true,
             "--json-errors" => options.json_errors = true,
             "--check" => options.check = true,
@@ -636,9 +640,6 @@ fn prepare_plugins(
         checked.plugins.bridge = Some(crate::plugin::bridge_source(&checked.plugins.specs, mode));
         return Ok(0);
     }
-    if options.llvm_only {
-        return Ok(0);
-    }
     let manifest_dir = checked
         .plugins
         .manifest_dir
@@ -712,7 +713,7 @@ fn prepare_plugins(
             &table,
             &source_path,
             &lib_path,
-            options.emit_llvm,
+            options.emit_asm,
             &plugin_options,
             &artifacts.export_c,
             &artifacts.info_c,
@@ -751,9 +752,7 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
         .clone()
         .unwrap_or_else(|| default_output(&source_path));
 
-    // M18: emit the target-independent MIR before the existing LLVM pipeline.
-    // `--emit-mir` is intentionally additive: the program is still built with
-    // the current default backend, so existing behaviour is unchanged.
+    // M18: optionally emit the target-independent MIR before assembly.
     if options.emit_mir {
         let target = crate::plugin::target_triple();
         match crate::lower::lower_program(&checked.loaded.graph.lowered, &checked.table, &target) {
@@ -788,8 +787,8 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
     // `--no-link` stops after the highest requested artifact. In this M18 cut
     // the only target-independent artifact is the `.mir` file.
     if options.no_link {
-        if !options.emit_mir && !options.emit_llvm {
-            return Err("`--no-link` requires `--emit-mir` or `--emit-llvm`".to_string());
+        if !options.emit_mir && !options.emit_asm {
+            return Err("`--no-link` requires `--emit-mir` or `--emit-asm`".to_string());
         }
         return Ok(0);
     }
@@ -799,43 +798,12 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
         return Ok(plugin_status);
     }
 
-    if options.llvm_only {
-        let module_name = output
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("program");
-        let ir = codegen::generate_llvm_typed_with(
-            &checked.loaded.graph.lowered,
-            module_name,
-            &checked.table,
-            &codegen_options(
-                options,
-                &source_path,
-                &checked.loaded.graph.module_ids,
-                &checked.plugins,
-            ),
-        )
-        .map_err(|diagnostics| {
-            let mapped = diagnostics
-                .into_iter()
-                .map(|diagnostic| checked.loaded.graph.map_lowered_diagnostic(diagnostic))
-                .collect::<Vec<_>>();
-            print_module_diagnostics(&mapped, &checked.loaded.graph, options.json);
-            "code generation failed".to_string()
-        })?;
-        let ll_path = output.with_extension("ll");
-        fs::write(&ll_path, ir)
-            .map_err(|err| format!("cannot write {}: {err}", ll_path.display()))?;
-        println!("emitted {}", ll_path.display());
-        return Ok(0);
-    }
-
     match codegen::build_executable_typed_with(
         &checked.loaded.graph.lowered,
         &checked.table,
         &source_path,
         &output,
-        options.emit_llvm,
+        options.emit_asm,
         &codegen_options(
             options,
             &source_path,
@@ -896,7 +864,7 @@ fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
         &checked.table,
         &source_path,
         &executable,
-        options.emit_llvm,
+        options.emit_asm,
         &codegen_options(
             options,
             &source_path,
@@ -1030,7 +998,7 @@ fn run_test(paths: &[String], options: &Options) -> Result<u8, String> {
             &suite.table,
             &suite.file,
             &executable,
-            options.emit_llvm,
+            options.emit_asm,
             &codegen_options(
                 options,
                 &suite.file,
@@ -1581,32 +1549,12 @@ fn run_build_lib(options: &Options) -> Result<u8, String> {
         dynamic_plugins: false,
     };
 
-    if options.llvm_only {
-        let ir = codegen::generate_library_ir(
-            &project.program,
-            &artifacts.package_name,
-            &project.table,
-            &codegen_options,
-        )
-        .map_err(|diagnostics| {
-            let source = &project.source;
-            let display = project.source_path.to_string_lossy().to_string();
-            print_diagnostics(&diagnostics, &display, source, options.json);
-            "code generation failed".to_string()
-        })?;
-        let ll_path = lib_path.with_extension("ll");
-        fs::write(&ll_path, ir)
-            .map_err(|err| format!("cannot write {}: {err}", ll_path.display()))?;
-        println!("emitted {}", ll_path.display());
-        return Ok(0);
-    }
-
     match codegen::build_shared_library_typed_with(
         &project.program,
         &project.table,
         &project.source_path,
         &lib_path,
-        options.emit_llvm,
+        options.emit_asm,
         &codegen_options,
         &artifacts.export_c,
         &artifacts.info_c,
@@ -1695,9 +1643,9 @@ fn verify_with_library(manifest_text: &str, library: &Path) -> Result<u8, String
             return Ok(1);
         }
     };
-    let Some(clang) = codegen::find_clang() else {
+    let Some(clang) = codegen::find_cc() else {
         eprintln!(
-            "abi verify: clang not found; cannot inspect `{}`",
+            "abi verify: C compiler not found; cannot inspect `{}`",
             library.display()
         );
         return Ok(2);
@@ -1718,7 +1666,7 @@ fn verify_with_library(manifest_text: &str, library: &Path) -> Result<u8, String
     }
     let compile = command
         .output()
-        .map_err(|err| format!("cannot run clang: {err}"))?;
+        .map_err(|err| format!("cannot run C compiler: {err}"))?;
     if !compile.status.success() {
         let _ = fs::remove_dir_all(&dir);
         eprintln!(
@@ -1910,21 +1858,21 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M18)
+        "tessc {VERSION} — Tess compiler (M0-M19, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
-           tessc build [-o <output>] [--link-arg <arg>]... [--emit-llvm] [--emit-mir]
+           tessc build [-o <output>] [--link-arg <arg>]... [--emit-asm] [--emit-mir]
                        [--no-link] [--debug] [--json-errors] [--manifest <path>]
                        [--plugin-mode=dynamic|static] <file.tess>
            tessc run [--debug] [--json-errors] [--manifest <path>]
                      [--plugin-mode=dynamic|static] <file.tess> [-- <program args>...]
-           tessc test [--format=tap|json] [--emit-llvm] <file-or-directory>...
+           tessc test [--format=tap|json] <file-or-directory>...
            tessc fmt [--check] <file-or-directory>...
            tessc doc [--format=md|html] [-o <dir>] <file-or-directory>...
            tessc dap [<file.tess>] [-- <program args>...]
            tessc check --lib [--manifest <path>]
-           tessc build --lib [--manifest <path>] [-o <dir>] [--emit-llvm] [--llvm-only]
+           tessc build --lib [--manifest <path>] [-o <dir>]
            tessc abi verify <file.tessabi.json> [--library <path>]
            tessc abi diff <a.json> <b.json>
 
@@ -1935,8 +1883,8 @@ fn print_help() {
            --diagnostics=human     Emit human-readable diagnostics (default)
            --syntax-only           Only lex and parse (skip M1 semantic checks)
            -o, --output <path>     Output path for `build` or output directory for `doc`
-           --link-arg <arg>        Extra argument for the `clang` link step (repeatable)
-           --emit-llvm             Also write the generated LLVM IR (`.ll`)
+           --link-arg <arg>        Extra argument for the `cc` link step (repeatable)
+           --emit-asm              Also write the generated x86-64 assembly (`.s`)
            --emit-mir              Also write the target-independent MIR (`.mir`, M18)
            --no-link               Stop after the highest requested artifact (`--emit-*`)
            --debug                 Emit DWARF line tables and compile at -O0
@@ -1947,7 +1895,6 @@ fn print_help() {
            --lib                    Build/check a cdylib from `tess.toml`
            --manifest <path>        Manifest path for `--lib` or host plugins (default `tess.toml`)
            --plugin-mode=MODE       `build`/`run`: dynamic|static (overrides `[build] plugin-mode`)
-           --llvm-only              `build --lib`: write the `.ll` only
            --library <path>         `abi verify`: cross-check a loaded library (M12)
 "
     );

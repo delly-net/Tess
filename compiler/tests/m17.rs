@@ -7,7 +7,7 @@ use std::path::Path;
 
 use common::*;
 use tessc::check;
-use tessc::codegen::{generate_llvm_typed_with, CodegenOptions};
+use tessc::codegen::{generate_assembly, CodegenOptions};
 use tessc::module;
 
 fn roots(dirs: &[&Path]) -> module::StdlibRoots {
@@ -17,7 +17,7 @@ fn roots(dirs: &[&Path]) -> module::StdlibRoots {
     }
 }
 
-fn ir_with(path: &Path, roots: &module::StdlibRoots) -> String {
+fn asm_with(path: &Path, roots: &module::StdlibRoots) -> String {
     let loaded = module::load_graph(path, roots).expect("load graph");
     assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
     let (diagnostics, table) = check::check_program_typed(&loaded.graph.lowered);
@@ -27,8 +27,7 @@ fn ir_with(path: &Path, roots: &module::StdlibRoots) -> String {
         module_ids: loaded.graph.module_ids.clone(),
         ..CodegenOptions::default()
     };
-    generate_llvm_typed_with(&loaded.graph.lowered, "program", &table, &options)
-        .expect("generate IR")
+    generate_assembly(&loaded.graph.lowered, &table, &options).expect("generate assembly")
 }
 
 #[test]
@@ -198,8 +197,8 @@ fn ir_is_identical_across_physical_roots() {
     let copied = temp_dir("root-copy");
     copy_tree(&root_a, &copied);
     let main = fixture("stdlib/main/ok.tess");
-    let first = ir_with(&main, &roots(&[&root_a]));
-    let second = ir_with(&main, &roots(&[&copied]));
+    let first = asm_with(&main, &roots(&[&root_a]));
+    let second = asm_with(&main, &roots(&[&copied]));
     assert_eq!(first, second);
     let _ = std::fs::remove_dir_all(&copied);
 }
