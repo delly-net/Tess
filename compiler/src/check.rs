@@ -449,6 +449,9 @@ struct Checker {
     recorded: Vec<(Span, Ty)>,
     /// Compiler-generated extern functions whose empty bodies must be skipped.
     externs: std::collections::HashSet<String>,
+    /// Nesting depth of `unsafe { ... }` blocks; the M21 memory intrinsics are
+    /// only available while this is non-zero.
+    unsafe_depth: usize,
 }
 
 impl Checker {
@@ -471,6 +474,7 @@ impl Checker {
             current_module: String::new(),
             recorded: Vec::new(),
             externs: std::collections::HashSet::new(),
+            unsafe_depth: 0,
         };
         checker.install_prelude();
         checker
@@ -604,6 +608,13 @@ impl Checker {
             "assert".to_string(),
             simple_fn(vec![bool_ty.clone(), string.clone()], unit.clone()),
         );
+
+        // M21A: unsafe memory intrinsics. They are ordinary prelude functions
+        // for typing purposes and are rejected outside `unsafe` by
+        // `infer_path_call`/`infer_path_value`.
+        for (name, params, ret) in unsafe_builtin_signatures(&int, &unit) {
+            self.functions.insert(name, simple_fn(params, ret));
+        }
 
         let mut cli = HashMap::new();
         cli.insert("args".to_string(), simple_fn(vec![], string_array.clone()));
@@ -2138,7 +2149,9 @@ impl Checker {
             }
             ExprKind::Paren(inner) => self.infer_expr(inner),
             ExprKind::UnsafeBlock(block) => {
+                self.unsafe_depth += 1;
                 self.check_block(block, true);
+                self.unsafe_depth -= 1;
                 Ty::Unit
             }
             ExprKind::Error => Ty::Error,
@@ -2152,6 +2165,14 @@ impl Checker {
         }
         if segments.len() == 1 {
             let name = &segments[0].name;
+            if is_unsafe_builtin(name) && self.unsafe_depth == 0 && self.lookup_var(name).is_none()
+            {
+                self.error(
+                    "E4008",
+                    format!("unsafe builtin `{name}` is only allowed inside an `unsafe` block"),
+                    path.span,
+                );
+            }
             if let Some(var) = self.lookup_var(name) {
                 return var.ty;
             }
@@ -2319,6 +2340,16 @@ impl Checker {
                     return Ty::Result(Box::new(ok), Box::new(err));
                 }
                 _ => {}
+            }
+            if is_unsafe_builtin(&name)
+                && self.unsafe_depth == 0
+                && self.lookup_var(&name).is_none()
+            {
+                self.error(
+                    "E4008",
+                    format!("unsafe builtin `{name}` is only allowed inside an `unsafe` block"),
+                    span,
+                );
             }
             if let Some(var) = self.lookup_var(&name) {
                 return self.call_value(var.ty, args, span);
@@ -3620,7 +3651,44 @@ fn is_reserved_type(name: &str) -> bool {
 }
 
 fn is_prelude_fn(name: &str) -> bool {
-    matches!(name, "print" | "eprint" | "eprintln" | "panic" | "assert")
+    matches!(name, "print" | "eprint" | "eprintln" | "panic" | "assert") || is_unsafe_builtin(name)
+}
+
+/// True for the M21A memory intrinsics; they may only be called from inside an
+/// `unsafe` block.
+pub(crate) fn is_unsafe_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "ptr_from_int"
+            | "ptr_to_int"
+            | "ptr_add"
+            | "load_u8"
+            | "store_u8"
+            | "load_i64"
+            | "store_i64"
+            | "memcpy"
+            | "memmove"
+            | "memset"
+    )
+}
+
+/// Type signatures of the unsafe memory intrinsics, expressed with the
+/// prelude `Int`/`Unit` types.
+fn unsafe_builtin_signatures(int: &Ty, unit: &Ty) -> Vec<(String, Vec<Ty>, Ty)> {
+    let i = || int.clone();
+    let u = || unit.clone();
+    vec![
+        ("ptr_from_int".to_string(), vec![i()], i()),
+        ("ptr_to_int".to_string(), vec![i()], i()),
+        ("ptr_add".to_string(), vec![i(), i()], i()),
+        ("load_u8".to_string(), vec![i()], i()),
+        ("store_u8".to_string(), vec![i(), i()], u()),
+        ("load_i64".to_string(), vec![i()], i()),
+        ("store_i64".to_string(), vec![i(), i()], u()),
+        ("memcpy".to_string(), vec![i(), i(), i()], u()),
+        ("memmove".to_string(), vec![i(), i(), i()], u()),
+        ("memset".to_string(), vec![i(), i(), i()], u()),
+    ]
 }
 
 fn type_path_name(ty: &TypeExpr) -> Option<String> {

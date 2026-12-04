@@ -1,0 +1,83 @@
+// Tess runtime — core memory allocator (v0.5 M21A, first slice).
+//
+// This module is compiled by `tessc build-runtime`, not by the normal
+// `tessc build` path. The two `__tess_rt_*` declarations at the top are
+// compiler-injected externs: their empty bodies are skipped by the checker and
+// their calls are mapped to the platform shim symbols `tess_rt_state`,
+// `tess_rt_arena` and `tess_rt_arena_len`.
+//
+// M21A scope: a fixed 64 KiB arena and a first-fit free list. There is no
+// mmap/munmap, no block coalescing and no thread safety yet; those remain M21
+// work. The exported `tess_alloc`/`tess_free` symbols match the runtime ABI
+// consumed by generated code and the C consumers.
+
+fn __tess_rt_state() -> Int {
+}
+
+fn __tess_rt_arena() -> Int {
+}
+
+fn __tess_rt_arena_len() -> Int {
+}
+
+/// Round a requested size up to a 16-byte multiple.
+fn rt_align16(value: Int) -> Int {
+    return ((value + 15) / 16) * 16;
+}
+
+/// Allocate `size` bytes, returning 0 when the arena is exhausted.
+pub fn tess_alloc(size: Int) -> Int {
+    var result: Int = 0;
+    unsafe {
+        let state: Int = __tess_rt_state();
+        let need: Int = rt_align16(size);
+        var previous: Int = 0;
+        var current: Int = load_i64(state);
+        while (current != 0) {
+            let block_size: Int = load_i64(current);
+            let next_block: Int = load_i64(ptr_add(current, 8));
+            if (block_size >= need) {
+                if (previous == 0) {
+                    store_i64(state, next_block);
+                } else {
+                    store_i64(ptr_add(previous, 8), next_block);
+                }
+                result = ptr_add(current, 16);
+                current = 0;
+            } else {
+                previous = current;
+                current = next_block;
+            }
+        }
+        if (result == 0) {
+            let arena: Int = __tess_rt_arena();
+            let arena_len: Int = __tess_rt_arena_len();
+            var cursor: Int = load_i64(ptr_add(state, 8));
+            if (cursor == 0) {
+                cursor = arena;
+            }
+            let total: Int = need + 16;
+            let end: Int = ptr_add(arena, arena_len);
+            if (ptr_to_int(ptr_add(cursor, total)) <= ptr_to_int(end)) {
+                store_i64(ptr_add(state, 8), ptr_add(cursor, total));
+                store_i64(cursor, need);
+                result = ptr_add(cursor, 16);
+            }
+        }
+    };
+    return result;
+}
+
+/// Return a block to the free list. `pointer == 0` is a no-op.
+pub fn tess_free(pointer: Int) -> Unit {
+    if (pointer == 0) {
+        return;
+    }
+    unsafe {
+        let state: Int = __tess_rt_state();
+        let block: Int = ptr_add(pointer, 0 - 16);
+        store_i64(ptr_add(block, 8), load_i64(state));
+        store_i64(state, block);
+    };
+    return;
+}

@@ -6,6 +6,7 @@
 //! readers exist for `tess-objdump` and for tests that use the system linker as
 //! an oracle.
 
+pub mod archive;
 pub mod coff;
 pub mod elf;
 

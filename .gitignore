@@ -6,3 +6,4 @@ compiler-tess/build/
 demo/**/*.exe
 output/
 dist/
+runtime/prebuilt/

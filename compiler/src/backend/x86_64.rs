@@ -31,25 +31,41 @@ const FP_REGS: [&str; 8] = [
 
 /// Emit a complete assembly unit for `program`.
 pub fn emit_program(program: &MirProgram, json_errors: bool) -> Result<String, String> {
+    emit_program_impl(program, json_errors, true)
+}
+
+/// Emit a library/module assembly unit (no `main` entry point or wrapper).
+/// Used by `tessc build-runtime` (M21A).
+pub fn emit_module(program: &MirProgram, json_errors: bool) -> Result<String, String> {
+    emit_program_impl(program, json_errors, false)
+}
+
+fn emit_program_impl(
+    program: &MirProgram,
+    json_errors: bool,
+    require_main: bool,
+) -> Result<String, String> {
     validate_target(&program.target)?;
-    let Some(main) = program
-        .functions
-        .iter()
-        .find(|function| function.symbol == "tess_fn_main")
-    else {
-        return Err("E3001: missing `main` function".to_string());
-    };
-    if !main.params.is_empty() {
-        return Err(
-            "E4008: `main` signatures with parameters are not supported by the MIR backend"
-                .to_string(),
-        );
-    }
-    if main.ret != MirTy::Unit {
-        return Err(
-            "E4008: the MIR backend only supports `main` returning `Unit` (Result mains are pending)"
-                .to_string(),
-        );
+    if require_main {
+        let Some(main) = program
+            .functions
+            .iter()
+            .find(|function| function.symbol == "tess_fn_main")
+        else {
+            return Err("E3001: missing `main` function".to_string());
+        };
+        if !main.params.is_empty() {
+            return Err(
+                "E4008: `main` signatures with parameters are not supported by the MIR backend"
+                    .to_string(),
+            );
+        }
+        if main.ret != MirTy::Unit {
+            return Err(
+                "E4008: the MIR backend only supports `main` returning `Unit` (Result mains are pending)"
+                    .to_string(),
+            );
+        }
     }
 
     let strings = collect_strings(program);
@@ -65,7 +81,9 @@ pub fn emit_program(program: &MirProgram, json_errors: bool) -> Result<String, S
         FnEmitter::new(function, &strings)?.emit(&mut out)?;
     }
 
-    emit_main_wrapper(&mut out, json_errors);
+    if require_main {
+        emit_main_wrapper(&mut out, json_errors);
+    }
     out.push_str("\t.section .note.GNU-stack,\"\",@progbits\n");
     Ok(out)
 }
@@ -382,16 +400,29 @@ impl<'a> FnEmitter<'a> {
                 self.store(out, *dst, "%rax");
                 Ok(())
             }
-            MirInstr::Load { dst, ptr, .. } => {
+            MirInstr::Load { dst, ty, ptr } => {
                 self.load(out, *ptr, "%rax");
-                out.push_str("\tmovq (%rax), %rax\n");
+                match ty {
+                    MirTy::I8 => out.push_str("\tmovsbq (%rax), %rax\n"),
+                    MirTy::U8 | MirTy::Bool => out.push_str("\tmovzbq (%rax), %rax\n"),
+                    MirTy::I16 => out.push_str("\tmovswq (%rax), %rax\n"),
+                    MirTy::U16 => out.push_str("\tmovzwq (%rax), %rax\n"),
+                    MirTy::I32 => out.push_str("\tmovslq (%rax), %rax\n"),
+                    MirTy::U32 | MirTy::Char => out.push_str("\tmovl (%rax), %eax\n"),
+                    _ => out.push_str("\tmovq (%rax), %rax\n"),
+                }
                 self.store(out, *dst, "%rax");
                 Ok(())
             }
-            MirInstr::Store { ptr, value, .. } => {
+            MirInstr::Store { ty, ptr, value } => {
                 self.load(out, *value, "%rax");
                 self.load(out, *ptr, "%rcx");
-                out.push_str("\tmovq %rax, (%rcx)\n");
+                match ty {
+                    MirTy::I8 | MirTy::U8 | MirTy::Bool => out.push_str("\tmovb %al, (%rcx)\n"),
+                    MirTy::I16 | MirTy::U16 => out.push_str("\tmovw %ax, (%rcx)\n"),
+                    MirTy::I32 | MirTy::U32 | MirTy::Char => out.push_str("\tmovl %eax, (%rcx)\n"),
+                    _ => out.push_str("\tmovq %rax, (%rcx)\n"),
+                }
                 Ok(())
             }
             MirInstr::PtrOffset {
@@ -553,6 +584,44 @@ impl<'a> FnEmitter<'a> {
                 writeln!(out, "{ok}:").ok();
                 self.load(out, *value, "%r10");
                 out.push_str("\tmovq 8(%rax), %rax\n\tmovq %r10, (%rax, %rcx, 8)\n");
+                Ok(())
+            }
+            MirInstr::MemCopy { dst, src, len } => {
+                self.load(out, *dst, "%rdi");
+                self.load(out, *src, "%rsi");
+                self.load(out, *len, "%rcx");
+                out.push_str("\trep movsb\n");
+                Ok(())
+            }
+            MirInstr::MemSet { dst, value, len } => {
+                self.load(out, *dst, "%rdi");
+                self.load(out, *value, "%rax");
+                self.load(out, *len, "%rcx");
+                out.push_str("\trep stosb\n");
+                Ok(())
+            }
+            MirInstr::MemMove { dst, src, len } => {
+                self.load(out, *dst, "%rdi");
+                self.load(out, *src, "%rsi");
+                self.load(out, *len, "%rcx");
+                let forward = self.fresh("memmove_fwd");
+                let done = self.fresh("memmove_done");
+                // `rep movsb` is forward-only: use it directly when the
+                // destination does not lie above the source, otherwise copy
+                // backwards with the direction flag set.
+                out.push_str("\tcmpq %rsi, %rdi\n");
+                writeln!(out, "\tjbe {forward}").ok();
+                out.push_str(
+                    "\tmovq %rdi, %rax\n\taddq %rcx, %rax\n\tsubq $1, %rax\n\tmovq %rax, %rdi\n",
+                );
+                out.push_str(
+                    "\tmovq %rsi, %rax\n\taddq %rcx, %rax\n\tsubq $1, %rax\n\tmovq %rax, %rsi\n",
+                );
+                out.push_str("\tstd\n\trep movsb\n\tcld\n");
+                writeln!(out, "\tjmp {done}").ok();
+                writeln!(out, "{forward}:").ok();
+                out.push_str("\trep movsb\n");
+                writeln!(out, "{done}:").ok();
                 Ok(())
             }
             MirInstr::RuntimeCall {

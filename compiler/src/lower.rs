@@ -23,7 +23,7 @@
 //! to the MIR optimisation/runtime stages (M19–M21): this pass keeps ownership
 //! information implicit, exactly like the current LLVM lowering does.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ast::*;
 use crate::check::TypeTable;
@@ -39,6 +39,20 @@ pub fn lower_program(
     table: &TypeTable,
     target: &str,
 ) -> Result<MirProgram, Vec<Diagnostic>> {
+    lower_program_with_externs(program, table, target, &HashSet::new(), &HashMap::new())
+}
+
+/// Lower a typed program while treating `extern_names` as compiler-generated
+/// declarations (empty bodies are skipped) and mapping calls through
+/// `extern_symbols` to their real platform symbols. M21A uses this for
+/// `tessc build-runtime`; ordinary user builds pass empty maps.
+pub fn lower_program_with_externs(
+    program: &Program,
+    table: &TypeTable,
+    target: &str,
+    extern_names: &HashSet<String>,
+    extern_symbols: &HashMap<String, String>,
+) -> Result<MirProgram, Vec<Diagnostic>> {
     let decls = DeclInfo::collect(program);
     let mut module = MirProgram::new(target);
     let mut diagnostics = Vec::new();
@@ -46,12 +60,16 @@ pub fn lower_program(
     for decl in &program.decls {
         match decl {
             Decl::Fn(function) => {
+                if extern_names.contains(&function.name.name) {
+                    continue;
+                }
                 lower_function(
                     program,
                     table,
                     &decls,
                     None,
                     function,
+                    extern_symbols,
                     &mut module,
                     &mut diagnostics,
                 );
@@ -65,6 +83,7 @@ pub fn lower_program(
                         &decls,
                         self_name.as_deref(),
                         method,
+                        extern_symbols,
                         &mut module,
                         &mut diagnostics,
                     );
@@ -92,6 +111,29 @@ pub fn lower_program(
     }
 
     Ok(module)
+}
+
+/// Rename function symbols and direct call targets. Used by `build-runtime` to
+/// expose `pub fn tess_alloc` as the C symbol `tess_alloc`; deterministic and
+/// applied after lowering, before verification.
+pub fn rename_symbols(program: &mut MirProgram, map: &HashMap<String, String>) {
+    if map.is_empty() {
+        return;
+    }
+    for function in &mut program.functions {
+        if let Some(new) = map.get(&function.symbol) {
+            function.symbol = new.clone();
+        }
+        for block in &mut function.blocks {
+            for instr in &mut block.instrs {
+                if let MirInstr::Call { symbol, .. } = instr {
+                    if let Some(new) = map.get(symbol) {
+                        *symbol = new.clone();
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +290,10 @@ struct Lowerer<'a> {
     scopes: Vec<HashMap<String, VarInfo>>,
     loops: Vec<LoopContext>,
     function: MirFunction,
+    /// Nesting depth of `unsafe { ... }` blocks (M21A memory intrinsics).
+    unsafe_depth: usize,
+    /// Compiler-injected extern name -> platform symbol (build-runtime only).
+    extern_symbols: &'a HashMap<String, String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -257,6 +303,7 @@ fn lower_function(
     decls: &DeclInfo,
     self_type: Option<&str>,
     function: &FnDecl,
+    extern_symbols: &HashMap<String, String>,
     module: &mut MirProgram,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -300,6 +347,8 @@ fn lower_function(
             span: function.span,
             export: matches!(function.visibility, Visibility::Public),
         },
+        unsafe_depth: 0,
+        extern_symbols,
     };
 
     // Resolve the return type first.
@@ -1543,7 +1592,9 @@ impl<'a> Lowerer<'a> {
             )),
             ExprKind::Paren(inner) => self.lower_expr(inner, hint),
             ExprKind::UnsafeBlock(block) => {
+                self.unsafe_depth += 1;
                 self.lower_block(block, true)?;
+                self.unsafe_depth -= 1;
                 let dst = self.temp();
                 self.emit(MirInstr::Const {
                     dst,
@@ -1622,7 +1673,11 @@ impl<'a> Lowerer<'a> {
         // lowered.
         if let ExprKind::Path(path) = &callee.kind {
             if path.segments.len() == 1 {
-                match path.segments[0].name.as_str() {
+                let name = path.segments[0].name.as_str();
+                if crate::check::is_unsafe_builtin(name) {
+                    return self.lower_unsafe_builtin(expr, name, args);
+                }
+                match name {
                     "format" => return self.lower_format(expr, args),
                     "assert" => return self.lower_assert(expr, args),
                     _ => {}
@@ -1681,7 +1736,22 @@ impl<'a> Lowerer<'a> {
                         return Ok(dst);
                     }
                 }
-                let symbol = call_symbol(path, self.decls);
+                let mut symbol = call_symbol(path, self.decls);
+                // Extern declarations resolve to `tess_fn_<name>` because they
+                // live in the declaration table; look them up by both the
+                // canonical symbol and the bare source name.
+                let bare = path
+                    .segments
+                    .last()
+                    .map(|segment| segment.name.as_str())
+                    .unwrap_or_default();
+                if let Some(mapped) = self
+                    .extern_symbols
+                    .get(&symbol)
+                    .or_else(|| self.extern_symbols.get(bare))
+                {
+                    symbol = mapped.clone();
+                }
                 let dst = if matches!(ret, MirTy::Unit) {
                     None
                 } else {
@@ -1735,6 +1805,152 @@ impl<'a> Lowerer<'a> {
                 }))
             }
         }
+    }
+
+    /// Lower the M21A unsafe memory intrinsics. The checker has already
+    /// enforced argument counts and the `unsafe` context; lowering repeats the
+    /// context check so direct `lower_program` callers cannot bypass it.
+    fn lower_unsafe_builtin(
+        &mut self,
+        expr: &Expr,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<VReg, Diagnostic> {
+        if self.unsafe_depth == 0 {
+            return Err(Diagnostic::error(
+                "E4008",
+                format!("unsafe builtin `{name}` is only allowed inside an `unsafe` block"),
+                expr.span,
+            ));
+        }
+        let mut regs = Vec::with_capacity(args.len());
+        for arg in args {
+            regs.push(self.lower_expr(arg, None)?);
+        }
+        let expect = |count: usize| -> Result<(), Diagnostic> {
+            if regs.len() == count {
+                Ok(())
+            } else {
+                Err(Diagnostic::error(
+                    "E4002",
+                    format!("`{name}` expects {count} argument(s)"),
+                    expr.span,
+                ))
+            }
+        };
+        let dst = self.temp();
+        match name {
+            "ptr_from_int" | "ptr_to_int" => {
+                expect(1)?;
+                self.emit(MirInstr::Copy {
+                    dst,
+                    ty: MirTy::I64,
+                    src: regs[0],
+                });
+                Ok(dst)
+            }
+            "ptr_add" => {
+                expect(2)?;
+                self.emit(MirInstr::Binary {
+                    dst,
+                    ty: MirTy::I64,
+                    op: BinOp::Add,
+                    lhs: regs[0],
+                    rhs: regs[1],
+                    checked: false,
+                });
+                Ok(dst)
+            }
+            "load_u8" => {
+                expect(1)?;
+                let raw = self.temp();
+                self.emit(MirInstr::Load {
+                    dst: raw,
+                    ty: MirTy::U8,
+                    ptr: regs[0],
+                });
+                self.emit(MirInstr::Cast {
+                    dst,
+                    from: MirTy::U8,
+                    to: MirTy::I64,
+                    kind: CastKind::ZExt,
+                    value: raw,
+                });
+                Ok(dst)
+            }
+            "load_i64" => {
+                expect(1)?;
+                self.emit(MirInstr::Load {
+                    dst,
+                    ty: MirTy::I64,
+                    ptr: regs[0],
+                });
+                Ok(dst)
+            }
+            "store_u8" => {
+                expect(2)?;
+                let byte = self.temp();
+                self.emit(MirInstr::Cast {
+                    dst: byte,
+                    from: MirTy::I64,
+                    to: MirTy::U8,
+                    kind: CastKind::Trunc,
+                    value: regs[1],
+                });
+                self.emit(MirInstr::Store {
+                    ty: MirTy::U8,
+                    ptr: regs[0],
+                    value: byte,
+                });
+                Ok(self.unit_temp())
+            }
+            "store_i64" => {
+                expect(2)?;
+                self.emit(MirInstr::Store {
+                    ty: MirTy::I64,
+                    ptr: regs[0],
+                    value: regs[1],
+                });
+                Ok(self.unit_temp())
+            }
+            "memcpy" | "memmove" | "memset" => {
+                expect(3)?;
+                let instr = match name {
+                    "memcpy" => MirInstr::MemCopy {
+                        dst: regs[0],
+                        src: regs[1],
+                        len: regs[2],
+                    },
+                    "memmove" => MirInstr::MemMove {
+                        dst: regs[0],
+                        src: regs[1],
+                        len: regs[2],
+                    },
+                    _ => MirInstr::MemSet {
+                        dst: regs[0],
+                        value: regs[1],
+                        len: regs[2],
+                    },
+                };
+                self.emit(instr);
+                Ok(self.unit_temp())
+            }
+            _ => Err(Diagnostic::error(
+                "E4008",
+                format!("unsupported unsafe builtin `{name}`"),
+                expr.span,
+            )),
+        }
+    }
+
+    fn unit_temp(&mut self) -> VReg {
+        let dst = self.temp();
+        self.emit(MirInstr::Const {
+            dst,
+            ty: MirTy::Unit,
+            value: Const::Unit,
+        });
+        dst
     }
 
     fn lower_method_call(

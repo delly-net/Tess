@@ -302,17 +302,19 @@ fn check_instr_types(
         }
         MirInstr::Load { dst, ty, ptr } => {
             if let Some(ptr_ty) = operand_type(defs, *ptr) {
-                if ptr_ty != MirTy::ptr(ty.clone()) {
+                // M21A unsafe intrinsics carry raw addresses as `Int`; the
+                // typed pointer form remains valid for regular lowering.
+                if ptr_ty != MirTy::ptr(ty.clone()) && ptr_ty != MirTy::I64 {
                     push(format!(
-                        "load into v{dst}: pointer has type {ptr_ty}, expected ptr<{ty}>"
+                        "load into v{dst}: pointer has type {ptr_ty}, expected ptr<{ty}> or i64"
                     ));
                 }
             }
         }
         MirInstr::Store { ty, ptr, value } => {
             if let Some(ptr_ty) = operand_type(defs, *ptr) {
-                if ptr_ty != MirTy::ptr(ty.clone()) {
-                    push(format!("store through {ptr_ty}, expected ptr<{ty}>"));
+                if ptr_ty != MirTy::ptr(ty.clone()) && ptr_ty != MirTy::I64 {
+                    push(format!("store through {ptr_ty}, expected ptr<{ty}> or i64"));
                 }
             }
             if let Some(value_ty) = operand_type(defs, *value) {
@@ -544,6 +546,24 @@ fn check_instr_types(
             if let Some(value_ty) = operand_type(defs, *value) {
                 if !matches!(value_ty, MirTy::Ptr(_)) {
                     push(format!("enum_tag value has non-pointer type {value_ty}"));
+                }
+            }
+        }
+        MirInstr::MemCopy { dst, src, len } | MirInstr::MemMove { dst, src, len } => {
+            for (label, reg) in [("destination", *dst), ("source", *src), ("length", *len)] {
+                if let Some(ty) = operand_type(defs, reg) {
+                    if !ty.is_integer() && !matches!(ty, MirTy::Ptr(_)) {
+                        push(format!("{label} has non-address type {ty}"));
+                    }
+                }
+            }
+        }
+        MirInstr::MemSet { dst, value, len } => {
+            for (label, reg) in [("destination", *dst), ("value", *value), ("length", *len)] {
+                if let Some(ty) = operand_type(defs, reg) {
+                    if !ty.is_integer() && !matches!(ty, MirTy::Ptr(_)) {
+                        push(format!("{label} has non-integer type {ty}"));
+                    }
                 }
             }
         }

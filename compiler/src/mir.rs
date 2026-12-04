@@ -405,6 +405,12 @@ pub enum MirInstr {
         index: VReg,
         value: VReg,
     },
+    /// Copy `len` bytes from `src` to `dst` (non-overlapping).
+    MemCopy { dst: VReg, src: VReg, len: VReg },
+    /// Copy `len` bytes from `src` to `dst`, supporting overlap.
+    MemMove { dst: VReg, src: VReg, len: VReg },
+    /// Fill `len` bytes at `dst` with the low byte of `value`.
+    MemSet { dst: VReg, value: VReg, len: VReg },
     /// Runtime primitive call (ARC, panic, standard library).
     RuntimeCall {
         dst: Option<VReg>,
@@ -444,6 +450,9 @@ impl MirInstr {
             MirInstr::Store { .. }
             | MirInstr::FieldSet { .. }
             | MirInstr::ArraySet { .. }
+            | MirInstr::MemCopy { .. }
+            | MirInstr::MemMove { .. }
+            | MirInstr::MemSet { .. }
             | MirInstr::SourceLoc { .. } => None,
         }
     }
@@ -485,6 +494,10 @@ impl MirInstr {
                 value,
                 ..
             } => vec![*array, *index, *value],
+            MirInstr::MemCopy { dst, src, len } | MirInstr::MemMove { dst, src, len } => {
+                vec![*dst, *src, *len]
+            }
+            MirInstr::MemSet { dst, value, len } => vec![*dst, *value, *len],
         }
     }
 }
@@ -855,6 +868,15 @@ fn render_instr(instr: &MirInstr, strings: &BTreeMap<&str, usize>) -> String {
             index,
             value,
         } => format!("array_set {ty} v{array}, v{index}, v{value}"),
+        MirInstr::MemCopy { dst, src, len } => {
+            format!("memcpy v{dst}, v{src}, v{len}")
+        }
+        MirInstr::MemMove { dst, src, len } => {
+            format!("memmove v{dst}, v{src}, v{len}")
+        }
+        MirInstr::MemSet { dst, value, len } => {
+            format!("memset v{dst}, v{value}, v{len}")
+        }
         MirInstr::RuntimeCall {
             dst,
             symbol,

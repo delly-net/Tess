@@ -167,6 +167,21 @@ fn parse(source: &str, format: ObjectFormat) -> Result<Parsed, String> {
                         section,
                     });
                 }
+                "zero" => {
+                    let count: usize = rest
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("line {line_number}: bad .zero count `{rest}`"))?;
+                    if count > 16 * 1024 * 1024 {
+                        return Err(format!(
+                            "line {line_number}: .zero count {count} is too large"
+                        ));
+                    }
+                    items.push(Item {
+                        kind: ItemKind::Bytes(vec![0; count]),
+                        section,
+                    });
+                }
                 "byte" => {
                     let mut bytes = Vec::new();
                     for token in rest.split(',') {
@@ -211,6 +226,13 @@ fn parse(source: &str, format: ObjectFormat) -> Result<Parsed, String> {
         if mnemonic.is_empty() {
             continue;
         }
+        // `rep movsb` / `rep stosb` are written as two tokens but encode as a
+        // single prefixed instruction; normalise them before operand parsing.
+        let (mnemonic, rest) = match (mnemonic, rest.trim()) {
+            ("rep", "movsb") => ("rep_movsb", ""),
+            ("rep", "stosb") => ("rep_stosb", ""),
+            _ => (mnemonic, rest),
+        };
         let operands = parse_operands(rest, line_number)?;
         items.push(Item {
             kind: ItemKind::Instr {
@@ -719,6 +741,8 @@ fn encode_instruction(
     match mnemonic {
         "movq" => encode_movq(&mut out, operands)?,
         "movl" => encode_movl(&mut out, operands)?,
+        "movw" => encode_mov_width(&mut out, operands, 2)?,
+        "movb" => encode_mov_width(&mut out, operands, 1)?,
         "movabsq" => encode_movabsq(&mut out, operands)?,
         "movsbq" | "movswq" | "movslq" | "movzbq" | "movzwq" | "movzbl" => {
             encode_mov_extend(&mut out, mnemonic, operands)?
@@ -748,6 +772,10 @@ fn encode_instruction(
         "leave" => out.bytes.push(0xc9),
         "ud2" => out.bytes.extend_from_slice(&[0x0f, 0x0b]),
         "cqto" => out.bytes.extend_from_slice(&[0x48, 0x99]),
+        "rep_movsb" => out.bytes.extend_from_slice(&[0xf3, 0xa4]),
+        "rep_stosb" => out.bytes.extend_from_slice(&[0xf3, 0xaa]),
+        "std" => out.bytes.push(0xfd),
+        "cld" => out.bytes.push(0xfc),
         mnemonic if mnemonic.starts_with("set") => encode_setcc(&mut out, mnemonic, operands)?,
         mnemonic if is_sse(mnemonic) => encode_sse(&mut out, mnemonic, operands)?,
         other => return Err(format!("unsupported instruction `{other}`")),
@@ -985,6 +1013,33 @@ fn encode_movl(out: &mut Encoded, operands: &[Operand]) -> Result<(), String> {
             emit_mem(out, mem, *destination, &Labels::new(), 0, 0);
         }
         _ => return Err("unsupported `movl` operand combination".to_string()),
+    }
+    Ok(())
+}
+
+/// `movb`/`movw` for the 1/2-byte memory accesses emitted by the M21A unsafe
+/// load/store intrinsics.
+fn encode_mov_width(out: &mut Encoded, operands: &[Operand], width: u8) -> Result<(), String> {
+    if operands.len() != 2 {
+        return Err(format!("`mov{width}` expects two operands"));
+    }
+    match (&operands[0], &operands[1]) {
+        (Operand::Reg(Reg::Gpr(source, actual)), Operand::Mem(mem)) if *actual == width => {
+            emit_rex(out, false, *source, 0, mem.base.unwrap_or(0));
+            out.bytes.push(0x88);
+            emit_mem(out, mem, *source, &Labels::new(), 0, 0);
+        }
+        (Operand::Mem(mem), Operand::Reg(Reg::Gpr(destination, actual))) if *actual == width => {
+            emit_rex(out, false, *destination, 0, mem.base.unwrap_or(0));
+            out.bytes.push(0x8a);
+            emit_mem(out, mem, *destination, &Labels::new(), 0, 0);
+        }
+        _ => {
+            return Err(format!(
+                "unsupported `mov{}` operand combination",
+                if width == 1 { "b" } else { "w" }
+            ))
+        }
     }
     Ok(())
 }

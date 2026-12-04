@@ -37,6 +37,7 @@ enum Subcommand {
     Dap,
     Abi,
     Stdlib,
+    BuildRuntime,
 }
 
 impl Subcommand {
@@ -51,6 +52,7 @@ impl Subcommand {
             "dap" => Subcommand::Dap,
             "abi" => Subcommand::Abi,
             "stdlib" => Subcommand::Stdlib,
+            "build-runtime" => Subcommand::BuildRuntime,
             _ => return None,
         })
     }
@@ -66,6 +68,7 @@ impl Subcommand {
             Subcommand::Dap => "dap",
             Subcommand::Abi => "abi",
             Subcommand::Stdlib => "stdlib",
+            Subcommand::BuildRuntime => "build-runtime",
         }
     }
 }
@@ -106,6 +109,7 @@ struct Options {
     program_args: Vec<String>,
     stdlib_dirs: Vec<String>,
     plugin_mode: Option<String>,
+    target: Option<String>,
 }
 
 fn run(args: &[String]) -> Result<u8, String> {
@@ -130,7 +134,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M20)");
+                println!("tessc {VERSION} (M0-M21A)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -154,6 +158,16 @@ fn run(args: &[String]) -> Result<u8, String> {
             "--emit-mir" => options.emit_mir = true,
             "--emit-obj" => options.emit_obj = true,
             "--no-link" => options.no_link = true,
+            "--target" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing value for `--target`".to_string())?;
+                options.target = Some(value.clone());
+            }
+            _ if arg.starts_with("--target=") => {
+                options.target = Some(arg["--target=".len()..].to_string());
+            }
             "--debug" => options.debug = true,
             "--json-errors" => options.json_errors = true,
             "--check" => options.check = true,
@@ -253,7 +267,11 @@ fn run(args: &[String]) -> Result<u8, String> {
 
     let command = command.unwrap_or(Subcommand::Check);
     let lib_build = options.lib && matches!(command, Subcommand::Check | Subcommand::Build);
-    if paths.is_empty() && command != Subcommand::Dap && command != Subcommand::Stdlib && !lib_build
+    if paths.is_empty()
+        && command != Subcommand::Dap
+        && command != Subcommand::Stdlib
+        && command != Subcommand::BuildRuntime
+        && !lib_build
     {
         return Err(format!(
             "missing input file or directory (usage: tessc {} <path>...)",
@@ -271,6 +289,7 @@ fn run(args: &[String]) -> Result<u8, String> {
         Subcommand::Dap => run_dap(&paths, &options),
         Subcommand::Abi => run_abi(&paths, &options),
         Subcommand::Stdlib => run_stdlib(&paths, &options),
+        Subcommand::BuildRuntime => run_build_runtime(&options),
     }
 }
 
@@ -889,6 +908,145 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
         }
         Err(BuildError::Message(message)) => Err(message),
     }
+}
+
+/// Build the Tess runtime static archive (v0.5 M21A).
+///
+/// M21A compiles `runtime/core/mem.tess` with the self-hosted assembler and
+/// archives it together with `runtime/platform/linux/shim.s`. Only the host
+/// Linux x86_64 target is supported in this slice; the default link path still
+/// uses `runtime.c`, so this command is additive.
+fn run_build_runtime(options: &Options) -> Result<u8, String> {
+    let target = options
+        .target
+        .clone()
+        .unwrap_or_else(|| crate::plugin::target_triple().to_string());
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux"))
+        || target != "x86_64-unknown-linux-gnu"
+    {
+        return Err(format!(
+            "E4020: `build-runtime` currently supports `x86_64-unknown-linux-gnu` on a Linux x86-64 host only (requested `{target}`); Windows and cross targets are M21 follow-up work"
+        ));
+    }
+
+    let runtime_dir = env::var_os("TESS_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("runtime"));
+    let core = runtime_dir.join("core").join("mem.tess");
+    if !core.is_file() {
+        return Err(format!(
+            "runtime source not found: {} (set TESS_RUNTIME_DIR or run from the repository root)",
+            core.display()
+        ));
+    }
+    let shim = runtime_dir.join("platform").join("linux").join("shim.s");
+    if !shim.is_file() {
+        return Err(format!("platform shim not found: {}", shim.display()));
+    }
+
+    let mut extern_names = std::collections::HashSet::new();
+    let mut extern_symbols: HashMap<String, String> = HashMap::new();
+    for (surface, symbol) in [
+        ("__tess_rt_state", "tess_rt_state"),
+        ("__tess_rt_arena", "tess_rt_arena"),
+        ("__tess_rt_arena_len", "tess_rt_arena_len"),
+    ] {
+        extern_names.insert(surface.to_string());
+        extern_symbols.insert(surface.to_string(), symbol.to_string());
+    }
+
+    let loaded = module::load_graph(&core, &module::StdlibRoots::default())?;
+    let (loaded, table, diagnostics) = analyze_loaded(loaded, &extern_names);
+    let errors = print_module_diagnostics(&diagnostics, &loaded.graph, options.json);
+    if errors > 0 {
+        return Ok(1);
+    }
+
+    let mut mir = match crate::lower::lower_program_with_externs(
+        &loaded.graph.lowered,
+        &table,
+        &target,
+        &extern_names,
+        &extern_symbols,
+    ) {
+        Ok(mir) => mir,
+        Err(diagnostics) => {
+            let mapped = diagnostics
+                .into_iter()
+                .map(|diagnostic| loaded.graph.map_lowered_diagnostic(diagnostic))
+                .collect::<Vec<_>>();
+            print_module_diagnostics(&mapped, &loaded.graph, options.json);
+            return Ok(1);
+        }
+    };
+
+    // Expose `pub fn tess_alloc` as the C ABI symbol `tess_alloc` required by
+    // generated code and C consumers. Non-root module functions would need
+    // mangled names; M21A keeps the runtime in the root module.
+    let mut renames: HashMap<String, String> = HashMap::new();
+    for decl in &loaded.graph.lowered.decls {
+        if let crate::ast::Decl::Fn(function) = decl {
+            if matches!(function.visibility, crate::ast::Visibility::Public) {
+                renames.insert(
+                    format!("tess_fn_{}", function.name.name),
+                    function.name.name.clone(),
+                );
+            }
+        }
+    }
+    crate::lower::rename_symbols(&mut mir, &renames);
+
+    let verify_errors = mir.verify();
+    if !verify_errors.is_empty() {
+        eprintln!(
+            "tessc: internal MIR verification failed for runtime ({} error(s))",
+            verify_errors.len()
+        );
+        for error in verify_errors.iter().take(20) {
+            eprintln!("tessc:   {error}");
+        }
+        return Ok(2);
+    }
+
+    let assembly = crate::backend::x86_64::emit_module(&mir, options.json_errors)
+        .map_err(|message| format!("tessc: runtime code generation failed: {message}"))?;
+    let format = crate::obj::ObjectFormat::host();
+    let core_object = crate::asm::assemble(&assembly, format)
+        .map_err(|message| format!("tess-asm: runtime error: {message}"))?;
+    let core_bytes = core_object
+        .write()
+        .map_err(|message| format!("tess-obj: runtime error: {message}"))?;
+
+    let shim_source = fs::read_to_string(&shim)
+        .map_err(|err| format!("cannot read {}: {err}", shim.display()))?;
+    let shim_object = crate::asm::assemble(&shim_source, format)
+        .map_err(|message| format!("tess-asm: shim error: {message}"))?;
+    let shim_bytes = shim_object
+        .write()
+        .map_err(|message| format!("tess-obj: shim error: {message}"))?;
+
+    let extension = format.extension();
+    let members = vec![
+        (format!("mem.{extension}"), core_bytes),
+        (format!("shim.{extension}"), shim_bytes),
+    ];
+    let archive = crate::obj::archive::write_archive(&members)
+        .map_err(|message| format!("tess-ar: error: {message}"))?;
+
+    let output = options.output.clone().unwrap_or_else(|| {
+        runtime_dir
+            .join("prebuilt")
+            .join(&target)
+            .join("libtessrt.a")
+    });
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    }
+    fs::write(&output, archive)
+        .map_err(|err| format!("cannot write {}: {err}", output.display()))?;
+    println!("built {}", output.display());
+    Ok(0)
 }
 
 fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
@@ -1914,7 +2072,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M20, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M21A, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
@@ -1931,6 +2089,7 @@ fn print_help() {
            tessc build --lib [--manifest <path>] [-o <dir>]
            tessc abi verify <file.tessabi.json> [--library <path>]
            tessc abi diff <a.json> <b.json>
+           tessc build-runtime [--target <triple>] [-o <archive>]
 
          Options:
            -h, --help              Print this help
@@ -1953,6 +2112,7 @@ fn print_help() {
            --manifest <path>        Manifest path for `--lib` or host plugins (default `tess.toml`)
            --plugin-mode=MODE       `build`/`run`: dynamic|static (overrides `[build] plugin-mode`)
            --library <path>         `abi verify`: cross-check a loaded library (M12)
+           --target <triple>        `build-runtime`: target triple (M21A: x86_64-unknown-linux-gnu)
 "
     );
 }
