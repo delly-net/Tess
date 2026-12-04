@@ -1,4 +1,4 @@
-# tessc — Tess 编译器（M0–M21A：前端、语义、MIR + x86-64 后端、目标文件、runtime 先行切片、工具链、自举、v0.3 动态库与 L2 插件、v0.4 文件引入）
+# tessc — Tess 编译器（M0–M22A：前端、语义、MIR + x86-64 后端、目标文件、runtime 先行切片、ELF 静态链接器、工具链、自举、v0.3 动态库与 L2 插件、v0.4 文件引入）
 
 Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/grammar/Tess基础语法规范.md)）的 Rust 参考实现。当前完成 **M0 前端骨架**、**M1 语义检查**、**M2 原生代码生成**、**M3 完整语言（含最小标准库与 `tess test`）**、**M4 工具链** 与 **M5 性能与前端自举**：
 
@@ -19,9 +19,11 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
 - **M18 目标无关 MIR（v0.5 初始切片）**：新增 `mir`（`MirTy`、基本块、SSA 虚拟寄存器、终结符与确定性 `.mir` 文本）、`mir::verify`（定义支配、基本块终结、跳转目标、操作数类型与调用签名）与 `lower`（AST→MIR）。`tessc build --emit-mir` 先写 `<output>.mir` 再继续既有流程；`--no-link` 在最高请求产物处停止。
   - 降级覆盖：非泛型函数与 impl 方法、标量/`String`/数组/结构体/枚举、`let`/`var`/赋值/复合赋值、`if`/`while`/`for`（区间与数组）、`match`（字面量、`none`、变体与单载荷绑定）、字段/索引、一元/二元运算、`as` 转换、数组/结构体字面量、引用 `&x`。
   - 尚未覆盖：泛型函数、闭包、`?` 传播（报 `E4008`，不做静默降级）。
-  - M19 已实现自研 x86-64 汇编后端并接入默认 `build`/`run`（Linux x86-64）；M20 已实现自研汇编器与 ELF64/COFF x64 目标文件写入/读取，M21A 已实现 unsafe 内存内建、归档库与首个 Tess runtime 模块（见下）；M21 其余项与 M22–M24（完整 Tess runtime、`tess-link`、自举镜像、DWARF/Windows 资源）尚未实现。
+  - M19 已实现自研 x86-64 汇编后端并接入默认 `build`/`run`（Linux x86-64）；M20 已实现自研汇编器与 ELF64/COFF x64 目标文件写入/读取，M21A 已实现 unsafe 内存内建、归档库与首个 Tess runtime 模块，M22A 已实现 Linux ELF64 自研静态链接器与 `_start` 启动垫片（见下）；M21 其余项与 M22 其余项（完整 Tess runtime、mmap、PE/COFF 链接、默认链接切换、`tess-res`）及 M23–M24（自举镜像、DWARF/Windows 资源）尚未实现。
 - **M20 自研汇编器与目标文件**：新增 `asm`（解析 M19 发射的 AT&T 子集并编码 x86-64 机器码，两级布局，同节本地标签直接解析）、`obj`（共享对象模型 + ELF64 `ET_REL` 与 COFF x64 写入/读取）、`bin/tess-objdump`（不依赖 binutils 打印节区/符号/重定位）。`tessc build --emit-obj [--no-link]` 产出 `.o`/`.obj`；COFF 输出为每个函数合成 `.pdata`/`.xdata` 最小 unwind 信息。目标文件确定性：两遍构建逐字节一致。
   - 验证边界：ELF 产物在 Linux 上由系统 `cc` 链接并运行；COFF 仅做结构与回读单测，未做 PE 运行验证；默认 `build` 仍使用 GNU `as` + `cc`，M22 才切换自研链接器。
+- **M22A 自研 ELF64 静态链接器（0.5.3）**：新增 `link`（读取 ELF64 `ET_REL` 与 GNU `ar`，全局符号解析、按需拉取归档成员、`Pc32`/`Plt32`/`Abs64`/`Abs32` 重定位、静态 `ET_EXEC` 与 `PT_LOAD`/`PT_GNU_STACK` 写出）、`bin/tess-link` 与 `tessc link`（`--entry`、`--print-map`）；`obj::archive::read_archive` 回读归档；`asm` 新增 `syscall` 编码；`runtime/platform/linux/start.s` 提供 `_start`/`tess_exit`/`tess_set_args`，`build-runtime` 将其作为 `start.o` 编入 `libtessrt.a`。验收：`--emit-obj --no-link` + `build-runtime` + `link` 不经 `cc`/`ld` 产出可运行可执行文件，两遍逐字节一致。
+  - `tessc link [-o <out>] [--entry <symbol>] [--print-map] <object-or-archive>...` 使用自研链接器；仅 Linux x86-64 静态 ELF，Windows/PE 与交叉目标报 `E4020`；不切换默认 `build`/`run` 的 `as`+`cc` 路径。
 - **M21A runtime 先行切片（0.5.2）**：新增 `unsafe` 内存内建（`ptr_from_int`/`ptr_to_int`/`ptr_add`/`load_u8`/`store_u8`/`load_i64`/`store_i64`/`memcpy`/`memmove`/`memset`，块外使用报 `E4008`）、MIR `MemCopy`/`MemMove`/`MemSet` 与宽窄 `load`/`store`、`obj::archive`（确定性 GNU `ar` 写入器，含符号索引）、`tessc build-runtime`、`runtime/core/mem.tess`（固定 64 KiB 竞技场 + 首次适配空闲链表）与 `runtime/platform/linux/shim.s`。
   - `tessc build-runtime --target x86_64-unknown-linux-gnu [-o <archive>]` 产出 `runtime/prebuilt/<triple>/libtessrt.a`；仅支持 Linux x86-64 宿主，Windows/交叉目标报 `E4020`。
   - 默认 `build`/`run` 仍编译并链接 `runtime.c`；mmap/munmap、空闲块合并、完整 runtime 模块（string/array/format/panic/ffi/plugin/fs/io/process/path/cli）与 Windows 垫片留待 M21 后续。
@@ -141,8 +143,10 @@ compiler/
 │   ├── codegen.rs      # M19/M20：MIR → 汇编 → as/cc；--emit-obj 走自研编码器
 │   ├── backend/        # M19：自研 x86-64 System V 汇编发射器
 │   ├── asm/            # M20：AT&T 子集解析与 x86-64 机器码编码
-│   ├── obj/            # M20：对象模型 + ELF64/COFF x64 写入与读取；M21A 归档库写入
+│   ├── obj/            # M20：对象模型 + ELF64/COFF x64 写入与读取；M21A 归档库读写
+│   ├── link/           # M22A：ELF64 自研静态链接器（符号解析/重定位/ET_EXEC 写出）
 │   ├── bin/tess-objdump.rs # M20：只读对象查看器
+│   ├── bin/tess-link.rs # M22A：自研链接器入口
 │   ├── runtime.c       # M2–M4 运行时：ARC String、panic 位置/栈、数组/标准库/测试辅助
 │   ├── diagnostic.rs   # 诊断结构与人类/JSON 渲染
 │   └── json.rs         # 手写 JSON 转义
@@ -152,6 +156,7 @@ compiler/
     ├── backend.rs      # M19 MIR 后端端到端测试（hello/算术/控制流/结构体/枚举/数组）
     ├── obj.rs          # M20 汇编器/目标文件测试（as 字节对拍、链接运行、COFF .pdata、确定性）
     ├── m21.rs          # M21A：unsafe 内建、build-runtime 归档、分配器链接运行
+    ├── link.rs         # M22A：tess-link 端到端链接运行、确定性、未定义/重复符号/目标负例
     ├── m3.rs           # M3 端到端测试（聚合/泛型/标准库/tess test）
     ├── m4.rs           # M4 端到端测试（fmt/doc/DWARF/panic/DAP/标准库）
     └── fixtures/

@@ -771,6 +771,7 @@ fn encode_instruction(
         "ret" => out.bytes.push(0xc3),
         "leave" => out.bytes.push(0xc9),
         "ud2" => out.bytes.extend_from_slice(&[0x0f, 0x0b]),
+        "syscall" => out.bytes.extend_from_slice(&[0x0f, 0x05]),
         "cqto" => out.bytes.extend_from_slice(&[0x48, 0x99]),
         "rep_movsb" => out.bytes.extend_from_slice(&[0xf3, 0xa4]),
         "rep_stosb" => out.bytes.extend_from_slice(&[0xf3, 0xaa]),

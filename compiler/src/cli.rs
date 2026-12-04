@@ -38,6 +38,7 @@ enum Subcommand {
     Abi,
     Stdlib,
     BuildRuntime,
+    Link,
 }
 
 impl Subcommand {
@@ -53,6 +54,7 @@ impl Subcommand {
             "abi" => Subcommand::Abi,
             "stdlib" => Subcommand::Stdlib,
             "build-runtime" => Subcommand::BuildRuntime,
+            "link" => Subcommand::Link,
             _ => return None,
         })
     }
@@ -69,6 +71,7 @@ impl Subcommand {
             Subcommand::Abi => "abi",
             Subcommand::Stdlib => "stdlib",
             Subcommand::BuildRuntime => "build-runtime",
+            Subcommand::Link => "link",
         }
     }
 }
@@ -110,6 +113,8 @@ struct Options {
     stdlib_dirs: Vec<String>,
     plugin_mode: Option<String>,
     target: Option<String>,
+    entry: Option<String>,
+    print_map: bool,
 }
 
 fn run(args: &[String]) -> Result<u8, String> {
@@ -134,7 +139,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M21A)");
+                println!("tessc {VERSION} (M0-M22A)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -158,6 +163,17 @@ fn run(args: &[String]) -> Result<u8, String> {
             "--emit-mir" => options.emit_mir = true,
             "--emit-obj" => options.emit_obj = true,
             "--no-link" => options.no_link = true,
+            "--entry" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing value for `--entry`".to_string())?;
+                options.entry = Some(value.clone());
+            }
+            _ if arg.starts_with("--entry=") => {
+                options.entry = Some(arg["--entry=".len()..].to_string());
+            }
+            "--print-map" => options.print_map = true,
             "--target" => {
                 index += 1;
                 let value = args
@@ -290,6 +306,7 @@ fn run(args: &[String]) -> Result<u8, String> {
         Subcommand::Abi => run_abi(&paths, &options),
         Subcommand::Stdlib => run_stdlib(&paths, &options),
         Subcommand::BuildRuntime => run_build_runtime(&options),
+        Subcommand::Link => run_link(&paths, &options),
     }
 }
 
@@ -913,9 +930,11 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
 /// Build the Tess runtime static archive (v0.5 M21A).
 ///
 /// M21A compiles `runtime/core/mem.tess` with the self-hosted assembler and
-/// archives it together with `runtime/platform/linux/shim.s`. Only the host
-/// Linux x86_64 target is supported in this slice; the default link path still
-/// uses `runtime.c`, so this command is additive.
+/// archives it together with `runtime/platform/linux/shim.s`; M22A adds
+/// `runtime/platform/linux/start.s` (`_start`/`tess_exit`/`tess_set_args`) to
+/// the same archive so `tessc link` can produce a static executable. Only the
+/// host Linux x86_64 target is supported in this slice; the default link path
+/// still uses `runtime.c`, so this command is additive.
 fn run_build_runtime(options: &Options) -> Result<u8, String> {
     let target = options
         .target
@@ -942,6 +961,10 @@ fn run_build_runtime(options: &Options) -> Result<u8, String> {
     let shim = runtime_dir.join("platform").join("linux").join("shim.s");
     if !shim.is_file() {
         return Err(format!("platform shim not found: {}", shim.display()));
+    }
+    let start = runtime_dir.join("platform").join("linux").join("start.s");
+    if !start.is_file() {
+        return Err(format!("entry shim not found: {}", start.display()));
     }
 
     let mut extern_names = std::collections::HashSet::new();
@@ -1025,10 +1048,19 @@ fn run_build_runtime(options: &Options) -> Result<u8, String> {
         .write()
         .map_err(|message| format!("tess-obj: shim error: {message}"))?;
 
+    let start_source = fs::read_to_string(&start)
+        .map_err(|err| format!("cannot read {}: {err}", start.display()))?;
+    let start_object = crate::asm::assemble(&start_source, format)
+        .map_err(|message| format!("tess-asm: start error: {message}"))?;
+    let start_bytes = start_object
+        .write()
+        .map_err(|message| format!("tess-obj: start error: {message}"))?;
+
     let extension = format.extension();
     let members = vec![
         (format!("mem.{extension}"), core_bytes),
         (format!("shim.{extension}"), shim_bytes),
+        (format!("start.{extension}"), start_bytes),
     ];
     let archive = crate::obj::archive::write_archive(&members)
         .map_err(|message| format!("tess-ar: error: {message}"))?;
@@ -1047,6 +1079,38 @@ fn run_build_runtime(options: &Options) -> Result<u8, String> {
         .map_err(|err| format!("cannot write {}: {err}", output.display()))?;
     println!("built {}", output.display());
     Ok(0)
+}
+
+/// Link objects and archives with the self-hosted ELF64 linker (v0.5 M22A).
+fn run_link(paths: &[String], options: &Options) -> Result<u8, String> {
+    let target = options
+        .target
+        .clone()
+        .unwrap_or_else(|| crate::plugin::target_triple().to_string());
+    let output = options
+        .output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("a.out"));
+    let link_options = crate::link::LinkOptions {
+        inputs: paths.iter().map(PathBuf::from).collect(),
+        output,
+        target,
+        entry: options.entry.clone(),
+        print_map: options.print_map,
+    };
+    match crate::link::link(&link_options) {
+        Ok(summary) => {
+            if options.print_map {
+                print!("{}", summary.map_text());
+            }
+            println!("linked {}", link_options.output.display());
+            Ok(0)
+        }
+        Err(message) => {
+            eprintln!("tess-link: error: {message}");
+            Ok(2)
+        }
+    }
 }
 
 fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
@@ -2072,7 +2136,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M21A, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22A, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
@@ -2090,6 +2154,8 @@ fn print_help() {
            tessc abi verify <file.tessabi.json> [--library <path>]
            tessc abi diff <a.json> <b.json>
            tessc build-runtime [--target <triple>] [-o <archive>]
+           tessc link [-o <output>] [--entry <symbol>] [--target <triple>]
+                      [--print-map] <object-or-archive>...
 
          Options:
            -h, --help              Print this help
@@ -2112,7 +2178,9 @@ fn print_help() {
            --manifest <path>        Manifest path for `--lib` or host plugins (default `tess.toml`)
            --plugin-mode=MODE       `build`/`run`: dynamic|static (overrides `[build] plugin-mode`)
            --library <path>         `abi verify`: cross-check a loaded library (M12)
-           --target <triple>        `build-runtime`: target triple (M21A: x86_64-unknown-linux-gnu)
+           --target <triple>        `build-runtime`/`link`: target triple (M22A: x86_64-unknown-linux-gnu)
+           --entry <symbol>         `link`: entry symbol (default `_start`, M22A)
+           --print-map              `link`: print the resolved symbol map (M22A)
 "
     );
 }

@@ -55,6 +55,7 @@ pub mod doc;
 pub mod fmt;
 pub mod json;
 pub mod lexer;
+pub mod link;
 pub mod lower;
 pub mod mir;
 pub mod module;

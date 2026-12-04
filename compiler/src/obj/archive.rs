@@ -15,6 +15,53 @@ use crate::obj::ObjectFile;
 const GLOBAL_MAGIC: &[u8] = b"!<arch>\n";
 const HEADER_LEN: usize = 60;
 
+/// One member read back from an archive.
+#[derive(Debug, Clone)]
+pub struct ArchiveMember {
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+/// Read a System V/GNU `ar` archive into its members (v0.5 M22A).
+///
+/// The GNU `/` symbol index and `//` long-name table are skipped; the writer in
+/// this module only emits short names, which is the subset `tess-link` needs.
+pub fn read_archive(bytes: &[u8]) -> Result<Vec<ArchiveMember>, String> {
+    if !bytes.starts_with(GLOBAL_MAGIC) {
+        return Err("not an ar archive (missing `!<arch>` magic)".to_string());
+    }
+    let mut members = Vec::new();
+    let mut offset = GLOBAL_MAGIC.len();
+    while offset < bytes.len() {
+        let header_end = offset
+            .checked_add(HEADER_LEN)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| format!("truncated archive member header at {offset}"))?;
+        let header = &bytes[offset..header_end];
+        if &header[58..60] != b"`\n" {
+            return Err(format!("invalid archive member terminator at {offset}"));
+        }
+        let raw_name = String::from_utf8_lossy(&header[..16]).trim().to_string();
+        let size_text = String::from_utf8_lossy(&header[48..58]).trim().to_string();
+        let size: usize = size_text
+            .parse()
+            .map_err(|_| format!("invalid archive member size `{size_text}` at {offset}"))?;
+        let data_start = header_end;
+        let data_end = data_start
+            .checked_add(size)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| format!("truncated archive member `{raw_name}` at {offset}"))?;
+        if raw_name != "/" && raw_name != "//" && !raw_name.is_empty() {
+            members.push(ArchiveMember {
+                name: raw_name.trim_end_matches('/').to_string(),
+                data: bytes[data_start..data_end].to_vec(),
+            });
+        }
+        offset = data_end + (size % 2);
+    }
+    Ok(members)
+}
+
 /// Write an archive from `(member_name, object_bytes)` pairs.
 pub fn write_archive(members: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
     let mut sorted = members.to_vec();
@@ -201,6 +248,26 @@ mod tests {
         assert_eq!(&header[28..34], b"0     ");
         assert_eq!(&header[34..40], b"0     ");
         assert_eq!(&header[40..48], b"100644  ");
+    }
+
+    #[test]
+    fn reads_back_members_and_skips_index() {
+        let members = vec![
+            ("shim.o".to_string(), object_bytes("shim_symbol")),
+            ("mem.o".to_string(), object_bytes("mem_symbol")),
+        ];
+        let bytes = write_archive(&members).expect("archive");
+        let parsed = read_archive(&bytes).expect("read archive");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "mem.o");
+        assert_eq!(parsed[1].name, "shim.o");
+        assert_eq!(parsed[0].data, members[1].1);
+        assert_eq!(parsed[1].data, members[0].1);
+    }
+
+    #[test]
+    fn rejects_non_archive_input() {
+        assert!(read_archive(b"not an archive").is_err());
     }
 
     #[test]
