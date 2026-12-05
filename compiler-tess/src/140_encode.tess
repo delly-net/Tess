@@ -29,6 +29,10 @@ pub fn reloc_abs64() -> Int {
     return 2;
 }
 
+pub fn reloc_abs32nb() -> Int {
+    return 4;
+}
+
 /// One relocation against a section byte offset.
 pub struct EncReloc {
     pub var offset: Int,
@@ -54,6 +58,12 @@ pub struct EncSymbol {
     pub var size: Int,
     pub var global: Bool,
     pub var function: Bool,
+    /// `subq $N, %rsp` amount, used by the COFF unwind tables (M23B fourth
+    /// slice). Zero when the function does not adjust the stack.
+    pub var stack_size: Int,
+    /// Bytes from the function label to the end of the stack-adjusting
+    /// instruction, matching `compiler/src/asm/mod.rs`.
+    pub var prologue_size: Int,
 }
 
 /// A resolved label.
@@ -220,6 +230,19 @@ pub fn name_in(names: [String], name: String) -> Bool {
         i = i + 1;
     }
     return false;
+}
+
+/// Linear lookup used by the unwind metadata table (no maps in the
+/// bootstrap subset).
+pub fn meta_index(names: [String], name: String) -> Int {
+    var i = 0;
+    while (i < names.len()) {
+        if (names[i] == name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
 }
 
 // ---------------------------------------------------------------------------
@@ -2155,19 +2178,36 @@ pub fn encode_text(source: String) -> EncObject {
         s = s + 1;
     }
 
-    // Pass 2: encode and patch.
+    // Pass 2: encode and patch. Unwind metadata mirrors
+    // `compiler/src/asm/mod.rs::encode_all`: the first `subq $N, %rsp` in
+    // each function records the stack size and prologue end.
     var cursor: [Int] = [];
     s = 0;
     while (s < parsed.sections.len()) {
         cursor.push(0);
         s = s + 1;
     }
+    var current_function = "";
+    var current_start = 0;
+    var meta_names: [String] = [];
+    var meta_stack: [Int] = [];
+    var meta_prologue: [Int] = [];
     i = 0;
     while (i < parsed.items.len()) {
         let section = parsed.items[i].section;
         let start = cursor[section];
         match (parsed.items[i].kind) {
-            case KLabel(_) => {}
+            case KLabel(name) => {
+                if (name_in(parsed.functions, name)) {
+                    current_function = name;
+                    match (label_find(labels, name)) {
+                        case some(label) => {
+                            current_start = label.offset;
+                        }
+                        case none => {}
+                    }
+                }
+            }
             case KInstr(mnemonic, operands, line) => {
                 let encoded = encode_instruction(mnemonic, operands, labels, section, start);
                 if (encoded.error != "") {
@@ -2191,6 +2231,35 @@ pub fn encode_text(source: String) -> EncObject {
                         addend: encoded.relocs[r].addend,
                     });
                     r = r + 1;
+                }
+                if (mnemonic == "subq" && current_function != "" && operands.len() >= 2) {
+                    var amount = -1;
+                    match (operands[0]) {
+                        case EI(value) => {
+                            amount = value;
+                        }
+                        case _ => {}
+                    }
+                    var is_rsp = false;
+                    match (operands[1]) {
+                        case ER(number, width) => {
+                            if (number == 4 && width == 8) {
+                                is_rsp = true;
+                            }
+                        }
+                        case _ => {}
+                    }
+                    if (amount > 0 && is_rsp) {
+                        let slot = meta_index(meta_names, current_function);
+                        if (slot < 0) {
+                            meta_names.push(current_function);
+                            meta_stack.push(amount);
+                            meta_prologue.push(start + encoded.bytes.len() - current_start);
+                        } else if (meta_prologue[slot] == 0) {
+                            meta_stack.set(slot, amount);
+                            meta_prologue.set(slot, start + encoded.bytes.len() - current_start);
+                        }
+                    }
                 }
                 cursor.set(section, start + encoded.bytes.len());
             }
@@ -2247,6 +2316,8 @@ pub fn encode_text(source: String) -> EncObject {
             size: 0,
             global: global,
             function: function,
+            stack_size: 0,
+            prologue_size: 0,
         });
         l = l + 1;
     }
@@ -2272,6 +2343,11 @@ pub fn encode_text(source: String) -> EncObject {
             }
             if (end > symbols[f].value) {
                 symbols[f].size = end - symbols[f].value;
+            }
+            let slot = meta_index(meta_names, symbols[f].name);
+            if (slot >= 0) {
+                symbols[f].stack_size = meta_stack[slot];
+                symbols[f].prologue_size = meta_prologue[slot];
             }
         }
         f = f + 1;
@@ -2305,6 +2381,8 @@ pub fn encode_text(source: String) -> EncObject {
                         size: 0,
                         global: true,
                         function: false,
+                        stack_size: 0,
+                        prologue_size: 0,
                     });
                 }
             }

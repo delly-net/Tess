@@ -1,0 +1,18 @@
+/// M23B fourth-slice self-check (COFF fail-closed encoder path).
+///
+/// Feeds the encoder an operand form its subset does not mirror and prints the
+/// `E4020` diagnostic. The Rust integration test checks that no object bytes
+/// leak and that the COFF header is never written.
+
+import "../src/150_obj.tess" as obj;
+
+pub fn main() -> Unit {
+    let source = "\t.text\n\t.type tess_fn_main, @function\ntess_fn_main:\n\tmovq %eax, %rbx\n";
+    let object = obj::write_coff(source);
+    if (object.error == "") {
+        print("unexpected success\n");
+        return;
+    }
+    print(object.error + "\n");
+    return;
+}

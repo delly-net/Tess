@@ -521,3 +521,652 @@ pub fn write_elf(asm_text: String) -> ObjBytes {
     let object = encode::encode_text(asm_text);
     return write_object(object);
 }
+
+// ---------------------------------------------------------------------------
+// COFF x64 writer (v0.5 M23B fourth slice)
+// ---------------------------------------------------------------------------
+
+/// Mirrors `compiler/src/obj/coff.rs`: sections are renamed/filtered, unwind
+/// tables are synthesised from function metadata, then the header, section
+/// headers, raw data, relocations, symbol table and string table are written
+/// in the same order.
+
+pub struct CoffSec {
+    pub var name: String,
+    pub var kind: Int,
+    pub var align: Int,
+    pub var data: [UInt8],
+    pub var relocs: [encode::EncReloc],
+}
+
+pub struct CoffSym {
+    pub var name: String,
+    pub var section: Int,
+    pub var value: Int,
+    pub var size: Int,
+    pub var global: Bool,
+    pub var function: Bool,
+    pub var stack_size: Int,
+    pub var prologue_size: Int,
+}
+
+pub fn coff_find_section(sections: &var [CoffSec], name: String) -> Int {
+    var i = 0;
+    while (i < sections.len()) {
+        if (sections[i].name == name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn coff_ensure_section(sections: &var [CoffSec], name: String, kind: Int) -> Int {
+    let found = coff_find_section(sections, name);
+    if (found >= 0) {
+        return found;
+    }
+    var empty: [UInt8] = [];
+    var relocs: [encode::EncReloc] = [];
+    sections.push(CoffSec {
+        name: name,
+        kind: kind,
+        align: 1,
+        data: empty,
+        relocs: relocs,
+    });
+    return sections.len() - 1;
+}
+
+/// Non-note sections sorted by (kind, name), matching `ordered_sections`.
+pub fn coff_section_order(sections: [CoffSec]) -> [Int] {
+    var indices: [Int] = [];
+    var i = 0;
+    while (i < sections.len()) {
+        if (sections[i].kind != 8) {
+            indices.push(i);
+        }
+        i = i + 1;
+    }
+    var a = 1;
+    while (a < indices.len()) {
+        var b = a;
+        while (b > 0) {
+            let left = sections[indices[b - 1]];
+            let right = sections[indices[b]];
+            var less = false;
+            if (right.kind < left.kind) {
+                less = true;
+            } else if (right.kind == left.kind && right.name < left.name) {
+                less = true;
+            }
+            if (less) {
+                let tmp = indices[b - 1];
+                indices.set(b - 1, indices[b]);
+                indices.set(b, tmp);
+            }
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    return indices;
+}
+
+/// Locals by name, then globals by name (stable insertion sort).
+pub fn coff_ordered_symbols(symbols: [CoffSym]) -> [Int] {
+    var indices: [Int] = [];
+    var i = 0;
+    while (i < symbols.len()) {
+        indices.push(i);
+        i = i + 1;
+    }
+    var a = 1;
+    while (a < indices.len()) {
+        var b = a;
+        while (b > 0) {
+            let left = symbols[indices[b - 1]];
+            let right = symbols[indices[b]];
+            var less = false;
+            if (left.global != right.global) {
+                if (left.global && !right.global) {
+                    less = true;
+                }
+            } else if (right.name < left.name) {
+                less = true;
+            }
+            if (less) {
+                let tmp = indices[b - 1];
+                indices.set(b - 1, indices[b]);
+                indices.set(b, tmp);
+            }
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    return indices;
+}
+
+pub fn coff_symbol_position(ordered: [Int], symbols: [CoffSym], name: String) -> Int {
+    var i = 0;
+    while (i < ordered.len()) {
+        if (symbols[ordered[i]].name == name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn coff_section_base(kind: Int) -> Int {
+    if (kind == 0) {
+        return 0x60000020;
+    }
+    if (kind == 2) {
+        return 0xC0000040;
+    }
+    if (kind == 3) {
+        return 0xC0000080;
+    }
+    if (kind == 8) {
+        return 0;
+    }
+    return 0x40000040;
+}
+
+pub fn coff_align_bits(align: Int) -> Int {
+    var power = 0;
+    var value = 1;
+    while (value < align && power < 13) {
+        value = value * 2;
+        power = power + 1;
+    }
+    return 0x100000 + (power << 20);
+}
+
+pub fn coff_characteristics(kind: Int, align: Int) -> Int {
+    var effective = align;
+    if (effective < 1) {
+        effective = 1;
+    }
+    return coff_section_base(kind) + coff_align_bits(effective);
+}
+
+pub fn coff_reloc_type(kind: Int) -> Int {
+    if (kind == 2) {
+        return 1;
+    }
+    if (kind == 3) {
+        return 2;
+    }
+    if (kind == 4) {
+        return 3;
+    }
+    if (kind == 5) {
+        return 5;
+    }
+    return 4;
+}
+
+pub fn push_name8(out: &var [UInt8], name: String) -> Unit {
+    let chars = name.chars();
+    var i = 0;
+    while (i < 8) {
+        if (i < chars.len()) {
+            out.push((ascii_code(chars[i]) & 255) as UInt8);
+        } else {
+            out.push(0 as UInt8);
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+pub fn read_u32_at(data: [UInt8], offset: Int) -> Int {
+    return (data[offset] as Int) | ((data[offset + 1] as Int) << 8)
+        | ((data[offset + 2] as Int) << 16) | ((data[offset + 3] as Int) << 24);
+}
+
+pub fn read_u64_at(data: [UInt8], offset: Int) -> Int {
+    return read_u32_at(data, offset) + (read_u32_at(data, offset + 4) << 32);
+}
+
+/// COFF stores relocation addends in the section data itself.
+pub fn coff_apply_addends(sections: &var [CoffSec]) -> String {
+    var s = 0;
+    while (s < sections.len()) {
+        var r = 0;
+        while (r < sections[s].relocs.len()) {
+            let reloc = sections[s].relocs[r];
+            var bytes = 4;
+            if (reloc.kind == encode::reloc_abs64()) {
+                bytes = 8;
+            }
+            if (reloc.offset < 0 || reloc.offset + bytes > sections[s].data.len()) {
+                return "relocation offset outside section";
+            }
+            var value = 0;
+            if (bytes == 8) {
+                value = read_u64_at(sections[s].data, reloc.offset) + reloc.addend;
+            } else {
+                value = read_u32_at(sections[s].data, reloc.offset) + reloc.addend;
+            }
+            var b = 0;
+            while (b < bytes) {
+                sections[s].data.set(reloc.offset + b, ((value >> (8 * b)) & 255) as UInt8);
+                b = b + 1;
+            }
+            r = r + 1;
+        }
+        s = s + 1;
+    }
+    return "";
+}
+
+/// Minimal `UNWIND_INFO` for `push rbp; mov rbp, rsp; sub rsp, N`.
+pub fn encode_unwind_info(stack_size: Int, prologue_size: Int) -> [UInt8] {
+    var out: [UInt8] = [];
+    var prologue = prologue_size;
+    if (prologue_size == 0) {
+        prologue = 4;
+        if (stack_size > 0) {
+            prologue = 8;
+        }
+    }
+    if (prologue > 255) {
+        prologue = 255;
+    }
+    var count = 2;
+    if (stack_size > 0) {
+        count = 3;
+    }
+    push_byte(&var out, 1);
+    push_byte(&var out, prologue);
+    push_byte(&var out, count);
+    push_byte(&var out, 0x50);
+    // UWOP_PUSH_NONVOL rbp, then UWOP_SET_FPREG, then the stack allocation.
+    push_byte(&var out, 0);
+    push_byte(&var out, 0x50);
+    push_byte(&var out, 4);
+    push_byte(&var out, 3);
+    if (stack_size > 0) {
+        if (stack_size <= 128 && stack_size % 8 == 0) {
+            push_byte(&var out, 4);
+            push_byte(&var out, (((stack_size / 8) - 1) << 4) | 2);
+        } else {
+            push_byte(&var out, 4);
+            push_byte(&var out, 1);
+            push_u16(&var out, stack_size / 8);
+        }
+    }
+    return out;
+}
+
+/// Synthesise `.pdata`/`.xdata` for function symbols in `.text`.
+pub fn coff_add_unwind_tables(sections: &var [CoffSec], symbols: &var [CoffSym]) -> Unit {
+    let text_index = coff_find_section(sections, ".text");
+    if (text_index < 0) {
+        return;
+    }
+    var functions: [Int] = [];
+    var i = 0;
+    while (i < symbols.len()) {
+        if (symbols[i].function && symbols[i].section == text_index) {
+            functions.push(i);
+        }
+        i = i + 1;
+    }
+    if (functions.len() == 0) {
+        return;
+    }
+    // Stable sort by (value, name), matching the Rust writer.
+    var a = 1;
+    while (a < functions.len()) {
+        var b = a;
+        while (b > 0) {
+            let left = symbols[functions[b - 1]];
+            let right = symbols[functions[b]];
+            var less = false;
+            if (right.value < left.value) {
+                less = true;
+            } else if (right.value == left.value && right.name < left.name) {
+                less = true;
+            }
+            if (less) {
+                let tmp = functions[b - 1];
+                functions.set(b - 1, functions[b]);
+                functions.set(b, tmp);
+            }
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+
+    let pdata_index = coff_ensure_section(sections, ".pdata", 4);
+    let xdata_index = coff_ensure_section(sections, ".xdata", 5);
+    sections[pdata_index].align = 4;
+    sections[xdata_index].align = 4;
+
+    var pending_names: [String] = [];
+    var pending_sizes: [Int] = [];
+    var pending_offsets: [Int] = [];
+    var f = 0;
+    while (f < functions.len()) {
+        let symbol = symbols[functions[f]];
+        var size = symbol.size;
+        if (size < 1) {
+            size = 1;
+        }
+        let unwind = encode_unwind_info(symbol.stack_size, symbol.prologue_size);
+        while (sections[xdata_index].data.len() % 4 != 0) {
+            sections[xdata_index].data.push(0 as UInt8);
+        }
+        let unwind_offset = sections[xdata_index].data.len();
+        var u = 0;
+        while (u < unwind.len()) {
+            sections[xdata_index].data.push(unwind[u]);
+            u = u + 1;
+        }
+        let label = ".Lxdata" + unwind_offset.to_string();
+        symbols.push(CoffSym {
+            name: label,
+            section: xdata_index,
+            value: unwind_offset,
+            size: unwind.len(),
+            global: false,
+            function: false,
+            stack_size: 0,
+            prologue_size: 0,
+        });
+        pending_names.push(symbol.name);
+        pending_sizes.push(size);
+        pending_offsets.push(unwind_offset);
+        f = f + 1;
+    }
+
+    var p = 0;
+    while (p < pending_names.len()) {
+        let offset = sections[pdata_index].data.len();
+        var z = 0;
+        while (z < 12) {
+            sections[pdata_index].data.push(0 as UInt8);
+            z = z + 1;
+        }
+        sections[pdata_index].relocs.push(encode::EncReloc {
+            offset: offset,
+            symbol: pending_names[p],
+            kind: encode::reloc_abs32nb(),
+            addend: 0,
+        });
+        sections[pdata_index].relocs.push(encode::EncReloc {
+            offset: offset + 4,
+            symbol: pending_names[p],
+            kind: encode::reloc_abs32nb(),
+            addend: pending_sizes[p],
+        });
+        sections[pdata_index].relocs.push(encode::EncReloc {
+            offset: offset + 8,
+            symbol: ".Lxdata" + pending_offsets[p].to_string(),
+            kind: encode::reloc_abs32nb(),
+            addend: 0,
+        });
+        p = p + 1;
+    }
+    return;
+}
+
+/// Deduplicated long-name table; offsets start at 4 (past the size field).
+pub fn coff_push_string(
+    strings: &var [UInt8],
+    keys: &var [String],
+    offsets: &var [Int],
+    text: String,
+) -> Int {
+    var i = 0;
+    while (i < keys.len()) {
+        if (keys[i] == text) {
+            return offsets[i];
+        }
+        i = i + 1;
+    }
+    let offset = strings.len() + 4;
+    append_bytes(strings, text_bytes(text));
+    strings.push(0 as UInt8);
+    keys.push(text);
+    offsets.push(offset);
+    return offset;
+}
+
+pub fn write_coff(asm_text: String) -> ObjBytes {
+    let object = encode::encode_text(asm_text);
+    return write_coff_object(object);
+}
+
+pub fn write_coff_object(object: encode::EncObject) -> ObjBytes {
+    if (object.error != "") {
+        return obj_error(object.error);
+    }
+
+    var sections: [CoffSec] = [];
+    var s = 0;
+    while (s < object.sections.len()) {
+        let source = object.sections[s];
+        var name = source.name;
+        if (source.kind == 1 && name == ".rodata") {
+            name = ".rdata";
+        }
+        var data: [UInt8] = [];
+        append_bytes(&var data, source.data);
+        var relocs: [encode::EncReloc] = [];
+        var r = 0;
+        while (r < source.relocs.len()) {
+            relocs.push(source.relocs[r]);
+            r = r + 1;
+        }
+        sections.push(CoffSec {
+            name: name,
+            kind: source.kind,
+            align: source.align,
+            data: data,
+            relocs: relocs,
+        });
+        s = s + 1;
+    }
+
+    var symbols: [CoffSym] = [];
+    s = 0;
+    while (s < object.symbols.len()) {
+        let source = object.symbols[s];
+        symbols.push(CoffSym {
+            name: source.name,
+            section: source.section,
+            value: source.value,
+            size: source.size,
+            global: source.global,
+            function: source.function,
+            stack_size: source.stack_size,
+            prologue_size: source.prologue_size,
+        });
+        s = s + 1;
+    }
+
+    coff_add_unwind_tables(&var sections, &var symbols);
+
+    let addend_error = coff_apply_addends(&var sections);
+    if (addend_error != "") {
+        return obj_error("internal: " + addend_error);
+    }
+
+    let section_order = coff_section_order(sections);
+    var section_number: [Int] = [];
+    s = 0;
+    while (s < sections.len()) {
+        section_number.push(-1);
+        s = s + 1;
+    }
+    var position = 0;
+    while (position < section_order.len()) {
+        section_number.set(section_order[position], position + 1);
+        position = position + 1;
+    }
+
+    let symbol_order = coff_ordered_symbols(symbols);
+
+    // Long section and symbol names share one string table.
+    var strings: [UInt8] = [];
+    var string_keys: [String] = [];
+    var string_offsets: [Int] = [];
+    var section_name_offsets: [Int] = [];
+    position = 0;
+    while (position < section_order.len()) {
+        let name = sections[section_order[position]].name;
+        if (name.len() <= 8) {
+            section_name_offsets.push(0);
+        } else {
+            section_name_offsets.push(coff_push_string(&var strings, &var string_keys,
+                &var string_offsets, name));
+        }
+        position = position + 1;
+    }
+    var symbol_name_offsets: [Int] = [];
+    position = 0;
+    while (position < symbol_order.len()) {
+        let name = symbols[symbol_order[position]].name;
+        if (name.len() <= 8) {
+            symbol_name_offsets.push(0);
+        } else {
+            let offset = coff_push_string(&var strings, &var string_keys,
+                &var string_offsets, name);
+            if (offset > 0x7fffffff) {
+                return obj_error("COFF string table overflow");
+            }
+            symbol_name_offsets.push(offset);
+        }
+        position = position + 1;
+    }
+    let string_table_size = 4 + strings.len();
+
+    // Section data layout.
+    let header_size = 20 + section_order.len() * 40;
+    var data_offset = header_size;
+    var raw_offsets: [Int] = [];
+    position = 0;
+    while (position < section_order.len()) {
+        data_offset = align_up(data_offset, 4);
+        raw_offsets.push(data_offset);
+        data_offset = data_offset + sections[section_order[position]].data.len();
+        position = position + 1;
+    }
+    var reloc_offset = align_up(data_offset, 4);
+    var reloc_offsets: [Int] = [];
+    var reloc_counts: [Int] = [];
+    position = 0;
+    while (position < section_order.len()) {
+        let count = sections[section_order[position]].relocs.len();
+        reloc_offsets.push(reloc_offset);
+        reloc_counts.push(count);
+        reloc_offset = reloc_offset + count * 10;
+        position = position + 1;
+    }
+    let symbol_table_offset = align_up(reloc_offset, 4);
+
+    // Header.
+    var file: [UInt8] = [];
+    push_u16(&var file, 0x8664);
+    push_u16(&var file, section_order.len());
+    push_u32(&var file, 0);
+    push_u32(&var file, symbol_table_offset);
+    push_u32(&var file, symbol_order.len());
+    push_u16(&var file, 0);
+    push_u16(&var file, 0);
+
+    // Section headers.
+    position = 0;
+    while (position < section_order.len()) {
+        let index = section_order[position];
+        let section = sections[index];
+        if (section.name.len() <= 8) {
+            push_name8(&var file, section.name);
+        } else {
+            push_name8(&var file, "/" + section_name_offsets[position].to_string());
+        }
+        push_u32(&var file, 0);
+        push_u32(&var file, 0);
+        push_u32(&var file, section.data.len());
+        push_u32(&var file, raw_offsets[position]);
+        push_u32(&var file, reloc_offsets[position]);
+        push_u32(&var file, 0);
+        push_u16(&var file, reloc_counts[position]);
+        push_u16(&var file, 0);
+        push_u32(&var file, coff_characteristics(section.kind, section.align));
+        position = position + 1;
+    }
+
+    // Section contents.
+    position = 0;
+    while (position < section_order.len()) {
+        pad_to(&var file, raw_offsets[position]);
+        append_bytes(&var file, sections[section_order[position]].data);
+        position = position + 1;
+    }
+
+    // Relocations.
+    position = 0;
+    while (position < section_order.len()) {
+        pad_to(&var file, reloc_offsets[position]);
+        let section = sections[section_order[position]];
+        var r = 0;
+        while (r < section.relocs.len()) {
+            let reloc = section.relocs[r];
+            let target = coff_symbol_position(symbol_order, symbols, reloc.symbol);
+            if (target < 0) {
+                return obj_error("internal: relocation references unknown symbol `"
+                    + reloc.symbol + "` in " + section.name);
+            }
+            push_u32(&var file, reloc.offset);
+            push_u32(&var file, target);
+            push_u16(&var file, coff_reloc_type(reloc.kind));
+            r = r + 1;
+        }
+        position = position + 1;
+    }
+
+    // Symbol table.
+    pad_to(&var file, symbol_table_offset);
+    position = 0;
+    while (position < symbol_order.len()) {
+        let symbol = symbols[symbol_order[position]];
+        if (symbol.name.len() <= 8) {
+            push_name8(&var file, symbol.name);
+        } else {
+            push_u32(&var file, 0);
+            push_u32(&var file, symbol_name_offsets[position]);
+        }
+        push_u32(&var file, symbol.value);
+        var shndx = 0;
+        if (symbol.section >= 0) {
+            let mapped = section_number[symbol.section];
+            if (mapped > 0) {
+                shndx = mapped;
+            }
+        }
+        push_u16(&var file, shndx);
+        if (symbol.function) {
+            push_u16(&var file, 0x20);
+        } else {
+            push_u16(&var file, 0);
+        }
+        if (symbol.global) {
+            push_byte(&var file, 2);
+        } else {
+            push_byte(&var file, 3);
+        }
+        push_byte(&var file, 0);
+        position = position + 1;
+    }
+
+    // String table.
+    push_u32(&var file, string_table_size);
+    append_bytes(&var file, strings);
+
+    return ObjBytes { bytes: file, error: "" };
+}

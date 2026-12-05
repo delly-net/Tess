@@ -1,12 +1,13 @@
-//! M23B integration tests: the bootstrap assembly emitter (first/third slice).
+//! M23B integration tests: the bootstrap assembly emitter, ELF64 writer and
+//! Win64 COFF writer (first/second/fourth slice).
 //!
 //! Small Tess drivers construct/parse a program, run the bootstrap MIR
-//! lowering and assembly emitter, and print `.s` text. The tests build those
-//! drivers with the self-hosted link path (no `as`/`cc`) and compare their
-//! output byte-for-byte with the reference compiler's `--emit-asm --no-link`
-//! output (Linux System V) or with the reference backend's library output for
-//! `x86_64-pc-windows-msvc` (Win64, third slice; the CLI only targets the
-//! host).
+//! lowering and assembly emitter, and print `.s` text or object bytes as hex.
+//! The tests build those drivers with the self-hosted link path (no
+//! `as`/`cc`) and compare their output byte-for-byte with the reference
+//! compiler's `--emit-asm --no-link` output (Linux System V), its ELF64
+//! `--emit-obj` output, or the reference library's Win64 assembly and COFF
+//! output for `x86_64-pc-windows-msvc` (the CLI only targets the host).
 //!
 //! The final tests lower the whole `compiler-tess` module graph to MIR with
 //! the reference backend (the new modules stay within the MIR-lowerable
@@ -112,6 +113,26 @@ fn reference_asm_for_target(source: &Path, target: &str) -> String {
     let program = tessc::lower::lower_program(&outcome.program, &table, target)
         .expect("reference lowering succeeds");
     tessc::backend::x86_64::emit_program(&program, false).expect("reference emission succeeds")
+}
+
+/// Reference COFF x64 bytes for an arbitrary target through the library API
+/// (same frontend/lowering/backend/assembler chain the CLI uses on a Windows
+/// host).
+fn reference_coff_for_target(source: &Path, target: &str) -> Vec<u8> {
+    let text = fs::read_to_string(source).expect("read fixture source");
+    let (outcome, table) = tessc::check_source_typed(&text);
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "frontend diagnostics: {:?}",
+        outcome.diagnostics
+    );
+    let program =
+        tessc::lower::lower_program(&outcome.program, &table, target).expect("lowering succeeds");
+    let assembly =
+        tessc::backend::x86_64::emit_program(&program, false).expect("reference emission succeeds");
+    let object = tessc::asm::assemble(&assembly, tessc::obj::ObjectFormat::CoffX64)
+        .expect("reference COFF assembly succeeds");
+    object.write().expect("reference COFF write succeeds")
 }
 
 fn win64_hello_source() -> PathBuf {
@@ -427,4 +448,60 @@ fn win64_bad_target_fails_closed() {
         tessc::backend::x86_64::emit_program(&program, false).expect_err("target rejected");
     assert_eq!(actual, format!("error: {message}\n"));
     assert!(!actual.contains(".text"), "partial assembly leaked:\n{actual}");
+}
+
+#[test]
+fn win64_hello_object_matches_reference() {
+    let dir = temp_dir("win64-obj-hello");
+    let driver = dir.join("selfcheck");
+    build_driver("m23b_selfcheck_obj_win64_hello.tess", &driver);
+    let actual = decode_hex(&run_driver(&driver));
+    let expected = reference_coff_for_target(&win64_hello_source(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "Win64 COFF hello object length differs"
+    );
+    assert_eq!(actual, expected, "Win64 COFF hello object bytes differ");
+}
+
+#[test]
+fn win64_arith_object_matches_reference() {
+    let dir = temp_dir("win64-obj-arith");
+    let driver = dir.join("selfcheck");
+    build_driver("m23b_selfcheck_obj_win64_arith.tess", &driver);
+    let actual = decode_hex(&run_driver(&driver));
+    let expected = reference_coff_for_target(&win64_arith_source(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "Win64 COFF arith object length differs"
+    );
+    assert_eq!(actual, expected, "Win64 COFF arith object bytes differ");
+}
+
+#[test]
+fn win64_emit_obj_is_deterministic() {
+    let dir = temp_dir("win64-obj-deterministic");
+    let driver = dir.join("selfcheck");
+    build_driver("m23b_selfcheck_obj_win64_arith.tess", &driver);
+    let first = run_driver(&driver);
+    let second = run_driver(&driver);
+    assert_eq!(first, second, "Win64 COFF object hex is not deterministic");
+}
+
+#[test]
+fn win64_unsupported_object_fails_closed() {
+    let dir = temp_dir("win64-obj-unsupported");
+    let driver = dir.join("selfcheck");
+    build_driver("m23b_selfcheck_obj_win64_unsupported.tess", &driver);
+    let output = run_driver(&driver);
+    assert!(
+        output.contains("E4020:"),
+        "unexpected fail-closed output:\n{output}"
+    );
+    assert!(
+        !output.contains("6486"),
+        "partial COFF object leaked:\n{output}"
+    );
 }
