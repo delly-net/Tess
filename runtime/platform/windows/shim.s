@@ -1,4 +1,4 @@
-# Tess runtime — Windows x86-64 platform shim (v0.5 M22O).
+# Tess runtime — Windows x86-64 platform shim (v0.5 M22O/M22U).
 #
 # Provides the runtime state block, the VirtualAlloc/VirtualFree primitives used
 # by runtime/core/mem.tess, raw console/file I/O through kernel32, the
@@ -7,6 +7,14 @@
 # by the self-hosted assembler and follows the Win64 calling convention:
 # integer arguments in rcx/rdx/r8/r9, 32 bytes of shadow space before every
 # call, 16-byte stack alignment at each `call`.
+#
+# M22U console output: `tess_rt_write` probes fd 1/2 with `GetConsoleMode`.
+# Console handles receive UTF-8 decoded to UTF-16 and written with
+# `WriteConsoleW` (so non-ASCII text displays without `chcp 65001`); redirected
+# handles keep the original `WriteFile` byte path. Pure-ASCII buffers also stay
+# on `WriteFile` to avoid a conversion allocation per write. The decoder lives
+# in `tess_console_encode` and writes into a `VirtualAlloc` staging buffer; the
+# runtime is single-threaded, so one conversion at a time is sufficient.
 #
 # The functions are deliberately not marked `.type X, @function`: the COFF
 # writer would emit `.pdata` unwind records for the `push rbp; mov rbp,rsp;
@@ -171,9 +179,161 @@ tess_rt_munmap:
 	addq $40, %rsp
 	ret
 
+# tess_console_encode(rcx = UTF-8 buffer, rdx = byte length,
+#                     r8 = out_units pointer) -> rax = UTF-16 buffer or 0.
+# M22U: converts with MultiByteToWideChar(CP_UTF8, 0, ...) into a
+# VirtualAlloc'd staging buffer. Invalid UTF-8 is replaced with U+FFFD by the
+# system (dwFlags = 0). The caller releases the buffer with
+# tess_console_release. Returns 0 for empty input or allocation failure.
+	.globl tess_console_encode
+tess_console_encode:
+	subq $104, %rsp
+	movq %rcx, 48(%rsp)
+	movq %rdx, 56(%rsp)
+	movq %r8, 64(%rsp)
+	movq %rcx, %r8
+	movq %rdx, %r9
+	movq $65001, %rcx
+	xorl %edx, %edx
+	movq $0, 32(%rsp)
+	movq $0, 40(%rsp)
+	call MultiByteToWideChar
+	testl %eax, %eax
+	jle .Lenc_fail
+	movq %rax, 72(%rsp)
+	movq 64(%rsp), %rcx
+	movq %rax, (%rcx)
+	movq %rax, %rdx
+	addq %rdx, %rdx
+	xorl %ecx, %ecx
+	movq $0x3000, %r8
+	movq $0x04, %r9
+	call VirtualAlloc
+	testq %rax, %rax
+	je .Lenc_fail
+	movq %rax, 80(%rsp)
+	movq $65001, %rcx
+	xorl %edx, %edx
+	movq 48(%rsp), %r8
+	movq 56(%rsp), %r9
+	movq 80(%rsp), %rax
+	movq %rax, 32(%rsp)
+	movq 72(%rsp), %rax
+	movq %rax, 40(%rsp)
+	call MultiByteToWideChar
+	testl %eax, %eax
+	jle .Lenc_free_fail
+	movq 80(%rsp), %rax
+	addq $104, %rsp
+	ret
+.Lenc_free_fail:
+	movq 80(%rsp), %rcx
+	xorl %edx, %edx
+	movq $0x8000, %r8
+	call VirtualFree
+.Lenc_fail:
+	xorl %eax, %eax
+	addq $104, %rsp
+	ret
+
+# tess_console_release(rcx = UTF-16 buffer) -> void.
+	.globl tess_console_release
+tess_console_release:
+	subq $40, %rsp
+	testq %rcx, %rcx
+	je .Lrel_done
+	xorl %edx, %edx
+	movq $0x8000, %r8
+	call VirtualFree
+.Lrel_done:
+	addq $40, %rsp
+	ret
+
+# tess_console_write(rcx = console HANDLE, rdx = UTF-8 buffer,
+#                    r8 = byte length) -> rax = bytes accepted or -1.
+# Pure-ASCII buffers keep the original WriteFile path (the console code page
+# maps ASCII identically). Non-ASCII buffers are converted to UTF-16 and
+# written with WriteConsoleW in 8192-unit chunks, advancing by the number of
+# units actually written.
+tess_console_write:
+	subq $104, %rsp
+	movq %rcx, 48(%rsp)
+	movq %rdx, 56(%rsp)
+	movq %r8, 64(%rsp)
+	xorl %r10d, %r10d
+.Lcw_scan:
+	cmpq 64(%rsp), %r10
+	jae .Lcw_ascii
+	movq 56(%rsp), %rdx
+	movzbl (%rdx,%r10), %eax
+	cmpl $0x80, %eax
+	jae .Lcw_wide
+	addq $1, %r10
+	jmp .Lcw_scan
+.Lcw_ascii:
+	movq 48(%rsp), %rcx
+	movq 56(%rsp), %rdx
+	movq 64(%rsp), %r8
+	leaq 80(%rsp), %r9
+	movq $0, 32(%rsp)
+	call WriteFile
+	testl %eax, %eax
+	je .Lcw_fail
+	movl 80(%rsp), %eax
+	addq $104, %rsp
+	ret
+.Lcw_wide:
+	movq 56(%rsp), %rcx
+	movq 64(%rsp), %rdx
+	leaq 72(%rsp), %r8
+	call tess_console_encode
+	testq %rax, %rax
+	je .Lcw_ascii
+	movq %rax, 88(%rsp)
+	movq $0, 96(%rsp)
+.Lcw_write_loop:
+	movq 72(%rsp), %rax
+	cmpq 96(%rsp), %rax
+	jbe .Lcw_write_done
+	subq 96(%rsp), %rax
+	cmpq $8192, %rax
+	jbe .Lcw_have_n
+	movq $8192, %rax
+.Lcw_have_n:
+	movq %rax, %r8
+	movq 88(%rsp), %rdx
+	movq 96(%rsp), %rcx
+	addq %rcx, %rcx
+	addq %rcx, %rdx
+	movq 48(%rsp), %rcx
+	leaq 80(%rsp), %r9
+	movq $0, 32(%rsp)
+	call WriteConsoleW
+	testl %eax, %eax
+	je .Lcw_write_fail
+	movq 80(%rsp), %rax
+	testq %rax, %rax
+	je .Lcw_write_fail
+	addq %rax, 96(%rsp)
+	jmp .Lcw_write_loop
+.Lcw_write_done:
+	movq 88(%rsp), %rcx
+	call tess_console_release
+	movq 64(%rsp), %rax
+	addq $104, %rsp
+	ret
+.Lcw_write_fail:
+	movq 88(%rsp), %rcx
+	call tess_console_release
+.Lcw_fail:
+	movq $-1, %rax
+	addq $104, %rsp
+	ret
+
 # tess_rt_write(fd, buffer, length) -> bytes written, or a negative errno.
 # fds 1 and 2 map to STD_OUTPUT_HANDLE (-11) and STD_ERROR_HANDLE (-12); any
-# other value is a Win32 file HANDLE returned by tess_rt_open.
+# other value is a Win32 file HANDLE returned by tess_rt_open. Console handles
+# (GetConsoleMode succeeds) take the WriteConsoleW path (M22U).
 	.globl tess_rt_write
 tess_rt_write:
 	subq $72, %rsp
@@ -200,7 +360,20 @@ tess_rt_write:
 	movq $-12, %rcx
 .Ltess_write_get:
 	call GetStdHandle
+	movq %rax, 32(%rsp)
 	movq %rax, %rcx
+	leaq 40(%rsp), %rdx
+	call GetConsoleMode
+	testl %eax, %eax
+	je .Ltess_write_plain
+	movq 32(%rsp), %rcx
+	movq 48(%rsp), %rdx
+	movq 56(%rsp), %r8
+	call tess_console_write
+	addq $72, %rsp
+	ret
+.Ltess_write_plain:
+	movq 32(%rsp), %rcx
 	movq 48(%rsp), %rdx
 	movq 56(%rsp), %r8
 	leaq 64(%rsp), %r9

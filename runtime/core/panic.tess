@@ -159,7 +159,9 @@ fn rt_hex_digit(value: Int) -> Int {
     return 87 + value;
 }
 
-/// Write a JSON string literal with `runtime.c`'s escaping rules.
+/// Write a JSON string literal with `runtime.c`'s escaping rules. Contiguous
+/// bytes that need no escaping are written in one call so multi-byte UTF-8
+/// sequences stay intact for the M22U Windows console decoder.
 fn rt_write_json_bytes(fd: Int, data: Int, length: Int) -> Unit {
     rt_write_byte(fd, 34);
     var index: Int = 0;
@@ -167,22 +169,36 @@ fn rt_write_json_bytes(fd: Int, data: Int, length: Int) -> Unit {
         let ch: Int = rt_byte(data + index);
         if (ch == 34) {
             rt_write_string(fd, "\\\"");
+            index = index + 1;
         } else if (ch == 92) {
             rt_write_string(fd, "\\\\");
+            index = index + 1;
         } else if (ch == 10) {
             rt_write_string(fd, "\\n");
+            index = index + 1;
         } else if (ch == 13) {
             rt_write_string(fd, "\\r");
+            index = index + 1;
         } else if (ch == 9) {
             rt_write_string(fd, "\\t");
+            index = index + 1;
         } else if (ch < 32) {
             rt_write_string(fd, "\\u00");
             rt_write_byte(fd, rt_hex_digit(ch / 16));
             rt_write_byte(fd, rt_hex_digit(ch % 16));
+            index = index + 1;
         } else {
-            rt_write_byte(fd, ch);
+            let start: Int = index;
+            while (index < length) {
+                let run_ch: Int = rt_byte(data + index);
+                if (run_ch == 34 || run_ch == 92 || run_ch == 10
+                    || run_ch == 13 || run_ch == 9 || run_ch < 32) {
+                    break;
+                }
+                index = index + 1;
+            }
+            rt_write(fd, data + start, index - start);
         }
-        index = index + 1;
     }
     rt_write_byte(fd, 34);
     return;
