@@ -7,8 +7,9 @@
 /// backend byte-for-byte.
 ///
 /// Unsupported MIR instructions fail closed with `E4008`; no partial assembly
-/// is returned. Windows targets and `--debug` builds are also rejected until
-/// later M23B slices mirror them.
+/// is returned. The Win64 convention is mirrored since the M23B third slice;
+/// `--debug` builds are still rejected until a later slice. COFF object output
+/// (via `--emit-obj`) remains unimplemented.
 
 import "00_prelude.tess" as prelude;
 import "15_ast.tess" as ast;
@@ -414,7 +415,7 @@ pub fn emit_globals(out: String, globals: [mir::MirGlobal], strings: [String]) -
 pub fn emit_main_wrapper(json_errors: Bool, result_main: Bool, abi: target::TargetAbi) -> String {
     let gp = target::gp_reg(abi, 0);
     let gp32 = target::gp_reg32(abi, 0);
-    let frame: Int = 16;
+    let frame: Int = target::main_frame_bytes(abi);
     var out = "\t.text\n";
     out = out + "\t.globl main\n\t.type main, @function\nmain:\n";
     out = out + "\tpushq %rbp\n\tmovq %rsp, %rbp\n";
@@ -577,12 +578,21 @@ pub fn record_reg(self: &var Self, reg: Int, ty: mir::MirTy?) -> Unit {
     return;
 }
 
+/// Frame bytes reserved below the virtual-register slots for Win64's
+/// nonvolatile `rdi`/`rsi` (v0.5 M23B third slice).
+pub fn saved_bytes(self: &Self) -> Int {
+    if (target::saves_nonvolatile(self.abi)) {
+        return 16;
+    }
+    return 0;
+}
+
 pub fn slot(self: &Self, reg: Int) -> String {
-    return "-" + (8 * (reg + 1)).to_string() + "(%rbp)";
+    return "-" + (self.saved_bytes() + 8 * (reg + 1)).to_string() + "(%rbp)";
 }
 
 pub fn local_slot(self: &Self, slot: Int) -> String {
-    return "-" + (8 * (self.reg_count + slot + 1)).to_string() + "(%rbp)";
+    return "-" + (self.saved_bytes() + 8 * (self.reg_count + slot + 1)).to_string() + "(%rbp)";
 }
 
 pub fn fresh(self: &var Self, label: String) -> String {
@@ -620,7 +630,9 @@ pub fn normalize(self: &Self, ty: mir::MirTy) -> String {
 }
 
 pub fn emit(self: &var Self) -> AsmText {
-    let frame: Int = target::align16(8 * (self.reg_count + self.local_count));
+    let frame: Int = target::align16(
+        self.saved_bytes() + 8 * (self.reg_count + self.local_count)
+    );
     self.epilogue = ".L" + self.symbol + "_ret";
     var out = "\t.type " + self.symbol + ", @function\n";
     if (self.function.export) {
@@ -630,6 +642,12 @@ pub fn emit(self: &var Self) -> AsmText {
     out = out + "\tpushq %rbp\n\tmovq %rsp, %rbp\n";
     if (frame > 0) {
         out = out + "\tsubq $" + frame.to_string() + ", %rsp\n";
+    }
+    if (target::saves_nonvolatile(self.abi)) {
+        // Win64: `rdi`/`rsi` are nonvolatile, but the emitter uses them as
+        // scratch registers. Save them into the frame (not via `push`) so the
+        // `push rbp; mov rbp, rsp; sub rsp, N` unwind shape stays intact.
+        out = out + "\tmovq %rdi, -8(%rbp)\n\tmovq %rsi, -16(%rbp)\n";
     }
     let params = self.emit_param_stores();
     if (params.error != "") {
@@ -658,7 +676,11 @@ pub fn emit(self: &var Self) -> AsmText {
         b = b + 1;
     }
 
-    out = out + self.epilogue + ":\n\tleave\n\tret\n";
+    out = out + self.epilogue + ":\n";
+    if (target::saves_nonvolatile(self.abi)) {
+        out = out + "\tmovq -8(%rbp), %rdi\n\tmovq -16(%rbp), %rsi\n";
+    }
+    out = out + "\tleave\n\tret\n";
     return asm_text(out);
 }
 
@@ -1192,14 +1214,16 @@ pub fn emit_call(
         a = a + 1;
     }
 
+    let shadow: Int = target::shadow_bytes(self.abi);
     let stack_bytes: Int = target::align16(8 * stack_args.len());
+    let call_frame: Int = shadow + stack_bytes;
     var out = "";
-    if (stack_bytes > 0) {
-        out = out + "\tsubq $" + stack_bytes.to_string() + ", %rsp\n";
+    if (call_frame > 0) {
+        out = out + "\tsubq $" + call_frame.to_string() + ", %rsp\n";
         var p = 0;
         while (p < stack_args.len()) {
             out = out + self.load(args[stack_args[p]], "%rax");
-            out = out + "\tmovq %rax, " + (p * 8).to_string() + "(%rsp)\n";
+            out = out + "\tmovq %rax, " + (shadow + p * 8).to_string() + "(%rsp)\n";
             p = p + 1;
         }
     }
@@ -1210,8 +1234,8 @@ pub fn emit_call(
         r = r + 1;
     }
     out = out + "\tcall " + symbol + "\n";
-    if (stack_bytes > 0) {
-        out = out + "\taddq $" + stack_bytes.to_string() + ", %rsp\n";
+    if (call_frame > 0) {
+        out = out + "\taddq $" + call_frame.to_string() + ", %rsp\n";
     }
     match (dst_opt) {
         case some(dst) => {

@@ -1,9 +1,9 @@
-/// Tess x86-64 target/ABI/layout tables (v0.5 M23B first slice).
+/// Tess x86-64 target/ABI/layout tables (v0.5 M23B first/third slice).
 ///
 /// The bootstrap mirror of the target-dependent parts of
-/// `compiler/src/backend/x86_64.rs`. Only the Linux x86-64 System V ABI is
-/// implemented in this slice; Windows targets fail closed with `E4020` until
-/// a later M23B slice mirrors the Win64 rules.
+/// `compiler/src/backend/x86_64.rs`. Linux x86-64 uses the System V ABI;
+/// `x86_64-pc-windows-msvc` uses Win64 (M23B third slice). Other Windows
+/// triples fail closed with `E4020`.
 
 /// Immortal reference-count tag used by the runtime string layout.
 pub const IMMORTAL_STR_RC: String = "0x7fffffffffffffff";
@@ -17,16 +17,18 @@ pub fn immortal_str_rc() -> String {
 /// Calling conventions understood by the bootstrap emitter.
 pub enum TargetAbi {
     AbiSysV,
+    AbiWin64,
 }
 
-/// Pick the ABI for a target triple. The bootstrap emitter only mirrors the
-/// System V convention; Windows targets are rejected by `validate_target`.
+/// Pick the ABI for a target triple. Windows triples select Win64; every
+/// other x86-64 triple selects System V. Non-msvc Windows triples are
+/// rejected earlier by `validate_target`.
 pub fn abi_for_target(target: String) -> TargetAbi? {
     if (!target.contains("x86_64")) {
         return none;
     }
     if (target.contains("windows")) {
-        return none;
+        return some(TargetAbi::AbiWin64);
     }
     return some(TargetAbi::AbiSysV);
 }
@@ -38,8 +40,9 @@ pub fn validate_target(target: String) -> String {
         return "E4020: unsupported target `" + target
             + "`; the MIR backend currently supports x86-64 only";
     }
-    if (target.contains("windows")) {
-        return "E4020: the bootstrap assembly emitter does not support Windows targets yet";
+    if (target.contains("windows") && !target.contains("pc-windows-msvc")) {
+        return "E4020: unsupported Windows target `" + target
+            + "`; the MIR backend supports `x86_64-pc-windows-msvc`";
     }
     return "";
 }
@@ -79,33 +82,65 @@ pub fn sysv_fp_reg(index: Int) -> String {
     return "";
 }
 
+/// General-purpose argument register for the Win64 convention.
+pub fn win64_gp_reg(index: Int) -> String {
+    if (index == 0) { return "%rcx"; }
+    if (index == 1) { return "%rdx"; }
+    if (index == 2) { return "%r8"; }
+    if (index == 3) { return "%r9"; }
+    return "";
+}
+
+/// 32-bit view of a Win64 general-purpose argument register.
+pub fn win64_gp_reg32(index: Int) -> String {
+    if (index == 0) { return "%ecx"; }
+    if (index == 1) { return "%edx"; }
+    if (index == 2) { return "%r8d"; }
+    if (index == 3) { return "%r9d"; }
+    return "";
+}
+
+/// Floating-point argument register for the Win64 convention.
+pub fn win64_fp_reg(index: Int) -> String {
+    if (index == 0) { return "%xmm0"; }
+    if (index == 1) { return "%xmm1"; }
+    if (index == 2) { return "%xmm2"; }
+    if (index == 3) { return "%xmm3"; }
+    return "";
+}
+
 pub fn gp_reg_count(abi: TargetAbi) -> Int {
     match (abi) {
         case AbiSysV => { return 6; }
+        case AbiWin64 => { return 4; }
     }
 }
 
 pub fn fp_reg_count(abi: TargetAbi) -> Int {
     match (abi) {
         case AbiSysV => { return 8; }
+        case AbiWin64 => { return 4; }
     }
 }
 
 pub fn gp_reg(abi: TargetAbi, index: Int) -> String {
     match (abi) {
         case AbiSysV => { return sysv_gp_reg(index); }
+        case AbiWin64 => { return win64_gp_reg(index); }
     }
 }
 
 pub fn gp_reg32(abi: TargetAbi, index: Int) -> String {
     match (abi) {
         case AbiSysV => { return sysv_gp_reg32(index); }
+        case AbiWin64 => { return win64_gp_reg32(index); }
     }
 }
 
 pub fn fp_reg(abi: TargetAbi, index: Int) -> String {
     match (abi) {
         case AbiSysV => { return sysv_fp_reg(index); }
+        case AbiWin64 => { return win64_fp_reg(index); }
     }
 }
 
@@ -113,6 +148,7 @@ pub fn fp_reg(abi: TargetAbi, index: Int) -> String {
 pub fn shadow_bytes(abi: TargetAbi) -> Int {
     match (abi) {
         case AbiSysV => { return 0; }
+        case AbiWin64 => { return 32; }
     }
 }
 
@@ -120,6 +156,7 @@ pub fn shadow_bytes(abi: TargetAbi) -> Int {
 pub fn stack_arg_offset(abi: TargetAbi) -> Int {
     match (abi) {
         case AbiSysV => { return 16; }
+        case AbiWin64 => { return 48; }
     }
 }
 
@@ -127,6 +164,16 @@ pub fn stack_arg_offset(abi: TargetAbi) -> Int {
 pub fn saves_nonvolatile(abi: TargetAbi) -> Bool {
     match (abi) {
         case AbiSysV => { return false; }
+        case AbiWin64 => { return true; }
+    }
+}
+
+/// Frame size of the `main` entry wrapper: systems calls need 16 bytes of
+/// locals; Win64 adds the 32-byte shadow area every call requires.
+pub fn main_frame_bytes(abi: TargetAbi) -> Int {
+    match (abi) {
+        case AbiSysV => { return 16; }
+        case AbiWin64 => { return 48; }
     }
 }
 

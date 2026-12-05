@@ -1,10 +1,12 @@
-//! M23B integration tests: the bootstrap assembly emitter (first slice).
+//! M23B integration tests: the bootstrap assembly emitter (first/third slice).
 //!
-//! Two small Tess drivers construct/parse a program, run the bootstrap MIR
+//! Small Tess drivers construct/parse a program, run the bootstrap MIR
 //! lowering and assembly emitter, and print `.s` text. The tests build those
 //! drivers with the self-hosted link path (no `as`/`cc`) and compare their
-//! output byte-for-byte with the reference compiler's
-//! `--emit-asm --no-link` output.
+//! output byte-for-byte with the reference compiler's `--emit-asm --no-link`
+//! output (Linux System V) or with the reference backend's library output for
+//! `x86_64-pc-windows-msvc` (Win64, third slice; the CLI only targets the
+//! host).
 //!
 //! The final tests lower the whole `compiler-tess` module graph to MIR with
 //! the reference backend (the new modules stay within the MIR-lowerable
@@ -94,6 +96,40 @@ fn reference_asm(source: &Path, dir: &Path, stem: &str) -> String {
     );
     let asm_path = output.with_extension("s");
     fs::read_to_string(&asm_path).expect("read reference assembly")
+}
+
+/// Reference assembly for an arbitrary target through the library API. The
+/// `tessc` CLI only builds for the host, so Win64 expectations come from the
+/// same frontend/lowering/backend chain the CLI uses.
+fn reference_asm_for_target(source: &Path, target: &str) -> String {
+    let text = fs::read_to_string(source).expect("read fixture source");
+    let (outcome, table) = tessc::check_source_typed(&text);
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "frontend diagnostics: {:?}",
+        outcome.diagnostics
+    );
+    let program = tessc::lower::lower_program(&outcome.program, &table, target)
+        .expect("reference lowering succeeds");
+    tessc::backend::x86_64::emit_program(&program, false).expect("reference emission succeeds")
+}
+
+fn win64_hello_source() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("ok")
+        .join("hello.tess")
+}
+
+fn win64_arith_source() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23a")
+        .join("arith.tess")
 }
 
 #[test]
@@ -343,4 +379,52 @@ fn write_bytes_primitive_writes_binary() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(fs::read(&target).expect("read bytes.bin"), vec![0, 1, 255, 128]);
+}
+
+#[test]
+fn win64_hello_asm_matches_reference() {
+    let dir = temp_dir("win64-hello");
+    let driver = dir.join("selfcheck");
+    build_driver("m23b_selfcheck_win64_hello.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&win64_hello_source(), "x86_64-pc-windows-msvc");
+    assert_eq!(actual, expected, "Win64 hello assembly differs");
+}
+
+#[test]
+fn win64_arith_asm_matches_reference() {
+    let dir = temp_dir("win64-arith");
+    let driver = dir.join("selfcheck");
+    build_driver("m23b_selfcheck_win64_arith.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&win64_arith_source(), "x86_64-pc-windows-msvc");
+    assert_eq!(actual, expected, "Win64 arith assembly differs");
+}
+
+#[test]
+fn win64_emit_asm_is_deterministic() {
+    let dir = temp_dir("win64-deterministic");
+    let driver = dir.join("selfcheck");
+    build_driver("m23b_selfcheck_win64_arith.tess", &driver);
+    let first = run_driver(&driver);
+    let second = run_driver(&driver);
+    assert_eq!(first, second, "Win64 assembly is not deterministic");
+}
+
+#[test]
+fn win64_bad_target_fails_closed() {
+    let dir = temp_dir("win64-bad-target");
+    let driver = dir.join("selfcheck");
+    build_driver("m23b_selfcheck_win64_bad_target.tess", &driver);
+    let actual = run_driver(&driver);
+
+    let text = fs::read_to_string(win64_hello_source()).expect("read fixture source");
+    let (outcome, table) = tessc::check_source_typed(&text);
+    assert!(outcome.diagnostics.is_empty());
+    let program = tessc::lower::lower_program(&outcome.program, &table, "x86_64-pc-windows-gnu")
+        .expect("lowering succeeds");
+    let message =
+        tessc::backend::x86_64::emit_program(&program, false).expect_err("target rejected");
+    assert_eq!(actual, format!("error: {message}\n"));
+    assert!(!actual.contains(".text"), "partial assembly leaked:\n{actual}");
 }

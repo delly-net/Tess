@@ -451,8 +451,8 @@ pub fn asm_output_path(target: String) -> String {
 
 /// M23B: lower the checked root module to MIR and write `<stem>.s`.
 ///
-/// Fails closed on unsupported constructs (E4008), Windows targets and
-/// `--debug` (E4020); no partial assembly is written.
+/// Fails closed on unsupported constructs (E4008), non-msvc Windows targets
+/// and `--debug` (E4020); no partial assembly is written.
 pub fn analyze_asm_root(
     path: String,
     asm_path: String,
@@ -1399,7 +1399,7 @@ pub fn usage() -> Unit {
     print("  -o, --output <path>     Output path for `build` or output directory for `doc`\n");
     print("  --link-arg <arg>        Extra argument for the `clang` link step (repeatable)\n");
     print("  --emit-mir              Write `<output-stem>.mir` (v0.5 M23A core subset)\n");
-    print("  --emit-asm              Write `<output-stem>.s` (v0.5 M23B core subset, Linux SysV)\n");
+    print("  --emit-asm              Write `<output-stem>.s` (v0.5 M23B core subset, Linux SysV/Win64)\n");
     print("  --emit-obj              Write `<output-stem>.o` (v0.5 M23B ELF64 subset, Linux x86-64)\n");
     print("  --no-link               Stop after the requested MIR/assembly/object artifact (requires --emit-mir, --emit-asm or --emit-obj)\n");
     print("  --emit-llvm             Also write the generated LLVM IR (`.ll`)\n");

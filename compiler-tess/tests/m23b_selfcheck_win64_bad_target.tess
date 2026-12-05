@@ -1,0 +1,53 @@
+/// M23B third-slice self-check driver (Windows target validation).
+///
+/// Builds a minimal MIR program whose target is `x86_64-pc-windows-gnu`, which
+/// the bootstrap emitter must reject with the same `E4020` text as the Rust
+/// reference backend. The Rust integration test asserts exact parity.
+
+import "../src/15_ast.tess" as ast;
+import "../src/100_mir.tess" as mir;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let span = ast::Span { line: 1, col: 1, end_line: 1, end_col: 2 };
+
+    var instrs: [mir::MirInstr] = [];
+    var blocks: [mir::MirBlock] = [];
+    blocks.push(mir::MirBlock {
+        label: 0,
+        instrs: instrs,
+        term: mir::MirTerm::TReturn(none),
+    });
+    var locals: [mir::MirLocal] = [];
+    var params: [mir::MirParam] = [];
+    var functions: [mir::MirFunction] = [];
+    functions.push(mir::MirFunction {
+        symbol: "tess_fn_main",
+        params: params,
+        ret: mir::MirTy::MUnit,
+        blocks: blocks,
+        locals: locals,
+        span: span,
+        export: false,
+    });
+    var externs: [mir::MirExtern] = [];
+    var globals: [mir::MirGlobal] = [];
+    let program = mir::MirProgram {
+        target: "x86_64-pc-windows-gnu",
+        functions: functions,
+        externs: externs,
+        globals: globals,
+    };
+
+    let emitted = asm::emit_program(program, false, false);
+    if (emitted.errors.len() == 0) {
+        print("unexpected success");
+        return;
+    }
+    var i = 0;
+    while (i < emitted.errors.len()) {
+        print("error: " + emitted.errors[i] + "\n");
+        i = i + 1;
+    }
+    return;
+}
