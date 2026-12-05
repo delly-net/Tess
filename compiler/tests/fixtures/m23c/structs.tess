@@ -1,0 +1,18 @@
+struct Point {
+    var x: Int,
+    var y: Int,
+}
+
+struct Defaults {
+    a: Int = 7,
+    b: Int = 8,
+}
+
+fn main() -> Unit {
+    let p = Point { x: 3, y: 4 };
+    var q: Point = Point { x: 1, y: 2 };
+    q.x = q.x + p.y;
+    let d = Defaults { b: 9 };
+    print(format("{} {} {} {} {}\n", p.x, p.y, q.x, d.a, d.b));
+    return;
+}

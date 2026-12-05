@@ -1017,3 +1017,87 @@ fn bootstrap_array_emit_is_deterministic() {
     let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
     assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
 }
+
+// ---------------------------------------------------------------------------
+// M23C sixth slice: struct literals, field reads and field assignment
+// ---------------------------------------------------------------------------
+
+fn structs_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("structs.tess")
+}
+
+#[test]
+fn bootstrap_struct_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("struct-mir");
+    let source = structs_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap MIR differs for struct fixture");
+}
+
+#[test]
+fn bootstrap_struct_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("struct-asm");
+    let source = structs_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(actual, expected, "bootstrap assembly differs for struct fixture");
+}
+
+#[test]
+fn bootstrap_struct_win64_asm_matches_reference() {
+    let dir = temp_dir("struct-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_structs_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&structs_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(actual, expected, "bootstrap Win64 assembly differs for struct fixture");
+}
+
+#[test]
+fn bootstrap_struct_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("struct-run");
+    let source = structs_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, "3 4 5 7 9\n");
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app).output().expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), output);
+}
+
+#[test]
+fn bootstrap_struct_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("struct-deterministic");
+    let source = structs_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
+}

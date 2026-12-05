@@ -1,7 +1,7 @@
 /// M23B self-check driver (fail-closed path).
 ///
-/// Builds a MIR program containing `IStructNew`, which the M23B assembly
-/// slice does not implement, and prints the emitter errors. The Rust
+/// Builds a MIR program containing `IEnumNew`, which the M23B/M23C assembly
+/// slice does not implement yet, and prints the emitter errors. The Rust
 /// integration test asserts the output contains `E4008` and no assembly.
 
 import "../src/15_ast.tess" as ast;
@@ -12,8 +12,8 @@ pub fn main() -> Unit {
     let span = ast::Span { line: 1, col: 1, end_line: 1, end_col: 2 };
 
     var instrs: [mir::MirInstr] = [];
-    var fields: [Int] = [];
-    instrs.push(mir::MirInstr::IStructNew(0, mir::MirTy::MStruct("Point"), fields));
+    var payload: [Int] = [];
+    instrs.push(mir::MirInstr::IEnumNew(0, mir::MirTy::MEnum("Color"), 0, payload));
     var blocks: [mir::MirBlock] = [];
     blocks.push(mir::MirBlock {
         label: 0,

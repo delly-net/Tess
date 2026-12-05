@@ -31,6 +31,22 @@ pub struct MirLoop {
     pub var continue_block: Int,
 }
 
+/// One declared field of a struct, kept as the AST type/default until the
+/// field is lowered (v0.5 M23C sixth slice). Mirrors the reference
+/// `DeclInfo::field_offset`/`field_type` lookup (uniform 8-byte slots).
+pub struct MirStructField {
+    pub var name: String,
+    pub var ty: ast::TypeExpr,
+    pub var default_value: ast::Expr?,
+}
+
+/// A struct declaration captured from the module graph (v0.5 M23C sixth
+/// slice). Non-root modules already carry their canonical `module::Name`.
+pub struct MirStructInfo {
+    pub var name: String,
+    pub var fields: [MirStructField],
+}
+
 /// One piece of a `format` template (v0.5 M23C fourth slice). Mirrors the
 /// reference `FormatPart`: literal text runs are emitted as string constants
 /// and each `{}` is replaced by the next lowered argument.
@@ -51,6 +67,8 @@ pub struct MirLower {
     pub var ret: mir::MirTy,
     pub var errors: [String],
     pub var sigs: [MirFnSig],
+    /// Struct declarations visible to lowering (v0.5 M23C sixth slice).
+    pub var structs: [MirStructInfo],
     /// Nesting depth of `unsafe` blocks (v0.5 M23C third slice). The M21A
     /// memory intrinsics are rejected outside an `unsafe` block.
     pub var unsafe_depth: Int,
@@ -70,12 +88,12 @@ pub struct MirLowerOutput {
 // Types and signatures
 // ---------------------------------------------------------------------------
 
-pub fn lower_type_expr(ty: ast::TypeExpr) -> mir::MirTy? {
+pub fn lower_type_expr(ty: ast::TypeExpr, structs: [MirStructInfo]) -> mir::MirTy? {
     match (ty.kind) {
         case TUnit => { return some(mir::MirTy::MUnit); }
         case TError => { return none; }
         case TArray(elem) => {
-            match (lower_type_expr(elem)) {
+            match (lower_type_expr(elem, structs)) {
                 case some(inner) => { return some(mir::MirTy::MPtr(mir::MirTy::MArray(inner))); }
                 case none => { return none; }
             }
@@ -88,7 +106,7 @@ pub fn lower_type_expr(ty: ast::TypeExpr) -> mir::MirTy? {
             return none;
         }
         case TRef(_, inner) => {
-            match (lower_type_expr(inner)) {
+            match (lower_type_expr(inner, structs)) {
                 case some(value) => { return some(mir::MirTy::MPtr(value)); }
                 case none => { return none; }
             }
@@ -97,19 +115,19 @@ pub fn lower_type_expr(ty: ast::TypeExpr) -> mir::MirTy? {
             var lowered: [mir::MirTy] = [];
             var i = 0;
             while (i < params.len()) {
-                match (lower_type_expr(params[i])) {
+                match (lower_type_expr(params[i], structs)) {
                     case some(value) => { lowered.push(value); }
                     case none => { return none; }
                 }
                 i = i + 1;
             }
-            match (lower_type_expr(ret)) {
+            match (lower_type_expr(ret, structs)) {
                 case some(value) => { return some(mir::MirTy::MFnPtr(lowered, value)); }
                 case none => { return none; }
             }
         }
         case TOption(inner) => {
-            match (lower_type_expr(inner)) {
+            match (lower_type_expr(inner, structs)) {
                 case some(value) => {
                     return some(mir::MirTy::MPtr(mir::MirTy::MEnum("Option<" + mir::mir_ty_text(value) + ">")));
                 }
@@ -135,8 +153,145 @@ pub fn lower_type_expr(ty: ast::TypeExpr) -> mir::MirTy? {
             if (name == "UInt64") { return some(mir::MirTy::MU64); }
             if (name == "Float" || name == "Float64") { return some(mir::MirTy::MF64); }
             if (name == "Float32") { return some(mir::MirTy::MF32); }
+            // User-declared structs are heap objects: a value of type `Name`
+            // is represented as `ptr<struct<Name>>` (v0.5 M23C sixth slice).
+            match (find_struct_for_path(structs, path)) {
+                case some(info) => {
+                    return some(mir::MirTy::MPtr(mir::MirTy::MStruct(info.name)));
+                }
+                case none => {}
+            }
             return none;
         }
+    }
+}
+
+/// Collect struct declarations from the merged module graph (v0.5 M23C sixth
+/// slice). Non-root declarations already carry their canonical
+/// `module::Name`, matching the reference `DeclInfo.structs` keys.
+pub fn collect_structs(program: ast::Program) -> [MirStructInfo] {
+    var structs: [MirStructInfo] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DStruct(name, params, fields) => {
+                // Generic structs monomorphise through the reference checker;
+                // this slice only mirrors non-generic declarations and fails
+                // closed for the rest instead of emitting a wrong layout.
+                if (params.len() == 0) {
+                    var lowered: [MirStructField] = [];
+                    var f = 0;
+                    while (f < fields.len()) {
+                        lowered.push(MirStructField {
+                            name: fields[f].name.name,
+                            ty: fields[f].ty,
+                            default_value: fields[f].default_value,
+                        });
+                        f = f + 1;
+                    }
+                    structs.push(MirStructInfo { name: name.name, fields: lowered });
+                }
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return structs;
+}
+
+/// Look up a struct by its canonical name, falling back to the last `::`
+/// segment for unqualified references (v0.5 M23C sixth slice).
+pub fn find_struct(structs: [MirStructInfo], name: String) -> MirStructInfo? {
+    var i = 0;
+    while (i < structs.len()) {
+        if (structs[i].name == name) {
+            return some(structs[i]);
+        }
+        i = i + 1;
+    }
+    let suffix = "::" + name;
+    i = 0;
+    while (i < structs.len()) {
+        if (structs[i].name.ends_with(suffix)) {
+            return some(structs[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+/// Resolve a type path against the struct table. The module graph rewrites
+/// paths to canonical names, so the full `path_text` matches first; the last
+/// segment is only a fallback for hand-built programs.
+pub fn find_struct_for_path(structs: [MirStructInfo], path: ast::Path) -> MirStructInfo? {
+    if (path.segments.len() == 0) {
+        return none;
+    }
+    let full = ast::path_text(path);
+    match (find_struct(structs, full)) {
+        case some(info) => { return some(info); }
+        case none => {}
+    }
+    return find_struct(structs, path.segments[path.segments.len() - 1].name);
+}
+
+/// Zero-based field index, mirroring the reference `DeclInfo::field_offset`
+/// (uniform 8-byte slots). Returns `-1` when the field is unknown.
+pub fn struct_field_index(info: MirStructInfo, name: String) -> Int {
+    var i = 0;
+    while (i < info.fields.len()) {
+        if (info.fields[i].name == name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn struct_field(info: MirStructInfo, name: String) -> MirStructField? {
+    let index = struct_field_index(info, name);
+    if (index < 0) {
+        return none;
+    }
+    return some(info.fields[index]);
+}
+
+/// Struct name behind a value type: `ptr<struct<Name>>` or, for `&Struct`,
+/// `ptr<ptr<struct<Name>>>` (one dereference is removed separately).
+pub fn struct_type_name(ty: mir::MirTy) -> String? {
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MStruct(name) => { return some(name); }
+                case MPtr(inner2) => {
+                    match (inner2) {
+                        case MStruct(name) => { return some(name); }
+                        default => { return none; }
+                    }
+                }
+                default => { return none; }
+            }
+        }
+        default => { return none; }
+    }
+}
+
+/// True for `ptr<ptr<struct<...>>>`, i.e. a `&Struct`/`&var Struct` slot whose
+/// heap pointer must be loaded once before a field operation.
+pub fn is_ref_struct(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MPtr(inner2) => {
+                    match (inner2) {
+                        case MStruct(_) => { return true; }
+                        default => { return false; }
+                    }
+                }
+                default => { return false; }
+            }
+        }
+        default => { return false; }
     }
 }
 
@@ -206,7 +361,7 @@ pub fn find_sig(sigs: [MirFnSig], name: String) -> MirFnSig? {
 // Lowerer state
 // ---------------------------------------------------------------------------
 
-pub fn lower_new(sigs: [MirFnSig], ret: mir::MirTy) -> MirLower {
+pub fn lower_new(sigs: [MirFnSig], ret: mir::MirTy, structs: [MirStructInfo]) -> MirLower {
     var blocks: [mir::MirBlock] = [];
     var instrs: [mir::MirInstr] = [];
     blocks.push(mir::MirBlock {
@@ -231,6 +386,7 @@ pub fn lower_new(sigs: [MirFnSig], ret: mir::MirTy) -> MirLower {
         ret: ret,
         errors: errors,
         sigs: sigs,
+        structs: structs,
         unsafe_depth: 0,
     };
 }
@@ -350,7 +506,8 @@ pub fn fail(self: &var Self, message: String, span: ast::Span) -> Unit {
 
 }
 
-pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig]) -> mir::MirTy? {
+pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig],
+    structs: [MirStructInfo]) -> mir::MirTy? {
     match (expr.kind) {
         case EInt(text) => {
             let suffix = int_suffix(text);
@@ -412,21 +569,21 @@ pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig]) -> mi
             if (op == "!") {
                 return some(mir::MirTy::MBool);
             }
-            return lower_expr_ty(operand, hint, sigs);
+            return lower_expr_ty(operand, hint, sigs, structs);
         }
         case EBinary(op, left, right) => {
             if (op == "==" || op == "!=" || op == "<" || op == "<="
                 || op == ">" || op == ">=" || op == "&&" || op == "||") {
                 return some(mir::MirTy::MBool);
             }
-            match (lower_expr_ty(left, hint, sigs)) {
+            match (lower_expr_ty(left, hint, sigs, structs)) {
                 case some(value) => { return some(value); }
                 case none => {}
             }
-            return lower_expr_ty(right, hint, sigs);
+            return lower_expr_ty(right, hint, sigs, structs);
         }
-        case ECast(_, ty, _) => { return lower_type_expr(ty); }
-        case EParen(inner) => { return lower_expr_ty(inner, hint, sigs); }
+        case ECast(_, ty, _) => { return lower_type_expr(ty, structs); }
+        case EParen(inner) => { return lower_expr_ty(inner, hint, sigs, structs); }
         default => { return none; }
     }
 }
@@ -471,7 +628,7 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
             return self.expr_ty(inner, hint);
         }
         case ECast(_, ty, _) => {
-            return lower_type_expr(ty);
+            return lower_type_expr(ty, self.structs);
         }
         case EArray(elements) => {
             return self.array_literal_ty(elements, hint);
@@ -517,9 +674,43 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
                 case none => {}
             }
         }
+        case EStruct(path, _) => {
+            match (find_struct_for_path(self.structs, path)) {
+                case some(info) => {
+                    return some(mir::MirTy::MPtr(mir::MirTy::MStruct(info.name)));
+                }
+                case none => {}
+            }
+        }
+        case EField(receiver, field) => {
+            match (self.expr_ty(receiver, none)) {
+                case some(receiver_ty) => {
+                    match (struct_type_name(receiver_ty)) {
+                        case some(name) => {
+                            match (find_struct(self.structs, name)) {
+                                case some(info) => {
+                                    match (struct_field(info, field.name)) {
+                                        case some(item) => { return self.lower_type(item.ty); }
+                                        case none => {}
+                                    }
+                                }
+                                case none => {}
+                            }
+                        }
+                        case none => {}
+                    }
+                }
+                case none => {}
+            }
+        }
         default => {}
     }
-    return lower_expr_ty(expr, hint, self.sigs);
+    return lower_expr_ty(expr, hint, self.sigs, self.structs);
+}
+
+/// Struct-aware wrapper over `lower_type_expr` for the lowerer state.
+pub fn lower_type(self: &Self, ty: ast::TypeExpr) -> mir::MirTy? {
+    return lower_type_expr(ty, self.structs);
 }
 
 /// Element type carried by an array hint (`ptr<[T]>` / `ptr<[T; N]>`).
@@ -915,6 +1106,133 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                 }
                 case none => {
                     self.fail("repeated array literal requires an integer literal count", expr.span);
+                    return none;
+                }
+            }
+        }
+        case EStruct(path, fields) => {
+            match (find_struct_for_path(self.structs, path)) {
+                case some(info) => {
+                    var lowered: [Int] = [];
+                    var i = 0;
+                    while (i < info.fields.len()) {
+                        let item = info.fields[i];
+                        var init: ast::Expr? = none;
+                        var k = 0;
+                        while (k < fields.len()) {
+                            if (fields[k].name.name == item.name) {
+                                init = some(fields[k].value);
+                            }
+                            k = k + 1;
+                        }
+                        var field_ty = mir::MirTy::MI64;
+                        match (self.lower_type(item.ty)) {
+                            case some(value) => { field_ty = value; }
+                            case none => {
+                                self.fail("unsupported type for field `" + item.name + "`",
+                                    expr.span);
+                                return none;
+                            }
+                        }
+                        var value = 0;
+                        match (init) {
+                            case some(initializer) => {
+                                match (self.lower_expr(initializer, some(field_ty))) {
+                                    case some(reg) => { value = reg; }
+                                    case none => { return none; }
+                                }
+                            }
+                            case none => {
+                                match (item.default_value) {
+                                    case some(default_expr) => {
+                                        match (self.lower_expr(default_expr, some(field_ty))) {
+                                            case some(reg) => { value = reg; }
+                                            case none => { return none; }
+                                        }
+                                    }
+                                    case none => {
+                                        self.fail("missing field `" + item.name
+                                            + "` in struct literal", expr.span);
+                                        return none;
+                                    }
+                                }
+                            }
+                        }
+                        lowered.push(value);
+                        i = i + 1;
+                    }
+                    let ty = mir::MirTy::MPtr(mir::MirTy::MStruct(info.name));
+                    let dst = self.temp();
+                    self.emit(mir::MirInstr::IStructNew(dst, ty, lowered));
+                    return some(dst);
+                }
+                case none => {
+                    self.fail("unknown struct `" + ast::path_text(path)
+                        + "` in MIR lowering", expr.span);
+                    return none;
+                }
+            }
+        }
+        case EField(receiver, field) => {
+            var base = 0;
+            match (self.lower_expr(receiver, none)) {
+                case some(value) => { base = value; }
+                case none => { return none; }
+            }
+            var base_ty = mir::MirTy::MUnit;
+            match (self.expr_ty(receiver, none)) {
+                case some(value) => { base_ty = value; }
+                case none => {
+                    self.fail("unknown field receiver type", expr.span);
+                    return none;
+                }
+            }
+            if (is_ref_struct(base_ty)) {
+                // `&Struct`/`&var Struct` is a slot holding the heap pointer;
+                // load once to reach `ptr<struct<...>>` (mirrors lower_field).
+                var inner_ty = mir::MirTy::MUnit;
+                match (base_ty) {
+                    case MPtr(inner) => { inner_ty = inner; }
+                    default => {}
+                }
+                let loaded = self.temp();
+                self.emit(mir::MirInstr::ILoad(loaded, inner_ty, base));
+                base = loaded;
+                base_ty = inner_ty;
+            }
+            var struct_name = "";
+            match (struct_type_name(base_ty)) {
+                case some(value) => { struct_name = value; }
+                case none => {
+                    self.fail("field access requires a struct receiver", expr.span);
+                    return none;
+                }
+            }
+            match (find_struct(self.structs, struct_name)) {
+                case some(info) => {
+                    let index = struct_field_index(info, field.name);
+                    if (index < 0) {
+                        self.fail("unknown field `" + field.name + "` on `"
+                            + struct_name + "`", expr.span);
+                        return none;
+                    }
+                    let item = info.fields[index];
+                    var field_ty = mir::MirTy::MI64;
+                    match (self.lower_type(item.ty)) {
+                        case some(value) => { field_ty = value; }
+                        case none => {
+                            self.fail("unsupported type for field `" + item.name + "`",
+                                expr.span);
+                            return none;
+                        }
+                    }
+                    let dst = self.temp();
+                    self.emit(mir::MirInstr::IFieldGet(dst, field_ty, base, index * 8));
+                    return some(dst);
+                }
+                case none => {
+                    self.fail("unknown struct `" + struct_name + "` in MIR lowering",
+                        expr.span);
                     return none;
                 }
             }
@@ -1514,7 +1832,7 @@ pub fn lower_logic(
 
 pub fn lower_cast(self: &var Self, expr: ast::Expr, inner: ast::Expr, ty: ast::TypeExpr) -> Int? {
     var to = mir::MirTy::MUnit;
-    match (lower_type_expr(ty)) {
+    match (lower_type_expr(ty, self.structs)) {
         case some(value) => { to = value; }
         case none => {
             self.fail("unsupported cast target type", expr.span);
@@ -1568,6 +1886,69 @@ pub fn lower_place(self: &var Self, expr: ast::Expr) -> MirPlace? {
                 case none => {
                     self.errors.push("E3001: `" + path.segments[0].name
                         + "` is not defined in MIR lowering");
+                    return none;
+                }
+            }
+        }
+        case EField(receiver, field) => {
+            var base = 0;
+            match (self.lower_expr(receiver, none)) {
+                case some(value) => { base = value; }
+                case none => { return none; }
+            }
+            var base_ty = mir::MirTy::MUnit;
+            match (self.expr_ty(receiver, none)) {
+                case some(value) => { base_ty = value; }
+                case none => {
+                    self.fail("unknown field receiver type", expr.span);
+                    return none;
+                }
+            }
+            if (is_ref_struct(base_ty)) {
+                var inner_ty = mir::MirTy::MUnit;
+                match (base_ty) {
+                    case MPtr(inner) => { inner_ty = inner; }
+                    default => {}
+                }
+                let loaded = self.temp();
+                self.emit(mir::MirInstr::ILoad(loaded, inner_ty, base));
+                base = loaded;
+                base_ty = inner_ty;
+            }
+            var struct_name = "";
+            match (struct_type_name(base_ty)) {
+                case some(value) => { struct_name = value; }
+                case none => {
+                    self.fail("field assignment requires a struct receiver", expr.span);
+                    return none;
+                }
+            }
+            match (find_struct(self.structs, struct_name)) {
+                case some(info) => {
+                    let index = struct_field_index(info, field.name);
+                    if (index < 0) {
+                        self.fail("unknown field `" + field.name + "` on `"
+                            + struct_name + "`", expr.span);
+                        return none;
+                    }
+                    let item = info.fields[index];
+                    var field_ty = mir::MirTy::MI64;
+                    match (self.lower_type(item.ty)) {
+                        case some(value) => { field_ty = value; }
+                        case none => {
+                            self.fail("unsupported type for field `" + item.name + "`",
+                                expr.span);
+                            return none;
+                        }
+                    }
+                    let address = self.temp();
+                    self.emit(mir::MirInstr::IPtrOffset(address,
+                        mir::MirTy::MPtr(field_ty), base, index * 8));
+                    return some(MirPlace { address: address, ty: field_ty });
+                }
+                case none => {
+                    self.fail("unknown struct `" + struct_name + "` in MIR lowering",
+                        expr.span);
                     return none;
                 }
             }
@@ -1665,7 +2046,7 @@ pub fn lower_let(
     var hint: mir::MirTy? = none;
     match (ty_expr) {
         case some(item) => {
-            match (lower_type_expr(item)) {
+            match (lower_type_expr(item, self.structs)) {
                 case some(value_ty) => { hint = some(value_ty); }
                 case none => {
                     self.fail("unsupported `let` annotation", item.span);
@@ -2004,7 +2385,7 @@ pub fn lower_function(
     program: &var mir::MirProgram,
 ) -> Unit {
     var ret = mir::MirTy::MUnit;
-    match (lower_type_expr(function.ret)) {
+    match (lower_type_expr(function.ret, self.structs)) {
         case some(value) => { ret = value; }
         case none => {
             self.errors.push("E4008: unsupported return type in `" + function.name.name + "`");
@@ -2017,7 +2398,7 @@ pub fn lower_function(
     while (i < function.params.len()) {
         match (function.params[i].ty) {
             case some(ty) => {
-                match (lower_type_expr(ty)) {
+                match (lower_type_expr(ty, self.structs)) {
                     case some(value) => {
                         let reg = self.temp();
                         params.push(mir::MirParam {
@@ -2488,6 +2869,7 @@ pub fn big_bitlen_int(value: Int) -> Int {
 }
 
 pub fn collect_sigs(program: ast::Program) -> [MirFnSig] {
+    let structs = collect_structs(program);
     var sigs: [MirFnSig] = [];
     var i = 0;
     while (i < program.decls.len()) {
@@ -2499,7 +2881,7 @@ pub fn collect_sigs(program: ast::Program) -> [MirFnSig] {
                 while (p < function.params.len()) {
                     match (function.params[p].ty) {
                         case some(ty) => {
-                            match (lower_type_expr(ty)) {
+                            match (lower_type_expr(ty, structs)) {
                                 case some(value) => { params.push(value); }
                                 case none => { usable = false; }
                             }
@@ -2508,7 +2890,7 @@ pub fn collect_sigs(program: ast::Program) -> [MirFnSig] {
                     }
                     p = p + 1;
                 }
-                match (lower_type_expr(function.ret)) {
+                match (lower_type_expr(function.ret, structs)) {
                     case some(ret) => {
                         if (usable) {
                             sigs.push(MirFnSig {
@@ -2715,6 +3097,7 @@ pub fn lower_program_impl_ex(
     with_tests: Bool,
     externs: [String],
 ) -> MirLowerOutput {
+    let structs = collect_structs(program);
     let sigs = collect_sigs(program);
     var module = mir::mir_program_new(target);
     var errors: [String] = [];
@@ -2728,7 +3111,7 @@ pub fn lower_program_impl_ex(
                     i = i + 1;
                     continue;
                 }
-                var lower = lower_new(sigs, mir::MirTy::MUnit);
+                var lower = lower_new(sigs, mir::MirTy::MUnit, structs);
                 lower.lower_function(function, &var module);
                 var e = 0;
                 while (e < lower.errors.len()) {
@@ -2738,7 +3121,7 @@ pub fn lower_program_impl_ex(
             }
             case DTest(test_decl) => {
                 if (with_tests) {
-                    var lower = lower_new(sigs, mir::MirTy::MUnit);
+                    var lower = lower_new(sigs, mir::MirTy::MUnit, structs);
                     lower.lower_test(test_decl, test_count, &var module);
                     var e = 0;
                     while (e < lower.errors.len()) {

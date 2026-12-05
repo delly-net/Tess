@@ -620,6 +620,9 @@ pub fn instr_dst_ty(instr: mir::MirInstr) -> mir::MirTy? {
         case IArrayNew(_, ty, _) => { return some(ty); }
         case IArrayLen(_, ty, _) => { return some(ty); }
         case IArrayGet(_, ty, _, _) => { return some(ty); }
+        case IStructNew(_, ty, _) => { return some(ty); }
+        case IFieldGet(_, ty, _, _) => { return some(ty); }
+        case IPtrOffset(_, ty, _, _) => { return some(ty); }
         case ICall(dst, _, _, ret) => {
             match (dst) {
                 case some(reg) => { return some(ret); }
@@ -785,6 +788,51 @@ pub fn shadow_close(self: &Self) -> String {
         return "\taddq $" + shadow.to_string() + ", %rsp\n";
     }
     return "";
+}
+
+/// `struct_new` sequence, mirroring the reference backend byte-for-byte
+/// (v0.5 M23C sixth slice). Fields are uniform 8-byte slots in declaration
+/// order; an empty struct still allocates one slot, as in `x86_64.rs`.
+pub fn emit_struct_new(self: &var Self, dst: Int, ty: mir::MirTy, fields: [Int]) -> AsmText {
+    var count = fields.len();
+    if (count < 1) {
+        count = 1;
+    }
+    var out = self.shadow_open();
+    out = out + "\tmovq $" + (count * 8).to_string() + ", "
+        + target::gp_reg(self.abi, 0) + "\n";
+    out = out + "\tcall tess_mir_alloc\n";
+    out = out + self.shadow_close();
+    out = out + "\tmovq %rax, %r11\n";
+    var i = 0;
+    while (i < fields.len()) {
+        out = out + self.load(fields[i], "%rcx");
+        out = out + "\tmovq %rcx, " + (i * 8).to_string() + "(%r11)\n";
+        i = i + 1;
+    }
+    out = out + self.store(dst, "%r11");
+    return asm_text(out);
+}
+
+pub fn emit_field_get(self: &var Self, dst: Int, base: Int, offset: Int) -> AsmText {
+    var out = self.load(base, "%rax");
+    out = out + "\tmovq " + offset.to_string() + "(%rax), %rax\n";
+    out = out + self.store(dst, "%rax");
+    return asm_text(out);
+}
+
+pub fn emit_field_set(self: &var Self, base: Int, offset: Int, value: Int) -> AsmText {
+    var out = self.load(base, "%rax");
+    out = out + self.load(value, "%rcx");
+    out = out + "\tmovq %rcx, " + offset.to_string() + "(%rax)\n";
+    return asm_text(out);
+}
+
+pub fn emit_ptr_offset(self: &var Self, dst: Int, base: Int, offset: Int) -> AsmText {
+    var out = self.load(base, "%rax");
+    out = out + "\tleaq " + offset.to_string() + "(%rax), %rax\n";
+    out = out + self.store(dst, "%rax");
+    return asm_text(out);
 }
 
 /// `array_new` sequence, mirroring the reference backend byte-for-byte.
@@ -1006,6 +1054,18 @@ pub fn emit_instr(self: &var Self, instr: mir::MirInstr) -> AsmText {
         }
         case IArrayGet(dst, _, array, index) => {
             return self.emit_array_get(dst, array, index);
+        }
+        case IStructNew(dst, ty, fields) => {
+            return self.emit_struct_new(dst, ty, fields);
+        }
+        case IFieldGet(dst, _, base, offset) => {
+            return self.emit_field_get(dst, base, offset);
+        }
+        case IFieldSet(_, base, offset, value) => {
+            return self.emit_field_set(base, offset, value);
+        }
+        case IPtrOffset(dst, _, base, offset) => {
+            return self.emit_ptr_offset(dst, base, offset);
         }
         case IBinary(dst, ty, op, lhs, rhs, checked) => {
             return self.emit_binary(dst, ty, op, lhs, rhs, checked);
