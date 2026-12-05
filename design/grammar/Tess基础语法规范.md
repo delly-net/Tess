@@ -872,7 +872,7 @@ test "option unwrap" {
 | --- | --- |
 | `std::cli` | `args() -> [String]`、`env(name: String) -> String?`、`exit(code: Int) -> Unit` |
 | `std::io` | `read_line() -> Result<String, Error>`、`stdin()`、`stdout()`、`stderr()` |
-| `std::fs` | `read_text(path: String) -> Result<String, Error>`、`write_text(path: String, text: String) -> Result<Unit, Error>`、`copy(from: String, to: String) -> Result<Unit, Error>`、`exists(path: String) -> Bool`、`remove(path: String) -> Result<Unit, Error>`、`list_dir(path: String) -> Result<[String], Error>` |
+| `std::fs` | `read_text(path: String) -> Result<String, Error>`、`write_text(path: String, text: String) -> Result<Unit, Error>`、`write_bytes(path: String, data: [UInt8]) -> Result<Unit, Error>`（按元素低字节写二进制）、`copy(from: String, to: String) -> Result<Unit, Error>`、`exists(path: String) -> Bool`、`remove(path: String) -> Result<Unit, Error>`、`list_dir(path: String) -> Result<[String], Error>` |
 | `std::process` | `run(program: String, args: [String]) -> Result<Output, Error>`、`Output { code: Int, stdout: String, stderr: String }` |
 | `std::string` | `String` 的扩展方法：`len()`、`contains()`、`starts_with()`、`ends_with()`、`split()`、`trim()`、`to_upper()`、`to_lower()`、`parse_int() -> Int?` |
 | `std::vec` | `[T]` 的扩展方法：`len()`、`push()`、`pop()`、`get()`、`set()`、`slice()`、`contains()`、`sort()` |

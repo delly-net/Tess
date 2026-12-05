@@ -2724,7 +2724,14 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Option<VReg>, Diagnostic> {
         if !matches!(
             function,
-            "read_text" | "write_text" | "copy" | "exists" | "is_dir" | "remove" | "list_dir"
+            "read_text"
+                | "write_text"
+                | "write_bytes"
+                | "copy"
+                | "exists"
+                | "is_dir"
+                | "remove"
+                | "list_dir"
         ) {
             return Ok(None);
         }
@@ -2762,6 +2769,37 @@ impl<'a> Lowerer<'a> {
                 let status = self.call_value(
                     "tess_fs_write_text",
                     vec![path_data, path_len, text_data, text_len],
+                    MirTy::I64,
+                );
+                Ok(Some(self.finish_unit_result(result_ty, status, expr.span)?))
+            }
+            "write_bytes" => {
+                self.expect_std_args(function, args, 2, expr.span)?;
+                let path = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let bytes = self.lower_expr(&args[1], Some(&MirTy::Array(Box::new(MirTy::U8))))?;
+                let (path_data, path_len) = self.string_parts(path);
+                let length = self.temp();
+                self.emit(MirInstr::ArrayLen {
+                    dst: length,
+                    ty: MirTy::I64,
+                    array: bytes,
+                });
+                let data_ptr = self.temp();
+                self.emit(MirInstr::PtrOffset {
+                    dst: data_ptr,
+                    ty: MirTy::Ptr(Box::new(MirTy::I64)),
+                    base: bytes,
+                    offset: 8,
+                });
+                let data = self.temp();
+                self.emit(MirInstr::Load {
+                    dst: data,
+                    ty: MirTy::I64,
+                    ptr: data_ptr,
+                });
+                let status = self.call_value(
+                    "tess_fs_write_bytes",
+                    vec![path_data, path_len, data, length],
                     MirTy::I64,
                 );
                 Ok(Some(self.finish_unit_result(result_ty, status, expr.span)?))

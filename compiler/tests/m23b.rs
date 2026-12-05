@@ -202,3 +202,145 @@ fn bootstrap_sources_lower_to_mir() {
     assert!(mir.starts_with(".mir mir-v1\n.target x86_64-unknown-linux-gnu\n"));
     assert!(mir.contains("tess_fn__130_asm::emit_program ("));
 }
+
+fn decode_hex(text: &str) -> Vec<u8> {
+    let digits: Vec<u8> = text
+        .trim()
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .map(|byte| match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            other => panic!("unexpected hex digit `{}`", other as char),
+        })
+        .collect();
+    assert!(digits.len() % 2 == 0, "odd hex length");
+    digits
+        .chunks(2)
+        .map(|pair| (pair[0] << 4) | pair[1])
+        .collect()
+}
+
+/// Reference `--emit-obj --no-link` output for a source file.
+fn reference_object(source: &Path, dir: &Path, stem: &str) -> Vec<u8> {
+    let output = dir.join(stem);
+    let result = tessc()
+        .arg("build")
+        .arg("--emit-obj")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output)
+        .arg(source)
+        .output()
+        .expect("run tessc --emit-obj");
+    assert!(
+        result.status.success(),
+        "reference object failed:\n{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    fs::read(output.with_extension("o")).expect("read reference object")
+}
+
+#[test]
+fn hello_object_matches_reference() {
+    let dir = temp_dir("obj-hello");
+    let driver = dir.join("selfcheck");
+    build_driver("m23b_selfcheck_obj_hello.tess", &driver);
+    let actual = decode_hex(&run_driver(&driver));
+
+    let source = repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("ok")
+        .join("hello.tess");
+    let expected = reference_object(&source, &dir, "hello");
+    assert_eq!(actual.len(), expected.len(), "object length differs");
+    assert_eq!(actual, expected, "ELF64 object bytes differ");
+}
+
+#[test]
+fn arith_object_matches_reference() {
+    let dir = temp_dir("obj-arith");
+    let driver = dir.join("selfcheck");
+    build_driver("m23b_selfcheck_obj_arith.tess", &driver);
+    let actual = decode_hex(&run_driver(&driver));
+
+    let source = repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23a")
+        .join("arith.tess");
+    let expected = reference_object(&source, &dir, "arith");
+    assert_eq!(actual.len(), expected.len(), "object length differs");
+    assert_eq!(actual, expected, "ELF64 object bytes differ");
+}
+
+#[test]
+fn emit_obj_is_deterministic() {
+    let dir = temp_dir("obj-deterministic");
+    let driver = dir.join("selfcheck");
+    build_driver("m23b_selfcheck_obj_arith.tess", &driver);
+    let first = run_driver(&driver);
+    let second = run_driver(&driver);
+    assert_eq!(first, second, "object hex is not deterministic");
+}
+
+#[test]
+fn unsupported_encoder_operand_fails_closed() {
+    let dir = temp_dir("obj-unsupported");
+    let driver = dir.join("selfcheck");
+    build_driver("m23b_selfcheck_obj_unsupported.tess", &driver);
+    let output = run_driver(&driver);
+    assert!(
+        output.contains("E4020:"),
+        "unexpected fail-closed output:\n{output}"
+    );
+    assert!(
+        !output.contains("7f454c46"),
+        "partial object leaked:\n{output}"
+    );
+}
+
+#[test]
+fn write_bytes_primitive_writes_binary() {
+    let dir = temp_dir("write-bytes");
+    let target = dir.join("bytes.bin");
+    let source = dir.join("main.tess");
+    fs::write(
+        &source,
+        format!(
+            "import std::fs;\n\nfn main() -> Unit {{\n    var bytes: [UInt8] = [];\n    bytes.push(0 as UInt8);\n    bytes.push(1 as UInt8);\n    bytes.push(255 as UInt8);\n    bytes.push(128 as UInt8);\n    match (fs::write_bytes(\"{}\", bytes)) {{\n        case ok(_) => {{}}\n        case err(_) => {{ eprintln(\"write failed\"); return; }}\n    }}\n    return;\n}}\n",
+            target.display()
+        ),
+    )
+    .expect("write fixture");
+
+    let binary = dir.join("main");
+    let result = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&binary)
+        .arg(&source)
+        .output()
+        .expect("build write_bytes fixture");
+    assert!(
+        result.status.success(),
+        "build failed:\n{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let run = Command::new(&binary)
+        .env("PATH", "")
+        .output()
+        .expect("run write_bytes fixture");
+    assert!(
+        run.status.success(),
+        "run failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(fs::read(&target).expect("read bytes.bin"), vec![0, 1, 255, 128]);
+}

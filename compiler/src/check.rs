@@ -587,6 +587,7 @@ impl Checker {
         let int = Ty::int_default();
         let bool_ty = Ty::Bool;
         let string_array = Ty::Array(Box::new(Ty::String));
+        let byte_array = Ty::Array(Box::new(Ty::Int(IntTy::U8)));
 
         self.functions.insert(
             "print".to_string(),
@@ -640,6 +641,11 @@ impl Checker {
         fs.insert(
             "write_text".to_string(),
             simple_fn(vec![string.clone(), string.clone()], result_unit.clone()),
+        );
+        // M23B: binary output for the bootstrap compiler's object writer.
+        fs.insert(
+            "write_bytes".to_string(),
+            simple_fn(vec![string.clone(), byte_array], result_unit.clone()),
         );
         fs.insert(
             "copy".to_string(),

@@ -1,0 +1,523 @@
+/// Tess ELF64 relocatable object writer (v0.5 M23B second slice).
+///
+/// The bootstrap mirror of `compiler/src/obj/elf.rs::write`. Layout, section
+/// ordering, symbol ordering, relocation encoding and the section header table
+/// follow the Rust writer byte-for-byte; the caller compares the two writers
+/// directly in `compiler/tests/m23b.rs`.
+///
+/// Only Linux x86-64 `ET_REL` objects are produced. The input is the AT&T text
+/// emitted by `130_asm.tess`; `140_encode.tess` parses and encodes it.
+
+import "140_encode.tess" as encode;
+
+// ELF constants are inlined as literals: the MIR-lowerable subset does not
+// support module constants as first-class values.
+//   SHT_NULL 0, SHT_PROGBITS 1, SHT_SYMTAB 2, SHT_STRTAB 3, SHT_RELA 4,
+//   SHT_NOBITS 8; SHF_WRITE 1, SHF_ALLOC 2, SHF_EXECINSTR 4;
+//   STB_LOCAL 0, STB_GLOBAL 1, STT_NOTYPE 0, STT_FUNC 2.
+
+pub struct ObjBytes {
+    pub var bytes: [UInt8],
+    pub var error: String,
+}
+
+pub fn obj_error(message: String) -> ObjBytes {
+    var empty: [UInt8] = [];
+    return ObjBytes { bytes: empty, error: message };
+}
+
+pub struct OutSec {
+    pub var name: String,
+    pub var sh_type: Int,
+    pub var flags: Int,
+    pub var align: Int,
+    pub var entsize: Int,
+    pub var data: [UInt8],
+    pub var size: Int,
+    pub var link: Int,
+    pub var info: Int,
+    pub var offset: Int,
+}
+
+pub fn out_sec_new() -> OutSec {
+    var empty: [UInt8] = [];
+    return OutSec {
+        name: "",
+        sh_type: 0,
+        flags: 0,
+        align: 1,
+        entsize: 0,
+        data: empty,
+        size: 0,
+        link: 0,
+        info: 0,
+        offset: 0,
+    };
+}
+
+pub fn section_flags(kind: Int) -> Int {
+    if (kind == 0) {
+        return 2 | 4;
+    }
+    if (kind == 2 || kind == 3) {
+        return 2 | 1;
+    }
+    if (kind == 1 || kind == 4 || kind == 5 || kind == 6) {
+        return 2;
+    }
+    return 0;
+}
+
+pub fn section_type(kind: Int) -> Int {
+    if (kind == 3) {
+        return 8;
+    }
+    return 1;
+}
+
+pub fn reloc_type(kind: Int) -> Int {
+    if (kind == encode::reloc_pc32()) {
+        return 2;
+    }
+    if (kind == encode::reloc_plt32()) {
+        return 4;
+    }
+    return 1;
+}
+
+pub fn push_byte(out: &var [UInt8], value: Int) -> Unit {
+    out.push((value & 255) as UInt8);
+    return;
+}
+
+pub fn push_u16(out: &var [UInt8], value: Int) -> Unit {
+    push_byte(out, value);
+    push_byte(out, value >> 8);
+    return;
+}
+
+pub fn push_u32(out: &var [UInt8], value: Int) -> Unit {
+    push_byte(out, value);
+    push_byte(out, value >> 8);
+    push_byte(out, value >> 16);
+    push_byte(out, value >> 24);
+    return;
+}
+
+pub fn push_u64(out: &var [UInt8], value: Int) -> Unit {
+    push_byte(out, value);
+    push_byte(out, value >> 8);
+    push_byte(out, value >> 16);
+    push_byte(out, value >> 24);
+    push_byte(out, value >> 32);
+    push_byte(out, value >> 40);
+    push_byte(out, value >> 48);
+    push_byte(out, value >> 56);
+    return;
+}
+
+/// Byte value of an ASCII character (section and symbol names are ASCII in
+/// the emitted subset). Unknown code points become `?` to keep writing
+/// deterministic; callers only pass generated identifiers.
+pub fn ascii_code(ch: String) -> Int {
+    if (ch == "\n") { return 10; }
+    if (ch == "\t") { return 9; }
+    if (ch == "\r") { return 13; }
+    let printable = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    let chars = printable.chars();
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] == ch) {
+            return i + 32;
+        }
+        i = i + 1;
+    }
+    return 63;
+}
+
+pub fn text_bytes(text: String) -> [UInt8] {
+    var out: [UInt8] = [];
+    let chars = text.chars();
+    var i = 0;
+    while (i < chars.len()) {
+        out.push((ascii_code(chars[i]) & 255) as UInt8);
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn append_bytes(out: &var [UInt8], data: [UInt8]) -> Unit {
+    var i = 0;
+    while (i < data.len()) {
+        out.push(data[i]);
+        i = i + 1;
+    }
+    return;
+}
+
+pub fn pad_to(out: &var [UInt8], target: Int) -> Unit {
+    while (out.len() < target) {
+        out.push(0 as UInt8);
+    }
+    return;
+}
+
+pub fn align_up(value: Int, align: Int) -> Int {
+    if (align <= 1) {
+        return value;
+    }
+    return (value + align - 1) / align * align;
+}
+
+/// Content sections in canonical (kind, name) order.
+pub fn ordered_sections(sections: [encode::EncSection]) -> [Int] {
+    var indices: [Int] = [];
+    var i = 0;
+    while (i < sections.len()) {
+        indices.push(i);
+        i = i + 1;
+    }
+    var a = 1;
+    while (a < indices.len()) {
+        var b = a;
+        while (b > 0) {
+            let left = sections[indices[b - 1]];
+            let right = sections[indices[b]];
+            var less = false;
+            if (right.kind < left.kind) {
+                less = true;
+            } else if (right.kind == left.kind && right.name < left.name) {
+                less = true;
+            }
+            if (less) {
+                let tmp = indices[b - 1];
+                indices.set(b - 1, indices[b]);
+                indices.set(b, tmp);
+            }
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    return indices;
+}
+
+/// Symbols ordered locals-by-name then globals-by-name.
+pub fn ordered_symbols(symbols: [encode::EncSymbol]) -> [Int] {
+    var indices: [Int] = [];
+    var i = 0;
+    while (i < symbols.len()) {
+        indices.push(i);
+        i = i + 1;
+    }
+    var a = 1;
+    while (a < indices.len()) {
+        var b = a;
+        while (b > 0) {
+            let left = symbols[indices[b - 1]];
+            let right = symbols[indices[b]];
+            var less = false;
+            if (left.global != right.global) {
+                if (left.global && !right.global) {
+                    less = true;
+                }
+            } else if (right.name < left.name) {
+                less = true;
+            }
+            if (less) {
+                let tmp = indices[b - 1];
+                indices.set(b - 1, indices[b]);
+                indices.set(b, tmp);
+            }
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    return indices;
+}
+
+pub fn symbol_table_index(
+    ordered: [Int],
+    symbols: [encode::EncSymbol],
+    name: String,
+) -> Int {
+    var i = 0;
+    while (i < ordered.len()) {
+        if (symbols[ordered[i]].name == name) {
+            return i + 1;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn rela_name(section_name: String) -> String {
+    if (section_name == ".text") {
+        return ".rela.text";
+    }
+    if (section_name == ".data") {
+        return ".rela.data";
+    }
+    return ".rela" + section_name;
+}
+
+/// Encode an assembled object as ELF64 `ET_REL`.
+pub fn write_object(object: encode::EncObject) -> ObjBytes {
+    if (object.error != "") {
+        return obj_error(object.error);
+    }
+    var out: [OutSec] = [];
+    out.push(out_sec_new());
+
+    let content_order = ordered_sections(object.sections);
+    var header_index: [Int] = [];
+    var s = 0;
+    while (s < object.sections.len()) {
+        header_index.push(-1);
+        s = s + 1;
+    }
+    s = 0;
+    while (s < content_order.len()) {
+        let index = content_order[s];
+        let section = object.sections[index];
+        header_index.set(index, out.len());
+        var entry = out_sec_new();
+        entry.name = section.name;
+        entry.sh_type = section_type(section.kind);
+        entry.flags = section_flags(section.kind);
+        entry.align = section.align;
+        if (entry.align < 1) {
+            entry.align = 1;
+        }
+        entry.data = section.data;
+        entry.size = section.data.len();
+        out.push(entry);
+        s = s + 1;
+    }
+
+    // Symbol order and string table.
+    let symbol_order = ordered_symbols(object.symbols);
+    var strtab: [UInt8] = [];
+    strtab.push(0 as UInt8);
+    var p = 0;
+    while (p < symbol_order.len()) {
+        let name = object.symbols[symbol_order[p]].name;
+        append_bytes(&var strtab, text_bytes(name));
+        strtab.push(0 as UInt8);
+        p = p + 1;
+    }
+    strtab.push(0 as UInt8);
+
+    // Relocation sections.
+    var rela_index = 0;
+    var rela_sections: [OutSec] = [];
+    s = 0;
+    while (s < content_order.len()) {
+        let index = content_order[s];
+        let section = object.sections[index];
+        if (section.relocs.len() > 0) {
+            var data: [UInt8] = [];
+            var r = 0;
+            while (r < section.relocs.len()) {
+                let reloc = section.relocs[r];
+                let symbol_position = symbol_table_index(symbol_order, object.symbols,
+                    reloc.symbol);
+                if (symbol_position < 0) {
+                    return obj_error("internal: relocation references unknown symbol `"
+                        + reloc.symbol + "` in " + section.name);
+                }
+                push_u64(&var data, reloc.offset);
+                push_u64(&var data, (symbol_position << 32) | reloc_type(reloc.kind));
+                push_u64(&var data, reloc.addend);
+                r = r + 1;
+            }
+            var entry = out_sec_new();
+            entry.name = rela_name(section.name);
+            entry.sh_type = 4;
+            entry.align = section.align;
+            if (entry.align < 1) {
+                entry.align = 1;
+            }
+            entry.entsize = 24;
+            entry.data = data;
+            entry.size = data.len();
+            entry.info = header_index[index];
+            rela_sections.push(entry);
+            rela_index = rela_index + 1;
+        }
+        s = s + 1;
+    }
+
+    let symtab_header = out.len() + rela_sections.len();
+    let strtab_header = symtab_header + 1;
+    let shstrtab_header = strtab_header + 1;
+
+    var q = 0;
+    while (q < rela_sections.len()) {
+        rela_sections[q].link = symtab_header;
+        out.push(rela_sections[q]);
+        q = q + 1;
+    }
+
+    // Symbol table bytes.
+    var symtab: [UInt8] = [];
+    push_u32(&var symtab, 0);
+    push_byte(&var symtab, 0);
+    push_byte(&var symtab, 0);
+    push_u16(&var symtab, 0);
+    push_u64(&var symtab, 0);
+    push_u64(&var symtab, 0);
+    var name_offset = 1;
+    p = 0;
+    while (p < symbol_order.len()) {
+        let symbol = object.symbols[symbol_order[p]];
+        var binding = 0;
+        if (symbol.global) {
+            binding = 1;
+        }
+        var kind = 0;
+        if (symbol.function) {
+            kind = 2;
+        }
+        var shndx = 0;
+        if (symbol.section >= 0) {
+            shndx = header_index[symbol.section];
+        }
+        push_u32(&var symtab, name_offset);
+        name_offset = name_offset + symbol.name.len() + 1;
+        push_byte(&var symtab, (binding << 4) | kind);
+        push_byte(&var symtab, 0);
+        push_u16(&var symtab, shndx);
+        push_u64(&var symtab, symbol.value);
+        push_u64(&var symtab, symbol.size);
+        p = p + 1;
+    }
+
+    var local_count = 0;
+    p = 0;
+    while (p < object.symbols.len()) {
+        if (!object.symbols[p].global) {
+            local_count = local_count + 1;
+        }
+        p = p + 1;
+    }
+
+    var symtab_entry = out_sec_new();
+    symtab_entry.name = ".symtab";
+    symtab_entry.sh_type = 2;
+    symtab_entry.align = 8;
+    symtab_entry.entsize = 24;
+    symtab_entry.data = symtab;
+    symtab_entry.size = symtab.len();
+    symtab_entry.link = strtab_header;
+    symtab_entry.info = 1 + local_count;
+    out.push(symtab_entry);
+
+    var strtab_entry = out_sec_new();
+    strtab_entry.name = ".strtab";
+    strtab_entry.sh_type = 3;
+    strtab_entry.align = 1;
+    strtab_entry.data = strtab;
+    strtab_entry.size = strtab.len();
+    out.push(strtab_entry);
+
+    // Section name table, built after .symtab/.strtab so their names are
+    // included, exactly like the Rust writer.
+    var shstrtab: [UInt8] = [];
+    shstrtab.push(0 as UInt8);
+    var shname: [Int] = [];
+    var o = 0;
+    while (o < out.len()) {
+        shname.push(shstrtab.len());
+        append_bytes(&var shstrtab, text_bytes(out[o].name));
+        shstrtab.push(0 as UInt8);
+        o = o + 1;
+    }
+    let shstr_offset = shstrtab.len();
+    append_bytes(&var shstrtab, text_bytes(".shstrtab"));
+    shstrtab.push(0 as UInt8);
+    var shstrtab_entry = out_sec_new();
+    shstrtab_entry.name = ".shstrtab";
+    shstrtab_entry.sh_type = 3;
+    shstrtab_entry.align = 1;
+    shstrtab_entry.data = shstrtab;
+    shstrtab_entry.size = shstrtab.len();
+    out.push(shstrtab_entry);
+    shname.push(shstr_offset);
+
+    // Lay out file offsets.
+    var offset = 64;
+    o = 0;
+    while (o < out.len()) {
+        let align = out[o].align;
+        offset = align_up(offset, align);
+        out[o].offset = offset;
+        if (out[o].sh_type != 8) {
+            offset = offset + out[o].data.len();
+        }
+        o = o + 1;
+    }
+    let section_table_offset = align_up(offset, 8);
+
+    // Header.
+    var file: [UInt8] = [];
+    push_byte(&var file, 0x7f);
+    push_byte(&var file, 69);
+    push_byte(&var file, 76);
+    push_byte(&var file, 70);
+    push_byte(&var file, 2);
+    push_byte(&var file, 1);
+    push_byte(&var file, 1);
+    push_byte(&var file, 0);
+    push_byte(&var file, 0);
+    var z = 0;
+    while (z < 7) {
+        push_byte(&var file, 0);
+        z = z + 1;
+    }
+    push_u16(&var file, 1);
+    push_u16(&var file, 62);
+    push_u32(&var file, 1);
+    push_u64(&var file, 0);
+    push_u64(&var file, 0);
+    push_u64(&var file, section_table_offset);
+    push_u32(&var file, 0);
+    push_u16(&var file, 64);
+    push_u16(&var file, 0);
+    push_u16(&var file, 0);
+    push_u16(&var file, 64);
+    push_u16(&var file, out.len());
+    push_u16(&var file, shstrtab_header);
+
+    o = 0;
+    while (o < out.len()) {
+        if (out[o].sh_type != 8) {
+            pad_to(&var file, out[o].offset);
+            append_bytes(&var file, out[o].data);
+        }
+        o = o + 1;
+    }
+    pad_to(&var file, section_table_offset);
+
+    o = 0;
+    while (o < out.len()) {
+        push_u32(&var file, shname[o]);
+        push_u32(&var file, out[o].sh_type);
+        push_u64(&var file, out[o].flags);
+        push_u64(&var file, 0);
+        push_u64(&var file, out[o].offset);
+        push_u64(&var file, out[o].size);
+        push_u32(&var file, out[o].link);
+        push_u32(&var file, out[o].info);
+        push_u64(&var file, out[o].align);
+        push_u64(&var file, out[o].entsize);
+        o = o + 1;
+    }
+
+    return ObjBytes { bytes: file, error: "" };
+}
+
+/// Convenience entry point used by the CLI and drivers.
+pub fn write_elf(asm_text: String) -> ObjBytes {
+    let object = encode::encode_text(asm_text);
+    return write_object(object);
+}

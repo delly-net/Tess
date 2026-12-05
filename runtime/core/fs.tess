@@ -391,6 +391,39 @@ pub fn tess_fs_write_text(
     return 0;
 }
 
+/// Write `data_len` bytes to `path_data`, truncating any existing file. Used
+/// by the self-hosted object writer (v0.5 M23B). `data` points at a Tess
+/// array of `UInt8` values; Tess arrays use 8-byte element slots, so the
+/// runtime copies each element's low byte into a compact temporary buffer
+/// before writing.
+pub fn tess_fs_write_bytes(
+    path_data: Int,
+    path_len: Int,
+    data: Int,
+    data_len: Int,
+) -> Int {
+    var length: Int = data_len;
+    if (length < 0) {
+        length = 0;
+    }
+    if (length == 0) {
+        return tess_fs_write_text(path_data, path_len, 0, 0);
+    }
+    let buffer: Int = __tess_alloc(length);
+    if (buffer == 0) {
+        rt_set_plain_error("out of memory");
+        return 0 - 1;
+    }
+    var i: Int = 0;
+    while (i < length) {
+        rt_put_byte(buffer + i, rt_load(data + i * 8) & 255);
+        i = i + 1;
+    }
+    let status: Int = tess_fs_write_text(path_data, path_len, buffer, length);
+    __tess_free(buffer);
+    return status;
+}
+
 /// Copy a file by reading it entirely and writing it to `to_data`.
 pub fn tess_fs_copy(from_data: Int, from_len: Int, to_data: Int, to_len: Int) -> Int {
     let slot: Int = __tess_alloc(8);

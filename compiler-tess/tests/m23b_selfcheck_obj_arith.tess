@@ -1,0 +1,72 @@
+/// M23B second-slice self-check (ELF64 object for the arith fixture).
+///
+/// Lexes/parses the embedded `arith.tess`, runs the bootstrap lowering,
+/// assembly emitter, encoder and ELF writer, then prints the object bytes as
+/// lowercase hex for the Rust integration test to compare.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/150_obj.tess" as obj;
+
+pub fn hex_digit(value: Int) -> String {
+    if (value < 10) {
+        return value.to_string();
+    }
+    if (value == 10) { return "a"; }
+    if (value == 11) { return "b"; }
+    if (value == 12) { return "c"; }
+    if (value == 13) { return "d"; }
+    if (value == 14) { return "e"; }
+    return "f";
+}
+
+pub fn hex_bytes(data: [UInt8]) -> String {
+    var out = "";
+    var i = 0;
+    while (i < data.len()) {
+        let value = data[i] as Int;
+        out = out + hex_digit(value / 16) + hex_digit(value % 16);
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn main() -> Unit {
+    let source = "fn add(a: Int, b: Int) -> Int {\n    return a + b;\n}\n\nfn main() -> Unit {\n    let x: Int = add(20, 22);\n    var i: Int = 0;\n    while (i < x) {\n        i = i + 1;\n    }\n    if (i > 0) {\n        print(\"ok\");\n    } else {\n        print(\"no\");\n    }\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-unknown-linux-gnu");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program(lowered.program, false, false);
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    let object = obj::write_elf(emitted.text);
+    if (object.error != "") {
+        eprintln("error: " + object.error);
+        return;
+    }
+    print(hex_bytes(object.bytes) + "\n");
+    return;
+}
