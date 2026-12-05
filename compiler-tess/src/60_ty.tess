@@ -394,8 +394,8 @@ impl Infer {
                         }
                         return self.link_vars(x, y);
                     }
-                    case other => {
-                        return self.bind(x, other);
+                    default => {
+                        return self.bind(x, right);
                     }
                 }
             }

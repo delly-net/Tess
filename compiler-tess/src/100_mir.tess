@@ -1,0 +1,1070 @@
+/// Tess MIR (v0.5 M23A): the bootstrap mirror of `compiler/src/mir.rs`.
+///
+/// The data model, deterministic text format and structural verifier follow
+/// the reference implementation byte-for-byte. The printer sorts functions by
+/// symbol and de-duplicates/sorts the string pool, so two runs over the same
+/// program produce identical `.mir` text (no timestamps, host names or
+/// absolute paths).
+
+import "15_ast.tess" as ast;
+
+pub const MIR_SCHEMA: String = "mir-v1";
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+pub enum MirTy {
+    MUnit,
+    MBool,
+    MChar,
+    MI8,
+    MI16,
+    MI32,
+    MI64,
+    MU8,
+    MU16,
+    MU32,
+    MU64,
+    MF32,
+    MF64,
+    MPtr(MirTy),
+    MFnPtr([MirTy], MirTy),
+    MStruct(String),
+    MEnum(String),
+    MArray(MirTy),
+    MArrayN(MirTy, Int),
+    MString,
+}
+
+pub fn mir_ty_text(ty: MirTy) -> String {
+    match (ty) {
+        case MUnit => { return "unit"; }
+        case MBool => { return "bool"; }
+        case MChar => { return "char"; }
+        case MI8 => { return "i8"; }
+        case MI16 => { return "i16"; }
+        case MI32 => { return "i32"; }
+        case MI64 => { return "i64"; }
+        case MU8 => { return "u8"; }
+        case MU16 => { return "u16"; }
+        case MU32 => { return "u32"; }
+        case MU64 => { return "u64"; }
+        case MF32 => { return "f32"; }
+        case MF64 => { return "f64"; }
+        case MPtr(inner) => { return "ptr<" + mir_ty_text(inner) + ">"; }
+        case MFnPtr(params, ret) => {
+            var out = "fnptr(";
+            var i = 0;
+            while (i < params.len()) {
+                if (i > 0) {
+                    out = out + ", ";
+                }
+                out = out + mir_ty_text(params[i]);
+                i = i + 1;
+            }
+            return out + ") -> " + mir_ty_text(ret);
+        }
+        case MStruct(name) => { return "struct<" + name + ">"; }
+        case MEnum(name) => { return "enum<" + name + ">"; }
+        case MArray(inner) => { return "[" + mir_ty_text(inner) + "]"; }
+        case MArrayN(inner, len) => {
+            return "[" + mir_ty_text(inner) + "; " + len.to_string() + "]";
+        }
+        case MString => { return "string"; }
+    }
+}
+
+pub fn mir_ty_is_integer(ty: MirTy) -> Bool {
+    match (ty) {
+        case MI8 => { return true; }
+        case MI16 => { return true; }
+        case MI32 => { return true; }
+        case MI64 => { return true; }
+        case MU8 => { return true; }
+        case MU16 => { return true; }
+        case MU32 => { return true; }
+        case MU64 => { return true; }
+        default => { return false; }
+    }
+}
+
+pub fn mir_ty_is_unsigned(ty: MirTy) -> Bool {
+    match (ty) {
+        case MU8 => { return true; }
+        case MU16 => { return true; }
+        case MU32 => { return true; }
+        case MU64 => { return true; }
+        default => { return false; }
+    }
+}
+
+pub fn mir_ty_is_unit(ty: MirTy) -> Bool {
+    match (ty) {
+        case MUnit => { return true; }
+        default => { return false; }
+    }
+}
+
+pub fn mir_ty_is_signed(ty: MirTy) -> Bool {
+    match (ty) {
+        case MI8 => { return true; }
+        case MI16 => { return true; }
+        case MI32 => { return true; }
+        case MI64 => { return true; }
+        default => { return false; }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constants and operators
+// ---------------------------------------------------------------------------
+
+pub enum Const {
+    CInt(Int),
+    CUInt(Int),
+    CF32(Int),
+    CF64(Int),
+    CBool(Bool),
+    CChar(String),
+    CStr(String),
+    CUnit,
+}
+
+pub enum BinOp {
+    BAdd,
+    BSub,
+    BMul,
+    BDiv,
+    BRem,
+    BAnd,
+    BOr,
+    BXor,
+    BShl,
+    BShr,
+}
+
+pub fn bin_op_name(op: BinOp) -> String {
+    match (op) {
+        case BAdd => { return "add"; }
+        case BSub => { return "sub"; }
+        case BMul => { return "mul"; }
+        case BDiv => { return "div"; }
+        case BRem => { return "rem"; }
+        case BAnd => { return "and"; }
+        case BOr => { return "or"; }
+        case BXor => { return "xor"; }
+        case BShl => { return "shl"; }
+        case BShr => { return "shr"; }
+    }
+}
+
+pub fn bin_op_is_checked(op: BinOp) -> Bool {
+    match (op) {
+        case BAdd => { return true; }
+        case BSub => { return true; }
+        case BMul => { return true; }
+        case BDiv => { return true; }
+        case BRem => { return true; }
+        default => { return false; }
+    }
+}
+
+pub enum UnOp {
+    UNeg,
+    UNot,
+    UBitNot,
+}
+
+pub fn un_op_name(op: UnOp) -> String {
+    match (op) {
+        case UNeg => { return "neg"; }
+        case UNot => { return "not"; }
+        case UBitNot => { return "bitnot"; }
+    }
+}
+
+pub enum CmpPred {
+    CEq,
+    CNe,
+    CLt,
+    CLe,
+    CGt,
+    CGe,
+}
+
+pub fn cmp_pred_name(pred: CmpPred) -> String {
+    match (pred) {
+        case CEq => { return "eq"; }
+        case CNe => { return "ne"; }
+        case CLt => { return "lt"; }
+        case CLe => { return "le"; }
+        case CGt => { return "gt"; }
+        case CGe => { return "ge"; }
+    }
+}
+
+pub enum CastKind {
+    KTrunc,
+    KSExt,
+    KZExt,
+    KBitcast,
+    KIntToFloat,
+    KFloatToInt,
+}
+
+pub fn cast_kind_name(kind: CastKind) -> String {
+    match (kind) {
+        case KTrunc => { return "trunc"; }
+        case KSExt => { return "sext"; }
+        case KZExt => { return "zext"; }
+        case KBitcast => { return "bitcast"; }
+        case KIntToFloat => { return "int_to_float"; }
+        case KFloatToInt => { return "float_to_int"; }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Instructions
+// ---------------------------------------------------------------------------
+
+pub enum MirInstr {
+    IConst(Int, MirTy, Const),
+    ICopy(Int, MirTy, Int),
+    IStackAddr(Int, MirTy, Int),
+    IGlobalAddr(Int, MirTy, String),
+    ILoad(Int, MirTy, Int),
+    IStore(MirTy, Int, Int),
+    IPtrOffset(Int, MirTy, Int, Int),
+    IBinary(Int, MirTy, BinOp, Int, Int, Bool),
+    IUnary(Int, MirTy, UnOp, Int),
+    ICompare(Int, MirTy, CmpPred, Int, Int),
+    ICast(Int, MirTy, MirTy, CastKind, Int),
+    ICall(Int?, String, [Int], MirTy),
+    ICallIndirect(Int?, Int, [Int], [MirTy], MirTy),
+    IStructNew(Int, MirTy, [Int]),
+    IFieldGet(Int, MirTy, Int, Int),
+    IFieldSet(MirTy, Int, Int, Int),
+    IEnumNew(Int, MirTy, Int, [Int]),
+    IEnumTag(Int, MirTy, Int),
+    IEnumPayload(Int, MirTy, Int, Int),
+    IArrayNew(Int, MirTy, [Int]),
+    IArrayLen(Int, MirTy, Int),
+    IArrayGet(Int, MirTy, Int, Int),
+    IArraySet(MirTy, Int, Int, Int),
+    IMemCopy(Int, Int, Int),
+    IMemMove(Int, Int, Int),
+    IMemSet(Int, Int, Int),
+    IRuntimeCall(Int?, String, [Int], MirTy),
+    ISourceLoc(ast::Span),
+}
+
+pub fn mir_instr_dst(instr: MirInstr) -> Int? {
+    match (instr) {
+        case IConst(a, _, _) => { return some(a); }
+        case ICopy(a, _, _) => { return some(a); }
+        case IStackAddr(a, _, _) => { return some(a); }
+        case IGlobalAddr(a, _, _) => { return some(a); }
+        case ILoad(a, _, _) => { return some(a); }
+        case IPtrOffset(a, _, _, _) => { return some(a); }
+        case IBinary(a, _, _, _, _, _) => { return some(a); }
+        case IUnary(a, _, _, _) => { return some(a); }
+        case ICompare(a, _, _, _, _) => { return some(a); }
+        case ICast(a, _, _, _, _) => { return some(a); }
+        case ICall(a, _, _, _) => { return a; }
+        case ICallIndirect(a, _, _, _, _) => { return a; }
+        case IStructNew(a, _, _) => { return some(a); }
+        case IFieldGet(a, _, _, _) => { return some(a); }
+        case IEnumNew(a, _, _, _) => { return some(a); }
+        case IEnumTag(a, _, _) => { return some(a); }
+        case IEnumPayload(a, _, _, _) => { return some(a); }
+        case IArrayNew(a, _, _) => { return some(a); }
+        case IArrayLen(a, _, _) => { return some(a); }
+        case IArrayGet(a, _, _, _) => { return some(a); }
+        case IRuntimeCall(a, _, _, _) => { return a; }
+        case IStore(_, _, _) => { return none; }
+        case IFieldSet(_, _, _, _) => { return none; }
+        case IArraySet(_, _, _, _) => { return none; }
+        case IMemCopy(_, _, _) => { return none; }
+        case IMemMove(_, _, _) => { return none; }
+        case IMemSet(_, _, _) => { return none; }
+        case ISourceLoc(_) => { return none; }
+    }
+}
+
+pub fn mir_instr_uses(instr: MirInstr) -> [Int] {
+    var out: [Int] = [];
+    match (instr) {
+        case ICopy(_, _, src) => { out.push(src); }
+        case ILoad(_, _, ptr) => { out.push(ptr); }
+        case IStore(_, ptr, value) => { out.push(ptr); out.push(value); }
+        case IPtrOffset(_, _, base, _) => { out.push(base); }
+        case IBinary(_, _, _, lhs, rhs, _) => { out.push(lhs); out.push(rhs); }
+        case IUnary(_, _, _, value) => { out.push(value); }
+        case ICompare(_, _, _, lhs, rhs) => { out.push(lhs); out.push(rhs); }
+        case ICast(_, _, _, _, value) => { out.push(value); }
+        case ICall(_, _, args, _) => {
+            var i = 0;
+            while (i < args.len()) {
+                out.push(args[i]);
+                i = i + 1;
+            }
+        }
+        case ICallIndirect(_, callee, args, _, _) => {
+            out.push(callee);
+            var i = 0;
+            while (i < args.len()) {
+                out.push(args[i]);
+                i = i + 1;
+            }
+        }
+        case IStructNew(_, _, fields) => {
+            var i = 0;
+            while (i < fields.len()) {
+                out.push(fields[i]);
+                i = i + 1;
+            }
+        }
+        case IFieldGet(_, _, base, _) => { out.push(base); }
+        case IFieldSet(_, base, _, value) => { out.push(base); out.push(value); }
+        case IEnumNew(_, _, _, payload) => {
+            var i = 0;
+            while (i < payload.len()) {
+                out.push(payload[i]);
+                i = i + 1;
+            }
+        }
+        case IEnumTag(_, _, value) => { out.push(value); }
+        case IEnumPayload(_, _, value, _) => { out.push(value); }
+        case IArrayNew(_, _, elems) => {
+            var i = 0;
+            while (i < elems.len()) {
+                out.push(elems[i]);
+                i = i + 1;
+            }
+        }
+        case IArrayLen(_, _, array) => { out.push(array); }
+        case IArrayGet(_, _, array, index) => { out.push(array); out.push(index); }
+        case IArraySet(_, array, index, value) => {
+            out.push(array);
+            out.push(index);
+            out.push(value);
+        }
+        case IMemCopy(dst, src, len) => {
+            out.push(dst);
+            out.push(src);
+            out.push(len);
+        }
+        case IMemMove(dst, src, len) => {
+            out.push(dst);
+            out.push(src);
+            out.push(len);
+        }
+        case IMemSet(dst, value, len) => {
+            out.push(dst);
+            out.push(value);
+            out.push(len);
+        }
+        case IRuntimeCall(_, _, args, _) => {
+            var i = 0;
+            while (i < args.len()) {
+                out.push(args[i]);
+                i = i + 1;
+            }
+        }
+        default => {}
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Terminators and program structure
+// ---------------------------------------------------------------------------
+
+pub struct MirCase {
+    pub var value: Int,
+    pub var target: Int,
+}
+
+pub enum MirTerm {
+    TGoto(Int),
+    TCondBr(Int, Int, Int),
+    TSwitch(Int, Int, [MirCase]),
+    TReturn(Int?),
+    TUnreachable,
+}
+
+pub struct MirParam {
+    pub var reg: Int,
+    pub var ty: MirTy,
+    pub var name: String,
+}
+
+pub struct MirLocal {
+    pub var slot: Int,
+    pub var ty: MirTy,
+    pub var name: String,
+}
+
+pub struct MirBlock {
+    pub var label: Int,
+    pub var instrs: [MirInstr],
+    pub var term: MirTerm,
+}
+
+pub struct MirFunction {
+    pub var symbol: String,
+    pub var params: [MirParam],
+    pub var ret: MirTy,
+    pub var blocks: [MirBlock],
+    pub var locals: [MirLocal],
+    pub var span: ast::Span,
+    pub var export: Bool,
+}
+
+pub struct MirExtern {
+    pub var symbol: String,
+    pub var params: [MirTy],
+    pub var ret: MirTy,
+}
+
+pub struct MirGlobal {
+    pub var symbol: String,
+    pub var ty: MirTy,
+    pub var init: Const,
+    pub var export: Bool,
+}
+
+pub struct MirProgram {
+    pub var target: String,
+    pub var functions: [MirFunction],
+    pub var externs: [MirExtern],
+    pub var globals: [MirGlobal],
+}
+
+pub fn mir_program_new(target: String) -> MirProgram {
+    var functions: [MirFunction] = [];
+    var externs: [MirExtern] = [];
+    var globals: [MirGlobal] = [];
+    return MirProgram {
+        target: target,
+        functions: functions,
+        externs: externs,
+        globals: globals,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Printing
+// ---------------------------------------------------------------------------
+
+pub fn mir_quote_string(text: String) -> String {
+    let chars = text.chars();
+    var out = "\"";
+    var i = 0;
+    while (i < chars.len()) {
+        let ch = chars[i];
+        if (ch == "\"") {
+            out = out + "\\\"";
+        } else if (ch == "\\") {
+            out = out + "\\\\";
+        } else if (ch == "\n") {
+            out = out + "\\n";
+        } else if (ch == "\r") {
+            out = out + "\\r";
+        } else if (ch == "\t") {
+            out = out + "\\t";
+        } else if (ch == "\0") {
+            out = out + "\\0";
+        } else {
+            out = out + ch;
+        }
+        i = i + 1;
+    }
+    return out + "\"";
+}
+
+pub fn mir_const_text(value: Const) -> String {
+    match (value) {
+        case CInt(number) => { return number.to_string(); }
+        case CUInt(number) => { return number.to_string(); }
+        case CF32(bits) => { return "f32:0x" + hex32(bits); }
+        case CF64(bits) => { return "f64:0x" + hex64(bits); }
+        case CBool(flag) => {
+            if (flag) { return "true"; }
+            return "false";
+        }
+        case CChar(ch) => {
+            if (ch == "'") { return "'\\''"; }
+            if (ch == "\\") { return "'\\\\'"; }
+            if (ch == "\n") { return "'\\n'"; }
+            if (ch == "\r") { return "'\\r'"; }
+            if (ch == "\t") { return "'\\t'"; }
+            return "'" + ch + "'";
+        }
+        case CStr(text) => { return mir_quote_string(text); }
+        case CUnit => { return "unit"; }
+    }
+}
+
+pub fn hex32(value: Int) -> String {
+    return pad_hex(value, 8);
+}
+
+pub fn hex64(value: Int) -> String {
+    return pad_hex(value, 16);
+}
+
+pub fn pad_hex(value: Int, width: Int) -> String {
+    var text = "";
+    var current = value;
+    if (current < 0) {
+        current = 0 - current;
+    }
+    if (current == 0) {
+        text = "0";
+    }
+    while (current > 0) {
+        let digit = current % 16;
+        text = hex_digit(digit) + text;
+        current = current / 16;
+    }
+    while (text.len() < width) {
+        text = "0" + text;
+    }
+    return text;
+}
+
+pub fn hex_digit(digit: Int) -> String {
+    if (digit == 0) { return "0"; }
+    if (digit == 1) { return "1"; }
+    if (digit == 2) { return "2"; }
+    if (digit == 3) { return "3"; }
+    if (digit == 4) { return "4"; }
+    if (digit == 5) { return "5"; }
+    if (digit == 6) { return "6"; }
+    if (digit == 7) { return "7"; }
+    if (digit == 8) { return "8"; }
+    if (digit == 9) { return "9"; }
+    if (digit == 10) { return "a"; }
+    if (digit == 11) { return "b"; }
+    if (digit == 12) { return "c"; }
+    if (digit == 13) { return "d"; }
+    if (digit == 14) { return "e"; }
+    return "f";
+}
+
+pub fn mir_regs_text(regs: [Int]) -> String {
+    var out = "";
+    var i = 0;
+    while (i < regs.len()) {
+        if (i > 0) {
+            out = out + ", ";
+        }
+        out = out + "v" + regs[i].to_string();
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn pooled_const(value: Const, strings: [String]) -> String {
+    match (value) {
+        case CStr(text) => {
+            return "str(.Lstr" + index_of_string(strings, text).to_string() + ")";
+        }
+        default => { return mir_const_text(value); }
+    }
+}
+
+pub fn index_of_string(items: [String], value: String) -> Int {
+    var i = 0;
+    while (i < items.len()) {
+        if (items[i] == value) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+pub fn mir_instr_text(instr: MirInstr, strings: [String]) -> String {
+    match (instr) {
+        case IConst(dst, ty, value) => {
+            return "v" + dst.to_string() + " = const " + mir_ty_text(ty) + " "
+                + pooled_const(value, strings);
+        }
+        case ICopy(dst, ty, src) => {
+            return "v" + dst.to_string() + " = copy " + mir_ty_text(ty) + " v" + src.to_string();
+        }
+        case IStackAddr(dst, ty, slot) => {
+            return "v" + dst.to_string() + " = stack_addr " + mir_ty_text(ty)
+                + " slot" + slot.to_string();
+        }
+        case IGlobalAddr(dst, ty, symbol) => {
+            return "v" + dst.to_string() + " = global_addr " + mir_ty_text(ty) + " " + symbol;
+        }
+        case ILoad(dst, ty, ptr) => {
+            return "v" + dst.to_string() + " = load " + mir_ty_text(ty) + " v" + ptr.to_string();
+        }
+        case IStore(ty, ptr, value) => {
+            return "store " + mir_ty_text(ty) + " v" + ptr.to_string()
+                + ", v" + value.to_string();
+        }
+        case IPtrOffset(dst, ty, base, offset) => {
+            return "v" + dst.to_string() + " = ptr_offset " + mir_ty_text(ty)
+                + " v" + base.to_string() + ", " + offset.to_string();
+        }
+        case IBinary(dst, ty, op, lhs, rhs, checked) => {
+            var suffix = "";
+            if (checked) {
+                suffix = ".checked";
+            }
+            return "v" + dst.to_string() + " = " + bin_op_name(op) + suffix + " "
+                + mir_ty_text(ty) + " v" + lhs.to_string() + ", v" + rhs.to_string();
+        }
+        case IUnary(dst, ty, op, value) => {
+            return "v" + dst.to_string() + " = " + un_op_name(op) + " "
+                + mir_ty_text(ty) + " v" + value.to_string();
+        }
+        case ICompare(dst, ty, pred, lhs, rhs) => {
+            return "v" + dst.to_string() + " = cmp." + cmp_pred_name(pred) + " "
+                + mir_ty_text(ty) + " v" + lhs.to_string() + ", v" + rhs.to_string();
+        }
+        case ICast(dst, from, to, kind, value) => {
+            return "v" + dst.to_string() + " = cast." + cast_kind_name(kind) + " "
+                + mir_ty_text(from) + " -> " + mir_ty_text(to) + " v" + value.to_string();
+        }
+        case ICall(dst, symbol, args, ret) => {
+            let rendered = mir_regs_text(args);
+            match (dst) {
+                case some(reg) => {
+                    return "v" + reg.to_string() + " = call " + symbol + "(" + rendered
+                        + ") -> " + mir_ty_text(ret);
+                }
+                case none => {
+                    return "call " + symbol + "(" + rendered + ") -> " + mir_ty_text(ret);
+                }
+            }
+        }
+        case ICallIndirect(dst, callee, args, params, ret) => {
+            var params_text = "";
+            var i = 0;
+            while (i < params.len()) {
+                if (i > 0) {
+                    params_text = params_text + ", ";
+                }
+                params_text = params_text + mir_ty_text(params[i]);
+                i = i + 1;
+            }
+            let rendered = mir_regs_text(args);
+            match (dst) {
+                case some(reg) => {
+                    return "v" + reg.to_string() + " = call_indirect fn(" + params_text
+                        + ") -> " + mir_ty_text(ret) + " v" + callee.to_string()
+                        + "(" + rendered + ")";
+                }
+                case none => {
+                    return "call_indirect fn(" + params_text + ") -> " + mir_ty_text(ret)
+                        + " v" + callee.to_string() + "(" + rendered + ")";
+                }
+            }
+        }
+        case IStructNew(dst, ty, fields) => {
+            return "v" + dst.to_string() + " = struct_new " + mir_ty_text(ty)
+                + " [" + mir_regs_text(fields) + "]";
+        }
+        case IFieldGet(dst, ty, base, offset) => {
+            return "v" + dst.to_string() + " = field_get " + mir_ty_text(ty)
+                + " v" + base.to_string() + " + " + offset.to_string();
+        }
+        case IFieldSet(ty, base, offset, value) => {
+            return "field_set " + mir_ty_text(ty) + " v" + base.to_string()
+                + " + " + offset.to_string() + ", v" + value.to_string();
+        }
+        case IEnumNew(dst, ty, tag, payload) => {
+            return "v" + dst.to_string() + " = enum_new " + mir_ty_text(ty)
+                + " tag " + tag.to_string() + " [" + mir_regs_text(payload) + "]";
+        }
+        case IEnumTag(dst, ty, value) => {
+            return "v" + dst.to_string() + " = enum_tag " + mir_ty_text(ty)
+                + " v" + value.to_string();
+        }
+        case IEnumPayload(dst, ty, value, index) => {
+            return "v" + dst.to_string() + " = enum_payload " + mir_ty_text(ty)
+                + " v" + value.to_string() + ", " + index.to_string();
+        }
+        case IArrayNew(dst, ty, elems) => {
+            return "v" + dst.to_string() + " = array_new " + mir_ty_text(ty)
+                + " [" + mir_regs_text(elems) + "]";
+        }
+        case IArrayLen(dst, ty, array) => {
+            return "v" + dst.to_string() + " = array_len " + mir_ty_text(ty)
+                + " v" + array.to_string();
+        }
+        case IArrayGet(dst, ty, array, index) => {
+            return "v" + dst.to_string() + " = array_get " + mir_ty_text(ty)
+                + " v" + array.to_string() + ", v" + index.to_string();
+        }
+        case IArraySet(ty, array, index, value) => {
+            return "array_set " + mir_ty_text(ty) + " v" + array.to_string()
+                + ", v" + index.to_string() + ", v" + value.to_string();
+        }
+        case IMemCopy(dst, src, len) => {
+            return "memcpy v" + dst.to_string() + ", v" + src.to_string()
+                + ", v" + len.to_string();
+        }
+        case IMemMove(dst, src, len) => {
+            return "memmove v" + dst.to_string() + ", v" + src.to_string()
+                + ", v" + len.to_string();
+        }
+        case IMemSet(dst, value, len) => {
+            return "memset v" + dst.to_string() + ", v" + value.to_string()
+                + ", v" + len.to_string();
+        }
+        case IRuntimeCall(dst, symbol, args, ret) => {
+            let rendered = mir_regs_text(args);
+            match (dst) {
+                case some(reg) => {
+                    return "v" + reg.to_string() + " = runtime_call " + symbol
+                        + "(" + rendered + ") -> " + mir_ty_text(ret);
+                }
+                case none => {
+                    return "runtime_call " + symbol + "(" + rendered + ") -> "
+                        + mir_ty_text(ret);
+                }
+            }
+        }
+        case ISourceLoc(span) => {
+            return "source_loc " + span.line.to_string() + ":" + span.col.to_string()
+                + ".." + span.end_line.to_string() + ":" + span.end_col.to_string();
+        }
+    }
+}
+
+pub fn mir_term_text(term: MirTerm) -> String {
+    match (term) {
+        case TGoto(target) => { return "br bb" + target.to_string(); }
+        case TCondBr(cond, yes, no) => {
+            return "cond_br v" + cond.to_string() + ", bb" + yes.to_string()
+                + ", bb" + no.to_string();
+        }
+        case TSwitch(value, fallback, cases) => {
+            var out = "switch v" + value.to_string() + ", bb" + fallback.to_string() + " [";
+            var i = 0;
+            while (i < cases.len()) {
+                if (i > 0) {
+                    out = out + ", ";
+                }
+                out = out + cases[i].value.to_string() + " => bb"
+                    + cases[i].target.to_string();
+                i = i + 1;
+            }
+            return out + "]";
+        }
+        case TReturn(value) => {
+            match (value) {
+                case some(reg) => { return "return v" + reg.to_string(); }
+                case none => { return "return"; }
+            }
+        }
+        case TUnreachable => { return "unreachable"; }
+    }
+}
+
+pub fn collect_strings(program: MirProgram) -> [String] {
+    var out: [String] = [];
+    var f = 0;
+    while (f < program.functions.len()) {
+        var b = 0;
+        while (b < program.functions[f].blocks.len()) {
+            var i = 0;
+            while (i < program.functions[f].blocks[b].instrs.len()) {
+                match (program.functions[f].blocks[b].instrs[i]) {
+                    case IConst(_, _, value) => {
+                        match (value) {
+                            case CStr(text) => {
+                                if (!out.contains(text)) {
+                                    out.push(text);
+                                }
+                            }
+                            default => {}
+                        }
+                    }
+                    default => {}
+                }
+                i = i + 1;
+            }
+            b = b + 1;
+        }
+        f = f + 1;
+    }
+    return out;
+}
+
+pub fn sorted_functions(items: [MirFunction]) -> [MirFunction] {
+    var out = items;
+    var i = 1;
+    while (i < out.len()) {
+        let current = out[i];
+        var j = i;
+        while (j > 0 && out[j - 1].symbol > current.symbol) {
+            out.set(j, out[j - 1]);
+            j = j - 1;
+        }
+        out.set(j, current);
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn render_function(out: String, function: MirFunction, strings: [String]) -> String {
+    var text = out;
+    var params = "";
+    var i = 0;
+    while (i < function.params.len()) {
+        if (i > 0) {
+            params = params + ", ";
+        }
+        params = params + mir_ty_text(function.params[i].ty) + " v"
+            + function.params[i].reg.to_string();
+        i = i + 1;
+    }
+    var prefix = "";
+    if (function.export) {
+        prefix = "pub ";
+    }
+    text = text + ".func " + prefix + function.symbol + " (" + params + ") -> "
+        + mir_ty_text(function.ret) + " {\n";
+    var l = 0;
+    while (l < function.locals.len()) {
+        text = text + "  .local slot" + function.locals[l].slot.to_string() + ": "
+            + mir_ty_text(function.locals[l].ty) + " ; " + function.locals[l].name + "\n";
+        l = l + 1;
+    }
+    var b = 0;
+    while (b < function.blocks.len()) {
+        text = text + "bb" + function.blocks[b].label.to_string() + ":\n";
+        var j = 0;
+        while (j < function.blocks[b].instrs.len()) {
+            text = text + "  " + mir_instr_text(function.blocks[b].instrs[j], strings) + "\n";
+            j = j + 1;
+        }
+        text = text + "  " + mir_term_text(function.blocks[b].term) + "\n";
+        b = b + 1;
+    }
+    return text + "}\n";
+}
+
+pub fn mir_render(program: MirProgram) -> String {
+    var out = ".mir mir-v1\n.target " + program.target + "\n\n";
+    let strings = collect_strings(program);
+    var sorted_strings: [String] = [];
+    var copy_index = 0;
+    while (copy_index < strings.len()) {
+        sorted_strings.push(strings[copy_index]);
+        copy_index = copy_index + 1;
+    }
+    sorted_strings.sort();
+    if (sorted_strings.len() > 0) {
+        var i = 0;
+        while (i < sorted_strings.len()) {
+            out = out + ".string .Lstr" + i.to_string() + " = "
+                + mir_quote_string(sorted_strings[i]) + "\n";
+            i = i + 1;
+        }
+        out = out + "\n";
+    }
+    if (program.globals.len() > 0) {
+        var g = 0;
+        while (g < program.globals.len()) {
+            var prefix = "";
+            if (program.globals[g].export) {
+                prefix = "pub ";
+            }
+            out = out + ".global " + prefix + program.globals[g].symbol + ": "
+                + mir_ty_text(program.globals[g].ty) + " = "
+                + mir_const_text(program.globals[g].init) + "\n";
+            g = g + 1;
+        }
+        out = out + "\n";
+    }
+    if (program.externs.len() > 0) {
+        var e = 0;
+        while (e < program.externs.len()) {
+            var params = "";
+            var p = 0;
+            while (p < program.externs[e].params.len()) {
+                if (p > 0) {
+                    params = params + ", ";
+                }
+                params = params + mir_ty_text(program.externs[e].params[p]);
+                p = p + 1;
+            }
+            out = out + ".extern " + program.externs[e].symbol + " (" + params + ") -> "
+                + mir_ty_text(program.externs[e].ret) + "\n";
+            e = e + 1;
+        }
+        out = out + "\n";
+    }
+    let functions = sorted_functions(program.functions);
+    var f = 0;
+    while (f < functions.len()) {
+        out = render_function(out, functions[f], strings);
+        if (f + 1 < functions.len()) {
+            out = out + "\n";
+        }
+        f = f + 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Structural verifier
+// ---------------------------------------------------------------------------
+
+pub struct MirDef {
+    pub var reg: Int,
+    pub var ty: MirTy,
+}
+
+pub fn mir_verify(program: MirProgram) -> [String] {
+    var errors: [String] = [];
+    var f = 0;
+    while (f < program.functions.len()) {
+        let function = program.functions[f];
+        var labels: [Int] = [];
+        var b = 0;
+        while (b < function.blocks.len()) {
+            let label = function.blocks[b].label;
+            if (labels.contains(label)) {
+                errors.push(function.symbol + ": duplicate block label bb" + label.to_string());
+            } else {
+                labels.push(label);
+            }
+            b = b + 1;
+        }
+        var defs: [MirDef] = [];
+        var p = 0;
+        while (p < function.params.len()) {
+            if (reg_defined(defs, function.params[p].reg)) {
+                errors.push(function.symbol + ": virtual register v"
+                    + function.params[p].reg.to_string() + " is defined more than once");
+            } else {
+                defs.push(MirDef { reg: function.params[p].reg, ty: function.params[p].ty });
+            }
+            p = p + 1;
+        }
+        b = 0;
+        while (b < function.blocks.len()) {
+            var i = 0;
+            while (i < function.blocks[b].instrs.len()) {
+                match (mir_instr_dst(function.blocks[b].instrs[i])) {
+                    case some(reg) => {
+                        var ty = MirTy::MUnit;
+                        match (function.blocks[b].instrs[i]) {
+                            case IConst(_, value_ty, _) => { ty = value_ty; }
+                            case ICopy(_, value_ty, _) => { ty = value_ty; }
+                            case IStackAddr(_, value_ty, _) => { ty = value_ty; }
+                            case IGlobalAddr(_, value_ty, _) => { ty = value_ty; }
+                            case ILoad(_, value_ty, _) => { ty = value_ty; }
+                            case IPtrOffset(_, value_ty, _, _) => { ty = value_ty; }
+                            case IBinary(_, value_ty, _, _, _, _) => { ty = value_ty; }
+                            case IUnary(_, value_ty, _, _) => { ty = value_ty; }
+                            case ICompare(_, value_ty, _, _, _) => { ty = value_ty; }
+                            case ICast(_, _, to, _, _) => { ty = to; }
+                            case ICall(_, _, _, ret) => { ty = ret; }
+                            case ICallIndirect(_, _, _, _, ret) => { ty = ret; }
+                            case IStructNew(_, value_ty, _) => { ty = value_ty; }
+                            case IFieldGet(_, value_ty, _, _) => { ty = value_ty; }
+                            case IEnumNew(_, value_ty, _, _) => { ty = value_ty; }
+                            case IEnumTag(_, value_ty, _) => { ty = value_ty; }
+                            case IEnumPayload(_, value_ty, _, _) => { ty = value_ty; }
+                            case IArrayNew(_, value_ty, _) => { ty = value_ty; }
+                            case IArrayLen(_, value_ty, _) => { ty = value_ty; }
+                            case IArrayGet(_, value_ty, _, _) => { ty = value_ty; }
+                            case IRuntimeCall(_, _, _, ret) => { ty = ret; }
+                            default => {}
+                        }
+                        if (reg_defined(defs, reg)) {
+                            errors.push(function.symbol + ": virtual register v"
+                                + reg.to_string() + " is defined more than once (bb"
+                                + function.blocks[b].label.to_string() + ")");
+                        } else {
+                            defs.push(MirDef { reg: reg, ty: ty });
+                        }
+                    }
+                    case none => {}
+                }
+                let uses = mir_instr_uses(function.blocks[b].instrs[i]);
+                var u = 0;
+                while (u < uses.len()) {
+                    if (!reg_defined(defs, uses[u])) {
+                        errors.push(function.symbol + ": use of undefined virtual register v"
+                            + uses[u].to_string());
+                    }
+                    u = u + 1;
+                }
+                i = i + 1;
+            }
+            match (function.blocks[b].term) {
+                case TGoto(next) => {
+                    if (!labels.contains(next)) {
+                        errors.push(function.symbol + ": branch target bb" + next.to_string()
+                            + " does not exist (from bb" + function.blocks[b].label.to_string() + ")");
+                    }
+                }
+                case TCondBr(_, yes, no) => {
+                    if (!labels.contains(yes)) {
+                        errors.push(function.symbol + ": branch target bb" + yes.to_string()
+                            + " does not exist (from bb" + function.blocks[b].label.to_string() + ")");
+                    }
+                    if (!labels.contains(no)) {
+                        errors.push(function.symbol + ": branch target bb" + no.to_string()
+                            + " does not exist (from bb" + function.blocks[b].label.to_string() + ")");
+                    }
+                }
+                case TSwitch(_, fallback, cases) => {
+                    if (!labels.contains(fallback)) {
+                        errors.push(function.symbol + ": branch target bb" + fallback.to_string()
+                            + " does not exist (from bb" + function.blocks[b].label.to_string() + ")");
+                    }
+                    var c = 0;
+                    while (c < cases.len()) {
+                        if (!labels.contains(cases[c].target)) {
+                            errors.push(function.symbol + ": branch target bb"
+                                + cases[c].target.to_string() + " does not exist (from bb"
+                                + function.blocks[b].label.to_string() + ")");
+                        }
+                        c = c + 1;
+                    }
+                }
+                case TReturn(value) => {
+                    match (value) {
+                        case some(reg) => {
+                            if (!reg_defined(defs, reg)) {
+                                errors.push(function.symbol
+                                    + ": use of undefined virtual register v" + reg.to_string());
+                            }
+                        }
+                        case none => {}
+                    }
+                }
+                case TUnreachable => {}
+            }
+            b = b + 1;
+        }
+        f = f + 1;
+    }
+    return errors;
+}
+
+pub fn reg_defined(defs: [MirDef], reg: Int) -> Bool {
+    var i = 0;
+    while (i < defs.len()) {
+        if (defs[i].reg == reg) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}

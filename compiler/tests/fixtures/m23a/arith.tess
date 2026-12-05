@@ -1,0 +1,17 @@
+fn add(a: Int, b: Int) -> Int {
+    return a + b;
+}
+
+fn main() -> Unit {
+    let x: Int = add(20, 22);
+    var i: Int = 0;
+    while (i < x) {
+        i = i + 1;
+    }
+    if (i > 0) {
+        print("ok");
+    } else {
+        print("no");
+    }
+    return;
+}

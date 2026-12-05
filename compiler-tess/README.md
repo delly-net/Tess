@@ -14,6 +14,7 @@
   - `match` 穷尽性（E6001）；
   - 泛型/trait 校验：实参数量、泛型实例化、内联与 `where` 约束合并及实参满足性（E4010、E5003）。
 - **代码生成（M7）**：在 Tess 中直接拼接 **LLVM IR 文本**（不做 inkwell 绑定），覆盖 Int/Bool/String、函数、`let`/赋值、`if`/`while`/`for`（区间与数组）、`break`/`continue`/`return`、算术/比较/短路逻辑/整数转换、`print`/`format`/`panic`/`assert`、`struct` 与 `impl` 方法、`enum`/`Option`/`Result`/`?`、`match`（标签/字面量/载荷绑定）、动态数组（含 COW 值语义、`push`/`pop`/`get`/`set`/`len`/`contains`/`slice`/`sort`）、泛型单态化，以及最小标准库（`std::cli`、`std::fs`、`std::process`、`std::path`、`Error`/`Output`）。
+- **MIR 镜像（v0.5 M23A）**：`src/100_mir.tess` 定义与 Rust 端一致的 MIR 数据模型、确定性 `.mir` 打印（字符串池按首次出现编号、函数按符号排序）与结构校验器（重复定义、分支目标、SSA 使用）；`src/110_lower.tess` 提供标量/控制流核心的 AST→MIR 降级（字面量、整数算术/比较/位运算、短路逻辑、参数与局部槽、`let`/`var`、赋值/复合赋值、`if`/`else if`/`else`、`while`、`break`/`continue`、直接调用），未支持构造以 `E4008` 失败闭合。`tess build --emit-mir [--no-link]` 写 `<stem>.mir`，`--no-link` 在 MIR 处停止；hello 与函数/循环/if/call 两例与 Rust 端逐字节一致（`compiler/tests/m23a.rs`）。自举端后端、runtime/`tess-link` 接入与 stage2 仍属 M23B–M23D。
 - **工具链**：`tess build` 生成 `.ll` 并调用 `clang` 与 `compiler/src/runtime.c` 链接为原生可执行文件；`tess run` 构建并执行、透传退出码与参数，并把 `--debug`/`--json-errors` 传给代码生成；`tess run` 默认在 `TEMP` 构建（`tess-run-<stem>[-n].exe` + `.ll`），运行后清理，显式 `-o` 时保留产物；`tess check/test/fmt/doc` 支持目录递归收集 `.tess`。
 - **测试运行器**：`tess test` 把内建 `test` 块编译为独立函数，以子进程 + 序号隔离执行；每个 suite 在 `TEMP` 使用唯一路径（`tess-test-<stem>[-n].exe` + `.ll`），运行后清理 `exe` 与 `.ll`；`--emit-llvm` 保留 `.ll` 并把 `emitted <路径>` 输出到 stderr（TAP/JSON stdout 保持干净）；默认 TAP，`--format=json|jsonl` 输出 JSON Lines；全部通过退出 0、否则 1。
 - **格式化**：`tess fmt` 为 token 级规范格式化（保留注释与至多一个空行、幂等），`--check` 仅报告将变更文件并以 1 退出；输出与参考实现 golden 一致。
@@ -54,6 +55,8 @@ compiler-tess/
     ├── 80_codegen.tess      # LLVM IR 文本构造、布局、函数/方法/语句、main 包装、表达式/模式降级、内建与标准库分发
     ├── 84_version.tess      # 生成物：CLI 版本号（来自 compiler/Cargo.toml，由 build.sh 生成）
     ├── 85_runtime_src.tess  # 生成物：内嵌的 compiler/src/runtime.c（由 build.sh 生成）
+    ├── 100_mir.tess         # v0.5 M23A：MIR 数据模型、确定性打印与结构校验器
+    ├── 110_lower.tess       # v0.5 M23A：AST→MIR 降级（标量/控制流核心）
     └── 90_main.tess         # CLI 入口（check/build/run/test/fmt/doc/dap/abi/stdlib）；模块图根
 ```
 
@@ -71,7 +74,7 @@ compiler-tess/
 
 `build.sh` 在 Linux 上先用 sed/awk 生成两个片段：把 `compiler/src/runtime.c` 逐行转义为 Tess 字符串字面量写入 `src/85_runtime_src.tess`，并把 `compiler/Cargo.toml` 的 `package.version`（即参考实现的 `CARGO_PKG_VERSION`）补零为四段写入 `src/84_version.tess`；随后以 `src/90_main.tess` 为模块图根调用 `tessc build -o build/tess`，最后用 `--diag-digest` 自检零诊断。`tess --version` 与 `--help` 头部读取 `84_version.tess`。图标与 VERSIONINFO 只在 Windows 的 `build.ps1` 中通过自研 `tessc res` 编译，`build.sh` 不校验、不链接 `resources/tess.rc`。
 
-Windows PowerShell 下可用 `build.ps1`：它定位 `compiler/target/debug/tessc.exe`（可用 `-Tessc` 或 `TESS__TESSC` 覆盖），缺失时先在 `compiler/` 执行 `cargo build`。Windows 上默认用自研 `tessc res`（v0.5 M22L，等价于独立 `tess-res`）把 `resources/tess.rc` 编译为 COFF `.rsrc` 对象 `build/tess.obj`，再通过 `--link-arg` 传给 `tessc build`，产物因此带有 `design/icon/tess.ico` 图标与 VERSIONINFO（`Tess Language` / `delly-net` / `0.5.33.0`）。资源编译失败退出 2，可传 `-NoResources` 跳过资源步骤做最小构建；M22M 已打通 Windows x64 的常规 Tess 程序链接与运行，但本目录的自举前端仍使用 LLVM IR 文本路径且未被 MIR 后端覆盖（M23 镜像未交付），因此 `build.ps1` 在 Windows 上仍无法构建 `tess.exe`；`--link-arg`（资源对象）在自研链接路径也仍报 `E4020`。它**不**重新生成 `src/84_version.tess` / `src/85_runtime_src.tess`，也**不**执行版本校验与 `--diag-digest` 自检；需要这些能力时仍使用 `build.sh`。`verify.ps1` 对应 `verify.sh`，会先调用 `build.ps1`（因此默认包含资源）再运行完整的 M5–M17 一致性与 ABI 测试。
+Windows PowerShell 下可用 `build.ps1`：它定位 `compiler/target/debug/tessc.exe`（可用 `-Tessc` 或 `TESS__TESSC` 覆盖），缺失时先在 `compiler/` 执行 `cargo build`。Windows 上默认用自研 `tessc res`（v0.5 M22L，等价于独立 `tess-res`）把 `resources/tess.rc` 编译为 COFF `.rsrc` 对象 `build/tess.obj`，再通过 `--link-arg` 传给 `tessc build`，产物因此带有 `design/icon/tess.ico` 图标与 VERSIONINFO（`Tess Language` / `delly-net` / `0.5.34.0`）。资源编译失败退出 2，可传 `-NoResources` 跳过资源步骤做最小构建；M22M 已打通 Windows x64 的常规 Tess 程序链接与运行，但本目录的自举前端仍使用 LLVM IR 文本路径且未被 MIR 后端覆盖（M23A 已交付 MIR 降级，M23B–M23D 尚未交付），因此 `build.ps1` 在 Windows 上仍无法构建 `tess.exe`；`--link-arg`（资源对象）在自研链接路径也仍报 `E4020`。它**不**重新生成 `src/84_version.tess` / `src/85_runtime_src.tess`，也**不**执行版本校验与 `--diag-digest` 自检；需要这些能力时仍使用 `build.sh`。`verify.ps1` 对应 `verify.sh`，会先调用 `build.ps1`（因此默认包含资源）再运行完整的 M5–M17 一致性与 ABI 测试。
 
 ```bash
 # 仓库根目录（Linux；构建 + 自检，产物 compiler-tess/build/tess）
@@ -115,6 +118,12 @@ compiler-tess/build/tess run path/to/main.tess -- arg1 arg2
 # run 透传调试/结构化 panic；默认临时产物运行后清理，-o 保留产物
 compiler-tess/build/tess run --debug -o out/app path/to/main.tess
 compiler-tess/build/tess run --json-errors path/to/main.tess
+
+# 写出 MIR（out/app.mir）后继续后续阶段（v0.5 M23A）
+compiler-tess/build/tess build --emit-mir -o out/app path/to/main.tess
+
+# 仅输出 MIR（out/app.mir），停在 MIR 阶段（v0.5 M23A）
+compiler-tess/build/tess build --emit-mir --no-link -o out/app path/to/main.tess
 
 # 同时写出 LLVM IR（out/app.ll）并继续链接可执行文件（与 tessc 一致）
 compiler-tess/build/tess build --emit-llvm -o out/app path/to/main.tess
@@ -180,6 +189,7 @@ compiler-tess/build/tess abi verify dist/math/math.tessabi.json --library dist/m
 
 - `compiler/tests/m5.rs`：对 `compiler/tests/fixtures/**/*.tess` 全部**语法**语料，比较参考实现 `check_source` 与 `tess --syntax-only` 的 `(code, start.line, start.column, end.line, end.column)`；要求自举源码模块图（根 `src/90_main.tess`）在纯语法管线零诊断。
 - `compiler/tests/m6.rs`：对 `compiler/tests/fixtures/semantics/{ok,err}/**` 语义语料，比较参考实现 `check_source_full` 与 `tess` 默认管线的同一摘要；要求自举源码模块图（经 `module::load_graph` 降级）在完整管线零诊断，并校验 `--syntax-only` 不产生 E3xxx–E6xxx。`verify_v04.sh` 进一步对照 v0.4 多文件语料的诊断、运行输出与标准库解析。
+- `compiler/tests/m23a.rs`：在空 `PATH` 下用自研汇编/链接路径构建 `compiler-tess/tests/m23a_selfcheck*.tess` 驱动，运行手写 AST 与词法/语法解析两条入口的 MIR 降级，与 Rust `--emit-mir` 文本逐字节对比，验证两遍确定性，并检查 `compiler-tess` 全模块图可降级为 MIR。
 - `compiler/tests/m7.rs`：用 Rust 参考实现构建自举编译器，再用它对 `compiler/tests/fixtures/run/m7/**` 执行 `build` / `run`，断言 stdout、退出码、`--emit-llvm` 同时产出 `.ll` 与可执行文件、`--llvm-only` 只产出 `.ll`，以及构建失败诊断（无 clang 时跳过）。
 - `compiler/tests/m8.rs`：覆盖工具链：`test` TAP/JSON 与失败隔离、`test --emit-llvm` 保留 IR 且路径走 stderr、并发 `test` 套件互不覆盖、`fmt` golden/幂等/`--check`、`doc` Markdown/HTML/`-o`、目录递归、`--json-errors` 结构化 panic、`--debug` DWARF（IR `!DILocation` + 二进制 `.debug_info`/`.debug_line`）、`run` 透传 `--debug`/`--json-errors` 与默认 TEMP 隔离清理，以及 `dap` `initialize` 握手（无 clang/lldb-dap 时跳过）。
 

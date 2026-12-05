@@ -482,3 +482,51 @@ pub fn tess_str_chars(text: Int) -> Int {
     };
     return array;
 }
+
+/// Parse a decimal integer into `*out` (v0.5 M23A). Returns 1 on success and
+/// 0 for an empty/invalid/overflowing string, matching `tess_str_parse_int`
+/// in `runtime.c`. Leading `+`/`-` is accepted; whitespace is rejected.
+pub fn tess_str_parse_int(value: Int, out: Int) -> Int {
+    let length: Int = rt_str_length(value);
+    let data: Int = rt_str_data(value);
+    if (length <= 0 || data == 0) {
+        return 0;
+    }
+    var index: Int = 0;
+    var negative: Bool = false;
+    var first: Int = 0;
+    unsafe {
+        first = load_u8(data);
+    };
+    if (first == 43 || first == 45) {
+        negative = first == 45;
+        index = 1;
+    }
+    if (index >= length) {
+        return 0;
+    }
+    var number: Int = 0;
+    var digits: Int = 0;
+    while (index < length) {
+        var byte: Int = 0;
+        unsafe {
+            byte = load_u8(data + index);
+        };
+        if (byte < 48 || byte > 57) {
+            return 0;
+        }
+        number = number * 10 + (byte - 48);
+        digits = digits + 1;
+        index = index + 1;
+    }
+    if (digits == 0) {
+        return 0;
+    }
+    if (negative) {
+        number = 0 - number;
+    }
+    unsafe {
+        store_i64(out, number);
+    };
+    return 1;
+}

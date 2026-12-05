@@ -253,6 +253,9 @@ struct DeclInfo {
     structs: BTreeMap<String, StructDef>,
     enums: BTreeMap<String, EnumDef>,
     functions: BTreeMap<String, bool>,
+    /// Rewritten `Type::method` call path -> lowered function symbol (M23A
+    /// bootstrap static methods such as `Lexer::new`).
+    methods: BTreeMap<String, String>,
 }
 
 impl DeclInfo {
@@ -293,6 +296,20 @@ impl DeclInfo {
                 Decl::Fn(item) => {
                     info.functions
                         .insert(item.name.name.clone(), item.generics.is_some());
+                }
+                Decl::Impl(implementation) => {
+                    if let Some(self_name) = type_expr_name(&implementation.self_ty) {
+                        for method in &implementation.methods {
+                            info.methods.insert(
+                                format!("{self_name}::{}", method.name.name),
+                                format!(
+                                    "tess_m_{}_{}",
+                                    sanitize(&self_name),
+                                    method.name.name
+                                ),
+                            );
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -937,6 +954,23 @@ impl<'a> Lowerer<'a> {
             .or_else(|| hint.cloned())
     }
 
+    /// Type of the value actually produced by `lower_expr` for a place.
+    ///
+    /// The checker reports `self` (and `&var` receivers) as the dereferenced
+    /// struct type, while lowering loads the stack slot's real type
+    /// (`ptr<ptr<Struct>>`). Field/index lowering must use the real type so it
+    /// inserts exactly one load (M23A bootstrap sources).
+    fn actual_ty(&self, expr: &Expr) -> Option<MirTy> {
+        match &expr.kind {
+            ExprKind::SelfExpr => self.lookup_var("self").map(|info| info.ty.clone()),
+            ExprKind::Path(path) => path
+                .last()
+                .and_then(|name| self.lookup_var(&name.name))
+                .map(|info| info.ty.clone()),
+            _ => self.expr_ty(expr, None),
+        }
+    }
+
     /// Lower `expr?` (v0.5 M22H).
     ///
     /// The value is an `Option<T>`/`Result<T, E>` pointer; tag 0 is
@@ -1209,7 +1243,7 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Field { receiver, field } => {
                 let mut base = self.lower_expr(receiver, None)?;
-                let mut base_ty = self.expr_ty(receiver, None).ok_or_else(|| {
+                let mut base_ty = self.actual_ty(receiver).ok_or_else(|| {
                     Diagnostic::error("E4008", "unknown field receiver type", expr.span)
                 })?;
                 // A `&Struct` receiver is the address of a slot holding the
@@ -2161,6 +2195,18 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 let mut symbol = call_symbol(path, self.decls);
+                // Static methods (`Type::new`) after module rewriting: map the
+                // call path to the `tess_m_<Type>_<method>` symbol defined by
+                // lowering the impl block (M23A bootstrap sources).
+                let joined = path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                if let Some(mapped) = self.decls.methods.get(&joined) {
+                    symbol = mapped.clone();
+                }
                 // Extern declarations resolve to `tess_fn_<name>` because they
                 // live in the declaration table; look them up by both the
                 // canonical symbol and the bare source name.
@@ -2385,9 +2431,12 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
     ) -> Result<VReg, Diagnostic> {
         let mut receiver_reg = self.lower_expr(receiver, None)?;
-        let mut receiver_ty = self
+        let receiver_ty = self
             .expr_ty(receiver, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown receiver type", expr.span))?;
+        let mut receiver_actual = self
+            .actual_ty(receiver)
+            .unwrap_or_else(|| receiver_ty.clone());
         let ret = self
             .expr_ty(expr, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown method result type", expr.span))?;
@@ -2395,7 +2444,7 @@ impl<'a> Lowerer<'a> {
         // `Option`/`Result` map onto runtime primitives / MIR instructions
         // instead of user-defined `tess_m_*` symbols.
         if let Some(value) =
-            self.lower_builtin_method(receiver_reg, &receiver_ty, method, args, &ret, expr.span)?
+            self.lower_builtin_method(receiver_reg, &receiver_actual, method, args, &ret, expr.span)?
         {
             return Ok(value);
         }
@@ -2403,7 +2452,7 @@ impl<'a> Lowerer<'a> {
         // to the string slot, and `&[T]` is a pointer to the array pointer.
         // Load once so `name.len()` / `xs.len()` reach the built-in dispatch
         // (M22G cdylib exports).
-        if let MirTy::Ptr(inner) = &receiver_ty {
+        if let MirTy::Ptr(inner) = &receiver_actual {
             let retry = match inner.as_ref() {
                 MirTy::String => true,
                 MirTy::Ptr(pointee) => matches!(
@@ -2425,18 +2474,45 @@ impl<'a> Lowerer<'a> {
                     return Ok(value);
                 }
                 receiver_reg = loaded;
-                receiver_ty = (**inner).clone();
+                receiver_actual = (**inner).clone();
             }
         }
-        let mut lowered_args = vec![receiver_reg];
+        // User methods take `&Self` / `&var Self`: pass the address of a slot
+        // holding the receiver pointer (M23A bootstrap sources). The pointer
+        // still refers to the same heap object, so field writes are visible.
+        let symbol_ty = render_mir_ty_name(&receiver_ty);
+        let mut self_arg = receiver_reg;
+        // `self` inside a method is already a reference (`ptr<ptr<Struct>>`);
+        // the checker reports its expression type as the dereferenced struct,
+        // so only auto-ref a receiver that is still a struct value.
+        let already_ref = matches!(
+            &receiver_actual,
+            MirTy::Ptr(inner)
+                if matches!(
+                    inner.as_ref(),
+                    MirTy::Ptr(boxed)
+                        if matches!(boxed.as_ref(), MirTy::Struct(_) | MirTy::Enum(_))
+                )
+        );
+        if !already_ref {
+            if let MirTy::Ptr(inner) = &receiver_actual {
+                if matches!(inner.as_ref(), MirTy::Struct(_) | MirTy::Enum(_)) {
+                    let slot = self.alloc_slot(receiver_actual.clone(), "self".to_string());
+                    let address = self.emit_stack_addr(slot, receiver_actual.clone(), expr.span);
+                    self.emit(MirInstr::Store {
+                        ty: receiver_actual.clone(),
+                        ptr: address,
+                        value: receiver_reg,
+                    });
+                    self_arg = address;
+                }
+            }
+        }
+        let mut lowered_args = vec![self_arg];
         for arg in args {
             lowered_args.push(self.lower_expr(arg, None)?);
         }
-        let symbol = format!(
-            "tess_m_{}_{}",
-            sanitize(&render_mir_ty_name(&receiver_ty)),
-            method
-        );
+        let symbol = format!("tess_m_{}_{}", sanitize(&symbol_ty), method);
         let dst = if matches!(ret, MirTy::Unit) {
             None
         } else {
@@ -3186,6 +3262,74 @@ impl<'a> Lowerer<'a> {
             "chars" if args.is_empty() => {
                 Ok(self.call_value("tess_str_chars", vec![receiver], ret.clone()))
             }
+            "parse_int" if args.is_empty() => {
+                // Runtime helper writes the parsed value through an out
+                // pointer and returns 1 on success (M23A bootstrap sources).
+                let out_slot = self.alloc_slot(MirTy::I64, "parse_int.out".to_string());
+                let out_address = self.emit_stack_addr(out_slot, MirTy::I64, span);
+                let ok = self.call_value(
+                    "tess_str_parse_int",
+                    vec![receiver, out_address],
+                    MirTy::I32,
+                );
+                let zero = self.temp();
+                self.emit(MirInstr::Const {
+                    dst: zero,
+                    ty: MirTy::I32,
+                    value: Const::Int(0),
+                });
+                let is_ok = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: is_ok,
+                    ty: MirTy::I32,
+                    pred: CmpPred::Ne,
+                    lhs: ok,
+                    rhs: zero,
+                });
+                let value_slot = self.alloc_slot(ret.clone(), "parse_int".to_string());
+                let ok_block = self.new_block();
+                let none_block = self.new_block();
+                let join = self.new_block();
+                self.terminate(Terminator::CondBr {
+                    cond: is_ok,
+                    then_block: ok_block,
+                    else_block: none_block,
+                });
+                self.switch_to(ok_block);
+                let address = self.emit_stack_addr(out_slot, MirTy::I64, span);
+                let value = self.temp();
+                self.emit(MirInstr::Load {
+                    dst: value,
+                    ty: MirTy::I64,
+                    ptr: address,
+                });
+                let some = self.make_enum(ret, 0, vec![value]);
+                let address = self.emit_stack_addr(value_slot, ret.clone(), span);
+                self.emit(MirInstr::Store {
+                    ty: ret.clone(),
+                    ptr: address,
+                    value: some,
+                });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(none_block);
+                let none = self.make_enum(ret, 1, Vec::new());
+                let address = self.emit_stack_addr(value_slot, ret.clone(), span);
+                self.emit(MirInstr::Store {
+                    ty: ret.clone(),
+                    ptr: address,
+                    value: none,
+                });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+                let address = self.emit_stack_addr(value_slot, ret.clone(), span);
+                let dst = self.temp();
+                self.emit(MirInstr::Load {
+                    dst,
+                    ty: ret.clone(),
+                    ptr: address,
+                });
+                Ok(dst)
+            }
             _ => Err(Diagnostic::error(
                 "E4008",
                 format!("String method `{method}` is not supported by the MIR backend yet"),
@@ -3258,6 +3402,95 @@ impl<'a> Lowerer<'a> {
                     value: Const::Unit,
                 });
                 Ok(dst)
+            }
+            "pop" if args.is_empty() => {
+                // `pop` returns `Option<T>`; the runtime helper removes and
+                // returns the last 8-byte element (M23A bootstrap sources).
+                let slot = self.alloc_slot(ret.clone(), "pop".to_string());
+                let len = self.temp();
+                self.emit(MirInstr::ArrayLen {
+                    dst: len,
+                    ty: MirTy::I64,
+                    array: receiver,
+                });
+                let zero = self.temp();
+                self.emit(MirInstr::Const {
+                    dst: zero,
+                    ty: MirTy::I64,
+                    value: Const::Int(0),
+                });
+                let has = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: has,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Gt,
+                    lhs: len,
+                    rhs: zero,
+                });
+                let ok_block = self.new_block();
+                let empty_block = self.new_block();
+                let join = self.new_block();
+                self.terminate(Terminator::CondBr {
+                    cond: has,
+                    then_block: ok_block,
+                    else_block: empty_block,
+                });
+                self.switch_to(ok_block);
+                let value = self.call_value(
+                    "tess_mir_array_pop",
+                    vec![receiver],
+                    elem.clone(),
+                );
+                let some = self.make_enum(ret, 0, vec![value]);
+                let address = self.emit_stack_addr(slot, ret.clone(), span);
+                self.emit(MirInstr::Store {
+                    ty: ret.clone(),
+                    ptr: address,
+                    value: some,
+                });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(empty_block);
+                let none = self.make_enum(ret, 1, Vec::new());
+                let address = self.emit_stack_addr(slot, ret.clone(), span);
+                self.emit(MirInstr::Store {
+                    ty: ret.clone(),
+                    ptr: address,
+                    value: none,
+                });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+                let address = self.emit_stack_addr(slot, ret.clone(), span);
+                let dst = self.temp();
+                self.emit(MirInstr::Load {
+                    dst,
+                    ty: ret.clone(),
+                    ptr: address,
+                });
+                Ok(dst)
+            }
+            "sort" if args.is_empty() => {
+                let kind = match &elem {
+                    MirTy::String => 2,
+                    MirTy::Bool => 1,
+                    ty if ty.is_integer() && !ty.is_signed() => 1,
+                    _ => 0,
+                };
+                let size = self.temp();
+                self.emit(MirInstr::Const {
+                    dst: size,
+                    ty: MirTy::I64,
+                    value: Const::Int(8),
+                });
+                let kind_reg = self.temp();
+                self.emit(MirInstr::Const {
+                    dst: kind_reg,
+                    ty: MirTy::I64,
+                    value: Const::Int(kind),
+                });
+                Ok(self.call_void(
+                    "tess_array_sort",
+                    vec![receiver, size, kind_reg],
+                ))
             }
             "contains" if args.len() == 1 => {
                 let value = self.lower_expr(&args[0], Some(&elem))?;
@@ -3500,7 +3733,7 @@ impl<'a> Lowerer<'a> {
     ) -> Result<VReg, Diagnostic> {
         let mut base = self.lower_expr(receiver, None)?;
         let mut base_ty = self
-            .expr_ty(receiver, None)
+            .actual_ty(receiver)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown field receiver type", expr.span))?;
         // See `lower_place`: a `&Struct` receiver is the address of a slot
         // holding the heap pointer, so load once before the field read.
@@ -3586,11 +3819,29 @@ impl<'a> Lowerer<'a> {
         target: &Expr,
         index: &Expr,
     ) -> Result<VReg, Diagnostic> {
-        let array = self.lower_expr(target, None)?;
+        let mut array = self.lower_expr(target, None)?;
         let index = self.lower_expr(index, Some(&MirTy::I64))?;
-        let array_ty = self
-            .expr_ty(target, None)
+        let mut array_ty = self
+            .actual_ty(target)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown indexed value type", expr.span))?;
+        // `&[T]` / `&var [T]` are pointers to an array pointer; load once so
+        // indexing reaches the `{len, data}` shell (M23A bootstrap sources).
+        if array_element_ty(&array_ty).is_none() {
+            if let MirTy::Ptr(inner) = &array_ty {
+                if let MirTy::Ptr(boxed) = inner.as_ref() {
+                    if matches!(boxed.as_ref(), MirTy::Array(_) | MirTy::ArrayN(_, _)) {
+                        let loaded = self.temp();
+                        self.emit(MirInstr::Load {
+                            dst: loaded,
+                            ty: (**inner).clone(),
+                            ptr: array,
+                        });
+                        array = loaded;
+                        array_ty = (**inner).clone();
+                    }
+                }
+            }
+        }
         let elem = array_element_ty(&array_ty)
             .ok_or_else(|| Diagnostic::error("E4008", "indexing requires an array", expr.span))?;
         let dst = self.temp();

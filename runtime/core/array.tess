@@ -301,6 +301,22 @@ pub fn tess_mir_array_push(array: Int, value: Int) -> Unit {
     return;
 }
 
+/// Remove and return the last 8-byte element (v0.5 M23A). The caller checks
+/// the length first; an empty array returns 0.
+pub fn tess_mir_array_pop(array: Int) -> Int {
+    if (array == 0) {
+        return 0;
+    }
+    let length: Int = rt_load(array);
+    if (length <= 0) {
+        return 0;
+    }
+    let data: Int = rt_load(array + 8);
+    let value: Int = rt_load(data + (length - 1) * 8);
+    rt_store(array, length - 1);
+    return value;
+}
+
 /// Copy `[start, end)` into a fresh array. Bounds are clamped; `[String]`
 /// payloads are retained when `retain_strings` is non-zero.
 pub fn tess_array_slice(

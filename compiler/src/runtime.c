@@ -112,6 +112,16 @@ void tess_mir_array_push(TessArray *array, int64_t value) {
     array->len += 1;
 }
 
+/* v0.5 M23A: remove and return the last 8-byte element. The caller checks the
+ * length first, so an empty array returns 0. */
+int64_t tess_mir_array_pop(TessArray *array) {
+    if (array == NULL || array->len <= 0) {
+        return 0;
+    }
+    array->len -= 1;
+    return ((int64_t *)array->data)[array->len];
+}
+
 static TessArrayBuf *tess_array_buf_of(void *data) {
     return data == NULL ? NULL : ((TessArrayBuf *)data) - 1;
 }

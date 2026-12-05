@@ -1,0 +1,1289 @@
+/// AST → MIR lowering for the bootstrap compiler (v0.5 M23A).
+///
+/// This is the first M23A cut: it mirrors `compiler/src/lower.rs` for the
+/// scalar/control-flow core (functions, parameters, `let`/`var`, assignment,
+/// `if`, `while`, `break`/`continue`, returns, integer arithmetic/comparison,
+/// short-circuit logic and direct calls). Unsupported constructs fail closed
+/// with an E4008-style message instead of emitting partial MIR.
+///
+/// Types are derived syntactically (literals, annotations, local table and
+/// function signatures), so the lowering does not depend on the semantic
+/// checker's `SemaOutput`. This keeps the MIR mirror testable independently of
+/// the bootstrap's full module graph.
+
+import "15_ast.tess" as ast;
+import "100_mir.tess" as mir;
+
+pub struct MirFnSig {
+    pub var name: String,
+    pub var params: [mir::MirTy],
+    pub var ret: mir::MirTy,
+}
+
+pub struct MirVar {
+    pub var name: String,
+    pub var ty: mir::MirTy,
+    pub var slot: Int,
+}
+
+pub struct MirLoop {
+    pub var break_block: Int,
+    pub var continue_block: Int,
+}
+
+pub struct MirLower {
+    pub var next_reg: Int,
+    pub var next_slot: Int,
+    pub var blocks: [mir::MirBlock],
+    pub var current: Int,
+    pub var locals: [mir::MirLocal],
+    pub var vars: [MirVar],
+    pub var scope_marks: [Int],
+    pub var loops: [MirLoop],
+    pub var ret: mir::MirTy,
+    pub var errors: [String],
+    pub var sigs: [MirFnSig],
+}
+
+pub struct MirLowerOutput {
+    pub var program: mir::MirProgram,
+    pub var errors: [String],
+    pub var succeeded: Bool,
+}
+
+// ---------------------------------------------------------------------------
+// Types and signatures
+// ---------------------------------------------------------------------------
+
+pub fn lower_type_expr(ty: ast::TypeExpr) -> mir::MirTy? {
+    match (ty.kind) {
+        case TUnit => { return some(mir::MirTy::MUnit); }
+        case TError => { return none; }
+        case TArray(elem) => {
+            match (lower_type_expr(elem)) {
+                case some(inner) => { return some(mir::MirTy::MPtr(mir::MirTy::MArray(inner))); }
+                case none => { return none; }
+            }
+        }
+        case TArrayN(elem, _) => {
+            match (lower_type_expr(elem)) {
+                case some(inner) => { return some(mir::MirTy::MPtr(mir::MirTy::MArray(inner))); }
+                case none => { return none; }
+            }
+        }
+        case TRef(_, inner) => {
+            match (lower_type_expr(inner)) {
+                case some(value) => { return some(mir::MirTy::MPtr(value)); }
+                case none => { return none; }
+            }
+        }
+        case TFn(params, ret) => {
+            var lowered: [mir::MirTy] = [];
+            var i = 0;
+            while (i < params.len()) {
+                match (lower_type_expr(params[i])) {
+                    case some(value) => { lowered.push(value); }
+                    case none => { return none; }
+                }
+                i = i + 1;
+            }
+            match (lower_type_expr(ret)) {
+                case some(value) => { return some(mir::MirTy::MFnPtr(lowered, value)); }
+                case none => { return none; }
+            }
+        }
+        case TOption(inner) => {
+            match (lower_type_expr(inner)) {
+                case some(value) => {
+                    return some(mir::MirTy::MPtr(mir::MirTy::MEnum("Option<" + mir::mir_ty_text(value) + ">")));
+                }
+                case none => { return none; }
+            }
+        }
+        case TPath(path, _) => {
+            if (path.segments.len() == 0) {
+                return none;
+            }
+            let name = path.segments[path.segments.len() - 1].name;
+            if (name == "Unit" || name == "Void") { return some(mir::MirTy::MUnit); }
+            if (name == "Bool") { return some(mir::MirTy::MBool); }
+            if (name == "Char") { return some(mir::MirTy::MChar); }
+            if (name == "String") { return some(mir::MirTy::MString); }
+            if (name == "Int" || name == "Int64") { return some(mir::MirTy::MI64); }
+            if (name == "Int8") { return some(mir::MirTy::MI8); }
+            if (name == "Int16") { return some(mir::MirTy::MI16); }
+            if (name == "Int32") { return some(mir::MirTy::MI32); }
+            if (name == "UInt8") { return some(mir::MirTy::MU8); }
+            if (name == "UInt16") { return some(mir::MirTy::MU16); }
+            if (name == "UInt32") { return some(mir::MirTy::MU32); }
+            if (name == "UInt64") { return some(mir::MirTy::MU64); }
+            if (name == "Float" || name == "Float64") { return some(mir::MirTy::MF64); }
+            if (name == "Float32") { return some(mir::MirTy::MF32); }
+            return none;
+        }
+    }
+}
+
+/// Return type of the runtime builtins this M23A cut understands. Calls are
+/// emitted by name; the backend/linker resolves them later.
+pub fn builtin_ret(name: String) -> mir::MirTy? {
+    if (name == "print" || name == "eprint" || name == "eprintln") {
+        return some(mir::MirTy::MUnit);
+    }
+    if (name == "format") {
+        return some(mir::MirTy::MString);
+    }
+    if (name == "tess_str_len" || name == "tess_str_cmp") {
+        return some(mir::MirTy::MI64);
+    }
+    return none;
+}
+
+pub fn find_sig(sigs: [MirFnSig], name: String) -> MirFnSig? {
+    var i = 0;
+    while (i < sigs.len()) {
+        if (sigs[i].name == name) {
+            return some(sigs[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+// ---------------------------------------------------------------------------
+// Lowerer state
+// ---------------------------------------------------------------------------
+
+pub fn lower_new(sigs: [MirFnSig], ret: mir::MirTy) -> MirLower {
+    var blocks: [mir::MirBlock] = [];
+    var instrs: [mir::MirInstr] = [];
+    blocks.push(mir::MirBlock {
+        label: 0,
+        instrs: instrs,
+        term: mir::MirTerm::TUnreachable,
+    });
+    var locals: [mir::MirLocal] = [];
+    var vars: [MirVar] = [];
+    var marks: [Int] = [];
+    var loops: [MirLoop] = [];
+    var errors: [String] = [];
+    return MirLower {
+        next_reg: 0,
+        next_slot: 0,
+        blocks: blocks,
+        current: 0,
+        locals: locals,
+        vars: vars,
+        scope_marks: marks,
+        loops: loops,
+        ret: ret,
+        errors: errors,
+        sigs: sigs,
+    };
+}
+
+pub struct MirPlace {
+    pub var address: Int,
+    pub var ty: mir::MirTy,
+}
+
+impl MirLower {
+
+pub fn new_block(self: &var Self) -> Int {
+    let id = self.blocks.len();
+    var instrs: [mir::MirInstr] = [];
+    self.blocks.push(mir::MirBlock {
+        label: id,
+        instrs: instrs,
+        term: mir::MirTerm::TUnreachable,
+    });
+    return id;
+}
+
+pub fn switch_to(self: &var Self, block: Int) -> Unit {
+    self.current = block;
+    return;
+}
+
+pub fn emit(self: &var Self, instr: mir::MirInstr) -> Unit {
+    self.blocks[self.current].instrs.push(instr);
+    return;
+}
+
+pub fn terminate(self: &var Self, term: mir::MirTerm) -> Unit {
+    self.blocks[self.current].term = term;
+    return;
+}
+
+pub fn is_terminated(self: &Self) -> Bool {
+    match (self.blocks[self.current].term) {
+        case TUnreachable => { return false; }
+        default => { return true; }
+    }
+}
+
+pub fn temp(self: &var Self) -> Int {
+    let reg = self.next_reg;
+    self.next_reg = self.next_reg + 1;
+    return reg;
+}
+
+pub fn alloc_slot(self: &var Self, ty: mir::MirTy, name: String) -> Int {
+    let slot = self.next_slot;
+    self.next_slot = self.next_slot + 1;
+    self.locals.push(mir::MirLocal { slot: slot, ty: ty, name: name });
+    return slot;
+}
+
+pub fn emit_stack_addr(self: &var Self, slot: Int, ty: mir::MirTy) -> Int {
+    let dst = self.temp();
+    self.emit(mir::MirInstr::IStackAddr(dst, mir::MirTy::MPtr(ty), slot));
+    return dst;
+}
+
+pub fn push_scope(self: &var Self) -> Unit {
+    self.scope_marks.push(self.vars.len());
+    return;
+}
+
+pub fn pop_scope(self: &var Self) -> Unit {
+    if (self.scope_marks.len() == 0) {
+        return;
+    }
+    let mark = self.scope_marks[self.scope_marks.len() - 1];
+    self.scope_marks.pop();
+    while (self.vars.len() > mark) {
+        self.vars.pop();
+    }
+    return;
+}
+
+pub fn lookup_var(self: &Self, name: String) -> MirVar? {
+    var i = self.vars.len();
+    while (i > 0) {
+        i = i - 1;
+        if (self.vars[i].name == name) {
+            return some(self.vars[i]);
+        }
+    }
+    return none;
+}
+
+pub fn load_var(self: &var Self, name: String, span: ast::Span) -> Int? {
+    match (self.lookup_var(name)) {
+        case some(variable) => {
+            let address = self.emit_stack_addr(variable.slot, variable.ty);
+            let dst = self.temp();
+            self.emit(mir::MirInstr::ILoad(dst, variable.ty, address));
+            return some(dst);
+        }
+        case none => {
+            self.errors.push("E3001: `" + name + "` is not defined in MIR lowering ("
+                + span.line.to_string() + ":" + span.col.to_string() + ")");
+            return none;
+        }
+    }
+}
+
+pub fn fail(self: &var Self, message: String, span: ast::Span) -> Unit {
+    self.errors.push("E4008: " + message + " (" + span.line.to_string() + ":"
+        + span.col.to_string() + ")");
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Type inference
+// ---------------------------------------------------------------------------
+
+}
+
+pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig]) -> mir::MirTy? {
+    match (expr.kind) {
+        case EInt(text) => {
+            let suffix = int_suffix(text);
+            if (suffix != "") {
+                return int_ty_from_suffix(suffix);
+            }
+            match (hint) {
+                case some(value) => {
+                    if (mir::mir_ty_is_integer(value)) {
+                        return some(value);
+                    }
+                }
+                case none => {}
+            }
+            return some(mir::MirTy::MI64);
+        }
+        case EFloat(text) => {
+            if (text.ends_with("f32")) { return some(mir::MirTy::MF32); }
+            if (text.ends_with("f64")) { return some(mir::MirTy::MF64); }
+            match (hint) {
+                case some(value) => {
+                    if (mir::mir_ty_text(value) == "f32" || mir::mir_ty_text(value) == "f64") {
+                        return some(value);
+                    }
+                }
+                case none => {}
+            }
+            return some(mir::MirTy::MF64);
+        }
+        case EStr(_) => { return some(mir::MirTy::MString); }
+        case EChar(_) => { return some(mir::MirTy::MChar); }
+        case EBool(_) => { return some(mir::MirTy::MBool); }
+        case EUnit => { return some(mir::MirTy::MUnit); }
+        case EPath(path) => {
+            if (path.segments.len() == 1) {
+                match (find_sig(sigs, path.segments[0].name)) {
+                    case some(_) => { return none; }
+                    case none => {}
+                }
+            }
+            return none;
+        }
+        case ECall(callee, _) => {
+            match (callee.kind) {
+                case EPath(path) => {
+                    if (path.segments.len() > 0) {
+                        let name = path.segments[path.segments.len() - 1].name;
+                        match (find_sig(sigs, name)) {
+                            case some(sig) => { return some(sig.ret); }
+                            case none => {}
+                        }
+                    }
+                }
+                default => {}
+            }
+            return hint;
+        }
+        case EUnary(op, operand) => {
+            if (op == "!") {
+                return some(mir::MirTy::MBool);
+            }
+            return lower_expr_ty(operand, hint, sigs);
+        }
+        case EBinary(op, left, right) => {
+            if (op == "==" || op == "!=" || op == "<" || op == "<="
+                || op == ">" || op == ">=" || op == "&&" || op == "||") {
+                return some(mir::MirTy::MBool);
+            }
+            match (lower_expr_ty(left, hint, sigs)) {
+                case some(value) => { return some(value); }
+                case none => {}
+            }
+            return lower_expr_ty(right, hint, sigs);
+        }
+        case ECast(_, ty, _) => { return lower_type_expr(ty); }
+        case EParen(inner) => { return lower_expr_ty(inner, hint, sigs); }
+        default => { return none; }
+    }
+}
+
+impl MirLower {
+
+pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
+    match (expr.kind) {
+        case EPath(path) => {
+            if (path.segments.len() == 1) {
+                match (self.lookup_var(path.segments[0].name)) {
+                    case some(variable) => { return some(variable.ty); }
+                    case none => {}
+                }
+            }
+        }
+        case ECall(callee, _) => {
+            let called = self.call_ty(callee);
+            match (called) {
+                case some(value) => { return some(value); }
+                case none => {}
+            }
+        }
+        default => {}
+    }
+    return lower_expr_ty(expr, hint, self.sigs);
+}
+
+pub fn call_ty(self: &Self, callee: ast::Expr) -> mir::MirTy? {
+    match (callee.kind) {
+        case EPath(path) => {
+            if (path.segments.len() > 0) {
+                let name = path.segments[path.segments.len() - 1].name;
+                match (find_sig(self.sigs, name)) {
+                    case some(sig) => { return some(sig.ret); }
+                    case none => {}
+                }
+            }
+        }
+        default => {}
+    }
+    return none;
+}
+
+// ---------------------------------------------------------------------------
+// Integer literal helpers
+// ---------------------------------------------------------------------------
+
+}
+
+pub fn drop_suffix(text: String, suffix: String) -> String {
+    if (!text.ends_with(suffix)) {
+        return text;
+    }
+    let chars = text.chars();
+    let count = chars.len() - suffix.len();
+    var out = "";
+    var i = 0;
+    while (i < count) {
+        out = out + chars[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn int_suffix(text: String) -> String {
+    let cleaned = clean_int_text(text);
+    if (cleaned.ends_with("i8")) { return "i8"; }
+    if (cleaned.ends_with("i16")) { return "i16"; }
+    if (cleaned.ends_with("i32")) { return "i32"; }
+    if (cleaned.ends_with("i64")) { return "i64"; }
+    if (cleaned.ends_with("u8")) { return "u8"; }
+    if (cleaned.ends_with("u16")) { return "u16"; }
+    if (cleaned.ends_with("u32")) { return "u32"; }
+    if (cleaned.ends_with("u64")) { return "u64"; }
+    return "";
+}
+
+pub fn int_ty_from_suffix(suffix: String) -> mir::MirTy? {
+    if (suffix == "i8") { return some(mir::MirTy::MI8); }
+    if (suffix == "i16") { return some(mir::MirTy::MI16); }
+    if (suffix == "i32") { return some(mir::MirTy::MI32); }
+    if (suffix == "i64") { return some(mir::MirTy::MI64); }
+    if (suffix == "u8") { return some(mir::MirTy::MU8); }
+    if (suffix == "u16") { return some(mir::MirTy::MU16); }
+    if (suffix == "u32") { return some(mir::MirTy::MU32); }
+    if (suffix == "u64") { return some(mir::MirTy::MU64); }
+    return none;
+}
+
+pub fn clean_int_text(text: String) -> String {
+    let chars = text.chars();
+    var out = "";
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] != "_") {
+            out = out + chars[i];
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn int_digit_value(ch: String) -> Int {
+    if (ch == "0") { return 0; }
+    if (ch == "1") { return 1; }
+    if (ch == "2") { return 2; }
+    if (ch == "3") { return 3; }
+    if (ch == "4") { return 4; }
+    if (ch == "5") { return 5; }
+    if (ch == "6") { return 6; }
+    if (ch == "7") { return 7; }
+    if (ch == "8") { return 8; }
+    if (ch == "9") { return 9; }
+    if (ch == "a" || ch == "A") { return 10; }
+    if (ch == "b" || ch == "B") { return 11; }
+    if (ch == "c" || ch == "C") { return 12; }
+    if (ch == "d" || ch == "D") { return 13; }
+    if (ch == "e" || ch == "E") { return 14; }
+    if (ch == "f" || ch == "F") { return 15; }
+    return -1;
+}
+
+pub fn parse_int_text(text: String) -> Int? {
+    let cleaned = clean_int_text(text);
+    let suffix = int_suffix(cleaned);
+    var digits = cleaned;
+    if (suffix != "") {
+        digits = drop_suffix(digits, suffix);
+    }
+    var radix = 10;
+    var start = 0;
+    if (digits.starts_with("0x")) {
+        radix = 16;
+        start = 2;
+    } else if (digits.starts_with("0b")) {
+        radix = 2;
+        start = 2;
+    } else if (digits.starts_with("0o")) {
+        radix = 8;
+        start = 2;
+    }
+    let chars = digits.chars();
+    if (start >= chars.len()) {
+        return none;
+    }
+    var value = 0;
+    var i = start;
+    while (i < chars.len()) {
+        let digit = int_digit_value(chars[i]);
+        if (digit < 0 || digit >= radix) {
+            return none;
+        }
+        value = value * radix + digit;
+        i = i + 1;
+    }
+    return some(value);
+}
+
+// ---------------------------------------------------------------------------
+// Expression lowering
+// ---------------------------------------------------------------------------
+
+impl MirLower {
+
+pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
+    match (expr.kind) {
+        case EInt(text) => {
+            var ty = mir::MirTy::MI64;
+            let suffix = int_suffix(text);
+            if (suffix != "") {
+                match (int_ty_from_suffix(suffix)) {
+                    case some(value) => { ty = value; }
+                    case none => {}
+                }
+            } else {
+                match (hint) {
+                    case some(value) => {
+                        if (mir::mir_ty_is_integer(value)) {
+                            ty = value;
+                        }
+                    }
+                    case none => {}
+                }
+            }
+            match (parse_int_text(text)) {
+                case some(number) => {
+                    let dst = self.temp();
+                    var constant = mir::Const::CInt(number);
+                    if (mir::mir_ty_is_unsigned(ty)) {
+                        constant = mir::Const::CUInt(number);
+                    }
+                    self.emit(mir::MirInstr::IConst(dst, ty, constant));
+                    return some(dst);
+                }
+                case none => {
+                    self.fail("invalid integer literal `" + text + "`", expr.span);
+                    return none;
+                }
+            }
+        }
+        case EFloat(_) => {
+            self.fail("floating-point literals are not supported by M23A lowering", expr.span);
+            return none;
+        }
+        case EStr(text) => {
+            let dst = self.temp();
+            self.emit(mir::MirInstr::IConst(dst, mir::MirTy::MString, mir::Const::CStr(text)));
+            return some(dst);
+        }
+        case EChar(_) => {
+            self.fail("character literals are not supported by M23A lowering", expr.span);
+            return none;
+        }
+        case EBool(flag) => {
+            let dst = self.temp();
+            self.emit(mir::MirInstr::IConst(dst, mir::MirTy::MBool, mir::Const::CBool(flag)));
+            return some(dst);
+        }
+        case EUnit => {
+            let dst = self.temp();
+            self.emit(mir::MirInstr::IConst(dst, mir::MirTy::MUnit, mir::Const::CUnit));
+            return some(dst);
+        }
+        case EPath(path) => {
+            if (path.segments.len() == 1) {
+                return self.load_var(path.segments[0].name, expr.span);
+            }
+            self.fail("function or global value paths are not supported by M23A lowering",
+                expr.span);
+            return none;
+        }
+        case EParen(inner) => {
+            return self.lower_expr(inner, hint);
+        }
+        case ECall(callee, args) => {
+            return self.lower_call(expr, callee, args, hint);
+        }
+        case EUnary(op, operand) => {
+            return self.lower_unary(expr, op, operand);
+        }
+        case EBinary(op, left, right) => {
+            return self.lower_binary(expr, op, left, right);
+        }
+        case ECast(inner, ty, _) => {
+            return self.lower_cast(expr, inner, ty);
+        }
+        default => {
+            self.fail("unsupported expression in M23A lowering", expr.span);
+            return none;
+        }
+    }
+}
+
+pub fn lower_call(
+    self: &var Self,
+    expr: ast::Expr,
+    callee: ast::Expr,
+    args: [ast::Expr],
+    hint: mir::MirTy?,
+) -> Int? {
+    match (callee.kind) {
+        case EPath(path) => {
+            if (path.segments.len() == 0) {
+                self.fail("empty call target", expr.span);
+                return none;
+            }
+            let name = path.segments[path.segments.len() - 1].name;
+            var ret = hint;
+            var symbol = name;
+            match (find_sig(self.sigs, name)) {
+                case some(sig) => {
+                    ret = some(sig.ret);
+                    symbol = "tess_fn_" + sig.name;
+                }
+                case none => {
+                    let builtin = builtin_ret(name);
+                    match (builtin) {
+                        case some(value) => { ret = some(value); }
+                        case none => {}
+                    }
+                }
+            }
+            match (ret) {
+                case none => {
+                    self.fail("unknown call result type for `" + name + "`", expr.span);
+                    return none;
+                }
+                case some(_) => {}
+            }
+            var lowered_args: [Int] = [];
+            var i = 0;
+            while (i < args.len()) {
+                match (self.lower_expr(args[i], none)) {
+                    case some(value) => { lowered_args.push(value); }
+                    case none => { return none; }
+                }
+                i = i + 1;
+            }
+            var ret_ty = mir::MirTy::MUnit;
+            match (ret) {
+                case some(value) => { ret_ty = value; }
+                case none => {}
+            }
+            if (mir::mir_ty_is_unit(ret_ty)) {
+                self.emit(mir::MirInstr::ICall(none, symbol, lowered_args, ret_ty));
+                let unit = self.temp();
+                self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
+                return some(unit);
+            }
+            let dst = self.temp();
+            self.emit(mir::MirInstr::ICall(some(dst), symbol, lowered_args, ret_ty));
+            return some(dst);
+        }
+        default => {
+            self.fail("indirect calls are not supported by M23A lowering", expr.span);
+            return none;
+        }
+    }
+}
+
+pub fn lower_unary(self: &var Self, expr: ast::Expr, op: String, operand: ast::Expr) -> Int? {
+    if (op == "+") {
+        return self.lower_expr(operand, none);
+    }
+    var ty = mir::MirTy::MUnit;
+    match (self.expr_ty(expr, none)) {
+        case some(value) => { ty = value; }
+        case none => {
+            self.fail("unknown unary result type", expr.span);
+            return none;
+        }
+    }
+    var lowered_op = mir::UnOp::UNeg;
+    if (op == "!") {
+        lowered_op = mir::UnOp::UNot;
+    } else if (op == "~") {
+        lowered_op = mir::UnOp::UBitNot;
+    } else if (op != "-") {
+        self.fail("unsupported unary operator `" + op + "`", expr.span);
+        return none;
+    }
+    match (self.lower_expr(operand, some(ty))) {
+        case some(value) => {
+            let dst = self.temp();
+            self.emit(mir::MirInstr::IUnary(dst, ty, lowered_op, value));
+            return some(dst);
+        }
+        case none => { return none; }
+    }
+}
+
+pub fn lower_binary(
+    self: &var Self,
+    expr: ast::Expr,
+    op: String,
+    left: ast::Expr,
+    right: ast::Expr,
+) -> Int? {
+    var operand_ty = self.expr_ty(left, none);
+    match (operand_ty) {
+        case none => { operand_ty = self.expr_ty(right, none); }
+        case some(_) => {}
+    }
+    var ty = mir::MirTy::MUnit;
+    match (operand_ty) {
+        case none => {
+            self.fail("unknown binary operand type", expr.span);
+            return none;
+        }
+        case some(value) => { ty = value; }
+    }
+    if (op == "&&" || op == "||") {
+        return self.lower_logic(expr, op, left, right);
+    }
+    match (self.lower_expr(left, some(ty))) {
+        case some(lhs) => {
+            match (self.lower_expr(right, some(ty))) {
+                case some(rhs) => {
+                    if (op == "==" || op == "!=" || op == "<" || op == "<="
+                        || op == ">" || op == ">=") {
+                        var pred = mir::CmpPred::CEq;
+                        if (op == "!=") { pred = mir::CmpPred::CNe; }
+                        else if (op == "<") { pred = mir::CmpPred::CLt; }
+                        else if (op == "<=") { pred = mir::CmpPred::CLe; }
+                        else if (op == ">") { pred = mir::CmpPred::CGt; }
+                        else if (op == ">=") { pred = mir::CmpPred::CGe; }
+                        let dst = self.temp();
+                        self.emit(mir::MirInstr::ICompare(dst, ty, pred, lhs, rhs));
+                        return some(dst);
+                    }
+                    var bin = mir::BinOp::BAdd;
+                    if (op == "-") { bin = mir::BinOp::BSub; }
+                    else if (op == "*") { bin = mir::BinOp::BMul; }
+                    else if (op == "/") { bin = mir::BinOp::BDiv; }
+                    else if (op == "%") { bin = mir::BinOp::BRem; }
+                    else if (op == "&") { bin = mir::BinOp::BAnd; }
+                    else if (op == "|") { bin = mir::BinOp::BOr; }
+                    else if (op == "^") { bin = mir::BinOp::BXor; }
+                    else if (op == "<<") { bin = mir::BinOp::BShl; }
+                    else if (op == ">>") { bin = mir::BinOp::BShr; }
+                    else if (op != "+") {
+                        self.fail("unsupported binary operator `" + op + "`", expr.span);
+                        return none;
+                    }
+                    let checked = mir::mir_ty_is_integer(ty) && mir::bin_op_is_checked(bin);
+                    let dst = self.temp();
+                    self.emit(mir::MirInstr::IBinary(dst, ty, bin, lhs, rhs, checked));
+                    return some(dst);
+                }
+                case none => { return none; }
+            }
+        }
+        case none => { return none; }
+    }
+}
+
+pub fn lower_logic(
+    self: &var Self,
+    expr: ast::Expr,
+    op: String,
+    left: ast::Expr,
+    right: ast::Expr,
+) -> Int? {
+    match (self.lower_expr(left, some(mir::MirTy::MBool))) {
+        case some(lhs) => {
+            let slot = self.alloc_slot(mir::MirTy::MBool, "short_circuit");
+            let address = self.emit_stack_addr(slot, mir::MirTy::MBool);
+            self.emit(mir::MirInstr::IStore(mir::MirTy::MBool, address, lhs));
+            let join = self.new_block();
+            let rhs_block = self.new_block();
+            if (op == "&&") {
+                self.terminate(mir::MirTerm::TCondBr(lhs, rhs_block, join));
+            } else {
+                self.terminate(mir::MirTerm::TCondBr(lhs, join, rhs_block));
+            }
+            self.switch_to(rhs_block);
+            match (self.lower_expr(right, some(mir::MirTy::MBool))) {
+                case some(rhs) => {
+                    let address = self.emit_stack_addr(slot, mir::MirTy::MBool);
+                    self.emit(mir::MirInstr::IStore(mir::MirTy::MBool, address, rhs));
+                    self.terminate(mir::MirTerm::TGoto(join));
+                    self.switch_to(join);
+                    let address2 = self.emit_stack_addr(slot, mir::MirTy::MBool);
+                    let dst = self.temp();
+                    self.emit(mir::MirInstr::ILoad(dst, mir::MirTy::MBool, address2));
+                    return some(dst);
+                }
+                case none => { return none; }
+            }
+        }
+        case none => { return none; }
+    }
+}
+
+pub fn lower_cast(self: &var Self, expr: ast::Expr, inner: ast::Expr, ty: ast::TypeExpr) -> Int? {
+    var to = mir::MirTy::MUnit;
+    match (lower_type_expr(ty)) {
+        case some(value) => { to = value; }
+        case none => {
+            self.fail("unsupported cast target type", expr.span);
+            return none;
+        }
+    }
+    var from = mir::MirTy::MUnit;
+    match (self.expr_ty(inner, none)) {
+        case some(value) => { from = value; }
+        case none => {
+            self.fail("unknown cast source type", expr.span);
+            return none;
+        }
+    }
+    match (self.lower_expr(inner, some(from))) {
+        case some(value) => {
+            var kind = mir::CastKind::KBitcast;
+            if (mir::mir_ty_is_integer(from) && mir::mir_ty_is_integer(to)) {
+                kind = mir::CastKind::KTrunc;
+            }
+            let dst = self.temp();
+            self.emit(mir::MirInstr::ICast(dst, from, to, kind, value));
+            return some(dst);
+        }
+        case none => { return none; }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Places and statements
+// ---------------------------------------------------------------------------
+
+pub fn lower_place(self: &var Self, expr: ast::Expr) -> MirPlace? {
+    match (expr.kind) {
+        case EPath(path) => {
+            if (path.segments.len() != 1) {
+                self.fail("unsupported assignment target", expr.span);
+                return none;
+            }
+            match (self.lookup_var(path.segments[0].name)) {
+                case some(variable) => {
+                    let address = self.emit_stack_addr(variable.slot, variable.ty);
+                    return some(MirPlace { address: address, ty: variable.ty });
+                }
+                case none => {
+                    self.errors.push("E3001: `" + path.segments[0].name
+                        + "` is not defined in MIR lowering");
+                    return none;
+                }
+            }
+        }
+        default => {
+            self.fail("unsupported assignment target in M23A lowering", expr.span);
+            return none;
+        }
+    }
+}
+
+pub fn lower_block(self: &var Self, block: ast::Block, new_scope: Bool) -> Unit {
+    if (new_scope) {
+        self.push_scope();
+    }
+    var i = 0;
+    while (i < block.stmts.len()) {
+        if (self.is_terminated()) {
+            break;
+        }
+        self.lower_stmt(block.stmts[i]);
+        i = i + 1;
+    }
+    if (new_scope) {
+        self.pop_scope();
+    }
+    return;
+}
+
+pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
+    match (stmt.kind) {
+        case SLet(_, name, ty_expr, value) => {
+            self.lower_let(stmt, name, ty_expr, value);
+        }
+        case SExpr(item) => {
+            match (self.lower_expr(item, none)) {
+                case some(_) => {}
+                case none => {}
+            }
+        }
+        case SAssign(target, op, value) => {
+            self.lower_assign(stmt, target, op, value);
+        }
+        case SIf(item) => {
+            self.lower_if(stmt, item);
+        }
+        case SWhile(cond, body) => {
+            self.lower_while(stmt, cond, body);
+        }
+        case SReturn(value) => {
+            self.lower_return(stmt, value);
+        }
+        case SBreak => {
+            if (self.loops.len() == 0) {
+                self.fail("`break` outside a loop", stmt.span);
+                return;
+            }
+            let target = self.loops[self.loops.len() - 1].break_block;
+            self.terminate(mir::MirTerm::TGoto(target));
+        }
+        case SContinue => {
+            if (self.loops.len() == 0) {
+                self.fail("`continue` outside a loop", stmt.span);
+                return;
+            }
+            let target = self.loops[self.loops.len() - 1].continue_block;
+            self.terminate(mir::MirTerm::TGoto(target));
+        }
+        case SBlock(block) => {
+            self.lower_block(block, true);
+        }
+        default => {
+            self.fail("unsupported statement in M23A lowering", stmt.span);
+        }
+    }
+}
+
+pub fn lower_let(
+    self: &var Self,
+    stmt: ast::Stmt,
+    name: ast::Ident,
+    ty_expr: ast::TypeExpr?,
+    value: ast::Expr,
+) -> Unit {
+    var hint: mir::MirTy? = none;
+    match (ty_expr) {
+        case some(item) => {
+            match (lower_type_expr(item)) {
+                case some(value_ty) => { hint = some(value_ty); }
+                case none => {
+                    self.fail("unsupported `let` annotation", item.span);
+                    return;
+                }
+            }
+        }
+        case none => {}
+    }
+    let lowered = self.lower_expr(value, hint);
+    match (lowered) {
+        case none => { return; }
+        case some(value_reg) => {
+            var ty = hint;
+            match (ty) {
+                case none => { ty = self.expr_ty(value, none); }
+                case some(_) => {}
+            }
+            match (ty) {
+                case none => {
+                    self.fail("cannot determine the MIR type of `" + name.name + "`", stmt.span);
+                    return;
+                }
+                case some(actual) => {
+                    let slot = self.alloc_slot(actual, name.name);
+                    self.vars.push(MirVar { name: name.name, ty: actual, slot: slot });
+                    let address = self.emit_stack_addr(slot, actual);
+                    self.emit(mir::MirInstr::IStore(actual, address, value_reg));
+                }
+            }
+        }
+    }
+    return;
+}
+
+pub fn lower_assign(
+    self: &var Self,
+    stmt: ast::Stmt,
+    target: ast::Expr,
+    op: String,
+    value: ast::Expr,
+) -> Unit {
+    match (self.lower_place(target)) {
+        case none => { return; }
+        case some(place) => {
+            match (self.lower_expr(value, some(place.ty))) {
+                case none => { return; }
+                case some(rhs) => {
+                    var stored = rhs;
+                    if (op != "=") {
+                        let current = self.temp();
+                        self.emit(mir::MirInstr::ILoad(current, place.ty, place.address));
+                        var bin = mir::BinOp::BAdd;
+                        if (op == "-=") { bin = mir::BinOp::BSub; }
+                        else if (op == "*=") { bin = mir::BinOp::BMul; }
+                        else if (op == "/=") { bin = mir::BinOp::BDiv; }
+                        else if (op == "%=") { bin = mir::BinOp::BRem; }
+                        else if (op != "+=") {
+                            self.fail("unsupported assignment operator `" + op + "`", stmt.span);
+                            return;
+                        }
+                        let checked = mir::mir_ty_is_integer(place.ty)
+                            && mir::bin_op_is_checked(bin);
+                        let dst = self.temp();
+                        self.emit(mir::MirInstr::IBinary(dst, place.ty, bin, current, rhs, checked));
+                        stored = dst;
+                    }
+                    self.emit(mir::MirInstr::IStore(place.ty, place.address, stored));
+                }
+            }
+        }
+    }
+    return;
+}
+
+pub fn lower_if(self: &var Self, stmt: ast::Stmt, item: ast::IfStmt) -> Unit {
+    let join = self.new_block();
+    self.lower_if_into(stmt, item, join);
+    self.switch_to(join);
+    return;
+}
+
+pub fn lower_if_into(
+    self: &var Self,
+    stmt: ast::Stmt,
+    item: ast::IfStmt,
+    join: Int,
+) -> Unit {
+    var cond = 0;
+    match (self.lower_expr(item.cond, some(mir::MirTy::MBool))) {
+        case some(value) => { cond = value; }
+        case none => { return; }
+    }
+    let then_block = self.new_block();
+    let else_block = self.new_block();
+    self.terminate(mir::MirTerm::TCondBr(cond, then_block, else_block));
+    self.switch_to(then_block);
+    self.lower_block(item.then_block, true);
+    if (!self.is_terminated()) {
+        self.terminate(mir::MirTerm::TGoto(join));
+    }
+    self.switch_to(else_block);
+    match (item.else_branch) {
+        case none => {
+            if (!self.is_terminated()) {
+                self.terminate(mir::MirTerm::TGoto(join));
+            }
+        }
+        case some(branch) => {
+            match (branch) {
+                case EElseIf(nested) => {
+                    self.lower_if_into(stmt, nested, join);
+                }
+                case EElse(block) => {
+                    self.lower_block(block, true);
+                    if (!self.is_terminated()) {
+                        self.terminate(mir::MirTerm::TGoto(join));
+                    }
+                }
+            }
+        }
+    }
+    return;
+}
+
+pub fn lower_while(self: &var Self, stmt: ast::Stmt, cond: ast::Expr, body: ast::Block) -> Unit {
+    let cond_block = self.new_block();
+    let body_block = self.new_block();
+    let exit_block = self.new_block();
+    self.terminate(mir::MirTerm::TGoto(cond_block));
+    self.switch_to(cond_block);
+    var value = 0;
+    match (self.lower_expr(cond, some(mir::MirTy::MBool))) {
+        case some(item) => { value = item; }
+        case none => { return; }
+    }
+    self.terminate(mir::MirTerm::TCondBr(value, body_block, exit_block));
+    self.switch_to(body_block);
+    self.loops.push(MirLoop { break_block: exit_block, continue_block: cond_block });
+    self.lower_block(body, true);
+    self.loops.pop();
+    if (!self.is_terminated()) {
+        self.terminate(mir::MirTerm::TGoto(cond_block));
+    }
+    self.switch_to(exit_block);
+    return;
+}
+
+pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit {
+    match (value) {
+        case some(item) => {
+            let ret = self.ret;
+            match (self.lower_expr(item, some(ret))) {
+                case some(reg) => {
+                    self.terminate(mir::MirTerm::TReturn(some(reg)));
+                }
+                case none => {}
+            }
+        }
+        case none => {
+            self.terminate(mir::MirTerm::TReturn(none));
+        }
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Functions and programs
+// ---------------------------------------------------------------------------
+
+pub fn lower_function(
+    self: &var Self,
+    function: ast::FnDecl,
+    program: &var mir::MirProgram,
+) -> Unit {
+    var ret = mir::MirTy::MUnit;
+    match (lower_type_expr(function.ret)) {
+        case some(value) => { ret = value; }
+        case none => {
+            self.errors.push("E4008: unsupported return type in `" + function.name.name + "`");
+            return;
+        }
+    }
+    self.ret = ret;
+    var params: [mir::MirParam] = [];
+    var i = 0;
+    while (i < function.params.len()) {
+        match (function.params[i].ty) {
+            case some(ty) => {
+                match (lower_type_expr(ty)) {
+                    case some(value) => {
+                        let reg = self.temp();
+                        params.push(mir::MirParam {
+                            reg: reg,
+                            ty: value,
+                            name: function.params[i].name.name,
+                        });
+                    }
+                    case none => {
+                        self.errors.push("E4008: unsupported parameter type in `"
+                            + function.name.name + "`");
+                        return;
+                    }
+                }
+            }
+            case none => {
+                self.errors.push("E4008: parameter `" + function.params[i].name.name
+                    + "` has no type in MIR lowering");
+                return;
+            }
+        }
+        i = i + 1;
+    }
+    // Copy parameters into stack slots after all registers are assigned, so
+    // parameter numbering stays contiguous (v0..vN), matching the reference.
+    var p = 0;
+    while (p < params.len()) {
+        let slot = self.alloc_slot(params[p].ty, params[p].name);
+        let address = self.emit_stack_addr(slot, params[p].ty);
+        self.emit(mir::MirInstr::IStore(params[p].ty, address, params[p].reg));
+        self.vars.push(MirVar { name: params[p].name, ty: params[p].ty, slot: slot });
+        p = p + 1;
+    }
+    self.lower_block(function.body, true);
+    if (!self.is_terminated() && mir::mir_ty_is_unit(ret)) {
+        self.terminate(mir::MirTerm::TReturn(none));
+    }
+    var function_out = mir::MirFunction {
+        symbol: "tess_fn_" + function.name.name,
+        params: params,
+        ret: ret,
+        blocks: self.blocks,
+        locals: self.locals,
+        span: function.span,
+        export: function.is_pub,
+    };
+    program.functions.push(function_out);
+    return;
+}
+
+}
+
+pub fn collect_sigs(program: ast::Program) -> [MirFnSig] {
+    var sigs: [MirFnSig] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DFn(function) => {
+                var params: [mir::MirTy] = [];
+                var p = 0;
+                var usable = true;
+                while (p < function.params.len()) {
+                    match (function.params[p].ty) {
+                        case some(ty) => {
+                            match (lower_type_expr(ty)) {
+                                case some(value) => { params.push(value); }
+                                case none => { usable = false; }
+                            }
+                        }
+                        case none => { usable = false; }
+                    }
+                    p = p + 1;
+                }
+                match (lower_type_expr(function.ret)) {
+                    case some(ret) => {
+                        if (usable) {
+                            sigs.push(MirFnSig {
+                                name: function.name.name,
+                                params: params,
+                                ret: ret,
+                            });
+                        }
+                    }
+                    case none => {}
+                }
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return sigs;
+}
+
+pub fn lower_program(program: ast::Program, target: String) -> MirLowerOutput {
+    let sigs = collect_sigs(program);
+    var module = mir::mir_program_new(target);
+    var errors: [String] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DFn(function) => {
+                var lower = lower_new(sigs, mir::MirTy::MUnit);
+                lower.lower_function(function, &var module);
+                var e = 0;
+                while (e < lower.errors.len()) {
+                    errors.push(lower.errors[e]);
+                    e = e + 1;
+                }
+            }
+            case DImpl(_, _, _) => {
+                errors.push("E4008: impl methods are not supported by M23A lowering yet");
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    if (errors.len() == 0) {
+        let verified = mir::mir_verify(module);
+        var v = 0;
+        while (v < verified.len()) {
+            errors.push("MIR verify: " + verified[v]);
+            v = v + 1;
+        }
+    }
+    return MirLowerOutput {
+        program: module,
+        errors: errors,
+        succeeded: errors.len() == 0,
+    };
+}
