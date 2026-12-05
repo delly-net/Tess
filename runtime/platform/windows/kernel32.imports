@@ -1,5 +1,6 @@
 CloseHandle
 CreateFileW
+CreatePipe
 CreateProcessW
 DeleteFileW
 ExitProcess
@@ -13,6 +14,7 @@ GetEnvironmentVariableW
 GetExitCodeProcess
 GetFileAttributesW
 GetFileSizeEx
+GetFileType
 GetLastError
 GetModuleHandleW
 GetProcAddress
@@ -23,9 +25,11 @@ HeapAlloc
 HeapFree
 LoadLibraryW
 MultiByteToWideChar
+PeekNamedPipe
 ReadFile
 RemoveDirectoryW
 SetFilePointerEx
+SetHandleInformation
 Sleep
 VirtualAlloc
 VirtualFree

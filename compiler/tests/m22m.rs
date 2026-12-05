@@ -132,6 +132,7 @@ fn build_runtime_produces_a_deterministic_coff_archive() {
         "mem.obj",
         "panic.obj",
         "path.obj",
+        "process.obj",
         "shim.obj",
         "start.obj",
         "string.obj",
@@ -141,12 +142,7 @@ fn build_runtime_produces_a_deterministic_coff_archive() {
             "missing {expected}: {names:?}"
         );
     }
-    for excluded in [
-        "process.obj",
-        "plugin.obj",
-        "ffi_guard.obj",
-        "plugin_os.obj",
-    ] {
+    for excluded in ["plugin.obj", "ffi_guard.obj", "plugin_os.obj"] {
         assert!(
             !names.contains(&excluded.to_string()),
             "{excluded} must not be part of the Windows runtime: {names:?}"

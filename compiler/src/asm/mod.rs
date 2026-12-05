@@ -1048,18 +1048,30 @@ fn encode_movq(out: &mut Encoded, operands: &[Operand]) -> Result<(), String> {
             modrm(out, 3, *source_number, *destination_number);
         }
         (Operand::Imm(value), Operand::Mem(mem)) => {
-            emit_rex(out, true, 0, 0, mem.base.unwrap_or(0));
+            emit_rex(out, true, 0, mem.index.unwrap_or(0), mem.base.unwrap_or(0));
             out.bytes.push(0xc7);
             emit_mem(out, mem, 0, &Labels::new(), 0, 0);
             out.bytes.extend_from_slice(&(*value as i32).to_le_bytes());
         }
         (Operand::Reg(Reg::Gpr(source_number, 8)), Operand::Mem(mem)) => {
-            emit_rex(out, true, *source_number, 0, mem.base.unwrap_or(0));
+            emit_rex(
+                out,
+                true,
+                *source_number,
+                mem.index.unwrap_or(0),
+                mem.base.unwrap_or(0),
+            );
             out.bytes.push(0x89);
             let (_, _, _) = emit_mem(out, mem, *source_number, &Labels::new(), 0, 0);
         }
         (Operand::Mem(mem), Operand::Reg(Reg::Gpr(destination_number, 8))) => {
-            emit_rex(out, true, *destination_number, 0, mem.base.unwrap_or(0));
+            emit_rex(
+                out,
+                true,
+                *destination_number,
+                mem.index.unwrap_or(0),
+                mem.base.unwrap_or(0),
+            );
             out.bytes.push(0x8b);
             let (_, _, _) = emit_mem(out, mem, *destination_number, &Labels::new(), 0, 0);
         }
@@ -1084,12 +1096,24 @@ fn encode_movl(out: &mut Encoded, operands: &[Operand]) -> Result<(), String> {
             modrm(out, 3, *source, *destination);
         }
         (Operand::Reg(Reg::Gpr(source, 4)), Operand::Mem(mem)) => {
-            emit_rex(out, false, *source, 0, mem.base.unwrap_or(0));
+            emit_rex(
+                out,
+                false,
+                *source,
+                mem.index.unwrap_or(0),
+                mem.base.unwrap_or(0),
+            );
             out.bytes.push(0x89);
             emit_mem(out, mem, *source, &Labels::new(), 0, 0);
         }
         (Operand::Mem(mem), Operand::Reg(Reg::Gpr(destination, 4))) => {
-            emit_rex(out, false, *destination, 0, mem.base.unwrap_or(0));
+            emit_rex(
+                out,
+                false,
+                *destination,
+                mem.index.unwrap_or(0),
+                mem.base.unwrap_or(0),
+            );
             out.bytes.push(0x8b);
             emit_mem(out, mem, *destination, &Labels::new(), 0, 0);
         }
@@ -1106,12 +1130,24 @@ fn encode_mov_width(out: &mut Encoded, operands: &[Operand], width: u8) -> Resul
     }
     match (&operands[0], &operands[1]) {
         (Operand::Reg(Reg::Gpr(source, actual)), Operand::Mem(mem)) if *actual == width => {
-            emit_rex(out, false, *source, 0, mem.base.unwrap_or(0));
+            emit_rex(
+                out,
+                false,
+                *source,
+                mem.index.unwrap_or(0),
+                mem.base.unwrap_or(0),
+            );
             out.bytes.push(0x88);
             emit_mem(out, mem, *source, &Labels::new(), 0, 0);
         }
         (Operand::Mem(mem), Operand::Reg(Reg::Gpr(destination, actual))) if *actual == width => {
-            emit_rex(out, false, *destination, 0, mem.base.unwrap_or(0));
+            emit_rex(
+                out,
+                false,
+                *destination,
+                mem.index.unwrap_or(0),
+                mem.base.unwrap_or(0),
+            );
             out.bytes.push(0x8a);
             emit_mem(out, mem, *destination, &Labels::new(), 0, 0);
         }
@@ -1176,7 +1212,13 @@ fn encode_mov_extend(
         Operand::Mem(mem) => {
             // The mnemonic fixes the loaded width; the memory operand carries
             // no width of its own.
-            emit_rex(out, wide, destination_number, 0, mem.base.unwrap_or(0));
+            emit_rex(
+                out,
+                wide,
+                destination_number,
+                mem.index.unwrap_or(0),
+                mem.base.unwrap_or(0),
+            );
             if instruction > 0xff {
                 out.bytes.push((instruction >> 8) as u8);
             }
@@ -1209,7 +1251,13 @@ fn encode_leaq(
         return Err("`leaq` source must be memory".to_string());
     };
     let destination = gpr64(&operands[1]).ok_or("`leaq` destination must be a 64-bit register")?;
-    emit_rex(out, true, destination, 0, mem.base.unwrap_or(0));
+    emit_rex(
+        out,
+        true,
+        destination,
+        mem.index.unwrap_or(0),
+        mem.base.unwrap_or(0),
+    );
     out.bytes.push(0x8d);
     // `lea` with a RIP-relative operand is always 7 bytes (REX.W + opcode +
     // ModRM + disp32).
@@ -1296,12 +1344,24 @@ fn encode_alu(
             if *source_width != width {
                 return Err(format!("`{mnemonic}` source width mismatch"));
             }
-            emit_rex(out, wide, *source, 0, mem.base.unwrap_or(0));
+            emit_rex(
+                out,
+                wide,
+                *source,
+                mem.index.unwrap_or(0),
+                mem.base.unwrap_or(0),
+            );
             out.bytes.push(opcode);
             emit_mem(out, mem, *source, &Labels::new(), 0, 0);
         }
         (Operand::Mem(mem), Operand::Reg(Reg::Gpr(destination, _))) => {
-            emit_rex(out, wide, *destination, 0, mem.base.unwrap_or(0));
+            emit_rex(
+                out,
+                wide,
+                *destination,
+                mem.index.unwrap_or(0),
+                mem.base.unwrap_or(0),
+            );
             out.bytes
                 .push(if opcode == 0x85 { 0x85 } else { opcode + 2 });
             emit_mem(out, mem, *destination, &Labels::new(), 0, 0);

@@ -73,6 +73,21 @@ tess_ffi_empty_string:
 tess_error_default_text:
 	.byte 117, 110, 107, 110, 111, 119, 110, 32, 101, 114, 114, 111, 114, 0
 
+# Process spawn helpers (M22P): `/bin/sh` path, wrapper argv pieces and the
+# static argv buffers used by `tess_rt_spawn_shell` / `tess_rt_spawn_program`.
+tess_proc_sh_text:
+	.byte 115, 104, 0
+tess_proc_dashc_text:
+	.byte 45, 99, 0
+tess_proc_script_text:
+	.byte 101, 120, 101, 99, 32, 34, 36, 48, 34, 32, 34, 36, 64, 34, 0
+tess_proc_sh_path:
+	.byte 47, 98, 105, 110, 47, 115, 104, 0
+tess_proc_shell_argv:
+	.zero 32
+tess_proc_program_argv:
+	.zero 4096
+
 	.text
 	.globl tess_rt_state
 	.type tess_rt_state, @function
@@ -334,12 +349,182 @@ tess_rt_getdents64:
 	ret
 
 # tess_rt_pipe(fds) -> 0, or a negative errno on failure.
-# Writes the read/write descriptors as two consecutive int32 values.
+# `pipe(2)` writes two int32 descriptors; widen them to the two 64-bit slots
+# expected by runtime/core/process.tess.
 	.globl tess_rt_pipe
 	.type tess_rt_pipe, @function
 tess_rt_pipe:
 	movl $22, %eax
 	syscall
+	testq %rax, %rax
+	jne .Ltess_pipe_done
+	movl (%rdi), %ecx
+	movslq %ecx, %rcx
+	movq %rcx, (%rdi)
+	movl 4(%rdi), %ecx
+	movslq %ecx, %rcx
+	movq %rcx, 8(%rdi)
+	xorl %eax, %eax
+.Ltess_pipe_done:
+	ret
+
+# tess_rt_shell_quote_char() -> 39 (`'` on POSIX).
+	.globl tess_rt_shell_quote_char
+	.type tess_rt_shell_quote_char, @function
+tess_rt_shell_quote_char:
+	movl $39, %eax
+	ret
+
+# tess_rt_set_noinherit(handle) -> 0. POSIX descriptors do not cross execve.
+	.globl tess_rt_set_noinherit
+	.type tess_rt_set_noinherit, @function
+tess_rt_set_noinherit:
+	xorl %eax, %eax
+	ret
+
+# tess_rt_spawn_shell(command, stdin, stdout, stderr) -> pid or negative errno.
+# Runs `/bin/sh -c <command>`; the command string is already quoted by
+# runtime/core/process.tess with the POSIX quote style.
+	.globl tess_rt_spawn_shell
+	.type tess_rt_spawn_shell, @function
+tess_rt_spawn_shell:
+	movq %rcx, %r9
+	movq %rdx, %r8
+	movq %rsi, %rdx
+	leaq tess_proc_shell_argv(%rip), %rax
+	leaq tess_proc_sh_text(%rip), %rcx
+	movq %rcx, (%rax)
+	leaq tess_proc_dashc_text(%rip), %rcx
+	movq %rcx, 8(%rax)
+	movq %rdi, 16(%rax)
+	movq $0, 24(%rax)
+	movq %rax, %rcx
+	jmp tess_rt_spawn_common
+
+# tess_rt_spawn_program(argv, stdin, stdout, stderr) -> pid or negative errno.
+# Wraps the NUL-terminated argv vector in
+# `sh -c 'exec "$0" "$@"' <program> <args...>` so PATH lookup and argv layout
+# match `execvp`.
+	.globl tess_rt_spawn_program
+	.type tess_rt_spawn_program, @function
+tess_rt_spawn_program:
+	pushq %rbx
+	pushq %r12
+	pushq %r13
+	pushq %r14
+	pushq %r15
+	movq %rcx, %rbx
+	movq %rdx, %r12
+	movq %r8, %r13
+	movq %r9, %r14
+	xorl %r15d, %r15d
+.Ltess_spawn_count:
+	movq (%rbx,%r15,8), %rax
+	testq %rax, %rax
+	je .Ltess_spawn_counted
+	addq $1, %r15
+	cmpq $508, %r15
+	jg .Ltess_spawn_toobig
+	jmp .Ltess_spawn_count
+.Ltess_spawn_counted:
+	leaq tess_proc_program_argv(%rip), %r8
+	leaq tess_proc_sh_text(%rip), %rax
+	movq %rax, (%r8)
+	leaq tess_proc_dashc_text(%rip), %rax
+	movq %rax, 8(%r8)
+	leaq tess_proc_script_text(%rip), %rax
+	movq %rax, 16(%r8)
+	xorl %eax, %eax
+.Ltess_spawn_copy:
+	cmpq %r15, %rax
+	jge .Ltess_spawn_copied
+	movq (%rbx,%rax,8), %rcx
+	movq %rcx, 24(%r8,%rax,8)
+	addq $1, %rax
+	jmp .Ltess_spawn_copy
+.Ltess_spawn_copied:
+	movq $0, 24(%r8,%r15,8)
+	movq %r8, %rcx
+	movq %r12, %rdx
+	movq %r13, %r8
+	movq %r14, %r9
+	popq %r15
+	popq %r14
+	popq %r13
+	popq %r12
+	popq %rbx
+	jmp tess_rt_spawn_common
+.Ltess_spawn_toobig:
+	movq $-7, %rax
+	popq %r15
+	popq %r14
+	popq %r13
+	popq %r12
+	popq %rbx
+	ret
+
+# tess_rt_spawn_common(argv, stdin, stdout, stderr) -> pid or negative errno.
+# Forks; the child dups the three std descriptors (negative values inherit),
+# closes every descriptor above 2 and execs `/bin/sh`. The parent returns the
+# child pid; the child only returns here if execve fails, exiting 127.
+tess_rt_spawn_common:
+	pushq %rbx
+	pushq %r12
+	pushq %r13
+	pushq %r14
+	pushq %r15
+	movq %rcx, %rbx
+	movq %rdx, %r12
+	movq %r8, %r13
+	movq %r9, %r14
+	call tess_rt_envp
+	movq %rax, %r15
+	movl $57, %eax
+	syscall
+	testq %rax, %rax
+	jne .Ltess_spawn_parent
+	movq %r12, %rdi
+	testq %rdi, %rdi
+	js .Ltess_spawn_no_stdin
+	xorl %esi, %esi
+	movl $33, %eax
+	syscall
+.Ltess_spawn_no_stdin:
+	movq %r13, %rdi
+	testq %rdi, %rdi
+	js .Ltess_spawn_no_stdout
+	movl $1, %esi
+	movl $33, %eax
+	syscall
+.Ltess_spawn_no_stdout:
+	movq %r14, %rdi
+	testq %rdi, %rdi
+	js .Ltess_spawn_no_stderr
+	movl $2, %esi
+	movl $33, %eax
+	syscall
+.Ltess_spawn_no_stderr:
+	movl $3, %edi
+.Ltess_spawn_close:
+	movl $3, %eax
+	syscall
+	addl $1, %edi
+	cmpl $256, %edi
+	jl .Ltess_spawn_close
+	leaq tess_proc_sh_path(%rip), %rdi
+	movq %rbx, %rsi
+	movq %r15, %rdx
+	movl $59, %eax
+	syscall
+	movl $127, %edi
+	movl $60, %eax
+	syscall
+.Ltess_spawn_parent:
+	popq %r15
+	popq %r14
+	popq %r13
+	popq %r12
+	popq %rbx
 	ret
 
 # tess_rt_fork() -> child pid in the parent, 0 in the child, or negated errno.

@@ -92,6 +92,19 @@ tess_fs_dir_pattern:
 tess_fs_find_data:
 	.zero 600
 
+# Process spawn scratch (M22P): UTF-8 command line, UTF-16 command line, a
+# combined STARTUPINFOW + PROCESS_INFORMATION block, and the `cmd.exe /C call`
+# prefix used by `tess_rt_spawn_shell`. The runtime is single-threaded, so one
+# static area per kind is enough.
+tess_proc_cmdline:
+	.zero 8448
+tess_proc_wide:
+	.zero 16896
+tess_proc_startup:
+	.zero 128
+tess_proc_shell_prefix:
+	.byte 99, 109, 100, 46, 101, 120, 101, 32, 47, 67, 32, 99, 97, 108, 108, 32, 0
+
 	.text
 	.globl tess_rt_state
 tess_rt_state:
@@ -172,7 +185,7 @@ tess_rt_write:
 	call WriteFile
 	testl %eax, %eax
 	je .Ltess_write_errno
-	movq 64(%rsp), %rax
+	movl 64(%rsp), %eax
 	addq $72, %rsp
 	ret
 .Ltess_write_out:
@@ -190,7 +203,7 @@ tess_rt_write:
 	call WriteFile
 	testl %eax, %eax
 	je .Ltess_write_fail
-	movq 64(%rsp), %rax
+	movl 64(%rsp), %eax
 	addq $72, %rsp
 	ret
 .Ltess_write_fail:
@@ -222,7 +235,7 @@ tess_rt_read:
 	call ReadFile
 	testl %eax, %eax
 	je .Ltess_read_fail
-	movq 64(%rsp), %rax
+	movl 64(%rsp), %eax
 	addq $72, %rsp
 	ret
 .Ltess_read_handle:
@@ -233,7 +246,7 @@ tess_rt_read:
 	call ReadFile
 	testl %eax, %eax
 	je .Ltess_read_errno
-	movq 64(%rsp), %rax
+	movl 64(%rsp), %eax
 	addq $72, %rsp
 	ret
 .Ltess_read_fail:
@@ -757,5 +770,442 @@ tess_rt_getdents64:
 	addq $120, %rsp
 	ret
 .Ldents_fail:
+	addq $120, %rsp
+	ret
+
+# ---------------------------------------------------------------------------
+# Process primitives (M22P), consumed by runtime/core/process.tess.
+# ---------------------------------------------------------------------------
+
+# tess_rt_shell_quote_char() -> 34 (`"` on Windows).
+	.globl tess_rt_shell_quote_char
+tess_rt_shell_quote_char:
+	movl $34, %eax
+	ret
+
+# tess_rt_set_noinherit(handle) -> 0, or -1 on failure.
+# Clears HANDLE_FLAG_INHERIT so parent-side pipe ends are not inherited by
+# children created later.
+	.globl tess_rt_set_noinherit
+tess_rt_set_noinherit:
+	subq $40, %rsp
+	movl $1, %edx
+	xorl %r8d, %r8d
+	call SetHandleInformation
+	testl %eax, %eax
+	je .Lnoinherit_fail
+	xorl %eax, %eax
+	addq $40, %rsp
+	ret
+.Lnoinherit_fail:
+	movq $-1, %rax
+	addq $40, %rsp
+	ret
+
+# tess_rt_pipe(fds) -> 0, or a negative errno.
+# Creates an anonymous pipe with inheritable handles and stores the read and
+# write HANDLEs at fds+0 / fds+8.
+	.globl tess_rt_pipe
+tess_rt_pipe:
+	subq $120, %rsp
+	movq %rcx, 96(%rsp)
+	movl $24, %eax
+	movl %eax, 32(%rsp)
+	movq $0, 40(%rsp)
+	movl $1, %eax
+	movl %eax, 48(%rsp)
+	leaq 56(%rsp), %rcx
+	leaq 64(%rsp), %rdx
+	leaq 32(%rsp), %r8
+	xorl %r9d, %r9d
+	call CreatePipe
+	testl %eax, %eax
+	je .Lpipe_fail
+	movq 96(%rsp), %rdx
+	movq 56(%rsp), %rax
+	movq %rax, (%rdx)
+	movq 64(%rsp), %rax
+	movq %rax, 8(%rdx)
+	xorl %eax, %eax
+	addq $120, %rsp
+	ret
+.Lpipe_fail:
+	call tess_fs_error_code
+	addq $120, %rsp
+	ret
+
+# tess_proc_create(stdin, stdout, stderr) -> process HANDLE, or 0.
+# Builds STARTUPINFOW from the UTF-8 command line in `tess_proc_cmdline`,
+# calls CreateProcessW with inherited std handles and closes the thread
+# handle. Negative handle arguments mean "inherit the matching std handle".
+tess_proc_create:
+	subq $120, %rsp
+	movq %rcx, 88(%rsp)
+	movq %rdx, 96(%rsp)
+	movq %r8, 104(%rsp)
+	leaq tess_proc_wide(%rip), %rax
+	movq %rax, 32(%rsp)
+	movq $8400, 40(%rsp)
+	movq $65001, %rcx
+	xorl %edx, %edx
+	leaq tess_proc_cmdline(%rip), %r8
+	movq $-1, %r9
+	call MultiByteToWideChar
+	testl %eax, %eax
+	je .Lcreate_fail
+	movq 88(%rsp), %rcx
+	testq %rcx, %rcx
+	jns .Lcreate_in_ok
+	movq $-10, %rcx
+	call GetStdHandle
+	movq %rax, 88(%rsp)
+.Lcreate_in_ok:
+	movq 96(%rsp), %rcx
+	testq %rcx, %rcx
+	jns .Lcreate_out_ok
+	movq $-11, %rcx
+	call GetStdHandle
+	movq %rax, 96(%rsp)
+.Lcreate_out_ok:
+	movq 104(%rsp), %rcx
+	testq %rcx, %rcx
+	jns .Lcreate_err_ok
+	movq $-12, %rcx
+	call GetStdHandle
+	movq %rax, 104(%rsp)
+.Lcreate_err_ok:
+	leaq tess_proc_startup(%rip), %rdi
+	movl $128, %ecx
+	xorl %eax, %eax
+	rep stosb
+	leaq tess_proc_startup(%rip), %rax
+	movl $104, %ecx
+	movl %ecx, (%rax)
+	movl $256, %ecx
+	movl %ecx, 60(%rax)
+	movq 88(%rsp), %rcx
+	movq %rcx, 80(%rax)
+	movq 96(%rsp), %rcx
+	movq %rcx, 88(%rax)
+	movq 104(%rsp), %rcx
+	movq %rcx, 96(%rax)
+	movq %rax, 64(%rsp)
+	leaq 104(%rax), %rcx
+	movq %rcx, 72(%rsp)
+	xorl %ecx, %ecx
+	leaq tess_proc_wide(%rip), %rdx
+	xorl %r8d, %r8d
+	xorl %r9d, %r9d
+	movq $1, 32(%rsp)
+	movq $0, 40(%rsp)
+	movq $0, 48(%rsp)
+	movq $0, 56(%rsp)
+	call CreateProcessW
+	testl %eax, %eax
+	je .Lcreate_fail
+	leaq tess_proc_startup(%rip), %rax
+	movq 112(%rax), %rcx
+	call CloseHandle
+	leaq tess_proc_startup(%rip), %rax
+	movq 104(%rax), %rax
+	addq $120, %rsp
+	ret
+.Lcreate_fail:
+	xorl %eax, %eax
+	addq $120, %rsp
+	ret
+
+# tess_rt_spawn_shell(command, stdin, stdout, stderr) -> process HANDLE, or 0.
+# Runs `cmd.exe /C call <command>`; the command string was already quoted by
+# runtime/core/process.tess with the Windows quote style.
+	.globl tess_rt_spawn_shell
+tess_rt_spawn_shell:
+	subq $72, %rsp
+	movq %rdx, 32(%rsp)
+	movq %r8, 40(%rsp)
+	movq %r9, 48(%rsp)
+	movq %rcx, 56(%rsp)
+	leaq tess_proc_shell_prefix(%rip), %rsi
+	leaq tess_proc_cmdline(%rip), %rdi
+	xorl %ecx, %ecx
+	xorl %r8d, %r8d
+.Lsh_prefix:
+	movb (%rsi,%rcx), %al
+	cmpb $0, %al
+	je .Lsh_cmd_start
+	movb %al, (%rdi,%r8)
+	addq $1, %rcx
+	addq $1, %r8
+	jmp .Lsh_prefix
+.Lsh_cmd_start:
+	movq 56(%rsp), %rsi
+	xorl %ecx, %ecx
+.Lsh_cmd:
+	movb (%rsi,%rcx), %al
+	cmpb $0, %al
+	je .Lsh_done
+	cmpl $8447, %r8d
+	jge .Lsh_fail
+	movb %al, (%rdi,%r8)
+	addq $1, %rcx
+	addq $1, %r8
+	jmp .Lsh_cmd
+.Lsh_done:
+	movl $0, %eax
+	movb %al, (%rdi,%r8)
+	movq 32(%rsp), %rcx
+	movq 40(%rsp), %rdx
+	movq 48(%rsp), %r8
+	call tess_proc_create
+	addq $72, %rsp
+	ret
+.Lsh_fail:
+	xorl %eax, %eax
+	addq $72, %rsp
+	ret
+
+# tess_rt_spawn_program(argv, stdin, stdout, stderr) -> process HANDLE, or 0.
+# Joins the NUL-terminated UTF-8 argv vector into a quoted Windows command
+# line (double quotes, `\"` escaping), then calls CreateProcessW directly so
+# PATH lookup and argv layout match the POSIX exec path.
+	.globl tess_rt_spawn_program
+tess_rt_spawn_program:
+	subq $72, %rsp
+	movq %rdx, 32(%rsp)
+	movq %r8, 40(%rsp)
+	movq %r9, 48(%rsp)
+	movq %rcx, 56(%rsp)
+	leaq tess_proc_cmdline(%rip), %rdi
+	xorl %r8d, %r8d
+	xorl %r9d, %r9d
+	leaq tess_proc_cmdline(%rip), %rdi
+.Lpr_token:
+	movq 56(%rsp), %rsi
+	movq (%rsi,%r9,8), %r10
+	testq %r10, %r10
+	je .Lpr_done
+	testl %r8d, %r8d
+	je .Lpr_quote
+	cmpl $8446, %r8d
+	jge .Lpr_fail
+	movl $32, %eax
+	movb %al, (%rdi,%r8)
+	addq $1, %r8
+.Lpr_quote:
+	cmpl $8446, %r8d
+	jge .Lpr_fail
+	movl $34, %eax
+	movb %al, (%rdi,%r8)
+	addq $1, %r8
+	xorl %ecx, %ecx
+.Lpr_char:
+	movb (%r10,%rcx), %al
+	cmpb $0, %al
+	je .Lpr_close
+	cmpb $34, %al
+	jne .Lpr_plain
+	cmpl $8445, %r8d
+	jge .Lpr_fail
+	movl $92, %edx
+	movb %dl, (%rdi,%r8)
+	addq $1, %r8
+.Lpr_plain:
+	cmpl $8446, %r8d
+	jge .Lpr_fail
+	movb %al, (%rdi,%r8)
+	addq $1, %r8
+	addq $1, %rcx
+	jmp .Lpr_char
+.Lpr_close:
+	cmpl $8446, %r8d
+	jge .Lpr_fail
+	movl $34, %eax
+	movb %al, (%rdi,%r8)
+	addq $1, %r8
+	addq $1, %r9
+	jmp .Lpr_token
+.Lpr_done:
+	movl $0, %eax
+	movb %al, (%rdi,%r8)
+	movq 32(%rsp), %rcx
+	movq 40(%rsp), %rdx
+	movq 48(%rsp), %r8
+	call tess_proc_create
+	addq $72, %rsp
+	ret
+.Lpr_fail:
+	xorl %eax, %eax
+	addq $72, %rsp
+	ret
+
+# tess_rt_wait4(handle, status, options, rusage) -> handle, 0 while running,
+# or -1. `options & 1` is WNOHANG. The status is encoded as `code << 8` so the
+# shared POSIX wait-status decoder in process.tess keeps working. The process
+# HANDLE is closed once exit has been observed.
+	.globl tess_rt_wait4
+tess_rt_wait4:
+	subq $88, %rsp
+	movq %rcx, 56(%rsp)
+	movq %rdx, 64(%rsp)
+	movq $-1, %rdx
+	movq %r8, %rax
+	andq $1, %rax
+	je .Lwait_call
+	xorl %edx, %edx
+.Lwait_call:
+	movq 56(%rsp), %rcx
+	call WaitForSingleObject
+	cmpl $0, %eax
+	je .Lwait_exited
+	cmpl $258, %eax
+	je .Lwait_running
+	movq $-1, %rax
+	addq $88, %rsp
+	ret
+.Lwait_running:
+	xorl %eax, %eax
+	addq $88, %rsp
+	ret
+.Lwait_exited:
+	movq 56(%rsp), %rcx
+	leaq 72(%rsp), %rdx
+	call GetExitCodeProcess
+	movq 72(%rsp), %rax
+	movq $255, %rcx
+	andq %rcx, %rax
+	movq $256, %rcx
+	imulq %rcx, %rax
+	movq 64(%rsp), %rdx
+	movq %rax, (%rdx)
+	movq 56(%rsp), %rcx
+	call CloseHandle
+	movq 56(%rsp), %rax
+	addq $88, %rsp
+	ret
+
+# tess_poll_stdin_ready() -> 1 when stdin reports readable/EOF, else 0.
+tess_poll_stdin_ready:
+	subq $72, %rsp
+	movq $-10, %rcx
+	call GetStdHandle
+	movq %rax, 48(%rsp)
+	movq %rax, %rcx
+	call GetFileType
+	cmpl $3, %eax
+	je .Lstdin_pipe
+	cmpl $2, %eax
+	je .Lstdin_wait
+	cmpl $1, %eax
+	je .Lstdin_wait
+	xorl %eax, %eax
+	addq $72, %rsp
+	ret
+.Lstdin_wait:
+	movq 48(%rsp), %rcx
+	xorl %edx, %edx
+	call WaitForSingleObject
+	cmpl $0, %eax
+	je .Lstdin_ready
+	xorl %eax, %eax
+	addq $72, %rsp
+	ret
+.Lstdin_pipe:
+	movq 48(%rsp), %rcx
+	xorl %edx, %edx
+	xorl %r8d, %r8d
+	xorl %r9d, %r9d
+	leaq 56(%rsp), %rax
+	movq %rax, 32(%rsp)
+	movq $0, 40(%rsp)
+	call PeekNamedPipe
+	testl %eax, %eax
+	je .Lstdin_ready
+	movl 56(%rsp), %ecx
+	testl %ecx, %ecx
+	je .Lstdin_not_ready
+.Lstdin_ready:
+	movl $1, %eax
+	addq $72, %rsp
+	ret
+.Lstdin_not_ready:
+	xorl %eax, %eax
+	addq $72, %rsp
+	ret
+
+# tess_rt_poll(fds, nfds, timeout_ms) -> number of ready entries.
+# fds holds packed `{fd | POLLIN << 32}` entries; readiness is reported by
+# setting bit 48 in the entry. fd 0 means stdin, fd -1 means "ignore".
+	.globl tess_rt_poll
+tess_rt_poll:
+	subq $120, %rsp
+	movq %rcx, 48(%rsp)
+	movq %rdx, 56(%rsp)
+	movq %r8, 64(%rsp)
+.Lpoll_again:
+	movq $0, 72(%rsp)
+	movq $0, 80(%rsp)
+.Lpoll_loop:
+	movq 80(%rsp), %rax
+	cmpq 56(%rsp), %rax
+	jge .Lpoll_scan_done
+	movq 48(%rsp), %rcx
+	movq (%rcx,%rax,8), %rdx
+	movq %rdx, 96(%rsp)
+	movl %edx, %ecx
+	cmpl $-1, %ecx
+	je .Lpoll_next
+	testl %ecx, %ecx
+	jne .Lpoll_pipe
+	call tess_poll_stdin_ready
+	jmp .Lpoll_check
+.Lpoll_pipe:
+	xorl %edx, %edx
+	xorl %r8d, %r8d
+	xorl %r9d, %r9d
+	leaq 104(%rsp), %rax
+	movq %rax, 32(%rsp)
+	movq $0, 40(%rsp)
+	call PeekNamedPipe
+	testl %eax, %eax
+	je .Lpoll_mark
+	movl 104(%rsp), %ecx
+	testl %ecx, %ecx
+	je .Lpoll_next
+	jmp .Lpoll_mark
+.Lpoll_check:
+	testl %eax, %eax
+	je .Lpoll_next
+.Lpoll_mark:
+	movq 96(%rsp), %rax
+	movabsq $281474976710656, %rcx
+	orq %rcx, %rax
+	movq 48(%rsp), %rcx
+	movq 80(%rsp), %rdx
+	movq %rax, (%rcx,%rdx,8)
+	movq 72(%rsp), %rax
+	addq $1, %rax
+	movq %rax, 72(%rsp)
+.Lpoll_next:
+	movq 80(%rsp), %rax
+	addq $1, %rax
+	movq %rax, 80(%rsp)
+	jmp .Lpoll_loop
+.Lpoll_scan_done:
+	movq 72(%rsp), %rax
+	testq %rax, %rax
+	jne .Lpoll_return
+	movq 64(%rsp), %rax
+	testq %rax, %rax
+	je .Lpoll_return
+	cmpq $-1, %rax
+	je .Lpoll_sleep
+	subq $1, %rax
+	movq %rax, 64(%rsp)
+.Lpoll_sleep:
+	movl $1, %ecx
+	call Sleep
+	jmp .Lpoll_again
+.Lpoll_return:
+	movq 72(%rsp), %rax
 	addq $120, %rsp
 	ret

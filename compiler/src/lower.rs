@@ -2022,6 +2022,15 @@ impl<'a> Lowerer<'a> {
                     return Ok(lowered);
                 }
             }
+            // Built-in `std::process` functions (M22P). Same canonical
+            // two-segment shape after module rewriting as `std::fs`.
+            if path.segments.len() == 2 && path.segments[0].name == "process" {
+                if let Some(lowered) =
+                    self.lower_std_process(expr, path.segments[1].name.as_str(), args)?
+                {
+                    return Ok(lowered);
+                }
+            }
         }
         let ret = self
             .expr_ty(expr, None)
@@ -2692,6 +2701,149 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    // -- builtin `std::process` calls (M22P) ---------------------------------
+
+    /// Lower a `std::process` builtin. `run` builds a `Result<Output, Error>`
+    /// with the shared explicit-control-flow helper; the streaming helpers map
+    /// one-to-one onto the runtime primitives.
+    fn lower_std_process(
+        &mut self,
+        expr: &Expr,
+        function: &str,
+        args: &[Expr],
+    ) -> Result<Option<VReg>, Diagnostic> {
+        if !matches!(
+            function,
+            "run"
+                | "spawn"
+                | "poll"
+                | "read"
+                | "write"
+                | "wait"
+                | "close_stdin"
+                | "stdin_read"
+                | "stdout_write"
+        ) {
+            return Ok(None);
+        }
+        let list_ty = MirTy::ptr(MirTy::Array(Box::new(MirTy::String)));
+        match function {
+            "run" => {
+                self.expect_std_args(function, args, 2, expr.span)?;
+                let program = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let list = self.lower_expr(&args[1], Some(&list_ty))?;
+                let (data, len) = self.string_parts(program);
+                let result = self.call_value("tess_process_run", vec![data, len, list], MirTy::I64);
+                let zero = self.int_const(0);
+                let is_null = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: is_null,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Eq,
+                    lhs: result,
+                    rhs: zero,
+                });
+                let result_ty = self.expr_ty(expr, None).ok_or_else(|| {
+                    Diagnostic::error("E4008", "unknown call result type", expr.span)
+                })?;
+                let span = expr.span;
+                let ok_ty = result_ty.clone();
+                let value = self.build_result(&result_ty, is_null, span, move |this| {
+                    let output_ty = MirTy::ptr(MirTy::Struct("Output".to_string()));
+                    let dst = this.temp();
+                    this.emit(MirInstr::Cast {
+                        dst,
+                        from: MirTy::I64,
+                        to: output_ty,
+                        kind: CastKind::Bitcast,
+                        value: result,
+                    });
+                    Ok(this.make_enum(&ok_ty, 0, vec![dst]))
+                })?;
+                Ok(Some(value))
+            }
+            "spawn" => {
+                self.expect_std_args(function, args, 2, expr.span)?;
+                let program = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let list = self.lower_expr(&args[1], Some(&list_ty))?;
+                let (data, len) = self.string_parts(program);
+                Ok(Some(self.call_value(
+                    "tess_proc_spawn",
+                    vec![data, len, list],
+                    MirTy::I64,
+                )))
+            }
+            "poll" => {
+                self.expect_std_args(function, args, 2, expr.span)?;
+                let handle = self.lower_expr(&args[0], Some(&MirTy::I64))?;
+                let timeout = self.lower_expr(&args[1], Some(&MirTy::I64))?;
+                Ok(Some(self.call_value(
+                    "tess_stdio_poll",
+                    vec![handle, timeout],
+                    MirTy::I64,
+                )))
+            }
+            "read" => {
+                self.expect_std_args(function, args, 2, expr.span)?;
+                let handle = self.lower_expr(&args[0], Some(&MirTy::I64))?;
+                let max = self.lower_expr(&args[1], Some(&MirTy::I64))?;
+                let out_slot = self.alloc_slot(MirTy::I64, "std_process_out_len".to_string());
+                let out_ptr = self.emit_stack_addr(out_slot, MirTy::I64, expr.span);
+                Ok(Some(self.call_value(
+                    "tess_proc_read_chunk",
+                    vec![handle, max, out_ptr],
+                    MirTy::String,
+                )))
+            }
+            "write" => {
+                self.expect_std_args(function, args, 2, expr.span)?;
+                let handle = self.lower_expr(&args[0], Some(&MirTy::I64))?;
+                let text = self.lower_expr(&args[1], Some(&MirTy::String))?;
+                Ok(Some(self.call_value(
+                    "tess_proc_write_str",
+                    vec![handle, text],
+                    MirTy::I64,
+                )))
+            }
+            "wait" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let handle = self.lower_expr(&args[0], Some(&MirTy::I64))?;
+                Ok(Some(self.call_value(
+                    "tess_proc_wait",
+                    vec![handle],
+                    MirTy::I64,
+                )))
+            }
+            "close_stdin" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let handle = self.lower_expr(&args[0], Some(&MirTy::I64))?;
+                self.call_void("tess_proc_close_stdin", vec![handle]);
+                Ok(Some(self.unit_const()))
+            }
+            "stdin_read" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let max = self.lower_expr(&args[0], Some(&MirTy::I64))?;
+                let out_slot = self.alloc_slot(MirTy::I64, "std_process_out_len".to_string());
+                let out_ptr = self.emit_stack_addr(out_slot, MirTy::I64, expr.span);
+                Ok(Some(self.call_value(
+                    "tess_stdin_read_chunk",
+                    vec![max, out_ptr],
+                    MirTy::String,
+                )))
+            }
+            "stdout_write" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let text = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                Ok(Some(self.call_value(
+                    "tess_stdout_write_str",
+                    vec![text],
+                    MirTy::I64,
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn expect_std_args(
         &self,
         function: &str,
@@ -3303,28 +3455,27 @@ impl<'a> Lowerer<'a> {
                 expr.span,
             ));
         };
-        // The prelude `Error` type is opaque (`{i64 code, TessStr *message}`),
-        // matching the runtime FFI layout (M22H).
-        let (offset, opaque_ty) = if type_name == "Error" {
-            match field_name {
-                "code" => (0, Some(MirTy::I64)),
-                "message" => (8, Some(MirTy::String)),
-                _ => (0, None),
-            }
-        } else {
-            (0, None)
+        // Prelude/runtime records are opaque to the source-level struct table:
+        // `Error` is `{i64 code, TessStr *message}` (M22H) and `Output` is
+        // `{i64 code, TessStr *stdout, TessStr *stderr}` (M22P), matching
+        // `TessProcessResult` in runtime.c.
+        let (offset, opaque_ty) = match (type_name.as_str(), field_name) {
+            ("Error", "code") => (0, Some(MirTy::I64)),
+            ("Error", "message") => (8, Some(MirTy::String)),
+            ("Output", "code") => (0, Some(MirTy::I64)),
+            ("Output", "stdout") => (8, Some(MirTy::String)),
+            ("Output", "stderr") => (16, Some(MirTy::String)),
+            _ => (0, None),
         };
-        if type_name == "Error" {
-            if let Some(field_ty) = opaque_ty {
-                let dst = self.temp();
-                self.emit(MirInstr::FieldGet {
-                    dst,
-                    ty: field_ty,
-                    base,
-                    offset,
-                });
-                return Ok(dst);
-            }
+        if let Some(field_ty) = opaque_ty {
+            let dst = self.temp();
+            self.emit(MirInstr::FieldGet {
+                dst,
+                ty: field_ty,
+                base,
+                offset,
+            });
+            return Ok(dst);
         }
         let offset = self
             .decls
