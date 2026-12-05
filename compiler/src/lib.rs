@@ -42,9 +42,9 @@
 //! fail with explicit `E4008`/`E4020` errors. `?` propagation, `Result<Unit, Error>` main,
 //! cdylib/plugin builds, the `tess test` runner, DWARF debugging and static
 //! ELF ABI verification (`abi verify --library`, no C compiler) are supported
-//! on Linux x86-64 (M22C–M22I), and M22J adds Windows x64 PE32+ executable
-//! linking from COFF objects/archives (`tess-link --target
-//! x86_64-pc-windows-msvc`).
+//! on Linux x86-64 (M22C–M22I), M22J adds Windows x64 PE32+ executable linking
+//! from COFF objects/archives (`tess-link --target x86_64-pc-windows-msvc`),
+//! and M22K adds `--shared` PE32+ DLL output with an `.edata` export directory.
 
 pub mod abi;
 pub mod asm;

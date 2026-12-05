@@ -1,8 +1,8 @@
-//! Self-hosted PE32+ linker (v0.5 M22J).
+//! Self-hosted PE32+ linker (v0.5 M22J/M22K).
 //!
 //! `tess-link` consumes COFF x64 objects and COFF/GNU archives, resolves global
 //! symbols (pulling archive members on demand), applies the relocation kinds
-//! emitted by the M20 assembler and writes a PE32+ console executable.
+//! emitted by the M20 assembler and writes a PE32+ console executable or DLL.
 //!
 //! Undefined symbols are resolved against the `kernel32.dll` allowlist in
 //! `runtime/platform/windows/kernel32.imports`: an import directory, ILT, IAT,
@@ -11,9 +11,14 @@
 //! published through the exception directory, and absolute 64-bit sites are
 //! recorded in `.reloc` as `IMAGE_REL_BASED_DIR64` blocks.
 //!
-//! Scope: Windows x64 PE executables only. DLLs (`--shared`), debug/unwind input
-//! sections, ELF inputs and non-allowlisted imports fail closed; no system
-//! linker, `clang`, `ld` or `link.exe` is invoked.
+//! `--shared` writes a PE32+ DLL (`IMAGE_FILE_DLL`) with an `.edata` export
+//! directory: name-sorted exports from command-line input objects plus the
+//! explicit `LinkOptions.exports` allowlist pulled from archives. DLLs have no
+//! default entry point; an explicit `--entry` symbol is still resolved.
+//!
+//! Scope: Windows x64 PE executables and DLLs. Debug/unwind input sections,
+//! ELF inputs and non-allowlisted imports fail closed; no system linker,
+//! `clang`, `ld` or `link.exe` is invoked.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -76,6 +81,7 @@ const SCN_ALIGN_16: u32 = 0x0050_0000;
 const IMAGE_FILE_RELOCS_STRIPPED: u16 = 0x0001;
 const IMAGE_FILE_EXECUTABLE_IMAGE: u16 = 0x0002;
 const IMAGE_FILE_LARGE_ADDRESS_AWARE: u16 = 0x0020;
+const IMAGE_FILE_DLL: u16 = 0x2000;
 const IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA: u16 = 0x0020;
 const IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE: u16 = 0x0040;
 const IMAGE_DLLCHARACTERISTICS_NX_COMPAT: u16 = 0x0100;
@@ -172,6 +178,44 @@ impl IdataLayout {
     }
 }
 
+/// Layout of the `.edata` export directory (M22K).
+struct ExportLayout {
+    size: u64,
+    eat_offset: u64,
+    names_offset: u64,
+    ordinals_offset: u64,
+    /// Name-string offsets, in the same order as the (name-sorted) EAT.
+    name_offsets: Vec<u64>,
+    dll_name_offset: u64,
+}
+
+impl ExportLayout {
+    fn new(exports: &[String], dll_name: &str) -> Self {
+        let count = exports.len() as u64;
+        let eat_offset = align_up(40, 4);
+        let names_offset = eat_offset + 4 * count;
+        let ordinals_offset = names_offset + 4 * count;
+        let mut cursor = ordinals_offset + 2 * count;
+        let mut name_offsets = Vec::with_capacity(exports.len());
+        for name in exports {
+            cursor = align_up(cursor, 2);
+            name_offsets.push(cursor);
+            cursor += name.len() as u64 + 1;
+        }
+        cursor = align_up(cursor, 2);
+        let dll_name_offset = cursor;
+        cursor += dll_name.len() as u64 + 1;
+        Self {
+            size: align_up(cursor, 4),
+            eat_offset,
+            names_offset,
+            ordinals_offset,
+            name_offsets,
+            dll_name_offset,
+        }
+    }
+}
+
 enum Resolved {
     Defined { va: u64, section_offset: u64 },
     Import { va: u64, direct: bool },
@@ -229,15 +273,9 @@ impl ResolveCtx<'_> {
     }
 }
 
-/// Link the configured COFF inputs into a PE32+ console executable.
+/// Link the configured COFF inputs into a PE32+ console executable or DLL.
 pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     validate_target(&options.target)?;
-    if options.shared {
-        return Err(
-            "`tess-link --shared` for `x86_64-pc-windows-msvc` (Windows DLL) is not implemented yet; M22J emits PE executables only"
-                .to_string(),
-        );
-    }
     if options.inputs.is_empty() {
         return Err("no input files".to_string());
     }
@@ -273,6 +311,9 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         }
     }
 
+    // Objects listed on the command line are candidates for export; archive
+    // members pulled below stay internal to the link.
+    let input_object_count = loaded.len();
     let mut defined: BTreeMap<String, SymbolLocation> = BTreeMap::new();
     for index in 0..loaded.len() {
         define_object_symbols(
@@ -283,15 +324,30 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         )?;
     }
 
-    let entry = options
-        .entry
-        .clone()
-        .unwrap_or_else(|| "_start".to_string());
+    let entry: Option<String> = if options.shared {
+        options.entry.clone()
+    } else {
+        Some(
+            options
+                .entry
+                .clone()
+                .unwrap_or_else(|| "_start".to_string()),
+        )
+    };
+
+    let mut requested_exports: Vec<String> = options.exports.clone();
+    requested_exports.sort();
+    requested_exports.dedup();
 
     // Pull archive members until every referenced symbol that the archive can
-    // define has been included.
+    // define has been included. DLL exports requested explicitly are pulled
+    // too, so runtime ABI helpers can be exported without exposing the rest of
+    // the archive.
     loop {
-        let needed = collect_needed(&entry, &loaded);
+        let mut needed = collect_needed(entry.as_deref(), &loaded);
+        if options.shared {
+            needed.extend(requested_exports.iter().cloned());
+        }
         let mut pulled = false;
         for name in needed {
             if defined.contains_key(&name) {
@@ -316,14 +372,20 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         }
     }
 
-    if !defined.contains_key(&entry) {
-        return Err(format!("undefined entry symbol `{entry}`"));
+    if let Some(entry) = &entry {
+        if !defined.contains_key(entry) {
+            return Err(format!("undefined entry symbol `{entry}`"));
+        }
     }
 
     // Classify the remaining undefined symbols: kernel32 imports or hard errors.
     let mut imports: BTreeSet<String> = BTreeSet::new();
     let mut hard_missing: Vec<String> = Vec::new();
-    for name in collect_needed(&entry, &loaded) {
+    let mut needed = collect_needed(entry.as_deref(), &loaded);
+    if options.shared {
+        needed.extend(requested_exports.iter().cloned());
+    }
+    for name in needed {
         if defined.contains_key(&name) {
             continue;
         }
@@ -343,6 +405,31 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         .enumerate()
         .map(|(index, name)| (name.clone(), index))
         .collect();
+
+    // DLL export surface: globals defined by command-line input objects plus
+    // explicitly requested archive symbols, name-sorted for determinism.
+    let exports: Vec<String> = if options.shared {
+        let mut names: BTreeSet<String> = defined
+            .iter()
+            .filter(|(_, location)| location.object < input_object_count)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in &requested_exports {
+            if defined.contains_key(name) {
+                names.insert(name.clone());
+            }
+        }
+        let names: Vec<String> = names.into_iter().collect();
+        if names.is_empty() {
+            return Err(
+                "DLL has no exported symbols (no global definitions in the input objects)"
+                    .to_string(),
+            );
+        }
+        names
+    } else {
+        Vec::new()
+    };
 
     // Merge input sections. `.bss` keeps its virtual size but no raw bytes.
     let mut outputs = vec![
@@ -373,6 +460,10 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         OutSection::new(
             ".idata",
             SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ | SCN_MEM_WRITE | SCN_ALIGN_4,
+        ),
+        OutSection::new(
+            ".edata",
+            SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ | SCN_ALIGN_4,
         ),
         OutSection::new(
             ".reloc",
@@ -427,6 +518,17 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         Some(layout)
     };
 
+    // Reserve `.edata` for the DLL export directory (M22K).
+    let export_layout = if options.shared {
+        let dll_name = dll_name_for(&options.output);
+        let layout = ExportLayout::new(&exports, &dll_name);
+        outputs[7].data.resize(layout.size as usize, 0);
+        outputs[7].align = outputs[7].align.max(4);
+        Some(layout)
+    } else {
+        None
+    };
+
     // Absolute 32/64-bit sites require a `.reloc` section header even before
     // their final size is known; count them from the input relocations.
     let has_base_reloc = loaded
@@ -452,7 +554,7 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     let section_count = outputs
         .iter()
         .enumerate()
-        .filter(|(index, output)| !output.data.is_empty() || (*index == 7 && has_base_reloc))
+        .filter(|(index, output)| !output.data.is_empty() || (*index == 8 && has_base_reloc))
         .count();
     if section_count == 0 {
         return Err("no sections to link".to_string());
@@ -462,7 +564,7 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     let mut rva_cursor = size_of_headers;
     let mut file_cursor = size_of_headers;
     for (index, output) in outputs.iter_mut().enumerate() {
-        if index == 7 {
+        if index == 8 {
             continue;
         }
         if output.data.is_empty() {
@@ -535,6 +637,74 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
 
         idata_directory = (base_rva, 20 * 2);
         iat_directory = (iat_base_rva, layout.iat_size);
+    }
+
+    // Fill `.edata` now that its RVA is known (M22K). Export ordinals are
+    // 1-based and follow the name-sorted EAT order.
+    let mut export_directory = (0u64, 0u64);
+    if let Some(layout) = &export_layout {
+        let function_rvas: Vec<u32> = exports
+            .iter()
+            .map(|name| {
+                let location = defined
+                    .get(name)
+                    .ok_or_else(|| format!("internal: exported symbol `{name}` is undefined"))?;
+                let (output_index, offset) = placements[location.object][location.section]
+                    .ok_or_else(|| {
+                        format!("internal: exported symbol `{name}` has no placement")
+                    })?;
+                let rva = outputs[output_index].rva + offset + location.value;
+                u32::try_from(rva)
+                    .map_err(|_| format!("export `{name}` exceeds the 32-bit RVA space"))
+            })
+            .collect::<Result<_, String>>()?;
+        let dll_name = dll_name_for(&options.output);
+        let edata = &mut outputs[7];
+        let base_rva = edata.rva;
+        let data = &mut edata.data;
+        put_u32(data, 0, 0)?; // Characteristics
+        put_u32(data, 4, 0)?; // TimeDateStamp
+        put_u16(data, 8, 0)?; // MajorVersion
+        put_u16(data, 10, 0)?; // MinorVersion
+        put_u32(data, 12, (base_rva + layout.dll_name_offset) as u32)?; // Name
+        put_u32(data, 16, 1)?; // Base (ordinals start at 1)
+        put_u32(data, 20, exports.len() as u32)?; // NumberOfFunctions
+        put_u32(data, 24, exports.len() as u32)?; // NumberOfNames
+        put_u32(data, 28, (base_rva + layout.eat_offset) as u32)?;
+        put_u32(data, 32, (base_rva + layout.names_offset) as u32)?;
+        put_u32(data, 36, (base_rva + layout.ordinals_offset) as u32)?;
+
+        for (index, rva) in function_rvas.iter().enumerate() {
+            put_u32(data, layout.eat_offset as usize + 4 * index, *rva)?;
+            put_u32(
+                data,
+                layout.names_offset as usize + 4 * index,
+                (base_rva + layout.name_offsets[index]) as u32,
+            )?;
+            put_u16(
+                data,
+                layout.ordinals_offset as usize + 2 * index,
+                index as u16,
+            )?;
+        }
+        for (index, name) in exports.iter().enumerate() {
+            let at = layout.name_offsets[index] as usize;
+            let end = at + name.len();
+            if end >= data.len() {
+                return Err("internal: export name table overflow".to_string());
+            }
+            data[at..end].copy_from_slice(name.as_bytes());
+            data[end] = 0;
+        }
+        let dll_at = layout.dll_name_offset as usize;
+        let dll_end = dll_at + dll_name.len();
+        if dll_end >= data.len() {
+            return Err("internal: export DLL name overflow".to_string());
+        }
+        data[dll_at..dll_end].copy_from_slice(dll_name.as_bytes());
+        data[dll_end] = 0;
+
+        export_directory = (base_rva, layout.size);
     }
 
     // Fill import thunks (`jmp qword ptr [rip+disp32]`) against the IAT slots.
@@ -705,7 +875,7 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
                 "internal: base relocations were expected but none were produced".to_string(),
             );
         }
-        let output = &mut outputs[7];
+        let output = &mut outputs[8];
         output.virtual_size = data.len() as u64;
         output.rva = align_up(rva_cursor, SECTION_ALIGN);
         output.raw_size = align_up(output.virtual_size, FILE_ALIGN);
@@ -719,13 +889,18 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     }
     let size_of_image = align_up(rva_cursor, SECTION_ALIGN);
 
-    // Entry point.
-    let location = defined
-        .get(&entry)
-        .ok_or_else(|| format!("undefined entry symbol `{entry}`"))?;
-    let (entry_output, entry_offset) = placements[location.object][location.section]
-        .ok_or_else(|| "internal: entry symbol has no placement".to_string())?;
-    let entry_rva = outputs[entry_output].rva + entry_offset + location.value;
+    // Entry point. DLLs have no default entry; an explicit `--entry` symbol is
+    // still resolved and published.
+    let entry_rva = if let Some(entry) = &entry {
+        let location = defined
+            .get(entry)
+            .ok_or_else(|| format!("undefined entry symbol `{entry}`"))?;
+        let (entry_output, entry_offset) = placements[location.object][location.section]
+            .ok_or_else(|| "internal: entry symbol has no placement".to_string())?;
+        outputs[entry_output].rva + entry_offset + location.value
+    } else {
+        0
+    };
     let entry_rva_u32 =
         u32::try_from(entry_rva).map_err(|_| "entry point exceeds 32-bit RVAs".to_string())?;
 
@@ -738,7 +913,7 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     let sections: Vec<&OutSection> = outputs
         .iter()
         .enumerate()
-        .filter(|(index, output)| !output.data.is_empty() || (*index == 7 && has_base_reloc))
+        .filter(|(index, output)| !output.data.is_empty() || (*index == 8 && has_base_reloc))
         .map(|(_, output)| output)
         .collect();
 
@@ -763,6 +938,7 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         };
     let characteristics = IMAGE_FILE_EXECUTABLE_IMAGE
         | IMAGE_FILE_LARGE_ADDRESS_AWARE
+        | if options.shared { IMAGE_FILE_DLL } else { 0 }
         | if has_base_reloc {
             0
         } else {
@@ -783,6 +959,7 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         exception_directory,
         reloc_directory,
         iat_directory,
+        export_directory,
     )?;
 
     if let Some(parent) = options.output.parent() {
@@ -807,16 +984,26 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     symbols.sort_by(|left, right| left.0.cmp(&right.0));
 
     Ok(LinkSummary {
-        entry,
+        entry: entry.unwrap_or_default(),
         entry_address: IMAGE_BASE + entry_rva,
         text_size: outputs[0].virtual_size,
         rodata_size: outputs[1].virtual_size,
         data_size: outputs[2].virtual_size,
         symbols,
         dynamic_imports: imports,
-        shared: false,
-        exports: Vec::new(),
+        shared: options.shared,
+        exports,
     })
+}
+
+/// The export directory names the DLL after the output file (base name only,
+/// no directories), keeping the image independent of the build location.
+fn dll_name_for(output: &Path) -> String {
+    output
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "tess.dll".to_string())
 }
 
 fn validate_target(target: &str) -> Result<(), String> {
@@ -888,9 +1075,11 @@ fn define_object_symbols(
     Ok(())
 }
 
-fn collect_needed(entry: &str, loaded: &[LoadedObject]) -> BTreeSet<String> {
+fn collect_needed(entry: Option<&str>, loaded: &[LoadedObject]) -> BTreeSet<String> {
     let mut needed = BTreeSet::new();
-    needed.insert(entry.to_string());
+    if let Some(entry) = entry {
+        needed.insert(entry.to_string());
+    }
     for loaded_object in loaded {
         for symbol in &loaded_object.object.symbols {
             if symbol.section.is_none() && !symbol.name.is_empty() {
@@ -1022,6 +1211,7 @@ fn write_image(
     exception_directory: (u64, u64),
     reloc_directory: (u64, u64),
     iat_directory: (u64, u64),
+    export_directory: (u64, u64),
 ) -> Result<Vec<u8>, String> {
     let mut file = vec![0u8; size_of_headers as usize];
 
@@ -1078,7 +1268,7 @@ fn write_image(
     put_u32(&mut file, opt + 108, NUMBER_OF_DIRECTORIES as u32)?;
 
     let directories = [
-        (0u64, 0u64),        // export
+        export_directory,    // export
         idata_directory,     // import
         (0, 0),              // resource
         exception_directory, // exception

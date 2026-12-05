@@ -141,7 +141,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M22J)");
+                println!("tessc {VERSION} (M0-M22K)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -1473,11 +1473,12 @@ fn archive_is_fresh(runtime_dir: &Path, archive: &Path) -> bool {
     true
 }
 
-/// Link objects and archives with the self-hosted linker (v0.5 M22A/M22B/M22J).
+/// Link objects and archives with the self-hosted linker (v0.5 M22A/M22B/M22J/M22K).
 ///
 /// The Linux ELF path links against `libc.so.6` for the runtime allowlist; the
-/// Windows PE path links COFF objects into a PE32+ console executable using the
-/// `kernel32.dll` import allowlist. Unsupported symbols and features fail closed.
+/// Windows PE path links COFF objects into a PE32+ console executable or DLL
+/// using the `kernel32.dll` import allowlist. Unsupported symbols and features
+/// fail closed.
 fn run_link(paths: &[String], options: &Options) -> Result<u8, String> {
     let target = options
         .target
@@ -2460,7 +2461,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M22J, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22K, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
@@ -2503,9 +2504,9 @@ fn print_help() {
            --manifest <path>        Manifest path for `--lib` or host plugins (default `tess.toml`)
            --plugin-mode=MODE       `build`/`run`: dynamic|static (overrides `[build] plugin-mode`)
            --library <path>         `abi verify`: statically read ELF shared-object exports (M22I)
-           --target <triple>        `build-runtime`/`link`: target triple (M22A/M22J: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc)
-           --entry <symbol>         `link`: entry symbol (default `_start`, M22A/M22J)
-           --shared                 `link`: emit a Linux ET_DYN shared object (`.so`, M22F); rejected for Windows PE
+           --target <triple>        `build-runtime`/`link`: target triple (M22A/M22K: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc)
+           --entry <symbol>         `link`: entry symbol (default `_start`; DLLs have no default entry, M22A/M22K)
+           --shared                 `link`: emit a Linux `.so` (`ET_DYN`, M22F) or Windows `.dll` (`IMAGE_FILE_DLL` + `.edata` exports, M22K)
            --print-map              `link`: print the resolved symbol map (M22A/M22J)
 "
     );

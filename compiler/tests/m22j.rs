@@ -353,12 +353,7 @@ fn fails_closed_for_unsupported_inputs() {
     assert!(error.contains("undefined symbol: MissingSymbol"), "{error}");
     let _ = fs::remove_dir_all(dir);
 
-    // Windows DLL output is not implemented in M22J.
-    let minimal = object(".text\n.globl _start\n.type _start, @function\n_start:\n    ret\n");
-    let (dir, result) = link_inputs("shared", &[minimal.clone()], &[], None, true);
-    let error = result.expect_err("--shared must fail");
-    assert!(error.contains("DLL"), "{error}");
-    let _ = fs::remove_dir_all(dir);
+    // DLL output (`--shared`) is covered by `tests/m22k.rs` since M22K.
 
     // ELF input is rejected by the PE path.
     let elf = asm::assemble(
@@ -468,23 +463,7 @@ fn cli_links_pe_target() {
         );
     }
 
-    // `--shared` is rejected by the PE path with exit code 2.
-    let shared = std::process::Command::new(env!("CARGO_BIN_EXE_tessc"))
-        .arg("link")
-        .arg("--target")
-        .arg(TARGET)
-        .arg("--shared")
-        .arg("-o")
-        .arg(dir.join("app.dll"))
-        .arg(&object_path)
-        .output()
-        .expect("run tessc link --shared");
-    assert_eq!(shared.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&shared.stderr).contains("DLL"),
-        "{}",
-        String::from_utf8_lossy(&shared.stderr)
-    );
+    // `--shared` DLL output is covered by `tests/m22k.rs` since M22K.
     let _ = fs::remove_dir_all(dir);
 }
 

@@ -425,17 +425,19 @@ fn rejects_duplicate_strong_symbols() {
 }
 
 #[test]
-fn rejects_non_linux_targets_with_e4020() {
+fn rejects_unsupported_targets_with_e4020() {
+    // Windows PE is supported since M22J (see `tests/m22j.rs`/`m22k.rs`); the
+    // ELF path still rejects targets outside its host triple.
     let dir = temp_dir("target");
     let output = link(&LinkOptions {
         inputs: vec![dir.join("unused.o")],
         output: dir.join("program"),
-        target: "x86_64-pc-windows-msvc".to_string(),
+        target: "aarch64-unknown-linux-gnu".to_string(),
         entry: None,
         print_map: false,
         shared: false,
         exports: Vec::new(),
     })
-    .expect_err("windows target must fail");
+    .expect_err("unsupported target must fail");
     assert!(output.starts_with("E4020"), "{output}");
 }

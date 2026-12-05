@@ -14,12 +14,13 @@
 //!
 //! M22J adds a Windows x64 PE32+ path (`link::pe`): COFF objects and archives
 //! are linked into a console executable with `kernel32.dll` imports, `.pdata`
-//! exception data and `.reloc` base relocations. The public [`link`] entry
+//! exception data and `.reloc` base relocations; M22K adds `--shared` DLL
+//! output with an `.edata` export directory. The public [`link`] entry
 //! dispatches on the target triple; the Linux ELF logic below is unchanged.
 //!
-//! Unsupported Windows features (DLLs, debug/unwind input sections, lazy
-//! binding) fail closed with `E4020` or a stable `tess-link: error:` message
-//! instead of falling back to a system tool.
+//! Unsupported Windows features (debug/unwind input sections, lazy binding)
+//! fail closed with `E4020` or a stable `tess-link: error:` message instead of
+//! falling back to a system tool.
 
 pub mod elf;
 pub mod pe;

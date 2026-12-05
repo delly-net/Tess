@@ -1,4 +1,4 @@
-//! `tess-link` — self-hosted ELF64/PE32+ linker (v0.5 M22A/M22B/M22F/M22J).
+//! `tess-link` — self-hosted ELF64/PE32+ linker (v0.5 M22A/M22B/M22F/M22J/M22K).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -90,7 +90,7 @@ fn run(args: &[String]) -> Result<u8, String> {
 
 fn print_help() {
     println!(
-        "tess-link — Tess self-hosted ELF64/PE32+ linker (v0.5 M22A/M22B/M22F/M22J)
+        "tess-link — Tess self-hosted ELF64/PE32+ linker (v0.5 M22A/M22B/M22F/M22J/M22K)
 
          Usage:
            tess-link [-o <output>] [--entry <symbol>] [--target <triple>]
@@ -102,8 +102,8 @@ fn print_help() {
            --entry <symbol>        Entry symbol (default `_start`)
            --target <triple>       Target triple (x86_64-unknown-linux-gnu ELF,
                                    x86_64-pc-windows-msvc PE32+ COFF)
-           --shared                Emit an ET_DYN Linux shared object (M22F);
-                                   Windows DLL output is not implemented
+           --shared                Emit an ET_DYN Linux shared object (M22F)
+                                   or a PE32+ Windows DLL (M22K)
            --print-map             Print the resolved symbol map
 "
     );
