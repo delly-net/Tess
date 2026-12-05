@@ -386,27 +386,50 @@ fn add_unwind_tables(object: &mut ObjectFile) -> Result<(), String> {
     Ok(())
 }
 
-/// Minimal `UNWIND_INFO` for `push rbp; mov rbp, rsp; sub rsp, N`.
+/// Minimal `UNWIND_INFO` for `push rbp; mov rbp, rsp; sub rsp, N` (v0.5 M22X).
+///
+/// Windows x64 stores unwind codes in the order the unwinder undoes the
+/// prologue, i.e. by descending `CodeOffset`, and each `CodeOffset` is the end
+/// of the instruction in the prologue (`push rbp` ends at 1, `mov rbp, rsp` at
+/// 4, the stack allocation at the end of the prologue). `UWOP_ALLOC_LARGE`
+/// consumes one extra slot, which must be included in `CountOfCodes`.
 fn encode_unwind_info(stack_size: u32, prologue_size: u32) -> Vec<u8> {
-    // (instruction offset in prologue, unwind operation, operation info, extra)
-    let mut codes: Vec<(u8, u8, u8, Option<u16>)> = Vec::new();
-    if stack_size > 0 {
-        if stack_size <= 128 && stack_size % 8 == 0 {
-            codes.push((4, 2, ((stack_size / 8) - 1) as u8, None)); // UWOP_ALLOC_SMALL
-        } else {
-            codes.push((4, 1, 0, Some((stack_size / 8) as u16))); // UWOP_ALLOC_LARGE
-        }
-    }
-    codes.push((4, 3, 0, None)); // UWOP_SET_FPREG
-    codes.push((0, 0, 5, None)); // UWOP_PUSH_NONVOL rbp
-    codes.reverse();
-
     let prologue = if prologue_size == 0 {
         4 + if stack_size > 0 { 4 } else { 0 }
     } else {
         prologue_size
     };
-    let mut out = vec![1u8, prologue.min(255) as u8, codes.len() as u8, 0x50];
+    let prologue = prologue.min(255) as u8;
+
+    // (instruction-end offset, unwind operation, operation info, extra slot)
+    let mut codes: Vec<(u8, u8, u8, Option<u16>)> = Vec::new();
+    if stack_size > 0 {
+        if stack_size <= 128 && stack_size % 8 == 0 {
+            codes.push((prologue, 2, ((stack_size / 8) - 1) as u8, None)); // UWOP_ALLOC_SMALL
+        } else {
+            codes.push((prologue, 1, 0, Some((stack_size / 8) as u16))); // UWOP_ALLOC_LARGE
+        }
+    }
+    codes.push((4, 3, 0, None)); // UWOP_SET_FPREG
+    codes.push((1, 0, 5, None)); // UWOP_PUSH_NONVOL rbp
+
+    // `UWOP_ALLOC_LARGE` with a u16 size occupies two code slots.
+    let count: u8 = codes
+        .iter()
+        .map(
+            |(_, op, info, _)| {
+                if *op == 1 && *info == 0 {
+                    2u8
+                } else {
+                    1u8
+                }
+            },
+        )
+        .sum();
+
+    // FrameRegister 5 (`rbp`) in the low nibble, FrameOffset 0 in the high one.
+    let frame = 0x05;
+    let mut out = vec![1u8, prologue, count, frame];
     for (offset, op_info, info, extra) in &codes {
         out.push(*offset);
         out.push((info << 4) | op_info);

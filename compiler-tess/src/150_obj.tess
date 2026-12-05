@@ -762,7 +762,12 @@ pub fn coff_apply_addends(sections: &var [CoffSec]) -> String {
     return "";
 }
 
-/// Minimal `UNWIND_INFO` for `push rbp; mov rbp, rsp; sub rsp, N`.
+/// Minimal `UNWIND_INFO` for `push rbp; mov rbp, rsp; sub rsp, N` (M22X).
+///
+/// Mirrors `compiler/src/obj/coff.rs`: unwind codes are stored in descending
+/// `CodeOffset` order (the order the unwinder undoes the prologue) and each
+/// offset is the end of the prologue instruction. `UWOP_ALLOC_LARGE` consumes
+/// an extra slot that is included in `CountOfCodes`.
 pub fn encode_unwind_info(stack_size: Int, prologue_size: Int) -> [UInt8] {
     var out: [UInt8] = [];
     var prologue = prologue_size;
@@ -775,29 +780,39 @@ pub fn encode_unwind_info(stack_size: Int, prologue_size: Int) -> [UInt8] {
     if (prologue > 255) {
         prologue = 255;
     }
+    var alloc_large = false;
+    if (stack_size > 0) {
+        if (!(stack_size <= 128 && stack_size % 8 == 0)) {
+            alloc_large = true;
+        }
+    }
     var count = 2;
     if (stack_size > 0) {
         count = 3;
+        if (alloc_large) {
+            count = 4;
+        }
     }
     push_byte(&var out, 1);
     push_byte(&var out, prologue);
     push_byte(&var out, count);
-    push_byte(&var out, 0x50);
-    // UWOP_PUSH_NONVOL rbp, then UWOP_SET_FPREG, then the stack allocation.
-    push_byte(&var out, 0);
-    push_byte(&var out, 0x50);
-    push_byte(&var out, 4);
-    push_byte(&var out, 3);
+    // FrameRegister 5 (`rbp`) in the low nibble, FrameOffset 0 in the high one.
+    push_byte(&var out, 0x05);
+    // Descending offsets: stack allocation, UWOP_SET_FPREG, UWOP_PUSH_NONVOL rbp.
     if (stack_size > 0) {
-        if (stack_size <= 128 && stack_size % 8 == 0) {
-            push_byte(&var out, 4);
-            push_byte(&var out, (((stack_size / 8) - 1) << 4) | 2);
-        } else {
-            push_byte(&var out, 4);
+        if (alloc_large) {
+            push_byte(&var out, prologue);
             push_byte(&var out, 1);
             push_u16(&var out, stack_size / 8);
+        } else {
+            push_byte(&var out, prologue);
+            push_byte(&var out, (((stack_size / 8) - 1) << 4) | 2);
         }
     }
+    push_byte(&var out, 4);
+    push_byte(&var out, 3);
+    push_byte(&var out, 1);
+    push_byte(&var out, 0x50);
     return out;
 }
 

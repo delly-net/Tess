@@ -1,4 +1,5 @@
-//! Read-only PE32+ image and export-directory reader (v0.5 M22N/M22T).
+//! Read-only PE32+ image, export-directory and unwind-table reader (v0.5
+//! M22N/M22T/M22X).
 //!
 //! `abi verify --library` uses this module to inspect Windows DLLs without
 //! loading them or invoking a C compiler. Only x86-64 PE32+ DLL images with a
@@ -9,6 +10,12 @@
 //! M22T adds [`read_image`] for PE executables (debug builds carry `.debug_*`
 //! sections) and resolves `/offset` long section names through the trailing
 //! COFF string table referenced by `PointerToSymbolTable`.
+//!
+//! M22X parses and statically validates the structured-exception tables
+//! (`.pdata` / `.xdata`) during every read: `RUNTIME_FUNCTION` ranges must be
+//! sorted and executable, and every `UNWIND_INFO`/`UNWIND_CODE` record must be
+//! well-formed (operation, slot count, descending code offsets, optional
+//! `UNW_FLAG_CHAININFO` record). No machine code is disassembled.
 
 use super::{cstr_at, read_u16, read_u32, read_u64};
 
@@ -20,12 +27,24 @@ const IMAGE_FILE_DLL: u16 = 0x2000;
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 /// Export directory is data-directory entry 0.
 const EXPORT_DIRECTORY_INDEX: usize = 0;
+/// Exception directory is data-directory entry 3.
+const EXCEPTION_DIRECTORY_INDEX: usize = 3;
 /// Offset of `DataDirectory` inside a PE32+ optional header.
 const DATA_DIRECTORY_OFFSET: usize = 112;
 /// Size of one `IMAGE_DATA_DIRECTORY` entry.
 const DATA_DIRECTORY_SIZE: usize = 8;
 /// Size of `IMAGE_EXPORT_DIRECTORY`.
 const EXPORT_DIRECTORY_SIZE: usize = 40;
+/// Size of one `RUNTIME_FUNCTION` record (`.pdata`).
+const RUNTIME_FUNCTION_SIZE: usize = 12;
+/// Size of the `UNWIND_INFO` header before the `UNWIND_CODE` array.
+const UNWIND_INFO_HEADER_SIZE: usize = 4;
+/// `UNWIND_INFO.Version` occupies the low three bits.
+const UNWIND_VERSION_MASK: u8 = 0x07;
+/// `UNW_FLAG_CHAININFO` in the high five bits of the first byte.
+const UNW_FLAG_CHAININFO: u8 = 0x04;
+/// Maximum chained-unwind depth accepted while validating (guards cycles).
+const UNWIND_CHAIN_LIMIT: usize = 8;
 
 /// One section of a PE32+ image.
 #[derive(Debug, Clone)]
@@ -74,6 +93,71 @@ pub struct PeExport {
     pub function: bool,
 }
 
+/// One decoded `UNWIND_CODE` slot (v0.5 M22X).
+///
+/// `extra` carries the second slot of the operations that embed a 16/32-bit
+/// value (`UWOP_ALLOC_LARGE`, `UWOP_SAVE_NONVOL*`, `UWOP_SAVE_XMM128*`); slot
+/// accounting follows the PE/COFF convention where those extra slots are
+/// included in `UNWIND_INFO.CountOfCodes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnwindCode {
+    /// Offset from the start of the function to the end of the prologue
+    /// instruction (Windows x64 records instruction end offsets).
+    pub offset: u8,
+    /// `UWOP_*` operation number.
+    pub op: u8,
+    /// Operation info (register number or small stack size).
+    pub info: u8,
+    /// Extra slot value for operations that need one.
+    pub extra: Option<u32>,
+}
+
+/// One validated `UNWIND_INFO` record (v0.5 M22X).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnwindInfo {
+    /// `UNWIND_INFO.Version` (1 or 2).
+    pub version: u8,
+    /// `UNWIND_INFO.Flags` (`UNW_FLAG_EHANDLER`/`UHANDLER`/`CHAININFO`).
+    pub flags: u8,
+    /// Size of the prologue in bytes (sum of the code offsets' upper bound).
+    pub prolog_size: u8,
+    /// Raw `UNWIND_INFO.CountOfCodes` (includes extra slots of `UWOP_ALLOC_LARGE`
+    /// and the `UWOP_SAVE_*` operations).
+    pub code_slots: u8,
+    /// Nonvolatile frame register (0 when no frame pointer is used).
+    pub frame_register: u8,
+    /// Scaled frame offset (`UNWIND_INFO.FrameOffset`).
+    pub frame_offset: u8,
+    /// Decoded unwind codes in descending offset order.
+    pub codes: Vec<UnwindCode>,
+    /// Chained `RUNTIME_FUNCTION` when `UNW_FLAG_CHAININFO` is set.
+    pub chained: Option<ChainedFunction>,
+}
+
+/// The chain record attached to an `UNW_FLAG_CHAININFO` unwind entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainedFunction {
+    /// Start RVA of the primary function this entry chains to.
+    pub begin: u32,
+    /// End RVA (exclusive) of the primary function.
+    pub end: u32,
+    /// RVA of the primary function's `UNWIND_INFO`.
+    pub unwind: u32,
+}
+
+/// One `RUNTIME_FUNCTION` record from the exception directory (v0.5 M22X).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeFunction {
+    /// Start RVA of the function.
+    pub begin: u32,
+    /// End RVA (exclusive) of the function.
+    pub end: u32,
+    /// RVA of the function's `UNWIND_INFO`.
+    pub unwind: u32,
+    /// Validated unwind information.
+    pub info: UnwindInfo,
+}
+
 /// Read-only view of a PE32+ DLL image (v0.5 M22N).
 #[derive(Debug, Clone)]
 pub struct PeImage {
@@ -82,6 +166,8 @@ pub struct PeImage {
     sections: Vec<PeSection>,
     /// Exports sorted by name; duplicate names keep the first entry.
     exports: Vec<PeExport>,
+    /// Validated `RUNTIME_FUNCTION` entries (empty without `.pdata`).
+    unwind: Vec<RuntimeFunction>,
 }
 
 impl PeImage {
@@ -103,6 +189,11 @@ impl PeImage {
     /// Exports sorted by name.
     pub fn exports(&self) -> &[PeExport] {
         &self.exports
+    }
+
+    /// Validated structured-exception entries (v0.5 M22X), in `.pdata` order.
+    pub fn unwind(&self) -> &[RuntimeFunction] {
+        &self.unwind
     }
 
     /// Look up a section by name.
@@ -253,6 +344,8 @@ fn read_pe(bytes: &[u8], require_dll: bool) -> Result<PeImage, String> {
         });
     }
 
+    let unwind = read_unwind(bytes, &sections, optional, optional_end, directory_count)?;
+
     let mut exports: Vec<PeExport> = Vec::new();
     let mut dll_name = None;
     if has_exports {
@@ -313,6 +406,268 @@ fn read_pe(bytes: &[u8], require_dll: bool) -> Result<PeImage, String> {
         dll_name,
         sections,
         exports,
+        unwind,
+    })
+}
+
+/// Parse and validate the structured-exception tables (v0.5 M22X).
+///
+/// Returns the `RUNTIME_FUNCTION` entries in `.pdata` order. A missing
+/// exception directory is accepted only when `.pdata` is absent or empty;
+/// every other inconsistency fails closed with an `invalid PE unwind table`
+/// message so `abi verify --library` (and any other reader) rejects a
+/// malformed Windows ABI.
+fn read_unwind(
+    bytes: &[u8],
+    sections: &[PeSection],
+    optional: usize,
+    optional_end: usize,
+    directory_count: usize,
+) -> Result<Vec<RuntimeFunction>, String> {
+    if directory_count <= EXCEPTION_DIRECTORY_INDEX {
+        return accept_absent_unwind(sections);
+    }
+    let entry = optional + DATA_DIRECTORY_OFFSET + EXCEPTION_DIRECTORY_INDEX * DATA_DIRECTORY_SIZE;
+    if entry + DATA_DIRECTORY_SIZE > optional_end {
+        return Err("truncated PE data directory".to_string());
+    }
+    let rva = read_u32(bytes, entry)?;
+    let size = read_u32(bytes, entry + 4)?;
+    if rva == 0 || size == 0 {
+        return accept_absent_unwind(sections);
+    }
+    if size as usize % RUNTIME_FUNCTION_SIZE != 0 {
+        return Err(format!(
+            "invalid PE unwind table: exception directory size {size} is not a multiple of 12"
+        ));
+    }
+    let table = rva_slice(bytes, sections, rva, size as usize)?;
+    let mut functions = Vec::with_capacity(size as usize / RUNTIME_FUNCTION_SIZE);
+    let mut previous_end: Option<u32> = None;
+    for index in 0..(size as usize / RUNTIME_FUNCTION_SIZE) {
+        let base = index * RUNTIME_FUNCTION_SIZE;
+        let begin = read_u32(table, base)?;
+        let end = read_u32(table, base + 4)?;
+        let unwind_rva = read_u32(table, base + 8)?;
+        if begin == 0 || end == 0 || begin >= end {
+            return Err(format!(
+                "invalid PE unwind table: function range 0x{begin:x}..0x{end:x} is invalid"
+            ));
+        }
+        if !executable_rva(sections, begin) || !executable_rva(sections, end - 1) {
+            return Err(format!(
+                "invalid PE unwind table: function range 0x{begin:x}..0x{end:x} is not executable"
+            ));
+        }
+        if let Some(previous) = previous_end {
+            if begin < previous {
+                return Err(format!(
+                    "invalid PE unwind table: runtime functions are not sorted at 0x{begin:x}"
+                ));
+            }
+        }
+        previous_end = Some(end);
+        let info = parse_unwind_info(bytes, sections, unwind_rva, 0)?;
+        functions.push(RuntimeFunction {
+            begin,
+            end,
+            unwind: unwind_rva,
+            info,
+        });
+    }
+    Ok(functions)
+}
+
+/// An image without an exception directory is valid only when `.pdata` is
+/// absent or empty (leaf-only images carry no unwind records).
+fn accept_absent_unwind(sections: &[PeSection]) -> Result<Vec<RuntimeFunction>, String> {
+    if let Some(pdata) = sections.iter().find(|section| section.name == ".pdata") {
+        if !pdata.data.is_empty() {
+            return Err(
+                "invalid PE unwind table: .pdata is present but the exception directory is empty"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// Validate one `UNWIND_INFO` record and its `UNWIND_CODE` slots.
+fn parse_unwind_info(
+    bytes: &[u8],
+    sections: &[PeSection],
+    rva: u32,
+    depth: usize,
+) -> Result<UnwindInfo, String> {
+    if depth > UNWIND_CHAIN_LIMIT {
+        return Err(format!(
+            "invalid PE unwind table: chained unwind depth exceeds {UNWIND_CHAIN_LIMIT}"
+        ));
+    }
+    let header = rva_slice(bytes, sections, rva, UNWIND_INFO_HEADER_SIZE)?;
+    let version = header[0] & UNWIND_VERSION_MASK;
+    let flags = header[0] >> 3;
+    let prolog_size = header[1];
+    let count = header[2] as usize;
+    let frame_register = header[3] & 0x0f;
+    let frame_offset = header[3] >> 4;
+    if version == 0 || version > 2 {
+        return Err(format!(
+            "invalid PE unwind table: unsupported UNWIND_INFO version {version}"
+        ));
+    }
+    if flags & !0x07 != 0 {
+        return Err(format!(
+            "invalid PE unwind table: unknown UNWIND_INFO flags 0x{flags:02x}"
+        ));
+    }
+    if count > 15 {
+        return Err(format!(
+            "invalid PE unwind table: CountOfCodes {count} exceeds 15"
+        ));
+    }
+    if frame_register == 0 && frame_offset != 0 {
+        return Err(
+            "invalid PE unwind table: frame offset is set without a frame register".to_string(),
+        );
+    }
+    let slots_at = rva
+        .checked_add(UNWIND_INFO_HEADER_SIZE as u32)
+        .ok_or_else(|| "invalid PE unwind table: unwind RVA overflow".to_string())?;
+    let slots: &[u8] = if count == 0 {
+        &[]
+    } else {
+        rva_slice(bytes, sections, slots_at, count * 2)?
+    };
+    let mut codes = Vec::new();
+    let mut slot = 0usize;
+    let mut previous_offset: Option<u8> = None;
+    while slot < count {
+        let offset = slots[slot * 2];
+        let raw = slots[slot * 2 + 1];
+        let op = raw & 0x0f;
+        let info = raw >> 4;
+        let extra_slots = match op {
+            // UWOP_PUSH_NONVOL / UWOP_ALLOC_SMALL / UWOP_SET_FPREG.
+            0 | 2 | 3 => 0,
+            // UWOP_ALLOC_LARGE: 0 carries a u16 size, 1 a u32 size.
+            1 => {
+                if info > 1 {
+                    return Err(format!(
+                        "invalid PE unwind table: UWOP_ALLOC_LARGE info {info} is invalid"
+                    ));
+                }
+                if info == 0 {
+                    1
+                } else {
+                    2
+                }
+            }
+            // UWOP_SAVE_NONVOL / UWOP_SAVE_XMM128 carry a u16 offset.
+            4 | 8 => 1,
+            // UWOP_SAVE_NONVOL_FAR / UWOP_SAVE_XMM128_FAR carry a u32 offset.
+            5 | 9 => 2,
+            // UWOP_PUSH_MACHFRAME.
+            10 => {
+                if info > 1 {
+                    return Err(format!(
+                        "invalid PE unwind table: UWOP_PUSH_MACHFRAME info {info} is invalid"
+                    ));
+                }
+                0
+            }
+            6 | 7 => {
+                return Err(format!(
+                    "invalid PE unwind table: reserved unwind operation {op}"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "invalid PE unwind table: unknown unwind operation {op}"
+                ));
+            }
+        };
+        if op == 3 && frame_register == 0 {
+            return Err(
+                "invalid PE unwind table: UWOP_SET_FPREG without a frame register".to_string(),
+            );
+        }
+        if offset > prolog_size {
+            return Err(format!(
+                "invalid PE unwind table: code offset {offset} exceeds prologue size {prolog_size}"
+            ));
+        }
+        if let Some(previous) = previous_offset {
+            if offset > previous {
+                return Err(format!(
+                    "invalid PE unwind table: unwind codes are not sorted at offset {offset}"
+                ));
+            }
+        }
+        previous_offset = Some(offset);
+        if slot + 1 + extra_slots > count {
+            return Err(
+                "invalid PE unwind table: CountOfCodes is smaller than the encoded slots"
+                    .to_string(),
+            );
+        }
+        let extra = match op {
+            1 if info == 0 => Some(read_u16(slots, (slot + 1) * 2)? as u32),
+            1 => Some(read_u32(slots, (slot + 1) * 2)?),
+            4 | 8 => Some(read_u16(slots, (slot + 1) * 2)? as u32),
+            5 | 9 => Some(read_u32(slots, (slot + 1) * 2)?),
+            _ => None,
+        };
+        codes.push(UnwindCode {
+            offset,
+            op,
+            info,
+            extra,
+        });
+        slot += 1 + extra_slots;
+    }
+
+    let chained = if flags & UNW_FLAG_CHAININFO != 0 {
+        let codes_end = UNWIND_INFO_HEADER_SIZE + count * 2;
+        let chain_offset = (codes_end + 3) & !3;
+        let chain_at = rva
+            .checked_add(chain_offset as u32)
+            .ok_or_else(|| "invalid PE unwind table: chained unwind RVA overflow".to_string())?;
+        let record = rva_slice(bytes, sections, chain_at, RUNTIME_FUNCTION_SIZE)?;
+        let begin = read_u32(record, 0)?;
+        let end = read_u32(record, 4)?;
+        let unwind = read_u32(record, 8)?;
+        if begin == 0 || end == 0 || begin >= end {
+            return Err(format!(
+                "invalid PE unwind table: chained range 0x{begin:x}..0x{end:x} is invalid"
+            ));
+        }
+        if !executable_rva(sections, begin) || !executable_rva(sections, end - 1) {
+            return Err(format!(
+                "invalid PE unwind table: chained range 0x{begin:x}..0x{end:x} is not executable"
+            ));
+        }
+        if unwind == rva {
+            return Err(
+                "invalid PE unwind table: chained unwind entry references itself".to_string(),
+            );
+        }
+        // Validate the primary entry (and its own chain, if any).
+        parse_unwind_info(bytes, sections, unwind, depth + 1)?;
+        Some(ChainedFunction { begin, end, unwind })
+    } else {
+        None
+    };
+
+    Ok(UnwindInfo {
+        version,
+        flags,
+        prolog_size,
+        code_slots: header[2],
+        frame_register,
+        frame_offset,
+        codes,
+        chained,
     })
 }
 
