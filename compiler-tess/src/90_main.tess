@@ -601,7 +601,12 @@ pub fn analyze_obj_root(
         );
         return false;
     }
-    let lowered = lower::lower_program(loaded.graph.lowered, host_target);
+    var lowered = lower::lower_program(loaded.graph.lowered, host_target);
+    if (options.test_mode) {
+        // M23C second slice: root `test` blocks become `tess_test_<index>` and
+        // the backend emits the `argv[1]` dispatch wrapper instead of `main`.
+        lowered = lower::lower_program_with_tests(loaded.graph.lowered, host_target);
+    }
     if (!lowered.succeeded) {
         var i = 0;
         while (i < lowered.errors.len()) {
@@ -610,7 +615,10 @@ pub fn analyze_obj_root(
         }
         return false;
     }
-    let emitted = asm::emit_program(lowered.program, options.debug, options.json_errors);
+    var emitted = asm::emit_program(lowered.program, options.debug, options.json_errors);
+    if (options.test_mode) {
+        emitted = asm::emit_test_program(lowered.program, options.json_errors, lowered.test_count);
+    }
     if (emitted.errors.len() > 0) {
         var i = 0;
         while (i < emitted.errors.len()) {
@@ -1260,20 +1268,12 @@ pub fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int,
         args.push(case_index.to_string());
         var passed = false;
         var code = 1;
+        var stderr_text = "";
         match (process::run(exec_run_path(exe), args)) {
             case ok(result) => {
                 passed = result.code == 0;
                 code = result.code;
-                if (!passed && !test_format_is_json(format)) {
-                    let lines = result.stderr.split("\n");
-                    var k = 0;
-                    while (k < lines.len()) {
-                        if (lines[k] != "") {
-                            print("  # " + lines[k] + "\n");
-                        }
-                        k = k + 1;
-                    }
-                }
+                stderr_text = result.stderr;
             }
             case err(_) => {}
         }
@@ -1282,6 +1282,18 @@ pub fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int,
             failures = failures + 1;
         }
         emit_test_line(format, suite.file, next, suite.names[case_index], passed, code);
+        // Match the reference TAP ordering (M23C second slice): the `not ok`
+        // line comes first, then the failing case's stderr as `#` comments.
+        if (!passed && !test_format_is_json(format)) {
+            let lines = stderr_text.split("\n");
+            var k = 0;
+            while (k < lines.len()) {
+                if (lines[k] != "") {
+                    print("  # " + lines[k] + "\n");
+                }
+                k = k + 1;
+            }
+        }
         case_index = case_index + 1;
     }
     remove_if_exists(exe);

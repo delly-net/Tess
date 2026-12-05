@@ -49,6 +49,10 @@ pub struct MirLowerOutput {
     pub var program: mir::MirProgram,
     pub var errors: [String],
     pub var succeeded: Bool,
+    /// Number of root-module `test` blocks lowered by `lower_program_with_tests`
+    /// (zero for ordinary `lower_program`). The test wrapper dispatches
+    /// `tess_test_0..tess_test_{test_count-1}` by `argv[1]`.
+    pub var test_count: Int,
 }
 
 // ---------------------------------------------------------------------------
@@ -642,6 +646,11 @@ pub fn lower_call(
                 return none;
             }
             let name = path.segments[path.segments.len() - 1].name;
+            // `assert` needs AST-level control flow (fail block calls
+            // `tess_panic`); mirror the reference `lower_assert` (M23C).
+            if (name == "assert") {
+                return self.lower_assert(expr, args);
+            }
             var ret = hint;
             var symbol = name;
             match (find_sig(self.sigs, name)) {
@@ -693,6 +702,47 @@ pub fn lower_call(
             return none;
         }
     }
+}
+
+/// `assert(cond)` / `assert(cond, message)` (v0.5 M23C second slice).
+///
+/// Mirrors the reference `lower_assert`: the condition branches to an `ok`
+/// block or a `fail` block that calls `tess_panic` with the message string and
+/// terminates. A failed assertion therefore exits non-zero through the
+/// runtime panic path, which is what `tess test` reports as a failing case.
+pub fn lower_assert(self: &var Self, expr: ast::Expr, args: [ast::Expr]) -> Int? {
+    if (args.len() == 0 || args.len() > 2) {
+        self.fail("`assert` expects 1 or 2 arguments", expr.span);
+        return none;
+    }
+    var condition = 0;
+    match (self.lower_expr(args[0], some(mir::MirTy::MBool))) {
+        case some(value) => { condition = value; }
+        case none => { return none; }
+    }
+    let ok_block = self.new_block();
+    let fail_block = self.new_block();
+    self.terminate(mir::MirTerm::TCondBr(condition, ok_block, fail_block));
+    self.switch_to(fail_block);
+    var message = 0;
+    if (args.len() == 2) {
+        match (self.lower_expr(args[1], some(mir::MirTy::MString))) {
+            case some(value) => { message = value; }
+            case none => { return none; }
+        }
+    } else {
+        message = self.temp();
+        self.emit(mir::MirInstr::IConst(message, mir::MirTy::MString,
+            mir::Const::CStr("assertion failed")));
+    }
+    var panic_args: [Int] = [];
+    panic_args.push(message);
+    self.emit(mir::MirInstr::ICall(none, "tess_panic", panic_args, mir::MirTy::MUnit));
+    self.terminate(mir::MirTerm::TUnreachable);
+    self.switch_to(ok_block);
+    let dst = self.temp();
+    self.emit(mir::MirInstr::IConst(dst, mir::MirTy::MUnit, mir::Const::CUnit));
+    return some(dst);
 }
 
 pub fn lower_unary(self: &var Self, expr: ast::Expr, op: String, operand: ast::Expr) -> Int? {
@@ -1207,6 +1257,38 @@ pub fn lower_function(
     return;
 }
 
+/// Lower one root-module `test` block into `tess_test_<index>` (v0.5 M23C
+/// second slice), mirroring the reference `lower_test` (M22C).
+///
+/// Test bodies are ordinary blocks: no parameters, `Unit` return and no
+/// export. The index is the block's position among root `DTest` declarations,
+/// matching the CLI's TAP/JSON order and the `argv[1]` case selector emitted by
+/// the assembly backend's test wrapper.
+pub fn lower_test(
+    self: &var Self,
+    test_decl: ast::TestDecl,
+    index: Int,
+    program: &var mir::MirProgram,
+) -> Unit {
+    self.ret = mir::MirTy::MUnit;
+    self.lower_block(test_decl.body, true);
+    if (!self.is_terminated()) {
+        self.terminate(mir::MirTerm::TReturn(none));
+    }
+    var params: [mir::MirParam] = [];
+    var function_out = mir::MirFunction {
+        symbol: "tess_test_" + index.to_string(),
+        params: params,
+        ret: mir::MirTy::MUnit,
+        blocks: self.blocks,
+        locals: self.locals,
+        span: test_decl.span,
+        export: false,
+    };
+    program.functions.push(function_out);
+    return;
+}
+
 }
 
 pub fn collect_sigs(program: ast::Program) -> [MirFnSig] {
@@ -1251,9 +1333,26 @@ pub fn collect_sigs(program: ast::Program) -> [MirFnSig] {
 }
 
 pub fn lower_program(program: ast::Program, target: String) -> MirLowerOutput {
+    return lower_program_impl(program, target, false);
+}
+
+/// Lower a program for the bootstrap `tess test` path (v0.5 M23C second
+/// slice): root-module `test` blocks become `tess_test_<index>` functions in
+/// source order. Ordinary `build`/`run` keeps using `lower_program`, which
+/// skips them.
+pub fn lower_program_with_tests(program: ast::Program, target: String) -> MirLowerOutput {
+    return lower_program_impl(program, target, true);
+}
+
+pub fn lower_program_impl(
+    program: ast::Program,
+    target: String,
+    with_tests: Bool,
+) -> MirLowerOutput {
     let sigs = collect_sigs(program);
     var module = mir::mir_program_new(target);
     var errors: [String] = [];
+    var test_count = 0;
     var i = 0;
     while (i < program.decls.len()) {
         match (program.decls[i].kind) {
@@ -1264,6 +1363,18 @@ pub fn lower_program(program: ast::Program, target: String) -> MirLowerOutput {
                 while (e < lower.errors.len()) {
                     errors.push(lower.errors[e]);
                     e = e + 1;
+                }
+            }
+            case DTest(test_decl) => {
+                if (with_tests) {
+                    var lower = lower_new(sigs, mir::MirTy::MUnit);
+                    lower.lower_test(test_decl, test_count, &var module);
+                    var e = 0;
+                    while (e < lower.errors.len()) {
+                        errors.push(lower.errors[e]);
+                        e = e + 1;
+                    }
+                    test_count = test_count + 1;
                 }
             }
             case DImpl(_, _, _) => {
@@ -1285,5 +1396,6 @@ pub fn lower_program(program: ast::Program, target: String) -> MirLowerOutput {
         program: module,
         errors: errors,
         succeeded: errors.len() == 0,
+        test_count: test_count,
     };
 }

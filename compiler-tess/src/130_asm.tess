@@ -148,6 +148,28 @@ pub fn resolve_symbol(symbol: String) -> String? {
 // ---------------------------------------------------------------------------
 
 pub fn emit_program(program: mir::MirProgram, debug: Bool, json_errors: Bool) -> AsmOutput {
+    return emit_program_mode(program, debug, json_errors, false, 0);
+}
+
+/// Emit a bootstrap `tess test` executable (v0.5 M23C second slice): the
+/// `test_count` `tess_test_<index>` functions are selected through
+/// `tess_test_index` (`argv[1]`). No `main` function is required in the
+/// source. Mirrors the reference `emit_test_program` (M22C).
+pub fn emit_test_program(
+    program: mir::MirProgram,
+    json_errors: Bool,
+    test_count: Int,
+) -> AsmOutput {
+    return emit_program_mode(program, false, json_errors, true, test_count);
+}
+
+pub fn emit_program_mode(
+    program: mir::MirProgram,
+    debug: Bool,
+    json_errors: Bool,
+    test_mode: Bool,
+    test_count: Int,
+) -> AsmOutput {
     var errors: [String] = [];
     if (debug) {
         errors.push("E4020: bootstrap --emit-asm does not support --debug yet");
@@ -167,49 +189,51 @@ pub fn emit_program(program: mir::MirProgram, debug: Bool, json_errors: Bool) ->
         }
     }
 
-    var main_index = -1;
-    var f = 0;
-    while (f < program.functions.len()) {
-        if (program.functions[f].symbol == "tess_fn_main") {
-            main_index = f;
-        }
-        f = f + 1;
-    }
-    if (main_index < 0) {
-        errors.push("E3001: missing `main` function");
-        return AsmOutput { text: "", errors: errors };
-    }
-    let main_fn = program.functions[main_index];
-    if (main_fn.params.len() != 0) {
-        errors.push("E4008: `main` signatures with parameters are not supported by the MIR backend");
-        return AsmOutput { text: "", errors: errors };
-    }
     var result_main = false;
-    let ret_text = mir::mir_ty_text(main_fn.ret);
-    match (main_fn.ret) {
-        case MUnit => {}
-        case MPtr(inner) => {
-            match (inner) {
-                case MEnum(name) => {
-                    if (name.starts_with("Result<")) {
-                        result_main = true;
-                    } else {
+    var f = 0;
+    if (!test_mode) {
+        var main_index = -1;
+        while (f < program.functions.len()) {
+            if (program.functions[f].symbol == "tess_fn_main") {
+                main_index = f;
+            }
+            f = f + 1;
+        }
+        if (main_index < 0) {
+            errors.push("E3001: missing `main` function");
+            return AsmOutput { text: "", errors: errors };
+        }
+        let main_fn = program.functions[main_index];
+        if (main_fn.params.len() != 0) {
+            errors.push("E4008: `main` signatures with parameters are not supported by the MIR backend");
+            return AsmOutput { text: "", errors: errors };
+        }
+        let ret_text = mir::mir_ty_text(main_fn.ret);
+        match (main_fn.ret) {
+            case MUnit => {}
+            case MPtr(inner) => {
+                match (inner) {
+                    case MEnum(name) => {
+                        if (name.starts_with("Result<")) {
+                            result_main = true;
+                        } else {
+                            errors.push("E4008: the MIR backend supports `main` returning `Unit` or `Result<Unit, Error>`, found `"
+                                + ret_text + "`");
+                            return AsmOutput { text: "", errors: errors };
+                        }
+                    }
+                    default => {
                         errors.push("E4008: the MIR backend supports `main` returning `Unit` or `Result<Unit, Error>`, found `"
                             + ret_text + "`");
                         return AsmOutput { text: "", errors: errors };
                     }
                 }
-                default => {
-                    errors.push("E4008: the MIR backend supports `main` returning `Unit` or `Result<Unit, Error>`, found `"
-                        + ret_text + "`");
-                    return AsmOutput { text: "", errors: errors };
-                }
             }
-        }
-        default => {
-            errors.push("E4008: the MIR backend supports `main` returning `Unit` or `Result<Unit, Error>`, found `"
-                + ret_text + "`");
-            return AsmOutput { text: "", errors: errors };
+            default => {
+                errors.push("E4008: the MIR backend supports `main` returning `Unit` or `Result<Unit, Error>`, found `"
+                    + ret_text + "`");
+                return AsmOutput { text: "", errors: errors };
+            }
         }
     }
 
@@ -241,7 +265,11 @@ pub fn emit_program(program: mir::MirProgram, debug: Bool, json_errors: Bool) ->
         f = f + 1;
     }
 
-    text = text + emit_main_wrapper(json_errors, result_main, abi);
+    if (test_mode) {
+        text = text + emit_test_wrapper(json_errors, test_count, abi);
+    } else {
+        text = text + emit_main_wrapper(json_errors, result_main, abi);
+    }
     text = text + "\t.section .note.GNU-stack,\"\",@progbits\n";
     return AsmOutput { text: text, errors: errors };
 }
@@ -438,6 +466,53 @@ pub fn emit_main_wrapper(json_errors: Bool, result_main: Bool, abi: target::Targ
         out = out + "\tmovl $1, " + gp32 + "\n\tcall tess_exit\n";
     } else {
         out = out + "\txorl " + gp32 + ", " + gp32 + "\n\tcall tess_exit\n";
+    }
+    out = out + "\tleave\n\tret\n";
+    return out;
+}
+
+/// `tess test` entry wrapper (v0.5 M23C second slice), mirroring the reference
+/// `emit_test_wrapper` (M22C) byte-for-byte.
+///
+/// `argc`/`argv` are saved before calling `tess_set_args` because the C ABI
+/// does not preserve the argument registers across that call. `tess_test_index`
+/// reads `argv[1]`; the selected `tess_test_<n>` runs in its own process, and
+/// an out-of-range/missing selector exits 2 (never a silent pass).
+pub fn emit_test_wrapper(
+    json_errors: Bool,
+    test_count: Int,
+    abi: target::TargetAbi,
+) -> String {
+    let gp32 = target::gp_reg32(abi, 0);
+    let argc_reg = target::gp_reg32(abi, 0);
+    let argv_reg = target::gp_reg(abi, 1);
+    let frame: Int = target::main_frame_bytes(abi);
+    var out = "\t.text\n";
+    out = out + "\t.globl main\n\t.type main, @function\nmain:\n";
+    out = out + "\tpushq %rbp\n\tmovq %rsp, %rbp\n";
+    out = out + "\tsubq $" + frame.to_string() + ", %rsp\n";
+    out = out + "\tmovl " + argc_reg + ", -4(%rbp)\n";
+    out = out + "\tmovq " + argv_reg + ", -16(%rbp)\n";
+    out = out + "\tcall tess_set_args\n";
+    if (json_errors) {
+        out = out + "\tmovl $1, " + gp32 + "\n\tcall tess_set_json_errors\n";
+    }
+    out = out + "\tmovl -4(%rbp), " + argc_reg + "\n";
+    out = out + "\tmovq -16(%rbp), " + argv_reg + "\n";
+    out = out + "\tcall tess_test_index\n";
+    var index = 0;
+    while (index < test_count) {
+        out = out + "\tcmpq $" + index.to_string() + ", %rax\n";
+        out = out + "\tje .Ltess_test_case" + index.to_string() + "\n";
+        index = index + 1;
+    }
+    out = out + "\tmovl $2, " + gp32 + "\n\tcall tess_exit\n";
+    index = 0;
+    while (index < test_count) {
+        out = out + ".Ltess_test_case" + index.to_string() + ":\n";
+        out = out + "\tcall tess_test_" + index.to_string() + "\n";
+        out = out + "\txorl " + gp32 + ", " + gp32 + "\n\tcall tess_exit\n";
+        index = index + 1;
     }
     out = out + "\tleave\n\tret\n";
     return out;

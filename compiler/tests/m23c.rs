@@ -237,3 +237,213 @@ fn builtin_std_cli_path_and_string_run() {
         "a/b\ny.tess\n/x\nel\n2\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// M23C second slice: bootstrap `test` mode
+// ---------------------------------------------------------------------------
+
+fn test_fixture(name: &str) -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("test")
+        .join(name)
+}
+
+fn build_driver(driver: &str, output: &Path) {
+    let path = repo_root()
+        .join("compiler-tess")
+        .join("tests")
+        .join(driver);
+    let result = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(output)
+        .arg(&path)
+        .output()
+        .expect("run tessc build");
+    assert!(
+        result.status.success(),
+        "driver build failed:\n{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+fn run_driver(driver: &Path) -> String {
+    let output = Command::new(driver).output().expect("run driver");
+    assert!(
+        output.status.success(),
+        "driver failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("utf-8 stdout")
+}
+
+/// Reference test-mode assembly through the library API (`lower_test_program`
+/// + `emit_test_program`), which is the exact chain `tessc test` uses.
+fn reference_test_asm(source: &str, target: &str) -> String {
+    let (outcome, table) = tessc::check_source_typed(source);
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "frontend diagnostics: {:?}",
+        outcome.diagnostics
+    );
+    let program = tessc::lower::lower_test_program(&outcome.program, &table, target)
+        .expect("reference test lowering succeeds");
+    let test_count = outcome
+        .program
+        .decls
+        .iter()
+        .filter(|decl| matches!(decl, tessc::ast::Decl::Test(_)))
+        .count();
+    tessc::backend::x86_64::emit_test_program(&program, false, test_count)
+        .expect("reference test emission succeeds")
+}
+
+fn bootstrap_test_command(tess: &Path) -> Command {
+    let mut command = Command::new(tess);
+    command.env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"));
+    command.env("TESS_RUNTIME_ARCHIVE", runtime_archive());
+    command
+}
+
+#[test]
+fn bootstrap_test_asm_matches_reference() {
+    let dir = temp_dir("test-asm");
+    let driver = dir.join("driver");
+    build_driver("m23c_test_driver.tess", &driver);
+    let actual = run_driver(&driver);
+
+    let source = fs::read_to_string(test_fixture("ok.tess")).expect("read ok.tess");
+    let expected = reference_test_asm(&source, "x86_64-unknown-linux-gnu");
+    assert_eq!(actual, expected, "bootstrap test assembly differs");
+}
+
+#[test]
+fn bootstrap_test_asm_win64_matches_reference() {
+    let dir = temp_dir("test-asm-win64");
+    let driver = dir.join("driver");
+    build_driver("m23c_test_driver_win64.tess", &driver);
+    let actual = run_driver(&driver);
+
+    let source = fs::read_to_string(test_fixture("ok.tess")).expect("read ok.tess");
+    let expected = reference_test_asm(&source, "x86_64-pc-windows-msvc");
+    assert_eq!(actual, expected, "bootstrap Win64 test assembly differs");
+}
+
+#[test]
+fn bootstrap_test_asm_is_deterministic() {
+    let dir = temp_dir("test-deterministic");
+    let driver = dir.join("driver");
+    build_driver("m23c_test_driver.tess", &driver);
+    let first = run_driver(&driver);
+    let second = run_driver(&driver);
+    assert_eq!(first, second, "bootstrap test assembly is not deterministic");
+}
+
+#[test]
+fn bootstrap_test_tap_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let fixture = test_fixture("ok.tess");
+
+    let boot = bootstrap_test_command(compiler)
+        .arg("test")
+        .arg(&fixture)
+        .output()
+        .expect("run bootstrap test");
+    let reference = tessc()
+        .arg("test")
+        .arg(&fixture)
+        .output()
+        .expect("run tessc test");
+
+    assert_eq!(
+        String::from_utf8_lossy(&boot.stdout),
+        String::from_utf8_lossy(&reference.stdout),
+        "bootstrap TAP output differs"
+    );
+    assert_eq!(boot.status.code(), reference.status.code());
+    assert!(boot.status.success(), "bootstrap test suite failed");
+}
+
+#[test]
+fn bootstrap_test_failure_reports_and_continues() {
+    let compiler = bootstrap_compiler();
+    let fixture = test_fixture("fail.tess");
+
+    let boot = bootstrap_test_command(compiler)
+        .arg("test")
+        .arg(&fixture)
+        .output()
+        .expect("run bootstrap test");
+    let reference = tessc()
+        .arg("test")
+        .arg(&fixture)
+        .output()
+        .expect("run tessc test");
+
+    assert_eq!(boot.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&boot.stdout),
+        String::from_utf8_lossy(&reference.stdout),
+        "bootstrap failing TAP output differs"
+    );
+    let stdout = String::from_utf8_lossy(&boot.stdout);
+    assert!(stdout.contains("ok 1 - adds"));
+    assert!(stdout.contains("not ok 2 - fails"));
+    assert!(stdout.contains("ok 3 - again"), "third case must still run");
+}
+
+#[test]
+fn bootstrap_test_selector_rejects_unknown_case() {
+    let dir = temp_dir("test-selector");
+    let driver = dir.join("driver");
+    build_driver("m23c_test_driver.tess", &driver);
+    let assembly = run_driver(&driver);
+
+    let object = tessc::asm::assemble(&assembly, tessc::obj::ObjectFormat::Elf64)
+        .expect("assemble bootstrap test assembly");
+    let object_path = dir.join("tests.o");
+    fs::write(&object_path, object.write().expect("write object")).expect("write object");
+
+    let executable = dir.join("tests");
+    let link = Command::new(env!("CARGO_BIN_EXE_tess-link"))
+        .arg("-o")
+        .arg(&executable)
+        .arg(&object_path)
+        .arg(runtime_archive())
+        .output()
+        .expect("run tess-link");
+    assert!(
+        link.status.success(),
+        "test link failed:\n{}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+
+    let missing = Command::new(&executable).output().expect("run without selector");
+    assert_eq!(missing.status.code(), Some(2), "missing selector must exit 2");
+
+    let out_of_range = Command::new(&executable)
+        .arg("99")
+        .output()
+        .expect("run with out-of-range selector");
+    assert_eq!(
+        out_of_range.status.code(),
+        Some(2),
+        "out-of-range selector must exit 2"
+    );
+
+    for case in ["0", "1"] {
+        let run = Command::new(&executable)
+            .arg(case)
+            .output()
+            .expect("run valid case");
+        assert!(
+            run.status.success(),
+            "case {case} failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}
