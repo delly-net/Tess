@@ -227,14 +227,10 @@ fn runtime_archive_includes_process_and_is_deterministic() {
 
     let members = read_coff_archive(&a).expect("parse COFF archive");
     let names: Vec<String> = members.iter().map(|member| member.name.clone()).collect();
-    assert!(
-        names.contains(&"process.obj".to_string()),
-        "process.obj missing: {names:?}"
-    );
-    for excluded in ["plugin.obj", "plugin_os.obj"] {
+    for expected in ["process.obj", "plugin.obj", "plugin_os.obj"] {
         assert!(
-            !names.contains(&excluded.to_string()),
-            "{excluded} must not be part of the Windows runtime: {names:?}"
+            names.contains(&expected.to_string()),
+            "{expected} missing: {names:?}"
         );
     }
     let _ = fs::remove_dir_all(&dir);

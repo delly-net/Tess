@@ -185,13 +185,6 @@ pub fn generate_assembly(
             program.span,
         )]);
     }
-    if target.contains("windows") && options.plugin.is_some() {
-        return Err(vec![Diagnostic::error(
-            "E4020",
-            "plugin bridge builds are not supported on Windows x64 yet (v0.5 M22M boundary)",
-            program.span,
-        )]);
-    }
     if options.plugin.is_some() && options.debug {
         return Err(vec![Diagnostic::error(
             "E4020",
@@ -216,15 +209,18 @@ pub fn generate_assembly(
     };
     let mut extra = String::new();
     if let Some(plugin) = &options.plugin {
-        extra =
-            crate::bridge::append(&mut module, plugin, program.span).map_err(
-                |error| match error {
-                    BuildError::Diagnostics(diagnostics) => diagnostics,
-                    BuildError::Message(message) => {
-                        vec![Diagnostic::error("E4008", message, program.span)]
-                    }
-                },
-            )?;
+        extra = crate::bridge::append(
+            &mut module,
+            plugin,
+            program.span,
+            target.contains("windows"),
+        )
+        .map_err(|error| match error {
+            BuildError::Diagnostics(diagnostics) => diagnostics,
+            BuildError::Message(message) => {
+                vec![Diagnostic::error("E4008", message, program.span)]
+            }
+        })?;
     }
     let errors = module.verify();
     if !errors.is_empty() {

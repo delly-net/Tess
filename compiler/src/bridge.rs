@@ -1,4 +1,4 @@
-//! M22H: plugin bridge code generation (Linux x86-64).
+//! M22H/M22R: plugin bridge code generation (Linux x86-64 and Windows x64).
 //!
 //! Replaces the generated C bridge with MIR functions appended to the host
 //! program:
@@ -17,9 +17,12 @@
 //!   as `{data, len}` register pairs, call it indirectly, and turn a non-zero
 //!   `TessStatus` into the error `Result` built from `tess_abi_last_error`.
 //!
-//! `TessStrView`/`TessSliceView` are 16-byte `rax:rdx` aggregates that MIR
-//! cannot return; small hand-written assembly helpers copy their fields into
-//! caller stack slots instead. Only Linux x86-64 is supported.
+//! `TessStrView`/`TessSliceView` are 16-byte aggregates that MIR cannot
+//! return; small hand-written assembly helpers copy their fields into caller
+//! stack slots instead. Linux passes them in `rax:rdx`; on Win64 (M22R) the
+//! views are passed by reference, so the bridge allocates a 16-byte
+//! `{data, len}` block per call and releases it afterwards, and the helper
+//! variants use `rcx`/`rdx`/`r8` with Win64 shadow space.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -88,6 +91,7 @@ pub(crate) fn append(
     module: &mut MirProgram,
     build: &PluginBuild,
     span: Span,
+    windows: bool,
 ) -> Result<String, BuildError> {
     let calls = collect_calls(module);
     let mut strings = Strings::default();
@@ -120,6 +124,7 @@ pub(crate) fn append(
                     span,
                     &mut strings,
                     &mut globals,
+                    windows,
                 )?,
             };
             functions.push(bridge);
@@ -133,7 +138,11 @@ pub(crate) fn append(
     module.globals.extend(globals);
     module.functions.extend(functions);
     if build.mode == PluginMode::Dynamic {
-        extra.push_str(BRIDGE_HELPERS);
+        extra.push_str(if windows {
+            BRIDGE_HELPERS_WINDOWS
+        } else {
+            BRIDGE_HELPERS
+        });
     }
     extra.push_str(&strings.render());
     Ok(extra)
@@ -285,6 +294,7 @@ fn build_dynamic_bridge(
     span: Span,
     strings: &mut Strings,
     globals: &mut Vec<MirGlobal>,
+    windows: bool,
 ) -> Result<MirFunction, BuildError> {
     let path = spec.lib_path.as_ref().ok_or_else(|| {
         BuildError::Message(format!(
@@ -410,6 +420,10 @@ fn build_dynamic_bridge(
     builder.switch(call_block);
     let mut call_args: Vec<VReg> = Vec::new();
     let mut call_arg_types: Vec<MirTy> = Vec::new();
+    // Win64 passes 16-byte `TessStrView`/`TessSliceView` aggregates by
+    // reference. Each view is carried in a 16-byte heap block for the call and
+    // released once the wrapper has copied it (`view_frees`).
+    let mut view_frees: Vec<VReg> = Vec::new();
     for (index, param) in export.params.iter().enumerate() {
         let value = builder.function.params[index].reg;
         let ty = &arg_types[index];
@@ -426,10 +440,16 @@ fn build_dynamic_bridge(
                     ))
                 })?;
                 let (data, len) = string_fields(&mut builder, string);
-                call_args.push(data);
-                call_arg_types.push(MirTy::I64);
-                call_args.push(len);
-                call_arg_types.push(MirTy::I64);
+                if windows {
+                    let view = make_windows_view(&mut builder, data, len, &mut view_frees);
+                    call_args.push(view);
+                    call_arg_types.push(MirTy::ptr(MirTy::ptr(MirTy::U8)));
+                } else {
+                    call_args.push(data);
+                    call_arg_types.push(MirTy::I64);
+                    call_args.push(len);
+                    call_arg_types.push(MirTy::I64);
+                }
             }
             AbiTy::Slice(_) => {
                 let array = load_array(&mut builder, value, ty).ok_or_else(|| {
@@ -439,10 +459,16 @@ fn build_dynamic_bridge(
                     ))
                 })?;
                 let (data, len) = array_fields(&mut builder, array);
-                call_args.push(data);
-                call_arg_types.push(MirTy::I64);
-                call_args.push(len);
-                call_arg_types.push(MirTy::I64);
+                if windows {
+                    let view = make_windows_view(&mut builder, data, len, &mut view_frees);
+                    call_args.push(view);
+                    call_arg_types.push(MirTy::ptr(MirTy::ptr(MirTy::U8)));
+                } else {
+                    call_args.push(data);
+                    call_arg_types.push(MirTy::I64);
+                    call_args.push(len);
+                    call_arg_types.push(MirTy::I64);
+                }
             }
             AbiTy::StructRef { .. } => {
                 call_args.push(value);
@@ -476,6 +502,9 @@ fn build_dynamic_bridge(
         params: call_arg_types,
         ret: MirTy::I32,
     });
+    for view in &view_frees {
+        builder.call_unit("tess_free", vec![*view]);
+    }
 
     let zero = builder.const_i32(0);
     let errored = builder.compare(MirTy::I32, CmpPred::Ne, status, zero);
@@ -676,6 +705,28 @@ fn array_fields(builder: &mut Builder, array: VReg) -> (VReg, VReg) {
     let len = builder.load(MirTy::I64, len_addr);
     let data = builder.load(MirTy::I64, data_addr);
     (data, len)
+}
+
+/// Build the Win64 `TessStrView`/`TessSliceView` aggregate for one argument.
+///
+/// Win64 passes 16-byte aggregates by reference, so the bridge allocates a
+/// 16-byte block, stores `{data, len}` at offsets 0 and 8, and passes its
+/// address as a single argument (the shape the M22Q cdylib wrappers load).
+/// The block is recorded in `frees` and released after the indirect call.
+fn make_windows_view(builder: &mut Builder, data: VReg, len: VReg, frees: &mut Vec<VReg>) -> VReg {
+    let size = builder.const_i64(16);
+    let raw = builder.call("tess_alloc", vec![size], MirTy::I64);
+    frees.push(raw);
+    let data_ptr = builder.cast(data, MirTy::I64, MirTy::ptr(MirTy::U8), CastKind::Bitcast);
+    builder.store(MirTy::ptr(MirTy::U8), raw, data_ptr);
+    let len_addr = builder.ptr_offset(raw, 8, MirTy::ptr(MirTy::I64));
+    builder.store(MirTy::I64, len_addr, len);
+    builder.cast(
+        raw,
+        MirTy::I64,
+        MirTy::ptr(MirTy::ptr(MirTy::U8)),
+        CastKind::Bitcast,
+    )
 }
 
 fn copy_plugin_string(
@@ -893,6 +944,17 @@ impl Builder {
         slot
     }
 
+    fn ptr_offset(&mut self, base: VReg, offset: i64, ty: MirTy) -> VReg {
+        let dst = self.temp();
+        self.emit(MirInstr::PtrOffset {
+            dst,
+            ty,
+            base,
+            offset,
+        });
+        dst
+    }
+
     fn stack_addr(&mut self, slot: SlotId, pointee: MirTy) -> VReg {
         let dst = self.temp();
         self.emit(MirInstr::StackAddr {
@@ -1080,6 +1142,63 @@ tess_bridge_from_status_view:
 .Ltess_bridge_report_status:
 	movl %ebx, %edi
 	call tess_abi_result_from_status
+	popq %rbx
+	ret
+"#;
+
+/// Win64 variants of [`BRIDGE_HELPERS`]. Arguments arrive in rcx/rdx/r8 and
+/// every call site reserves 32 bytes of shadow space with 16-byte alignment.
+/// `tess_bridge_from_status_view` calls the plugin's `tess_abi_last_error`
+/// through the Win64 hidden sret pointer (rcx) and then forwards the view to
+/// `tess_abi_result_from_status`.
+const BRIDGE_HELPERS_WINDOWS: &str = r#"
+	.text
+tess_bridge_str_fields:
+	testq %rcx, %rcx
+	je .Ltess_bridge_str_empty
+	movq 8(%rcx), %rax
+	movq %rax, (%rdx)
+	movq 16(%rcx), %rax
+	movq %rax, (%r8)
+	ret
+.Ltess_bridge_str_empty:
+	xorl %eax, %eax
+	movq %rax, (%rdx)
+	movq %rax, (%r8)
+	ret
+
+tess_bridge_array_fields:
+	testq %rcx, %rcx
+	je .Ltess_bridge_array_empty
+	movq (%rcx), %rax
+	movq %rax, (%rdx)
+	movq 8(%rcx), %rax
+	movq %rax, (%r8)
+	ret
+.Ltess_bridge_array_empty:
+	xorl %eax, %eax
+	movq %rax, (%rdx)
+	movq %rax, (%r8)
+	ret
+
+tess_bridge_from_status_view:
+	pushq %rbx
+	subq $48, %rsp
+	movl %ecx, %ebx
+	testq %rdx, %rdx
+	je .Ltess_bridge_no_last_error
+	leaq 32(%rsp), %rcx
+	call *%rdx
+	movq 32(%rsp), %rdx
+	movq 40(%rsp), %r8
+	jmp .Ltess_bridge_report_status
+.Ltess_bridge_no_last_error:
+	xorl %edx, %edx
+	xorl %r8d, %r8d
+.Ltess_bridge_report_status:
+	movl %ebx, %ecx
+	call tess_abi_result_from_status
+	addq $48, %rsp
 	popq %rbx
 	ret
 "#;

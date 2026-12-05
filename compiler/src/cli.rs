@@ -144,7 +144,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M22Q)");
+                println!("tessc {VERSION} (M0-M22R)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -971,8 +971,9 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
 /// the same archive so `tessc link` can produce a static executable.
 ///
 /// M22M added the Windows x86-64 target (`tessrt.lib` from
-/// `runtime/platform/windows/{shim,start}.s`); M22O added `fs.tess` to that
-/// archive. Cross-target builds are rejected with `E4020`; the target must
+/// `runtime/platform/windows/{shim,start}.s`); M22O added `fs.tess`, M22P
+/// `process.tess` and M22R `plugin.tess` plus the Windows `plugin_os.s`
+/// member. Cross-target builds are rejected with `E4020`; the target must
 /// match the host.
 fn run_build_runtime(options: &Options) -> Result<u8, String> {
     build_runtime_archive(options, options.output.clone(), true)
@@ -1026,8 +1027,9 @@ fn build_runtime_archive(
         return Err(format!("entry shim not found: {}", start.display()));
     }
     // Both platforms ship an FFI guard member (M22Q added the CRT-free Windows
-    // `setjmp`/`longjmp` implementation used by cdylib wrappers). The dynamic
-    // plugin shim is libc/`dlopen` based and stays Linux-only.
+    // `setjmp`/`longjmp` implementation used by cdylib wrappers). M22R adds the
+    // Windows plugin loader member (`LoadLibraryW`/`GetProcAddress`), matching
+    // the Linux `dlopen`/`dlsym` shim; only plugin programs pull either in.
     let ffi_guard = runtime_dir
         .join("platform")
         .join(platform)
@@ -1039,7 +1041,7 @@ fn build_runtime_archive(
     if !ffi_guard.is_file() {
         return Err(format!("FFI guard shim not found: {}", ffi_guard.display()));
     }
-    if !windows_target && !plugin_os.is_file() {
+    if !plugin_os.is_file() {
         return Err(format!("plugin OS shim not found: {}", plugin_os.display()));
     }
 
@@ -1223,17 +1225,11 @@ fn build_runtime_archive(
         ),
     ];
 
-    // The Windows slice ships the platform-independent core modules plus the
-    // kernel32-backed `io`/`cli`/`panic`/`ffi`/`fs`/`process` paths. M22O added
-    // the W-API filesystem primitives to `platform/windows/shim.s`; M22P added
-    // the CreatePipe/CreateProcessW process primitives, so `process.tess` is
-    // compiled for Windows too. `plugin` still depends on POSIX APIs not
-    // covered yet; programs that reference it fail at link time.
-    let mut modules = modules;
-    if windows_target {
-        modules.retain(|(file, _)| !matches!(*file, "plugin.tess"));
-    }
-
+    // Both targets compile every core module. M22O added the W-API filesystem
+    // primitives to `platform/windows/shim.s`; M22P added the
+    // CreatePipe/CreateProcessW process primitives; M22R adds the
+    // LoadLibraryW/GetProcAddress plugin primitives in
+    // `platform/windows/plugin_os.s`, so `plugin.tess` is built for Windows too.
     let extension = object_format.extension();
     let mut members: Vec<(String, Vec<u8>)> = Vec::new();
     for (file, extern_pairs) in &modules {
@@ -1339,16 +1335,14 @@ fn build_runtime_archive(
         .map_err(|message| format!("tess-obj: ffi guard error: {message}"))?;
     members.push((format!("ffi_guard.{extension}"), ffi_guard_bytes));
 
-    if !windows_target {
-        let plugin_os_source = fs::read_to_string(&plugin_os)
-            .map_err(|err| format!("cannot read {}: {err}", plugin_os.display()))?;
-        let plugin_os_object = crate::asm::assemble(&plugin_os_source, object_format)
-            .map_err(|message| format!("tess-asm: plugin OS shim error: {message}"))?;
-        let plugin_os_bytes = plugin_os_object
-            .write()
-            .map_err(|message| format!("tess-obj: plugin OS shim error: {message}"))?;
-        members.push((format!("plugin_os.{extension}"), plugin_os_bytes));
-    }
+    let plugin_os_source = fs::read_to_string(&plugin_os)
+        .map_err(|err| format!("cannot read {}: {err}", plugin_os.display()))?;
+    let plugin_os_object = crate::asm::assemble(&plugin_os_source, object_format)
+        .map_err(|message| format!("tess-asm: plugin OS shim error: {message}"))?;
+    let plugin_os_bytes = plugin_os_object
+        .write()
+        .map_err(|message| format!("tess-obj: plugin OS shim error: {message}"))?;
+    members.push((format!("plugin_os.{extension}"), plugin_os_bytes));
 
     let start_source = fs::read_to_string(&start)
         .map_err(|err| format!("cannot read {}: {err}", start.display()))?;
@@ -2560,7 +2554,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M22Q, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22R, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...

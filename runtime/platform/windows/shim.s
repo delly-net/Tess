@@ -12,11 +12,11 @@
 # writer would emit `.pdata` unwind records for the `push rbp; mov rbp,rsp;
 # sub rsp,N` shape, which these hand-written leaf helpers do not follow.
 #
-# Scope (M22O): allocator state, console/file-descriptor I/O, filesystem
-# (open/close/seek/read/write/unlink/rmdir/getdents64 through the W API with
-# UTF-8 ↔ UTF-16 conversion), exit, command-line state and the FFI state block.
-# Process and plugin primitives are not provided on Windows yet; programs that
-# reference them fail closed at link time.
+# Scope (M22O/M22P/M22R): allocator state, console/file-descriptor I/O,
+# filesystem (open/close/seek/read/write/unlink/rmdir/getdents64 through the W
+# API with UTF-8 ↔ UTF-16 conversion), process primitives, exit, command-line
+# state and the FFI state block. The plugin loader primitives live in the
+# separately pulled `runtime/platform/windows/plugin_os.s` member (M22R).
 #
 # Directory enumeration keeps a single context (handle + FindFirstFile state +
 # search pattern). The runtime is single-threaded and `std::fs` never exposes

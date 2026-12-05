@@ -133,6 +133,8 @@ fn build_runtime_produces_a_deterministic_coff_archive() {
         "mem.obj",
         "panic.obj",
         "path.obj",
+        "plugin.obj",
+        "plugin_os.obj",
         "process.obj",
         "shim.obj",
         "start.obj",
@@ -141,12 +143,6 @@ fn build_runtime_produces_a_deterministic_coff_archive() {
         assert!(
             names.contains(&expected.to_string()),
             "missing {expected}: {names:?}"
-        );
-    }
-    for excluded in ["plugin.obj", "plugin_os.obj"] {
-        assert!(
-            !names.contains(&excluded.to_string()),
-            "{excluded} must not be part of the Windows runtime: {names:?}"
         );
     }
     let _ = fs::remove_dir_all(&dir);

@@ -52,6 +52,7 @@ const KERNEL32_IMPORTS: &[&str] = &[
     "FindClose",
     "FindFirstFileW",
     "FindNextFileW",
+    "FormatMessageW",
     "FreeLibrary",
     "GetCommandLineA",
     "GetCommandLineW",
