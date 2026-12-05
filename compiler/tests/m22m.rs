@@ -361,23 +361,7 @@ fn windows_boundaries_fail_closed() {
     )
     .expect("write source");
 
-    // Debug information is not produced for PE yet.
-    let output = self_hosted_command(&dir, &repo_runtime())
-        .arg("build")
-        .arg("--debug")
-        .arg("-o")
-        .arg(dir.join("debug.exe"))
-        .arg(&source)
-        .output()
-        .expect("run tessc build --debug");
-    // Human diagnostics are written to stdout, toolchain errors to stderr.
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(!output.status.success(), "debug builds must fail closed");
-    assert!(text.contains("E4020"), "output: {text}");
+    // M22T: PE debug information is now produced (see `tests/m22t.rs`).
 
     // Cross-target runtime builds are rejected.
     let output = self_hosted_command(&dir, &repo_runtime())

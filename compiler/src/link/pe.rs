@@ -20,9 +20,14 @@
 //! directory (index 2); without resource inputs the directory stays zero and
 //! no `.rsrc` section is emitted, so existing images are byte-identical.
 //!
-//! Scope: Windows x64 PE executables and DLLs. Debug/unwind input sections,
-//! ELF inputs and non-allowlisted imports fail closed; no system linker,
-//! `clang`, `ld` or `link.exe` is invoked.
+//! M22T merges `.debug_*` input sections into discardable output sections and
+//! writes their long names through a trailing COFF string table, so Windows
+//! images carry DWARF debug information directly (no PDB). Windows unwinding
+//! uses `.pdata`/`.xdata`; `.eh_frame` input still fails closed.
+//!
+//! Scope: Windows x64 PE executables and DLLs. `.eh_frame` input, ELF inputs
+//! and non-allowlisted imports fail closed; no system linker, `clang`, `ld` or
+//! `link.exe` is invoked.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -134,7 +139,7 @@ struct SymbolLocation {
 
 #[derive(Debug, Clone)]
 struct OutSection {
-    name: &'static str,
+    name: String,
     data: Vec<u8>,
     align: u64,
     characteristics: u32,
@@ -146,9 +151,9 @@ struct OutSection {
 }
 
 impl OutSection {
-    fn new(name: &'static str, characteristics: u32) -> Self {
+    fn new(name: impl Into<String>, characteristics: u32) -> Self {
         Self {
-            name,
+            name: name.into(),
             data: Vec::new(),
             align: 1,
             characteristics,
@@ -495,18 +500,49 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     ];
     outputs[3].is_bss = true;
 
+    // Debug sections (v0.5 M22T) are merged by name into dedicated discardable
+    // output sections appended after the fixed layout. Names are sorted so the
+    // output is deterministic regardless of input order.
+    let mut debug_names: BTreeSet<String> = BTreeSet::new();
+    for loaded_object in &loaded {
+        for section in &loaded_object.object.sections {
+            if section.kind == SectionKind::Debug {
+                debug_names.insert(section.name.clone());
+            }
+        }
+    }
+    let mut debug_outputs: BTreeMap<String, usize> = BTreeMap::new();
+    for name in debug_names {
+        let index = outputs.len();
+        outputs.push(OutSection::new(
+            name.clone(),
+            SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ | SCN_MEM_DISCARDABLE,
+        ));
+        debug_outputs.insert(name, index);
+    }
+
     let mut placements: Vec<Vec<Option<(usize, u64)>>> = Vec::with_capacity(loaded.len());
     for loaded_object in &loaded {
         let object = &loaded_object.object;
         let mut placement = vec![None; object.sections.len()];
         for section_index in 0..object.sections.len() {
             let section = &object.sections[section_index];
-            let Some(output_index) = output_index_for_kind(section.kind) else {
+            let output_index = if section.kind == SectionKind::Debug {
+                *debug_outputs.get(&section.name).expect("debug section output")
+            } else if let Some(output_index) = output_index_for_kind(section.kind) {
+                output_index
+            } else {
                 match section.kind {
                     SectionKind::NoteGnuStack => continue,
+                    SectionKind::EhFrame => {
+                        return Err(format!(
+                            "section `{}` in {} is not supported in PE output (Windows uses .pdata/.xdata unwind data)",
+                            section.name, loaded_object.origin
+                        ));
+                    }
                     _ => {
                         return Err(format!(
-                            "section `{}` in {} is not supported in PE output (debug/unwind data is M22 follow-up)",
+                            "section `{}` in {} is not supported in PE output",
                             section.name, loaded_object.origin
                         ));
                     }
@@ -939,12 +975,15 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         (outputs[8].rva, outputs[8].virtual_size)
     };
 
-    let sections: Vec<&OutSection> = outputs
+    let mut sections: Vec<&OutSection> = outputs
         .iter()
         .enumerate()
         .filter(|(index, output)| !output.data.is_empty() || (*index == 9 && has_base_reloc))
         .map(|(_, output)| output)
         .collect();
+    // Ascending RVA order: debug sections are appended after `.reloc` in the
+    // output vector but laid out before it in address space.
+    sections.sort_by_key(|section| section.rva);
 
     let text_raw = outputs[0].raw_size;
     let initialized_data = sections
@@ -1323,12 +1362,41 @@ fn write_image(
         put_u32(&mut file, at + 4, *size as u32)?;
     }
 
+    // Long section names (v0.5 M22T). PE section headers only hold eight
+    // bytes; longer names use `/offset` and a non-standard COFF string table
+    // appended after the raw sections (the lld-link convention that lets
+    // debuggers find `.debug_info` and friends). Offsets include the 4-byte
+    // string-table size header.
+    let mut strings: Vec<u8> = Vec::new();
+    let mut long_offsets: Vec<Option<u32>> = Vec::with_capacity(sections.len());
+    for section in sections {
+        if section.name.len() > 8 {
+            let offset = 4 + strings.len();
+            strings.extend_from_slice(section.name.as_bytes());
+            strings.push(0);
+            long_offsets.push(Some(offset as u32));
+        } else {
+            long_offsets.push(None);
+        }
+    }
+
     // Section table.
     let table = opt + OPTIONAL_HEADER_SIZE;
     for (index, section) in sections.iter().enumerate() {
         let at = table + index * 40;
-        let name = section.name.as_bytes();
-        file[at..at + name.len()].copy_from_slice(name);
+        if let Some(offset) = long_offsets[index] {
+            let name = format!("/{offset}");
+            if name.len() > 8 {
+                return Err(format!(
+                    "section name offset for `{}` does not fit in the PE section header",
+                    section.name
+                ));
+            }
+            file[at..at + name.len()].copy_from_slice(name.as_bytes());
+        } else {
+            let name = section.name.as_bytes();
+            file[at..at + name.len()].copy_from_slice(name);
+        }
         put_u32(&mut file, at + 8, section.virtual_size as u32)?;
         put_u32(&mut file, at + 12, section.rva as u32)?;
         put_u32(&mut file, at + 16, section.raw_size as u32)?;
@@ -1351,6 +1419,16 @@ fn write_image(
             file.resize(end, 0);
         }
         file[start..start + section.data.len()].copy_from_slice(&section.data);
+    }
+
+    // Append the COFF string table used by `/offset` section names. With
+    // `NumberOfSymbols = 0`, readers locate it at `PointerToSymbolTable + 0`.
+    if !strings.is_empty() {
+        let table_offset = file.len();
+        put_u32(&mut file, 0x4c, table_offset as u32)?; // PointerToSymbolTable
+        let total = 4 + strings.len();
+        file.extend_from_slice(&(total as u32).to_le_bytes());
+        file.extend_from_slice(&strings);
     }
     Ok(file)
 }

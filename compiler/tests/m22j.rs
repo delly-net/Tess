@@ -368,13 +368,23 @@ fn fails_closed_for_unsupported_inputs() {
     assert!(error.contains("COFF x64 objects only"), "{error}");
     let _ = fs::remove_dir_all(dir);
 
-    // Debug sections are not carried into PE output yet.
+    // M22T: debug sections are carried into PE output (long `.debug_*` names
+    // are covered by `tests/m22t.rs`); `.eh_frame` still fails closed.
     let debug = object(
-        ".text\n.globl _start\n.type _start, @function\n_start:\n    ret\n.section .debug_info\n.byte 1\n",
+        ".text\n.globl _start\n.type _start, @function\n_start:\n    ret\n.section .dbg\n.byte 1\n",
     );
     let (dir, result) = link_inputs("debug", &[debug], &[], None, false);
-    let error = result.expect_err("debug section must fail");
-    assert!(error.contains("not supported in PE output"), "{error}");
+    let (bytes, _) = result.expect("debug sections are merged since M22T");
+    let pe = Pe::parse(&bytes);
+    assert!(pe.section(".dbg").is_some(), "debug section must be merged");
+    let _ = fs::remove_dir_all(dir);
+
+    let unwind = object(
+        ".text\n.globl _start\n.type _start, @function\n_start:\n    ret\n.section .eh_frame\n.byte 1\n",
+    );
+    let (dir, result) = link_inputs("eh_frame", &[unwind], &[], None, false);
+    let error = result.expect_err("`.eh_frame` input must fail");
+    assert!(error.contains("Windows uses .pdata/.xdata"), "{error}");
     let _ = fs::remove_dir_all(dir);
 }
 

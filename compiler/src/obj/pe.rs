@@ -1,10 +1,14 @@
-//! Read-only PE32+ image and export-directory reader (v0.5 M22N).
+//! Read-only PE32+ image and export-directory reader (v0.5 M22N/M22T).
 //!
 //! `abi verify --library` uses this module to inspect Windows DLLs without
 //! loading them or invoking a C compiler. Only x86-64 PE32+ DLL images with a
 //! section table and an export directory are accepted; everything else fails
 //! closed with a stable error message. No timestamp or absolute path is read
 //! into any output, so two reads of the same image are byte-identical.
+//!
+//! M22T adds [`read_image`] for PE executables (debug builds carry `.debug_*`
+//! sections) and resolves `/offset` long section names through the trailing
+//! COFF string table referenced by `PointerToSymbolTable`.
 
 use super::{cstr_at, read_u16, read_u32, read_u64};
 
@@ -115,6 +119,17 @@ impl PeImage {
 /// Read a PE32+ DLL's sections, export directory and DLL name without loading
 /// or executing the image.
 pub fn read_dynamic(bytes: &[u8]) -> Result<PeImage, String> {
+    read_pe(bytes, true)
+}
+
+/// Read a PE32+ image (executable or DLL) without loading or executing it
+/// (v0.5 M22T). Export-directory data is optional for executables; DLL
+/// consumers should keep using [`read_dynamic`] to retain its strict checks.
+pub fn read_image(bytes: &[u8]) -> Result<PeImage, String> {
+    read_pe(bytes, false)
+}
+
+fn read_pe(bytes: &[u8], require_dll: bool) -> Result<PeImage, String> {
     if bytes.len() < 0x40 {
         return Err("truncated PE header".to_string());
     }
@@ -136,9 +151,11 @@ pub fn read_dynamic(bytes: &[u8]) -> Result<PeImage, String> {
         return Err(format!("unsupported PE machine 0x{machine:04x}"));
     }
     let section_count = read_u16(bytes, pe_offset + 6)? as usize;
+    let symbol_table_pointer = read_u32(bytes, pe_offset + 12)? as usize;
+    let symbol_count = read_u32(bytes, pe_offset + 16)? as usize;
     let optional_size = read_u16(bytes, pe_offset + 20)? as usize;
     let characteristics = read_u16(bytes, pe_offset + 22)?;
-    if characteristics & IMAGE_FILE_DLL == 0 {
+    if require_dll && characteristics & IMAGE_FILE_DLL == 0 {
         return Err("expected a PE DLL (IMAGE_FILE_DLL), found an executable image".to_string());
     }
 
@@ -167,9 +184,10 @@ pub fn read_dynamic(bytes: &[u8]) -> Result<PeImage, String> {
     }
     let export_rva = read_u32(bytes, export_entry)?;
     let export_size = read_u32(bytes, export_entry + 4)?;
-    if export_rva == 0 || export_size == 0 {
+    if (export_rva == 0 || export_size == 0) && require_dll {
         return Err("PE image has no export directory".to_string());
     }
+    let has_exports = export_rva != 0 && export_size != 0;
 
     let section_table = optional_end;
     let section_table_end = section_table
@@ -183,10 +201,31 @@ pub fn read_dynamic(bytes: &[u8]) -> Result<PeImage, String> {
         return Err("truncated PE section table".to_string());
     }
 
+    // COFF string table for `/offset` long section names (v0.5 M22T). It
+    // follows the symbol table; images written by `tess-link` set
+    // `PointerToSymbolTable` to its start with `NumberOfSymbols = 0`.
+    let string_table = if symbol_table_pointer != 0 {
+        let offset = symbol_table_pointer
+            .checked_add(symbol_count.saturating_mul(18))
+            .ok_or_else(|| "COFF string table overflow".to_string())?;
+        bytes.get(offset..).and_then(|tail| {
+            if tail.len() < 4 {
+                return None;
+            }
+            let size = read_u32(tail, 0).ok()? as usize;
+            if size < 4 || size > tail.len() {
+                return None;
+            }
+            Some(&tail[..size])
+        })
+    } else {
+        None
+    };
+
     let mut sections = Vec::with_capacity(section_count);
     for index in 0..section_count {
         let base = section_table + index * 40;
-        let name = section_name(&bytes[base..base + 8]);
+        let name = section_name(&bytes[base..base + 8], string_table);
         let virtual_size = read_u32(bytes, base + 8)?;
         let virtual_address = read_u32(bytes, base + 12)?;
         let raw_size = read_u32(bytes, base + 16)?;
@@ -214,53 +253,60 @@ pub fn read_dynamic(bytes: &[u8]) -> Result<PeImage, String> {
         });
     }
 
-    let directory = rva_slice(bytes, &sections, export_rva, EXPORT_DIRECTORY_SIZE)?;
-    let name_rva = read_u32(directory, 12)?;
-    let base = read_u32(directory, 16)?;
-    let function_count = read_u32(directory, 20)? as usize;
-    let name_count = read_u32(directory, 24)? as usize;
-    let eat_rva = read_u32(directory, 28)?;
-    let names_rva = read_u32(directory, 32)?;
-    let ordinals_rva = read_u32(directory, 36)?;
-    if function_count == 0 || name_count == 0 {
-        return Err("PE export directory has no named exports".to_string());
-    }
-    let eat = rva_slice(bytes, &sections, eat_rva, function_count * 4)?;
-    let names = rva_slice(bytes, &sections, names_rva, name_count * 4)?;
-    let ordinals = rva_slice(bytes, &sections, ordinals_rva, name_count * 2)?;
+    let mut exports: Vec<PeExport> = Vec::new();
+    let mut dll_name = None;
+    if has_exports {
+        let directory = rva_slice(bytes, &sections, export_rva, EXPORT_DIRECTORY_SIZE)?;
+        let name_rva = read_u32(directory, 12)?;
+        let base = read_u32(directory, 16)?;
+        let function_count = read_u32(directory, 20)? as usize;
+        let name_count = read_u32(directory, 24)? as usize;
+        let eat_rva = read_u32(directory, 28)?;
+        let names_rva = read_u32(directory, 32)?;
+        let ordinals_rva = read_u32(directory, 36)?;
+        if function_count == 0 || name_count == 0 {
+            if require_dll {
+                return Err("PE export directory has no named exports".to_string());
+            }
+        } else {
+            let eat = rva_slice(bytes, &sections, eat_rva, function_count * 4)?;
+            let names = rva_slice(bytes, &sections, names_rva, name_count * 4)?;
+            let ordinals = rva_slice(bytes, &sections, ordinals_rva, name_count * 2)?;
 
-    let mut exports: Vec<PeExport> = Vec::with_capacity(name_count);
-    let mut seen = std::collections::BTreeSet::new();
-    for index in 0..name_count {
-        let name_rva = read_u32(names, index * 4)?;
-        let ordinal_index = read_u16(ordinals, index * 2)? as usize;
-        if ordinal_index >= function_count {
-            return Err(format!("PE export ordinal {ordinal_index} is out of range"));
-        }
-        let name = rva_cstr(bytes, &sections, name_rva)?;
-        if name.is_empty() || !seen.insert(name.clone()) {
-            continue;
-        }
-        let rva = read_u32(eat, ordinal_index * 4)?;
-        let function = rva != 0 && executable_rva(&sections, rva);
-        exports.push(PeExport {
-            name,
-            rva,
-            ordinal: base.wrapping_add(ordinal_index as u32),
-            function,
-        });
-    }
-    exports.sort_by(|left, right| {
-        left.name
-            .cmp(&right.name)
-            .then_with(|| left.rva.cmp(&right.rva))
-    });
+            exports.reserve(name_count);
+            let mut seen = std::collections::BTreeSet::new();
+            for index in 0..name_count {
+                let name_rva = read_u32(names, index * 4)?;
+                let ordinal_index = read_u16(ordinals, index * 2)? as usize;
+                if ordinal_index >= function_count {
+                    return Err(format!("PE export ordinal {ordinal_index} is out of range"));
+                }
+                let name = rva_cstr(bytes, &sections, name_rva)?;
+                if name.is_empty() || !seen.insert(name.clone()) {
+                    continue;
+                }
+                let rva = read_u32(eat, ordinal_index * 4)?;
+                let function = rva != 0 && executable_rva(&sections, rva);
+                exports.push(PeExport {
+                    name,
+                    rva,
+                    ordinal: base.wrapping_add(ordinal_index as u32),
+                    function,
+                });
+            }
+            exports.sort_by(|left, right| {
+                left.name
+                    .cmp(&right.name)
+                    .then_with(|| left.rva.cmp(&right.rva))
+            });
 
-    let dll_name = if name_rva == 0 {
-        None
-    } else {
-        Some(rva_cstr(bytes, &sections, name_rva)?)
-    };
+            dll_name = if name_rva == 0 {
+                None
+            } else {
+                Some(rva_cstr(bytes, &sections, name_rva)?)
+            };
+        }
+    }
 
     Ok(PeImage {
         image_base,
@@ -270,9 +316,20 @@ pub fn read_dynamic(bytes: &[u8]) -> Result<PeImage, String> {
     })
 }
 
-fn section_name(raw: &[u8]) -> String {
+fn section_name(raw: &[u8], string_table: Option<&[u8]>) -> String {
     let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
-    String::from_utf8_lossy(&raw[..end]).into_owned()
+    let name = String::from_utf8_lossy(&raw[..end]).into_owned();
+    if let Some(offset) = name
+        .strip_prefix('/')
+        .and_then(|digits| digits.parse::<usize>().ok())
+    {
+        if let Some(table) = string_table {
+            if offset < table.len() {
+                return cstr_at(table, offset);
+            }
+        }
+    }
+    name
 }
 
 fn rva_to_offset(sections: &[PeSection], rva: u32) -> Option<usize> {

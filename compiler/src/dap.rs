@@ -121,10 +121,14 @@ fn build_debug_binary(
         "program"
     });
 
-    // v0.5 M22E: on the supported Linux x86-64 host the debug build uses the
-    // self-hosted assembler/linker and emits DWARF, so `tess dap` no longer
-    // needs GNU `as` or a C compiler. Other hosts keep the transitional path.
-    let runtime_archive = if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+    // v0.5 M22E/M22T: on the supported Linux and Windows x86-64 hosts the
+    // debug build uses the self-hosted assembler/linker and emits DWARF, so
+    // `tess dap` no longer needs GNU `as` or a C compiler. Other hosts keep
+    // the transitional path.
+    let runtime_archive = if cfg!(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )) {
         Some(crate::cli::host_runtime_archive().map_err(DapBuildError::Tool)?)
     } else {
         None

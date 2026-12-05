@@ -144,7 +144,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M22S)");
+                println!("tessc {VERSION} (M0-M22T)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -2554,7 +2554,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M22S, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22T, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
@@ -2589,7 +2589,7 @@ fn print_help() {
            --emit-obj              Also write the object file (`.o`/`.obj`, M20)
            --no-link               Stop after the highest requested artifact (`--emit-*`)
            --rebuild-runtime       Rebuild `runtime/prebuilt/<triple>/libtessrt.a` first (M21F/M21H)
-           --debug                 Emit DWARF line/info tables and .eh_frame (self-hosted)
+           --debug                 Emit DWARF line/info tables (`.eh_frame` on ELF; PE carries `.debug_*`)
            --json-errors           Report runtime panics as JSON Lines (§7.3)
            --check                 `fmt`: report files that would change, exit 1
            --format=tap|json       Test report format (default tap)

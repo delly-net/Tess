@@ -8,9 +8,12 @@
 //! pointer rule). Address operands are emitted as relocations so `tess-link`
 //! can patch them with the final executable addresses.
 //!
-//! Scope: ELF64 Linux x86-64 only. No local-variable location lists, no
-//! `.debug_ranges`, no PDB; section contents are deterministic (fixed order,
-//! no timestamps, only the final path component is stored).
+//! Scope: ELF64 Linux x86-64 and COFF x64 (Windows) objects. Linux also gets a
+//! minimal `.eh_frame`; Windows uses the COFF writer's `.pdata`/`.xdata`
+//! unwind data and only carries the `.debug_*` sections. No local-variable
+//! location lists, no `.debug_ranges`, no PDB; section contents are
+//! deterministic (fixed order, no timestamps, only the final path component is
+//! stored).
 
 use crate::asm::DebugInfo;
 use crate::obj::{ObjectFile, ObjectFormat, RelocKind, Relocation, SectionKind};
@@ -60,14 +63,15 @@ struct FunctionRange<'a> {
     prologue_size: u32,
 }
 
-/// Append `.debug_*` and `.eh_frame` sections to `object` (v0.5 M22E).
+/// Append `.debug_*` (and, for ELF64, `.eh_frame`) sections to `object`
+/// (v0.5 M22E/M22T).
 pub fn attach(object: &mut ObjectFile, info: &DebugInfo) -> Result<(), String> {
-    if object.format != ObjectFormat::Elf64 {
-        return Err(
-            "E4020: DWARF debug information is currently generated for ELF64 Linux x86-64 only"
-                .to_string(),
-        );
-    }
+    let emit_eh_frame = match object.format {
+        ObjectFormat::Elf64 => true,
+        // Windows x64 uses the COFF writer's `.pdata`/`.xdata` unwind data;
+        // only the DWARF debug sections are appended (v0.5 M22T).
+        ObjectFormat::CoffX64 => false,
+    };
     let Some(text_index) = object
         .sections
         .iter()
@@ -119,7 +123,11 @@ pub fn attach(object: &mut ObjectFile, info: &DebugInfo) -> Result<(), String> {
     let debug_abbrev = build_debug_abbrev();
     let (debug_info, info_relocs) =
         build_debug_info(&functions, producer_offset, file_offset, &name_offsets);
-    let (eh_frame, eh_relocs) = build_eh_frame(&functions);
+    let eh_frame = if emit_eh_frame {
+        Some(build_eh_frame(&functions))
+    } else {
+        None
+    };
 
     append_section(
         object,
@@ -169,22 +177,24 @@ pub fn attach(object: &mut ObjectFile, info: &DebugInfo) -> Result<(), String> {
         debug_str,
         Vec::new(),
     );
-    append_section(
-        object,
-        ".eh_frame",
-        SectionKind::EhFrame,
-        8,
-        eh_frame,
-        eh_relocs
-            .into_iter()
-            .map(|(offset, symbol)| Relocation {
-                offset,
-                symbol,
-                kind: RelocKind::Pc32,
-                addend: 0,
-            })
-            .collect(),
-    );
+    if let Some((eh_frame, eh_relocs)) = eh_frame {
+        append_section(
+            object,
+            ".eh_frame",
+            SectionKind::EhFrame,
+            8,
+            eh_frame,
+            eh_relocs
+                .into_iter()
+                .map(|(offset, symbol)| Relocation {
+                    offset,
+                    symbol,
+                    kind: RelocKind::Pc32,
+                    addend: 0,
+                })
+                .collect(),
+        );
+    }
     Ok(())
 }
 
