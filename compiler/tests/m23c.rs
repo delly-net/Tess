@@ -673,3 +673,187 @@ fn build_runtime_rejects_non_host_target() {
     );
     assert!(!output.exists(), "no archive must be written on failure");
 }
+
+// ---------------------------------------------------------------------------
+// M23C fourth slice: `format`, range `for` and character literals
+// ---------------------------------------------------------------------------
+
+fn emit_mir_with(compiler: &Path, source: &Path, dir: &Path, stem: &str) -> String {
+    let output = dir.join(stem);
+    let result = Command::new(compiler)
+        .arg("build")
+        .arg("--emit-mir")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output)
+        .arg(source)
+        .env("PATH", "")
+        .output()
+        .expect("run --emit-mir");
+    assert!(
+        result.status.success(),
+        "--emit-mir failed:\n{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    fs::read_to_string(output.with_extension("mir")).expect("read emitted MIR")
+}
+
+fn emit_asm_with(compiler: &Path, source: &Path, dir: &Path, stem: &str) -> String {
+    let output = dir.join(stem);
+    let result = Command::new(compiler)
+        .arg("build")
+        .arg("--emit-asm")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output)
+        .arg(source)
+        .env("PATH", "")
+        .output()
+        .expect("run --emit-asm");
+    assert!(
+        result.status.success(),
+        "--emit-asm failed:\n{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    fs::read_to_string(output.with_extension("s")).expect("read emitted assembly")
+}
+
+fn reference_asm(source: &Path) -> String {
+    let text = fs::read_to_string(source).expect("read fixture source");
+    let (outcome, table) = tessc::check_source_typed(&text);
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "frontend diagnostics: {:?}",
+        outcome.diagnostics
+    );
+    let program = tessc::lower::lower_program(&outcome.program, &table, "x86_64-unknown-linux-gnu")
+        .expect("reference lowering succeeds");
+    tessc::backend::x86_64::emit_program(&program, false).expect("reference emission succeeds")
+}
+
+fn basics_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("run")
+        .join("m7")
+        .join("basics.tess")
+}
+
+fn build_and_run_bootstrap(compiler: &Path, source: &Path, app: &Path) -> String {
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(app)
+        .arg(source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(app).output().expect("run built executable");
+    assert!(
+        run.status.success(),
+        "built executable failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    String::from_utf8(run.stdout).expect("utf-8 stdout")
+}
+
+#[test]
+fn bootstrap_format_range_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("format-range-mir");
+    let source = basics_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap MIR differs for format/range fixture");
+}
+
+#[test]
+fn bootstrap_format_range_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("format-range-asm");
+    let source = basics_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(actual, expected, "bootstrap assembly differs for format/range fixture");
+}
+
+#[test]
+fn bootstrap_format_range_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("format-range-run");
+    let source = basics_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, "5 13\n");
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app).output().expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), output);
+}
+
+#[test]
+fn bootstrap_char_literal_matches_and_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("char-literal");
+    let source = dir.join("char.tess");
+    fs::write(
+        &source,
+        "fn main() -> Unit {\n\
+         \x20   let a: Char = 'a';\n\
+         \x20   let nl: Char = '\\n';\n\
+         \x20   print(format(\"{}{}\", a, nl));\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write char fixture");
+
+    let actual_mir = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected_mir = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual_mir, expected_mir, "bootstrap MIR differs for char fixture");
+
+    let actual_asm = emit_asm_with(compiler, &source, &dir, "boot-asm");
+    let expected_asm = reference_asm(&source);
+    assert_eq!(actual_asm, expected_asm, "bootstrap assembly differs for char fixture");
+
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, "a\n");
+}
+
+#[test]
+fn bootstrap_format_range_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("format-range-deterministic");
+    let source = basics_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
+}

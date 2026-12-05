@@ -104,6 +104,24 @@ pub fn ascii_code(ch: String) -> Int {
     return -1;
 }
 
+/// Minimal-width lowercase hexadecimal, matching the reference backend's
+/// `movl $0x{:x}, %eax` character constant emission (no zero padding).
+pub fn hex_min(value: Int) -> String {
+    if (value == 0) {
+        return "0";
+    }
+    let digits = "0123456789abcdef";
+    let chars = digits.chars();
+    var out = "";
+    var rest = value;
+    while (rest > 0) {
+        let digit = rest % 16;
+        out = chars[digit] + out;
+        rest = rest / 16;
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Symbol handling
 // ---------------------------------------------------------------------------
@@ -1000,7 +1018,7 @@ pub fn emit_const(
             if (code < 0) {
                 return asm_error("E4008: non-ASCII character literal is not supported by the bootstrap M23B assembly slice");
             }
-            out = out + "\tmovl $0x" + mir::hex32(code) + ", %eax\n";
+            out = out + "\tmovl $0x" + hex_min(code) + ", %eax\n";
         }
         case CStr(text) => {
             let index: Int = mir::index_of_string(self.strings, text);
