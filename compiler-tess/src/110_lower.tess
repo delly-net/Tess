@@ -43,6 +43,9 @@ pub struct MirLower {
     pub var ret: mir::MirTy,
     pub var errors: [String],
     pub var sigs: [MirFnSig],
+    /// Nesting depth of `unsafe` blocks (v0.5 M23C third slice). The M21A
+    /// memory intrinsics are rejected outside an `unsafe` block.
+    pub var unsafe_depth: Int,
 }
 
 pub struct MirLowerOutput {
@@ -131,7 +134,7 @@ pub fn lower_type_expr(ty: ast::TypeExpr) -> mir::MirTy? {
 /// Return type of the runtime builtins this M23A cut understands. Calls are
 /// emitted by name; the backend/linker resolves them later.
 pub fn builtin_ret(name: String) -> mir::MirTy? {
-    if (name == "print" || name == "eprint" || name == "eprintln") {
+    if (name == "print" || name == "eprint" || name == "eprintln" || name == "panic") {
         return some(mir::MirTy::MUnit);
     }
     if (name == "format") {
@@ -183,6 +186,7 @@ pub fn lower_new(sigs: [MirFnSig], ret: mir::MirTy) -> MirLower {
         ret: ret,
         errors: errors,
         sigs: sigs,
+        unsafe_depth: 0,
     };
 }
 
@@ -401,6 +405,29 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
                 case none => {}
             }
         }
+        case EUnary(op, operand) => {
+            if (op == "!") {
+                return some(mir::MirTy::MBool);
+            }
+            return self.expr_ty(operand, hint);
+        }
+        case EBinary(op, left, right) => {
+            if (op == "==" || op == "!=" || op == "<" || op == "<="
+                || op == ">" || op == ">=" || op == "&&" || op == "||") {
+                return some(mir::MirTy::MBool);
+            }
+            match (self.expr_ty(left, hint)) {
+                case some(value) => { return some(value); }
+                case none => {}
+            }
+            return self.expr_ty(right, hint);
+        }
+        case EParen(inner) => {
+            return self.expr_ty(inner, hint);
+        }
+        case ECast(_, ty, _) => {
+            return lower_type_expr(ty);
+        }
         default => {}
     }
     return lower_expr_ty(expr, hint, self.sigs);
@@ -579,9 +606,22 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                 }
             }
         }
-        case EFloat(_) => {
-            self.fail("floating-point literals are not supported by M23A lowering", expr.span);
-            return none;
+        case EFloat(text) => {
+            if (text.ends_with("f32")) {
+                self.fail("float32 literals are not supported by the bootstrap runtime slice", expr.span);
+                return none;
+            }
+            match (f64_bits_from_text(text)) {
+                case some(bits) => {
+                    let dst = self.temp();
+                    self.emit(mir::MirInstr::IConst(dst, mir::MirTy::MF64, mir::Const::CF64(bits)));
+                    return some(dst);
+                }
+                case none => {
+                    self.fail("invalid float literal `" + text + "`", expr.span);
+                    return none;
+                }
+            }
         }
         case EStr(text) => {
             let dst = self.temp();
@@ -625,6 +665,17 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
         case ECast(inner, ty, _) => {
             return self.lower_cast(expr, inner, ty);
         }
+        case EUnsafe(block) => {
+            // v0.5 M23C third slice: `unsafe` blocks have the same value
+            // semantics as reference lowering (Unit) but raise the depth that
+            // gates the M21A memory intrinsics.
+            self.unsafe_depth = self.unsafe_depth + 1;
+            self.lower_block(block, true);
+            self.unsafe_depth = self.unsafe_depth - 1;
+            let unit = self.temp();
+            self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
+            return some(unit);
+        }
         default => {
             self.fail("unsupported expression in M23A lowering", expr.span);
             return none;
@@ -650,6 +701,11 @@ pub fn lower_call(
             // `tess_panic`); mirror the reference `lower_assert` (M23C).
             if (name == "assert") {
                 return self.lower_assert(expr, args);
+            }
+            // M21A memory intrinsics lower to dedicated MIR instructions
+            // (v0.5 M23C third slice).
+            if (is_unsafe_builtin(name)) {
+                return self.lower_unsafe_builtin(expr, name, args);
             }
             var ret = hint;
             var symbol = name;
@@ -743,6 +799,92 @@ pub fn lower_assert(self: &var Self, expr: ast::Expr, args: [ast::Expr]) -> Int?
     let dst = self.temp();
     self.emit(mir::MirInstr::IConst(dst, mir::MirTy::MUnit, mir::Const::CUnit));
     return some(dst);
+}
+
+pub fn unsafe_unit(self: &var Self) -> Int {
+    let unit = self.temp();
+    self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
+    return unit;
+}
+
+/// Lower one M21A memory intrinsic, mirroring
+/// `compiler/src/lower.rs::lower_unsafe_builtin`.
+pub fn lower_unsafe_builtin(
+    self: &var Self,
+    expr: ast::Expr,
+    name: String,
+    args: [ast::Expr],
+) -> Int? {
+    if (self.unsafe_depth == 0) {
+        self.fail("unsafe builtin `" + name
+            + "` is only allowed inside an `unsafe` block", expr.span);
+        return none;
+    }
+    var regs: [Int] = [];
+    var i = 0;
+    while (i < args.len()) {
+        match (self.lower_expr(args[i], none)) {
+            case some(value) => { regs.push(value); }
+            case none => { return none; }
+        }
+        i = i + 1;
+    }
+    var wanted = 3;
+    if (name == "ptr_from_int" || name == "ptr_to_int" || name == "load_u8"
+        || name == "load_i64") {
+        wanted = 1;
+    } else if (name == "ptr_add" || name == "store_u8" || name == "store_i64") {
+        wanted = 2;
+    }
+    if (regs.len() != wanted) {
+        self.fail("`" + name + "` expects " + wanted.to_string() + " argument(s)", expr.span);
+        return none;
+    }
+    if (name == "ptr_from_int" || name == "ptr_to_int") {
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ICopy(dst, mir::MirTy::MI64, regs[0]));
+        return some(dst);
+    }
+    if (name == "ptr_add") {
+        let dst = self.temp();
+        self.emit(mir::MirInstr::IBinary(dst, mir::MirTy::MI64, mir::BinOp::BAdd,
+            regs[0], regs[1], false));
+        return some(dst);
+    }
+    if (name == "load_u8") {
+        let raw = self.temp();
+        self.emit(mir::MirInstr::ILoad(raw, mir::MirTy::MU8, regs[0]));
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ICast(dst, mir::MirTy::MU8, mir::MirTy::MI64,
+            mir::CastKind::KZExt, raw));
+        return some(dst);
+    }
+    if (name == "load_i64") {
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ILoad(dst, mir::MirTy::MI64, regs[0]));
+        return some(dst);
+    }
+    if (name == "store_u8") {
+        let byte = self.temp();
+        self.emit(mir::MirInstr::ICast(byte, mir::MirTy::MI64, mir::MirTy::MU8,
+            mir::CastKind::KTrunc, regs[1]));
+        self.emit(mir::MirInstr::IStore(mir::MirTy::MU8, regs[0], byte));
+        return some(self.unsafe_unit());
+    }
+    if (name == "store_i64") {
+        self.emit(mir::MirInstr::IStore(mir::MirTy::MI64, regs[0], regs[1]));
+        return some(self.unsafe_unit());
+    }
+    if (name == "memcpy") {
+        self.emit(mir::MirInstr::IMemCopy(regs[0], regs[1], regs[2]));
+        return some(self.unsafe_unit());
+    }
+    if (name == "memmove") {
+        self.emit(mir::MirInstr::IMemMove(regs[0], regs[1], regs[2]));
+        return some(self.unsafe_unit());
+    }
+    self.emit(mir::MirInstr::IMemSet(regs[0], regs[1], regs[2]));
+    return some(self.unsafe_unit());
 }
 
 pub fn lower_unary(self: &var Self, expr: ast::Expr, op: String, operand: ast::Expr) -> Int? {
@@ -901,6 +1043,12 @@ pub fn lower_cast(self: &var Self, expr: ast::Expr, inner: ast::Expr, ty: ast::T
             var kind = mir::CastKind::KBitcast;
             if (mir::mir_ty_is_integer(from) && mir::mir_ty_is_integer(to)) {
                 kind = mir::CastKind::KTrunc;
+            } else if (mir::mir_ty_is_integer(from) && mir_ty_is_float(to)) {
+                kind = mir::CastKind::KIntToFloat;
+            } else if (mir_ty_is_float(from) && mir::mir_ty_is_integer(to)) {
+                kind = mir::CastKind::KFloatToInt;
+            } else if (mir_ty_is_float(from) && mir_ty_is_float(to)) {
+                kind = mir::CastKind::KBitcast;
             }
             let dst = self.temp();
             self.emit(mir::MirInstr::ICast(dst, from, to, kind, value));
@@ -1291,6 +1439,391 @@ pub fn lower_test(
 
 }
 
+/// True for the M21A memory intrinsics (v0.5 M23C third slice).
+pub fn is_unsafe_builtin(name: String) -> Bool {
+    return name == "ptr_from_int" || name == "ptr_to_int" || name == "ptr_add"
+        || name == "load_u8" || name == "store_u8"
+        || name == "load_i64" || name == "store_i64"
+        || name == "memcpy" || name == "memmove" || name == "memset";
+}
+
+// ---------------------------------------------------------------------------
+// Decimal Float64 literals (v0.5 M23C third slice)
+//
+// The bootstrap MIR constants carry IEEE-754 bit patterns. The language has no
+// float-to-bits builtin, so literals are converted with integer arithmetic:
+// non-negative decimal exponents go through a small base-2^32 big integer;
+// negative exponents use a 64-bit integer/remainder division. Values outside
+// the supported range fail closed (returning `none`).
+
+pub fn mir_ty_is_float(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MF32 => { return true; }
+        case MF64 => { return true; }
+        default => { return false; }
+    }
+}
+
+pub fn float_digit_value(ch: String) -> Int {
+    if (ch >= "0" && ch <= "9") {
+        match (ch.parse_int()) {
+            case some(value) => { return value; }
+            case none => { return 0 - 1; }
+        }
+    }
+    return 0 - 1;
+}
+
+pub fn drop_last_char(text: String) -> String {
+    let chars = text.chars();
+    var out = "";
+    var i = 0;
+    while (i + 1 < chars.len()) {
+        out = out + chars[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn drop_first_chars(text: String, count: Int) -> String {
+    let chars = text.chars();
+    var out = "";
+    var i = count;
+    while (i < chars.len()) {
+        out = out + chars[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn big_from_digits(digits: String) -> [Int] {
+    var limbs: [Int] = [];
+    limbs.push(0);
+    let chars = digits.chars();
+    var i = 0;
+    while (i < chars.len()) {
+        let digit = float_digit_value(chars[i]);
+        if (digit >= 0) {
+            var carry = digit;
+            var l = 0;
+            while (l < limbs.len()) {
+                let value = limbs[l] * 10 + carry;
+                limbs.set(l, value & 4294967295);
+                carry = value >> 32;
+                l = l + 1;
+            }
+            if (carry > 0) {
+                limbs.push(carry);
+            }
+        }
+        i = i + 1;
+    }
+    return limbs;
+}
+
+pub fn big_mul10(limbs: &var [Int]) -> Unit {
+    var carry = 0;
+    var l = 0;
+    while (l < limbs.len()) {
+        let value = limbs[l] * 10 + carry;
+        limbs.set(l, value & 4294967295);
+        carry = value >> 32;
+        l = l + 1;
+    }
+    if (carry > 0) {
+        limbs.push(carry);
+    }
+    return;
+}
+
+pub fn big_bitlen(limbs: [Int]) -> Int {
+    var top = limbs.len() - 1;
+    while (top >= 0 && limbs[top] == 0) {
+        top = top - 1;
+    }
+    if (top < 0) {
+        return 0;
+    }
+    var bits = top * 32;
+    var value = limbs[top];
+    while (value > 0) {
+        bits = bits + 1;
+        value = value >> 1;
+    }
+    return bits;
+}
+
+pub fn big_bit(limbs: [Int], pos: Int) -> Int {
+    if (pos < 0) {
+        return 0;
+    }
+    let index = pos / 32;
+    if (index >= limbs.len()) {
+        return 0;
+    }
+    return (limbs[index] >> (pos % 32)) & 1;
+}
+
+pub fn big_any_below(limbs: [Int], pos: Int) -> Bool {
+    var i = 0;
+    while (i < pos) {
+        if (big_bit(limbs, i) == 1) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+pub fn float_sign_bit(bits: Int) -> Int {
+    return bits | (0 - 9223372036854775807 - 1);
+}
+
+pub fn float_bits_round(significand: Int, exponent: Int, round: Int, sticky: Bool, negative: Bool) -> Int {
+    var s = significand;
+    var e = exponent;
+    if (round == 1 && (sticky || (s & 1) == 1)) {
+        s = s + 1;
+        if (s >= 9007199254740992) {
+            s = s >> 1;
+            e = e + 1;
+        }
+    }
+    if (e < 0 - 1022) {
+        // Subnormal or zero results are not produced by runtime literals.
+        return 0;
+    }
+    if (e > 1023) {
+        let inf_bits = 9218868437227405312;
+        if (negative) {
+            return float_sign_bit(inf_bits);
+        }
+        return inf_bits;
+    }
+    let biased = e + 1023;
+    let mantissa = s & 4503599627370495;
+    var bits = (biased << 52) | mantissa;
+    if (negative) {
+        bits = float_sign_bit(bits);
+    }
+    return bits;
+}
+
+/// Convert a decimal `Float64` literal into its IEEE-754 bit pattern.
+pub fn f64_bits_from_text(raw: String) -> Int? {
+    var text = raw.trim();
+    if (text.ends_with("f32")) {
+        return none;
+    }
+    if (text.ends_with("f64")) {
+        text = drop_last_char(drop_last_char(drop_last_char(text)));
+    }
+    var negative = false;
+    if (text.starts_with("-")) {
+        negative = true;
+        text = drop_first_chars(text, 1);
+    } else if (text.starts_with("+")) {
+        text = drop_first_chars(text, 1);
+    }
+    let chars = text.chars();
+    // Split mantissa and exponent.
+    var e_index = 0 - 1;
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] == "e" || chars[i] == "E") {
+            e_index = i;
+        }
+        i = i + 1;
+    }
+    var mantissa_end = chars.len();
+    if (e_index >= 0) {
+        mantissa_end = e_index;
+    }
+    var digits = "";
+    var fraction = 0;
+    var seen_dot = false;
+    var nonzero = false;
+    i = 0;
+    while (i < mantissa_end) {
+        if (chars[i] == ".") {
+            seen_dot = true;
+        } else {
+            let digit = float_digit_value(chars[i]);
+            if (digit < 0) {
+                return none;
+            }
+            if (digit != 0) {
+                nonzero = true;
+            }
+            digits = digits + chars[i];
+            if (seen_dot) {
+                fraction = fraction + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if (!nonzero) {
+        return some(0);
+    }
+    var exp_value = 0;
+    if (e_index >= 0) {
+        var j = e_index + 1;
+        var exp_negative = false;
+        if (j < chars.len() && chars[j] == "-") {
+            exp_negative = true;
+            j = j + 1;
+        } else if (j < chars.len() && chars[j] == "+") {
+            j = j + 1;
+        }
+        if (j >= chars.len()) {
+            return none;
+        }
+        while (j < chars.len()) {
+            let digit = float_digit_value(chars[j]);
+            if (digit < 0) {
+                return none;
+            }
+            exp_value = exp_value * 10 + digit;
+            j = j + 1;
+        }
+        if (exp_negative) {
+            exp_value = 0 - exp_value;
+        }
+    }
+    var exponent = exp_value - fraction;
+
+    if (exponent >= 0) {
+        var limbs = big_from_digits(digits);
+        var n = 0;
+        while (n < exponent) {
+            big_mul10(&var limbs);
+            n = n + 1;
+        }
+        let length = big_bitlen(limbs);
+        if (length == 0) {
+            return some(0);
+        }
+        let e = length - 1;
+        if (e > 1023) {
+            return some(float_bits_round(9007199254740992, e, 0, false, negative));
+        }
+        var s = 0;
+        var k = 0;
+        while (k < 53) {
+            s = (s << 1) | big_bit(limbs, e - k);
+            k = k + 1;
+        }
+        let round_pos = length - 54;
+        var round = 0;
+        if (round_pos >= 0) {
+            round = big_bit(limbs, round_pos);
+        }
+        var sticky = false;
+        if (round_pos >= 1) {
+            sticky = big_any_below(limbs, round_pos);
+        }
+        return some(float_bits_round(s, e, round, sticky, negative));
+    }
+
+    // Negative decimal exponent: reduce trailing zeros, then divide.
+    while (exponent < 0 && digits.ends_with("0")) {
+        digits = drop_last_char(digits);
+        exponent = exponent + 1;
+    }
+    while (digits.len() > 1 && digits.starts_with("0")) {
+        digits = drop_first_chars(digits, 1);
+    }
+    if (digits.len() > 18) {
+        return none;
+    }
+    var m = 0;
+    match (digits.parse_int()) {
+        case some(value) => { m = value; }
+        case none => { return none; }
+    }
+    var denominator = 1;
+    var p = 0;
+    while (p < 0 - exponent) {
+        if (denominator > 922337203685477580) {
+            return none;
+        }
+        denominator = denominator * 10;
+        p = p + 1;
+    }
+    let q = m / denominator;
+    var fraction_rest = m % denominator;
+    var p0 = 0;
+    var index = 0;
+    if (q > 0) {
+        p0 = big_bitlen_int(q) - 1;
+    } else {
+        // Find the first 1 bit of the fraction stream.
+        var found = false;
+        while (fraction_rest != 0) {
+            fraction_rest = fraction_rest * 2;
+            var bit = 0;
+            if (fraction_rest >= denominator) {
+                fraction_rest = fraction_rest - denominator;
+                bit = 1;
+            }
+            index = index + 1;
+            if (bit == 1) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return some(0);
+        }
+        p0 = 0 - index;
+    }
+    var s = 0;
+    var last_fraction_bit = 0;
+    var round_bit = 0;
+    var sticky_bit = 0;
+    var k = 0;
+    while (k < 55) {
+        let pos = p0 - k;
+        var bit = 0;
+        if (pos >= 0) {
+            bit = (q >> pos) & 1;
+        } else {
+            let target = 0 - pos - 1;
+            while (index <= target) {
+                fraction_rest = fraction_rest * 2;
+                if (fraction_rest >= denominator) {
+                    fraction_rest = fraction_rest - denominator;
+                    last_fraction_bit = 1;
+                } else {
+                    last_fraction_bit = 0;
+                }
+                index = index + 1;
+            }
+            bit = last_fraction_bit;
+        }
+        if (k < 53) {
+            s = (s << 1) | bit;
+        } else if (k == 53) {
+            round_bit = bit;
+        } else {
+            sticky_bit = bit;
+        }
+        k = k + 1;
+    }
+    let sticky = sticky_bit == 1 || fraction_rest != 0;
+    return some(float_bits_round(s, p0, round_bit, sticky, negative));
+}
+
+pub fn big_bitlen_int(value: Int) -> Int {
+    var bits = 0;
+    var v = value;
+    while (v > 0) {
+        bits = bits + 1;
+        v = v >> 1;
+    }
+    return bits;
+}
+
 pub fn collect_sigs(program: ast::Program) -> [MirFnSig] {
     var sigs: [MirFnSig] = [];
     var i = 0;
@@ -1336,6 +1869,19 @@ pub fn lower_program(program: ast::Program, target: String) -> MirLowerOutput {
     return lower_program_impl(program, target, false);
 }
 
+/// Lower a program whose empty-bodied declarations named in `externs` are
+/// compiler-injected extern surfaces (runtime modules built by
+/// `build-runtime`). Mirrors `compiler/src/lower.rs::lower_program_with_externs`:
+/// the declarations are skipped, but their calls still resolve through the
+/// collected signatures and are retargeted by `runtime_rewrite`.
+pub fn lower_program_with_externs(
+    program: ast::Program,
+    target: String,
+    externs: [String],
+) -> MirLowerOutput {
+    return lower_program_impl_ex(program, target, false, externs);
+}
+
 /// Lower a program for the bootstrap `tess test` path (v0.5 M23C second
 /// slice): root-module `test` blocks become `tess_test_<index>` functions in
 /// source order. Ordinary `build`/`run` keeps using `lower_program`, which
@@ -1344,10 +1890,167 @@ pub fn lower_program_with_tests(program: ast::Program, target: String) -> MirLow
     return lower_program_impl(program, target, true);
 }
 
+/// Rewrite a lowered runtime module for `build-runtime` (v0.5 M23C third
+/// slice): compiler-injected extern declarations are dropped from the object
+/// and their call sites are retargeted to the sibling module's C ABI symbol;
+/// every `pub fn` is exported under its bare name (a `module::` prefix, if
+/// any, is stripped). Mirrors `compiler/src/lower.rs::rename_symbols` plus the
+/// extern handling of `lower_program_with_externs`.
+pub fn runtime_rewrite(
+    program: &var mir::MirProgram,
+    extern_surfaces: [String],
+    extern_targets: [String],
+) -> Unit {
+    var old_symbols: [String] = [];
+    var new_symbols: [String] = [];
+    var e = 0;
+    while (e < extern_surfaces.len() && e < extern_targets.len()) {
+        old_symbols.push("tess_fn_" + extern_surfaces[e]);
+        new_symbols.push(extern_targets[e]);
+        e = e + 1;
+    }
+    var kept: [mir::MirFunction] = [];
+    var i = 0;
+    while (i < program.functions.len()) {
+        let function = program.functions[i];
+        var drop = false;
+        if (function.symbol.starts_with("tess_fn_")) {
+            let rest = strip_symbol_prefix(function.symbol, "tess_fn_");
+            let surface = find_symbol_index(extern_surfaces, rest);
+            if (surface >= 0) {
+                // Compiler-injected extern: no definition in this object.
+                old_symbols.push(function.symbol);
+                new_symbols.push(extern_targets[surface]);
+                drop = true;
+            } else if (function.export) {
+                let bare = last_symbol_segment(rest);
+                old_symbols.push(function.symbol);
+                new_symbols.push(bare);
+                var renamed = function;
+                renamed.symbol = bare;
+                kept.push(renamed);
+
+            } else {
+                kept.push(function);
+            }
+        } else {
+            kept.push(function);
+        }
+        i = i + 1;
+    }
+    var out: [mir::MirFunction] = [];
+    var f = 0;
+    while (f < kept.len()) {
+        out.push(rewrite_function_calls(kept[f], old_symbols, new_symbols));
+        f = f + 1;
+    }
+    program.functions = out;
+    return;
+}
+
+pub fn strip_symbol_prefix(text: String, prefix: String) -> String {
+    if (!text.starts_with(prefix)) {
+        return text;
+    }
+    // Symbols are ASCII, so the byte length equals the character count.
+    let chars = text.chars();
+    var out = "";
+    var i = prefix.len();
+    while (i < chars.len()) {
+        out = out + chars[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn last_symbol_segment(text: String) -> String {
+    let parts = text.split("::");
+    if (parts.len() == 0) {
+        return text;
+    }
+    return parts[parts.len() - 1];
+}
+
+pub fn find_symbol_index(items: [String], value: String) -> Int {
+    var i = 0;
+    while (i < items.len()) {
+        if (items[i] == value) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+pub fn rename_call_symbol(symbol: String, old_symbols: [String], new_symbols: [String]) -> String {
+    let index = find_symbol_index(old_symbols, symbol);
+    if (index >= 0) {
+        return new_symbols[index];
+    }
+    return symbol;
+}
+
+pub fn rewrite_instr_call(
+    instr: mir::MirInstr,
+    old_symbols: [String],
+    new_symbols: [String],
+) -> mir::MirInstr {
+    match (instr) {
+        case ICall(dst, symbol, args, ret) => {
+            let renamed = rename_call_symbol(symbol, old_symbols, new_symbols);
+            return mir::MirInstr::ICall(dst, renamed, args, ret);
+        }
+        default => { return instr; }
+    }
+}
+
+pub fn rewrite_function_calls(
+    function: mir::MirFunction,
+    old_symbols: [String],
+    new_symbols: [String],
+) -> mir::MirFunction {
+    var blocks: [mir::MirBlock] = [];
+    var b = 0;
+    while (b < function.blocks.len()) {
+        let block = function.blocks[b];
+        var instrs: [mir::MirInstr] = [];
+        var i = 0;
+        while (i < block.instrs.len()) {
+            instrs.push(rewrite_instr_call(block.instrs[i], old_symbols, new_symbols));
+            i = i + 1;
+        }
+        blocks.push(mir::MirBlock {
+            label: block.label,
+            instrs: instrs,
+            term: block.term,
+        });
+        b = b + 1;
+    }
+    return mir::MirFunction {
+        symbol: function.symbol,
+        params: function.params,
+        ret: function.ret,
+        blocks: blocks,
+        locals: function.locals,
+        span: function.span,
+        export: function.export,
+    };
+}
+
 pub fn lower_program_impl(
     program: ast::Program,
     target: String,
     with_tests: Bool,
+) -> MirLowerOutput {
+    var externs: [String] = [];
+    return lower_program_impl_ex(program, target, with_tests, externs);
+}
+
+pub fn lower_program_impl_ex(
+    program: ast::Program,
+    target: String,
+    with_tests: Bool,
+    externs: [String],
 ) -> MirLowerOutput {
     let sigs = collect_sigs(program);
     var module = mir::mir_program_new(target);
@@ -1357,6 +2060,11 @@ pub fn lower_program_impl(
     while (i < program.decls.len()) {
         match (program.decls[i].kind) {
             case DFn(function) => {
+                if (find_symbol_index(externs, function.name.name) >= 0) {
+                    // Compiler-injected extern: no definition in this object.
+                    i = i + 1;
+                    continue;
+                }
                 var lower = lower_new(sigs, mir::MirTy::MUnit);
                 lower.lower_function(function, &var module);
                 var e = 0;

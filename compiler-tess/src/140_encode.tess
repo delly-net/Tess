@@ -486,23 +486,25 @@ pub fn hex_digit(ch: String) -> Int {
     return -1;
 }
 
-/// Parse a decimal or `0x` hexadecimal integer. Values above `Int`'s positive
-/// range fail closed (the bootstrap emitter never produces them).
+/// Parse a decimal or `0x` hexadecimal integer. Hexadecimal values are
+/// accumulated with shifts/ORs so full 64-bit bit patterns (for example
+/// `0x8000000000000000`, the sign bit of a negative `Float64` constant) are
+/// accepted as their two's-complement `Int` value.
 pub fn parse_integer(text: String) -> Int? {
     let trimmed = text.trim();
     if (trimmed.starts_with("0x") || trimmed.starts_with("0X")) {
         let chars = trimmed.chars();
         var value = 0;
         var i = 2;
+        if (chars.len() <= 2) {
+            return none;
+        }
         while (i < chars.len()) {
             let digit = hex_digit(chars[i]);
             if (digit < 0) {
                 return none;
             }
-            if (value > 576460752303423487) {
-                return none;
-            }
-            value = value * 16 + digit;
+            value = (value << 4) | digit;
             i = i + 1;
         }
         return some(value);

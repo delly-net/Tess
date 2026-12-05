@@ -709,6 +709,9 @@ pub struct Checker {
     /// Compiler-generated extern declarations (plugin bridges) whose empty
     /// bodies must not be checked.
     pub var externs: [String],
+    /// Nesting depth of `unsafe` blocks; the M21A memory intrinsics may only
+    /// be called while this is non-zero (v0.5 M23C third slice).
+    pub var unsafe_depth: Int,
 }
 
 impl Checker {
@@ -754,6 +757,7 @@ impl Checker {
             borrows: borrows,
             cur_module: "",
             externs: [],
+            unsafe_depth: 0,
         };
     }
 
@@ -917,6 +921,23 @@ impl Checker {
         self.functions.push(simple_fn("panic", panic_params, unit));
         let assert_params: [ty::Ty] = [ty::Ty::TBool, string_ty];
         self.functions.push(simple_fn("assert", assert_params, unit));
+
+        // M21A unsafe memory intrinsics (v0.5 M23C third slice). They are
+        // registered as ordinary prelude functions; `infer_path_call`/
+        // `infer_path_value` reject calls made outside an `unsafe` block.
+        let int1: [ty::Ty] = [int_ty];
+        let int2: [ty::Ty] = [int_ty, int_ty];
+        let int3: [ty::Ty] = [int_ty, int_ty, int_ty];
+        self.functions.push(simple_fn("ptr_from_int", int1, int_ty));
+        self.functions.push(simple_fn("ptr_to_int", int1, int_ty));
+        self.functions.push(simple_fn("ptr_add", int2, int_ty));
+        self.functions.push(simple_fn("load_u8", int1, int_ty));
+        self.functions.push(simple_fn("store_u8", int2, unit));
+        self.functions.push(simple_fn("load_i64", int1, int_ty));
+        self.functions.push(simple_fn("store_i64", int2, unit));
+        self.functions.push(simple_fn("memcpy", int3, unit));
+        self.functions.push(simple_fn("memmove", int3, unit));
+        self.functions.push(simple_fn("memset", int3, unit));
 
         // std::cli
         var cli_fns: [ModuleFn] = [];
@@ -2884,7 +2905,9 @@ impl Checker {
                 return self.infer_expr(inner);
             }
             case EUnsafe(block) => {
+                self.unsafe_depth = self.unsafe_depth + 1;
                 self.check_block(block, true);
+                self.unsafe_depth = self.unsafe_depth - 1;
                 return ty::Ty::TUnit;
             }
             case EError => {
@@ -2900,6 +2923,18 @@ impl Checker {
         }
         if (path.segments.len() == 1) {
             let name = path.segments[0].name;
+            var is_local = false;
+            match (self.lookup_var(name)) {
+                case some(_) => { is_local = true; }
+                case none => {}
+            }
+            if (is_unsafe_builtin_name(name) && self.unsafe_depth == 0 && !is_local) {
+                self.error(
+                    "E4008",
+                    "unsafe builtin `" + name + "` is only allowed inside an `unsafe` block",
+                    path.span,
+                );
+            }
             match (self.lookup_var(name)) {
                 case some(var_info) => {
                     return var_info.ty;
@@ -3037,6 +3072,18 @@ impl Checker {
     pub fn infer_path_call(self: &var Self, path: ast::Path, args: [ast::Expr], span: ast::Span) -> ty::Ty {
         if (path.segments.len() == 1) {
             let name = path.segments[0].name;
+            var is_local = false;
+            match (self.lookup_var(name)) {
+                case some(_) => { is_local = true; }
+                case none => {}
+            }
+            if (is_unsafe_builtin_name(name) && self.unsafe_depth == 0 && !is_local) {
+                self.error(
+                    "E4008",
+                    "unsafe builtin `" + name + "` is only allowed inside an `unsafe` block",
+                    span,
+                );
+            }
             if (name == "format") {
                 if (args.len() == 0) {
                     self.error("E4002", "`format` requires at least a template argument", span);
@@ -4515,6 +4562,15 @@ pub fn impl_numeric_bound(bound: String) -> Bool {
     return bound == "Eq" || bound == "Ord" || bound == "Add" || bound == "Sub"
         || bound == "Mul" || bound == "Div" || bound == "Rem" || bound == "Neg"
         || bound == "Not";
+}
+
+/// True for the M21A memory intrinsics, which may only be called from inside
+/// an `unsafe` block (v0.5 M23C third slice).
+pub fn is_unsafe_builtin_name(name: String) -> Bool {
+    return name == "ptr_from_int" || name == "ptr_to_int" || name == "ptr_add"
+        || name == "load_u8" || name == "store_u8"
+        || name == "load_i64" || name == "store_i64"
+        || name == "memcpy" || name == "memmove" || name == "memset";
 }
 
 pub fn check_program_semantics_typed(program: ast::Program) -> SemaOutput {

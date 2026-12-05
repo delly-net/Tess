@@ -1058,6 +1058,298 @@ pub fn link_with_tess_link(obj_path: String, exe_path: String) -> Bool {
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// M23C third slice: `build-runtime`
+//
+// Compiles every `runtime/core/*.tess` module with the bootstrap MIR backend
+// and assembles the platform shims with the bootstrap assembler, then writes a
+// deterministic GNU `ar` archive. Only the Linux x86-64 host/target pair is
+// supported; every other combination fails closed with `E4020`.
+
+pub struct RuntimeSpec {
+    pub var file: String,
+    pub var surfaces: [String],
+    pub var targets: [String],
+}
+
+pub fn runtime_spec(file: String, surfaces: [String], targets: [String]) -> RuntimeSpec {
+    return RuntimeSpec { file: file, surfaces: surfaces, targets: targets };
+}
+
+pub fn runtime_specs() -> [RuntimeSpec] {
+    var specs: [RuntimeSpec] = [];
+    // The extern surface/target tables mirror
+    // `compiler/src/cli.rs::build_runtime_archive`.
+    var mem_s: [String] = ["__tess_rt_state", "__tess_rt_mmap", "__tess_rt_munmap"];
+    var mem_t: [String] = ["tess_rt_state", "tess_rt_mmap", "tess_rt_munmap"];
+    specs.push(runtime_spec("mem.tess", mem_s, mem_t));
+
+    var string_s: [String] = ["__tess_alloc", "__tess_free", "__tess_array_buf_new"];
+    var string_t: [String] = ["tess_alloc", "tess_free", "tess_array_buf_new"];
+    specs.push(runtime_spec("string.tess", string_s, string_t));
+
+    var format_s: [String] = ["__tess_alloc", "__tess_free", "__tess_str_new"];
+    var format_t: [String] = ["tess_alloc", "tess_free", "tess_str_new"];
+    specs.push(runtime_spec("format.tess", format_s, format_t));
+
+    var array_s: [String] = ["__tess_alloc", "__tess_free", "__tess_str_retain",
+        "__tess_str_release", "__tess_str_eq", "__tess_str_cmp"];
+    var array_t: [String] = ["tess_alloc", "tess_free", "tess_str_retain",
+        "tess_str_release", "tess_str_eq", "tess_str_cmp"];
+    specs.push(runtime_spec("array.tess", array_s, array_t));
+
+    var panic_s: [String] = ["__tess_alloc", "__tess_free", "__tess_i64_to_str",
+        "__tess_str_data", "__tess_str_len", "__tess_str_concat",
+        "__tess_rt_write", "__tess_rt_exit", "__tess_rt_panic_state",
+        "__tess_rt_frame_names", "__tess_rt_frame_lines", "__tess_rt_scratch",
+        "__tess_rt_ffi_guard_active", "__tess_rt_ffi_guard_jump",
+        "__tess_ffi_set_guard_error"];
+    var panic_t: [String] = ["tess_alloc", "tess_free", "tess_i64_to_str",
+        "tess_str_data", "tess_str_len", "tess_str_concat",
+        "tess_rt_write", "tess_rt_exit", "tess_rt_panic_state",
+        "tess_rt_frame_names", "tess_rt_frame_lines", "tess_rt_scratch",
+        "tess_rt_ffi_guard_active", "tess_rt_ffi_guard_jump",
+        "tess_ffi_set_guard_error"];
+    specs.push(runtime_spec("panic.tess", panic_s, panic_t));
+
+    var io_s: [String] = ["__tess_alloc", "__tess_free", "__tess_rt_write", "__tess_rt_read"];
+    var io_t: [String] = ["tess_alloc", "tess_free", "tess_rt_write", "tess_rt_read"];
+    specs.push(runtime_spec("io.tess", io_s, io_t));
+
+    var path_s: [String] = ["__tess_alloc", "__tess_free", "__tess_str_new"];
+    var path_t: [String] = ["tess_alloc", "tess_free", "tess_str_new"];
+    specs.push(runtime_spec("path.tess", path_s, path_t));
+
+    var fs_s: [String] = ["__tess_alloc", "__tess_free", "__tess_str_new",
+        "__tess_str_data", "__tess_str_len", "__tess_array_buf_new",
+        "__tess_array_buf_reserve", "__tess_array_sort",
+        "__tess_rt_open", "__tess_rt_close", "__tess_rt_lseek", "__tess_rt_read",
+        "__tess_rt_write", "__tess_rt_unlink", "__tess_rt_rmdir",
+        "__tess_rt_getdents64", "__tess_rt_error_buffer", "__tess_rt_error_default"];
+    var fs_t: [String] = ["tess_alloc", "tess_free", "tess_str_new",
+        "tess_str_data", "tess_str_len", "tess_array_buf_new",
+        "tess_array_buf_reserve", "tess_array_sort",
+        "tess_rt_open", "tess_rt_close", "tess_rt_lseek", "tess_rt_read",
+        "tess_rt_write", "tess_rt_unlink", "tess_rt_rmdir",
+        "tess_rt_getdents64", "tess_rt_error_buffer", "tess_rt_error_default"];
+    specs.push(runtime_spec("fs.tess", fs_s, fs_t));
+
+    var cli_s: [String] = ["__tess_alloc", "__tess_array_buf_new", "__tess_str_new",
+        "__tess_rt_exit", "__tess_rt_argc", "__tess_rt_argv", "__tess_rt_envp"];
+    var cli_t: [String] = ["tess_alloc", "tess_array_buf_new", "tess_str_new",
+        "tess_rt_exit", "tess_rt_argc", "tess_rt_argv", "tess_rt_envp"];
+    specs.push(runtime_spec("cli.tess", cli_s, cli_t));
+
+    var process_s: [String] = ["__tess_alloc", "__tess_free", "__tess_str_new",
+        "__tess_str_data", "__tess_str_len", "__tess_rt_read", "__tess_rt_write",
+        "__tess_rt_close", "__tess_rt_pipe", "__tess_rt_spawn_shell",
+        "__tess_rt_spawn_program", "__tess_rt_wait4", "__tess_rt_poll",
+        "__tess_rt_set_noinherit", "__tess_rt_shell_quote_char",
+        "__tess_rt_error_buffer"];
+    var process_t: [String] = ["tess_alloc", "tess_free", "tess_str_new",
+        "tess_str_data", "tess_str_len", "tess_rt_read", "tess_rt_write",
+        "tess_rt_close", "tess_rt_pipe", "tess_rt_spawn_shell",
+        "tess_rt_spawn_program", "tess_rt_wait4", "tess_rt_poll",
+        "tess_rt_set_noinherit", "tess_rt_shell_quote_char",
+        "tess_rt_error_buffer"];
+    specs.push(runtime_spec("process.tess", process_s, process_t));
+
+    var ffi_s: [String] = ["__tess_alloc", "__tess_free", "__tess_i64_to_str",
+        "__tess_str_new", "__tess_str_release", "__tess_str_data",
+        "__tess_str_len", "__tess_array_buf_new", "__tess_array_release",
+        "__tess_rt_ffi_state"];
+    var ffi_t: [String] = ["tess_alloc", "tess_free", "tess_i64_to_str",
+        "tess_str_new", "tess_str_release", "tess_str_data",
+        "tess_str_len", "tess_array_buf_new", "tess_array_release",
+        "tess_rt_ffi_state"];
+    specs.push(runtime_spec("ffi.tess", ffi_s, ffi_t));
+
+    var plugin_s: [String] = ["__tess_alloc", "__tess_free", "__tess_i64_to_str",
+        "__tess_str_new", "__tess_str_release", "__tess_str_data",
+        "__tess_str_len", "__tess_rt_ffi_state", "__tess_abi_result_from_status",
+        "__tess_rt_plugin_state", "__tess_rt_sha256_k",
+        "__tess_rt_plugin_os_open", "__tess_rt_plugin_os_symbol",
+        "__tess_rt_plugin_os_error", "__tess_rt_plugin_call_version",
+        "__tess_rt_plugin_call_info", "__tess_rt_open", "__tess_rt_close",
+        "__tess_rt_read"];
+    var plugin_t: [String] = ["tess_alloc", "tess_free", "tess_i64_to_str",
+        "tess_str_new", "tess_str_release", "tess_str_data",
+        "tess_str_len", "tess_rt_ffi_state", "tess_abi_result_from_status",
+        "tess_rt_plugin_state", "tess_rt_sha256_k",
+        "tess_rt_plugin_os_open", "tess_rt_plugin_os_symbol",
+        "tess_rt_plugin_os_error", "tess_rt_plugin_call_version",
+        "tess_rt_plugin_call_info", "tess_rt_open", "tess_rt_close",
+        "tess_rt_read"];
+    specs.push(runtime_spec("plugin.tess", plugin_s, plugin_t));
+
+    var dynlib_s: [String] = ["__tess_alloc", "__tess_free", "__tess_str_new",
+        "__tess_str_data", "__tess_str_len", "__rt_str_data",
+        "__tess_rt_error_buffer", "__tess_rt_plugin_os_open",
+        "__tess_rt_plugin_os_symbol", "__tess_rt_plugin_os_error",
+        "__tess_rt_plugin_call_version", "__tess_rt_plugin_call_info",
+        "__tess_rt_plugin_call_last_error"];
+    var dynlib_t: [String] = ["tess_alloc", "tess_free", "tess_str_new",
+        "tess_str_data", "tess_str_len", "tess_str_data",
+        "tess_rt_error_buffer", "tess_rt_plugin_os_open",
+        "tess_rt_plugin_os_symbol", "tess_rt_plugin_os_error",
+        "tess_rt_plugin_call_version", "tess_rt_plugin_call_info",
+        "tess_rt_plugin_call_last_error"];
+    specs.push(runtime_spec("dynlib.tess", dynlib_s, dynlib_t));
+    return specs;
+}
+
+pub fn runtime_source_dir() -> String {
+    let configured = tool_env("TESS_RUNTIME_DIR");
+    if (configured != "" && fs::exists(path::join(configured, "core/mem.tess"))) {
+        return configured;
+    }
+    let prefixes: [String] = ["", "../", "../../"];
+    var i = 0;
+    while (i < prefixes.len()) {
+        let candidate = prefixes[i] + "runtime";
+        if (fs::exists(path::join(candidate, "core/mem.tess"))) {
+            return candidate;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// `tess build-runtime` (v0.5 M23C third slice). Returns the process exit
+/// code: 0 success, 1 compile diagnostics, 2 toolchain/IO/target errors.
+pub fn run_build_runtime(output: String, requested_target: String, json_errors: Bool) -> Int {
+    let host = host_target_triple();
+    var target = requested_target;
+    if (target == "") {
+        target = host;
+    }
+    if (target != "x86_64-unknown-linux-gnu" || host != "x86_64-unknown-linux-gnu") {
+        eprintln("tess: E4020: bootstrap `build-runtime` supports `x86_64-unknown-linux-gnu` on a Linux x86-64 host only (requested `"
+            + target + "`)");
+        return 2;
+    }
+    let dir = runtime_source_dir();
+    if (dir == "") {
+        eprintln("tess: cannot find the runtime source tree; set TESS_RUNTIME_DIR or run from the repository root");
+        return 2;
+    }
+    var members: [obj::ArchiveMember] = [];
+    let specs = runtime_specs();
+    let roots = mods::ModStdRoots { dirs: [], source: 0 };
+    var i = 0;
+    while (i < specs.len()) {
+        let spec = specs[i];
+        let source = path::join(path::join(dir, "core"), spec.file);
+        if (!fs::exists(source)) {
+            eprintln("tess: runtime source not found: " + source);
+            return 2;
+        }
+        let loaded = mods::mod_load_graph(source, roots);
+        if (loaded.root_error != "") {
+            eprintln("tess: " + loaded.root_error);
+            return 2;
+        }
+        let entries = entries_from_mod(loaded.graph, loaded.diagnostics);
+        if (entries.len() > 0) {
+            print_entries(loaded.graph, sort_entries(entries), json_errors, false);
+            return 1;
+        }
+        let checked = sema::check_program_semantics_typed_with(loaded.graph.lowered, spec.surfaces);
+        if (checked.diagnostics.len() > 0) {
+            print_entries(loaded.graph,
+                sort_entries(entries_from_raw(loaded.graph, checked.diagnostics)),
+                json_errors, false);
+            return 1;
+        }
+        let lowered = lower::lower_program_with_externs(loaded.graph.lowered, target, spec.surfaces);
+        if (!lowered.succeeded) {
+            var e = 0;
+            while (e < lowered.errors.len()) {
+                eprintln("tess: " + lowered.errors[e]);
+                e = e + 1;
+            }
+            return 1;
+        }
+        var program = lowered.program;
+        lower::runtime_rewrite(&var program, spec.surfaces, spec.targets);
+        let verify_errors = mir::mir_verify(program);
+        if (verify_errors.len() > 0) {
+            var v = 0;
+            while (v < verify_errors.len()) {
+                eprintln("tess: MIR verify: " + verify_errors[v]);
+                v = v + 1;
+            }
+            return 2;
+        }
+        let emitted = asm::emit_module(program, json_errors);
+        if (emitted.errors.len() > 0) {
+            var a = 0;
+            while (a < emitted.errors.len()) {
+                eprintln("tess: " + emitted.errors[a]);
+                a = a + 1;
+            }
+            return 1;
+        }
+        let object = obj::write_elf(emitted.text);
+        if (object.error != "") {
+            eprintln("tess: " + object.error);
+            return 2;
+        }
+        let stem = strip_tess_suffix(spec.file);
+        members.push(obj::ArchiveMember { name: stem + ".o", data: object.bytes });
+        i = i + 1;
+    }
+
+    let platform = path::join(path::join(dir, "platform"), "linux");
+    let shims: [String] = ["shim", "ffi_guard", "plugin_os", "start"];
+    var s = 0;
+    while (s < shims.len()) {
+        let source = path::join(platform, shims[s] + ".s");
+        match (fs::read_text(source)) {
+            case ok(text) => {
+                let object = obj::write_elf(text);
+                if (object.error != "") {
+                    eprintln("tess: " + object.error);
+                    return 2;
+                }
+                members.push(obj::ArchiveMember { name: shims[s] + ".o", data: object.bytes });
+            }
+            case err(error) => {
+                eprintln(format("tess: cannot read {}: {}", source, error.message));
+                return 2;
+            }
+        }
+        s = s + 1;
+    }
+
+    let archive = obj::write_archive(members);
+    if (archive.error != "") {
+        eprintln("tess: " + archive.error);
+        return 2;
+    }
+    var destination = output;
+    if (destination == "") {
+        destination = path::join(
+            path::join(path::join(dir, "prebuilt"), target),
+            "libtessrt.a",
+        );
+    }
+    let parent = path::dirname(destination);
+    if (parent != "" && !fs::is_dir(parent)) {
+        abi_mkdir(parent);
+    }
+    match (fs::write_bytes(destination, archive.bytes)) {
+        case ok(_) => {
+            print("built " + destination + "\n");
+            return 0;
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot write {}: {}", destination, error.message));
+            return 2;
+        }
+    }
+}
+
 pub fn strip_cr(text: String) -> String {
     let chars = text.chars();
     var out = "";
@@ -1523,7 +1815,7 @@ pub fn usage() -> Unit {
     print("tess " + ver::compiler_version() + " — Tess bootstrap compiler (M0-M17)\n");
     print("\n");
     print("Usage:\n");
-    print("  tess <check|build|run|test|fmt|doc|dap|abi> [options] <file...>\n");
+    print("  tess <check|build|run|test|fmt|doc|dap|abi|build-runtime> [options] <file...>\n");
     print("\n");
     print("Commands:\n");
     print("  check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...\n");
@@ -1535,6 +1827,9 @@ pub fn usage() -> Unit {
     print("  dap   [<file.tess>] [-- <program args>...]\n");
     print("  abi   verify <file.tessabi.json> | diff <a.json> <b.json>\n");
     print("  stdlib [std::<name>]   Print standard-library roots or resolve one module\n");
+    print("  build-runtime [-o <archive>] [--target <triple>]\n");
+    print("                          Compile runtime/core/*.tess and platform shims into a deterministic\n");
+    print("                          `libtessrt.a` (v0.5 M23C third slice; Linux x86-64 host only)\n");
     print("\n");
     print("Options:\n");
     print("  -h, --help              Print this help\n");
@@ -1560,6 +1855,7 @@ pub fn usage() -> Unit {
     print("                          `build`/`run`: plugin build mode (overrides `[build] plugin-mode`)\n");
     print("  --llvm-only             `build`: write `<output-stem>.ll` only; do not link (bootstrap only)\n");
     print("  --stdlib-dir <dir>      Standard-library root (repeatable; absolute path only)\n");
+    print("  --target <triple>       `build-runtime` target (host `x86_64-unknown-linux-gnu` only)\n");
     print("  --diag-digest           Internal: print one `<code> <line> <col> <end_line> <end_col>`\n");
     print("                          line per diagnostic for the M5/M6 consistency tests;\n");
     print("                          not intended for normal use (bootstrap only)\n");
@@ -1657,6 +1953,7 @@ pub fn main() -> Unit {
     var mode = "check";
     var output = "";
     var format = "";
+    var target = "";
     var files: [String] = [];
     var passthrough: [String] = [];
     var link_args: [String] = [];
@@ -1745,6 +2042,13 @@ pub fn main() -> Unit {
             }
         } else if (arg.starts_with("--output=")) {
             output = strip_prefix(arg, "--output=");
+        } else if (arg == "--target") {
+            i = i + 1;
+            if (i < args.len()) {
+                target = args[i];
+            }
+        } else if (arg.starts_with("--target=")) {
+            target = strip_prefix(arg, "--target=");
         } else if (arg == "--link-arg") {
             i = i + 1;
             if (i < args.len()) {
@@ -1760,7 +2064,7 @@ pub fn main() -> Unit {
             return;
         } else if (arg == "check" || arg == "build" || arg == "run"
             || arg == "test" || arg == "fmt" || arg == "doc" || arg == "dap"
-            || arg == "abi" || arg == "stdlib") {
+            || arg == "abi" || arg == "stdlib" || arg == "build-runtime") {
             mode = arg;
         } else if (arg.starts_with("-")) {
             eprintln(format("tess: unknown option `{}`", arg));
@@ -1785,7 +2089,7 @@ pub fn main() -> Unit {
             cli::exit(2);
             return;
         }
-    } else if (mode != "dap" && mode != "stdlib" && !lib_mode) {
+    } else if (mode != "dap" && mode != "stdlib" && mode != "build-runtime" && !lib_mode) {
         if (files.len() == 0) {
             eprintln("tess: missing input file or directory");
             usage();
@@ -1798,6 +2102,11 @@ pub fn main() -> Unit {
             cli::exit(2);
             return;
         }
+    }
+
+    if (mode == "build-runtime") {
+        cli::exit(run_build_runtime(output, target, json_errors));
+        return;
     }
 
     let manifest_path = cg::cg_pick_str(manifest == "", "tess.toml", manifest);

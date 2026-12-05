@@ -447,3 +447,229 @@ fn bootstrap_test_selector_rejects_unknown_case() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// M23C third slice: unsafe builtins and bootstrap `build-runtime`
+// ---------------------------------------------------------------------------
+
+/// Build the runtime archive once per test binary with the bootstrap compiler.
+fn bootstrap_runtime_archive() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let compiler = bootstrap_compiler();
+        let dir = temp_dir("bootstrap-runtime");
+        let archive = dir.join("libtessrt.a");
+        let result = Command::new(compiler)
+            .arg("build-runtime")
+            .arg("-o")
+            .arg(&archive)
+            .env("PATH", "")
+            .env("TESS_RUNTIME_DIR", repo_root().join("runtime"))
+            .output()
+            .expect("run bootstrap build-runtime");
+        assert!(
+            result.status.success(),
+            "bootstrap build-runtime failed:\n{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        archive
+    })
+}
+
+#[test]
+fn bootstrap_build_runtime_is_deterministic_and_complete() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("rt-determinism");
+    let first_dir = dir.join("first");
+    let second_dir = dir.join("second");
+    fs::create_dir_all(&first_dir).expect("create first dir");
+    fs::create_dir_all(&second_dir).expect("create second dir");
+    let first = first_dir.join("libtessrt.a");
+    let second = second_dir.join("libtessrt.a");
+    for output in [&first, &second] {
+        let result = Command::new(compiler)
+            .arg("build-runtime")
+            .arg("-o")
+            .arg(output)
+            .env("PATH", "")
+            .env("TESS_RUNTIME_DIR", repo_root().join("runtime"))
+            .output()
+            .expect("run bootstrap build-runtime");
+        assert!(
+            result.status.success(),
+            "bootstrap build-runtime failed:\n{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let first_bytes = fs::read(&first).expect("read first archive");
+    let second_bytes = fs::read(&second).expect("read second archive");
+    assert_eq!(first_bytes, second_bytes, "build-runtime output must be deterministic");
+
+    let members = tessc::obj::archive::read_archive(&first_bytes).expect("parse archive");
+    let mut names: Vec<String> = members.iter().map(|member| member.name.clone()).collect();
+    names.sort();
+    let expected: Vec<String> = [
+        "array.o",
+        "cli.o",
+        "dynlib.o",
+        "ffi.o",
+        "ffi_guard.o",
+        "format.o",
+        "fs.o",
+        "io.o",
+        "mem.o",
+        "panic.o",
+        "path.o",
+        "plugin.o",
+        "plugin_os.o",
+        "process.o",
+        "shim.o",
+        "start.o",
+        "string.o",
+    ]
+    .iter()
+    .map(|name| name.to_string())
+    .collect();
+    assert_eq!(names, expected, "unexpected runtime archive members");
+    for member in &members {
+        assert!(
+            member.data.starts_with(b"\x7fELF"),
+            "member {} is not an ELF object",
+            member.name
+        );
+        tessc::obj::ObjectFile::parse(&member.data)
+            .unwrap_or_else(|error| panic!("member {} does not parse: {error}", member.name));
+    }
+}
+
+#[test]
+fn bootstrap_program_runs_with_bootstrap_runtime() {
+    let compiler = bootstrap_compiler();
+    let archive = bootstrap_runtime_archive();
+    let dir = temp_dir("bootstrap-runtime-run");
+
+    let source = dir.join("main.tess");
+    fs::write(
+        &source,
+        "fn main() -> Unit {\n\
+         \x20   print(\"hello runtime\\n\");\n\
+         \x20   var i: Int = 0;\n\
+         \x20   while (i < 3) {\n\
+         \x20       print(\"x\");\n\
+         \x20       i = i + 1;\n\
+         \x20   }\n\
+         \x20   print(\"\\n\");\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write fixture");
+    let app = dir.join("app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", archive)
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&app).output().expect("run fixture");
+    assert!(run.status.success(), "fixture failed");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "hello runtime\nxxx\n");
+
+    // `panic` formats its location/number through the rebuilt format module.
+    let panic_source = dir.join("panic.tess");
+    fs::write(
+        &panic_source,
+        "fn main() -> Unit {\n\
+         \x20   print(\"before\\n\");\n\
+         \x20   panic(\"boom\");\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write panic fixture");
+    let panic_app = dir.join("panic-app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&panic_app)
+        .arg(&panic_source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", archive)
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "panic fixture build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&panic_app).output().expect("run panic fixture");
+    assert_eq!(run.status.code(), Some(1), "panic must exit 1");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains("panic[R1003]: boom"),
+        "unexpected panic output: {stderr}"
+    );
+}
+
+#[test]
+fn unsafe_builtin_outside_unsafe_is_rejected() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("unsafe-gate");
+    let source = dir.join("main.tess");
+    fs::write(
+        &source,
+        "fn main() -> Unit {\n\
+         \x20   let value: Int = load_i64(0);\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write fixture");
+    let result = Command::new(compiler)
+        .arg("check")
+        .arg(&source)
+        .env("PATH", "")
+        .output()
+        .expect("run bootstrap check");
+    assert_eq!(result.status.code(), Some(1), "unsafe builtin must fail the build");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("E4008"),
+        "expected E4008 for unsafe builtin outside `unsafe`, got: {stderr}"
+    );
+}
+
+#[test]
+fn build_runtime_rejects_non_host_target() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("rt-target");
+    let output = dir.join("tessrt.lib");
+    let result = Command::new(compiler)
+        .arg("build-runtime")
+        .arg("--target")
+        .arg("x86_64-pc-windows-msvc")
+        .arg("-o")
+        .arg(&output)
+        .env("PATH", "")
+        .env("TESS_RUNTIME_DIR", repo_root().join("runtime"))
+        .output()
+        .expect("run bootstrap build-runtime");
+    assert_eq!(result.status.code(), Some(2), "non-host target must exit 2");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("E4020"),
+        "expected E4020 for non-host target, got: {stderr}"
+    );
+    assert!(!output.exists(), "no archive must be written on failure");
+}

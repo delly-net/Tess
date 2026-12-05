@@ -274,6 +274,57 @@ pub fn emit_program_mode(
     return AsmOutput { text: text, errors: errors };
 }
 
+/// Emit a standalone module object (v0.5 M23C third slice), used by the
+/// bootstrap `build-runtime` path. Unlike `emit_program`, runtime modules have
+/// no `main`, so function/global/string emission happens without the entry
+/// check or the `main` wrapper.
+pub fn emit_module(program: mir::MirProgram, json_errors: Bool) -> AsmOutput {
+    var errors: [String] = [];
+    let target_error = target::validate_target(program.target);
+    if (target_error != "") {
+        errors.push(target_error);
+        return AsmOutput { text: "", errors: errors };
+    }
+    var abi = target::TargetAbi::AbiSysV;
+    match (target::abi_for_target(program.target)) {
+        case some(value) => { abi = value; }
+        case none => {
+            errors.push("E4020: unsupported target `" + program.target + "`");
+            return AsmOutput { text: "", errors: errors };
+        }
+    }
+
+    let strings = collect_asm_strings(program);
+    var text = "\t.text\n";
+    let string_output = emit_strings(text, strings);
+    if (string_output.error != "") {
+        errors.push(string_output.error);
+        return AsmOutput { text: "", errors: errors };
+    }
+    text = string_output.text;
+    let global_output = emit_globals(text, program.globals, strings);
+    if (global_output.error != "") {
+        errors.push(global_output.error);
+        return AsmOutput { text: "", errors: errors };
+    }
+    text = global_output.text;
+    text = text + "\t.text\n";
+
+    let functions = mir::sorted_functions(program.functions);
+    var f = 0;
+    while (f < functions.len()) {
+        let emitted = emit_function(functions[f], strings, abi);
+        if (emitted.error != "") {
+            errors.push(emitted.error);
+            return AsmOutput { text: "", errors: errors };
+        }
+        text = text + emitted.text;
+        f = f + 1;
+    }
+    text = text + "\t.section .note.GNU-stack,\"\",@progbits\n";
+    return AsmOutput { text: text, errors: errors };
+}
+
 // ---------------------------------------------------------------------------
 // String pool and globals
 // ---------------------------------------------------------------------------
@@ -858,6 +909,42 @@ pub fn emit_instr(self: &var Self, instr: mir::MirInstr) -> AsmText {
         }
         case IRuntimeCall(dst, symbol, args, ret) => {
             return self.emit_call(symbol, args, dst, ret);
+        }
+        case IMemCopy(dst, src, len) => {
+            // Mirror the reference backend's `MemCopy` sequence.
+            var out = self.load(dst, "%rdi");
+            out = out + self.load(src, "%rsi");
+            out = out + self.load(len, "%rcx");
+            out = out + "\trep movsb\n";
+            return asm_text(out);
+        }
+        case IMemSet(dst, value, len) => {
+            var out = self.load(dst, "%rdi");
+            out = out + self.load(value, "%rax");
+            out = out + self.load(len, "%rcx");
+            out = out + "\trep stosb\n";
+            return asm_text(out);
+        }
+        case IMemMove(dst, src, len) => {
+            let forward = self.fresh("memmove_fwd");
+            let done = self.fresh("memmove_done");
+            var out = self.load(dst, "%rdi");
+            out = out + self.load(src, "%rsi");
+            out = out + self.load(len, "%rcx");
+            // `rep movsb` is forward-only: use it when the destination does
+            // not lie above the source, otherwise copy backwards with DF set.
+            out = out + "\tcmpq %rsi, %rdi\n";
+            out = out + "\tjbe " + forward + "\n";
+            out = out + "\tmovq %rdi, %rax\n\taddq %rcx, %rax\n"
+                + "\tsubq $1, %rax\n\tmovq %rax, %rdi\n";
+            out = out + "\tmovq %rsi, %rax\n\taddq %rcx, %rax\n"
+                + "\tsubq $1, %rax\n\tmovq %rax, %rsi\n";
+            out = out + "\tstd\n\trep movsb\n\tcld\n";
+            out = out + "\tjmp " + done + "\n";
+            out = out + forward + ":\n";
+            out = out + "\trep movsb\n";
+            out = out + done + ":\n";
+            return asm_text(out);
         }
         case ISourceLoc(_) => {
             return asm_text("");

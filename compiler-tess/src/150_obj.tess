@@ -523,6 +523,247 @@ pub fn write_elf(asm_text: String) -> ObjBytes {
 }
 
 // ---------------------------------------------------------------------------
+// Deterministic GNU ar writer (v0.5 M23C third slice)
+//
+// Mirrors `compiler/src/obj/archive.rs::write_archive`: members are sorted by
+// name, metadata is zeroed, the GNU `/` symbol index lists every defined
+// global symbol (file order) and odd-length members are padded with `\n`.
+
+pub struct ArchiveMember {
+    pub var name: String,
+    pub var data: [UInt8],
+}
+
+pub fn read_u16_at(data: [UInt8], offset: Int) -> Int {
+    return (data[offset] as Int) | ((data[offset + 1] as Int) << 8);
+}
+
+pub fn read_u32_be_at(data: [UInt8], offset: Int) -> Int {
+    return ((data[offset] as Int) << 24) | ((data[offset + 1] as Int) << 16)
+        | ((data[offset + 2] as Int) << 8) | (data[offset + 3] as Int);
+}
+
+pub fn push_u32_be(out: &var [UInt8], value: Int) -> Unit {
+    push_byte(out, value >> 24);
+    push_byte(out, value >> 16);
+    push_byte(out, value >> 8);
+    push_byte(out, value);
+    return;
+}
+
+pub fn push_field(out: &var [UInt8], text: String, width: Int) -> Unit {
+    let chars = text.chars();
+    var i = 0;
+    while (i < width) {
+        if (i < chars.len()) {
+            push_byte(out, ascii_code(chars[i]));
+        } else {
+            push_byte(out, 32);
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+pub fn ar_member_size(data_len: Int) -> Int {
+    return 60 + data_len + data_len % 2;
+}
+
+pub fn elf_in_bounds(data: [UInt8], offset: Int, length: Int) -> Bool {
+    if (offset < 0 || length < 0) {
+        return false;
+    }
+    return offset + length <= data.len();
+}
+
+/// Collect the (start, length) byte ranges of the defined global symbols in an
+/// ELF64 object. The ranges point into `data` (the symbol name string table).
+pub fn elf_collect_symbols(
+    data: [UInt8],
+    member: Int,
+    members: &var [Int],
+    starts: &var [Int],
+    lengths: &var [Int],
+) -> String {
+    if (!elf_in_bounds(data, 0, 64)) {
+        return "truncated ELF header";
+    }
+    if ((data[0] as Int) != 127 || (data[1] as Int) != 69
+        || (data[2] as Int) != 76 || (data[3] as Int) != 70) {
+        return "not an ELF object";
+    }
+    let shoff = read_u64_at(data, 40);
+    let shentsize = read_u16_at(data, 58);
+    let shnum = read_u16_at(data, 60);
+    if (shentsize < 64) {
+        return "invalid ELF section header size";
+    }
+    if (!elf_in_bounds(data, shoff, shentsize * shnum)) {
+        return "truncated ELF section header table";
+    }
+    var sym_off = 0 - 1;
+    var sym_size = 0;
+    var sym_entsize = 0;
+    var str_index = 0 - 1;
+    var s = 0;
+    while (s < shnum) {
+        let base = shoff + s * shentsize;
+        if ((read_u32_at(data, base + 4)) == 2) {
+            sym_off = read_u64_at(data, base + 24);
+            sym_size = read_u64_at(data, base + 32);
+            str_index = read_u32_at(data, base + 40);
+            sym_entsize = read_u64_at(data, base + 56);
+        }
+        s = s + 1;
+    }
+    if (sym_off < 0) {
+        return "ELF object has no symbol table";
+    }
+    if (str_index < 0 || str_index >= shnum) {
+        return "invalid ELF symbol string table index";
+    }
+    let str_base = shoff + str_index * shentsize;
+    let str_off = read_u64_at(data, str_base + 24);
+    let str_size = read_u64_at(data, str_base + 32);
+    if (!elf_in_bounds(data, str_off, str_size)) {
+        return "truncated ELF symbol string table";
+    }
+    if (!elf_in_bounds(data, sym_off, sym_size)) {
+        return "truncated ELF symbol table";
+    }
+    var entsize = sym_entsize;
+    if (entsize <= 0) {
+        entsize = 24;
+    }
+    let count = sym_size / entsize;
+    var i = 0;
+    while (i < count) {
+        let base = sym_off + i * entsize;
+        let name_index = read_u32_at(data, base);
+        let info = data[base + 4] as Int;
+        let shndx = read_u16_at(data, base + 6);
+        let binding = (info >> 4) & 15;
+        if ((binding == 1 || binding == 2) && shndx != 0 && name_index < str_size) {
+            var end = str_off + name_index;
+            let limit = str_off + str_size;
+            while (end < limit && (data[end] as Int) != 0) {
+                end = end + 1;
+            }
+            let length = end - (str_off + name_index);
+            if (length > 0) {
+                members.push(member);
+                starts.push(str_off + name_index);
+                lengths.push(length);
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+pub fn write_archive(members: [ArchiveMember]) -> ObjBytes {
+    var sorted = members;
+    var a = 1;
+    while (a < sorted.len()) {
+        var b = a;
+        while (b > 0) {
+            if (sorted[b].name < sorted[b - 1].name) {
+                let tmp = sorted[b - 1];
+                sorted.set(b - 1, sorted[b]);
+                sorted.set(b, tmp);
+            }
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    var sym_members: [Int] = [];
+    var sym_starts: [Int] = [];
+    var sym_lengths: [Int] = [];
+    var i = 0;
+    while (i < sorted.len()) {
+        let error = elf_collect_symbols(sorted[i].data, i, &var sym_members,
+            &var sym_starts, &var sym_lengths);
+        if (error != "") {
+            return obj_error("cannot index archive member `" + sorted[i].name + "`: " + error);
+        }
+        i = i + 1;
+    }
+    var names_size = 0;
+    var t = 0;
+    while (t < sym_lengths.len()) {
+        names_size = names_size + sym_lengths[t] + 1;
+        t = t + 1;
+    }
+    let index_size = 4 + 4 * sym_starts.len() + names_size;
+    var offsets: [Int] = [];
+    var offset = 8 + ar_member_size(index_size);
+    var m = 0;
+    while (m < sorted.len()) {
+        offsets.push(offset);
+        offset = offset + ar_member_size(sorted[m].data.len());
+        m = m + 1;
+    }
+    var bytes: [UInt8] = [];
+    push_byte(&var bytes, 33);  // !
+    push_byte(&var bytes, 60);  // <
+    push_byte(&var bytes, 97);  // a
+    push_byte(&var bytes, 114); // r
+    push_byte(&var bytes, 99);  // c
+    push_byte(&var bytes, 104); // h
+    push_byte(&var bytes, 62);  // >
+    push_byte(&var bytes, 10);  // \n
+
+    // `/` symbol index member.
+    var index: [UInt8] = [];
+    push_u32_be(&var index, sym_starts.len());
+    var q = 0;
+    while (q < sym_members.len()) {
+        push_u32_be(&var index, offsets[sym_members[q]]);
+        q = q + 1;
+    }
+    q = 0;
+    while (q < sym_members.len()) {
+        let member_data = sorted[sym_members[q]].data;
+        var k = sym_starts[q];
+        let stop = sym_starts[q] + sym_lengths[q];
+        while (k < stop) {
+            index.push(member_data[k]);
+            k = k + 1;
+        }
+        push_byte(&var index, 0);
+        q = q + 1;
+    }
+    write_ar_member(&var bytes, "/", index);
+
+    m = 0;
+    while (m < sorted.len()) {
+        write_ar_member(&var bytes, sorted[m].name, sorted[m].data);
+        m = m + 1;
+    }
+    return ObjBytes { bytes: bytes, error: "" };
+}
+
+pub fn write_ar_member(out: &var [UInt8], name: String, data: [UInt8]) -> Unit {
+    var header_name = name + "/";
+    if (name == "/") {
+        header_name = "/";
+    }
+    push_field(out, header_name, 16);
+    push_field(out, "0", 12);    // mtime
+    push_field(out, "0", 6);     // uid
+    push_field(out, "0", 6);     // gid
+    push_field(out, "100644", 8);
+    push_field(out, data.len().to_string(), 10);
+    push_byte(out, 96);  // `
+    push_byte(out, 10);  // \n
+    append_bytes(out, data);
+    if (data.len() % 2 == 1) {
+        push_byte(out, 10);
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
 // COFF x64 writer (v0.5 M23B fourth slice)
 // ---------------------------------------------------------------------------
 
