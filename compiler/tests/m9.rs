@@ -6,10 +6,6 @@
 //! code must agree, and the bootstrap IR must reference the runtime panic
 //! helpers. Tests are skipped (not failed) when clang is unavailable.
 
-#[cfg(windows)]
-#[link(name = "LLVM-C")]
-extern "C" {}
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

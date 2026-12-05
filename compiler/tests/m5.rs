@@ -2,10 +2,6 @@
 //! Tess bootstrap frontend (`compiler-tess`). Tests that need `clang` are
 //! skipped (not failed) when it is unavailable.
 
-#[cfg(windows)]
-#[link(name = "LLVM-C")]
-extern "C" {}
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

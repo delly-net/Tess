@@ -12,11 +12,17 @@
 //! link. Pure programs keep the static M22A image with no interpreter and no
 //! `DT_NEEDED`.
 //!
-//! Scope: Linux x86-64 only. PE/COFF, shared libraries and lazy binding are M22
-//! follow-up work and fail closed with `E4020` or a stable `tess-link: error:`
-//! message instead of falling back to a system tool.
+//! M22J adds a Windows x64 PE32+ path (`link::pe`): COFF objects and archives
+//! are linked into a console executable with `kernel32.dll` imports, `.pdata`
+//! exception data and `.reloc` base relocations. The public [`link`] entry
+//! dispatches on the target triple; the Linux ELF logic below is unchanged.
+//!
+//! Unsupported Windows features (DLLs, debug/unwind input sections, lazy
+//! binding) fail closed with `E4020` or a stable `tess-link: error:` message
+//! instead of falling back to a system tool.
 
 pub mod elf;
+pub mod pe;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -205,8 +211,16 @@ fn is_libc_import(name: &str) -> bool {
     LIBC_IMPORTS.contains(&name)
 }
 
-/// Link the configured inputs into a static ELF64 executable.
+/// Link the configured inputs, dispatching on the target triple.
 pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
+    if options.target.contains("windows") {
+        return pe::link(options);
+    }
+    link_elf(options)
+}
+
+/// Link the configured inputs into an ELF64 executable or shared object.
+fn link_elf(options: &LinkOptions) -> Result<LinkSummary, String> {
     validate_target(&options.target)?;
     if options.inputs.is_empty() {
         return Err("no input files".to_string());

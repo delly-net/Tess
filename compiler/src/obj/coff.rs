@@ -451,10 +451,12 @@ pub fn read(bytes: &[u8]) -> Result<ObjectFile, String> {
             let offset = text
                 .parse::<usize>()
                 .map_err(|_| format!("invalid COFF long section name `{}`", text))?;
-            if offset >= 4 {
-                cstr_at(string_table, offset - 4)
+            // `string_table` starts at the 4-byte size header; COFF offsets are
+            // relative to that same origin, so no additional subtraction.
+            if offset < string_table.len() {
+                cstr_at(string_table, offset)
             } else {
-                String::new()
+                return Err(format!("COFF long section name `{text}` is out of range"));
             }
         } else {
             let end = name_raw.iter().position(|byte| *byte == 0).unwrap_or(8);
@@ -495,10 +497,14 @@ pub fn read(bytes: &[u8]) -> Result<ObjectFile, String> {
             .ok_or_else(|| "truncated symbol".to_string())?;
         let name = if name_raw[..4] == [0, 0, 0, 0] {
             let offset = read_u32(bytes, base + 4)? as usize;
-            if offset >= 4 {
-                cstr_at(string_table, offset - 4)
+            // COFF string-table offsets include the 4-byte size header, which
+            // is exactly where `string_table` begins.
+            if offset < string_table.len() {
+                cstr_at(string_table, offset)
             } else {
-                String::new()
+                return Err(format!(
+                    "COFF long symbol name offset {offset} is out of range"
+                ));
             }
         } else {
             let end = name_raw.iter().position(|byte| *byte == 0).unwrap_or(8);

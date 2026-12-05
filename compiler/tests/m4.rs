@@ -2,10 +2,6 @@
 //! panics, DAP proxy and the CLI-oriented standard library subset. Tests that
 //! need `clang` / `lldb-dap` are skipped (not failed) when unavailable.
 
-#[cfg(windows)]
-#[link(name = "LLVM-C")]
-extern "C" {}
-
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};

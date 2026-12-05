@@ -4,10 +4,6 @@
 //! `clang` cannot be found; the compiler itself may still be built against the
 //! LLVM C API in that case only if LLVM is installed.
 
-#[cfg(windows)]
-#[link(name = "LLVM-C")]
-extern "C" {}
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

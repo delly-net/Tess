@@ -8,7 +8,12 @@
 //! A GNU `/` symbol index is emitted so that GNU `ld` can resolve members
 //! without running `ranlib`. The index is part of the deterministic output:
 //! symbols are listed in member order and each member's object symbol order.
-//! COFF archives are M22 work.
+//!
+//! M22J adds the COFF (Microsoft) archive subset used on Windows x64: two
+//! linker members (big-endian first, little-endian second), a `//` long-name
+//! table for members that do not fit the 16-byte header field, and zeroed
+//! timestamps/owner fields. The reader accepts both COFF and GNU archives so
+//! `tess-link` can consume either container.
 
 use crate::obj::ObjectFile;
 
@@ -103,6 +108,207 @@ pub fn write_archive(members: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
         write_member(&mut out, &name, &data)?;
     }
     Ok(out)
+}
+
+/// Write a deterministic COFF (Microsoft) archive from `(member_name, object_bytes)`.
+///
+/// Members are sorted by name, metadata is zeroed and the two standard linker
+/// members are emitted with big-endian/little-endian symbol offsets. Long member
+/// names are stored in a `//` table and referenced as `/offset`.
+pub fn write_coff_archive(members: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    let mut sorted = members.to_vec();
+    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+
+    // Long-name table.
+    let mut longnames: Vec<u8> = Vec::new();
+    let mut header_names: Vec<String> = Vec::with_capacity(sorted.len());
+    for (name, _) in &sorted {
+        validate_coff_name(name)?;
+        if name.len() <= 15
+            && !name.contains('/')
+            && !name.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            header_names.push(format!("{name}/"));
+        } else {
+            if longnames.len() % 2 == 1 {
+                longnames.push(0);
+            }
+            let offset = longnames.len();
+            longnames.extend_from_slice(name.as_bytes());
+            longnames.push(0);
+            header_names.push(format!("/{offset}"));
+        }
+    }
+
+    // (member index, symbol name) pairs for both linker members.
+    let mut symbols: Vec<(usize, String)> = Vec::new();
+    for (index, (name, data)) in sorted.iter().enumerate() {
+        let object = ObjectFile::parse(data)
+            .map_err(|message| format!("cannot index archive member `{name}`: {message}"))?;
+        for symbol in object.symbols {
+            if symbol.global && symbol.section.is_some() && !symbol.name.is_empty() {
+                symbols.push((index, symbol.name));
+            }
+        }
+    }
+
+    let mut first = Vec::new();
+    write_u32_be(&mut first, symbols.len() as u32);
+    first.resize(first.len() + symbols.len() * 4, 0);
+    for (_, name) in &symbols {
+        first.extend_from_slice(name.as_bytes());
+        first.push(0);
+    }
+
+    let mut second = Vec::new();
+    second.extend_from_slice(&(symbols.len() as u32).to_le_bytes());
+    second.resize(second.len() + symbols.len() * 4, 0);
+    for (member_index, _) in &symbols {
+        second.extend_from_slice(&((*member_index as u16) + 1).to_le_bytes());
+    }
+    for (_, name) in &symbols {
+        second.extend_from_slice(name.as_bytes());
+        second.push(0);
+    }
+
+    // Member header offsets follow the magic and the two/three index members.
+    let mut offset = GLOBAL_MAGIC.len() + member_size(first.len()) + member_size(second.len());
+    if !longnames.is_empty() {
+        offset += member_size(longnames.len());
+    }
+    let mut member_offsets = Vec::with_capacity(sorted.len());
+    for (_, data) in &sorted {
+        member_offsets.push(offset);
+        offset += member_size(data.len());
+    }
+    for (position, (member_index, _)) in symbols.iter().enumerate() {
+        let value = member_offsets[*member_index] as u32;
+        first[4 + position * 4..4 + position * 4 + 4].copy_from_slice(&value.to_be_bytes());
+        second[4 + position * 4..4 + position * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    let mut out = Vec::with_capacity(offset);
+    out.extend_from_slice(GLOBAL_MAGIC);
+    write_named_member(&mut out, "/", &first)?;
+    write_named_member(&mut out, "/", &second)?;
+    if !longnames.is_empty() {
+        write_named_member(&mut out, "//", &longnames)?;
+    }
+    for (position, (_, data)) in sorted.iter().enumerate() {
+        write_named_member(&mut out, &header_names[position], data)?;
+    }
+    Ok(out)
+}
+
+/// Read a COFF/GNU archive, resolving `/offset` long names from the `//` table.
+///
+/// The two COFF linker members (both named `/`) and the optional GNU symbol
+/// index are skipped; only real object members are returned.
+pub fn read_coff_archive(bytes: &[u8]) -> Result<Vec<ArchiveMember>, String> {
+    if !bytes.starts_with(GLOBAL_MAGIC) {
+        return Err("not an ar archive (missing `!<arch>` magic)".to_string());
+    }
+    let mut raw_members: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut longnames: Option<Vec<u8>> = None;
+    let mut offset = GLOBAL_MAGIC.len();
+    while offset < bytes.len() {
+        let header_end = offset
+            .checked_add(HEADER_LEN)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| format!("truncated archive member header at {offset}"))?;
+        let header = &bytes[offset..header_end];
+        if &header[58..60] != b"`\n" {
+            return Err(format!("invalid archive member terminator at {offset}"));
+        }
+        let raw_name = String::from_utf8_lossy(&header[..16]).trim().to_string();
+        let size_text = String::from_utf8_lossy(&header[48..58]).trim().to_string();
+        let size: usize = size_text
+            .parse()
+            .map_err(|_| format!("invalid archive member size `{size_text}` at {offset}"))?;
+        let data_start = header_end;
+        let data_end = data_start
+            .checked_add(size)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| format!("truncated archive member `{raw_name}` at {offset}"))?;
+        let data = bytes[data_start..data_end].to_vec();
+        if raw_name == "//" {
+            longnames = Some(data);
+        } else if raw_name != "/" && !raw_name.is_empty() {
+            raw_members.push((raw_name, data));
+        }
+        offset = data_end + (size % 2);
+    }
+
+    let mut members = Vec::with_capacity(raw_members.len());
+    for (raw_name, data) in raw_members {
+        let name = if let Some(offset) = raw_name.strip_prefix('/') {
+            let offset: usize = offset
+                .parse()
+                .map_err(|_| format!("invalid archive long-name reference `{raw_name}`"))?;
+            let table = longnames
+                .as_ref()
+                .ok_or_else(|| "archive references `//` but has no long-name table".to_string())?;
+            if offset >= table.len() {
+                return Err(format!("archive long-name offset {offset} is out of range"));
+            }
+            cstr_at_local(table, offset)
+        } else {
+            raw_name.trim_end_matches('/').to_string()
+        };
+        if name.is_empty() {
+            continue;
+        }
+        members.push(ArchiveMember { name, data });
+    }
+    Ok(members)
+}
+
+fn validate_coff_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("archive member name is empty".to_string());
+    }
+    if name.chars().any(char::is_control) {
+        return Err(format!(
+            "archive member name `{name}` contains a control character"
+        ));
+    }
+    Ok(())
+}
+
+fn write_named_member(out: &mut Vec<u8>, name: &str, data: &[u8]) -> Result<(), String> {
+    if name.len() > 16 {
+        return Err(format!("archive member header name `{name}` is too long"));
+    }
+    let field = |text: String, width: usize| -> Vec<u8> {
+        let mut bytes = text.into_bytes();
+        bytes.resize(width, b' ');
+        bytes
+    };
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    header.extend(field(name.to_string(), 16));
+    header.extend(field("0".to_string(), 12)); // mtime
+    header.extend(field("0".to_string(), 6)); // uid
+    header.extend(field("0".to_string(), 6)); // gid
+    header.extend(field("0".to_string(), 8)); // mode
+    header.extend(field(data.len().to_string(), 10)); // size
+    header.extend_from_slice(b"`\n");
+    debug_assert_eq!(header.len(), HEADER_LEN);
+
+    out.extend_from_slice(&header);
+    out.extend_from_slice(data);
+    if data.len() % 2 == 1 {
+        out.push(b'\n');
+    }
+    Ok(())
+}
+
+fn cstr_at_local(bytes: &[u8], offset: usize) -> String {
+    let end = bytes[offset..]
+        .iter()
+        .position(|byte| *byte == 0)
+        .map(|length| offset + length)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[offset..end]).into_owned()
 }
 
 fn index_data_size(members: &[(String, Vec<u8>)]) -> Result<usize, String> {

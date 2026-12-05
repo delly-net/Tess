@@ -5,10 +5,6 @@
 //! compare its `(code, start, end)` digests with the Rust reference checker on
 //! `tests/fixtures/semantics/**` and verify `--syntax-only` still opts out.
 
-#[cfg(windows)]
-#[link(name = "LLVM-C")]
-extern "C" {}
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

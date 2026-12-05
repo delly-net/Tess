@@ -38,11 +38,13 @@
 //!
 //! Backend coverage is intentionally narrower than the previous LLVM path:
 //! features the MIR lowering does not model (generics, dynamic trait dispatch,
-//! closures), Windows targets and remaining migration items fail with explicit
-//! `E4008`/`E4020` errors. `?` propagation, `Result<Unit, Error>` main,
+//! closures), Windows targets in the MIR backend and remaining migration items
+//! fail with explicit `E4008`/`E4020` errors. `?` propagation, `Result<Unit, Error>` main,
 //! cdylib/plugin builds, the `tess test` runner, DWARF debugging and static
 //! ELF ABI verification (`abi verify --library`, no C compiler) are supported
-//! on Linux x86-64 (M22C–M22I).
+//! on Linux x86-64 (M22C–M22I), and M22J adds Windows x64 PE32+ executable
+//! linking from COFF objects/archives (`tess-link --target
+//! x86_64-pc-windows-msvc`).
 
 pub mod abi;
 pub mod asm;

@@ -3,10 +3,6 @@
 //! `--debug` DWARF line tables. Tests needing `clang` or `lldb-dap` are
 //! skipped (not failed) when the tools are unavailable.
 
-#[cfg(windows)]
-#[link(name = "LLVM-C")]
-extern "C" {}
-
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
