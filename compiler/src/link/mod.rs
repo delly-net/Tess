@@ -19,7 +19,10 @@
 //! and publishes the PE resource directory. The public [`link`] entry
 //! dispatches on the target triple; the Linux ELF logic below is unchanged.
 //!
-//! Unsupported Windows features (debug/unwind input sections, lazy binding)
+//! Since M22S Linux dynamic imports use lazy PLT binding: a `PLT0` resolver
+//! stub plus one `jmp GOT` / `push index` / `jmp PLT0` stub per import, with
+//! `R_X86_64_JUMP_SLOT` relocations applied on first call instead of
+//! `DF_BIND_NOW`. Unsupported Windows features (debug/unwind input sections)
 //! fail closed with `E4020` or a stable `tess-link: error:` message instead of
 //! falling back to a system tool.
 
@@ -144,7 +147,7 @@ struct DynamicTables {
     libc_name_offset: u32,
 }
 
-const DYNAMIC_ENTRIES: u64 = 14;
+const DYNAMIC_ENTRIES: u64 = 11;
 
 /// Reserved regions for the M22F shared-object dynamic tables.
 #[derive(Debug)]
@@ -192,13 +195,8 @@ const DT_STRTAB: u64 = 5;
 const DT_SYMTAB: u64 = 6;
 const DT_STRSZ: u64 = 10;
 const DT_SYMENT: u64 = 11;
-const DT_BIND_NOW: u64 = 24;
 const DT_PLTREL: u64 = 20;
 const DT_JMPREL: u64 = 23;
-const DT_FLAGS: u64 = 30;
-const DT_FLAGS_1: u64 = 0x6fff_fffb;
-const DF_BIND_NOW: u64 = 0x8;
-const DF_1_NOW: u64 = 0x1;
 const DT_RELA: u64 = 7;
 const DT_RELASZ: u64 = 8;
 const DT_RELAENT: u64 = 9;
@@ -937,7 +935,9 @@ fn prepare_dynamic_tables(outputs: &mut [OutputSection], imports: &[String]) -> 
 
     let text = &mut outputs[0];
     let plt_offset = align_up(text.data.len() as u64, 16);
-    text.data.resize((plt_offset + count * 16) as usize, 0);
+    // PLT0 plus one lazy stub per import.
+    text.data
+        .resize((plt_offset + (count + 1) * 16) as usize, 0);
     text.align = text.align.max(16);
 
     let ro = &mut outputs[1];
@@ -1006,7 +1006,6 @@ fn finalize_dynamic_tables(
 ) -> Result<BTreeMap<String, u64>, String> {
     let imports = &tables.imports;
     let count = imports.len() as u64;
-    let plt_base = outputs[0].vaddr + tables.plt_offset;
     let dynstr_vaddr = outputs[1].vaddr + tables.dynstr_offset;
     let dynsym_vaddr = outputs[1].vaddr + tables.dynsym_offset;
     let rela_vaddr = outputs[1].vaddr + tables.rela_offset;
@@ -1056,7 +1055,7 @@ fn finalize_dynamic_tables(
     }
     write_at(&mut outputs[1].data, tables.hash_offset, &hash)?;
 
-    // `.dynamic`: names libc, points at the tables, and requests eager binding.
+    // `.dynamic`: names libc and describes the lazy PLT relocation table.
     let entries: [(u64, u64); DYNAMIC_ENTRIES as usize] = [
         (DT_NEEDED, tables.libc_name_offset as u64),
         (DT_HASH, hash_vaddr),
@@ -1068,9 +1067,6 @@ fn finalize_dynamic_tables(
         (DT_JMPREL, rela_vaddr),
         (DT_PLTRELSZ, 24 * count),
         (DT_PLTREL, DT_RELA),
-        (DT_FLAGS, DF_BIND_NOW),
-        (DT_BIND_NOW, 0),
-        (DT_FLAGS_1, DF_1_NOW),
         (DT_NULL, 0),
     ];
     let mut dynamic = vec![0u8; (16 * DYNAMIC_ENTRIES) as usize];
@@ -1080,28 +1076,93 @@ fn finalize_dynamic_tables(
     }
     write_at(&mut outputs[1].data, tables.dynamic_offset, &dynamic)?;
 
-    // PLT stubs jump through their GOT slot (`ff 25 disp32`), which the loader
-    // overwrites under DF_BIND_NOW before transferring control to `_start`.
+    let dynamic_vaddr = outputs[1].vaddr + tables.dynamic_offset;
+    write_lazy_plt(
+        outputs,
+        tables.plt_offset,
+        tables.got_offset,
+        got_base,
+        dynamic_vaddr,
+        imports,
+    )
+}
+
+/// Write the lazy PLT (`PLT0` plus one stub per import) and initialize the GOT.
+///
+/// Each stub jumps through its GOT slot to the following `push`, pushes its
+/// `.rela.plt` index and jumps to `PLT0`, which tail-calls the loader resolver
+/// through `GOT[1]`/`GOT[2]`. The loader fills those two slots; for `ET_DYN`
+/// output it also adds the load bias to the initial GOT values.
+fn write_lazy_plt(
+    outputs: &mut [OutputSection],
+    plt_offset: u64,
+    got_offset: u64,
+    got_base: u64,
+    dynamic_vaddr: u64,
+    imports: &[String],
+) -> Result<BTreeMap<String, u64>, String> {
+    if imports.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let plt_base = outputs[0].vaddr + plt_offset;
+
+    // GOT[0] = &_DYNAMIC; the loader owns GOT[1] (link map) and GOT[2]
+    // (resolver), which stay zero in the reserved region.
+    write_at(
+        &mut outputs[2].data,
+        got_offset,
+        &dynamic_vaddr.to_le_bytes(),
+    )?;
+
+    // PLT0: push GOT[1]; jmp *GOT[2]; nopl 0(%rax).
+    let mut plt0 = [0x90u8; 16];
+    plt0[0] = 0xff;
+    plt0[1] = 0x35;
+    let push_disp = i32::try_from((got_base + 8) as i64 - (plt_base + 6) as i64)
+        .map_err(|_| "PLT0 GOT[1] displacement does not fit in 32 bits".to_string())?;
+    plt0[2..6].copy_from_slice(&push_disp.to_le_bytes());
+    plt0[6] = 0xff;
+    plt0[7] = 0x25;
+    let jump_disp = i32::try_from((got_base + 16) as i64 - (plt_base + 12) as i64)
+        .map_err(|_| "PLT0 GOT[2] displacement does not fit in 32 bits".to_string())?;
+    plt0[8..12].copy_from_slice(&jump_disp.to_le_bytes());
+    plt0[12..16].copy_from_slice(&[0x0f, 0x1f, 0x40, 0x00]);
+    write_at(&mut outputs[0].data, plt_offset, &plt0)?;
+
     let mut plt_addresses = BTreeMap::new();
     for (index, name) in imports.iter().enumerate() {
-        let plt_address = plt_base + 16 * index as u64;
-        let got_address = got_base + 8 * (GOT_RESERVED + index as u64);
-        let displacement = got_address as i64 - (plt_address + 6) as i64;
-        let narrow = i32::try_from(displacement)
-            .map_err(|_| format!("PLT displacement for `{name}` does not fit in 32 bits"))?;
-        let at = (tables.plt_offset + 16 * index as u64) as usize;
-        let mut stub = [0x90u8; 16];
+        let entry = plt_base + 16 * (index as u64 + 1);
+        let slot = got_base + 8 * (GOT_RESERVED + index as u64);
+
+        // jmp *GOT slot; push reloc index; jmp PLT0.
+        let mut stub = [0u8; 16];
         stub[0] = 0xff;
         stub[1] = 0x25;
-        stub[2..6].copy_from_slice(&narrow.to_le_bytes());
-        write_at(&mut outputs[0].data, at as u64, &stub)?;
+        let slot_disp = i32::try_from(slot as i64 - (entry + 6) as i64)
+            .map_err(|_| format!("PLT displacement for `{name}` does not fit in 32 bits"))?;
+        stub[2..6].copy_from_slice(&slot_disp.to_le_bytes());
+        stub[6] = 0x68;
+        stub[7..11].copy_from_slice(&(index as u32).to_le_bytes());
+        stub[11] = 0xe9;
+        let plt0_disp = i32::try_from(plt_base as i64 - (entry + 16) as i64)
+            .map_err(|_| format!("PLT0 jump for `{name}` does not fit in 32 bits"))?;
+        stub[12..16].copy_from_slice(&plt0_disp.to_le_bytes());
+        write_at(
+            &mut outputs[0].data,
+            plt_offset + 16 * (index as u64 + 1),
+            &stub,
+        )?;
 
-        let mut slot = [0u8; 8];
-        slot.copy_from_slice(&(plt_address + 6).to_le_bytes());
-        let got_at = tables.got_offset + 8 * (GOT_RESERVED + index as u64);
-        write_at(&mut outputs[2].data, got_at, &slot)?;
+        // Until the resolver rewrites the slot, it points at the `push`
+        // instruction that follows the stub's initial indirect jump.
+        write_at(
+            &mut outputs[2].data,
+            got_offset + 8 * (GOT_RESERVED + index as u64),
+            &(entry + 6).to_le_bytes(),
+        )?;
 
-        plt_addresses.insert(name.clone(), plt_address);
+        plt_addresses.insert(name.clone(), entry);
     }
 
     Ok(plt_addresses)
@@ -1118,9 +1179,15 @@ fn prepare_shared_tables(
     let import_count = imports.len() as u64;
 
     let plt_offset = align_up(outputs[0].data.len() as u64, 16);
+    // PLT0 plus one lazy stub per import; objects without imports need none.
+    let plt_slots = if import_count > 0 {
+        import_count + 1
+    } else {
+        0
+    };
     outputs[0]
         .data
-        .resize((plt_offset + 16 * import_count) as usize, 0);
+        .resize((plt_offset + 16 * plt_slots) as usize, 0);
     outputs[0].align = outputs[0].align.max(16);
 
     let mut dynstr: Vec<u8> = vec![0];
@@ -1164,8 +1231,10 @@ fn prepare_shared_tables(
         0,
     );
 
+    // Base entries (5) + DT_NULL, plus the lazy PLT tags when imports exist,
+    // plus DT_RELA/DT_RELASZ/DT_RELAENT for relative relocations.
     let dynamic_count =
-        6 + if import_count > 0 { 8 } else { 0 } + if rela_dyn_count > 0 { 3 } else { 0 };
+        6 + if import_count > 0 { 5 } else { 0 } + if rela_dyn_count > 0 { 3 } else { 0 };
     let dynamic_offset = align_up(ro.data.len() as u64, 8);
     ro.data
         .resize((dynamic_offset + 16 * dynamic_count) as usize, 0);
@@ -1293,9 +1362,6 @@ fn finalize_shared_tables(
         entries.push((DT_JMPREL, rela_plt_vaddr));
         entries.push((DT_PLTRELSZ, 24 * import_count));
         entries.push((DT_PLTREL, DT_RELA));
-        entries.push((DT_FLAGS, DF_BIND_NOW));
-        entries.push((DT_BIND_NOW, 0));
-        entries.push((DT_FLAGS_1, DF_1_NOW));
     }
     if tables.rela_dyn_count > 0 {
         entries.push((DT_RELA, rela_dyn_vaddr));
@@ -1313,31 +1379,17 @@ fn finalize_shared_tables(
     }
     write_at(&mut outputs[1].data, tables.dynamic_offset, &dynamic)?;
 
-    // PLT stubs jump through their GOT slot (`ff 25 disp32`); `DF_BIND_NOW`
-    // makes the loader resolve the slots before control reaches the code.
-    let mut plt_addresses = BTreeMap::new();
-    for (index, name) in tables.imports.iter().enumerate() {
-        let plt_address = outputs[0].vaddr + tables.plt_offset + 16 * index as u64;
-        let got_address = got_base + 8 * (GOT_RESERVED + index as u64);
-        let displacement = got_address as i64 - (plt_address + 6) as i64;
-        let narrow = i32::try_from(displacement)
-            .map_err(|_| format!("PLT displacement for `{name}` does not fit in 32 bits"))?;
-        let at = tables.plt_offset + 16 * index as u64;
-        let mut stub = [0x90u8; 16];
-        stub[0] = 0xff;
-        stub[1] = 0x25;
-        stub[2..6].copy_from_slice(&narrow.to_le_bytes());
-        write_at(&mut outputs[0].data, at, &stub)?;
-
-        let mut slot = [0u8; 8];
-        slot.copy_from_slice(&(plt_address + 6).to_le_bytes());
-        let got_at = tables.got_offset + 8 * (GOT_RESERVED + index as u64);
-        write_at(&mut outputs[2].data, got_at, &slot)?;
-
-        plt_addresses.insert(name.clone(), plt_address);
-    }
-
-    Ok(plt_addresses)
+    // Lazy PLT stubs jump through their GOT slot, push the relocation index and
+    // tail-call PLT0; the loader resolves the slot on first use.
+    let dynamic_vaddr = outputs[1].vaddr + tables.dynamic_offset;
+    write_lazy_plt(
+        outputs,
+        tables.plt_offset,
+        tables.got_offset,
+        got_base,
+        dynamic_vaddr,
+        &tables.imports,
+    )
 }
 
 fn elf_hash(name: &str) -> u32 {
