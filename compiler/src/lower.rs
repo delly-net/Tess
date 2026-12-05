@@ -2012,6 +2012,16 @@ impl<'a> Lowerer<'a> {
                 });
                 return Ok(dst);
             }
+            // Built-in `std::fs` functions (M22O). A user file module named
+            // `fs` collapses to a single canonical segment during module
+            // rewriting, so a two-segment `fs::*` path is always the builtin.
+            if path.segments.len() == 2 && path.segments[0].name == "fs" {
+                if let Some(lowered) =
+                    self.lower_std_fs(expr, path.segments[1].name.as_str(), args)?
+                {
+                    return Ok(lowered);
+                }
+            }
         }
         let ret = self
             .expr_ty(expr, None)
@@ -2538,6 +2548,302 @@ impl<'a> Lowerer<'a> {
         Ok(dst)
     }
 
+    // -- builtin `std::fs` calls (M22O) -----------------------------------
+
+    /// Lower a `std::fs` builtin. Returns `None` for names that are not part
+    /// of the filesystem surface, so the generic call lowering still handles
+    /// them. String arguments are marshalled to the runtime `(data, len)`
+    /// ABI; `Result` values are built with explicit MIR control flow and a
+    /// stack-slot merge (MIR has no phi nodes).
+    fn lower_std_fs(
+        &mut self,
+        expr: &Expr,
+        function: &str,
+        args: &[Expr],
+    ) -> Result<Option<VReg>, Diagnostic> {
+        if !matches!(
+            function,
+            "read_text" | "write_text" | "copy" | "exists" | "is_dir" | "remove" | "list_dir"
+        ) {
+            return Ok(None);
+        }
+        let result_ty = self
+            .expr_ty(expr, None)
+            .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
+        match function {
+            "exists" | "is_dir" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let path = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let (data, len) = self.string_parts(path);
+                let symbol = if function == "exists" {
+                    "tess_fs_exists"
+                } else {
+                    "tess_fs_is_dir"
+                };
+                let status = self.call_value(symbol, vec![data, len], MirTy::I64);
+                let zero = self.int_const(0);
+                let dst = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Ne,
+                    lhs: status,
+                    rhs: zero,
+                });
+                Ok(Some(dst))
+            }
+            "write_text" => {
+                self.expect_std_args(function, args, 2, expr.span)?;
+                let path = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let text = self.lower_expr(&args[1], Some(&MirTy::String))?;
+                let (path_data, path_len) = self.string_parts(path);
+                let (text_data, text_len) = self.string_parts(text);
+                let status = self.call_value(
+                    "tess_fs_write_text",
+                    vec![path_data, path_len, text_data, text_len],
+                    MirTy::I64,
+                );
+                Ok(Some(self.finish_unit_result(result_ty, status, expr.span)?))
+            }
+            "copy" => {
+                self.expect_std_args(function, args, 2, expr.span)?;
+                let from = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let to = self.lower_expr(&args[1], Some(&MirTy::String))?;
+                let (from_data, from_len) = self.string_parts(from);
+                let (to_data, to_len) = self.string_parts(to);
+                let status = self.call_value(
+                    "tess_fs_copy",
+                    vec![from_data, from_len, to_data, to_len],
+                    MirTy::I64,
+                );
+                Ok(Some(self.finish_unit_result(result_ty, status, expr.span)?))
+            }
+            "remove" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let path = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let (data, len) = self.string_parts(path);
+                let status = self.call_value("tess_fs_remove", vec![data, len], MirTy::I64);
+                Ok(Some(self.finish_unit_result(result_ty, status, expr.span)?))
+            }
+            "read_text" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let path = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let (data, len) = self.string_parts(path);
+                let out_slot = self.alloc_slot(MirTy::I64, "std_fs_out_len".to_string());
+                let out_ptr = self.emit_stack_addr(out_slot, MirTy::I64, expr.span);
+                let buffer =
+                    self.call_value("tess_fs_read_text", vec![data, len, out_ptr], MirTy::I64);
+                let zero = self.int_const(0);
+                let is_null = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: is_null,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Eq,
+                    lhs: buffer,
+                    rhs: zero,
+                });
+                let ok_ty = result_ty.clone();
+                let span = expr.span;
+                let value = self.build_result(&result_ty, is_null, span, move |this| {
+                    let out_ptr = this.emit_stack_addr(out_slot, MirTy::I64, span);
+                    let length = this.temp();
+                    this.emit(MirInstr::Load {
+                        dst: length,
+                        ty: MirTy::I64,
+                        ptr: out_ptr,
+                    });
+                    let text = this.call_value("tess_str_new", vec![buffer, length], MirTy::String);
+                    this.call_void("tess_free", vec![buffer]);
+                    Ok(this.make_enum(&ok_ty, 0, vec![text]))
+                })?;
+                Ok(Some(value))
+            }
+            "list_dir" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let path = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let (data, len) = self.string_parts(path);
+                let array = self.call_value("tess_fs_list_dir", vec![data, len], MirTy::I64);
+                let zero = self.int_const(0);
+                let is_null = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: is_null,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Eq,
+                    lhs: array,
+                    rhs: zero,
+                });
+                let ok_ty = result_ty.clone();
+                let span = expr.span;
+                let value = self.build_result(&result_ty, is_null, span, move |this| {
+                    let array_ty = MirTy::Array(Box::new(MirTy::String));
+                    let dst = this.temp();
+                    this.emit(MirInstr::Cast {
+                        dst,
+                        from: MirTy::I64,
+                        to: array_ty,
+                        kind: CastKind::Bitcast,
+                        value: array,
+                    });
+                    Ok(this.make_enum(&ok_ty, 0, vec![dst]))
+                })?;
+                Ok(Some(value))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn expect_std_args(
+        &self,
+        function: &str,
+        args: &[Expr],
+        expected: usize,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if args.len() != expected {
+            return Err(Diagnostic::error(
+                "E4002",
+                format!("`{function}` expects {expected} argument(s)"),
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    /// `tess_str_data`/`tess_str_len` pair used by the `std::fs` runtime ABI.
+    fn string_parts(&mut self, value: VReg) -> (VReg, VReg) {
+        let data = self.call_value(
+            "tess_str_data",
+            vec![value],
+            MirTy::Ptr(Box::new(MirTy::U8)),
+        );
+        let len = self.call_value("tess_str_len", vec![value], MirTy::I64);
+        (data, len)
+    }
+
+    fn int_const(&mut self, value: i64) -> VReg {
+        let dst = self.temp();
+        self.emit(MirInstr::Const {
+            dst,
+            ty: MirTy::I64,
+            value: Const::Int(value),
+        });
+        dst
+    }
+
+    fn unit_const(&mut self) -> VReg {
+        let dst = self.temp();
+        self.emit(MirInstr::Const {
+            dst,
+            ty: MirTy::Unit,
+            value: Const::Unit,
+        });
+        dst
+    }
+
+    fn make_enum(&mut self, ty: &MirTy, tag: u32, payload: Vec<VReg>) -> VReg {
+        let dst = self.temp();
+        self.emit(MirInstr::EnumNew {
+            dst,
+            ty: ty.clone(),
+            tag,
+            payload,
+        });
+        dst
+    }
+
+    /// `Err(Error { code: 1, message: tess_last_error() })`.
+    fn construct_last_error(&mut self) -> Result<VReg, Diagnostic> {
+        let pointer = self.call_value(
+            "tess_last_error",
+            Vec::new(),
+            MirTy::Ptr(Box::new(MirTy::U8)),
+        );
+        let length = self.call_value("tess_cstr_len", vec![pointer], MirTy::I64);
+        let message = self.call_value("tess_str_new", vec![pointer, length], MirTy::String);
+        let code = self.int_const(1);
+        let dst = self.temp();
+        self.emit(MirInstr::StructNew {
+            dst,
+            ty: MirTy::Ptr(Box::new(MirTy::Struct("Error".to_string()))),
+            fields: vec![code, message],
+        });
+        Ok(dst)
+    }
+
+    /// Build `Ok(...)`/`Err(...)` with an explicit merge block. The merge
+    /// value lives in a stack slot because MIR has no phi instruction.
+    fn build_result<F>(
+        &mut self,
+        result_ty: &MirTy,
+        is_bad: VReg,
+        span: Span,
+        ok: F,
+    ) -> Result<VReg, Diagnostic>
+    where
+        F: FnOnce(&mut Self) -> Result<VReg, Diagnostic>,
+    {
+        let slot = self.alloc_slot(result_ty.clone(), "std_result".to_string());
+        let ok_block = self.new_block();
+        let err_block = self.new_block();
+        let merge_block = self.new_block();
+        self.terminate(Terminator::CondBr {
+            cond: is_bad,
+            then_block: err_block,
+            else_block: ok_block,
+        });
+        self.switch_to(ok_block);
+        let ok_value = ok(self)?;
+        let addr = self.emit_stack_addr(slot, result_ty.clone(), span);
+        self.emit(MirInstr::Store {
+            ty: result_ty.clone(),
+            ptr: addr,
+            value: ok_value,
+        });
+        self.terminate(Terminator::Goto(merge_block));
+        self.switch_to(err_block);
+        let error = self.construct_last_error()?;
+        let err_value = self.make_enum(result_ty, 1, vec![error]);
+        let addr = self.emit_stack_addr(slot, result_ty.clone(), span);
+        self.emit(MirInstr::Store {
+            ty: result_ty.clone(),
+            ptr: addr,
+            value: err_value,
+        });
+        self.terminate(Terminator::Goto(merge_block));
+        self.switch_to(merge_block);
+        let addr = self.emit_stack_addr(slot, result_ty.clone(), span);
+        let dst = self.temp();
+        self.emit(MirInstr::Load {
+            dst,
+            ty: result_ty.clone(),
+            ptr: addr,
+        });
+        Ok(dst)
+    }
+
+    /// `Ok(())` for a runtime primitive returning 0 on success.
+    fn finish_unit_result(
+        &mut self,
+        result_ty: MirTy,
+        status: VReg,
+        span: Span,
+    ) -> Result<VReg, Diagnostic> {
+        let zero = self.int_const(0);
+        let is_bad = self.temp();
+        self.emit(MirInstr::Compare {
+            dst: is_bad,
+            ty: MirTy::I64,
+            pred: CmpPred::Ne,
+            lhs: status,
+            rhs: zero,
+        });
+        let ok_ty = result_ty.clone();
+        self.build_result(&result_ty, is_bad, span, move |this| {
+            let unit = this.unit_const();
+            Ok(this.make_enum(&ok_ty, 0, vec![unit]))
+        })
+    }
+
     fn lower_builtin_method(
         &mut self,
         receiver: VReg,
@@ -2676,7 +2982,7 @@ impl<'a> Lowerer<'a> {
                 let dst = self.temp();
                 self.emit(MirInstr::ArrayLen {
                     dst,
-                    ty: receiver_ty.clone(),
+                    ty: MirTy::I64,
                     array: receiver,
                 });
                 Ok(dst)
@@ -2685,7 +2991,7 @@ impl<'a> Lowerer<'a> {
                 let len = self.temp();
                 self.emit(MirInstr::ArrayLen {
                     dst: len,
-                    ty: receiver_ty.clone(),
+                    ty: MirTy::I64,
                     array: receiver,
                 });
                 let zero = self.temp();

@@ -544,3 +544,9 @@ pub fn tess_fs_list_dir(path_data: Int, path_len: Int) -> Int {
     }
     return array;
 }
+
+/// Length of a NUL-terminated byte string (the `runtime.c` `tess_cstr_len`
+/// used by the standard-library lowering to build `Error` messages).
+pub fn tess_cstr_len(text: Int) -> Int {
+    return rt_cstring_length(text);
+}

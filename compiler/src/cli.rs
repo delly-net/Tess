@@ -144,7 +144,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M22N)");
+                println!("tessc {VERSION} (M0-M22O)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -968,9 +968,12 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
 /// `runtime/platform/linux/plugin_os.s` (dlopen/dlsym/dlerror) the same way:
 /// only `plugin.o` references it, so pure programs stay libc-free. M22A adds
 /// `runtime/platform/linux/start.s` (`_start`/`tess_exit`/`tess_set_args`) to
-/// the same archive so `tessc link` can produce a static executable. Only the
-/// host Linux x86_64 target is supported in this slice; the default link path
-/// still uses `runtime.c`, so this command is additive.
+/// the same archive so `tessc link` can produce a static executable.
+///
+/// M22M added the Windows x86-64 target (`tessrt.lib` from
+/// `runtime/platform/windows/{shim,start}.s`); M22O added `fs.tess` to that
+/// archive. Cross-target builds are rejected with `E4020`; the target must
+/// match the host.
 fn run_build_runtime(options: &Options) -> Result<u8, String> {
     build_runtime_archive(options, options.output.clone(), true)
 }
@@ -1223,12 +1226,13 @@ fn build_runtime_archive(
     ];
 
     // The Windows slice ships the platform-independent core modules plus the
-    // kernel32-backed `io`/`cli`/`panic`/`ffi` paths. `fs`, `process` and
-    // `plugin` still depend on libc/POSIX or Win32 APIs not covered by M22M, so
-    // they are omitted and programs that reference them fail at link time.
+    // kernel32-backed `io`/`cli`/`panic`/`ffi`/`fs` paths. M22O added the W-API
+    // filesystem primitives to `platform/windows/shim.s`, so `fs.tess` is
+    // compiled for Windows too. `process` and `plugin` still depend on POSIX
+    // APIs not covered yet; programs that reference them fail at link time.
     let mut modules = modules;
     if windows_target {
-        modules.retain(|(file, _)| !matches!(*file, "fs.tess" | "process.tess" | "plugin.tess"));
+        modules.retain(|(file, _)| !matches!(*file, "process.tess" | "plugin.tess"));
     }
 
     let extension = object_format.extension();
@@ -2557,7 +2561,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M22N, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22O, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...

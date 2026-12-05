@@ -127,6 +127,7 @@ fn build_runtime_produces_a_deterministic_coff_archive() {
         "cli.obj",
         "ffi.obj",
         "format.obj",
+        "fs.obj",
         "io.obj",
         "mem.obj",
         "panic.obj",
@@ -141,7 +142,6 @@ fn build_runtime_produces_a_deterministic_coff_archive() {
         );
     }
     for excluded in [
-        "fs.obj",
         "process.obj",
         "plugin.obj",
         "ffi_guard.obj",

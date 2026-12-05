@@ -21,6 +21,24 @@ const RT_ICON: u32 = 3;
 const RT_GROUP_ICON: u32 = 14;
 const RT_VERSION: u32 = 16;
 
+/// `FILEVERSION`/`PRODUCTVERSION` in `compiler-tess/resources/tess.rc` must
+/// track the crate version.
+fn package_version_quad() -> (u32, u32, u32, u32) {
+    let mut parts = env!("CARGO_PKG_VERSION")
+        .split('.')
+        .map(|part| part.parse::<u32>().expect("numeric version segment"));
+    (
+        parts.next().expect("major"),
+        parts.next().expect("minor"),
+        parts.next().expect("patch"),
+        0,
+    )
+}
+
+fn package_version_string() -> String {
+    format!("{}.0", env!("CARGO_PKG_VERSION"))
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[link(name = "version")]
 extern "system" {
@@ -453,11 +471,11 @@ fn links_resources_into_pe() {
             file_ls >> 16,
             file_ls & 0xffff
         ),
-        (0, 5, 23, 0)
+        package_version_quad()
     );
     assert_eq!(
         find_version_string(&version, "FileVersion").as_deref(),
-        Some("0.5.24.0")
+        Some(package_version_string().as_str())
     );
     assert_eq!(
         find_version_string(&version, "ProductName").as_deref(),
@@ -506,7 +524,7 @@ fn windows_loader_reads_the_version_resource() {
         let ls = read_u32(fixed, 12);
         assert_eq!(
             (ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff),
-            (0, 5, 23, 0)
+            package_version_quad()
         );
 
         let string_block: Vec<u16> = "\\StringFileInfo\\040904b0\\FileVersion"
@@ -534,7 +552,7 @@ fn windows_loader_reads_the_version_resource() {
         let text = String::from_utf16_lossy(&units)
             .trim_end_matches('\0')
             .to_string();
-        assert_eq!(text, "0.5.24.0");
+        assert_eq!(text, package_version_string());
     }
 
     let status = std::process::Command::new(&executable)
