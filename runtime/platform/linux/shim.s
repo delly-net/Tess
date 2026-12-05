@@ -358,11 +358,13 @@ tess_rt_pipe:
 	syscall
 	testq %rax, %rax
 	jne .Ltess_pipe_done
-	movl (%rdi), %ecx
-	movslq %ecx, %rcx
-	movq %rcx, (%rdi)
+	# Read both int32 descriptors before widening: writing the first 8-byte
+	# slot would otherwise clobber the second descriptor at offset 4.
+	movl (%rdi), %eax
+	movslq %eax, %rax
 	movl 4(%rdi), %ecx
 	movslq %ecx, %rcx
+	movq %rax, (%rdi)
 	movq %rcx, 8(%rdi)
 	xorl %eax, %eax
 .Ltess_pipe_done:
@@ -413,10 +415,11 @@ tess_rt_spawn_program:
 	pushq %r13
 	pushq %r14
 	pushq %r15
-	movq %rcx, %rbx
-	movq %rdx, %r12
-	movq %r8, %r13
-	movq %r9, %r14
+	# SysV arguments: rdi=argv, rsi=stdin, rdx=stdout, rcx=stderr.
+	movq %rdi, %rbx
+	movq %rsi, %r12
+	movq %rdx, %r13
+	movq %rcx, %r14
 	xorl %r15d, %r15d
 .Ltess_spawn_count:
 	movq (%rbx,%r15,8), %rax

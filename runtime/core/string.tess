@@ -530,3 +530,49 @@ pub fn tess_str_parse_int(value: Int, out: Int) -> Int {
     };
     return 1;
 }
+
+// Byte-oriented slicing and search used by the bootstrap compiler's DAP and
+// plugin tooling (`std::string.byte_slice`/`byte_find`, M23C). Offsets are
+// byte offsets because frames such as DAP's Content-Length are not required
+// to fall on Unicode scalar boundaries.
+pub fn tess_str_byte_slice(text: Int, start: Int, end: Int) -> Int {
+    let length: Int = rt_str_length(text);
+    var first: Int = start;
+    var last: Int = end;
+    if (first < 0) {
+        first = 0;
+    }
+    if (last > length) {
+        last = length;
+    }
+    if (last < first) {
+        last = first;
+    }
+    let data: Int = rt_str_data(text);
+    var source: Int = 0;
+    if (data != 0) {
+        source = data + first;
+    }
+    return tess_str_new(source, last - first);
+}
+
+pub fn tess_str_byte_find(text: Int, needle: Int) -> Int {
+    if (text == 0 || needle == 0) {
+        return 0 - 1;
+    }
+    let text_length: Int = rt_str_length(text);
+    let needle_length: Int = rt_str_length(needle);
+    if (needle_length <= 0 || needle_length > text_length) {
+        return 0 - 1;
+    }
+    let text_data: Int = rt_str_data(text);
+    let needle_data: Int = rt_str_data(needle);
+    var index: Int = 0;
+    while (index <= text_length - needle_length) {
+        if (rt_bytes_equal(text_data + index, needle_data, needle_length) != 0) {
+            return index;
+        }
+        index = index + 1;
+    }
+    return 0 - 1;
+}

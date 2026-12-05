@@ -144,7 +144,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M23B)");
+                println!("tessc {VERSION} (M0-M23C)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -1221,6 +1221,30 @@ fn build_runtime_archive(
                 ("__tess_rt_open", "tess_rt_open"),
                 ("__tess_rt_close", "tess_rt_close"),
                 ("__tess_rt_read", "tess_rt_read"),
+            ],
+        ),
+        (
+            "dynlib.tess",
+            vec![
+                ("__tess_alloc", "tess_alloc"),
+                ("__tess_free", "tess_free"),
+                ("__tess_str_new", "tess_str_new"),
+                ("__tess_str_data", "tess_str_data"),
+                ("__tess_str_len", "tess_str_len"),
+                ("__rt_str_data", "tess_str_data"),
+                ("__tess_rt_error_buffer", "tess_rt_error_buffer"),
+                ("__tess_rt_plugin_os_open", "tess_rt_plugin_os_open"),
+                ("__tess_rt_plugin_os_symbol", "tess_rt_plugin_os_symbol"),
+                ("__tess_rt_plugin_os_error", "tess_rt_plugin_os_error"),
+                (
+                    "__tess_rt_plugin_call_version",
+                    "tess_rt_plugin_call_version",
+                ),
+                ("__tess_rt_plugin_call_info", "tess_rt_plugin_call_info"),
+                (
+                    "__tess_rt_plugin_call_last_error",
+                    "tess_rt_plugin_call_last_error",
+                ),
             ],
         ),
     ];
@@ -2554,7 +2578,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M23B, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M23C, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...

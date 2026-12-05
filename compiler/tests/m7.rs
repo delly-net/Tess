@@ -294,9 +294,24 @@ fn embedded_runtime_matches_runtime_c() {
     let generated = fs::read_to_string(&generated_path).expect("read generated embed");
     let source = fs::read_to_string(runtime_path()).expect("read runtime.c");
     let source = source.replace("\r\n", "\n").replace('\r', "\n");
-    let expected = format!("return \"{}\";", escape_tess(&source));
-    assert!(
-        generated.contains(&expected),
+    // `build.sh` emits the runtime as ~2 KiB literals joined with `+` so the
+    // self-hosted lexer stays linear (M23C). Concatenate the raw (still
+    // escaped) chunk bodies and compare them with the escaped source.
+    let mut escaped = String::new();
+    for line in generated.lines() {
+        let trimmed = line.trim_start();
+        let rest = trimmed
+            .strip_prefix("return \"")
+            .or_else(|| trimmed.strip_prefix("+ \""));
+        let Some(rest) = rest else { continue };
+        let Some(body) = rest.strip_suffix('"') else {
+            continue;
+        };
+        escaped.push_str(body);
+    }
+    assert_eq!(
+        escaped,
+        escape_tess(&source),
         "{} is stale; run compiler-tess/build.sh",
         generated_path.display()
     );

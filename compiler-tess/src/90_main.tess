@@ -563,6 +563,7 @@ pub fn analyze_obj_root(
     digest: Bool,
     options: cg::CgOptions,
     setup: &var PluginHostSetup,
+    announce: Bool,
 ) -> Bool {
     if (options.debug) {
         eprintln("tess: E4020: bootstrap --emit-obj does not support --debug yet");
@@ -628,7 +629,9 @@ pub fn analyze_obj_root(
     }
     match (fs::write_bytes(obj_path, object.bytes)) {
         case ok(_) => {
-            print("emitted " + obj_path + "\n");
+            if (announce) {
+                print("emitted " + obj_path + "\n");
+            }
             return true;
         }
         case err(error) => {
@@ -826,108 +829,221 @@ pub fn build_file(
             return false;
         }
     }
+    var object_ready = false;
     if (emit_asm) {
         let asm_path = asm_output_path(target);
         let asm_ok = analyze_asm_root(path, asm_path, roots, json, digest, options, setup);
         if (!asm_ok) {
             return false;
         }
-        if (!no_link && !emit_obj) {
-            eprintln("tess: E4020: bootstrap --emit-asm currently stops after writing the assembly; run with --no-link (M23C wires the assembler and linker)");
-            return false;
-        }
     }
     if (emit_obj) {
         let obj_path = obj_output_path(target);
-        let obj_ok = analyze_obj_root(path, obj_path, roots, json, digest, options, setup);
+        let obj_ok = analyze_obj_root(path, obj_path, roots, json, digest, options, setup, true);
         if (!obj_ok) {
             return false;
         }
-        if (!no_link) {
-            eprintln("tess: E4020: bootstrap --emit-obj currently stops after writing the object; run with --no-link (M23C wires the linker)");
-            return false;
-        }
+        object_ready = true;
     }
     if (no_link) {
         return true;
     }
-    match (fs::exists(path)) {
-        case true => {
-            match (analyze_root(path, roots, json, digest, options, setup)) {
-                case some(generated) => {
-                    let ll_path = ll_output_path(target);
-                    fs::write_text(ll_path, generated.ir);
-                    if (llvm_only) {
-                        print("emitted " + ll_path + "\n");
-                        return true;
-                    }
-                    var bridge_path = "";
-                    if (setup.bridge != "") {
-                        bridge_path = ll_path + ".plugins.c";
-                        match (fs::write_text(bridge_path, setup.bridge)) {
-                            case ok(_) => {}
-                            case err(error) => {
-                                eprintln(format("tess: cannot write {}: {}", bridge_path, error.message));
-                                return false;
-                            }
-                        }
-                    }
-                    let runtime = find_runtime_path(target);
-                    if (runtime == "") {
-                        eprintln("tess: cannot generate runtime.c; set TESS_RUNTIME_C");
-                        return false;
-                    }
-                    let clang = find_clang_path();
-                    var args: [String] = [];
-                    if (options.debug) {
-                        args.push("-O0");
-                        args.push("-g");
-                        args.push("-gdwarf-4");
-                    } else {
-                        args.push("-O2");
-                    }
-                    args.push("-Wno-override-module");
-                    args.push(ll_path);
-                    args.push(runtime);
-                    if (bridge_path != "") {
-                        args.push(bridge_path);
-                    }
-                    args.push("-o");
-                    args.push(target);
-                    var link_index = 0;
-                    while (link_index < link_args.len()) {
-                        args.push(link_args[link_index]);
-                        link_index = link_index + 1;
-                    }
-                    match (process::run(clang, args)) {
-                        case ok(result) => {
-                            remove_if_exists(bridge_path);
-                            if (result.code != 0) {
-                                eprintln(result.stderr);
-                                return false;
-                            }
-                            if (emit_llvm) {
-                                print("emitted " + ll_path + "\n");
-                            }
-                            if (announce) {
-                                print("built " + target + "\n");
-                            }
+    // Transitional LLVM path: `--emit-llvm`/`--llvm-only`, plus the explicit
+    // `TESS_BOOTSTRAP_LEGACY_LLVM=1` opt-in used by the M5–M17 bootstrap
+    // verification until the self-hosted backend covers the full language
+    // (removed in v0.5 M24). There is no implicit fallback.
+    if (emit_llvm || llvm_only || bootstrap_legacy_llvm()) {
+        match (fs::exists(path)) {
+            case true => {
+                match (analyze_root(path, roots, json, digest, options, setup)) {
+                    case some(generated) => {
+                        let ll_path = ll_output_path(target);
+                        fs::write_text(ll_path, generated.ir);
+                        if (llvm_only) {
+                            print("emitted " + ll_path + "\n");
                             return true;
                         }
-                        case err(error) => {
-                            remove_if_exists(bridge_path);
-                            eprintln(format("tess: cannot run clang `{}`: {}", clang, error.message));
+                        var bridge_path = "";
+                        if (setup.bridge != "") {
+                            bridge_path = ll_path + ".plugins.c";
+                            match (fs::write_text(bridge_path, setup.bridge)) {
+                                case ok(_) => {}
+                                case err(error) => {
+                                    eprintln(format("tess: cannot write {}: {}", bridge_path, error.message));
+                                    return false;
+                                }
+                            }
+                        }
+                        let runtime = find_runtime_path(target);
+                        if (runtime == "") {
+                            eprintln("tess: cannot generate runtime.c; set TESS_RUNTIME_C");
                             return false;
                         }
+                        let clang = find_clang_path();
+                        var args: [String] = [];
+                        if (options.debug) {
+                            args.push("-O0");
+                            args.push("-g");
+                            args.push("-gdwarf-4");
+                        } else {
+                            args.push("-O2");
+                        }
+                        args.push("-Wno-override-module");
+                        args.push(ll_path);
+                        args.push(runtime);
+                        if (bridge_path != "") {
+                            args.push(bridge_path);
+                        }
+                        args.push("-o");
+                        args.push(target);
+                        var link_index = 0;
+                        while (link_index < link_args.len()) {
+                            args.push(link_args[link_index]);
+                            link_index = link_index + 1;
+                        }
+                        match (process::run(clang, args)) {
+                            case ok(result) => {
+                                remove_if_exists(bridge_path);
+                                if (result.code != 0) {
+                                    eprintln(result.stderr);
+                                    return false;
+                                }
+                                if (emit_llvm) {
+                                    print("emitted " + ll_path + "\n");
+                                }
+                                if (announce) {
+                                    print("built " + target + "\n");
+                                }
+                                return true;
+                            }
+                            case err(error) => {
+                                remove_if_exists(bridge_path);
+                                eprintln(format("tess: cannot run clang `{}`: {}", clang, error.message));
+                                return false;
+                            }
+                        }
+                    }
+                    case none => {
+                        return false;
                     }
                 }
-                case none => {
-                    return false;
-                }
+            }
+            case false => {
+                eprintln("tess: path not found: " + path);
+                return false;
             }
         }
-        case false => {
-            eprintln("tess: path not found: " + path);
+        return false;
+    }
+    // M23C default path: self-hosted object writer + `tess-link` + runtime.
+    if (!fs::exists(path)) {
+        eprintln("tess: path not found: " + path);
+        return false;
+    }
+    if (link_args.len() > 0) {
+        eprintln("tess: E4020: the bootstrap build path does not accept --link-arg; use --emit-obj --no-link (M23C)");
+        return false;
+    }
+    let obj_path = obj_output_path(target);
+    if (!object_ready) {
+        if (!analyze_obj_root(path, obj_path, roots, json, digest, options, setup, false)) {
+            return false;
+        }
+    }
+    let linked = link_with_tess_link(obj_path, target);
+    if (!emit_obj) {
+        remove_if_exists(obj_path);
+    }
+    if (!linked) {
+        return false;
+    }
+    if (announce) {
+        print("built " + target + "\n");
+    }
+    return true;
+}
+
+/// Explicit opt-in for the transitional LLVM-IR/clang build path. The
+/// self-hosted object/link path (M23C) only covers the M23A MIR subset, so
+/// the bootstrap M5–M17 verification can request the legacy path until the
+/// backend lands the full language. Never enabled implicitly.
+pub fn bootstrap_legacy_llvm() -> Bool {
+    return tool_env("TESS_BOOTSTRAP_LEGACY_LLVM") == "1";
+}
+
+/// M23C: locate the `tess-link` driver (env `TESS_LINK`, else `tess-link` on
+/// `PATH`) and the runtime archive (`TESS_RUNTIME_ARCHIVE`, else the
+/// `runtime/prebuilt/<triple>` tree relative to the working directory).
+pub fn find_tess_link_path() -> String {
+    let configured = tool_env("TESS_LINK");
+    if (configured != "") {
+        return configured;
+    }
+    return "tess-link";
+}
+
+pub fn runtime_archive_name() -> String {
+    if (host_target_triple() == "x86_64-pc-windows-msvc") {
+        return "tessrt.lib";
+    }
+    return "libtessrt.a";
+}
+
+pub fn runtime_archive_candidate(prefix: String) -> String {
+    let triple = host_target_triple();
+    return path::join(prefix + "runtime/prebuilt/" + triple, runtime_archive_name());
+}
+
+pub fn find_runtime_archive() -> String {
+    let configured = tool_env("TESS_RUNTIME_ARCHIVE");
+    if (configured != "" && fs::exists(configured)) {
+        return configured;
+    }
+    let configured_dir = tool_env("TESS_RUNTIME_DIR");
+    if (configured_dir != "") {
+        let candidate = path::join(
+            path::join(configured_dir, "prebuilt" + "/" + host_target_triple()),
+            runtime_archive_name(),
+        );
+        if (fs::exists(candidate)) {
+            return candidate;
+        }
+    }
+    let prefixes: [String] = ["", "../", "../../"];
+    var index = 0;
+    while (index < prefixes.len()) {
+        let candidate = runtime_archive_candidate(prefixes[index]);
+        if (fs::exists(candidate)) {
+            return candidate;
+        }
+        index = index + 1;
+    }
+    return "";
+}
+
+/// M23C: link a self-hosted object with `tess-link` and the runtime archive.
+pub fn link_with_tess_link(obj_path: String, exe_path: String) -> Bool {
+    let runtime = find_runtime_archive();
+    if (runtime == "") {
+        eprintln("tess: cannot find the runtime archive; set TESS_RUNTIME_ARCHIVE or build runtime/prebuilt/" + host_target_triple());
+        return false;
+    }
+    let linker = find_tess_link_path();
+    var args: [String] = [];
+    args.push("-o");
+    args.push(exe_path);
+    args.push(obj_path);
+    args.push(runtime);
+    match (process::run(linker, args)) {
+        case ok(result) => {
+            if (result.code != 0) {
+                eprintln(result.stderr);
+                return false;
+            }
+            return true;
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot run tess-link `{}`: {}", linker, error.message));
             return false;
         }
     }
@@ -945,6 +1061,16 @@ pub fn strip_cr(text: String) -> String {
         i = i + 1;
     }
     return out;
+}
+
+/// `process::run` takes a shell command; only Windows needs the separator
+/// rewrite from `/` to `\` (the shim invokes `cmd.exe` there). POSIX paths
+/// must stay untouched (M23C).
+pub fn exec_run_path(path: String) -> String {
+    if (host_target_triple() == "x86_64-pc-windows-msvc") {
+        return to_exe_path(path);
+    }
+    return path;
 }
 
 pub fn to_exe_path(path: String) -> String {
@@ -999,7 +1125,7 @@ pub fn run_file(
         return 1;
     }
     var code = 1;
-    match (process::run(to_exe_path(target), passthrough)) {
+    match (process::run(exec_run_path(target), passthrough)) {
         case ok(result) => {
             print(strip_cr(result.stdout));
             eprint(strip_cr(result.stderr));
@@ -1134,7 +1260,7 @@ pub fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int,
         args.push(case_index.to_string());
         var passed = false;
         var code = 1;
-        match (process::run(to_exe_path(exe), args)) {
+        match (process::run(exec_run_path(exe), args)) {
             case ok(result) => {
                 passed = result.code == 0;
                 code = result.code;

@@ -953,6 +953,13 @@ impl Checker {
             name: "write_text",
             info: simple_fn("write_text", write_params, result_unit),
         });
+        // M23B: binary object output for the bootstrap object writer.
+        let byte_array = ty::Ty::TArray(ty::Ty::TInt("UInt8"));
+        let write_bytes_params: [ty::Ty] = [string_ty, byte_array];
+        fs_fns.push(ModuleFn {
+            name: "write_bytes",
+            info: simple_fn("write_bytes", write_bytes_params, result_unit),
+        });
         let copy_params: [ty::Ty] = [string_ty, string_ty];
         fs_fns.push(ModuleFn {
             name: "copy",

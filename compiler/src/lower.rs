@@ -2122,23 +2122,27 @@ impl<'a> Lowerer<'a> {
                 });
                 return Ok(dst);
             }
-            // Built-in `std::fs` functions (M22O). A user file module named
-            // `fs` collapses to a single canonical segment during module
-            // rewriting, so a two-segment `fs::*` path is always the builtin.
-            if path.segments.len() == 2 && path.segments[0].name == "fs" {
-                if let Some(lowered) =
-                    self.lower_std_fs(expr, path.segments[1].name.as_str(), args)?
-                {
-                    return Ok(lowered);
-                }
-            }
-            // Built-in `std::process` functions (M22P). Same canonical
-            // two-segment shape after module rewriting as `std::fs`.
-            if path.segments.len() == 2 && path.segments[0].name == "process" {
-                if let Some(lowered) =
-                    self.lower_std_process(expr, path.segments[1].name.as_str(), args)?
-                {
-                    return Ok(lowered);
+            // Built-in standard library functions. A user file module named
+            // like a builtin collapses to a single canonical segment during
+            // module rewriting, so a two-segment `<module>::<fn>` path is
+            // always the builtin. Non-root modules rewrite the alias to
+            // `<module>__m<unit>` (M23C), which `builtin_std_module` folds
+            // back to the canonical name.
+            if path.segments.len() == 2 {
+                if let Some(module) = builtin_std_module(&path.segments[0].name) {
+                    let function = path.segments[1].name.as_str();
+                    let lowered = match module {
+                        "fs" => self.lower_std_fs(expr, function, args)?,
+                        "process" => self.lower_std_process(expr, function, args)?,
+                        "cli" => self.lower_std_cli(expr, function, args)?,
+                        "path" => self.lower_std_path(expr, function, args)?,
+                        "string" => self.lower_std_string(expr, function, args)?,
+                        "dynlib" => self.lower_std_dynlib(expr, function, args)?,
+                        _ => None,
+                    };
+                    if let Some(lowered) = lowered {
+                        return Ok(lowered);
+                    }
                 }
             }
         }
@@ -3032,6 +3036,386 @@ impl<'a> Lowerer<'a> {
             }
             _ => Ok(None),
         }
+    }
+
+    // -- builtin `std::cli` calls (M23C) -----------------------------------
+
+    /// Lower `std::cli` (`args`/`env`/`exit`). `env` returns `Option<String>`;
+    /// the runtime returns a null `TessStr *` for an unset variable.
+    fn lower_std_cli(
+        &mut self,
+        expr: &Expr,
+        function: &str,
+        args: &[Expr],
+    ) -> Result<Option<VReg>, Diagnostic> {
+        if !matches!(function, "args" | "env" | "exit") {
+            return Ok(None);
+        }
+        match function {
+            "args" => {
+                self.expect_std_args(function, args, 0, expr.span)?;
+                let ret = self
+                    .expr_ty(expr, None)
+                    .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
+                let raw = self.call_value("tess_cli_args", Vec::new(), MirTy::I64);
+                Ok(Some(self.bitcast(raw, MirTy::I64, ret)))
+            }
+            "env" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let option_ty = self
+                    .expr_ty(expr, None)
+                    .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
+                let name = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let name_ptr = self.bitcast(name, MirTy::String, MirTy::I64);
+                let raw = self.call_value("tess_cli_env", vec![name_ptr], MirTy::I64);
+                let zero = self.int_const(0);
+                let is_none = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: is_none,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Eq,
+                    lhs: raw,
+                    rhs: zero,
+                });
+                let span = expr.span;
+                let value = self.build_option(&option_ty, is_none, span, move |this| {
+                    Ok(this.bitcast(raw, MirTy::I64, MirTy::String))
+                })?;
+                Ok(Some(value))
+            }
+            "exit" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let code = self.lower_expr(&args[0], Some(&MirTy::I64))?;
+                Ok(Some(self.call_void("tess_exit", vec![code])))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // -- builtin `std::path` calls (M23C) ----------------------------------
+
+    /// Lower `std::path`. Runtime functions take `TessStr *` as `Int`; the
+    /// optional `extension` maps a null result to `None`.
+    fn lower_std_path(
+        &mut self,
+        expr: &Expr,
+        function: &str,
+        args: &[Expr],
+    ) -> Result<Option<VReg>, Diagnostic> {
+        if !matches!(function, "join" | "basename" | "dirname" | "extension") {
+            return Ok(None);
+        }
+        match function {
+            "join" => {
+                self.expect_std_args(function, args, 2, expr.span)?;
+                let left = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let right = self.lower_expr(&args[1], Some(&MirTy::String))?;
+                let left = self.bitcast(left, MirTy::String, MirTy::I64);
+                let right = self.bitcast(right, MirTy::String, MirTy::I64);
+                let raw = self.call_value("tess_path_join", vec![left, right], MirTy::I64);
+                Ok(Some(self.bitcast(raw, MirTy::I64, MirTy::String)))
+            }
+            "basename" | "dirname" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let value = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let value = self.bitcast(value, MirTy::String, MirTy::I64);
+                let symbol = if function == "basename" {
+                    "tess_path_basename"
+                } else {
+                    "tess_path_dirname"
+                };
+                let raw = self.call_value(symbol, vec![value], MirTy::I64);
+                Ok(Some(self.bitcast(raw, MirTy::I64, MirTy::String)))
+            }
+            "extension" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let option_ty = self
+                    .expr_ty(expr, None)
+                    .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
+                let value = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let value = self.bitcast(value, MirTy::String, MirTy::I64);
+                let raw = self.call_value("tess_path_extension", vec![value], MirTy::I64);
+                let zero = self.int_const(0);
+                let is_none = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: is_none,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Eq,
+                    lhs: raw,
+                    rhs: zero,
+                });
+                let span = expr.span;
+                let value = self.build_option(&option_ty, is_none, span, move |this| {
+                    Ok(this.bitcast(raw, MirTy::I64, MirTy::String))
+                })?;
+                Ok(Some(value))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // -- builtin `std::string` calls (M23C) --------------------------------
+
+    /// Lower byte-oriented `std::string` helpers used by the DAP/plugin
+    /// tooling. Arguments and results are `TessStr *` carried as `Int`.
+    fn lower_std_string(
+        &mut self,
+        expr: &Expr,
+        function: &str,
+        args: &[Expr],
+    ) -> Result<Option<VReg>, Diagnostic> {
+        if !matches!(function, "byte_slice" | "byte_find") {
+            return Ok(None);
+        }
+        match function {
+            "byte_slice" => {
+                self.expect_std_args(function, args, 3, expr.span)?;
+                let text = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let start = self.lower_expr(&args[1], Some(&MirTy::I64))?;
+                let end = self.lower_expr(&args[2], Some(&MirTy::I64))?;
+                let text = self.bitcast(text, MirTy::String, MirTy::I64);
+                let raw = self.call_value(
+                    "tess_str_byte_slice",
+                    vec![text, start, end],
+                    MirTy::I64,
+                );
+                Ok(Some(self.bitcast(raw, MirTy::I64, MirTy::String)))
+            }
+            "byte_find" => {
+                self.expect_std_args(function, args, 2, expr.span)?;
+                let text = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let needle = self.lower_expr(&args[1], Some(&MirTy::String))?;
+                let text = self.bitcast(text, MirTy::String, MirTy::I64);
+                let needle = self.bitcast(needle, MirTy::String, MirTy::I64);
+                Ok(Some(self.call_value(
+                    "tess_str_byte_find",
+                    vec![text, needle],
+                    MirTy::I64,
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // -- builtin `std::dynlib` calls (M23C) --------------------------------
+
+    /// Lower `std::dynlib`. `Module` is an opaque 8-byte handle pointer; the
+    /// runtime writes its diagnostic into the shared last-error buffer, so
+    /// the generic `Result` error path still applies.
+    fn lower_std_dynlib(
+        &mut self,
+        expr: &Expr,
+        function: &str,
+        args: &[Expr],
+    ) -> Result<Option<VReg>, Diagnostic> {
+        if !matches!(
+            function,
+            "open" | "close" | "abi_version" | "info" | "has_symbol" | "last_error"
+        ) {
+            return Ok(None);
+        }
+        match function {
+            "open" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let result_ty = self
+                    .expr_ty(expr, None)
+                    .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
+                let path = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let path = self.bitcast(path, MirTy::String, MirTy::I64);
+                let raw = self.call_value("tess_dynlib_open", vec![path], MirTy::I64);
+                let zero = self.int_const(0);
+                let is_bad = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: is_bad,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Eq,
+                    lhs: raw,
+                    rhs: zero,
+                });
+                let span = expr.span;
+                let ok_ty = result_ty.clone();
+                let value = self.build_result(&result_ty, is_bad, span, move |this| {
+                    let module_ty = MirTy::ptr(MirTy::Struct("Module".to_string()));
+                    let module = this.bitcast(raw, MirTy::I64, module_ty);
+                    Ok(this.make_enum(&ok_ty, 0, vec![module]))
+                })?;
+                Ok(Some(value))
+            }
+            "close" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let module = self.lower_expr(&args[0], None)?;
+                Ok(Some(self.call_void("tess_dynlib_close", vec![module])))
+            }
+            "abi_version" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let result_ty = self
+                    .expr_ty(expr, None)
+                    .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
+                let module = self.lower_expr(&args[0], None)?;
+                let out_slot = self.alloc_slot(MirTy::I64, "std_dynlib_version".to_string());
+                let out_ptr = self.emit_stack_addr(out_slot, MirTy::I64, expr.span);
+                let status = self.call_value(
+                    "tess_dynlib_abi_version",
+                    vec![module, out_ptr],
+                    MirTy::I64,
+                );
+                let zero = self.int_const(0);
+                let is_bad = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: is_bad,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Ne,
+                    lhs: status,
+                    rhs: zero,
+                });
+                let span = expr.span;
+                let ok_ty = result_ty.clone();
+                let value = self.build_result(&result_ty, is_bad, span, move |this| {
+                    let out_ptr = this.emit_stack_addr(out_slot, MirTy::I64, span);
+                    let version = this.temp();
+                    this.emit(MirInstr::Load {
+                        dst: version,
+                        ty: MirTy::I64,
+                        ptr: out_ptr,
+                    });
+                    Ok(this.make_enum(&ok_ty, 0, vec![version]))
+                })?;
+                Ok(Some(value))
+            }
+            "info" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let result_ty = self
+                    .expr_ty(expr, None)
+                    .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
+                let module = self.lower_expr(&args[0], None)?;
+                let raw = self.call_value("tess_dynlib_info", vec![module], MirTy::I64);
+                let zero = self.int_const(0);
+                let is_bad = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: is_bad,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Eq,
+                    lhs: raw,
+                    rhs: zero,
+                });
+                let span = expr.span;
+                let ok_ty = result_ty.clone();
+                let value = self.build_result(&result_ty, is_bad, span, move |this| {
+                    let text = this.bitcast(raw, MirTy::I64, MirTy::String);
+                    Ok(this.make_enum(&ok_ty, 0, vec![text]))
+                })?;
+                Ok(Some(value))
+            }
+            "has_symbol" => {
+                self.expect_std_args(function, args, 2, expr.span)?;
+                let result_ty = self
+                    .expr_ty(expr, None)
+                    .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
+                let module = self.lower_expr(&args[0], None)?;
+                let name = self.lower_expr(&args[1], Some(&MirTy::String))?;
+                let name = self.bitcast(name, MirTy::String, MirTy::I64);
+                let status = self.call_value(
+                    "tess_dynlib_has_symbol",
+                    vec![module, name],
+                    MirTy::I64,
+                );
+                let zero = self.int_const(0);
+                let is_bad = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: is_bad,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Lt,
+                    lhs: status,
+                    rhs: zero,
+                });
+                let span = expr.span;
+                let ok_ty = result_ty.clone();
+                let value = self.build_result(&result_ty, is_bad, span, move |this| {
+                    let zero = this.int_const(0);
+                    let found = this.temp();
+                    this.emit(MirInstr::Compare {
+                        dst: found,
+                        ty: MirTy::I64,
+                        pred: CmpPred::Ne,
+                        lhs: status,
+                        rhs: zero,
+                    });
+                    Ok(this.make_enum(&ok_ty, 0, vec![found]))
+                })?;
+                Ok(Some(value))
+            }
+            "last_error" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let module = self.lower_expr(&args[0], None)?;
+                let raw = self.call_value("tess_dynlib_last_error", vec![module], MirTy::I64);
+                Ok(Some(self.bitcast(raw, MirTy::I64, MirTy::String)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Reinterpret a 64-bit value as another 64-bit type (pointer/int/bool).
+    fn bitcast(&mut self, value: VReg, from: MirTy, to: MirTy) -> VReg {
+        let dst = self.temp();
+        self.emit(MirInstr::Cast {
+            dst,
+            from,
+            to,
+            kind: CastKind::Bitcast,
+            value,
+        });
+        dst
+    }
+
+    /// Build `Some(...)`/`None` with the same explicit merge-block pattern as
+    /// `build_result` (MIR has no phi nodes).
+    fn build_option<F>(
+        &mut self,
+        option_ty: &MirTy,
+        is_none: VReg,
+        span: Span,
+        some: F,
+    ) -> Result<VReg, Diagnostic>
+    where
+        F: FnOnce(&mut Self) -> Result<VReg, Diagnostic>,
+    {
+        let slot = self.alloc_slot(option_ty.clone(), "std_option".to_string());
+        let some_block = self.new_block();
+        let none_block = self.new_block();
+        let merge_block = self.new_block();
+        self.terminate(Terminator::CondBr {
+            cond: is_none,
+            then_block: none_block,
+            else_block: some_block,
+        });
+        self.switch_to(some_block);
+        let inner = some(self)?;
+        let some_value = self.make_enum(option_ty, 0, vec![inner]);
+        let addr = self.emit_stack_addr(slot, option_ty.clone(), span);
+        self.emit(MirInstr::Store {
+            ty: option_ty.clone(),
+            ptr: addr,
+            value: some_value,
+        });
+        self.terminate(Terminator::Goto(merge_block));
+        self.switch_to(none_block);
+        let none_value = self.make_enum(option_ty, 1, Vec::new());
+        let addr = self.emit_stack_addr(slot, option_ty.clone(), span);
+        self.emit(MirInstr::Store {
+            ty: option_ty.clone(),
+            ptr: addr,
+            value: none_value,
+        });
+        self.terminate(Terminator::Goto(merge_block));
+        self.switch_to(merge_block);
+        let addr = self.emit_stack_addr(slot, option_ty.clone(), span);
+        let dst = self.temp();
+        self.emit(MirInstr::Load {
+            dst,
+            ty: option_ty.clone(),
+            ptr: addr,
+        });
+        Ok(dst)
     }
 
     fn expect_std_args(
@@ -4048,52 +4432,58 @@ impl<'a> Lowerer<'a> {
         }
 
         let lhs = self.lower_expr(left, Some(&operand_ty))?;
+        // `&&`/`||` must not evaluate the right operand unless the left one
+        // falls through: lower the left side first, branch, and only then
+        // emit the right-side instructions into the conditional block. (This
+        // matters for side effects and for bounds checks such as
+        // `j >= 0 && out[j] ...`.)
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            // The result lives in a stack slot so that both predecessors can
+            // define it without violating SSA.
+            let slot = self.alloc_slot(MirTy::Bool, "short_circuit".to_string());
+            let addr = self.emit_stack_addr(slot, MirTy::Bool, expr.span);
+            self.emit(MirInstr::Store {
+                ty: MirTy::Bool,
+                ptr: addr,
+                value: lhs,
+            });
+            let join = self.new_block();
+            let rhs_block = self.new_block();
+            if op == BinaryOp::And {
+                self.terminate(Terminator::CondBr {
+                    cond: lhs,
+                    then_block: rhs_block,
+                    else_block: join,
+                });
+            } else {
+                self.terminate(Terminator::CondBr {
+                    cond: lhs,
+                    then_block: join,
+                    else_block: rhs_block,
+                });
+            }
+            self.switch_to(rhs_block);
+            let value = self.lower_expr(right, Some(&MirTy::Bool))?;
+            let addr = self.emit_stack_addr(slot, MirTy::Bool, expr.span);
+            self.emit(MirInstr::Store {
+                ty: MirTy::Bool,
+                ptr: addr,
+                value,
+            });
+            self.terminate(Terminator::Goto(join));
+            self.switch_to(join);
+            let addr = self.emit_stack_addr(slot, MirTy::Bool, expr.span);
+            let dst = self.temp();
+            self.emit(MirInstr::Load {
+                dst,
+                ty: MirTy::Bool,
+                ptr: addr,
+            });
+            return Ok(dst);
+        }
         let rhs = self.lower_expr(right, Some(&operand_ty))?;
         match op {
-            BinaryOp::And | BinaryOp::Or => {
-                // Short-circuit lowering: the result lives in a stack slot so
-                // that both predecessors can define it without violating SSA.
-                let slot = self.alloc_slot(MirTy::Bool, "short_circuit".to_string());
-                let addr = self.emit_stack_addr(slot, MirTy::Bool, expr.span);
-                self.emit(MirInstr::Store {
-                    ty: MirTy::Bool,
-                    ptr: addr,
-                    value: lhs,
-                });
-                let join = self.new_block();
-                let rhs_block = self.new_block();
-                if op == BinaryOp::And {
-                    self.terminate(Terminator::CondBr {
-                        cond: lhs,
-                        then_block: rhs_block,
-                        else_block: join,
-                    });
-                } else {
-                    self.terminate(Terminator::CondBr {
-                        cond: lhs,
-                        then_block: join,
-                        else_block: rhs_block,
-                    });
-                }
-                self.switch_to(rhs_block);
-                let value = self.lower_expr(right, Some(&MirTy::Bool))?;
-                let addr = self.emit_stack_addr(slot, MirTy::Bool, expr.span);
-                self.emit(MirInstr::Store {
-                    ty: MirTy::Bool,
-                    ptr: addr,
-                    value,
-                });
-                self.terminate(Terminator::Goto(join));
-                self.switch_to(join);
-                let addr = self.emit_stack_addr(slot, MirTy::Bool, expr.span);
-                let dst = self.temp();
-                self.emit(MirInstr::Load {
-                    dst,
-                    ty: MirTy::Bool,
-                    ptr: addr,
-                });
-                Ok(dst)
-            }
+            BinaryOp::And | BinaryOp::Or => unreachable!(),
             BinaryOp::Eq
             | BinaryOp::Ne
             | BinaryOp::Lt
@@ -4356,6 +4746,32 @@ fn int_width(ty: &MirTy) -> u32 {
         MirTy::I32 | MirTy::U32 => 32,
         _ => 64,
     }
+}
+
+/// Fold a module-rewritten builtin alias back to its canonical std module
+/// name. Root modules keep `cli`; non-root modules rewrite the import alias
+/// to `cli__m<unit>` so the merged program can carry several imports.
+fn builtin_std_module(name: &str) -> Option<&'static str> {
+    for module in crate::module::BUILTIN_STD_MODULES {
+        if name == *module {
+            return Some(module);
+        }
+        let Some(rest) = name.strip_prefix(module) else {
+            continue;
+        };
+        let Some(ids) = rest.strip_prefix("__m") else {
+            continue;
+        };
+        if ids
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit())
+            && ids.chars().all(|ch| ch.is_ascii_digit() || ch == '_')
+        {
+            return Some(module);
+        }
+    }
+    None
 }
 
 fn cast_kind(from: &MirTy, to: &MirTy) -> Option<CastKind> {

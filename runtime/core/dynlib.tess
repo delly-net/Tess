@@ -1,0 +1,245 @@
+// Tess runtime — `std::dynlib` inspection API (v0.5 M23C).
+//
+// Compiled by `tessc build-runtime`. Mirrors the `tess_dynlib_*` surface from
+// `compiler/src/runtime.c`: `Module` is an 8-byte object holding the OS
+// library handle, `close` only clears the handle (v0.3 never unloads), and
+// failures are recorded in the shared last-error buffer so the MIR lowering
+// can build `Err(Error { code: 1, message: tess_last_error() })`.
+//
+// The loader primitives live in `runtime/platform/<os>/plugin_os.s`; this
+// member references them, so only programs that use `std::dynlib` pull the
+// libc/kernel32 loader stub into the link.
+
+fn __tess_alloc(size: Int) -> Int {
+}
+
+fn __tess_free(pointer: Int) -> Unit {
+}
+
+fn __tess_str_new(data: Int, length: Int) -> Int {
+}
+
+fn __tess_str_data(value: String) -> Int {
+}
+
+fn __tess_str_len(value: String) -> Int {
+}
+
+// Integer-typed alias for the same runtime symbol; the `std::dynlib` surface
+// carries `TessStr *` as `Int`, matching the plugin primitives.
+fn __rt_str_data(value: Int) -> Int {
+}
+
+fn __tess_rt_error_buffer() -> Int {
+}
+
+fn __tess_rt_plugin_os_open(path: Int) -> Int {
+}
+
+fn __tess_rt_plugin_os_symbol(handle: Int, name: Int) -> Int {
+}
+
+fn __tess_rt_plugin_os_error() -> Int {
+}
+
+fn __tess_rt_plugin_call_version(handle: Int) -> Int {
+}
+
+fn __tess_rt_plugin_call_info(handle: Int, out: Int) -> Int {
+}
+
+fn __tess_rt_plugin_call_last_error(handle: Int, out: Int) -> Int {
+}
+
+fn rt_error_capacity() -> Int {
+    return 500;
+}
+
+fn rt_store_byte(address: Int, value: Int) -> Unit {
+    unsafe {
+        store_u8(address, value);
+    };
+    return;
+}
+
+fn rt_load_byte(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_u8(address);
+    };
+    return value;
+}
+
+fn rt_store_word(address: Int, value: Int) -> Unit {
+    unsafe {
+        store_i64(address, value);
+    };
+    return;
+}
+
+fn rt_load_word(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_i64(address);
+    };
+    return value;
+}
+
+/// Copy a Tess string into the shared error buffer.
+fn rt_set_error(text: String) -> Unit {
+    let buffer: Int = __tess_rt_error_buffer();
+    let data: Int = __tess_str_data(text);
+    let length: Int = __tess_str_len(text);
+    var index: Int = 0;
+    while (index < length && index < rt_error_capacity()) {
+        rt_store_byte(buffer + index, rt_load_byte(data + index));
+        index = index + 1;
+    }
+    rt_store_byte(buffer + index, 0);
+    return;
+}
+
+/// Copy a NUL-terminated C string (e.g. `dlerror`) into the error buffer.
+fn rt_set_error_cstr(text: Int) -> Unit {
+    let buffer: Int = __tess_rt_error_buffer();
+    var index: Int = 0;
+    if (text != 0) {
+        while (index < rt_error_capacity()) {
+            let byte: Int = rt_load_byte(text + index);
+            rt_store_byte(buffer + index, byte);
+            if (byte == 0) {
+                return;
+            }
+            index = index + 1;
+        }
+    }
+    rt_store_byte(buffer + index, 0);
+    return;
+}
+
+fn rt_handle(module: Int) -> Int {
+    if (module == 0) {
+        return 0;
+    }
+    return rt_load_word(module);
+}
+
+/// Load `path` (a `TessStr *`) and return a `Module` object, or 0 with the
+/// error buffer set.
+pub fn tess_dynlib_open(path: Int) -> Int {
+    if (path == 0) {
+        rt_set_error("dynlib path is empty");
+        return 0;
+    }
+    let handle: Int = __tess_rt_plugin_os_open(__rt_str_data(path));
+    if (handle == 0) {
+        rt_set_error_cstr(__tess_rt_plugin_os_error());
+        return 0;
+    }
+    let module: Int = __tess_alloc(8);
+    if (module == 0) {
+        rt_set_error("out of memory");
+        return 0;
+    }
+    rt_store_word(module, handle);
+    return module;
+}
+
+/// Read `tess_abi_version` into `out`; returns 0 on success, 1 otherwise.
+pub fn tess_dynlib_abi_version(module: Int, out: Int) -> Int {
+    let handle: Int = rt_handle(module);
+    if (handle == 0) {
+        rt_set_error("dynlib module is closed");
+        return 1;
+    }
+    let version: Int = __tess_rt_plugin_call_version(handle);
+    if (version < 0) {
+        rt_set_error("library does not export `tess_abi_version`");
+        return 1;
+    }
+    rt_store_word(out, version);
+    return 0;
+}
+
+/// Copy the `tess_abi_info` view into a new `TessStr *`. Returns 0 with the
+/// error buffer set when the library does not export it.
+pub fn tess_dynlib_info(module: Int) -> Int {
+    let handle: Int = rt_handle(module);
+    if (handle == 0) {
+        rt_set_error("dynlib module is closed");
+        return 0;
+    }
+    let view: Int = __tess_alloc(16);
+    if (view == 0) {
+        rt_set_error("out of memory");
+        return 0;
+    }
+    let status: Int = __tess_rt_plugin_call_info(handle, view);
+    if (status == 0) {
+        __tess_free(view);
+        rt_set_error("library does not export `tess_abi_info`");
+        return 0;
+    }
+    let data: Int = rt_load_word(view);
+    var length: Int = rt_load_word(view + 8);
+    __tess_free(view);
+    if (length < 0) {
+        length = 0;
+    }
+    let text: Int = __tess_str_new(data, length);
+    if (text == 0) {
+        rt_set_error("out of memory");
+    }
+    return text;
+}
+
+/// Look up `name` (a `TessStr *`); returns 1 when exported, 0 when absent and
+/// -1 with the error buffer set when the module is closed.
+pub fn tess_dynlib_has_symbol(module: Int, name: Int) -> Int {
+    let handle: Int = rt_handle(module);
+    if (handle == 0) {
+        rt_set_error("dynlib module is closed");
+        return 0 - 1;
+    }
+    if (name == 0) {
+        return 0;
+    }
+    let symbol: Int = __tess_rt_plugin_os_symbol(handle, __rt_str_data(name));
+    if (symbol == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+/// Copy the library's `tess_abi_last_error` view into a new `TessStr *`;
+/// returns an empty string when the symbol is missing (matching runtime.c).
+pub fn tess_dynlib_last_error(module: Int) -> Int {
+    let handle: Int = rt_handle(module);
+    if (handle == 0) {
+        return __tess_str_new(0, 0);
+    }
+    let view: Int = __tess_alloc(16);
+    if (view == 0) {
+        return __tess_str_new(0, 0);
+    }
+    let status: Int = __tess_rt_plugin_call_last_error(handle, view);
+    if (status == 0) {
+        __tess_free(view);
+        return __tess_str_new(0, 0);
+    }
+    let data: Int = rt_load_word(view);
+    var length: Int = rt_load_word(view + 8);
+    __tess_free(view);
+    if (length < 0) {
+        length = 0;
+    }
+    return __tess_str_new(data, length);
+}
+
+/// Clear the handle without unloading the library (v0.3 contract).
+pub fn tess_dynlib_close(module: Int) -> Unit {
+    if (module != 0) {
+        rt_store_word(module, 0);
+    }
+    return;
+}

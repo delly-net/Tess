@@ -1,0 +1,239 @@
+//! M23C integration tests: builtin std runtime mappings and the bootstrap
+//! `build`/`run` wiring through `tess-link` (first M23C slice).
+//!
+//! The reference compiler must be able to build the whole `compiler-tess`
+//! module graph through the self-developed MIR/assembler/object/link path
+//! (no `as`/`cc`, empty `PATH`), and the resulting binary must accept its own
+//! source graph with zero diagnostics. The same binary then builds a small
+//! fixture by writing its own object and invoking `tess-link` with the
+//! prebuilt runtime archive, and the linked executable must run.
+
+#![cfg(all(target_arch = "x86_64", target_os = "linux"))]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "tess-m23c-{label}-{}-{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn tessc() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    // The self-hosted path must not need external assemblers or compilers.
+    command.env("PATH", "");
+    command
+}
+
+fn runtime_archive() -> PathBuf {
+    repo_root()
+        .join("runtime")
+        .join("prebuilt")
+        .join("x86_64-unknown-linux-gnu")
+        .join("libtessrt.a")
+}
+
+/// Build `compiler-tess` once per test binary with the reference compiler.
+fn bootstrap_compiler() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let dir = temp_dir("bootstrap");
+        let output = dir.join("tess");
+        let entry = repo_root()
+            .join("compiler-tess")
+            .join("src")
+            .join("90_main.tess");
+        let result = tessc()
+            .arg("build")
+            .arg("-o")
+            .arg(&output)
+            .arg(&entry)
+            .output()
+            .expect("run tessc build");
+        assert!(
+            result.status.success(),
+            "bootstrap build failed:\n{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        // Building the bootstrap also refreshes the runtime archive; make
+        // sure it exists for the self-hosted link test.
+        let result = tessc()
+            .arg("build-runtime")
+            .output()
+            .expect("run tessc build-runtime");
+        assert!(
+            result.status.success(),
+            "runtime build failed:\n{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        output
+    })
+}
+
+#[test]
+fn bootstrap_self_check_has_no_diagnostics() {
+    let compiler = bootstrap_compiler();
+    let entry = repo_root()
+        .join("compiler-tess")
+        .join("src")
+        .join("90_main.tess");
+    let output = Command::new(compiler)
+        .arg("--diag-digest")
+        .arg(&entry)
+        .output()
+        .expect("run bootstrap self-check");
+    assert!(
+        output.status.success(),
+        "bootstrap self-check failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "unexpected diagnostics:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn self_hosted_build_links_and_runs() {
+    let compiler = bootstrap_compiler();
+    let archive = runtime_archive();
+    assert!(archive.is_file(), "runtime archive missing: {}", archive.display());
+    let dir = temp_dir("selfhost");
+    let app = dir.join("hello");
+    let source = repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("ok")
+        .join("hello.tess");
+
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", &archive)
+        .output()
+        .expect("run self-hosted build");
+    assert!(
+        build.status.success(),
+        "self-hosted build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = Command::new(&app).output().expect("run built executable");
+    assert!(run.status.success(), "built executable failed");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "Hello, Tess!",
+        "unexpected program output"
+    );
+}
+
+#[test]
+fn logical_operators_short_circuit() {
+    let dir = temp_dir("short-circuit");
+    let source = dir.join("main.tess");
+    fs::write(
+        &source,
+        "fn main() -> Unit {\n\
+         \x20   var arr: [Int] = [];\n\
+         \x20   arr.push(7);\n\
+         \x20   var index: Int = 0 - 1;\n\
+         \x20   if (index >= 0 && arr[index] > 0) {\n\
+         \x20       print(\"bad\\n\");\n\
+         \x20   } else {\n\
+         \x20       print(\"ok\\n\");\n\
+         \x20   }\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write fixture");
+
+    let app = dir.join("app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .output()
+        .expect("build fixture");
+    assert!(
+        build.status.success(),
+        "fixture build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&app).output().expect("run fixture");
+    assert!(
+        run.status.success(),
+        "short-circuit fixture panicked: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "ok\n");
+}
+
+#[test]
+fn builtin_std_cli_path_and_string_run() {
+    let dir = temp_dir("std");
+    let source = dir.join("main.tess");
+    fs::write(
+        &source,
+        "import std::path;\n\
+         import std::string;\n\n\
+         fn main() -> Unit {\n\
+         \x20   print(path::join(\"a\", \"b\") + \"\\n\");\n\
+         \x20   print(path::basename(\"/x/y.tess\") + \"\\n\");\n\
+         \x20   print(path::dirname(\"/x/y.tess\") + \"\\n\");\n\
+         \x20   print(string::byte_slice(\"hello\", 1, 3) + \"\\n\");\n\
+         \x20   print(string::byte_find(\"hello\", \"ll\").to_string() + \"\\n\");\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write fixture");
+
+    let app = dir.join("app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .output()
+        .expect("build fixture");
+    assert!(
+        build.status.success(),
+        "fixture build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&app).output().expect("run fixture");
+    assert!(run.status.success(), "fixture failed");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "a/b\ny.tess\n/x\nel\n2\n"
+    );
+}
