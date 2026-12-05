@@ -504,6 +504,9 @@ struct FnEmitter<'a> {
     debug: bool,
     /// Target calling convention (v0.5 M22M adds Win64).
     abi: TargetAbi,
+    /// `(block, instruction) -> [(slot, is_start)]` for `.tessdbgscope`
+    /// markers (v0.5 M22W). Sorted by slot then start flag for determinism.
+    scope_marks: BTreeMap<(BlockId, u32), Vec<(SlotId, bool)>>,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -539,6 +542,28 @@ impl<'a> FnEmitter<'a> {
             }
         }
         let reg_count = max_reg.map_or(0, |reg| reg + 1);
+        let mut scope_marks: BTreeMap<(BlockId, u32), Vec<(SlotId, bool)>> = BTreeMap::new();
+        if debug {
+            for local in &function.locals {
+                let Some(scope) = local.scope else {
+                    continue;
+                };
+                if !local.debug || !debuggable_name(&local.name) {
+                    continue;
+                }
+                scope_marks
+                    .entry((scope.start_block, scope.start_instr))
+                    .or_default()
+                    .push((local.slot, true));
+                scope_marks
+                    .entry((scope.end_block, scope.end_instr))
+                    .or_default()
+                    .push((local.slot, false));
+            }
+            for marks in scope_marks.values_mut() {
+                marks.sort_by_key(|(slot, start)| (*slot, !*start));
+            }
+        }
         Ok(Self {
             function,
             symbol,
@@ -550,6 +575,7 @@ impl<'a> FnEmitter<'a> {
             epilogue: String::new(),
             debug,
             abi,
+            scope_marks,
         })
     }
 
@@ -605,9 +631,11 @@ impl<'a> FnEmitter<'a> {
 
         for block in &self.function.blocks {
             writeln!(out, ".L{}_bb{}:", self.symbol, block.label).ok();
-            for instr in &block.instrs {
+            for (index, instr) in block.instrs.iter().enumerate() {
+                self.emit_scope_marks(out, block.label, index as u32);
                 self.emit_instr(out, instr)?;
             }
+            self.emit_scope_marks(out, block.label, block.instrs.len() as u32);
             self.emit_terminator(out, &block.terminator)?;
         }
 
@@ -617,6 +645,24 @@ impl<'a> FnEmitter<'a> {
         }
         out.push_str("\tleave\n\tret\n");
         Ok(())
+    }
+
+    /// Emit `.tessdbgscope <function> <slot> <s|e>` at a lexical scope
+    /// boundary (v0.5 M22W); the assembler resolves it to a section offset.
+    fn emit_scope_marks(&self, out: &mut String, block: BlockId, instr: u32) {
+        let Some(marks) = self.scope_marks.get(&(block, instr)) else {
+            return;
+        };
+        for (slot, start) in marks {
+            writeln!(
+                out,
+                "\t.tessdbgscope {} {} {}",
+                self.symbol,
+                slot,
+                if *start { "s" } else { "e" }
+            )
+            .ok();
+        }
     }
 
     /// Emit `.tessdbgvar` records for parameters and source-level locals
@@ -645,8 +691,8 @@ impl<'a> FnEmitter<'a> {
             let (label, size, encoding) = debug_type(&local.ty);
             writeln!(
                 out,
-                "\t.tessdbgvar {} v {} {} {} {} {}",
-                self.symbol, offset, size, encoding, label, local.name
+                "\t.tessdbgvar {} v {} {} {} {} {} {}",
+                self.symbol, offset, size, encoding, label, local.name, local.slot
             )
             .ok();
         }

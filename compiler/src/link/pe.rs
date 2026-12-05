@@ -271,7 +271,9 @@ impl ResolveCtx<'_> {
             let va = IMAGE_BASE + self.outputs[out_index].rva + offset + symbol.value;
             return Some(Resolved::Defined {
                 va,
-                section_offset: symbol.value,
+                // `SECREL` is relative to the merged output section, so add
+                // the input section's placement offset (v0.5 M22W).
+                section_offset: offset + symbol.value,
             });
         }
         if let Some(location) = self.defined.get(name) {
@@ -279,7 +281,7 @@ impl ResolveCtx<'_> {
             let va = IMAGE_BASE + self.outputs[out_index].rva + offset + location.value;
             return Some(Resolved::Defined {
                 va,
-                section_offset: location.value,
+                section_offset: offset + location.value,
             });
         }
         let import = import_name_for(name)?;

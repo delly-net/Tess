@@ -643,43 +643,72 @@ fn link_elf(options: &LinkOptions) -> Result<LinkSummary, String> {
             let section = &loaded_object.object.sections[section_index];
             let extra = &mut extras[extra_index];
             for reloc in &section.relocs {
-                let address = resolve_address(
-                    &reloc.symbol,
-                    object_index,
-                    &loaded,
-                    &placements,
-                    &outputs,
-                    &defined,
-                )
-                .ok_or_else(|| {
-                    format!(
-                        "undefined symbol `{}` referenced by debug section {} in {}",
-                        reloc.symbol, section.name, loaded_object.origin
-                    )
-                })?;
                 let patch_offset = base_offset
                     .checked_add(reloc.offset)
                     .ok_or_else(|| "debug relocation offset overflow".to_string())?;
                 let value = match reloc.kind {
-                    RelocKind::Abs64 => address.wrapping_add(reloc.addend as u64),
-                    RelocKind::Pc32 | RelocKind::Plt32 => {
-                        // File-only sections have no virtual address; use the
-                        // section-relative field offset as the encoding
-                        // origin, matching a reader that treats the section
-                        // address as zero (`.eh_frame` FDEs only).
-                        let displacement = address as i64 + reloc.addend - patch_offset as i64;
-                        i32::try_from(displacement).map_err(|_| {
+                    RelocKind::SecRel => {
+                        // Section-relative references between file-only debug
+                        // sections (`.debug_info` -> `.debug_loc`, v0.5 M22W).
+                        let offset = resolve_extra_offset(
+                            &reloc.symbol,
+                            object_index,
+                            &loaded,
+                            &extra_placements,
+                        )
+                        .ok_or_else(|| {
                             format!(
-                                "relocation overflow for `{}` in {}",
+                                "undefined symbol `{}` referenced by debug section {} in {}",
+                                reloc.symbol, section.name, loaded_object.origin
+                            )
+                        })?;
+                        let value = offset as i64 + reloc.addend;
+                        u32::try_from(value).map_err(|_| {
+                            format!(
+                                "section-relative relocation for `{}` in {} does not fit in 32 bits",
                                 reloc.symbol, loaded_object.origin
                             )
-                        })? as i64 as u64
+                        })? as u64
                     }
                     _ => {
-                        return Err(format!(
-                            "unsupported relocation kind in debug section {}",
-                            section.name
-                        ));
+                        let address = resolve_address(
+                            &reloc.symbol,
+                            object_index,
+                            &loaded,
+                            &placements,
+                            &outputs,
+                            &defined,
+                        )
+                        .ok_or_else(|| {
+                            format!(
+                                "undefined symbol `{}` referenced by debug section {} in {}",
+                                reloc.symbol, section.name, loaded_object.origin
+                            )
+                        })?;
+                        match reloc.kind {
+                            RelocKind::Abs64 => address.wrapping_add(reloc.addend as u64),
+                            RelocKind::Pc32 | RelocKind::Plt32 => {
+                                // File-only sections have no virtual address;
+                                // use the section-relative field offset as the
+                                // encoding origin, matching a reader that
+                                // treats the section address as zero
+                                // (`.eh_frame` FDEs only).
+                                let displacement =
+                                    address as i64 + reloc.addend - patch_offset as i64;
+                                i32::try_from(displacement).map_err(|_| {
+                                    format!(
+                                        "relocation overflow for `{}` in {}",
+                                        reloc.symbol, loaded_object.origin
+                                    )
+                                })? as i64 as u64
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "unsupported relocation kind in debug section {}",
+                                    section.name
+                                ));
+                            }
+                        }
                     }
                 };
                 write_patched(
@@ -1427,6 +1456,25 @@ fn put_u32(out: &mut [u8], at: usize, value: u32) {
 
 fn put_u64(out: &mut [u8], at: usize, value: u64) {
     out[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Resolve a local symbol defined in a file-only debug section to its offset
+/// inside the merged output section (v0.5 M22W). Used by `SecRel`
+/// relocations such as `DW_AT_location`'s `.debug_loc` reference.
+fn resolve_extra_offset(
+    name: &str,
+    object_index: usize,
+    loaded: &[LoadedObject],
+    extra_placements: &[Vec<Option<(usize, u64)>>],
+) -> Option<u64> {
+    let symbol = loaded[object_index]
+        .object
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name == name && symbol.section.is_some())?;
+    let section = symbol.section?;
+    let (_, offset) = extra_placements[object_index][section]?;
+    Some(offset + symbol.value)
 }
 
 fn resolve_address(

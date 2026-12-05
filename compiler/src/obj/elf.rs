@@ -96,6 +96,9 @@ fn reloc_kind_from_elf(value: u32) -> RelocKind {
         R_X86_64_PC32 => RelocKind::Pc32,
         R_X86_64_PLT32 => RelocKind::Plt32,
         R_X86_64_32 => RelocKind::Abs32,
+        // `R_X86_64_32S` is used for section-relative debug references
+        // (`.debug_info` -> `.debug_loc`, v0.5 M22W).
+        R_X86_64_32S => RelocKind::SecRel,
         _ => RelocKind::Abs32,
     }
 }

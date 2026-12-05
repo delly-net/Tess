@@ -13,13 +13,14 @@
 //! unwind data and only carries the `.debug_*` sections. Since M22V each
 //! function also records its parameters and source-level locals as
 //! `DW_TAG_formal_parameter` / `DW_TAG_variable` children with `rbp`-based
-//! `DW_OP_fbreg` locations and type DIEs. Variable scope ranges
-//! (`.debug_ranges`) and PDB are still not emitted; section contents are
-//! deterministic (fixed order, no timestamps, only the final path component is
-//! stored).
+//! `DW_OP_fbreg` locations and type DIEs. Since M22W, locals declared inside a
+//! nested lexical scope also get a `.debug_loc` location list covering exactly
+//! that scope, so debuggers hide them once the scope ends. PDB and
+//! `.debug_ranges` are still not emitted; section contents are deterministic
+//! (fixed order, no timestamps, only the final path component is stored).
 
 use crate::asm::{DebugInfo, DebugVariable};
-use crate::obj::{ObjectFile, ObjectFormat, RelocKind, Relocation, SectionKind};
+use crate::obj::{ObjectFile, ObjectFormat, RelocKind, Relocation, SectionKind, Symbol};
 
 const DW_TAG_COMPILE_UNIT: u64 = 0x11;
 const DW_TAG_POINTER_TYPE: u64 = 0x0f;
@@ -178,6 +179,25 @@ pub fn attach(object: &mut ObjectFile, info: &DebugInfo) -> Result<(), String> {
         .filter(|entry| entry.section == text_index)
         .collect();
 
+    // Lexical scope boundaries from `.tessdbgscope` (v0.5 M22W), keyed by
+    // function symbol and stack slot. Only nested-scope locals carry them.
+    let mut scope_marks: std::collections::BTreeMap<(&str, u32), (Option<u64>, Option<u64>)> =
+        std::collections::BTreeMap::new();
+    for mark in &info.scopes {
+        if mark.section != text_index {
+            continue;
+        }
+        let entry = scope_marks
+            .entry((mark.function.as_str(), mark.slot))
+            .or_insert((None, None));
+        if mark.start {
+            entry.0 = Some(mark.offset);
+        } else {
+            entry.1 = Some(mark.offset);
+        }
+    }
+    let (debug_loc, loc_relocs, loc_offsets) = build_debug_loc(&functions, &scope_marks);
+
     let (debug_line, line_relocs) = build_debug_line(file.as_bytes(), &functions, &text_lines);
     let debug_abbrev = build_debug_abbrev();
     let (debug_info, info_relocs) = build_debug_info(
@@ -188,6 +208,7 @@ pub fn attach(object: &mut ObjectFile, info: &DebugInfo) -> Result<(), String> {
         &type_keys,
         &type_offsets,
         &var_name_offsets,
+        &loc_offsets,
     );
     let eh_frame = if emit_eh_frame {
         Some(build_eh_frame(&functions))
@@ -211,10 +232,10 @@ pub fn attach(object: &mut ObjectFile, info: &DebugInfo) -> Result<(), String> {
         debug_info,
         info_relocs
             .into_iter()
-            .map(|(offset, symbol, addend)| Relocation {
+            .map(|(offset, symbol, addend, kind)| Relocation {
                 offset,
                 symbol,
-                kind: RelocKind::Abs64,
+                kind,
                 addend,
             })
             .collect(),
@@ -243,6 +264,38 @@ pub fn attach(object: &mut ObjectFile, info: &DebugInfo) -> Result<(), String> {
         debug_str,
         Vec::new(),
     );
+    if !debug_loc.is_empty() {
+        append_section(
+            object,
+            ".debug_loc",
+            SectionKind::Debug,
+            1,
+            debug_loc,
+            loc_relocs
+                .into_iter()
+                .map(|(offset, symbol, addend)| Relocation {
+                    offset,
+                    symbol,
+                    kind: RelocKind::Abs64,
+                    addend,
+                })
+                .collect(),
+        );
+        // `DW_AT_location` fields use `DW_FORM_sec_offset`; this local symbol
+        // anchors the `.debug_loc` section so the linker can rewrite them to
+        // merged output-section offsets (v0.5 M22W).
+        let index = object.section_index(".debug_loc", SectionKind::Debug);
+        object.symbols.push(Symbol {
+            name: ".Ldebug_loc".to_string(),
+            section: Some(index),
+            value: 0,
+            size: 0,
+            global: false,
+            function: false,
+            prologue_size: 0,
+            stack_size: 0,
+        });
+    }
     if let Some((eh_frame, eh_relocs)) = eh_frame {
         append_section(
             object,
@@ -401,6 +454,74 @@ fn build_debug_line(
 }
 
 // ---------------------------------------------------------------------------
+// DWARF location lists (`.debug_loc`, v0.5 M22W)
+// ---------------------------------------------------------------------------
+
+/// Frame-base location expression for a source-level variable.
+fn fbreg_expr(variable: &DebugVariable) -> Vec<u8> {
+    let mut expression = vec![DW_OP_FBREG];
+    push_sleb(&mut expression, -variable.offset);
+    expression
+}
+
+/// Build a `.debug_loc` location list per nested-scope local.
+///
+/// Each list starts with a base-address selection entry whose base is the
+/// owning function (an `Abs64` relocation), so the remaining begin/end pairs
+/// stay function-relative and survive section merging. Returns the section
+/// bytes, the base-address relocations, and the per-variable list offsets
+/// keyed by `(function, slot)`.
+fn build_debug_loc(
+    functions: &[FunctionRange],
+    marks: &std::collections::BTreeMap<(&str, u32), (Option<u64>, Option<u64>)>,
+) -> (
+    Vec<u8>,
+    AbsRelocs,
+    std::collections::BTreeMap<(String, u32), u32>,
+) {
+    let mut out = Vec::new();
+    let mut relocs: AbsRelocs = Vec::new();
+    let mut offsets: std::collections::BTreeMap<(String, u32), u32> =
+        std::collections::BTreeMap::new();
+    for function in functions {
+        for variable in &function.vars {
+            if variable.parameter {
+                continue;
+            }
+            let Some(slot) = variable.slot else {
+                continue;
+            };
+            let Some(&(Some(start), Some(end))) = marks.get(&(function.name, slot)) else {
+                continue;
+            };
+            if start < function.value
+                || start >= end
+                || end > function.value.saturating_add(function.size)
+            {
+                continue;
+            }
+            let entry_offset = out.len() as u32;
+            offsets.insert((function.name.to_string(), slot), entry_offset);
+            // Base address selection entry.
+            out.extend_from_slice(&u64::MAX.to_le_bytes());
+            let base_at = out.len() as u64;
+            out.extend_from_slice(&[0u8; 8]);
+            relocs.push((base_at, function.name.to_string(), 0));
+            // Location range: begin/end offsets relative to the base.
+            out.extend_from_slice(&(start - function.value).to_le_bytes());
+            out.extend_from_slice(&(end - function.value).to_le_bytes());
+            let expression = fbreg_expr(variable);
+            out.extend_from_slice(&(expression.len() as u16).to_le_bytes());
+            out.extend_from_slice(&expression);
+            // End of list.
+            out.extend_from_slice(&0u64.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+        }
+    }
+    (out, relocs, offsets)
+}
+
+// ---------------------------------------------------------------------------
 // DWARF abbreviations and info
 // ---------------------------------------------------------------------------
 
@@ -513,6 +634,21 @@ fn build_debug_abbrev() -> Vec<u8> {
     push_uleb(&mut out, 0);
     push_uleb(&mut out, 0);
 
+    // 8: local variable with a `.debug_loc` location list (v0.5 M22W).
+    push_uleb(&mut out, 8);
+    push_uleb(&mut out, DW_TAG_VARIABLE);
+    out.push(0);
+    for (attribute, form) in [
+        (DW_AT_NAME, DW_FORM_STRP),
+        (DW_AT_TYPE, DW_FORM_REF4),
+        (DW_AT_LOCATION, DW_FORM_SEC_OFFSET),
+    ] {
+        push_uleb(&mut out, attribute);
+        push_uleb(&mut out, form);
+    }
+    push_uleb(&mut out, 0);
+    push_uleb(&mut out, 0);
+
     push_uleb(&mut out, 0); // end of abbreviation table
     out
 }
@@ -525,9 +661,10 @@ fn build_debug_info(
     type_keys: &std::collections::BTreeSet<TypeKey>,
     type_offsets: &std::collections::BTreeMap<TypeKey, u32>,
     var_name_offsets: &std::collections::BTreeMap<String, u32>,
-) -> (Vec<u8>, AbsRelocs) {
+    loc_offsets: &std::collections::BTreeMap<(String, u32), u32>,
+) -> (Vec<u8>, Vec<(u64, String, i64, RelocKind)>) {
     let mut entries = Vec::new();
-    let mut markers: Vec<(usize, String, i64)> = Vec::new();
+    let mut markers: Vec<(usize, String, i64, RelocKind)> = Vec::new();
 
     // Compile-unit DIE (abbrev 1).
     push_uleb(&mut entries, 1);
@@ -541,8 +678,13 @@ fn build_debug_info(
     push_u32(&mut entries, 0); // stmt_list offset
 
     if let (Some(first), Some(last)) = (functions.first(), functions.last()) {
-        markers.push((cu_low_pc_at, first.name.to_string(), 0));
-        markers.push((cu_high_pc_at, last.name.to_string(), last.size as i64));
+        markers.push((cu_low_pc_at, first.name.to_string(), 0, RelocKind::Abs64));
+        markers.push((
+            cu_high_pc_at,
+            last.name.to_string(),
+            last.size as i64,
+            RelocKind::Abs64,
+        ));
     }
 
     // Type DIEs come first so variables can reference them by CU-relative
@@ -565,22 +707,47 @@ fn build_debug_info(
         push_u32(&mut entries, name_offsets[index]);
         let low_at = entries.len();
         entries.extend_from_slice(&[0u8; 8]);
-        markers.push((low_at, function.name.to_string(), 0));
+        markers.push((low_at, function.name.to_string(), 0, RelocKind::Abs64));
         let high_at = entries.len();
         entries.extend_from_slice(&[0u8; 8]);
-        markers.push((high_at, function.name.to_string(), function.size as i64));
+        markers.push((
+            high_at,
+            function.name.to_string(),
+            function.size as i64,
+            RelocKind::Abs64,
+        ));
         if has_vars {
             // DW_AT_frame_base = DW_OP_reg6 (rbp), as `exprloc`.
             entries.push(1);
             entries.push(DW_OP_REG6);
             for variable in &function.vars {
-                push_uleb(&mut entries, if variable.parameter { 4 } else { 5 });
-                push_u32(&mut entries, var_name_offsets[&variable.name]);
-                push_u32(&mut entries, type_refs[&type_key(variable)]);
-                let mut expression = vec![DW_OP_FBREG];
-                push_sleb(&mut expression, -variable.offset);
-                push_uleb(&mut entries, expression.len() as u64);
-                entries.extend_from_slice(&expression);
+                let loc_offset = variable.slot.and_then(|slot| {
+                    loc_offsets
+                        .get(&(function.name.to_string(), slot))
+                        .copied()
+                });
+                if let Some(loc_offset) = loc_offset {
+                    // Nested-scope local: `DW_AT_location` is a section offset
+                    // into `.debug_loc` (v0.5 M22W).
+                    push_uleb(&mut entries, 8);
+                    push_u32(&mut entries, var_name_offsets[&variable.name]);
+                    push_u32(&mut entries, type_refs[&type_key(variable)]);
+                    let at = entries.len();
+                    entries.extend_from_slice(&[0u8; 4]);
+                    markers.push((
+                        at,
+                        ".Ldebug_loc".to_string(),
+                        loc_offset as i64,
+                        RelocKind::SecRel,
+                    ));
+                } else {
+                    push_uleb(&mut entries, if variable.parameter { 4 } else { 5 });
+                    push_u32(&mut entries, var_name_offsets[&variable.name]);
+                    push_u32(&mut entries, type_refs[&type_key(variable)]);
+                    let expression = fbreg_expr(variable);
+                    push_uleb(&mut entries, expression.len() as u64);
+                    entries.extend_from_slice(&expression);
+                }
             }
             entries.push(0); // end of subprogram children
         }
@@ -597,7 +764,9 @@ fn build_debug_info(
     out.extend_from_slice(&entries);
     let relocs = markers
         .into_iter()
-        .map(|(offset, symbol, addend)| ((entry_base + offset) as u64, symbol, addend))
+        .map(|(offset, symbol, addend, kind)| {
+            ((entry_base + offset) as u64, symbol, addend, kind)
+        })
         .collect();
     (out, relocs)
 }

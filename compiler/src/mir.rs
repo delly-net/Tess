@@ -559,6 +559,22 @@ pub struct MirParam {
     pub name: String,
 }
 
+/// Lexical scope of a source-level local, expressed as start/end positions
+/// inside the function's basic blocks (v0.5 M22W).
+///
+/// Positions are `(block, instruction index)`; an instruction index equal to
+/// the block's instruction count means "after the last instruction, before
+/// the terminator". The backend turns these into `.tessdbgscope` markers so
+/// `debug.rs` can emit a `.debug_loc` location list whose address range covers
+/// exactly the lexical scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DebugScope {
+    pub start_block: BlockId,
+    pub start_instr: u32,
+    pub end_block: BlockId,
+    pub end_instr: u32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MirLocal {
     pub slot: SlotId,
@@ -568,6 +584,10 @@ pub struct MirLocal {
     /// lowering temporaries stay false so DWARF only lists user variables
     /// (v0.5 M22V).
     pub debug: bool,
+    /// Lexical scope range for `.debug_loc` (v0.5 M22W). Only nested scopes
+    /// carry a range; parameters and function-body locals keep a function-wide
+    /// expression location.
+    pub scope: Option<DebugScope>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

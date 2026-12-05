@@ -396,6 +396,14 @@ struct LoopContext {
     continue_block: BlockId,
 }
 
+/// One lexical scope frame (v0.5 M22W). `start` is the `(block, instruction)`
+/// position where the scope began; `locals` indexes `MirLocal`s allocated
+/// inside it so the end position can be filled in when the scope pops.
+struct ScopeFrame {
+    start: (BlockId, u32),
+    locals: Vec<usize>,
+}
+
 struct Lowerer<'a> {
     table: &'a TypeTable,
     decls: &'a DeclInfo,
@@ -404,6 +412,7 @@ struct Lowerer<'a> {
     next_reg: VReg,
     next_slot: SlotId,
     scopes: Vec<HashMap<String, VarInfo>>,
+    scope_frames: Vec<ScopeFrame>,
     loops: Vec<LoopContext>,
     function: MirFunction,
     /// Nesting depth of `unsafe { ... }` blocks (M21A memory intrinsics).
@@ -452,6 +461,7 @@ fn lower_function(
         next_reg: 0,
         next_slot: 0,
         scopes: vec![HashMap::new()],
+        scope_frames: Vec::new(),
         loops: Vec::new(),
         function: MirFunction {
             symbol: symbol.clone(),
@@ -580,6 +590,7 @@ fn lower_test(
         next_reg: 0,
         next_slot: 0,
         scopes: vec![HashMap::new()],
+        scope_frames: Vec::new(),
         loops: Vec::new(),
         function: MirFunction {
             symbol: format!("tess_test_{index}"),
@@ -664,13 +675,62 @@ impl<'a> Lowerer<'a> {
     fn alloc_slot_with(&mut self, ty: MirTy, name: String, debug: bool) -> SlotId {
         let slot = self.next_slot;
         self.next_slot += 1;
+        let index = self.function.locals.len();
         self.function.locals.push(MirLocal {
             slot,
             ty,
             name,
             debug,
+            scope: None,
         });
+        if debug {
+            if let Some(frame) = self.scope_frames.last_mut() {
+                frame.locals.push(index);
+            }
+        }
         slot
+    }
+
+    /// `(block, instruction)` position used by `.tessdbgscope` (v0.5 M22W).
+    fn pos(&self) -> (BlockId, u32) {
+        (
+            self.current as BlockId,
+            self.function.blocks[self.current].instrs.len() as u32,
+        )
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+        self.scope_frames.push(ScopeFrame {
+            start: self.pos(),
+            locals: Vec::new(),
+        });
+    }
+
+    /// Pop the innermost lexical scope and record the scope range on every
+    /// user local allocated inside it (v0.5 M22W). The outermost frame is the
+    /// function body; its locals stay function-wide and keep their expression
+    /// locations.
+    fn pop_scope(&mut self) {
+        let frame = self.scope_frames.pop();
+        self.scopes.pop();
+        if self.scope_frames.is_empty() {
+            return;
+        }
+        let Some(frame) = frame else {
+            return;
+        };
+        let end = self.pos();
+        for index in frame.locals {
+            if let Some(local) = self.function.locals.get_mut(index) {
+                local.scope = Some(crate::mir::DebugScope {
+                    start_block: frame.start.0,
+                    start_instr: frame.start.1,
+                    end_block: end.0,
+                    end_instr: end.1,
+                });
+            }
+        }
     }
 
     fn emit_stack_addr(&mut self, slot: SlotId, ty: MirTy, _span: Span) -> VReg {
@@ -984,7 +1044,7 @@ impl<'a> Lowerer<'a> {
 
     fn lower_block(&mut self, block: &Block, new_scope: bool) -> Result<(), Diagnostic> {
         if new_scope {
-            self.scopes.push(HashMap::new());
+            self.push_scope();
         }
         for stmt in &block.stmts {
             if self.is_terminated() {
@@ -998,7 +1058,7 @@ impl<'a> Lowerer<'a> {
             self.lower_stmt(stmt)?;
         }
         if new_scope {
-            self.scopes.pop();
+            self.pop_scope();
         }
         Ok(())
     }
@@ -1309,7 +1369,7 @@ impl<'a> Lowerer<'a> {
         };
         let start_value = self.lower_expr(&item.iter, Some(&MirTy::I64))?;
         let end_value = self.lower_expr(end, Some(&MirTy::I64))?;
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         let slot = self.alloc_user_slot(MirTy::I64, item.var.name.clone());
         self.scopes.last_mut().expect("scope").insert(
             item.var.name.clone(),
@@ -1395,8 +1455,8 @@ impl<'a> Lowerer<'a> {
         });
         self.terminate(Terminator::Goto(cond_block));
 
-        self.scopes.pop();
         self.switch_to(exit_block);
+        self.pop_scope();
         Ok(())
     }
 
@@ -1434,7 +1494,7 @@ impl<'a> Lowerer<'a> {
             array,
         });
 
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         let index_slot = self.alloc_slot(MirTy::I64, format!("{}_index", item.var.name));
         let var_slot = self.alloc_user_slot(elem_ty.clone(), item.var.name.clone());
         self.scopes.last_mut().expect("scope").insert(
@@ -1547,8 +1607,8 @@ impl<'a> Lowerer<'a> {
         });
         self.terminate(Terminator::Goto(cond_block));
 
-        self.scopes.pop();
         self.switch_to(exit_block);
+        self.pop_scope();
         Ok(())
     }
 
@@ -1747,7 +1807,7 @@ impl<'a> Lowerer<'a> {
             }
 
             self.switch_to(body_block);
-            self.scopes.push(HashMap::new());
+            self.push_scope();
             for (binding, ty, payload_index) in payload_bindings {
                 let value = self.temp();
                 self.emit(MirInstr::EnumPayload {
@@ -1769,7 +1829,7 @@ impl<'a> Lowerer<'a> {
                     .insert(binding, VarInfo { slot, ty });
             }
             self.lower_block(&arm.body, true)?;
-            self.scopes.pop();
+            self.pop_scope();
             if !self.is_terminated() {
                 self.terminate(Terminator::Goto(join));
             }

@@ -334,6 +334,7 @@ impl Builder {
             ty,
             name: name.to_string(),
             debug: false,
+            scope: None,
         });
         slot
     }

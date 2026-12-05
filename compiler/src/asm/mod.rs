@@ -56,6 +56,22 @@ pub struct DebugVariable {
     pub encoding: u8,
     /// Stable type label interned into `.debug_str`.
     pub type_label: String,
+    /// Stack slot for source-level locals (v0.5 M22W); `None` for parameters.
+    pub slot: Option<u32>,
+}
+
+/// One lexical scope boundary from `.tessdbgscope`, resolved to a
+/// section-relative offset (v0.5 M22W).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugScopeMark {
+    /// Sanitized function symbol the scope belongs to.
+    pub function: String,
+    /// Stack slot of the scoped local.
+    pub slot: u32,
+    /// `true` for the scope start marker, `false` for the end marker.
+    pub start: bool,
+    pub section: usize,
+    pub offset: u64,
 }
 
 /// Source file and line markers collected while assembling.
@@ -65,6 +81,8 @@ pub struct DebugInfo {
     pub lines: Vec<DebugLineEntry>,
     /// Parameters and user locals from `.tessdbgvar` (v0.5 M22V).
     pub vars: Vec<DebugVariable>,
+    /// Lexical scope boundaries from `.tessdbgscope` (v0.5 M22W).
+    pub scopes: Vec<DebugScopeMark>,
 }
 
 /// Assemble and return the line-table markers emitted by `.file`/`.loc`.
@@ -81,6 +99,7 @@ pub fn assemble_with_debug(
             file: parsed.debug_file.clone(),
             lines: parsed.debug_lines.clone(),
             vars: parsed.debug_vars.clone(),
+            scopes: parsed.debug_scopes.clone(),
         },
     ))
 }
@@ -135,6 +154,12 @@ enum ItemKind {
         line: u32,
         column: u32,
     },
+    /// `.tessdbgscope <function> <slot> <s|e>` marker (v0.5 M22W).
+    DbgScope {
+        function: String,
+        slot: u32,
+        start: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +182,8 @@ struct Parsed {
     debug_lines: Vec<DebugLineEntry>,
     /// `.tessdbgvar` records (v0.5 M22V).
     debug_vars: Vec<DebugVariable>,
+    /// Resolved `.tessdbgscope` markers (v0.5 M22W).
+    debug_scopes: Vec<DebugScopeMark>,
 }
 
 fn parse(source: &str, format: ObjectFormat) -> Result<Parsed, String> {
@@ -343,6 +370,13 @@ fn parse(source: &str, format: ObjectFormat) -> Result<Parsed, String> {
                     let name = parts
                         .next()
                         .ok_or_else(|| format!("line {line_number}: bad .tessdbgvar name"))?;
+                    // Optional trailing slot for source-level locals (M22W).
+                    let slot = match parts.next() {
+                        Some(value) => Some(value.parse().map_err(|_| {
+                            format!("line {line_number}: bad .tessdbgvar slot")
+                        })?),
+                        None => None,
+                    };
                     if parts.next().is_some() {
                         return Err(format!("line {line_number}: too many .tessdbgvar operands"));
                     }
@@ -354,6 +388,35 @@ fn parse(source: &str, format: ObjectFormat) -> Result<Parsed, String> {
                         size,
                         encoding,
                         type_label: type_label.to_string(),
+                        slot: if parameter { None } else { slot },
+                    });
+                }
+                "tessdbgscope" => {
+                    // `.tessdbgscope <function> <slot> <s|e>` (v0.5 M22W).
+                    // Resolved to a section offset in the layout pass.
+                    let mut parts = rest.split_whitespace();
+                    let function = parts
+                        .next()
+                        .ok_or_else(|| format!("line {line_number}: bad .tessdbgscope"))?;
+                    let slot: u32 = parts
+                        .next()
+                        .and_then(|value| value.parse().ok())
+                        .ok_or_else(|| format!("line {line_number}: bad .tessdbgscope slot"))?;
+                    let start = match parts.next() {
+                        Some("s") => true,
+                        Some("e") => false,
+                        _ => return Err(format!("line {line_number}: bad .tessdbgscope kind")),
+                    };
+                    if parts.next().is_some() {
+                        return Err(format!("line {line_number}: too many .tessdbgscope operands"));
+                    }
+                    items.push(Item {
+                        kind: ItemKind::DbgScope {
+                            function: function.to_string(),
+                            slot,
+                            start,
+                        },
+                        section,
                     });
                 }
                 "size" | "ident" | "local" | "weak" | "hidden" => {}
@@ -397,6 +460,7 @@ fn parse(source: &str, format: ObjectFormat) -> Result<Parsed, String> {
         debug_file,
         debug_lines: Vec::new(),
         debug_vars,
+        debug_scopes: Vec::new(),
     })
 }
 
@@ -672,6 +736,7 @@ fn layout(parsed: &mut Parsed) -> Result<BTreeMap<String, (usize, u64)>, String>
     let mut offsets = vec![0u64; parsed.object.sections.len()];
     let mut labels: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     let mut debug_lines: Vec<DebugLineEntry> = Vec::new();
+    let mut debug_scopes: Vec<DebugScopeMark> = Vec::new();
     let empty = BTreeMap::new();
 
     // Materialise section data buffers so `.byte` sizes are visible.
@@ -709,6 +774,19 @@ fn layout(parsed: &mut Parsed) -> Result<BTreeMap<String, (usize, u64)>, String>
                     column: *column,
                 });
             }
+            ItemKind::DbgScope {
+                function,
+                slot,
+                start,
+            } => {
+                debug_scopes.push(DebugScopeMark {
+                    function: function.clone(),
+                    slot: *slot,
+                    start: *start,
+                    section,
+                    offset: offsets[section],
+                });
+            }
         }
         let _ = index;
     }
@@ -717,6 +795,7 @@ fn layout(parsed: &mut Parsed) -> Result<BTreeMap<String, (usize, u64)>, String>
     }
     parsed.labels = labels.clone();
     parsed.debug_lines = debug_lines;
+    parsed.debug_scopes = debug_scopes;
     Ok(labels)
 }
 
@@ -819,7 +898,7 @@ fn encode_all(
                 let aligned = (offsets[section] + align - 1) & !(align - 1);
                 offsets[section] = aligned;
             }
-            ItemKind::Loc { .. } => {}
+            ItemKind::Loc { .. } | ItemKind::DbgScope { .. } => {}
         }
     }
 
