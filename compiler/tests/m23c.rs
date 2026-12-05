@@ -743,6 +743,31 @@ fn basics_fixture() -> PathBuf {
         .join("basics.tess")
 }
 
+fn arrays_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("arrays.tess")
+}
+
+/// Reference assembly for an arbitrary target through the library API. The
+/// `tessc` CLI only builds for the host, so Win64 expectations come from the
+/// same frontend/lowering/backend chain the CLI uses (M23C fifth slice).
+fn reference_asm_for_target(source: &Path, target: &str) -> String {
+    let text = fs::read_to_string(source).expect("read fixture source");
+    let (outcome, table) = tessc::check_source_typed(&text);
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "frontend diagnostics: {:?}",
+        outcome.diagnostics
+    );
+    let program = tessc::lower::lower_program(&outcome.program, &table, target)
+        .expect("reference lowering succeeds");
+    tessc::backend::x86_64::emit_program(&program, false).expect("reference emission succeeds")
+}
+
 fn build_and_run_bootstrap(compiler: &Path, source: &Path, app: &Path) -> String {
     let build = Command::new(compiler)
         .arg("build")
@@ -850,6 +875,141 @@ fn bootstrap_format_range_emit_is_deterministic() {
     let compiler = bootstrap_compiler();
     let dir = temp_dir("format-range-deterministic");
     let source = basics_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
+}
+
+#[test]
+fn bootstrap_array_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-mir");
+    let source = arrays_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap MIR differs for array fixture");
+}
+
+#[test]
+fn bootstrap_array_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-asm");
+    let source = arrays_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(actual, expected, "bootstrap assembly differs for array fixture");
+}
+
+#[test]
+fn bootstrap_array_win64_asm_matches_reference() {
+    let dir = temp_dir("array-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_arrays_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&arrays_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(actual, expected, "bootstrap Win64 assembly differs for array fixture");
+}
+
+#[test]
+fn bootstrap_array_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-run");
+    let output = build_and_run_bootstrap(compiler, &arrays_fixture(), &dir.join("app"));
+    assert_eq!(output, "80 3 true b 10\n");
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(arrays_fixture())
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app).output().expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), output);
+}
+
+#[test]
+fn bootstrap_array_index_assignment_fails_closed() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-neg");
+    let source = dir.join("index_assign.tess");
+    fs::write(
+        &source,
+        "fn main() -> Unit {\n\
+         \x20   var xs: [Int] = [1, 2];\n\
+         \x20   xs[0] = 5;\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write negative fixture");
+    let output_path = dir.join("neg");
+    let result = Command::new(compiler)
+        .arg("build")
+        .arg("--emit-obj")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output_path)
+        .arg(&source)
+        .env("PATH", "")
+        .output()
+        .expect("run bootstrap build");
+    assert!(!result.status.success(), "index assignment must fail closed");
+    assert_eq!(result.status.code(), Some(1), "lowering errors exit 1");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("E4008"), "expected E4008, got: {stderr}");
+    assert!(
+        !output_path.with_extension("o").exists(),
+        "failed lowering must not leave a partial object"
+    );
+}
+
+#[test]
+fn bootstrap_fixed_array_annotation_fails_closed() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-fixed-neg");
+    let source = dir.join("fixed_annotation.tess");
+    fs::write(
+        &source,
+        "fn main() -> Unit {\n\
+         \x20   let ys: [Int; 3] = [7; 3];\n\
+         \x20   print(format(\"{}\\n\", ys[0]));\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write fixed-array fixture");
+    let result = Command::new(compiler)
+        .arg("build")
+        .arg("--emit-mir")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(dir.join("neg"))
+        .arg(&source)
+        .env("PATH", "")
+        .output()
+        .expect("run bootstrap build");
+    assert!(!result.status.success(), "fixed array annotation must fail closed");
+    assert_eq!(result.status.code(), Some(1), "lowering errors exit 1");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("E4008"), "expected E4008, got: {stderr}");
+}
+
+#[test]
+fn bootstrap_array_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-deterministic");
+    let source = arrays_fixture();
     let first_mir = emit_mir_with(compiler, &source, &dir, "first");
     let second_mir = emit_mir_with(compiler, &source, &dir, "second");
     assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");

@@ -80,11 +80,12 @@ pub fn lower_type_expr(ty: ast::TypeExpr) -> mir::MirTy? {
                 case none => { return none; }
             }
         }
-        case TArrayN(elem, _) => {
-            match (lower_type_expr(elem)) {
-                case some(inner) => { return some(mir::MirTy::MPtr(mir::MirTy::MArray(inner))); }
-                case none => { return none; }
-            }
+        case TArrayN(_, _) => {
+            // Fixed-length array *annotations* are not part of this slice:
+            // the reference MIR path lowers them as `[T]` while repeat
+            // literals produce `[T; N]`, which its verifier rejects. Fail
+            // closed instead of diverging silently (v0.5 M23C fifth slice).
+            return none;
         }
         case TRef(_, inner) => {
             match (lower_type_expr(inner)) {
@@ -136,6 +137,42 @@ pub fn lower_type_expr(ty: ast::TypeExpr) -> mir::MirTy? {
             if (name == "Float32") { return some(mir::MirTy::MF32); }
             return none;
         }
+    }
+}
+
+/// Element type of an array MIR type (`ptr<[T]>` / `ptr<[T; N]>`),
+/// mirroring `compiler/src/lower.rs::array_element_ty` (v0.5 M23C fifth
+/// slice).
+pub fn array_element_ty(ty: mir::MirTy) -> mir::MirTy? {
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MArray(elem) => { return some(elem); }
+                case MArrayN(elem, _) => { return some(elem); }
+                default => { return none; }
+            }
+        }
+        default => { return none; }
+    }
+}
+
+/// Repeat count of `[value; N]` (v0.5 M23C fifth slice). Mirrors the
+/// reference `lower_array_repeat` restriction to integer literals in
+/// `0..=4096`.
+pub fn array_repeat_count(len: ast::Expr) -> Int? {
+    match (len.kind) {
+        case EInt(text) => {
+            match (parse_int_text(text)) {
+                case some(count) => {
+                    if (count < 0 || count > 4096) {
+                        return none;
+                    }
+                    return some(count);
+                }
+                case none => { return none; }
+            }
+        }
+        default => { return none; }
     }
 }
 
@@ -436,9 +473,85 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
         case ECast(_, ty, _) => {
             return lower_type_expr(ty);
         }
+        case EArray(elements) => {
+            return self.array_literal_ty(elements, hint);
+        }
+        case EArrayRepeat(elem, len) => {
+            match (array_repeat_count(len)) {
+                case some(count) => {
+                    var elem_ty = mir::MirTy::MI64;
+                    var inferred = false;
+                    match (self.array_element_ty_from_hint(hint)) {
+                        case some(value) => {
+                            elem_ty = value;
+                            inferred = true;
+                        }
+                        case none => {}
+                    }
+                    if (!inferred) {
+                        match (self.expr_ty(elem, none)) {
+                            case some(value) => { elem_ty = value; }
+                            case none => { return none; }
+                        }
+                    }
+                    return some(mir::MirTy::MPtr(mir::MirTy::MArrayN(elem_ty, count)));
+                }
+                case none => { return none; }
+            }
+        }
+        case EIndex(target, _) => {
+            match (self.expr_ty(target, none)) {
+                case some(target_ty) => { return array_element_ty(target_ty); }
+                case none => {}
+            }
+        }
+        case EMethod(receiver, method, args) => {
+            if (args.len() == 0 && method.name == "len") {
+                return some(mir::MirTy::MI64);
+            }
+            if (args.len() == 0 && method.name == "is_empty") {
+                return some(mir::MirTy::MBool);
+            }
+            match (self.expr_ty(receiver, hint)) {
+                case some(value) => { return some(value); }
+                case none => {}
+            }
+        }
         default => {}
     }
     return lower_expr_ty(expr, hint, self.sigs);
+}
+
+/// Element type carried by an array hint (`ptr<[T]>` / `ptr<[T; N]>`).
+pub fn array_element_ty_from_hint(self: &Self, hint: mir::MirTy?) -> mir::MirTy? {
+    match (hint) {
+        case some(value) => { return array_element_ty(value); }
+        case none => { return none; }
+    }
+}
+
+/// Type of an array literal. An array-typed contextual hint wins (annotated
+/// `let`); otherwise the first element determines the element type, matching
+/// the reference checker's inference for `[a, b, ...]`.
+pub fn array_literal_ty(self: &Self, elements: [ast::Expr], hint: mir::MirTy?) -> mir::MirTy? {
+    match (self.array_element_ty_from_hint(hint)) {
+        case some(_) => {
+            match (hint) {
+                case some(value) => { return some(value); }
+                case none => {}
+            }
+        }
+        case none => {}
+    }
+    if (elements.len() == 0) {
+        return none;
+    }
+    match (self.expr_ty(elements[0], none)) {
+        case some(elem_ty) => {
+            return some(mir::MirTy::MPtr(mir::MirTy::MArray(elem_ty)));
+        }
+        case none => { return none; }
+    }
 }
 
 pub fn call_ty(self: &Self, callee: ast::Expr) -> mir::MirTy? {
@@ -743,6 +856,103 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
         case EParen(inner) => {
             return self.lower_expr(inner, hint);
         }
+        case EArray(elements) => {
+            var ty = mir::MirTy::MUnit;
+            match (self.array_literal_ty(elements, hint)) {
+                case some(value) => { ty = value; }
+                case none => {
+                    self.fail("cannot determine the array literal type", expr.span);
+                    return none;
+                }
+            }
+            var elem_hint = self.array_element_ty_from_hint(some(ty));
+            var lowered: [Int] = [];
+            var i = 0;
+            while (i < elements.len()) {
+                match (self.lower_expr(elements[i], elem_hint)) {
+                    case some(value) => { lowered.push(value); }
+                    case none => { return none; }
+                }
+                i = i + 1;
+            }
+            let dst = self.temp();
+            self.emit(mir::MirInstr::IArrayNew(dst, ty, lowered));
+            return some(dst);
+        }
+        case EArrayRepeat(elem, len) => {
+            match (array_repeat_count(len)) {
+                case some(count) => {
+                    var ty = mir::MirTy::MUnit;
+                    match (self.expr_ty(expr, hint)) {
+                        case some(value) => { ty = value; }
+                        case none => {
+                            self.fail("cannot determine the repeated array type", expr.span);
+                            return none;
+                        }
+                    }
+                    var elem_ty = mir::MirTy::MI64;
+                    match (array_element_ty(ty)) {
+                        case some(value) => { elem_ty = value; }
+                        case none => {
+                            self.fail("repeated array literal requires an array type", expr.span);
+                            return none;
+                        }
+                    }
+                    var value = 0;
+                    match (self.lower_expr(elem, some(elem_ty))) {
+                        case some(reg) => { value = reg; }
+                        case none => { return none; }
+                    }
+                    var lowered: [Int] = [];
+                    var i = 0;
+                    while (i < count) {
+                        lowered.push(value);
+                        i = i + 1;
+                    }
+                    let dst = self.temp();
+                    self.emit(mir::MirInstr::IArrayNew(dst, ty, lowered));
+                    return some(dst);
+                }
+                case none => {
+                    self.fail("repeated array literal requires an integer literal count", expr.span);
+                    return none;
+                }
+            }
+        }
+        case EIndex(target, index) => {
+            var array = 0;
+            match (self.lower_expr(target, none)) {
+                case some(value) => { array = value; }
+                case none => { return none; }
+            }
+            var index_reg = 0;
+            match (self.lower_expr(index, some(mir::MirTy::MI64))) {
+                case some(value) => { index_reg = value; }
+                case none => { return none; }
+            }
+            var elem_ty = mir::MirTy::MI64;
+            match (self.expr_ty(target, none)) {
+                case some(target_ty) => {
+                    match (array_element_ty(target_ty)) {
+                        case some(value) => { elem_ty = value; }
+                        case none => {
+                            self.fail("indexing requires an array", expr.span);
+                            return none;
+                        }
+                    }
+                }
+                case none => {
+                    self.fail("unknown indexed value type", expr.span);
+                    return none;
+                }
+            }
+            let dst = self.temp();
+            self.emit(mir::MirInstr::IArrayGet(dst, elem_ty, array, index_reg));
+            return some(dst);
+        }
+        case EMethod(receiver, method, args) => {
+            return self.lower_array_method(expr, receiver, method, args);
+        }
         case ECall(callee, args) => {
             return self.lower_call(expr, callee, args, hint);
         }
@@ -771,6 +981,55 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
             return none;
         }
     }
+}
+
+/// Array methods supported by this slice (v0.5 M23C fifth slice): `.len()`
+/// and `.is_empty()`. Everything else (`push`/`get`/`pop`/...) stays closed
+/// with `E4008` until the enum/Option and COW runtime slices land.
+pub fn lower_array_method(
+    self: &var Self,
+    expr: ast::Expr,
+    receiver: ast::Expr,
+    method: ast::Ident,
+    args: [ast::Expr],
+) -> Int? {
+    match (self.expr_ty(receiver, none)) {
+        case some(receiver_ty) => {
+            match (array_element_ty(receiver_ty)) {
+                case some(_) => {}
+                case none => {
+                    self.fail("invalid array receiver for `" + method.name + "`", expr.span);
+                    return none;
+                }
+            }
+        }
+        case none => {
+            self.fail("unknown receiver type for array method `" + method.name + "`", expr.span);
+            return none;
+        }
+    }
+    var value = 0;
+    match (self.lower_expr(receiver, none)) {
+        case some(reg) => { value = reg; }
+        case none => { return none; }
+    }
+    if (method.name == "len" && args.len() == 0) {
+        let dst = self.temp();
+        self.emit(mir::MirInstr::IArrayLen(dst, mir::MirTy::MI64, value));
+        return some(dst);
+    }
+    if (method.name == "is_empty" && args.len() == 0) {
+        let len = self.temp();
+        self.emit(mir::MirInstr::IArrayLen(len, mir::MirTy::MI64, value));
+        let zero = self.temp();
+        self.emit(mir::MirInstr::IConst(zero, mir::MirTy::MI64, mir::Const::CInt(0)));
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ICompare(dst, mir::MirTy::MI64, mir::CmpPred::CEq, len, zero));
+        return some(dst);
+    }
+    self.fail("array method `" + method.name + "` is not supported by the bootstrap M23C slice",
+        expr.span);
+    return none;
 }
 
 pub fn lower_call(
@@ -1364,10 +1623,7 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
                     self.lower_for_range(stmt, loop_var, iter, end, body);
                 }
                 case none => {
-                    // Array iteration needs array construction/indexing, which
-                    // belongs to a later M23C corpus slice.
-                    self.fail("array iteration `for` is not supported by the bootstrap M23C slice",
-                        stmt.span);
+                    self.lower_for_array(stmt, loop_var, iter, body);
                 }
             }
         }
@@ -1620,6 +1876,98 @@ pub fn lower_for_range(
     self.emit(mir::MirInstr::IBinary(next, mir::MirTy::MI64, mir::BinOp::BAdd,
         inc_current, one, true));
     let store_addr = self.emit_stack_addr(slot, mir::MirTy::MI64);
+    self.emit(mir::MirInstr::IStore(mir::MirTy::MI64, store_addr, next));
+    self.terminate(mir::MirTerm::TGoto(cond_block));
+
+    self.switch_to(exit_block);
+    self.pop_scope();
+    return;
+}
+
+/// `for (x in array)` (v0.5 M23C fifth slice). Mirrors the reference
+/// `lower_for_iterable`: lower the iterable first, read its length once,
+/// then index from 0 to len-1 in a four-block loop. The loop variable is a
+/// fresh user slot written from `array_get` at the top of the body.
+pub fn lower_for_array(
+    self: &var Self,
+    stmt: ast::Stmt,
+    loop_var: ast::Ident,
+    iter: ast::Expr,
+    body: ast::Block,
+) -> Unit {
+    var array = 0;
+    match (self.lower_expr(iter, none)) {
+        case some(reg) => { array = reg; }
+        case none => { return; }
+    }
+    var array_ty = mir::MirTy::MUnit;
+    match (self.expr_ty(iter, none)) {
+        case some(value) => { array_ty = value; }
+        case none => {
+            self.fail("unknown iterable type", iter.span);
+            return;
+        }
+    }
+    var elem_ty = mir::MirTy::MI64;
+    match (array_element_ty(array_ty)) {
+        case some(value) => { elem_ty = value; }
+        case none => {
+            self.fail("`for` requires an array iterable", iter.span);
+            return;
+        }
+    }
+    let len = self.temp();
+    self.emit(mir::MirInstr::IArrayLen(len, mir::MirTy::MI64, array));
+
+    self.push_scope();
+    let index_slot = self.alloc_slot(mir::MirTy::MI64, loop_var.name + "_index");
+    let var_slot = self.alloc_slot(elem_ty, loop_var.name);
+    self.vars.push(MirVar { name: loop_var.name, ty: elem_ty, slot: var_slot });
+    let zero = self.temp();
+    self.emit(mir::MirInstr::IConst(zero, mir::MirTy::MI64, mir::Const::CInt(0)));
+    let index_addr = self.emit_stack_addr(index_slot, mir::MirTy::MI64);
+    self.emit(mir::MirInstr::IStore(mir::MirTy::MI64, index_addr, zero));
+
+    let cond_block = self.new_block();
+    let body_block = self.new_block();
+    let increment_block = self.new_block();
+    let exit_block = self.new_block();
+    self.terminate(mir::MirTerm::TGoto(cond_block));
+
+    self.switch_to(cond_block);
+    let cond_addr = self.emit_stack_addr(index_slot, mir::MirTy::MI64);
+    let current = self.temp();
+    self.emit(mir::MirInstr::ILoad(current, mir::MirTy::MI64, cond_addr));
+    let cond = self.temp();
+    self.emit(mir::MirInstr::ICompare(cond, mir::MirTy::MI64, mir::CmpPred::CLt,
+        current, len));
+    self.terminate(mir::MirTerm::TCondBr(cond, body_block, exit_block));
+
+    self.switch_to(body_block);
+    let body_index_addr = self.emit_stack_addr(index_slot, mir::MirTy::MI64);
+    let body_index = self.temp();
+    self.emit(mir::MirInstr::ILoad(body_index, mir::MirTy::MI64, body_index_addr));
+    let value = self.temp();
+    self.emit(mir::MirInstr::IArrayGet(value, elem_ty, array, body_index));
+    let var_addr = self.emit_stack_addr(var_slot, elem_ty);
+    self.emit(mir::MirInstr::IStore(elem_ty, var_addr, value));
+    self.loops.push(MirLoop { break_block: exit_block, continue_block: increment_block });
+    self.lower_block(body, true);
+    self.loops.pop();
+    if (!self.is_terminated()) {
+        self.terminate(mir::MirTerm::TGoto(increment_block));
+    }
+
+    self.switch_to(increment_block);
+    let inc_addr = self.emit_stack_addr(index_slot, mir::MirTy::MI64);
+    let inc_current = self.temp();
+    self.emit(mir::MirInstr::ILoad(inc_current, mir::MirTy::MI64, inc_addr));
+    let one = self.temp();
+    self.emit(mir::MirInstr::IConst(one, mir::MirTy::MI64, mir::Const::CInt(1)));
+    let next = self.temp();
+    self.emit(mir::MirInstr::IBinary(next, mir::MirTy::MI64, mir::BinOp::BAdd,
+        inc_current, one, true));
+    let store_addr = self.emit_stack_addr(index_slot, mir::MirTy::MI64);
     self.emit(mir::MirInstr::IStore(mir::MirTy::MI64, store_addr, next));
     self.terminate(mir::MirTerm::TGoto(cond_block));
 

@@ -617,6 +617,9 @@ pub fn instr_dst_ty(instr: mir::MirInstr) -> mir::MirTy? {
         case IUnary(_, ty, _, _) => { return some(ty); }
         case ICompare(_, ty, _, _, _) => { return some(ty); }
         case ICast(_, _, to, _, _) => { return some(to); }
+        case IArrayNew(_, ty, _) => { return some(ty); }
+        case IArrayLen(_, ty, _) => { return some(ty); }
+        case IArrayGet(_, ty, _, _) => { return some(ty); }
         case ICall(dst, _, _, ret) => {
             match (dst) {
                 case some(reg) => { return some(ret); }
@@ -636,6 +639,20 @@ pub fn instr_dst_ty(instr: mir::MirInstr) -> mir::MirTy? {
 // ---------------------------------------------------------------------------
 // Function emitter
 // ---------------------------------------------------------------------------
+
+/// Element type of `ptr<[T]>` / `ptr<[T; N]>` (v0.5 M23C fifth slice).
+pub fn array_elem_ty(ty: mir::MirTy) -> mir::MirTy? {
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MArray(elem) => { return some(elem); }
+                case MArrayN(elem, _) => { return some(elem); }
+                default => { return none; }
+            }
+        }
+        default => { return none; }
+    }
+}
 
 pub struct FnEmitter {
     pub var function: mir::MirFunction,
@@ -750,6 +767,77 @@ pub fn load(self: &Self, reg: Int, into: String) -> String {
 
 pub fn store(self: &Self, reg: Int, from: String) -> String {
     return "\tmovq " + from + ", " + self.slot(reg) + "\n";
+}
+
+/// Win64 requires 32 bytes of shadow space above `%rsp` around every call;
+/// SysV reserves none (v0.5 M23C fifth slice, inline runtime calls).
+pub fn shadow_open(self: &Self) -> String {
+    let shadow = target::shadow_bytes(self.abi);
+    if (shadow > 0) {
+        return "\tsubq $" + shadow.to_string() + ", %rsp\n";
+    }
+    return "";
+}
+
+pub fn shadow_close(self: &Self) -> String {
+    let shadow = target::shadow_bytes(self.abi);
+    if (shadow > 0) {
+        return "\taddq $" + shadow.to_string() + ", %rsp\n";
+    }
+    return "";
+}
+
+/// `array_new` sequence, mirroring the reference backend byte-for-byte.
+pub fn emit_array_new(self: &var Self, dst: Int, ty: mir::MirTy, elems: [Int]) -> AsmText {
+    var is_string: Int = 0;
+    match (array_elem_ty(ty)) {
+        case some(elem) => {
+            match (elem) {
+                case MString => { is_string = 1; }
+                default => {}
+            }
+        }
+        case none => {}
+    }
+    var out = self.shadow_open();
+    out = out + "\tmovq $" + elems.len().to_string() + ", " + target::gp_reg(self.abi, 0) + "\n";
+    out = out + "\tmovq $8, " + target::gp_reg(self.abi, 1) + "\n";
+    out = out + "\tmovl $" + is_string.to_string() + ", " + target::gp_reg32(self.abi, 2) + "\n";
+    out = out + "\tcall tess_mir_array_new\n";
+    out = out + self.shadow_close();
+    out = out + self.store(dst, "%rax");
+    out = out + "\tmovq 8(%rax), %r11\n";
+    var i = 0;
+    while (i < elems.len()) {
+        out = out + self.load(elems[i], "%rcx");
+        out = out + "\tmovq %rcx, " + (i * 8).to_string() + "(%r11)\n";
+        i = i + 1;
+    }
+    return asm_text(out);
+}
+
+pub fn emit_array_len(self: &var Self, dst: Int, array: Int) -> AsmText {
+    var out = self.load(array, "%rax");
+    out = out + "\tmovq (%rax), %rax\n";
+    out = out + self.store(dst, "%rax");
+    return asm_text(out);
+}
+
+pub fn emit_array_get(self: &var Self, dst: Int, array: Int, index: Int) -> AsmText {
+    var out = self.load(array, "%rax");
+    out = out + "\tmovq (%rax), %rdx\n";
+    out = out + self.load(index, "%rcx");
+    let bounds_ok = self.fresh("bounds");
+    out = out + "\tcmpq %rdx, %rcx\n";
+    out = out + "\tjb " + bounds_ok + "\n";
+    out = out + "\tmovq %rcx, " + target::gp_reg(self.abi, 0) + "\n";
+    out = out + "\tmovq %rdx, " + target::gp_reg(self.abi, 1) + "\n";
+    out = out + "\tcall tess_panic_bounds\n";
+    out = out + bounds_ok + ":\n";
+    out = out + "\tmovq 8(%rax), %rax\n";
+    out = out + "\tmovq (%rax, %rcx, 8), %rax\n";
+    out = out + self.store(dst, "%rax");
+    return asm_text(out);
 }
 
 pub fn ty_of(self: &Self, reg: Int) -> mir::MirTy? {
@@ -909,6 +997,15 @@ pub fn emit_instr(self: &var Self, instr: mir::MirInstr) -> AsmText {
                 default => { out = out + "\tmovq %rax, (%rcx)\n"; }
             }
             return asm_text(out);
+        }
+        case IArrayNew(dst, ty, elems) => {
+            return self.emit_array_new(dst, ty, elems);
+        }
+        case IArrayLen(dst, _, array) => {
+            return self.emit_array_len(dst, array);
+        }
+        case IArrayGet(dst, _, array, index) => {
+            return self.emit_array_get(dst, array, index);
         }
         case IBinary(dst, ty, op, lhs, rhs, checked) => {
             return self.emit_binary(dst, ty, op, lhs, rhs, checked);

@@ -1,0 +1,12 @@
+fn main() -> Unit {
+    let xs = [10, 20, 30];
+    var total = 0;
+    for (x in xs) {
+        total = total + x;
+    }
+    let ys = [7; 3];
+    let empty: [Int] = [];
+    let names: [String] = ["a", "b"];
+    print(format("{} {} {} {} {}\n", total + xs[1], ys.len(), empty.is_empty(), names[1], xs[0]));
+    return;
+}
