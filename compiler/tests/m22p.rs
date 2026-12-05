@@ -231,7 +231,7 @@ fn runtime_archive_includes_process_and_is_deterministic() {
         names.contains(&"process.obj".to_string()),
         "process.obj missing: {names:?}"
     );
-    for excluded in ["plugin.obj", "ffi_guard.obj", "plugin_os.obj"] {
+    for excluded in ["plugin.obj", "plugin_os.obj"] {
         assert!(
             !names.contains(&excluded.to_string()),
             "{excluded} must not be part of the Windows runtime: {names:?}"

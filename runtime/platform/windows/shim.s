@@ -64,7 +64,8 @@ tess_error_area:
 
 # FFI boundary state: recorded error TessStr pointer, guard flag, longjmp hook
 # and a jmp_buf-sized buffer. The layout matches the Linux shim so ffi.tess
-# offsets stay unchanged; the guard is never armed on Windows in M22M.
+# offsets stay unchanged. M22Q arms the guard from the cdylib wrappers: the
+# hook and buffer are owned by `runtime/platform/windows/ffi_guard.s`.
 	.globl tess_ffi_state_area
 tess_ffi_state_area:
 	.quad 0
@@ -75,6 +76,10 @@ tess_ffi_state_area:
 # Returned when no error has been recorded yet.
 tess_error_default_text:
 	.byte 117, 110, 107, 110, 111, 119, 110, 32, 101, 114, 114, 111, 114, 0
+
+# Empty string returned by `tess_abi_last_error` before any error is set.
+tess_ffi_empty_string:
+	.byte 0
 
 # Filesystem scratch (M22O): UTF-16 path buffer, single directory enumeration
 # context, UTF-16 search pattern (`<dir>\*`) and the WIN32_FIND_DATAW area
@@ -300,15 +305,89 @@ tess_rt_ffi_state:
 	leaq tess_ffi_state_area(%rip), %rax
 	ret
 
-# The FFI guard (setjmp/longjmp boundary) is only armed by C ABI wrappers,
-# which are produced on Linux in M22M. Keep the symbols resolvable.
+# tess_rt_ffi_guard_active() -> 1 while a C ABI wrapper has armed the guard.
 	.globl tess_rt_ffi_guard_active
 tess_rt_ffi_guard_active:
-	xorl %eax, %eax
+	leaq tess_ffi_state_area(%rip), %rax
+	movq 8(%rax), %rax
 	ret
 
+# tess_rt_ffi_guard_jump(): called by panic.tess after recording the guard
+# error. When armed, clear the flag and jump through the hook installed by
+# `ffi_guard.obj`; otherwise return so the normal panic report runs. This unit
+# stays CRT-free: the longjmp thunk lives in the separately pulled member.
 	.globl tess_rt_ffi_guard_jump
 tess_rt_ffi_guard_jump:
+	leaq tess_ffi_state_area(%rip), %rax
+	movq 8(%rax), %rdx
+	testq %rdx, %rdx
+	je .Ltess_ffi_guard_jump_done
+	movq 16(%rax), %rcx
+	testq %rcx, %rcx
+	je .Ltess_ffi_guard_jump_done
+	xorl %edx, %edx
+	movq %rdx, 8(%rax)
+	subq $40, %rsp
+	call *%rcx
+	addq $40, %rsp
+.Ltess_ffi_guard_jump_done:
+	ret
+
+# The 16-byte C ABI views below return {data, len} through a hidden sret
+# pointer: Win64 returns aggregates of 8 bytes or less in rax, so a 16-byte
+# view arrives as an implicit first argument in rcx (the internal Tess ABI
+# uses the same hidden pointer). The functions write the view to [rcx] and
+# return that pointer in rax. They only read the layouts shared with
+# runtime.c and never allocate.
+
+# tess_abi_last_error(sret) -> {TessStr *error->data, error->len}; empty unset.
+	.globl tess_abi_last_error
+tess_abi_last_error:
+	movq %rcx, %rax
+	movq tess_ffi_state_area(%rip), %rdx
+	testq %rdx, %rdx
+	je .Ltess_abi_last_error_empty
+	movq 8(%rdx), %r8
+	movq 16(%rdx), %rdx
+	movq %rdx, 0(%rcx)
+	movq %r8, 8(%rcx)
+	ret
+.Ltess_abi_last_error_empty:
+	leaq tess_ffi_empty_string(%rip), %rdx
+	movq %rdx, 0(%rcx)
+	movq $0, 8(%rcx)
+	ret
+
+# tess_abi_string_view(sret, TessStr *s) -> {s->data, s->len}, or {NULL, 0}.
+	.globl tess_abi_string_view
+tess_abi_string_view:
+	movq %rcx, %rax
+	testq %rdx, %rdx
+	je .Ltess_abi_string_view_null
+	movq 8(%rdx), %r8
+	movq 16(%rdx), %rdx
+	movq %rdx, 0(%rcx)
+	movq %r8, 8(%rcx)
+	ret
+.Ltess_abi_string_view_null:
+	movq $0, 0(%rcx)
+	movq $0, 8(%rcx)
+	ret
+
+# tess_abi_array_view(sret, TessArray *a) -> {a->data, a->len}, or {NULL, 0}.
+	.globl tess_abi_array_view
+tess_abi_array_view:
+	movq %rcx, %rax
+	testq %rdx, %rdx
+	je .Ltess_abi_array_view_null
+	movq 8(%rdx), %r8
+	movq (%rdx), %rdx
+	movq %rdx, 0(%rcx)
+	movq %r8, 8(%rcx)
+	ret
+.Ltess_abi_array_view_null:
+	movq $0, 0(%rcx)
+	movq $0, 8(%rcx)
 	ret
 
 # ---------------------------------------------------------------------------

@@ -17,8 +17,14 @@
 //! MIR cannot express (aggregate returns use a hidden sret), so it is emitted
 //! as a hand-written assembly block.
 //!
-//! Only Linux x86-64 is supported. Windows/COFF, debug info and the plugin
-//! bridge remain on the M22 migration list and fail explicitly.
+//! M22Q extends the same pipeline to Windows x86-64: the wrappers follow the
+//! Win64 C ABI (16-byte views are passed by reference, so the wrapper takes a
+//! single view pointer and loads `{data,len}`), and the panic boundary uses
+//! the CRT-free `setjmp`/`longjmp` from `runtime/platform/windows/ffi_guard.s`.
+//! The object is COFF and `tess-link --shared` emits a PE32+ DLL.
+//!
+//! Debug info and the plugin bridge remain on the M22 migration list and fail
+//! explicitly.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -81,9 +87,10 @@ pub(crate) fn build(
         ));
     }
     let target = crate::plugin::target_triple();
-    if !target.contains("x86_64") || !target.contains("linux") {
+    let windows_target = target == "x86_64-pc-windows-msvc";
+    if !windows_target && target != "x86_64-unknown-linux-gnu" {
         return Err(BuildError::Message(format!(
-            "E4020: cdylib code generation currently supports Linux x86-64 only; target `{target}` is on the M22 migration list"
+            "E4020: cdylib code generation supports x86_64 Linux and Windows only; target `{target}` is on the M22 migration list"
         )));
     }
 
@@ -137,6 +144,7 @@ pub(crate) fn build(
             &internal_params,
             &internal_ret,
             program.span,
+            windows_target,
             &mut used_messages,
         )?);
     }
@@ -175,7 +183,12 @@ pub(crate) fn build(
 
     let mut assembly = backend::x86_64::emit_module(&module, options.json_errors)
         .map_err(|message| BuildError::Message(format!("E4008: {message}")))?;
-    append_abi_info(&mut assembly, &artifacts.manifest_json, &used_messages);
+    append_abi_info(
+        &mut assembly,
+        &artifacts.manifest_json,
+        &used_messages,
+        windows_target,
+    );
 
     if emit_asm {
         let path = output.with_extension("s");
@@ -198,7 +211,7 @@ pub(crate) fn build(
     fs::create_dir_all(&temp_dir).map_err(|err| {
         BuildError::Message(format!("cannot create {}: {err}", temp_dir.display()))
     })?;
-    let object_path = temp_dir.join("library.o");
+    let object_path = temp_dir.join(format!("library.{}", ObjectFormat::host().extension()));
     fs::write(&object_path, bytes).map_err(|err| {
         BuildError::Message(format!("cannot write {}: {err}", object_path.display()))
     })?;
@@ -474,6 +487,17 @@ enum Plan {
         reg: VReg,
         name: String,
     },
+    /// Win64: `TessStrView` arrives by reference; resolved into `Str` after the
+    /// builder exists.
+    StrView {
+        view: VReg,
+    },
+    /// Win64: `TessSliceView` arrives by reference; resolved into `Slice`.
+    SliceView {
+        view: VReg,
+        elem: AbiTy,
+        elem_mir: MirTy,
+    },
 }
 
 fn message_label(message: &str) -> &'static str {
@@ -522,6 +546,7 @@ fn build_wrapper(
     internal_params: &[MirTy],
     internal_ret: &MirTy,
     span: Span,
+    windows_views: bool,
     used_messages: &mut BTreeSet<&'static str>,
 ) -> Result<MirFunction, BuildError> {
     let mut params: Vec<(String, MirTy)> = Vec::new();
@@ -539,12 +564,21 @@ fn build_wrapper(
                 });
             }
             AbiTy::StrRef => {
-                params.push((format!("{}_ptr", param.name), MirTy::ptr(MirTy::U8)));
-                params.push((format!("{}_len", param.name), MirTy::I64));
-                plans.push(Plan::Str {
-                    data: index,
-                    len: index + 1,
-                });
+                if windows_views {
+                    // Win64 passes the 16-byte view by reference.
+                    params.push((
+                        format!("{}_view", param.name),
+                        MirTy::ptr(MirTy::ptr(MirTy::U8)),
+                    ));
+                    plans.push(Plan::StrView { view: index });
+                } else {
+                    params.push((format!("{}_ptr", param.name), MirTy::ptr(MirTy::U8)));
+                    params.push((format!("{}_len", param.name), MirTy::I64));
+                    plans.push(Plan::Str {
+                        data: index,
+                        len: index + 1,
+                    });
+                }
             }
             AbiTy::Slice(elem) => {
                 let elem_mir = scalar_mir_ty(elem).ok_or_else(|| {
@@ -552,14 +586,26 @@ fn build_wrapper(
                         "E4008: slice elements must be scalars for cdylib generation".to_string(),
                     )
                 })?;
-                params.push((format!("{}_ptr", param.name), MirTy::ptr(MirTy::U8)));
-                params.push((format!("{}_len", param.name), MirTy::I64));
-                plans.push(Plan::Slice {
-                    data: index,
-                    len: index + 1,
-                    elem: (**elem).clone(),
-                    elem_mir,
-                });
+                if windows_views {
+                    params.push((
+                        format!("{}_view", param.name),
+                        MirTy::ptr(MirTy::ptr(MirTy::U8)),
+                    ));
+                    plans.push(Plan::SliceView {
+                        view: index,
+                        elem: (**elem).clone(),
+                        elem_mir,
+                    });
+                } else {
+                    params.push((format!("{}_ptr", param.name), MirTy::ptr(MirTy::U8)));
+                    params.push((format!("{}_len", param.name), MirTy::I64));
+                    plans.push(Plan::Slice {
+                        data: index,
+                        len: index + 1,
+                        elem: (**elem).clone(),
+                        elem_mir,
+                    });
+                }
             }
             AbiTy::StructRef { name, .. } => {
                 params.push((param.name.clone(), MirTy::ptr(MirTy::Struct(name.clone()))));
@@ -600,6 +646,39 @@ fn build_wrapper(
     });
 
     let mut builder = Builder::new(&export.symbol, params, MirTy::I32, span, true);
+
+    // Win64 view parameters arrive as pointers to the 16-byte view; load
+    // `{data, len}` here and continue on the shared Str/Slice path.
+    for plan in plans.iter_mut() {
+        match plan {
+            Plan::StrView { view } => {
+                let view = *view;
+                let data = builder.load(MirTy::ptr(MirTy::U8), view);
+                let len_addr = builder.ptr_offset(view, 8, MirTy::ptr(MirTy::I64));
+                let len = builder.load(MirTy::I64, len_addr);
+                *plan = Plan::Str { data, len };
+            }
+            Plan::SliceView {
+                view,
+                elem,
+                elem_mir,
+            } => {
+                let view = *view;
+                let elem = elem.clone();
+                let elem_mir = elem_mir.clone();
+                let data = builder.load(MirTy::ptr(MirTy::U8), view);
+                let len_addr = builder.ptr_offset(view, 8, MirTy::ptr(MirTy::I64));
+                let len = builder.load(MirTy::I64, len_addr);
+                *plan = Plan::Slice {
+                    data,
+                    len,
+                    elem,
+                    elem_mir,
+                };
+            }
+            _ => {}
+        }
+    }
 
     // Panic boundary: `setjmp(*tess_ffi_jmp_buffer())`.
     let buffer = builder.call("tess_ffi_jmp_buffer", Vec::new(), MirTy::ptr(MirTy::U8));
@@ -643,6 +722,9 @@ fn build_wrapper(
                 guard_check(&mut builder, negative, message, used_messages);
             }
             Plan::StructRef { .. } => {}
+            Plan::StrView { .. } | Plan::SliceView { .. } => {
+                unreachable!("view plans are resolved before validation")
+            }
         }
     }
 
@@ -706,6 +788,9 @@ fn build_wrapper(
                 let addr = builder.stack_addr(slot, pointer_ty);
                 builder.store(MirTy::ptr(MirTy::Struct(name.clone())), addr, *reg);
                 (addr, MirTy::ptr(MirTy::ptr(MirTy::Struct(name.clone()))))
+            }
+            Plan::StrView { .. } | Plan::SliceView { .. } => {
+                unreachable!("view plans are resolved before argument marshalling")
             }
         };
         if let Some(expected) = expected {
@@ -853,16 +938,31 @@ fn abi_version_function(version: i32, span: Span) -> MirFunction {
 // Hand-written assembly blocks
 // ---------------------------------------------------------------------------
 
-/// Append `tess_abi_info` (16-byte view in `rax:rdx`) and the invalid-argument
-/// message strings. MIR aggregate returns use a hidden sret pointer, so this
-/// one C-ABI view function is emitted directly.
-fn append_abi_info(assembly: &mut String, manifest_json: &str, messages: &BTreeSet<&'static str>) {
+/// Append `tess_abi_info` and the invalid-argument message strings. MIR
+/// aggregate returns use a hidden sret pointer, so this one C-ABI view
+/// function is emitted directly: SysV returns `{data,len}` in `rax:rdx`;
+/// Win64 returns aggregates larger than 8 bytes through the hidden pointer
+/// in `rcx` (M22Q).
+fn append_abi_info(
+    assembly: &mut String,
+    manifest_json: &str,
+    messages: &BTreeSet<&'static str>,
+    windows: bool,
+) {
     assembly.push_str("\n\t.text\n");
     assembly.push_str("\t.globl tess_abi_info\n");
     assembly.push_str("\t.type tess_abi_info, @function\n");
     assembly.push_str("tess_abi_info:\n");
-    assembly.push_str("\tleaq .Ltess_abi_info_json(%rip), %rax\n");
-    let _ = writeln!(assembly, "\tmovq ${}, %rdx", manifest_json.len());
+    if windows {
+        assembly.push_str("\tmovq %rcx, %rax\n");
+        assembly.push_str("\tleaq .Ltess_abi_info_json(%rip), %rdx\n");
+        assembly.push_str("\tmovq %rdx, 0(%rcx)\n");
+        let _ = writeln!(assembly, "\tmovq ${}, %rdx", manifest_json.len());
+        assembly.push_str("\tmovq %rdx, 8(%rcx)\n");
+    } else {
+        assembly.push_str("\tleaq .Ltess_abi_info_json(%rip), %rax\n");
+        let _ = writeln!(assembly, "\tmovq ${}, %rdx", manifest_json.len());
+    }
     assembly.push_str("\tret\n");
     assembly.push_str("\t.section .rodata\n");
     emit_bytes(

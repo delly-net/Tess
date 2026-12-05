@@ -126,6 +126,7 @@ fn build_runtime_produces_a_deterministic_coff_archive() {
         "array.obj",
         "cli.obj",
         "ffi.obj",
+        "ffi_guard.obj",
         "format.obj",
         "fs.obj",
         "io.obj",
@@ -142,7 +143,7 @@ fn build_runtime_produces_a_deterministic_coff_archive() {
             "missing {expected}: {names:?}"
         );
     }
-    for excluded in ["plugin.obj", "ffi_guard.obj", "plugin_os.obj"] {
+    for excluded in ["plugin.obj", "plugin_os.obj"] {
         assert!(
             !names.contains(&excluded.to_string()),
             "{excluded} must not be part of the Windows runtime: {names:?}"
@@ -395,7 +396,7 @@ fn windows_boundaries_fail_closed() {
     assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
     assert!(stderr.contains("E4020"), "stderr: {stderr}");
 
-    // cdylib builds remain Linux-only.
+    // M22Q: Windows cdylibs are no longer a closed boundary.
     let lib_dir = dir.join("lib");
     fs::create_dir_all(lib_dir.join("src")).expect("create lib dir");
     fs::write(
@@ -430,9 +431,19 @@ fn windows_boundaries_fail_closed() {
         .output()
         .expect("run tessc build --lib");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "Windows cdylib build failed: {stderr}"
+    );
+    let dll = dir.join("dist").join("wlib").join("wlib.dll");
+    assert!(
+        dll.is_file(),
+        "Windows cdylib was not produced: {}",
+        dll.display()
+    );
+    let bytes = fs::read(&dll).expect("read DLL");
+    assert_eq!(&bytes[..2], b"MZ", "Windows cdylib must be a PE image");
     let _ = fs::remove_dir_all(&dir);
-    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
-    assert!(stderr.contains("E4020"), "stderr: {stderr}");
 }
 
 #[test]

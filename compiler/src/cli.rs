@@ -144,7 +144,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M22P)");
+                println!("tessc {VERSION} (M0-M22Q)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -1025,8 +1025,9 @@ fn build_runtime_archive(
     if !start.is_file() {
         return Err(format!("entry shim not found: {}", start.display()));
     }
-    // The Linux FFI guard and dynamic plugin shims are libc/dlopen based; the
-    // Windows slice provides guard stubs inside `shim.s` and no plugin support.
+    // Both platforms ship an FFI guard member (M22Q added the CRT-free Windows
+    // `setjmp`/`longjmp` implementation used by cdylib wrappers). The dynamic
+    // plugin shim is libc/`dlopen` based and stays Linux-only.
     let ffi_guard = runtime_dir
         .join("platform")
         .join(platform)
@@ -1035,13 +1036,11 @@ fn build_runtime_archive(
         .join("platform")
         .join(platform)
         .join("plugin_os.s");
-    if !windows_target {
-        if !ffi_guard.is_file() {
-            return Err(format!("FFI guard shim not found: {}", ffi_guard.display()));
-        }
-        if !plugin_os.is_file() {
-            return Err(format!("plugin OS shim not found: {}", plugin_os.display()));
-        }
+    if !ffi_guard.is_file() {
+        return Err(format!("FFI guard shim not found: {}", ffi_guard.display()));
+    }
+    if !windows_target && !plugin_os.is_file() {
+        return Err(format!("plugin OS shim not found: {}", plugin_os.display()));
     }
 
     // Each runtime source is compiled as its own root module. Cross-module
@@ -1331,16 +1330,16 @@ fn build_runtime_archive(
         .map_err(|message| format!("tess-obj: shim error: {message}"))?;
     members.push((format!("shim.{extension}"), shim_bytes));
 
-    if !windows_target {
-        let ffi_guard_source = fs::read_to_string(&ffi_guard)
-            .map_err(|err| format!("cannot read {}: {err}", ffi_guard.display()))?;
-        let ffi_guard_object = crate::asm::assemble(&ffi_guard_source, object_format)
-            .map_err(|message| format!("tess-asm: ffi guard error: {message}"))?;
-        let ffi_guard_bytes = ffi_guard_object
-            .write()
-            .map_err(|message| format!("tess-obj: ffi guard error: {message}"))?;
-        members.push((format!("ffi_guard.{extension}"), ffi_guard_bytes));
+    let ffi_guard_source = fs::read_to_string(&ffi_guard)
+        .map_err(|err| format!("cannot read {}: {err}", ffi_guard.display()))?;
+    let ffi_guard_object = crate::asm::assemble(&ffi_guard_source, object_format)
+        .map_err(|message| format!("tess-asm: ffi guard error: {message}"))?;
+    let ffi_guard_bytes = ffi_guard_object
+        .write()
+        .map_err(|message| format!("tess-obj: ffi guard error: {message}"))?;
+    members.push((format!("ffi_guard.{extension}"), ffi_guard_bytes));
 
+    if !windows_target {
         let plugin_os_source = fs::read_to_string(&plugin_os)
             .map_err(|err| format!("cannot read {}: {err}", plugin_os.display()))?;
         let plugin_os_object = crate::asm::assemble(&plugin_os_source, object_format)
@@ -2561,7 +2560,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M22P, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22Q, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
