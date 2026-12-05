@@ -37,11 +37,34 @@ pub struct DebugLineEntry {
     pub column: u32,
 }
 
+/// One source-level variable recorded by a `.tessdbgvar` directive
+/// (v0.5 M22V).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugVariable {
+    /// Sanitized function symbol the variable belongs to.
+    pub function: String,
+    /// `true` for `DW_TAG_formal_parameter`, `false` for `DW_TAG_variable`.
+    pub parameter: bool,
+    /// Source binding name.
+    pub name: String,
+    /// Positive frame offset below `rbp` (`DW_OP_fbreg -offset`).
+    pub offset: i64,
+    /// Size in bytes of the slot representation.
+    pub size: u64,
+    /// DWARF base type encoding (`DW_ATE_*`); `DW_ATE_address` (1) marks a
+    /// pointer-like slot that gets a pointer type DIE instead of a base type.
+    pub encoding: u8,
+    /// Stable type label interned into `.debug_str`.
+    pub type_label: String,
+}
+
 /// Source file and line markers collected while assembling.
 #[derive(Debug, Clone, Default)]
 pub struct DebugInfo {
     pub file: Option<String>,
     pub lines: Vec<DebugLineEntry>,
+    /// Parameters and user locals from `.tessdbgvar` (v0.5 M22V).
+    pub vars: Vec<DebugVariable>,
 }
 
 /// Assemble and return the line-table markers emitted by `.file`/`.loc`.
@@ -57,6 +80,7 @@ pub fn assemble_with_debug(
         DebugInfo {
             file: parsed.debug_file.clone(),
             lines: parsed.debug_lines.clone(),
+            vars: parsed.debug_vars.clone(),
         },
     ))
 }
@@ -131,6 +155,8 @@ struct Parsed {
     debug_file: Option<String>,
     /// Resolved `.loc` markers (v0.5 M22E).
     debug_lines: Vec<DebugLineEntry>,
+    /// `.tessdbgvar` records (v0.5 M22V).
+    debug_vars: Vec<DebugVariable>,
 }
 
 fn parse(source: &str, format: ObjectFormat) -> Result<Parsed, String> {
@@ -139,6 +165,7 @@ fn parse(source: &str, format: ObjectFormat) -> Result<Parsed, String> {
     let mut globals = BTreeSet::new();
     let mut functions = BTreeSet::new();
     let mut debug_file: Option<String> = None;
+    let mut debug_vars: Vec<DebugVariable> = Vec::new();
     let mut section = object.section_index(".text", SectionKind::Text);
 
     for (line_index, raw) in source.lines().enumerate() {
@@ -279,6 +306,56 @@ fn parse(source: &str, format: ObjectFormat) -> Result<Parsed, String> {
                         section,
                     });
                 }
+                "tessdbgvar" => {
+                    // `.tessdbgvar <function> <p|v> <offset> <size> <encoding>
+                    //               <type_label> <name>` (v0.5 M22V).
+                    let mut parts = rest.split_whitespace();
+                    let function = parts
+                        .next()
+                        .ok_or_else(|| format!("line {line_number}: bad .tessdbgvar"))?;
+                    let kind = parts
+                        .next()
+                        .ok_or_else(|| format!("line {line_number}: bad .tessdbgvar"))?;
+                    let parameter = match kind {
+                        "p" => true,
+                        "v" => false,
+                        other => {
+                            return Err(format!(
+                                "line {line_number}: bad .tessdbgvar kind `{other}`"
+                            ))
+                        }
+                    };
+                    let offset: i64 = parts
+                        .next()
+                        .and_then(|value| value.parse().ok())
+                        .ok_or_else(|| format!("line {line_number}: bad .tessdbgvar offset"))?;
+                    let size: u64 = parts
+                        .next()
+                        .and_then(|value| value.parse().ok())
+                        .ok_or_else(|| format!("line {line_number}: bad .tessdbgvar size"))?;
+                    let encoding: u8 = parts
+                        .next()
+                        .and_then(|value| value.parse().ok())
+                        .ok_or_else(|| format!("line {line_number}: bad .tessdbgvar encoding"))?;
+                    let type_label = parts
+                        .next()
+                        .ok_or_else(|| format!("line {line_number}: bad .tessdbgvar type"))?;
+                    let name = parts
+                        .next()
+                        .ok_or_else(|| format!("line {line_number}: bad .tessdbgvar name"))?;
+                    if parts.next().is_some() {
+                        return Err(format!("line {line_number}: too many .tessdbgvar operands"));
+                    }
+                    debug_vars.push(DebugVariable {
+                        function: function.to_string(),
+                        parameter,
+                        name: name.to_string(),
+                        offset,
+                        size,
+                        encoding,
+                        type_label: type_label.to_string(),
+                    });
+                }
                 "size" | "ident" | "local" | "weak" | "hidden" => {}
                 other => {
                     return Err(format!(
@@ -319,6 +396,7 @@ fn parse(source: &str, format: ObjectFormat) -> Result<Parsed, String> {
         labels: BTreeMap::new(),
         debug_file,
         debug_lines: Vec::new(),
+        debug_vars,
     })
 }
 

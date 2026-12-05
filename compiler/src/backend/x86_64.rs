@@ -438,6 +438,59 @@ fn align16(value: usize) -> usize {
     (value + 15) & !15
 }
 
+/// DWARF base type encodings used by `.tessdbgvar` (v0.5 M22V).
+const DW_ATE_ADDRESS: u8 = 0x01;
+const DW_ATE_BOOLEAN: u8 = 0x02;
+const DW_ATE_FLOAT: u8 = 0x04;
+const DW_ATE_SIGNED: u8 = 0x05;
+const DW_ATE_UNSIGNED: u8 = 0x07;
+const DW_ATE_UNSIGNED_CHAR: u8 = 0x08;
+
+/// Only names that survive the whitespace-separated `.tessdbgvar` syntax are
+/// exposed to DWARF.
+fn debuggable_name(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(char::is_whitespace)
+}
+
+/// Map a MIR type to `(type label, slot size, DWARF encoding)`.
+///
+/// Scalar slots carry their exact width; pointers, strings, arrays, structs
+/// and enums are represented as opaque 8-byte pointer-like slots, which is
+/// what the MIR backend stores in the frame.
+fn debug_type(ty: &MirTy) -> (String, u64, u8) {
+    let scalar = |label: &str, size: u64, encoding: u8| (label.to_string(), size, encoding);
+    match ty {
+        MirTy::Unit => scalar("unit", 1, DW_ATE_UNSIGNED),
+        MirTy::Bool => scalar("bool", 1, DW_ATE_BOOLEAN),
+        MirTy::Char => scalar("char", 4, DW_ATE_UNSIGNED_CHAR),
+        MirTy::I8 => scalar("i8", 1, DW_ATE_SIGNED),
+        MirTy::I16 => scalar("i16", 2, DW_ATE_SIGNED),
+        MirTy::I32 => scalar("i32", 4, DW_ATE_SIGNED),
+        MirTy::I64 => scalar("i64", 8, DW_ATE_SIGNED),
+        MirTy::U8 => scalar("u8", 1, DW_ATE_UNSIGNED),
+        MirTy::U16 => scalar("u16", 2, DW_ATE_UNSIGNED),
+        MirTy::U32 => scalar("u32", 4, DW_ATE_UNSIGNED),
+        MirTy::U64 => scalar("u64", 8, DW_ATE_UNSIGNED),
+        MirTy::F32 => scalar("f32", 4, DW_ATE_FLOAT),
+        MirTy::F64 => scalar("f64", 8, DW_ATE_FLOAT),
+        other => (sanitize_type_label(&other.to_string()), 8, DW_ATE_ADDRESS),
+    }
+}
+
+/// Keep `.tessdbgvar` type labels single-token and deterministic.
+fn sanitize_type_label(label: &str) -> String {
+    label
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 struct FnEmitter<'a> {
     function: &'a MirFunction,
     symbol: String,
@@ -546,6 +599,9 @@ impl<'a> FnEmitter<'a> {
             out.push_str("\tmovq %rdi, -8(%rbp)\n\tmovq %rsi, -16(%rbp)\n");
         }
         self.emit_param_stores(out)?;
+        if self.debug {
+            self.emit_debug_vars(out);
+        }
 
         for block in &self.function.blocks {
             writeln!(out, ".L{}_bb{}:", self.symbol, block.label).ok();
@@ -561,6 +617,39 @@ impl<'a> FnEmitter<'a> {
         }
         out.push_str("\tleave\n\tret\n");
         Ok(())
+    }
+
+    /// Emit `.tessdbgvar` records for parameters and source-level locals
+    /// (v0.5 M22V). Internal lowering temporaries are skipped: parameters are
+    /// described from `MirParam` and only `MirLocal::debug` slots are listed.
+    fn emit_debug_vars(&self, out: &mut String) {
+        for param in &self.function.params {
+            if !debuggable_name(&param.name) {
+                continue;
+            }
+            let offset = self.saved_bytes() + 8 * (param.reg as usize + 1);
+            let (label, size, encoding) = debug_type(&param.ty);
+            writeln!(
+                out,
+                "\t.tessdbgvar {} p {} {} {} {} {}",
+                self.symbol, offset, size, encoding, label, param.name
+            )
+            .ok();
+        }
+        for local in &self.function.locals {
+            if !local.debug || !debuggable_name(&local.name) {
+                continue;
+            }
+            let offset =
+                self.saved_bytes() + 8 * (self.reg_count as usize + local.slot as usize + 1);
+            let (label, size, encoding) = debug_type(&local.ty);
+            writeln!(
+                out,
+                "\t.tessdbgvar {} v {} {} {} {} {}",
+                self.symbol, offset, size, encoding, label, local.name
+            )
+            .ok();
+        }
     }
 
     fn emit_param_stores(&mut self, out: &mut String) -> Result<(), String> {

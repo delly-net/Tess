@@ -10,16 +10,23 @@
 //!
 //! Scope: ELF64 Linux x86-64 and COFF x64 (Windows) objects. Linux also gets a
 //! minimal `.eh_frame`; Windows uses the COFF writer's `.pdata`/`.xdata`
-//! unwind data and only carries the `.debug_*` sections. No local-variable
-//! location lists, no `.debug_ranges`, no PDB; section contents are
+//! unwind data and only carries the `.debug_*` sections. Since M22V each
+//! function also records its parameters and source-level locals as
+//! `DW_TAG_formal_parameter` / `DW_TAG_variable` children with `rbp`-based
+//! `DW_OP_fbreg` locations and type DIEs. Variable scope ranges
+//! (`.debug_ranges`) and PDB are still not emitted; section contents are
 //! deterministic (fixed order, no timestamps, only the final path component is
 //! stored).
 
-use crate::asm::DebugInfo;
+use crate::asm::{DebugInfo, DebugVariable};
 use crate::obj::{ObjectFile, ObjectFormat, RelocKind, Relocation, SectionKind};
 
 const DW_TAG_COMPILE_UNIT: u64 = 0x11;
+const DW_TAG_POINTER_TYPE: u64 = 0x0f;
+const DW_TAG_BASE_TYPE: u64 = 0x24;
 const DW_TAG_SUBPROGRAM: u64 = 0x2e;
+const DW_TAG_FORMAL_PARAMETER: u64 = 0x05;
+const DW_TAG_VARIABLE: u64 = 0x34;
 
 const DW_AT_NAME: u64 = 0x03;
 const DW_AT_STMT_LIST: u64 = 0x10;
@@ -28,12 +35,28 @@ const DW_AT_HIGH_PC: u64 = 0x12;
 const DW_AT_LANGUAGE: u64 = 0x13;
 const DW_AT_PRODUCER: u64 = 0x25;
 const DW_AT_EXTERNAL: u64 = 0x3f;
+const DW_AT_LOCATION: u64 = 0x02;
+const DW_AT_FRAME_BASE: u64 = 0x40;
+const DW_AT_TYPE: u64 = 0x49;
+const DW_AT_ENCODING: u64 = 0x3e;
+const DW_AT_BYTE_SIZE: u64 = 0x0b;
 
 const DW_FORM_ADDR: u64 = 0x01;
 const DW_FORM_DATA1: u64 = 0x0b;
 const DW_FORM_STRP: u64 = 0x0e;
+const DW_FORM_REF4: u64 = 0x13;
 const DW_FORM_SEC_OFFSET: u64 = 0x17;
+const DW_FORM_EXPRLOC: u64 = 0x18;
 const DW_FORM_FLAG_PRESENT: u64 = 0x19;
+
+const DW_ATE_ADDRESS: u8 = 0x01;
+
+const DW_OP_FBREG: u8 = 0x91;
+const DW_OP_REG6: u8 = 0x56; // DW_OP_reg6 = rbp
+
+/// Size of a DWARF 4 compilation unit header (unit_length, version,
+/// abbrev_offset, address_size).
+const CU_HEADER_SIZE: u32 = 11;
 
 const DW_LANG_C99: u8 = 0x0c;
 
@@ -61,6 +84,7 @@ struct FunctionRange<'a> {
     size: u64,
     stack_size: u32,
     prologue_size: u32,
+    vars: Vec<DebugVariable>,
 }
 
 /// Append `.debug_*` (and, for ELF64, `.eh_frame`) sections to `object`
@@ -79,6 +103,14 @@ pub fn attach(object: &mut ObjectFile, info: &DebugInfo) -> Result<(), String> {
     else {
         return Ok(());
     };
+    let mut vars_by_function: std::collections::BTreeMap<&str, Vec<DebugVariable>> =
+        std::collections::BTreeMap::new();
+    for variable in &info.vars {
+        vars_by_function
+            .entry(variable.function.as_str())
+            .or_default()
+            .push(variable.clone());
+    }
     let mut functions: Vec<FunctionRange> = object
         .symbols
         .iter()
@@ -89,6 +121,10 @@ pub fn attach(object: &mut ObjectFile, info: &DebugInfo) -> Result<(), String> {
             size: symbol.size,
             stack_size: symbol.stack_size,
             prologue_size: symbol.prologue_size,
+            vars: vars_by_function
+                .get(symbol.name.as_str())
+                .cloned()
+                .unwrap_or_default(),
         })
         .collect();
     functions.sort_by(|left, right| {
@@ -104,13 +140,36 @@ pub fn attach(object: &mut ObjectFile, info: &DebugInfo) -> Result<(), String> {
         .unwrap_or("input.tess");
     let file = logical_file_name(file);
 
-    // `.debug_str`: producer, file and every function name.
+    // `.debug_str`: producer, file, function names, then the sorted type
+    // labels and variable names (v0.5 M22V). The order is fixed so builds stay
+    // byte-for-byte deterministic.
     let mut debug_str = Vec::new();
     let producer_offset = intern_str(&mut debug_str, "Tess compiler (self-hosted MIR backend)");
     let file_offset = intern_str(&mut debug_str, &file);
     let mut name_offsets = Vec::with_capacity(functions.len());
     for function in &functions {
         name_offsets.push(intern_str(&mut debug_str, function.name));
+    }
+    let mut type_keys: std::collections::BTreeSet<TypeKey> = std::collections::BTreeSet::new();
+    for function in &functions {
+        for variable in &function.vars {
+            type_keys.insert(type_key(variable));
+        }
+    }
+    let mut type_offsets: std::collections::BTreeMap<TypeKey, u32> =
+        std::collections::BTreeMap::new();
+    for key in &type_keys {
+        type_offsets.insert(key.clone(), intern_str(&mut debug_str, &key.0));
+    }
+    let mut var_name_offsets: std::collections::BTreeMap<String, u32> =
+        std::collections::BTreeMap::new();
+    for function in &functions {
+        for variable in &function.vars {
+            if !var_name_offsets.contains_key(&variable.name) {
+                let offset = intern_str(&mut debug_str, &variable.name);
+                var_name_offsets.insert(variable.name.clone(), offset);
+            }
+        }
     }
 
     let text_lines: Vec<&crate::asm::DebugLineEntry> = info
@@ -121,8 +180,15 @@ pub fn attach(object: &mut ObjectFile, info: &DebugInfo) -> Result<(), String> {
 
     let (debug_line, line_relocs) = build_debug_line(file.as_bytes(), &functions, &text_lines);
     let debug_abbrev = build_debug_abbrev();
-    let (debug_info, info_relocs) =
-        build_debug_info(&functions, producer_offset, file_offset, &name_offsets);
+    let (debug_info, info_relocs) = build_debug_info(
+        &functions,
+        producer_offset,
+        file_offset,
+        &name_offsets,
+        &type_keys,
+        &type_offsets,
+        &var_name_offsets,
+    );
     let eh_frame = if emit_eh_frame {
         Some(build_eh_frame(&functions))
     } else {
@@ -239,6 +305,18 @@ fn intern_str(debug_str: &mut Vec<u8>, text: &str) -> u32 {
 // ---------------------------------------------------------------------------
 
 type AbsRelocs = Vec<(u64, String, i64)>;
+
+/// `(label, byte size, DWARF encoding, pointer-like)` for a variable type.
+type TypeKey = (String, u8, u8, bool);
+
+fn type_key(variable: &DebugVariable) -> TypeKey {
+    (
+        variable.type_label.clone(),
+        variable.size.min(u8::MAX as u64) as u8,
+        variable.encoding,
+        variable.encoding == DW_ATE_ADDRESS,
+    )
+}
 
 fn build_debug_line(
     file: &[u8],
@@ -362,6 +440,79 @@ fn build_debug_abbrev() -> Vec<u8> {
     push_uleb(&mut out, 0);
     push_uleb(&mut out, 0);
 
+    // 3: subprogram with children and a frame base of `rbp` (v0.5 M22V).
+    push_uleb(&mut out, 3);
+    push_uleb(&mut out, DW_TAG_SUBPROGRAM);
+    out.push(1);
+    for (attribute, form) in [
+        (DW_AT_NAME, DW_FORM_STRP),
+        (DW_AT_LOW_PC, DW_FORM_ADDR),
+        (DW_AT_HIGH_PC, DW_FORM_ADDR),
+        (DW_AT_EXTERNAL, DW_FORM_FLAG_PRESENT),
+        (DW_AT_FRAME_BASE, DW_FORM_EXPRLOC),
+    ] {
+        push_uleb(&mut out, attribute);
+        push_uleb(&mut out, form);
+    }
+    push_uleb(&mut out, 0);
+    push_uleb(&mut out, 0);
+
+    // 4: formal parameter.
+    push_uleb(&mut out, 4);
+    push_uleb(&mut out, DW_TAG_FORMAL_PARAMETER);
+    out.push(0);
+    for (attribute, form) in [
+        (DW_AT_NAME, DW_FORM_STRP),
+        (DW_AT_TYPE, DW_FORM_REF4),
+        (DW_AT_LOCATION, DW_FORM_EXPRLOC),
+    ] {
+        push_uleb(&mut out, attribute);
+        push_uleb(&mut out, form);
+    }
+    push_uleb(&mut out, 0);
+    push_uleb(&mut out, 0);
+
+    // 5: local variable.
+    push_uleb(&mut out, 5);
+    push_uleb(&mut out, DW_TAG_VARIABLE);
+    out.push(0);
+    for (attribute, form) in [
+        (DW_AT_NAME, DW_FORM_STRP),
+        (DW_AT_TYPE, DW_FORM_REF4),
+        (DW_AT_LOCATION, DW_FORM_EXPRLOC),
+    ] {
+        push_uleb(&mut out, attribute);
+        push_uleb(&mut out, form);
+    }
+    push_uleb(&mut out, 0);
+    push_uleb(&mut out, 0);
+
+    // 6: scalar base type.
+    push_uleb(&mut out, 6);
+    push_uleb(&mut out, DW_TAG_BASE_TYPE);
+    out.push(0);
+    for (attribute, form) in [
+        (DW_AT_NAME, DW_FORM_STRP),
+        (DW_AT_ENCODING, DW_FORM_DATA1),
+        (DW_AT_BYTE_SIZE, DW_FORM_DATA1),
+    ] {
+        push_uleb(&mut out, attribute);
+        push_uleb(&mut out, form);
+    }
+    push_uleb(&mut out, 0);
+    push_uleb(&mut out, 0);
+
+    // 7: opaque pointer-like type.
+    push_uleb(&mut out, 7);
+    push_uleb(&mut out, DW_TAG_POINTER_TYPE);
+    out.push(0);
+    for (attribute, form) in [(DW_AT_NAME, DW_FORM_STRP), (DW_AT_BYTE_SIZE, DW_FORM_DATA1)] {
+        push_uleb(&mut out, attribute);
+        push_uleb(&mut out, form);
+    }
+    push_uleb(&mut out, 0);
+    push_uleb(&mut out, 0);
+
     push_uleb(&mut out, 0); // end of abbreviation table
     out
 }
@@ -371,6 +522,9 @@ fn build_debug_info(
     producer_offset: u32,
     file_offset: u32,
     name_offsets: &[u32],
+    type_keys: &std::collections::BTreeSet<TypeKey>,
+    type_offsets: &std::collections::BTreeMap<TypeKey, u32>,
+    var_name_offsets: &std::collections::BTreeMap<String, u32>,
 ) -> (Vec<u8>, AbsRelocs) {
     let mut entries = Vec::new();
     let mut markers: Vec<(usize, String, i64)> = Vec::new();
@@ -391,8 +545,23 @@ fn build_debug_info(
         markers.push((cu_high_pc_at, last.name.to_string(), last.size as i64));
     }
 
+    // Type DIEs come first so variables can reference them by CU-relative
+    // `DW_FORM_ref4` offset (v0.5 M22V).
+    let mut type_refs: std::collections::BTreeMap<TypeKey, u32> = Default::default();
+    for key in type_keys {
+        let die_at = entries.len() as u32;
+        type_refs.insert(key.clone(), CU_HEADER_SIZE + die_at);
+        push_uleb(&mut entries, if key.3 { 7 } else { 6 });
+        push_u32(&mut entries, type_offsets[key]);
+        if !key.3 {
+            entries.push(key.2); // DW_AT_encoding
+        }
+        entries.push(key.1); // DW_AT_byte_size
+    }
+
     for (index, function) in functions.iter().enumerate() {
-        push_uleb(&mut entries, 2);
+        let has_vars = !function.vars.is_empty();
+        push_uleb(&mut entries, if has_vars { 3 } else { 2 });
         push_u32(&mut entries, name_offsets[index]);
         let low_at = entries.len();
         entries.extend_from_slice(&[0u8; 8]);
@@ -400,6 +569,21 @@ fn build_debug_info(
         let high_at = entries.len();
         entries.extend_from_slice(&[0u8; 8]);
         markers.push((high_at, function.name.to_string(), function.size as i64));
+        if has_vars {
+            // DW_AT_frame_base = DW_OP_reg6 (rbp), as `exprloc`.
+            entries.push(1);
+            entries.push(DW_OP_REG6);
+            for variable in &function.vars {
+                push_uleb(&mut entries, if variable.parameter { 4 } else { 5 });
+                push_u32(&mut entries, var_name_offsets[&variable.name]);
+                push_u32(&mut entries, type_refs[&type_key(variable)]);
+                let mut expression = vec![DW_OP_FBREG];
+                push_sleb(&mut expression, -variable.offset);
+                push_uleb(&mut entries, expression.len() as u64);
+                entries.extend_from_slice(&expression);
+            }
+            entries.push(0); // end of subprogram children
+        }
     }
     entries.push(0); // end of children
 

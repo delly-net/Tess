@@ -651,9 +651,25 @@ impl<'a> Lowerer<'a> {
     }
 
     fn alloc_slot(&mut self, ty: MirTy, name: String) -> SlotId {
+        self.alloc_slot_with(ty, name, false)
+    }
+
+    /// Allocate a slot for a source-level binding that should appear in DWARF
+    /// (v0.5 M22V). Parameters are described from `MirParam` instead, and
+    /// lowering temporaries stay out of the debug info.
+    fn alloc_user_slot(&mut self, ty: MirTy, name: String) -> SlotId {
+        self.alloc_slot_with(ty, name, true)
+    }
+
+    fn alloc_slot_with(&mut self, ty: MirTy, name: String, debug: bool) -> SlotId {
         let slot = self.next_slot;
         self.next_slot += 1;
-        self.function.locals.push(MirLocal { slot, ty, name });
+        self.function.locals.push(MirLocal {
+            slot,
+            ty,
+            name,
+            debug,
+        });
         slot
     }
 
@@ -1009,7 +1025,7 @@ impl<'a> Lowerer<'a> {
                             item.span,
                         )
                     })?;
-                let slot = self.alloc_slot(ty.clone(), item.name.name.clone());
+                let slot = self.alloc_user_slot(ty.clone(), item.name.name.clone());
                 self.scopes.last_mut().expect("scope").insert(
                     item.name.name.clone(),
                     VarInfo {
@@ -1294,7 +1310,7 @@ impl<'a> Lowerer<'a> {
         let start_value = self.lower_expr(&item.iter, Some(&MirTy::I64))?;
         let end_value = self.lower_expr(end, Some(&MirTy::I64))?;
         self.scopes.push(HashMap::new());
-        let slot = self.alloc_slot(MirTy::I64, item.var.name.clone());
+        let slot = self.alloc_user_slot(MirTy::I64, item.var.name.clone());
         self.scopes.last_mut().expect("scope").insert(
             item.var.name.clone(),
             VarInfo {
@@ -1420,7 +1436,7 @@ impl<'a> Lowerer<'a> {
 
         self.scopes.push(HashMap::new());
         let index_slot = self.alloc_slot(MirTy::I64, format!("{}_index", item.var.name));
-        let var_slot = self.alloc_slot(elem_ty.clone(), item.var.name.clone());
+        let var_slot = self.alloc_user_slot(elem_ty.clone(), item.var.name.clone());
         self.scopes.last_mut().expect("scope").insert(
             item.var.name.clone(),
             VarInfo {
@@ -1740,7 +1756,7 @@ impl<'a> Lowerer<'a> {
                     value: scrutinee,
                     index: payload_index,
                 });
-                let slot = self.alloc_slot(ty.clone(), binding.clone());
+                let slot = self.alloc_user_slot(ty.clone(), binding.clone());
                 let address = self.emit_stack_addr(slot, ty.clone(), arm.span);
                 self.emit(MirInstr::Store {
                     ty: ty.clone(),

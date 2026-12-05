@@ -564,6 +564,10 @@ pub struct MirLocal {
     pub slot: SlotId,
     pub ty: MirTy,
     pub name: String,
+    /// True for source-level bindings (`let`/`var`/`for`/`match`). Internal
+    /// lowering temporaries stay false so DWARF only lists user variables
+    /// (v0.5 M22V).
+    pub debug: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

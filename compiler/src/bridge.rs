@@ -940,6 +940,7 @@ impl Builder {
             slot,
             ty,
             name: name.to_string(),
+            debug: false,
         });
         slot
     }
