@@ -1,0 +1,135 @@
+/// Tess x86-64 target/ABI/layout tables (v0.5 M23B first slice).
+///
+/// The bootstrap mirror of the target-dependent parts of
+/// `compiler/src/backend/x86_64.rs`. Only the Linux x86-64 System V ABI is
+/// implemented in this slice; Windows targets fail closed with `E4020` until
+/// a later M23B slice mirrors the Win64 rules.
+
+/// Immortal reference-count tag used by the runtime string layout.
+pub const IMMORTAL_STR_RC: String = "0x7fffffffffffffff";
+
+/// Cross-module constants are not first-class MIR values yet, so the
+/// assembly emitter reads the tag through a function.
+pub fn immortal_str_rc() -> String {
+    return "0x7fffffffffffffff";
+}
+
+/// Calling conventions understood by the bootstrap emitter.
+pub enum TargetAbi {
+    AbiSysV,
+}
+
+/// Pick the ABI for a target triple. The bootstrap emitter only mirrors the
+/// System V convention; Windows targets are rejected by `validate_target`.
+pub fn abi_for_target(target: String) -> TargetAbi? {
+    if (!target.contains("x86_64")) {
+        return none;
+    }
+    if (target.contains("windows")) {
+        return none;
+    }
+    return some(TargetAbi::AbiSysV);
+}
+
+/// Validate a MIR target triple. An empty string means the target is
+/// supported; otherwise the returned text is an `E4020` diagnostic.
+pub fn validate_target(target: String) -> String {
+    if (!target.contains("x86_64")) {
+        return "E4020: unsupported target `" + target
+            + "`; the MIR backend currently supports x86-64 only";
+    }
+    if (target.contains("windows")) {
+        return "E4020: the bootstrap assembly emitter does not support Windows targets yet";
+    }
+    return "";
+}
+
+/// General-purpose argument register for the System V convention.
+pub fn sysv_gp_reg(index: Int) -> String {
+    if (index == 0) { return "%rdi"; }
+    if (index == 1) { return "%rsi"; }
+    if (index == 2) { return "%rdx"; }
+    if (index == 3) { return "%rcx"; }
+    if (index == 4) { return "%r8"; }
+    if (index == 5) { return "%r9"; }
+    return "";
+}
+
+/// 32-bit view of a System V general-purpose argument register.
+pub fn sysv_gp_reg32(index: Int) -> String {
+    if (index == 0) { return "%edi"; }
+    if (index == 1) { return "%esi"; }
+    if (index == 2) { return "%edx"; }
+    if (index == 3) { return "%ecx"; }
+    if (index == 4) { return "%r8d"; }
+    if (index == 5) { return "%r9d"; }
+    return "";
+}
+
+/// Floating-point argument register for the System V convention.
+pub fn sysv_fp_reg(index: Int) -> String {
+    if (index == 0) { return "%xmm0"; }
+    if (index == 1) { return "%xmm1"; }
+    if (index == 2) { return "%xmm2"; }
+    if (index == 3) { return "%xmm3"; }
+    if (index == 4) { return "%xmm4"; }
+    if (index == 5) { return "%xmm5"; }
+    if (index == 6) { return "%xmm6"; }
+    if (index == 7) { return "%xmm7"; }
+    return "";
+}
+
+pub fn gp_reg_count(abi: TargetAbi) -> Int {
+    match (abi) {
+        case AbiSysV => { return 6; }
+    }
+}
+
+pub fn fp_reg_count(abi: TargetAbi) -> Int {
+    match (abi) {
+        case AbiSysV => { return 8; }
+    }
+}
+
+pub fn gp_reg(abi: TargetAbi, index: Int) -> String {
+    match (abi) {
+        case AbiSysV => { return sysv_gp_reg(index); }
+    }
+}
+
+pub fn gp_reg32(abi: TargetAbi, index: Int) -> String {
+    match (abi) {
+        case AbiSysV => { return sysv_gp_reg32(index); }
+    }
+}
+
+pub fn fp_reg(abi: TargetAbi, index: Int) -> String {
+    match (abi) {
+        case AbiSysV => { return sysv_fp_reg(index); }
+    }
+}
+
+/// Win64 reserves 32 bytes of shadow space around every call; SysV does not.
+pub fn shadow_bytes(abi: TargetAbi) -> Int {
+    match (abi) {
+        case AbiSysV => { return 0; }
+    }
+}
+
+/// Offset of the first stack argument above the frame pointer.
+pub fn stack_arg_offset(abi: TargetAbi) -> Int {
+    match (abi) {
+        case AbiSysV => { return 16; }
+    }
+}
+
+/// Win64 treats `rdi`/`rsi` as nonvolatile; SysV does not.
+pub fn saves_nonvolatile(abi: TargetAbi) -> Bool {
+    match (abi) {
+        case AbiSysV => { return false; }
+    }
+}
+
+pub fn align16(value: Int) -> Int {
+    return (value + 15) - ((value + 15) % 16);
+}

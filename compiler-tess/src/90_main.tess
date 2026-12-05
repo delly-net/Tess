@@ -18,6 +18,8 @@ import "87_abi.tess" as abi;
 import "87_plugin.tess" as plug;
 import "100_mir.tess" as mir;
 import "110_lower.tess" as lower;
+import "120_target.tess" as target;
+import "130_asm.tess" as asm;
 import std::cli;
 import std::dynlib;
 import std::fs;
@@ -416,6 +418,106 @@ pub fn analyze_mir_root(
     }
 }
 
+/// M23B: `<output-stem>.s`, matching the reference compiler's
+/// `with_extension("s")` (the `.exe` suffix is stripped first).
+pub fn asm_output_path(target: String) -> String {
+    let chars = target.chars();
+    var last_sep = -1;
+    var last_dot = -1;
+    var i = 0;
+    while (i < chars.len()) {
+        let ch = chars[i];
+        if (ch == "/" || ch == "\\") {
+            last_sep = i;
+            last_dot = -1;
+        } else if (ch == ".") {
+            last_dot = i;
+        }
+        i = i + 1;
+    }
+    var limit = chars.len();
+    if (last_dot > last_sep) {
+        limit = last_dot;
+    }
+    var out = "";
+    i = 0;
+    while (i < limit) {
+        out = out + chars[i];
+        i = i + 1;
+    }
+    return out + ".s";
+}
+
+/// M23B: lower the checked root module to MIR and write `<stem>.s`.
+///
+/// Fails closed on unsupported constructs (E4008), Windows targets and
+/// `--debug` (E4020); no partial assembly is written.
+pub fn analyze_asm_root(
+    path: String,
+    asm_path: String,
+    roots: mods::ModStdRoots,
+    json: Bool,
+    digest: Bool,
+    options: cg::CgOptions,
+    setup: &var PluginHostSetup,
+) -> Bool {
+    var loaded = mods::mod_load_graph(path, roots);
+    if (setup.defs.len() > 0) {
+        loaded = mods::mod_load_graph_with_plugins(path, roots, setup.defs);
+    }
+    if (loaded.root_error != "") {
+        eprintln("tess: " + loaded.root_error);
+        return false;
+    }
+    var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
+    if (entries.len() > 0) {
+        print_entries(loaded.graph, sort_entries(entries), json, digest);
+        return false;
+    }
+    plugin_finalize(setup, loaded);
+    let checked = sema::check_program_semantics_typed_with(
+        loaded.graph.lowered,
+        plugin_extern_names(setup.externs),
+    );
+    if (checked.diagnostics.len() > 0) {
+        print_entries(
+            loaded.graph,
+            sort_entries(entries_from_raw(loaded.graph, checked.diagnostics)),
+            json,
+            digest,
+        );
+        return false;
+    }
+    let lowered = lower::lower_program(loaded.graph.lowered, host_target_triple());
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("tess: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return false;
+    }
+    let emitted = asm::emit_program(lowered.program, options.debug, options.json_errors);
+    if (emitted.errors.len() > 0) {
+        var i = 0;
+        while (i < emitted.errors.len()) {
+            eprintln("tess: " + emitted.errors[i]);
+            i = i + 1;
+        }
+        return false;
+    }
+    match (fs::write_text(asm_path, emitted.text)) {
+        case ok(_) => {
+            print("emitted " + asm_path + "\n");
+            return true;
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot write {}: {}", asm_path, error.message));
+            return false;
+        }
+    }
+}
+
 pub fn tool_env(name: String) -> String {
     match (cli::env(name)) {
         case some(value) => {
@@ -581,6 +683,7 @@ pub fn build_file(
     emit_llvm: Bool,
     llvm_only: Bool,
     emit_mir: Bool,
+    emit_asm: Bool,
     no_link: Bool,
     json: Bool,
     digest: Bool,
@@ -595,15 +698,26 @@ pub fn build_file(
         target = default_output(path);
     }
     target = with_exe(target);
-    if (emit_mir || no_link) {
+    if (emit_mir) {
         let mir_path = mir_output_path(target);
         let mir_ok = analyze_mir_root(path, mir_path, roots, json, digest, options, setup);
         if (!mir_ok) {
             return false;
         }
-        if (no_link) {
-            return true;
+    }
+    if (emit_asm) {
+        let asm_path = asm_output_path(target);
+        let asm_ok = analyze_asm_root(path, asm_path, roots, json, digest, options, setup);
+        if (!asm_ok) {
+            return false;
         }
+        if (!no_link) {
+            eprintln("tess: E4020: bootstrap --emit-asm currently stops after writing the assembly; run with --no-link (M23C wires the assembler and linker)");
+            return false;
+        }
+    }
+    if (no_link) {
+        return true;
     }
     match (fs::exists(path)) {
         case true => {
@@ -745,7 +859,7 @@ pub fn run_file(
         externs: [],
         bridge: "",
     };
-    if (!build_file(path, target, false, false, false, false, json, digest, false, options, link_args, roots, setup)) {
+    if (!build_file(path, target, false, false, false, false, false, json, digest, false, options, link_args, roots, setup)) {
         if (cleanup) {
             remove_if_exists(target);
             remove_if_exists(ll_output_path(target));
@@ -867,7 +981,7 @@ pub fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int,
         bridge: "",
     };
     var test_setup = plugin_setup_empty();
-    if (!build_file(suite.file, exe, false, false, false, false, json, false, false, options, [], roots, &var test_setup)) {
+    if (!build_file(suite.file, exe, false, false, false, false, false, json, false, false, options, [], roots, &var test_setup)) {
         remove_if_exists(exe);
         remove_if_exists(ll_output_path(exe));
         var x = 0;
@@ -1143,7 +1257,7 @@ pub fn usage() -> Unit {
     print("\n");
     print("Commands:\n");
     print("  check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...\n");
-    print("  build [-o <output>] [--link-arg <arg>]... [--emit-mir] [--no-link] [--emit-llvm] [--llvm-only] [--debug] [--json-errors] <file.tess>\n");
+    print("  build [-o <output>] [--link-arg <arg>]... [--emit-mir] [--emit-asm] [--no-link] [--emit-llvm] [--llvm-only] [--debug] [--json-errors] <file.tess>\n");
     print("  run   [-o <output>] [--link-arg <arg>]... [--debug] [--json-errors] <file.tess> [-- <program args>...]\n");
     print("  test  [--format=tap|json] [--emit-llvm] <file-or-directory>...\n");
     print("  fmt   [--check] <file-or-directory>...\n");
@@ -1161,7 +1275,8 @@ pub fn usage() -> Unit {
     print("  -o, --output <path>     Output path for `build` or output directory for `doc`\n");
     print("  --link-arg <arg>        Extra argument for the `clang` link step (repeatable)\n");
     print("  --emit-mir              Write `<output-stem>.mir` (v0.5 M23A core subset)\n");
-    print("  --no-link               Stop after the requested MIR artifact (requires --emit-mir)\n");
+    print("  --emit-asm              Write `<output-stem>.s` (v0.5 M23B core subset, Linux SysV)\n");
+    print("  --no-link               Stop after the requested MIR/assembly artifact (requires --emit-mir or --emit-asm)\n");
     print("  --emit-llvm             Also write the generated LLVM IR (`.ll`)\n");
     print("  --debug                 Emit DWARF line tables and compile at -O0\n");
     print("  --json-errors           Report runtime panics as JSON Lines (§7.3)\n");
@@ -1259,6 +1374,7 @@ pub fn main() -> Unit {
     var emit_llvm = false;
     var llvm_only = false;
     var emit_mir = false;
+    var emit_asm = false;
     var no_link = false;
     var debug = false;
     var json_errors = false;
@@ -1299,6 +1415,8 @@ pub fn main() -> Unit {
             emit_llvm = true;
         } else if (arg == "--emit-mir") {
             emit_mir = true;
+        } else if (arg == "--emit-asm") {
+            emit_asm = true;
         } else if (arg == "--no-link") {
             no_link = true;
         } else if (arg == "--llvm-only") {
@@ -1472,8 +1590,8 @@ pub fn main() -> Unit {
             cli::exit(2);
             return;
         }
-        if (no_link && !emit_mir) {
-            eprintln("tess: `--no-link` requires `--emit-mir`");
+        if (no_link && !emit_mir && !emit_asm) {
+            eprintln("tess: `--no-link` requires `--emit-mir` or `--emit-asm`");
             cli::exit(2);
             return;
         }
@@ -1491,7 +1609,7 @@ pub fn main() -> Unit {
             externs: [],
             bridge: "",
         };
-        if (!build_file(path, output, emit_llvm, llvm_only, emit_mir, no_link, json, digest, true, options, link_args, roots, &var setup)) {
+        if (!build_file(path, output, emit_llvm, llvm_only, emit_mir, emit_asm, no_link, json, digest, true, options, link_args, roots, &var setup)) {
             cli::exit(1);
             return;
         }
@@ -2967,7 +3085,7 @@ pub fn dap_build_debug(source: String, output: String, roots: mods::ModStdRoots)
         bridge: "",
     };
     var setup = plugin_setup_empty();
-    return build_file(source, output, false, false, false, false, false, false, false, options, [], roots, &var setup);
+    return build_file(source, output, false, false, false, false, false, false, false, false, options, [], roots, &var setup);
 }
 
 pub fn dap_proxy(lldb: String, has_program: Bool, program: String, program_args: [String]) -> Int {

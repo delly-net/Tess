@@ -1,0 +1,96 @@
+/// M23B self-check driver (hand-built `print("Hello, Tess!")`).
+///
+/// Builds the AST by hand, runs the bootstrap MIR lowering and the bootstrap
+/// assembly emitter, then prints the `.s` text. The Rust integration test
+/// compares this output with `tessc build --emit-asm --no-link` for the same
+/// program.
+
+import "../src/15_ast.tess" as ast;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn span_at(line: Int, col: Int) -> ast::Span {
+    return ast::Span {
+        line: line,
+        col: col,
+        end_line: line,
+        end_col: col + 1,
+    };
+}
+
+pub fn ident_at(name: String, span: ast::Span) -> ast::Ident {
+    return ast::Ident { name: name, span: span };
+}
+
+pub fn unit_type(span: ast::Span) -> ast::TypeExpr {
+    return ast::TypeExpr { kind: ast::TypeExprKind::TUnit, span: span };
+}
+
+pub fn expr_at(kind: ast::ExprKind, span: ast::Span) -> ast::Expr {
+    return ast::Expr { kind: kind, span: span };
+}
+
+pub fn stmt_at(kind: ast::StmtKind, span: ast::Span) -> ast::Stmt {
+    return ast::Stmt { kind: kind, span: span };
+}
+
+pub fn main() -> Unit {
+    let span = span_at(1, 1);
+
+    // print("Hello, Tess!");
+    var print_segments: [ast::Ident] = [];
+    print_segments.push(ident_at("print", span));
+    let print_path = ast::Path { segments: print_segments, span: span };
+    let callee = expr_at(ast::ExprKind::EPath(print_path), span);
+    var args: [ast::Expr] = [];
+    args.push(expr_at(ast::ExprKind::EStr("Hello, Tess!"), span));
+    let call = expr_at(ast::ExprKind::ECall(callee, args), span);
+
+    var statements: [ast::Stmt] = [];
+    statements.push(stmt_at(ast::StmtKind::SExpr(call), span));
+    statements.push(stmt_at(ast::StmtKind::SReturn(none), span));
+    let body = ast::Block { stmts: statements, span: span };
+
+    var generics: [ast::GenericParam] = [];
+    var params: [ast::Param] = [];
+    var where_preds: [ast::WherePred] = [];
+    let function = ast::FnDecl {
+        name: ident_at("main", span),
+        is_pub: false,
+        generics: generics,
+        params: params,
+        ret: unit_type(span),
+        where_preds: where_preds,
+        body: body,
+        span: span,
+    };
+    var decls: [ast::Decl] = [];
+    decls.push(ast::Decl {
+        kind: ast::DeclKind::DFn(function),
+        is_pub: false,
+        span: span,
+    });
+    let program = ast::Program { decls: decls };
+
+    let lowered = lower::lower_program(program, "x86_64-unknown-linux-gnu");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program(lowered.program, false, false);
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

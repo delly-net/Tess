@@ -1,0 +1,1290 @@
+/// Tess x86-64 System V assembly emitter (v0.5 M23B first slice).
+///
+/// The bootstrap mirror of `compiler/src/backend/x86_64.rs` for the M23A
+/// lowerable subset. Every virtual register and local slot gets a fixed
+/// 8-byte frame slot; each instruction loads its operands from the frame and
+/// stores its result back. The emitted AT&T text must match the Rust reference
+/// backend byte-for-byte.
+///
+/// Unsupported MIR instructions fail closed with `E4008`; no partial assembly
+/// is returned. Windows targets and `--debug` builds are also rejected until
+/// later M23B slices mirror them.
+
+import "00_prelude.tess" as prelude;
+import "15_ast.tess" as ast;
+import "100_mir.tess" as mir;
+import "120_target.tess" as target;
+
+/// Result text plus an optional `E4008`/`E4020` error.
+pub struct AsmText {
+    pub var text: String,
+    pub var error: String,
+}
+
+/// Final assembly output plus the accumulated errors.
+pub struct AsmOutput {
+    pub var text: String,
+    pub var errors: [String],
+}
+
+pub fn asm_text(text: String) -> AsmText {
+    return AsmText { text: text, error: "" };
+}
+
+pub fn asm_error(message: String) -> AsmText {
+    return AsmText { text: "", error: message };
+}
+
+// ---------------------------------------------------------------------------
+// Small type/constant helpers
+// ---------------------------------------------------------------------------
+
+pub fn mir_ty_is_float(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MF32 => { return true; }
+        case MF64 => { return true; }
+        default => { return false; }
+    }
+}
+
+pub fn mir_ty_is_f32(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MF32 => { return true; }
+        default => { return false; }
+    }
+}
+
+pub fn mir_ty_is_f64(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MF64 => { return true; }
+        default => { return false; }
+    }
+}
+
+pub fn mir_ty_is_64(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MI64 => { return true; }
+        case MU64 => { return true; }
+        default => { return false; }
+    }
+}
+
+pub fn int_width(ty: mir::MirTy) -> Int? {
+    match (ty) {
+        case MI8 => { return some(1); }
+        case MU8 => { return some(1); }
+        case MI16 => { return some(2); }
+        case MU16 => { return some(2); }
+        case MI32 => { return some(4); }
+        case MU32 => { return some(4); }
+        case MChar => { return some(4); }
+        case MI64 => { return some(8); }
+        case MU64 => { return some(8); }
+        default => { return none; }
+    }
+}
+
+/// Map a single decoded char back to its ASCII byte. The M23B slice only
+/// supports printable ASCII plus tab/newline/carriage return; other bytes
+/// fail closed rather than emitting a non-identical `.byte` sequence.
+pub fn ascii_code(ch: String) -> Int {
+    let printable = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    let chars = printable.chars();
+    var i = 0;
+    while (i < chars.len()) {
+        if (chars[i] == ch) {
+            return i + 32;
+        }
+        i = i + 1;
+    }
+    if (ch == "\n") { return 10; }
+    if (ch == "\t") { return 9; }
+    if (ch == "\r") { return 13; }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Symbol handling
+// ---------------------------------------------------------------------------
+
+/// Map a MIR symbol onto a valid assembler identifier. Cross-module lowering
+/// uses `tess_fn_<module>::<name>`, which GNU `as` cannot parse; `::` and any
+/// other punctuation become `_`. Definitions and references use the same
+/// rule, so calls still resolve.
+pub fn sanitize_symbol(symbol: String) -> String? {
+    if (symbol == "") {
+        return none;
+    }
+    var out = "";
+    let chars = symbol.chars();
+    var i = 0;
+    while (i < chars.len()) {
+        let ch = chars[i];
+        if (prelude::is_alnum_char(ch) || ch == "." || ch == "$") {
+            out = out + ch;
+        } else {
+            out = out + "_";
+        }
+        i = i + 1;
+    }
+    return some(out);
+}
+
+pub fn resolve_symbol(symbol: String) -> String? {
+    if (symbol == "print") { return some("tess_print"); }
+    if (symbol == "eprint") { return some("tess_eprint"); }
+    if (symbol == "eprintln") { return some("tess_eprintln"); }
+    if (symbol == "panic") { return some("tess_panic"); }
+    if (symbol == "format" || symbol == "assert" || symbol == "some"
+        || symbol == "ok" || symbol == "err") {
+        return none;
+    }
+    return some(symbol);
+}
+
+// ---------------------------------------------------------------------------
+// Program entry
+// ---------------------------------------------------------------------------
+
+pub fn emit_program(program: mir::MirProgram, debug: Bool, json_errors: Bool) -> AsmOutput {
+    var errors: [String] = [];
+    if (debug) {
+        errors.push("E4020: bootstrap --emit-asm does not support --debug yet");
+        return AsmOutput { text: "", errors: errors };
+    }
+    let target_error = target::validate_target(program.target);
+    if (target_error != "") {
+        errors.push(target_error);
+        return AsmOutput { text: "", errors: errors };
+    }
+    var abi = target::TargetAbi::AbiSysV;
+    match (target::abi_for_target(program.target)) {
+        case some(value) => { abi = value; }
+        case none => {
+            errors.push("E4020: unsupported target `" + program.target + "`");
+            return AsmOutput { text: "", errors: errors };
+        }
+    }
+
+    var main_index = -1;
+    var f = 0;
+    while (f < program.functions.len()) {
+        if (program.functions[f].symbol == "tess_fn_main") {
+            main_index = f;
+        }
+        f = f + 1;
+    }
+    if (main_index < 0) {
+        errors.push("E3001: missing `main` function");
+        return AsmOutput { text: "", errors: errors };
+    }
+    let main_fn = program.functions[main_index];
+    if (main_fn.params.len() != 0) {
+        errors.push("E4008: `main` signatures with parameters are not supported by the MIR backend");
+        return AsmOutput { text: "", errors: errors };
+    }
+    var result_main = false;
+    let ret_text = mir::mir_ty_text(main_fn.ret);
+    match (main_fn.ret) {
+        case MUnit => {}
+        case MPtr(inner) => {
+            match (inner) {
+                case MEnum(name) => {
+                    if (name.starts_with("Result<")) {
+                        result_main = true;
+                    } else {
+                        errors.push("E4008: the MIR backend supports `main` returning `Unit` or `Result<Unit, Error>`, found `"
+                            + ret_text + "`");
+                        return AsmOutput { text: "", errors: errors };
+                    }
+                }
+                default => {
+                    errors.push("E4008: the MIR backend supports `main` returning `Unit` or `Result<Unit, Error>`, found `"
+                        + ret_text + "`");
+                    return AsmOutput { text: "", errors: errors };
+                }
+            }
+        }
+        default => {
+            errors.push("E4008: the MIR backend supports `main` returning `Unit` or `Result<Unit, Error>`, found `"
+                + ret_text + "`");
+            return AsmOutput { text: "", errors: errors };
+        }
+    }
+
+    let strings = collect_asm_strings(program);
+    var text = "\t.text\n";
+    let string_output = emit_strings(text, strings);
+    if (string_output.error != "") {
+        errors.push(string_output.error);
+        return AsmOutput { text: "", errors: errors };
+    }
+    text = string_output.text;
+    let global_output = emit_globals(text, program.globals, strings);
+    if (global_output.error != "") {
+        errors.push(global_output.error);
+        return AsmOutput { text: "", errors: errors };
+    }
+    text = global_output.text;
+    text = text + "\t.text\n";
+
+    let functions = mir::sorted_functions(program.functions);
+    f = 0;
+    while (f < functions.len()) {
+        let emitted = emit_function(functions[f], strings, abi);
+        if (emitted.error != "") {
+            errors.push(emitted.error);
+            return AsmOutput { text: "", errors: errors };
+        }
+        text = text + emitted.text;
+        f = f + 1;
+    }
+
+    text = text + emit_main_wrapper(json_errors, result_main, abi);
+    text = text + "\t.section .note.GNU-stack,\"\",@progbits\n";
+    return AsmOutput { text: text, errors: errors };
+}
+
+// ---------------------------------------------------------------------------
+// String pool and globals
+// ---------------------------------------------------------------------------
+
+pub fn collect_asm_strings(program: mir::MirProgram) -> [String] {
+    var out: [String] = [];
+    var f = 0;
+    while (f < program.functions.len()) {
+        var b = 0;
+        while (b < program.functions[f].blocks.len()) {
+            var i = 0;
+            while (i < program.functions[f].blocks[b].instrs.len()) {
+                match (program.functions[f].blocks[b].instrs[i]) {
+                    case IConst(_, _, value) => {
+                        match (value) {
+                            case CStr(text) => {
+                                if (!out.contains(text)) {
+                                    out.push(text);
+                                }
+                            }
+                            default => {}
+                        }
+                    }
+                    default => {}
+                }
+                i = i + 1;
+            }
+            b = b + 1;
+        }
+        f = f + 1;
+    }
+    var g = 0;
+    while (g < program.globals.len()) {
+        match (program.globals[g].init) {
+            case CStr(text) => {
+                if (!out.contains(text)) {
+                    out.push(text);
+                }
+            }
+            default => {}
+        }
+        g = g + 1;
+    }
+    out.sort();
+    return out;
+}
+
+pub fn emit_strings(out: String, strings: [String]) -> AsmText {
+    if (strings.len() == 0) {
+        return asm_text(out);
+    }
+    var text = out + "\t.section .rodata\n";
+    var i = 0;
+    while (i < strings.len()) {
+        let item = strings[i];
+        text = text + ".Ltess_strdata" + i.to_string() + ":\n";
+        let chars = item.chars();
+        if (chars.len() == 0) {
+            text = text + "\t.byte 0\n";
+        } else {
+            text = text + "\t.byte ";
+            var c = 0;
+            while (c < chars.len()) {
+                let code: Int = ascii_code(chars[c]);
+                if (code < 0) {
+                    return asm_error("E4008: non-ASCII string bytes are not supported by the bootstrap M23B assembly slice");
+                }
+                if (c > 0) {
+                    text = text + ", ";
+                }
+                text = text + code.to_string();
+                c = c + 1;
+            }
+            text = text + "\n";
+        }
+        i = i + 1;
+    }
+    text = text + "\t.data\n";
+    i = 0;
+    while (i < strings.len()) {
+        let item = strings[i];
+        text = text + "\t.p2align 3\n.Ltess_str" + i.to_string() + ":\n";
+        text = text + "\t.quad " + target::immortal_str_rc() + "\n";
+        text = text + "\t.quad " + item.len().to_string() + "\n";
+        text = text + "\t.quad .Ltess_strdata" + i.to_string() + "\n";
+        i = i + 1;
+    }
+    return asm_text(text);
+}
+
+pub fn sorted_globals(items: [mir::MirGlobal]) -> [mir::MirGlobal] {
+    var out = items;
+    var i = 1;
+    while (i < out.len()) {
+        let current = out[i];
+        var j = i;
+        while (j > 0 && out[j - 1].symbol > current.symbol) {
+            out.set(j, out[j - 1]);
+            j = j - 1;
+        }
+        out.set(j, current);
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn global_quad(value: mir::Const, strings: [String]) -> String? {
+    match (value) {
+        case CInt(item) => { return some("\t.quad " + item.to_string()); }
+        case CUInt(item) => { return some("\t.quad 0x" + mir::hex64(item)); }
+        case CF32(bits) => { return some("\t.quad " + bits.to_string()); }
+        case CF64(bits) => { return some("\t.quad 0x" + mir::hex64(bits)); }
+        case CBool(flag) => {
+            if (flag) {
+                return some("\t.quad 1");
+            }
+            return some("\t.quad 0");
+        }
+        case CChar(ch) => {
+            let code: Int = ascii_code(ch);
+            if (code < 0) {
+                return none;
+            }
+            return some("\t.quad " + code.to_string());
+        }
+        case CStr(text) => {
+            let index: Int = mir::index_of_string(strings, text);
+            return some("\t.quad .Ltess_str" + index.to_string());
+        }
+        case CUnit => { return some("\t.quad 0"); }
+    }
+}
+
+pub fn emit_globals(out: String, globals: [mir::MirGlobal], strings: [String]) -> AsmText {
+    if (globals.len() == 0) {
+        return asm_text(out);
+    }
+    let sorted = sorted_globals(globals);
+    var text = out + "\t.data\n";
+    var i = 0;
+    while (i < sorted.len()) {
+        match (sanitize_symbol(sorted[i].symbol)) {
+            case none => { return asm_error("E4008: empty symbol in MIR"); }
+            case some(clean) => {
+                text = text + "\t.p2align 3\n";
+                if (sorted[i].export) {
+                    text = text + "\t.globl " + clean + "\n";
+                }
+                text = text + clean + ":\n";
+                match (global_quad(sorted[i].init, strings)) {
+                    case some(quad) => { text = text + quad + "\n"; }
+                    case none => {
+                        return asm_error("E4008: unsupported constant in global `" + clean + "`");
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return asm_text(text);
+}
+
+// ---------------------------------------------------------------------------
+// main wrapper
+// ---------------------------------------------------------------------------
+
+pub fn emit_main_wrapper(json_errors: Bool, result_main: Bool, abi: target::TargetAbi) -> String {
+    let gp = target::gp_reg(abi, 0);
+    let gp32 = target::gp_reg32(abi, 0);
+    let frame: Int = 16;
+    var out = "\t.text\n";
+    out = out + "\t.globl main\n\t.type main, @function\nmain:\n";
+    out = out + "\tpushq %rbp\n\tmovq %rsp, %rbp\n";
+    out = out + "\tsubq $" + frame.to_string() + ", %rsp\n";
+    out = out + "\tcall tess_set_args\n";
+    if (json_errors) {
+        out = out + "\tmovl $1, " + gp32 + "\n\tcall tess_set_json_errors\n";
+    }
+    out = out + "\tcall tess_fn_main\n";
+    if (result_main) {
+        out = out + "\tmovq %rax, -8(%rbp)\n";
+        out = out + "\ttestq %rax, %rax\n\tje .Ltess_main_error\n";
+        out = out + "\tmovq (%rax), %rcx\n\ttestq %rcx, %rcx\n\tjne .Ltess_main_error\n";
+        out = out + "\txorl " + gp32 + ", " + gp32 + "\n\tcall tess_exit\n";
+        out = out + ".Ltess_main_error:\n";
+        out = out + "\tmovq -8(%rbp), %rax\n\ttestq %rax, %rax\n\tje .Ltess_main_exit1\n";
+        out = out + "\tmovq 8(%rax), %rax\n\ttestq %rax, %rax\n\tje .Ltess_main_exit1\n";
+        out = out + "\tmovq 8(%rax), " + gp + "\n\tcall tess_report_error\n";
+        out = out + ".Ltess_main_exit1:\n";
+        out = out + "\tmovl $1, " + gp32 + "\n\tcall tess_exit\n";
+    } else {
+        out = out + "\txorl " + gp32 + ", " + gp32 + "\n\tcall tess_exit\n";
+    }
+    out = out + "\tleave\n\tret\n";
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// MIR helpers used while sizing frames
+// ---------------------------------------------------------------------------
+
+pub fn mir_term_uses(term: mir::MirTerm) -> [Int] {
+    var out: [Int] = [];
+    match (term) {
+        case TCondBr(cond, _, _) => { out.push(cond); }
+        case TSwitch(value, _, _) => { out.push(value); }
+        case TReturn(value) => {
+            match (value) {
+                case some(reg) => { out.push(reg); }
+                case none => {}
+            }
+        }
+        default => {}
+    }
+    return out;
+}
+
+pub fn instr_dst_ty(instr: mir::MirInstr) -> mir::MirTy? {
+    match (instr) {
+        case IConst(_, ty, _) => { return some(ty); }
+        case ICopy(_, ty, _) => { return some(ty); }
+        case IStackAddr(_, ty, _) => { return some(ty); }
+        case ILoad(_, ty, _) => { return some(ty); }
+        case IBinary(_, ty, _, _, _, _) => { return some(ty); }
+        case IUnary(_, ty, _, _) => { return some(ty); }
+        case ICompare(_, ty, _, _, _) => { return some(ty); }
+        case ICast(_, _, to, _, _) => { return some(to); }
+        case ICall(dst, _, _, ret) => {
+            match (dst) {
+                case some(reg) => { return some(ret); }
+                case none => { return none; }
+            }
+        }
+        case IRuntimeCall(dst, _, _, ret) => {
+            match (dst) {
+                case some(reg) => { return some(ret); }
+                case none => { return none; }
+            }
+        }
+        default => { return none; }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Function emitter
+// ---------------------------------------------------------------------------
+
+pub struct FnEmitter {
+    pub var function: mir::MirFunction,
+    pub var symbol: String,
+    pub var strings: [String],
+    pub var reg_types: [mir::MirTy],
+    pub var reg_known: [Bool],
+    pub var reg_count: Int,
+    pub var local_count: Int,
+    pub var unique: Int,
+    pub var epilogue: String,
+    pub var abi: target::TargetAbi,
+}
+
+pub fn fn_emitter_new(
+    function: mir::MirFunction,
+    strings: [String],
+    abi: target::TargetAbi,
+    symbol: String,
+) -> FnEmitter {
+    var emitter = FnEmitter {
+        function: function,
+        symbol: symbol,
+        strings: strings,
+        reg_types: [],
+        reg_known: [],
+        reg_count: 0,
+        local_count: function.locals.len(),
+        unique: 0,
+        epilogue: "",
+        abi: abi,
+    };
+    var p = 0;
+    while (p < function.params.len()) {
+        emitter.record_reg(function.params[p].reg, some(function.params[p].ty));
+        p = p + 1;
+    }
+    var b = 0;
+    while (b < function.blocks.len()) {
+        let block = function.blocks[b];
+        var i = 0;
+        while (i < block.instrs.len()) {
+            let instr = block.instrs[i];
+            match (mir::mir_instr_dst(instr)) {
+                case some(reg) => { emitter.record_reg(reg, instr_dst_ty(instr)); }
+                case none => {}
+            }
+            let uses = mir::mir_instr_uses(instr);
+            var u = 0;
+            while (u < uses.len()) {
+                emitter.record_reg(uses[u], none);
+                u = u + 1;
+            }
+            i = i + 1;
+        }
+        let term_uses = mir_term_uses(block.term);
+        var t = 0;
+        while (t < term_uses.len()) {
+            emitter.record_reg(term_uses[t], none);
+            t = t + 1;
+        }
+        b = b + 1;
+    }
+    return emitter;
+}
+
+impl FnEmitter {
+
+pub fn record_reg(self: &var Self, reg: Int, ty: mir::MirTy?) -> Unit {
+    while (self.reg_types.len() <= reg) {
+        self.reg_types.push(mir::MirTy::MUnit);
+        self.reg_known.push(false);
+    }
+    match (ty) {
+        case some(value) => {
+            self.reg_types.set(reg, value);
+            self.reg_known.set(reg, true);
+        }
+        case none => {}
+    }
+    if (reg >= self.reg_count) {
+        self.reg_count = reg + 1;
+    }
+    return;
+}
+
+pub fn slot(self: &Self, reg: Int) -> String {
+    return "-" + (8 * (reg + 1)).to_string() + "(%rbp)";
+}
+
+pub fn local_slot(self: &Self, slot: Int) -> String {
+    return "-" + (8 * (self.reg_count + slot + 1)).to_string() + "(%rbp)";
+}
+
+pub fn fresh(self: &var Self, label: String) -> String {
+    self.unique = self.unique + 1;
+    return ".L" + self.symbol + "_" + label + "_" + self.unique.to_string();
+}
+
+pub fn load(self: &Self, reg: Int, into: String) -> String {
+    return "\tmovq " + self.slot(reg) + ", " + into + "\n";
+}
+
+pub fn store(self: &Self, reg: Int, from: String) -> String {
+    return "\tmovq " + from + ", " + self.slot(reg) + "\n";
+}
+
+pub fn ty_of(self: &Self, reg: Int) -> mir::MirTy? {
+    if (reg >= 0 && reg < self.reg_known.len() && self.reg_known[reg]) {
+        return some(self.reg_types[reg]);
+    }
+    return none;
+}
+
+pub fn normalize(self: &Self, ty: mir::MirTy) -> String {
+    match (ty) {
+        case MI8 => { return "\tmovsbq %al, %rax\n"; }
+        case MI16 => { return "\tmovswq %ax, %rax\n"; }
+        case MI32 => { return "\tmovslq %eax, %rax\n"; }
+        case MU8 => { return "\tmovzbq %al, %rax\n"; }
+        case MU16 => { return "\tmovzwq %ax, %rax\n"; }
+        case MU32 => { return "\tmovl %eax, %eax\n"; }
+        case MChar => { return "\tmovl %eax, %eax\n"; }
+        case MBool => { return "\tandl $1, %eax\n"; }
+        default => { return ""; }
+    }
+}
+
+pub fn emit(self: &var Self) -> AsmText {
+    let frame: Int = target::align16(8 * (self.reg_count + self.local_count));
+    self.epilogue = ".L" + self.symbol + "_ret";
+    var out = "\t.type " + self.symbol + ", @function\n";
+    if (self.function.export) {
+        out = out + "\t.globl " + self.symbol + "\n";
+    }
+    out = out + self.symbol + ":\n";
+    out = out + "\tpushq %rbp\n\tmovq %rsp, %rbp\n";
+    if (frame > 0) {
+        out = out + "\tsubq $" + frame.to_string() + ", %rsp\n";
+    }
+    let params = self.emit_param_stores();
+    if (params.error != "") {
+        return params;
+    }
+    out = out + params.text;
+
+    var b = 0;
+    while (b < self.function.blocks.len()) {
+        let block = self.function.blocks[b];
+        out = out + ".L" + self.symbol + "_bb" + block.label.to_string() + ":\n";
+        var i = 0;
+        while (i < block.instrs.len()) {
+            let emitted = self.emit_instr(block.instrs[i]);
+            if (emitted.error != "") {
+                return emitted;
+            }
+            out = out + emitted.text;
+            i = i + 1;
+        }
+        let term = self.emit_terminator(block.term);
+        if (term.error != "") {
+            return term;
+        }
+        out = out + term.text;
+        b = b + 1;
+    }
+
+    out = out + self.epilogue + ":\n\tleave\n\tret\n";
+    return asm_text(out);
+}
+
+pub fn emit_param_stores(self: &var Self) -> AsmText {
+    var out = "";
+    var gp_used = 0;
+    var fp_used = 0;
+    var stack_index = 0;
+    let gp_len = target::gp_reg_count(self.abi);
+    let fp_len = target::fp_reg_count(self.abi);
+    let stack_offset = target::stack_arg_offset(self.abi);
+    var i = 0;
+    while (i < self.function.params.len()) {
+        let param = self.function.params[i];
+        let slot = self.slot(param.reg);
+        if (mir_ty_is_float(param.ty)) {
+            if (fp_used < fp_len) {
+                out = out + "\tmovq " + target::fp_reg(self.abi, fp_used) + ", %rax\n";
+                fp_used = fp_used + 1;
+            } else {
+                out = out + "\tmovq "
+                    + (stack_offset + 8 * stack_index).to_string() + "(%rbp), %rax\n";
+                stack_index = stack_index + 1;
+            }
+        } else if (gp_used < gp_len) {
+            out = out + "\tmovq " + target::gp_reg(self.abi, gp_used) + ", %rax\n";
+            gp_used = gp_used + 1;
+        } else {
+            out = out + "\tmovq "
+                + (stack_offset + 8 * stack_index).to_string() + "(%rbp), %rax\n";
+            stack_index = stack_index + 1;
+        }
+        out = out + self.normalize(param.ty);
+        out = out + "\tmovq %rax, " + slot + "\n";
+        i = i + 1;
+    }
+    return asm_text(out);
+}
+
+pub fn emit_instr(self: &var Self, instr: mir::MirInstr) -> AsmText {
+    let instr_label = mir::mir_instr_text(instr, self.strings);
+    match (instr) {
+        case IConst(dst, ty, value) => { return self.emit_const(dst, ty, value); }
+        case ICopy(dst, _, src) => {
+            var out = self.load(src, "%rax");
+            out = out + self.store(dst, "%rax");
+            return asm_text(out);
+        }
+        case IStackAddr(dst, _, slot) => {
+            var out = "\tleaq " + self.local_slot(slot) + ", %rax\n";
+            out = out + self.store(dst, "%rax");
+            return asm_text(out);
+        }
+        case ILoad(dst, ty, ptr) => {
+            var out = self.load(ptr, "%rax");
+            match (ty) {
+                case MI8 => { out = out + "\tmovsbq (%rax), %rax\n"; }
+                case MU8 => { out = out + "\tmovzbq (%rax), %rax\n"; }
+                case MBool => { out = out + "\tmovzbq (%rax), %rax\n"; }
+                case MI16 => { out = out + "\tmovswq (%rax), %rax\n"; }
+                case MU16 => { out = out + "\tmovzwq (%rax), %rax\n"; }
+                case MI32 => { out = out + "\tmovslq (%rax), %rax\n"; }
+                case MU32 => { out = out + "\tmovl (%rax), %eax\n"; }
+                case MChar => { out = out + "\tmovl (%rax), %eax\n"; }
+                default => { out = out + "\tmovq (%rax), %rax\n"; }
+            }
+            out = out + self.store(dst, "%rax");
+            return asm_text(out);
+        }
+        case IStore(ty, ptr, value) => {
+            var out = self.load(value, "%rax");
+            out = out + self.load(ptr, "%rcx");
+            match (ty) {
+                case MI8 => { out = out + "\tmovb %al, (%rcx)\n"; }
+                case MU8 => { out = out + "\tmovb %al, (%rcx)\n"; }
+                case MBool => { out = out + "\tmovb %al, (%rcx)\n"; }
+                case MI16 => { out = out + "\tmovw %ax, (%rcx)\n"; }
+                case MU16 => { out = out + "\tmovw %ax, (%rcx)\n"; }
+                case MI32 => { out = out + "\tmovl %eax, (%rcx)\n"; }
+                case MU32 => { out = out + "\tmovl %eax, (%rcx)\n"; }
+                case MChar => { out = out + "\tmovl %eax, (%rcx)\n"; }
+                default => { out = out + "\tmovq %rax, (%rcx)\n"; }
+            }
+            return asm_text(out);
+        }
+        case IBinary(dst, ty, op, lhs, rhs, checked) => {
+            return self.emit_binary(dst, ty, op, lhs, rhs, checked);
+        }
+        case IUnary(dst, ty, op, value) => {
+            return self.emit_unary(dst, ty, op, value);
+        }
+        case ICompare(dst, ty, pred, lhs, rhs) => {
+            return self.emit_compare(dst, ty, pred, lhs, rhs);
+        }
+        case ICast(dst, from, to, kind, value) => {
+            return self.emit_cast(dst, from, to, kind, value);
+        }
+        case ICall(dst, symbol, args, ret) => {
+            return self.emit_call(symbol, args, dst, ret);
+        }
+        case IRuntimeCall(dst, symbol, args, ret) => {
+            return self.emit_call(symbol, args, dst, ret);
+        }
+        case ISourceLoc(_) => {
+            return asm_text("");
+        }
+        default => {
+            return asm_error("E4008: instruction `" + instr_label
+                + "` is not supported by the bootstrap M23B assembly slice");
+        }
+    }
+}
+
+pub fn emit_const(
+    self: &var Self,
+    dst: Int,
+    ty: mir::MirTy,
+    value: mir::Const,
+) -> AsmText {
+    var out = "";
+    match (value) {
+        case CInt(item) => {
+            if (item == 0) {
+                out = out + "\txorl %eax, %eax\n";
+            } else if (item >= -2147483648 && item <= 2147483647) {
+                out = out + "\tmovq $" + item.to_string() + ", %rax\n";
+            } else {
+                out = out + "\tmovabsq $" + item.to_string() + ", %rax\n";
+            }
+        }
+        case CUInt(item) => {
+            if (item == 0) {
+                out = out + "\txorl %eax, %eax\n";
+            } else if (item <= 2147483647) {
+                out = out + "\tmovq $" + item.to_string() + ", %rax\n";
+            } else {
+                out = out + "\tmovabsq $0x" + mir::hex64(item) + ", %rax\n";
+            }
+        }
+        case CF32(bits) => {
+            out = out + "\tmovl $0x" + mir::hex32(bits) + ", %eax\n";
+        }
+        case CF64(bits) => {
+            out = out + "\tmovabsq $0x" + mir::hex64(bits) + ", %rax\n";
+        }
+        case CBool(flag) => {
+            if (flag) {
+                out = out + "\tmovl $1, %eax\n";
+            } else {
+                out = out + "\tmovl $0, %eax\n";
+            }
+        }
+        case CChar(ch) => {
+            let code: Int = ascii_code(ch);
+            if (code < 0) {
+                return asm_error("E4008: non-ASCII character literal is not supported by the bootstrap M23B assembly slice");
+            }
+            out = out + "\tmovl $0x" + mir::hex32(code) + ", %eax\n";
+        }
+        case CStr(text) => {
+            let index: Int = mir::index_of_string(self.strings, text);
+            out = out + "\tleaq .Ltess_str" + index.to_string() + "(%rip), %rax\n";
+        }
+        case CUnit => {
+            out = out + "\txorl %eax, %eax\n";
+        }
+    }
+    out = out + self.store(dst, "%rax");
+    return asm_text(out);
+}
+
+pub fn emit_overflow_check(self: &var Self, signed: Bool, multiply: Bool) -> String {
+    let ok_label = self.fresh("no_overflow");
+    var out = "";
+    if (signed || multiply) {
+        out = out + "\tjno " + ok_label + "\n";
+    } else {
+        out = out + "\tjnc " + ok_label + "\n";
+    }
+    out = out + "\tcall tess_panic_overflow\n";
+    out = out + ok_label + ":\n";
+    return out;
+}
+
+pub fn emit_binary(
+    self: &var Self,
+    dst: Int,
+    ty: mir::MirTy,
+    op: mir::BinOp,
+    lhs: Int,
+    rhs: Int,
+    checked: Bool,
+) -> AsmText {
+    if (mir_ty_is_float(ty)) {
+        var suffix = "sd";
+        match (ty) {
+            case MF32 => { suffix = "ss"; }
+            default => {}
+        }
+        var out = self.load(lhs, "%rax");
+        out = out + "\tmovq %rax, %xmm0\n";
+        out = out + self.load(rhs, "%rax");
+        out = out + "\tmovq %rax, %xmm1\n";
+        match (op) {
+            case BAdd => { out = out + "\tadd" + suffix + " %xmm1, %xmm0\n"; }
+            case BSub => { out = out + "\tsub" + suffix + " %xmm1, %xmm0\n"; }
+            case BMul => { out = out + "\tmul" + suffix + " %xmm1, %xmm0\n"; }
+            case BDiv => { out = out + "\tdiv" + suffix + " %xmm1, %xmm0\n"; }
+            default => {
+                return asm_error("E4008: floating-point operator `" + mir::bin_op_name(op)
+                    + "` is not supported by the MIR backend");
+            }
+        }
+        out = out + "\tmovq %xmm0, %rax\n";
+        out = out + self.store(dst, "%rax");
+        return asm_text(out);
+    }
+
+    var out = self.load(lhs, "%rax");
+    out = out + self.load(rhs, "%rcx");
+    let signed = mir::mir_ty_is_signed(ty);
+    let narrow = mir::mir_ty_is_integer(ty) && !mir_ty_is_64(ty);
+    match (op) {
+        case BAdd => {
+            out = out + "\taddq %rcx, %rax\n";
+            if (checked) {
+                out = out + self.emit_overflow_check(signed, false);
+            }
+        }
+        case BSub => {
+            out = out + "\tsubq %rcx, %rax\n";
+            if (checked) {
+                out = out + self.emit_overflow_check(signed, false);
+            }
+        }
+        case BMul => {
+            if (signed) {
+                out = out + "\timulq %rcx, %rax\n";
+                if (checked) {
+                    out = out + self.emit_overflow_check(true, true);
+                }
+            } else {
+                out = out + "\tmulq %rcx\n";
+                if (checked) {
+                    let ok_label = self.fresh("mul_ok");
+                    out = out + "\ttestq %rdx, %rdx\n";
+                    out = out + "\tje " + ok_label + "\n";
+                    out = out + "\tcall tess_panic_overflow\n";
+                    out = out + ok_label + ":\n";
+                }
+            }
+        }
+        case BDiv => {
+            out = out + self.emit_div_check(signed);
+            if (signed) {
+                out = out + "\tcqto\n\tidivq %rcx\n";
+            } else {
+                out = out + "\txorl %edx, %edx\n\tdivq %rcx\n";
+            }
+        }
+        case BRem => {
+            out = out + self.emit_div_check(signed);
+            if (signed) {
+                out = out + "\tcqto\n\tidivq %rcx\n";
+            } else {
+                out = out + "\txorl %edx, %edx\n\tdivq %rcx\n";
+            }
+            out = out + "\tmovq %rdx, %rax\n";
+        }
+        case BAnd => { out = out + "\tandq %rcx, %rax\n"; }
+        case BOr => { out = out + "\torq %rcx, %rax\n"; }
+        case BXor => { out = out + "\txorq %rcx, %rax\n"; }
+        case BShl => { out = out + "\tshlq %cl, %rax\n"; }
+        case BShr => {
+            if (signed) {
+                out = out + "\tsarq %cl, %rax\n";
+            } else {
+                out = out + "\tshrq %cl, %rax\n";
+            }
+        }
+    }
+    if (narrow) {
+        out = out + self.normalize(ty);
+    }
+    out = out + self.store(dst, "%rax");
+    return asm_text(out);
+}
+
+pub fn emit_div_check(self: &var Self, signed: Bool) -> String {
+    var out = "";
+    let zero_ok = self.fresh("div_ok");
+    out = out + "\ttestq %rcx, %rcx\n";
+    out = out + "\tjne " + zero_ok + "\n";
+    out = out + "\tcall tess_panic_div_zero\n";
+    out = out + zero_ok + ":\n";
+    if (signed) {
+        let min_ok = self.fresh("div_min_ok");
+        out = out + "\tmovabsq $0x8000000000000000, %rdx\n";
+        out = out + "\tcmpq %rdx, %rax\n";
+        out = out + "\tjne " + min_ok + "\n";
+        out = out + "\tcmpq $-1, %rcx\n";
+        out = out + "\tjne " + min_ok + "\n";
+        out = out + "\tcall tess_panic_overflow\n";
+        out = out + min_ok + ":\n";
+    }
+    return out;
+}
+
+pub fn emit_unary(
+    self: &var Self,
+    dst: Int,
+    ty: mir::MirTy,
+    op: mir::UnOp,
+    value: Int,
+) -> AsmText {
+    var out = self.load(value, "%rax");
+    match (op) {
+        case UNeg => {
+            if (mir_ty_is_float(ty)) {
+                match (ty) {
+                    case MF32 => {
+                        out = out + "\txorl $0x80000000, %eax\n";
+                    }
+                    default => {
+                        out = out + "\tmovabsq $0x8000000000000000, %rcx\n";
+                        out = out + "\txorq %rcx, %rax\n";
+                    }
+                }
+            } else {
+                out = out + "\tnegq %rax\n";
+                out = out + self.normalize(ty);
+            }
+        }
+        case UNot => { out = out + "\txorl $1, %eax\n"; }
+        case UBitNot => { out = out + "\tnotq %rax\n"; }
+    }
+    out = out + self.store(dst, "%rax");
+    return asm_text(out);
+}
+
+pub fn emit_compare(
+    self: &var Self,
+    dst: Int,
+    ty: mir::MirTy,
+    pred: mir::CmpPred,
+    lhs: Int,
+    rhs: Int,
+) -> AsmText {
+    if (mir_ty_is_float(ty)) {
+        var suffix = "sd";
+        match (ty) {
+            case MF32 => { suffix = "ss"; }
+            default => {}
+        }
+        var out = self.load(lhs, "%rax");
+        out = out + "\tmovq %rax, %xmm0\n";
+        out = out + self.load(rhs, "%rax");
+        out = out + "\tmovq %rax, %xmm1\n";
+        out = out + "\tucomi" + suffix + " %xmm1, %xmm0\n";
+        match (pred) {
+            case CEq => { out = out + "\tsete %al\n\tsetnp %cl\n\tandb %cl, %al\n"; }
+            case CNe => { out = out + "\tsetne %al\n\tsetp %cl\n\torb %cl, %al\n"; }
+            case CLt => { out = out + "\tsetb %al\n\tsetnp %cl\n\tandb %cl, %al\n"; }
+            case CLe => { out = out + "\tsetbe %al\n\tsetnp %cl\n\tandb %cl, %al\n"; }
+            case CGt => { out = out + "\tseta %al\n"; }
+            case CGe => { out = out + "\tsetae %al\n"; }
+        }
+        out = out + "\tmovzbl %al, %eax\n";
+        out = out + self.store(dst, "%rax");
+        return asm_text(out);
+    }
+
+    var out = self.load(lhs, "%rax");
+    out = out + self.load(rhs, "%rcx");
+    out = out + "\tcmpq %rcx, %rax\n";
+    let signed = mir::mir_ty_is_signed(ty);
+    match (pred) {
+        case CEq => { out = out + "\tsete %al\n"; }
+        case CNe => { out = out + "\tsetne %al\n"; }
+        case CLt => {
+            if (signed) {
+                out = out + "\tsetl %al\n";
+            } else {
+                out = out + "\tsetb %al\n";
+            }
+        }
+        case CLe => {
+            if (signed) {
+                out = out + "\tsetle %al\n";
+            } else {
+                out = out + "\tsetbe %al\n";
+            }
+        }
+        case CGt => {
+            if (signed) {
+                out = out + "\tsetg %al\n";
+            } else {
+                out = out + "\tseta %al\n";
+            }
+        }
+        case CGe => {
+            if (signed) {
+                out = out + "\tsetge %al\n";
+            } else {
+                out = out + "\tsetae %al\n";
+            }
+        }
+    }
+    out = out + "\tmovzbl %al, %eax\n";
+    out = out + self.store(dst, "%rax");
+    return asm_text(out);
+}
+
+pub fn emit_cast(
+    self: &var Self,
+    dst: Int,
+    from: mir::MirTy,
+    to: mir::MirTy,
+    kind: mir::CastKind,
+    value: Int,
+) -> AsmText {
+    var out = self.load(value, "%rax");
+    match (kind) {
+        case KBitcast => {
+            if (mir_ty_is_f32(from) && mir_ty_is_f64(to)) {
+                out = out + "\tmovq %rax, %xmm0\n\tcvtss2sd %xmm0, %xmm0\n\tmovq %xmm0, %rax\n";
+            } else if (mir_ty_is_f64(from) && mir_ty_is_f32(to)) {
+                out = out + "\tmovq %rax, %xmm0\n\tcvtsd2ss %xmm0, %xmm0\n\tmovq %xmm0, %rax\n";
+            }
+        }
+        case KIntToFloat => {
+            if (mir_ty_is_f32(to)) {
+                out = out + "\tcvtsi2ssq %rax, %xmm0\n\tmovq %xmm0, %rax\n";
+            } else {
+                out = out + "\tcvtsi2sdq %rax, %xmm0\n\tmovq %xmm0, %rax\n";
+            }
+        }
+        case KFloatToInt => {
+            if (mir_ty_is_f32(from)) {
+                out = out + "\tmovq %rax, %xmm0\n\tcvttss2siq %xmm0, %rax\n";
+            } else {
+                out = out + "\tmovq %rax, %xmm0\n\tcvttsd2siq %xmm0, %rax\n";
+            }
+            out = out + self.normalize(to);
+        }
+        case KTrunc => { out = out + self.emit_narrow_cast(to); }
+        case KSExt => { out = out + self.emit_narrow_cast(to); }
+        case KZExt => { out = out + self.emit_narrow_cast(to); }
+    }
+    out = out + self.store(dst, "%rax");
+    return asm_text(out);
+}
+
+pub fn emit_narrow_cast(self: &Self, to: mir::MirTy) -> String {
+    var out = "";
+    match (int_width(to)) {
+        case some(width) => {
+            if (width < 64) {
+                if (width == 1) {
+                    out = out + "\tandl $0xff, %eax\n";
+                } else if (width == 2) {
+                    out = out + "\tandl $0xffff, %eax\n";
+                } else if (width == 4) {
+                    out = out + "\tmovl %eax, %eax\n";
+                }
+                out = out + self.normalize(to);
+            }
+        }
+        case none => {}
+    }
+    return out;
+}
+
+pub fn emit_call(
+    self: &var Self,
+    symbol_in: String,
+    args: [Int],
+    dst_opt: Int?,
+    ret: mir::MirTy,
+) -> AsmText {
+    var symbol = symbol_in;
+    match (resolve_symbol(symbol_in)) {
+        case some(value) => {
+            match (sanitize_symbol(value)) {
+                case some(clean) => { symbol = clean; }
+                case none => { return asm_error("E4008: empty symbol in MIR"); }
+            }
+        }
+        case none => {
+            return asm_error("E4008: builtin `" + symbol_in
+                + "` needs AST-level lowering that the MIR backend does not implement yet");
+        }
+    }
+
+    var arg_types: [mir::MirTy] = [];
+    var a = 0;
+    while (a < args.len()) {
+        match (self.ty_of(args[a])) {
+            case some(value) => { arg_types.push(value); }
+            case none => {
+                return asm_error("E4008: internal: no known type for v" + args[a].to_string());
+            }
+        }
+        a = a + 1;
+    }
+
+    var stack_args: [Int] = [];
+    var reg_args: [Int] = [];
+    var reg_names: [String] = [];
+    var gp_used = 0;
+    var fp_used = 0;
+    let gp_len = target::gp_reg_count(self.abi);
+    let fp_len = target::fp_reg_count(self.abi);
+    a = 0;
+    while (a < arg_types.len()) {
+        if (mir_ty_is_float(arg_types[a])) {
+            if (fp_used < fp_len) {
+                reg_args.push(a);
+                reg_names.push(target::fp_reg(self.abi, fp_used));
+                fp_used = fp_used + 1;
+            } else {
+                stack_args.push(a);
+            }
+        } else if (gp_used < gp_len) {
+            reg_args.push(a);
+            reg_names.push(target::gp_reg(self.abi, gp_used));
+            gp_used = gp_used + 1;
+        } else {
+            stack_args.push(a);
+        }
+        a = a + 1;
+    }
+
+    let stack_bytes: Int = target::align16(8 * stack_args.len());
+    var out = "";
+    if (stack_bytes > 0) {
+        out = out + "\tsubq $" + stack_bytes.to_string() + ", %rsp\n";
+        var p = 0;
+        while (p < stack_args.len()) {
+            out = out + self.load(args[stack_args[p]], "%rax");
+            out = out + "\tmovq %rax, " + (p * 8).to_string() + "(%rsp)\n";
+            p = p + 1;
+        }
+    }
+    var r = 0;
+    while (r < reg_args.len()) {
+        out = out + self.load(args[reg_args[r]], "%rax");
+        out = out + "\tmovq %rax, " + reg_names[r] + "\n";
+        r = r + 1;
+    }
+    out = out + "\tcall " + symbol + "\n";
+    if (stack_bytes > 0) {
+        out = out + "\taddq $" + stack_bytes.to_string() + ", %rsp\n";
+    }
+    match (dst_opt) {
+        case some(dst) => {
+            if (mir_ty_is_float(ret)) {
+                out = out + "\tmovq %xmm0, %rax\n";
+            } else {
+                out = out + self.normalize(ret);
+            }
+            out = out + self.store(dst, "%rax");
+        }
+        case none => {}
+    }
+    return asm_text(out);
+}
+
+pub fn emit_terminator(self: &var Self, term: mir::MirTerm) -> AsmText {
+    var out = "";
+    match (term) {
+        case TGoto(target_block) => {
+            out = out + "\tjmp .L" + self.symbol + "_bb" + target_block.to_string() + "\n";
+        }
+        case TCondBr(cond, then_block, else_block) => {
+            out = out + self.load(cond, "%rax");
+            out = out + "\ttestq %rax, %rax\n";
+            out = out + "\tjne .L" + self.symbol + "_bb" + then_block.to_string() + "\n";
+            out = out + "\tjmp .L" + self.symbol + "_bb" + else_block.to_string() + "\n";
+        }
+        case TSwitch(value, fallback, cases) => {
+            out = out + self.load(value, "%rax");
+            var i = 0;
+            while (i < cases.len()) {
+                out = out + "\tmovabsq $" + cases[i].value.to_string() + ", %rcx\n";
+                out = out + "\tcmpq %rcx, %rax\n";
+                out = out + "\tje .L" + self.symbol + "_bb" + cases[i].target.to_string() + "\n";
+                i = i + 1;
+            }
+            out = out + "\tjmp .L" + self.symbol + "_bb" + fallback.to_string() + "\n";
+        }
+        case TReturn(value) => {
+            match (value) {
+                case some(reg) => {
+                    if (!mir::mir_ty_is_unit(self.function.ret)) {
+                        out = out + self.load(reg, "%rax");
+                        if (mir_ty_is_float(self.function.ret)) {
+                            out = out + "\tmovq %rax, %xmm0\n";
+                        } else {
+                            out = out + self.normalize(self.function.ret);
+                        }
+                    }
+                }
+                case none => {}
+            }
+            out = out + "\tjmp " + self.epilogue + "\n";
+        }
+        case TUnreachable => {
+            out = out + "\tud2\n";
+        }
+    }
+    return asm_text(out);
+}
+
+}
+
+pub fn emit_function(
+    function: mir::MirFunction,
+    strings: [String],
+    abi: target::TargetAbi,
+) -> AsmText {
+    match (sanitize_symbol(function.symbol)) {
+        case none => { return asm_error("E4008: empty symbol in MIR"); }
+        case some(symbol) => {
+            var emitter = fn_emitter_new(function, strings, abi, symbol);
+            return emitter.emit();
+        }
+    }
+}
