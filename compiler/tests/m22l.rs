@@ -453,11 +453,11 @@ fn links_resources_into_pe() {
             file_ls >> 16,
             file_ls & 0xffff
         ),
-        (0, 5, 22, 0)
+        (0, 5, 23, 0)
     );
     assert_eq!(
         find_version_string(&version, "FileVersion").as_deref(),
-        Some("0.5.22.0")
+        Some("0.5.23.0")
     );
     assert_eq!(
         find_version_string(&version, "ProductName").as_deref(),
@@ -506,7 +506,7 @@ fn windows_loader_reads_the_version_resource() {
         let ls = read_u32(fixed, 12);
         assert_eq!(
             (ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff),
-            (0, 5, 22, 0)
+            (0, 5, 23, 0)
         );
 
         let string_block: Vec<u16> = "\\StringFileInfo\\040904b0\\FileVersion"
@@ -534,7 +534,7 @@ fn windows_loader_reads_the_version_resource() {
         let text = String::from_utf16_lossy(&units)
             .trim_end_matches('\0')
             .to_string();
-        assert_eq!(text, "0.5.22.0");
+        assert_eq!(text, "0.5.23.0");
     }
 
     let status = std::process::Command::new(&executable)

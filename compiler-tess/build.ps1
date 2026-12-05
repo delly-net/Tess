@@ -49,9 +49,10 @@ if ($outDir) {
 # Compile the program icon and VERSIONINFO resource with the self-hosted
 # `tessc res` (v0.5 M22L) and forward the COFF `.rsrc` object to the build.
 # `tess-res` resolves the icon path against the current directory first, so
-# run from `compiler-tess/` where `../design/icon/tess.ico` resolves. Windows
-# self-hosted linking (and therefore embedded resources) lands with the Win64
-# backend slice; `-NoResources` skips this step.
+# run from `compiler-tess/` where `../design/icon/tess.ico` resolves. M22M
+# delivered Win64 linking for ordinary Tess programs, but the self-hosted link
+# path still rejects `--link-arg` (`E4020`) and the bootstrap front end itself
+# awaits the M23 MIR mirror; `-NoResources` skips this step.
 $linkArgs = @()
 $isWindows = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
 if ($NoResources) {

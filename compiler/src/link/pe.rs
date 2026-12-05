@@ -48,6 +48,7 @@ const KERNEL32_IMPORTS: &[&str] = &[
     "CreateProcessW",
     "ExitProcess",
     "FreeLibrary",
+    "GetCommandLineA",
     "GetCommandLineW",
     "GetEnvironmentVariableW",
     "GetExitCodeProcess",

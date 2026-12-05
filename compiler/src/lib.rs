@@ -38,13 +38,13 @@
 //!
 //! Backend coverage is intentionally narrower than the previous LLVM path:
 //! features the MIR lowering does not model (generics, dynamic trait dispatch,
-//! closures), Windows targets in the MIR backend and remaining migration items
-//! fail with explicit `E4008`/`E4020` errors. `?` propagation, `Result<Unit, Error>` main,
+//! closures) and remaining migration items fail with explicit `E4008`/`E4020`
+//! errors. `?` propagation, `Result<Unit, Error>` main,
 //! cdylib/plugin builds, the `tess test` runner, DWARF debugging and static
 //! ELF ABI verification (`abi verify --library`, no C compiler) are supported
 //! on Linux x86-64 (M22C–M22I), M22J adds Windows x64 PE32+ executable linking
 //! from COFF objects/archives (`tess-link --target x86_64-pc-windows-msvc`),
-//! and M22K adds `--shared` PE32+ DLL output with an `.edata` export directory; M22L adds the self-hosted `tess-res` resource compiler (`ICON`/`VERSIONINFO`), whose COFF `.rsrc` object the PE linker merges and publishes through the resource data directory.
+//! M22K adds `--shared` PE32+ DLL output with an `.edata` export directory; M22L adds the self-hosted `tess-res` resource compiler (`ICON`/`VERSIONINFO`), whose COFF `.rsrc` object the PE linker merges and publishes through the resource data directory; M22M adds Win64 ABI support to the x86-64 emitter and the Windows platform/start shims (`runtime/platform/windows`), so the default `build`/`run`/`test` path assembles with the self-hosted encoder and links PE32+ executables against `tessrt.lib` (Windows debug info, plugin bridges and cdylibs still fail closed with `E4020`).
 
 pub mod abi;
 pub mod asm;

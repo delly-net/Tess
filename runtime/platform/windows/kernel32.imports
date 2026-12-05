@@ -3,6 +3,7 @@ CreateFileW
 CreateProcessW
 ExitProcess
 FreeLibrary
+GetCommandLineA
 GetCommandLineW
 GetEnvironmentVariableW
 GetExitCodeProcess

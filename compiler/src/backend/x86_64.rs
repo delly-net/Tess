@@ -24,10 +24,79 @@ use crate::mir::*;
 
 const IMMORTAL_STR_RC: &str = "0x7fffffffffffffff";
 
-const GP_REGS: [&str; 6] = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"];
-const FP_REGS: [&str; 8] = [
+const SYSV_GP_REGS: [&str; 6] = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"];
+const SYSV_FP_REGS: [&str; 8] = [
     "%xmm0", "%xmm1", "%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7",
 ];
+const WIN64_GP_REGS: [&str; 4] = ["%rcx", "%rdx", "%r8", "%r9"];
+const WIN64_FP_REGS: [&str; 4] = ["%xmm0", "%xmm1", "%xmm2", "%xmm3"];
+
+/// Calling-convention differences between SysV AMD64 and Win64 (v0.5 M22M).
+///
+/// The emitter is a stack-slot machine, so a target only changes parameter
+/// registers, the shadow space, the stack-argument offset and whether `rdi`
+/// / `rsi` (nonvolatile under Win64) must be saved by the callee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetAbi {
+    SysV,
+    Win64,
+}
+
+impl TargetAbi {
+    fn for_target(target: &str) -> Self {
+        if target.contains("windows") {
+            TargetAbi::Win64
+        } else {
+            TargetAbi::SysV
+        }
+    }
+
+    fn gp_regs(self) -> &'static [&'static str] {
+        match self {
+            TargetAbi::SysV => &SYSV_GP_REGS,
+            TargetAbi::Win64 => &WIN64_GP_REGS,
+        }
+    }
+
+    fn fp_regs(self) -> &'static [&'static str] {
+        match self {
+            TargetAbi::SysV => &SYSV_FP_REGS,
+            TargetAbi::Win64 => &WIN64_FP_REGS,
+        }
+    }
+
+    /// 32-bit alias of a GP parameter register (for `movl` immediates).
+    fn gp_reg32(self, index: usize) -> &'static str {
+        const SYSV: [&str; 6] = ["%edi", "%esi", "%edx", "%ecx", "%r8d", "%r9d"];
+        const WIN64: [&str; 4] = ["%ecx", "%edx", "%r8d", "%r9d"];
+        match self {
+            TargetAbi::SysV => SYSV[index],
+            TargetAbi::Win64 => WIN64[index],
+        }
+    }
+
+    /// Shadow space reserved below `rsp` for every call.
+    fn shadow_bytes(self) -> usize {
+        match self {
+            TargetAbi::SysV => 0,
+            TargetAbi::Win64 => 32,
+        }
+    }
+
+    /// Offset from `rbp` of the first stack argument (after `push rbp`).
+    fn stack_arg_offset(self) -> usize {
+        match self {
+            TargetAbi::SysV => 16,
+            TargetAbi::Win64 => 48,
+        }
+    }
+
+    /// Win64 makes `rdi`/`rsi` nonvolatile; the prologue saves them to frame
+    /// slots so the emitter may keep using them as scratch registers.
+    fn saves_nonvolatile(self) -> bool {
+        matches!(self, TargetAbi::Win64)
+    }
+}
 
 /// Which entry wrapper to emit after lowering the MIR functions.
 enum Wrapper {
@@ -92,6 +161,7 @@ fn emit_program_impl(
     source_file: Option<&str>,
 ) -> Result<String, String> {
     validate_target(&program.target)?;
+    let abi = TargetAbi::for_target(&program.target);
     let mut result_main = false;
     if matches!(wrapper, Wrapper::Main) {
         let Some(main) = program
@@ -135,13 +205,13 @@ fn emit_program_impl(
     let mut functions: Vec<&MirFunction> = program.functions.iter().collect();
     functions.sort_by(|left, right| left.symbol.cmp(&right.symbol));
     for function in functions {
-        FnEmitter::new(function, &strings, source_file.is_some())?.emit(&mut out)?;
+        FnEmitter::new(function, &strings, source_file.is_some(), abi)?.emit(&mut out)?;
     }
 
     match wrapper {
-        Wrapper::Main => emit_main_wrapper(&mut out, json_errors, result_main),
+        Wrapper::Main => emit_main_wrapper(&mut out, json_errors, result_main, abi),
         Wrapper::None => {}
-        Wrapper::Tests(count) => emit_test_wrapper(&mut out, json_errors, count),
+        Wrapper::Tests(count) => emit_test_wrapper(&mut out, json_errors, count, abi),
     }
     out.push_str("\t.section .note.GNU-stack,\"\",@progbits\n");
     Ok(out)
@@ -153,9 +223,9 @@ fn validate_target(target: &str) -> Result<(), String> {
             "E4020: unsupported target `{target}`; the MIR backend currently supports x86-64 only"
         ));
     }
-    if target.contains("windows") {
+    if target.contains("windows") && !target.contains("pc-windows-msvc") {
         return Err(format!(
-            "E4020: Windows x64 (COFF) is not supported by the MIR assembly backend yet; target `{target}` remains on the M23 migration list"
+            "E4020: unsupported Windows target `{target}`; the MIR backend supports `x86_64-pc-windows-msvc`"
         ));
     }
     Ok(())
@@ -255,14 +325,21 @@ fn emit_globals(
     Ok(())
 }
 
-fn emit_main_wrapper(out: &mut String, json_errors: bool, result_main: bool) {
+fn emit_main_wrapper(out: &mut String, json_errors: bool, result_main: bool, abi: TargetAbi) {
+    let gp = abi.gp_regs()[0];
+    let gp32 = abi.gp_reg32(0);
+    // SysV needs 16 bytes of locals; Win64 reserves the same 16 bytes plus the
+    // 32-byte shadow area every call requires.
+    let frame = if abi == TargetAbi::Win64 { 48 } else { 16 };
     out.push_str("\t.text\n");
     out.push_str("\t.globl main\n\t.type main, @function\nmain:\n");
-    out.push_str("\tpushq %rbp\n\tmovq %rsp, %rbp\n\tsubq $16, %rsp\n");
-    // `argc` (edi) and `argv` (rsi) are already in place per the SysV ABI.
+    out.push_str("\tpushq %rbp\n\tmovq %rsp, %rbp\n");
+    writeln!(out, "\tsubq ${frame}, %rsp").ok();
+    // `argc`/`argv` are already in place per the target ABI (SysV `edi`/`rsi`,
+    // Win64 `ecx`/`rdx`); `tess_set_args` consumes them implicitly.
     out.push_str("\tcall tess_set_args\n");
     if json_errors {
-        out.push_str("\tmovl $1, %edi\n\tcall tess_set_json_errors\n");
+        writeln!(out, "\tmovl $1, {gp32}\n\tcall tess_set_json_errors").ok();
     }
     out.push_str("\tcall tess_fn_main\n");
     if result_main {
@@ -271,15 +348,15 @@ fn emit_main_wrapper(out: &mut String, json_errors: bool, result_main: bool) {
         out.push_str("\tmovq %rax, -8(%rbp)\n");
         out.push_str("\ttestq %rax, %rax\n\tje .Ltess_main_error\n");
         out.push_str("\tmovq (%rax), %rcx\n\ttestq %rcx, %rcx\n\tjne .Ltess_main_error\n");
-        out.push_str("\txorl %edi, %edi\n\tcall tess_exit\n");
+        writeln!(out, "\txorl {gp32}, {gp32}\n\tcall tess_exit").ok();
         out.push_str(".Ltess_main_error:\n");
         out.push_str("\tmovq -8(%rbp), %rax\n\ttestq %rax, %rax\n\tje .Ltess_main_exit1\n");
         out.push_str("\tmovq 8(%rax), %rax\n\ttestq %rax, %rax\n\tje .Ltess_main_exit1\n");
-        out.push_str("\tmovq 8(%rax), %rdi\n\tcall tess_report_error\n");
+        writeln!(out, "\tmovq 8(%rax), {gp}\n\tcall tess_report_error").ok();
         out.push_str(".Ltess_main_exit1:\n");
-        out.push_str("\tmovl $1, %edi\n\tcall tess_exit\n");
+        writeln!(out, "\tmovl $1, {gp32}\n\tcall tess_exit").ok();
     } else {
-        out.push_str("\txorl %edi, %edi\n\tcall tess_exit\n");
+        writeln!(out, "\txorl {gp32}, {gp32}\n\tcall tess_exit").ok();
     }
     out.push_str("\tleave\n\tret\n");
 }
@@ -290,24 +367,37 @@ fn emit_main_wrapper(out: &mut String, json_errors: bool, result_main: bool) {
 /// not preserve `rdi`/`rsi` across that call. `tess_test_index` reads
 /// `argv[1]`; the selected `tess_test_<n>` runs in its own process, and an
 /// out-of-range/missing selector exits 2 (never a silent pass).
-fn emit_test_wrapper(out: &mut String, json_errors: bool, test_count: usize) {
+fn emit_test_wrapper(out: &mut String, json_errors: bool, test_count: usize, abi: TargetAbi) {
+    let gp32 = abi.gp_reg32(0);
+    let argc_reg = abi.gp_reg32(0);
+    let argv_reg = abi.gp_regs()[1];
+    let frame = if abi == TargetAbi::Win64 { 48 } else { 16 };
     out.push_str("\t.text\n");
     out.push_str("\t.globl main\n\t.type main, @function\nmain:\n");
-    out.push_str("\tpushq %rbp\n\tmovq %rsp, %rbp\n\tsubq $16, %rsp\n");
-    out.push_str("\tmovl %edi, -4(%rbp)\n\tmovq %rsi, -16(%rbp)\n");
+    out.push_str("\tpushq %rbp\n\tmovq %rsp, %rbp\n");
+    writeln!(out, "\tsubq ${frame}, %rsp").ok();
+    writeln!(
+        out,
+        "\tmovl {argc_reg}, -4(%rbp)\n\tmovq {argv_reg}, -16(%rbp)"
+    )
+    .ok();
     out.push_str("\tcall tess_set_args\n");
     if json_errors {
-        out.push_str("\tmovl $1, %edi\n\tcall tess_set_json_errors\n");
+        writeln!(out, "\tmovl $1, {gp32}\n\tcall tess_set_json_errors").ok();
     }
-    out.push_str("\tmovl -4(%rbp), %edi\n\tmovq -16(%rbp), %rsi\n\tcall tess_test_index\n");
+    writeln!(
+        out,
+        "\tmovl -4(%rbp), {argc_reg}\n\tmovq -16(%rbp), {argv_reg}\n\tcall tess_test_index"
+    )
+    .ok();
     for index in 0..test_count {
         writeln!(out, "\tcmpq ${index}, %rax\n\tje .Ltess_test_case{index}").ok();
     }
-    out.push_str("\tmovl $2, %edi\n\tcall tess_exit\n");
+    writeln!(out, "\tmovl $2, {gp32}\n\tcall tess_exit").ok();
     for index in 0..test_count {
         writeln!(
             out,
-            ".Ltess_test_case{index}:\n\tcall tess_test_{index}\n\txorl %edi, %edi\n\tcall tess_exit"
+            ".Ltess_test_case{index}:\n\tcall tess_test_{index}\n\txorl {gp32}, {gp32}\n\tcall tess_exit"
         )
         .ok();
     }
@@ -359,6 +449,8 @@ struct FnEmitter<'a> {
     epilogue: String,
     /// Emit `.loc` directives from `MirInstr::SourceLoc` (v0.5 M22E).
     debug: bool,
+    /// Target calling convention (v0.5 M22M adds Win64).
+    abi: TargetAbi,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -366,6 +458,7 @@ impl<'a> FnEmitter<'a> {
         function: &'a MirFunction,
         strings: &'a BTreeMap<String, usize>,
         debug: bool,
+        abi: TargetAbi,
     ) -> Result<Self, String> {
         let symbol = sanitize_symbol(&function.symbol)?;
         let mut types: HashMap<VReg, MirTy> = HashMap::new();
@@ -403,17 +496,28 @@ impl<'a> FnEmitter<'a> {
             unique: 0,
             epilogue: String::new(),
             debug,
+            abi,
         })
     }
 
+    /// Frame bytes reserved below the virtual-register slots for Win64's
+    /// nonvolatile `rdi`/`rsi` (v0.5 M22M).
+    fn saved_bytes(&self) -> usize {
+        if self.abi.saves_nonvolatile() {
+            16
+        } else {
+            0
+        }
+    }
+
     fn slot(&self, reg: VReg) -> String {
-        format!("-{}(%rbp)", 8 * (reg as usize + 1))
+        format!("-{}(%rbp)", self.saved_bytes() + 8 * (reg as usize + 1))
     }
 
     fn local(&self, slot: SlotId) -> String {
         format!(
             "-{}(%rbp)",
-            8 * (self.reg_count as usize + slot as usize + 1)
+            self.saved_bytes() + 8 * (self.reg_count as usize + slot as usize + 1)
         )
     }
 
@@ -423,7 +527,7 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn emit(&mut self, out: &mut String) -> Result<(), String> {
-        let frame = align16(8 * (self.reg_count as usize + self.local_count));
+        let frame = align16(self.saved_bytes() + 8 * (self.reg_count as usize + self.local_count));
         self.epilogue = format!(".L{}_ret", self.symbol);
         writeln!(out, "\t.type {}, @function", self.symbol).ok();
         if self.function.export {
@@ -433,6 +537,13 @@ impl<'a> FnEmitter<'a> {
         out.push_str("\tpushq %rbp\n\tmovq %rsp, %rbp\n");
         if frame > 0 {
             writeln!(out, "\tsubq ${frame}, %rsp").ok();
+        }
+        if self.abi.saves_nonvolatile() {
+            // Win64: `rdi`/`rsi` are nonvolatile, but the emitter uses them as
+            // scratch registers. Save them into the frame (not via `push`) so
+            // the `push rbp; mov rbp, rsp; sub rsp, N` unwind shape stays
+            // intact for `.pdata`.
+            out.push_str("\tmovq %rdi, -8(%rbp)\n\tmovq %rsi, -16(%rbp)\n");
         }
         self.emit_param_stores(out)?;
 
@@ -445,6 +556,9 @@ impl<'a> FnEmitter<'a> {
         }
 
         writeln!(out, "{}:", self.epilogue).ok();
+        if self.abi.saves_nonvolatile() {
+            out.push_str("\tmovq -8(%rbp), %rdi\n\tmovq -16(%rbp), %rsi\n");
+        }
         out.push_str("\tleave\n\tret\n");
         Ok(())
     }
@@ -453,27 +567,56 @@ impl<'a> FnEmitter<'a> {
         let mut gp_used = 0usize;
         let mut fp_used = 0usize;
         let mut stack_index = 0usize;
+        let gp_regs = self.abi.gp_regs();
+        let fp_regs = self.abi.fp_regs();
+        let stack_arg_offset = self.abi.stack_arg_offset();
         for param in &self.function.params {
             let slot = self.slot(param.reg);
             if param.ty.is_float() {
-                if fp_used < FP_REGS.len() {
-                    writeln!(out, "\tmovq {}, %rax", FP_REGS[fp_used]).ok();
+                if fp_used < fp_regs.len() {
+                    writeln!(out, "\tmovq {}, %rax", fp_regs[fp_used]).ok();
                     fp_used += 1;
                 } else {
-                    writeln!(out, "\tmovq {}(%rbp), %rax", 16 + 8 * stack_index).ok();
+                    writeln!(
+                        out,
+                        "\tmovq {}(%rbp), %rax",
+                        stack_arg_offset + 8 * stack_index
+                    )
+                    .ok();
                     stack_index += 1;
                 }
-            } else if gp_used < GP_REGS.len() {
-                writeln!(out, "\tmovq {}, %rax", GP_REGS[gp_used]).ok();
+            } else if gp_used < gp_regs.len() {
+                writeln!(out, "\tmovq {}, %rax", gp_regs[gp_used]).ok();
                 gp_used += 1;
             } else {
-                writeln!(out, "\tmovq {}(%rbp), %rax", 16 + 8 * stack_index).ok();
+                writeln!(
+                    out,
+                    "\tmovq {}(%rbp), %rax",
+                    stack_arg_offset + 8 * stack_index
+                )
+                .ok();
                 stack_index += 1;
             }
             self.normalize(out, &param.ty);
             writeln!(out, "\tmovq %rax, {slot}").ok();
         }
         Ok(())
+    }
+
+    /// Reserve the Win64 shadow area around hand-emitted runtime calls.
+    /// SysV emits nothing, so the Linux assembly stays byte-identical.
+    fn shadow_open(&self, out: &mut String) {
+        let shadow = self.abi.shadow_bytes();
+        if shadow > 0 {
+            writeln!(out, "\tsubq ${shadow}, %rsp").ok();
+        }
+    }
+
+    fn shadow_close(&self, out: &mut String) {
+        let shadow = self.abi.shadow_bytes();
+        if shadow > 0 {
+            writeln!(out, "\taddq ${shadow}, %rsp").ok();
+        }
     }
 
     fn normalize(&self, out: &mut String, ty: &MirTy) {
@@ -597,7 +740,14 @@ impl<'a> FnEmitter<'a> {
             }
             MirInstr::StructNew { dst, fields, .. } => {
                 let bytes = 8 * fields.len().max(1);
-                writeln!(out, "\tmovq ${bytes}, %rdi\n\tcall tess_mir_alloc").ok();
+                self.shadow_open(out);
+                writeln!(
+                    out,
+                    "\tmovq ${bytes}, {}\n\tcall tess_mir_alloc",
+                    self.abi.gp_regs()[0]
+                )
+                .ok();
+                self.shadow_close(out);
                 out.push_str("\tmovq %rax, %r11\n");
                 for (index, field) in fields.iter().enumerate() {
                     writeln!(out, "\tmovq {}, %rcx", self.slot(*field)).ok();
@@ -629,7 +779,14 @@ impl<'a> FnEmitter<'a> {
                 dst, tag, payload, ..
             } => {
                 let bytes = 8 * (payload.len() + 1);
-                writeln!(out, "\tmovq ${bytes}, %rdi\n\tcall tess_mir_alloc").ok();
+                self.shadow_open(out);
+                writeln!(
+                    out,
+                    "\tmovq ${bytes}, {}\n\tcall tess_mir_alloc",
+                    self.abi.gp_regs()[0]
+                )
+                .ok();
+                self.shadow_close(out);
                 out.push_str("\tmovq %rax, %r11\n");
                 writeln!(out, "\tmovq ${tag}, (%r11)").ok();
                 for (index, value) in payload.iter().enumerate() {
@@ -655,13 +812,19 @@ impl<'a> FnEmitter<'a> {
             }
             MirInstr::ArrayNew { dst, ty, elems } => {
                 let is_string = matches!(elem_ty(ty), Some(MirTy::String));
+                let gp = self.abi.gp_regs();
+                self.shadow_open(out);
                 writeln!(
                     out,
-                    "\tmovq ${}, %rdi\n\tmovq $8, %rsi\n\tmovl ${}, %edx\n\tcall tess_mir_array_new",
+                    "\tmovq ${}, {}\n\tmovq $8, {}\n\tmovl ${}, {}\n\tcall tess_mir_array_new",
                     elems.len(),
-                    u8::from(is_string)
+                    gp[0],
+                    gp[1],
+                    u8::from(is_string),
+                    self.abi.gp_reg32(2)
                 )
                 .ok();
+                self.shadow_close(out);
                 self.store(out, *dst, "%rax");
                 out.push_str("\tmovq 8(%rax), %r11\n");
                 for (index, elem) in elems.iter().enumerate() {
@@ -685,7 +848,13 @@ impl<'a> FnEmitter<'a> {
                 let ok = self.fresh("bounds");
                 out.push_str("\tcmpq %rdx, %rcx\n");
                 writeln!(out, "\tjb {ok}").ok();
-                out.push_str("\tmovq %rcx, %rdi\n\tmovq %rdx, %rsi\n\tcall tess_panic_bounds\n");
+                writeln!(
+                    out,
+                    "\tmovq %rcx, {}\n\tmovq %rdx, {}\n\tcall tess_panic_bounds",
+                    self.abi.gp_regs()[0],
+                    self.abi.gp_regs()[1]
+                )
+                .ok();
                 writeln!(out, "{ok}:").ok();
                 out.push_str("\tmovq 8(%rax), %rax\n\tmovq (%rax, %rcx, 8), %rax\n");
                 self.store(out, *dst, "%rax");
@@ -703,7 +872,13 @@ impl<'a> FnEmitter<'a> {
                 let ok = self.fresh("bounds");
                 out.push_str("\tcmpq %rdx, %rcx\n");
                 writeln!(out, "\tjb {ok}").ok();
-                out.push_str("\tmovq %rcx, %rdi\n\tmovq %rdx, %rsi\n\tcall tess_panic_bounds\n");
+                writeln!(
+                    out,
+                    "\tmovq %rcx, {}\n\tmovq %rdx, {}\n\tcall tess_panic_bounds",
+                    self.abi.gp_regs()[0],
+                    self.abi.gp_regs()[1]
+                )
+                .ok();
                 writeln!(out, "{ok}:").ok();
                 self.load(out, *value, "%r10");
                 out.push_str("\tmovq 8(%rax), %rax\n\tmovq %r10, (%rax, %rcx, 8)\n");
@@ -1123,6 +1298,9 @@ impl<'a> FnEmitter<'a> {
             None => None,
         };
 
+        let gp_regs = self.abi.gp_regs();
+        let fp_regs = self.abi.fp_regs();
+        let shadow = self.abi.shadow_bytes();
         let mut gp_used = 0usize;
         let mut fp_used = 0usize;
         let mut stack_args: Vec<usize> = Vec::new();
@@ -1130,26 +1308,30 @@ impl<'a> FnEmitter<'a> {
             Vec::new();
         for (index, ty) in arg_types.iter().enumerate() {
             if ty.is_float() {
-                if fp_used < FP_REGS.len() {
-                    register_args.push((index, None, Some(FP_REGS[fp_used])));
+                if fp_used < fp_regs.len() {
+                    register_args.push((index, None, Some(fp_regs[fp_used])));
                     fp_used += 1;
                 } else {
                     stack_args.push(index);
                 }
-            } else if gp_used < GP_REGS.len() {
-                register_args.push((index, Some(GP_REGS[gp_used]), None));
+            } else if gp_used < gp_regs.len() {
+                register_args.push((index, Some(gp_regs[gp_used]), None));
                 gp_used += 1;
             } else {
                 stack_args.push(index);
             }
         }
 
+        // Win64 reserves 32 bytes of shadow space for every call; stack
+        // arguments follow it at `rsp + 32 + 8*i`. SysV has neither, so the
+        // Linux output keeps `subq align16(8*n)` and `movq %rax, 8*i(%rsp)`.
         let stack_bytes = align16(8 * stack_args.len());
-        if stack_bytes > 0 {
-            writeln!(out, "\tsubq ${stack_bytes}, %rsp").ok();
+        let call_frame = shadow + stack_bytes;
+        if call_frame > 0 {
+            writeln!(out, "\tsubq ${call_frame}, %rsp").ok();
             for (position, index) in stack_args.iter().enumerate() {
                 self.load(out, args[*index], "%rax");
-                writeln!(out, "\tmovq %rax, {}(%rsp)", position * 8).ok();
+                writeln!(out, "\tmovq %rax, {}(%rsp)", shadow + position * 8).ok();
             }
         }
 
@@ -1173,8 +1355,8 @@ impl<'a> FnEmitter<'a> {
             (None, None) => return Err("internal: call without a target".to_string()),
         }
 
-        if stack_bytes > 0 {
-            writeln!(out, "\taddq ${stack_bytes}, %rsp").ok();
+        if call_frame > 0 {
+            writeln!(out, "\taddq ${call_frame}, %rsp").ok();
         }
 
         if let Some(dst) = dst {

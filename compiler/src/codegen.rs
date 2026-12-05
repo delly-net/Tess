@@ -178,6 +178,20 @@ pub fn generate_assembly(
     options: &CodegenOptions,
 ) -> Result<String, Vec<Diagnostic>> {
     let target = crate::plugin::target_triple();
+    if target.contains("windows") && options.debug {
+        return Err(vec![Diagnostic::error(
+            "E4020",
+            "debug information (DWARF/PDB) is not supported on Windows x64 yet (v0.5 M22M boundary)",
+            program.span,
+        )]);
+    }
+    if target.contains("windows") && options.plugin.is_some() {
+        return Err(vec![Diagnostic::error(
+            "E4020",
+            "plugin bridge builds are not supported on Windows x64 yet (v0.5 M22M boundary)",
+            program.span,
+        )]);
+    }
     if options.plugin.is_some() && options.debug {
         return Err(vec![Diagnostic::error(
             "E4020",
@@ -405,6 +419,12 @@ pub fn build_test_executable_with(
     if options.cdylib || options.plugin.is_some() {
         return Err(BuildError::Message(
             "E4008: plugin/cdylib test builds are not supported by the MIR backend yet".to_string(),
+        ));
+    }
+    if crate::plugin::target_triple().contains("windows") && options.debug {
+        return Err(BuildError::Message(
+            "E4020: debug information (DWARF/PDB) is not supported on Windows x64 yet (v0.5 M22M boundary)"
+                .to_string(),
         ));
     }
     let test_count = program

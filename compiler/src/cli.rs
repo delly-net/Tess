@@ -144,7 +144,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M22L)");
+                println!("tessc {VERSION} (M0-M22M)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -987,36 +987,58 @@ fn build_runtime_archive(
         .target
         .clone()
         .unwrap_or_else(|| crate::plugin::target_triple().to_string());
-    if !cfg!(all(target_arch = "x86_64", target_os = "linux"))
-        || target != "x86_64-unknown-linux-gnu"
-    {
+    let windows_target = target == "x86_64-pc-windows-msvc";
+    let host_supports_target = if windows_target {
+        cfg!(all(target_arch = "x86_64", target_os = "windows"))
+    } else {
+        cfg!(all(target_arch = "x86_64", target_os = "linux"))
+    };
+    let known_target = windows_target || target == "x86_64-unknown-linux-gnu";
+    if !known_target || !host_supports_target {
         return Err(format!(
-            "E4020: `build-runtime` currently supports `x86_64-unknown-linux-gnu` on a Linux x86-64 host only (requested `{target}`); Windows and cross targets are M21 follow-up work"
+            "E4020: `build-runtime` supports `x86_64-unknown-linux-gnu` on a Linux x86-64 host \
+             and `x86_64-pc-windows-msvc` on a Windows x86-64 host only (requested `{target}`); \
+             cross-compilation is not supported"
         ));
     }
+    let platform = if windows_target { "windows" } else { "linux" };
+    let object_format = if windows_target {
+        crate::obj::ObjectFormat::CoffX64
+    } else {
+        crate::obj::ObjectFormat::Elf64
+    };
+    let archive_name = if windows_target {
+        "tessrt.lib"
+    } else {
+        "libtessrt.a"
+    };
 
     let runtime_dir = runtime_dir()?;
-    let shim = runtime_dir.join("platform").join("linux").join("shim.s");
+    let shim = runtime_dir.join("platform").join(platform).join("shim.s");
     if !shim.is_file() {
         return Err(format!("platform shim not found: {}", shim.display()));
     }
-    let start = runtime_dir.join("platform").join("linux").join("start.s");
+    let start = runtime_dir.join("platform").join(platform).join("start.s");
     if !start.is_file() {
         return Err(format!("entry shim not found: {}", start.display()));
     }
+    // The Linux FFI guard and dynamic plugin shims are libc/dlopen based; the
+    // Windows slice provides guard stubs inside `shim.s` and no plugin support.
     let ffi_guard = runtime_dir
         .join("platform")
-        .join("linux")
+        .join(platform)
         .join("ffi_guard.s");
-    if !ffi_guard.is_file() {
-        return Err(format!("FFI guard shim not found: {}", ffi_guard.display()));
-    }
     let plugin_os = runtime_dir
         .join("platform")
-        .join("linux")
+        .join(platform)
         .join("plugin_os.s");
-    if !plugin_os.is_file() {
-        return Err(format!("plugin OS shim not found: {}", plugin_os.display()));
+    if !windows_target {
+        if !ffi_guard.is_file() {
+            return Err(format!("FFI guard shim not found: {}", ffi_guard.display()));
+        }
+        if !plugin_os.is_file() {
+            return Err(format!("plugin OS shim not found: {}", plugin_os.display()));
+        }
     }
 
     // Each runtime source is compiled as its own root module. Cross-module
@@ -1200,7 +1222,15 @@ fn build_runtime_archive(
         ),
     ];
 
-    let object_format = crate::obj::ObjectFormat::host();
+    // The Windows slice ships the platform-independent core modules plus the
+    // kernel32-backed `io`/`cli`/`panic`/`ffi` paths. `fs`, `process` and
+    // `plugin` still depend on libc/POSIX or Win32 APIs not covered by M22M, so
+    // they are omitted and programs that reference them fail at link time.
+    let mut modules = modules;
+    if windows_target {
+        modules.retain(|(file, _)| !matches!(*file, "fs.tess" | "process.tess" | "plugin.tess"));
+    }
+
     let extension = object_format.extension();
     let mut members: Vec<(String, Vec<u8>)> = Vec::new();
     for (file, extern_pairs) in &modules {
@@ -1297,23 +1327,25 @@ fn build_runtime_archive(
         .map_err(|message| format!("tess-obj: shim error: {message}"))?;
     members.push((format!("shim.{extension}"), shim_bytes));
 
-    let ffi_guard_source = fs::read_to_string(&ffi_guard)
-        .map_err(|err| format!("cannot read {}: {err}", ffi_guard.display()))?;
-    let ffi_guard_object = crate::asm::assemble(&ffi_guard_source, object_format)
-        .map_err(|message| format!("tess-asm: ffi guard error: {message}"))?;
-    let ffi_guard_bytes = ffi_guard_object
-        .write()
-        .map_err(|message| format!("tess-obj: ffi guard error: {message}"))?;
-    members.push((format!("ffi_guard.{extension}"), ffi_guard_bytes));
+    if !windows_target {
+        let ffi_guard_source = fs::read_to_string(&ffi_guard)
+            .map_err(|err| format!("cannot read {}: {err}", ffi_guard.display()))?;
+        let ffi_guard_object = crate::asm::assemble(&ffi_guard_source, object_format)
+            .map_err(|message| format!("tess-asm: ffi guard error: {message}"))?;
+        let ffi_guard_bytes = ffi_guard_object
+            .write()
+            .map_err(|message| format!("tess-obj: ffi guard error: {message}"))?;
+        members.push((format!("ffi_guard.{extension}"), ffi_guard_bytes));
 
-    let plugin_os_source = fs::read_to_string(&plugin_os)
-        .map_err(|err| format!("cannot read {}: {err}", plugin_os.display()))?;
-    let plugin_os_object = crate::asm::assemble(&plugin_os_source, object_format)
-        .map_err(|message| format!("tess-asm: plugin OS shim error: {message}"))?;
-    let plugin_os_bytes = plugin_os_object
-        .write()
-        .map_err(|message| format!("tess-obj: plugin OS shim error: {message}"))?;
-    members.push((format!("plugin_os.{extension}"), plugin_os_bytes));
+        let plugin_os_source = fs::read_to_string(&plugin_os)
+            .map_err(|err| format!("cannot read {}: {err}", plugin_os.display()))?;
+        let plugin_os_object = crate::asm::assemble(&plugin_os_source, object_format)
+            .map_err(|message| format!("tess-asm: plugin OS shim error: {message}"))?;
+        let plugin_os_bytes = plugin_os_object
+            .write()
+            .map_err(|message| format!("tess-obj: plugin OS shim error: {message}"))?;
+        members.push((format!("plugin_os.{extension}"), plugin_os_bytes));
+    }
 
     let start_source = fs::read_to_string(&start)
         .map_err(|err| format!("cannot read {}: {err}", start.display()))?;
@@ -1323,14 +1355,19 @@ fn build_runtime_archive(
         .write()
         .map_err(|message| format!("tess-obj: start error: {message}"))?;
     members.push((format!("start.{extension}"), start_bytes));
-    let archive = crate::obj::archive::write_archive(&members)
-        .map_err(|message| format!("tess-ar: error: {message}"))?;
+    let archive = if windows_target {
+        crate::obj::archive::write_coff_archive(&members)
+            .map_err(|message| format!("tess-ar: error: {message}"))?
+    } else {
+        crate::obj::archive::write_archive(&members)
+            .map_err(|message| format!("tess-ar: error: {message}"))?
+    };
 
     let output = explicit_output.unwrap_or_else(|| {
         runtime_dir
             .join("prebuilt")
             .join(&target)
-            .join("libtessrt.a")
+            .join(archive_name)
     });
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)
@@ -1385,8 +1422,9 @@ fn runtime_dir() -> Result<PathBuf, String> {
     )
 }
 
-/// Ensure `runtime/prebuilt/<target>/libtessrt.a` exists and is newer than the
-/// runtime sources, rebuilding it atomically when necessary (v0.5 M22D).
+/// Ensure `runtime/prebuilt/<target>/libtessrt.a` (Linux) or
+/// `tessrt.lib` (Windows) exists and is newer than the runtime sources,
+/// rebuilding it atomically when necessary (v0.5 M22D/M22M).
 ///
 /// The archive is written to a unique temporary file in the same directory and
 /// renamed into place, so concurrent `tessc` builds never observe a partial
@@ -1397,16 +1435,28 @@ fn ensure_runtime_archive(options: &Options) -> Result<PathBuf, String> {
         .target
         .clone()
         .unwrap_or_else(|| crate::plugin::target_triple().to_string());
-    if !cfg!(all(target_arch = "x86_64", target_os = "linux"))
-        || target != "x86_64-unknown-linux-gnu"
-    {
+    let windows_target = target == "x86_64-pc-windows-msvc";
+    let host_supports_target = if windows_target {
+        cfg!(all(target_arch = "x86_64", target_os = "windows"))
+    } else {
+        cfg!(all(target_arch = "x86_64", target_os = "linux"))
+    };
+    let known_target = windows_target || target == "x86_64-unknown-linux-gnu";
+    if !known_target || !host_supports_target {
         return Err(format!(
-            "E4020: the self-hosted link path currently supports `x86_64-unknown-linux-gnu` on a Linux x86-64 host only (requested `{target}`)"
+            "E4020: the self-hosted link path supports `x86_64-unknown-linux-gnu` on a Linux x86-64 host \
+             and `x86_64-pc-windows-msvc` on a Windows x86-64 host only (requested `{target}`)"
         ));
     }
+    let platform = if windows_target { "windows" } else { "linux" };
+    let archive_name = if windows_target {
+        "tessrt.lib"
+    } else {
+        "libtessrt.a"
+    };
     let dir = runtime_dir()?;
-    let archive = dir.join("prebuilt").join(&target).join("libtessrt.a");
-    if archive_is_fresh(&dir, &archive) {
+    let archive = dir.join("prebuilt").join(&target).join(archive_name);
+    if archive_is_fresh(&dir, platform, &archive) {
         return Ok(archive);
     }
 
@@ -1443,7 +1493,7 @@ pub(crate) fn host_runtime_archive() -> Result<PathBuf, String> {
 }
 
 /// True when `archive` exists and is at least as new as every runtime source.
-fn archive_is_fresh(runtime_dir: &Path, archive: &Path) -> bool {
+fn archive_is_fresh(runtime_dir: &Path, platform: &str, archive: &Path) -> bool {
     let Ok(archive_meta) = fs::metadata(archive) else {
         return false;
     };
@@ -1458,7 +1508,7 @@ fn archive_is_fresh(runtime_dir: &Path, archive: &Path) -> bool {
             }
         }
     }
-    if let Ok(entries) = fs::read_dir(runtime_dir.join("platform").join("linux")) {
+    if let Ok(entries) = fs::read_dir(runtime_dir.join("platform").join(platform)) {
         for entry in entries.flatten() {
             if entry.path().extension().is_some_and(|ext| ext == "s") {
                 sources.push(entry.path());
@@ -2491,7 +2541,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M22L, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22M, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
