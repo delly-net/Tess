@@ -144,7 +144,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M22M)");
+                println!("tessc {VERSION} (M0-M22N)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -2417,8 +2417,9 @@ fn run_abi(paths: &[String], options: &Options) -> Result<u8, String> {
     }
 }
 
-/// Statically cross-check a manifest against an ELF shared object (v0.5 M22I).
-/// The image is read, never executed, and no C compiler is required.
+/// Statically cross-check a manifest against an ELF shared object (v0.5 M22I)
+/// or a Windows PE32+ DLL (v0.5 M22N). The image is read, never executed or
+/// loaded, and no C compiler is required.
 fn verify_with_library(manifest_text: &str, library: &Path) -> Result<u8, String> {
     let contract = match abi::parse_contract_json(manifest_text) {
         Ok(contract) => contract,
@@ -2434,17 +2435,32 @@ fn verify_with_library(manifest_text: &str, library: &Path) -> Result<u8, String
             return Ok(2);
         }
     };
-    let image = match crate::obj::elf::read_dynamic(&bytes) {
-        Ok(image) => image,
-        Err(message) => {
-            eprintln!(
-                "abi verify: cannot inspect `{}`: {message}",
-                library.display()
-            );
-            return Ok(2);
+    // Dispatch by image magic: `MZ` selects the PE32+ reader (M22N), anything
+    // else keeps the ELF `ET_DYN` path (M22I). Both feed the same neutral
+    // contract check; unsupported images fail closed with exit code 2.
+    let outcome = if bytes.starts_with(b"MZ") {
+        match crate::obj::pe::read_dynamic(&bytes) {
+            Ok(image) => abi::verify_contract_in_pe_image(&contract, &image),
+            Err(message) => {
+                eprintln!(
+                    "abi verify: cannot inspect `{}`: {message}",
+                    library.display()
+                );
+                return Ok(2);
+            }
+        }
+    } else {
+        match crate::obj::elf::read_dynamic(&bytes) {
+            Ok(image) => abi::verify_contract_in_image(&contract, &image),
+            Err(message) => {
+                eprintln!(
+                    "abi verify: cannot inspect `{}`: {message}",
+                    library.display()
+                );
+                return Ok(2);
+            }
         }
     };
-    let outcome = abi::verify_contract_in_image(&contract, &image);
     if outcome.ok {
         println!("{}", outcome.message);
         Ok(0)
@@ -2541,7 +2557,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M22M, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22N, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
@@ -2584,7 +2600,7 @@ fn print_help() {
            --lib                    Build/check a cdylib from `tess.toml`
            --manifest <path>        Manifest path for `--lib` or host plugins (default `tess.toml`)
            --plugin-mode=MODE       `build`/`run`: dynamic|static (overrides `[build] plugin-mode`)
-           --library <path>         `abi verify`: statically read ELF shared-object exports (M22I)
+           --library <path>         `abi verify`: statically read ELF `.so` or PE DLL exports (M22I/M22N)
            --target <triple>        `build-runtime`/`link`: target triple (M22A/M22K: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc)
            --entry <symbol>         `link`: entry symbol (default `_start`; DLLs have no default entry, M22A/M22K)
            --shared                 `link`: emit a Linux `.so` (`ET_DYN`, M22F) or Windows `.dll` (`IMAGE_FILE_DLL` + `.edata` exports, M22K)

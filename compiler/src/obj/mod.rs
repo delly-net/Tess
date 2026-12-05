@@ -9,6 +9,7 @@
 pub mod archive;
 pub mod coff;
 pub mod elf;
+pub mod pe;
 
 /// Object container format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

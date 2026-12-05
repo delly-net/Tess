@@ -1,10 +1,10 @@
 [package]
 name = "tessc"
-version = "0.5.23"
+version = "0.5.24"
 edition = "2021"
 build = "build.rs"
 default-run = "tessc"
-description = "Tess compiler (M0-M22M: frontend, MIR, x86-64 backend, object files, runtime slice, static/dynamic linker with ELF shared objects and Windows PE/COFF executables/DLLs/resources plus a Windows x64 runtime shim, C ABI cdylibs, default self-hosted link path, DWARF debug info, static ELF ABI verification, bootstrap, v0.3 C ABI dynamic libraries, v0.4 file imports)"
+description = "Tess compiler (M0-M22N: frontend, MIR, x86-64 backend, object files, runtime slice, static/dynamic linker with ELF shared objects and Windows PE/COFF executables/DLLs/resources plus a Windows x64 runtime shim, C ABI cdylibs, default self-hosted link path, DWARF debug info, static ELF/PE ABI verification, bootstrap, v0.3 C ABI dynamic libraries, v0.4 file imports)"
 license = "MIT"
 
 [lib]

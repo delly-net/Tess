@@ -20,6 +20,7 @@ use crate::ast::*;
 use crate::diagnostic::Diagnostic;
 use crate::json;
 use crate::obj::elf::DynamicImage;
+use crate::obj::pe::PeImage;
 use crate::span::{Pos, Span};
 use crate::ty::{FloatTy, IntTy, Ty};
 
@@ -2612,8 +2613,8 @@ pub fn verify_manifest_json(source: &str) -> VerifyOutcome {
     }
 }
 
-/// Result of cross-checking a parsed manifest against a dynamic ELF image
-/// (v0.5 M22I).
+/// Result of cross-checking a parsed manifest against a shared-library image
+/// (v0.5 M22I/M22N).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryVerifyOutcome {
     pub ok: bool,
@@ -2624,14 +2625,108 @@ const STT_FUNC: u8 = 2;
 const ABI_MANIFEST_MARKERS: [&[u8]; 2] =
     [b"\"schema\": \"tess-abi/1\"", b"\"schema\":\"tess-abi/1\""];
 
+/// One section of a shared library, format-neutral for ABI verification.
+#[derive(Debug, Clone)]
+pub struct LibrarySection {
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+/// One exported symbol of a shared library.
+#[derive(Debug, Clone)]
+pub struct LibraryExport {
+    pub name: String,
+    pub function: bool,
+}
+
+/// Format-neutral read-only view of an ELF shared object or a Windows PE DLL
+/// (v0.5 M22N). Both `abi verify` readers adapt to this view so the contract
+/// checks stay identical across object formats.
+#[derive(Debug, Clone)]
+pub struct LibraryImage {
+    pub sections: Vec<LibrarySection>,
+    pub exports: Vec<LibraryExport>,
+}
+
+impl LibraryImage {
+    /// Adapt an ELF `ET_DYN` image (`M22I`).
+    pub fn from_elf(image: &DynamicImage) -> Self {
+        Self {
+            sections: image
+                .sections
+                .iter()
+                .map(|section| LibrarySection {
+                    name: section.name.clone(),
+                    data: section.data.clone(),
+                })
+                .collect(),
+            exports: image
+                .exports
+                .iter()
+                .map(|export| LibraryExport {
+                    name: export.name.clone(),
+                    function: export.kind == STT_FUNC,
+                })
+                .collect(),
+        }
+    }
+
+    /// Adapt a PE32+ DLL image (`M22N`).
+    pub fn from_pe(image: &PeImage) -> Self {
+        Self {
+            sections: image
+                .sections()
+                .iter()
+                .map(|section| LibrarySection {
+                    name: section.name.clone(),
+                    data: section.data.clone(),
+                })
+                .collect(),
+            exports: image
+                .exports()
+                .iter()
+                .map(|export| LibraryExport {
+                    name: export.name.clone(),
+                    function: export.function,
+                })
+                .collect(),
+        }
+    }
+
+    /// Look up a section by name.
+    pub fn section(&self, name: &str) -> Option<&LibrarySection> {
+        self.sections.iter().find(|section| section.name == name)
+    }
+
+    /// Look up an exported symbol by name.
+    pub fn export(&self, name: &str) -> Option<&LibraryExport> {
+        self.exports.iter().find(|export| export.name == name)
+    }
+}
+
 /// Statically cross-check a `.tessabi.json` contract against an ELF shared
 /// object read by [`crate::obj::elf::read_dynamic`]. The image is never
 /// executed and no C compiler is involved.
 pub fn verify_contract_in_image(contract: &Contract, image: &DynamicImage) -> LibraryVerifyOutcome {
+    verify_contract_in_library(contract, &LibraryImage::from_elf(image))
+}
+
+/// Statically cross-check a `.tessabi.json` contract against a PE32+ DLL read
+/// by [`crate::obj::pe::read_dynamic`] (v0.5 M22N). The image is never loaded
+/// and no C compiler is involved.
+pub fn verify_contract_in_pe_image(contract: &Contract, image: &PeImage) -> LibraryVerifyOutcome {
+    verify_contract_in_library(contract, &LibraryImage::from_pe(image))
+}
+
+/// Format-neutral contract check shared by the ELF and PE readers.
+pub fn verify_contract_in_library(
+    contract: &Contract,
+    image: &LibraryImage,
+) -> LibraryVerifyOutcome {
     let required = ["tess_abi_version", "tess_abi_info"];
     if required
         .iter()
-        .any(|name| image.export(name).map(|export| export.kind) != Some(STT_FUNC))
+        .any(|name| image.export(name).map(|export| export.function) != Some(true))
     {
         return LibraryVerifyOutcome {
             ok: false,
@@ -2707,18 +2802,20 @@ pub fn verify_contract_in_image(contract: &Contract, image: &DynamicImage) -> Li
     }
 }
 
-/// Locate the ABI manifest JSON embedded in a shared object. `.rodata` and
-/// `.data` are searched first; a marker plus brace matching avoids depending on
-/// the exact indentation written by [`Json::render`].
-fn find_embedded_manifest(image: &DynamicImage) -> Option<String> {
-    let mut ordered: Vec<&crate::obj::elf::DynamicSection> = Vec::new();
-    for name in [".rodata", ".data"] {
+/// Locate the ABI manifest JSON embedded in a shared object. `.rodata`
+/// (ELF), `.rdata` (PE) and `.data` are searched first; a marker plus brace
+/// matching avoids depending on the exact indentation written by
+/// [`Json::render`].
+fn find_embedded_manifest(image: &LibraryImage) -> Option<String> {
+    const PREFERRED: [&str; 3] = [".rodata", ".rdata", ".data"];
+    let mut ordered: Vec<&LibrarySection> = Vec::new();
+    for name in PREFERRED {
         if let Some(section) = image.section(name) {
             ordered.push(section);
         }
     }
     for section in &image.sections {
-        if section.name != ".rodata" && section.name != ".data" {
+        if !PREFERRED.contains(&section.name.as_str()) {
             ordered.push(section);
         }
     }

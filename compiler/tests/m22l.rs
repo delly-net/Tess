@@ -457,7 +457,7 @@ fn links_resources_into_pe() {
     );
     assert_eq!(
         find_version_string(&version, "FileVersion").as_deref(),
-        Some("0.5.23.0")
+        Some("0.5.24.0")
     );
     assert_eq!(
         find_version_string(&version, "ProductName").as_deref(),
@@ -534,7 +534,7 @@ fn windows_loader_reads_the_version_resource() {
         let text = String::from_utf16_lossy(&units)
             .trim_end_matches('\0')
             .to_string();
-        assert_eq!(text, "0.5.23.0");
+        assert_eq!(text, "0.5.24.0");
     }
 
     let status = std::process::Command::new(&executable)
