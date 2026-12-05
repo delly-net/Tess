@@ -26,33 +26,6 @@ $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $root = Split-Path -Parent $here
 
-function Find-LlvmRc {
-    # An explicit TESS_LLVM_RC wins and is authoritative: if it does not exist,
-    # fail instead of silently falling back to another LLVM install.
-    if ($env:TESS_LLVM_RC) {
-        if (Test-Path -LiteralPath $env:TESS_LLVM_RC -PathType Leaf) {
-            return $env:TESS_LLVM_RC
-        }
-        return $null
-    }
-    $candidates = @()
-    foreach ($prefix in @($env:TESS_LLVM_PREFIX, $env:LLVM_SYS_231_PREFIX, 'C:\Program Files\LLVM')) {
-        if ($prefix) {
-            $candidates += (Join-Path $prefix 'bin/llvm-rc.exe')
-        }
-    }
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            return $candidate
-        }
-    }
-    $command = Get-Command -Name llvm-rc -ErrorAction SilentlyContinue
-    if ($command) {
-        return $command.Source
-    }
-    return $null
-}
-
 $tesscPath = if ($Tessc) { $Tessc } else { Join-Path $root 'compiler/target/debug/tessc.exe' }
 if (-not (Test-Path -LiteralPath $tesscPath -PathType Leaf)) {
     Write-Host "tessc not found: $tesscPath; building the reference compiler with cargo..."
@@ -73,9 +46,12 @@ if ($outDir) {
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 }
 
-# Embed the program icon and VERSIONINFO resource on Windows. `llvm-rc` ships
-# with LLVM alongside `clang`; the resulting `.res` is forwarded to `tessc
-# build` through `--link-arg` so clang hands it to the linker.
+# Compile the program icon and VERSIONINFO resource with the self-hosted
+# `tessc res` (v0.5 M22L) and forward the COFF `.rsrc` object to the build.
+# `tess-res` resolves the icon path against the current directory first, so
+# run from `compiler-tess/` where `../design/icon/tess.ico` resolves. Windows
+# self-hosted linking (and therefore embedded resources) lands with the Win64
+# backend slice; `-NoResources` skips this step.
 $linkArgs = @()
 $isWindows = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
 if ($NoResources) {
@@ -93,19 +69,12 @@ if ($NoResources) {
         [Console]::Error.WriteLine("icon not found: $iconPath")
         exit 2
     }
-    $llvmRc = Find-LlvmRc
-    if (-not $llvmRc) {
-        [Console]::Error.WriteLine('llvm-rc not found; install LLVM 23.1, set TESS_LLVM_RC, or pass -NoResources')
-        exit 2
-    }
-    $resPath = Join-Path $here 'build/tess.res'
-    # `llvm-rc` resolves the icon path against the current directory, so run
-    # from `compiler-tess/` where `../design/icon/tess.ico` resolves.
+    $resPath = Join-Path $here 'build/tess.obj'
     Push-Location -LiteralPath $here
     try {
-        & $llvmRc -fo $resPath resources/tess.rc
+        & $tesscPath res -o $resPath resources/tess.rc
         if ($LASTEXITCODE -ne 0) {
-            [Console]::Error.WriteLine("llvm-rc failed (exit $LASTEXITCODE)")
+            [Console]::Error.WriteLine("resource compilation failed (exit $LASTEXITCODE)")
             exit $LASTEXITCODE
         }
     } finally {

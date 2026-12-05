@@ -35,7 +35,7 @@ compiler-tess/
 ├── verify.ps1               # Windows PowerShell 版 verify.sh
 ├── verify_v04.sh            # v0.4 引导端与参考实现的诊断/运行/标准库对照（纯 shell）
 ├── resources/
-│   └── tess.rc              # 图标 + VERSIONINFO（llvm-rc 编译后经 --link-arg 链接）
+│   └── tess.rc              # 图标 + VERSIONINFO（tessc res 编译后经 --link-arg 链接）
 ├── build/                   # 生成物（不纳入版本控制）
 └── src/
     ├── 00_prelude.tess      # imports + 字符分类
@@ -69,9 +69,9 @@ compiler-tess/
 
 前置（Linux）：Rust 参考实现已构建（`compiler/target/debug/tessc`，可用 `TESS__TESSC` 覆盖），本机有 `clang`（或在 `PATH` 中可找到）与 `compiler/src/runtime.c`。`build.sh` 只需要 bash/coreutils/sed/awk，不再依赖 Python，也不处理 Windows 资源。
 
-`build.sh` 在 Linux 上先用 sed/awk 生成两个片段：把 `compiler/src/runtime.c` 逐行转义为 Tess 字符串字面量写入 `src/85_runtime_src.tess`，并把 `compiler/Cargo.toml` 的 `package.version`（即参考实现的 `CARGO_PKG_VERSION`）补零为四段写入 `src/84_version.tess`；随后以 `src/90_main.tess` 为模块图根调用 `tessc build -o build/tess`，最后用 `--diag-digest` 自检零诊断。`tess --version` 与 `--help` 头部读取 `84_version.tess`。图标与 VERSIONINFO 只在 Windows 的 `build.ps1` 中通过 `llvm-rc` 嵌入，`build.sh` 不校验、不链接 `resources/tess.rc`。
+`build.sh` 在 Linux 上先用 sed/awk 生成两个片段：把 `compiler/src/runtime.c` 逐行转义为 Tess 字符串字面量写入 `src/85_runtime_src.tess`，并把 `compiler/Cargo.toml` 的 `package.version`（即参考实现的 `CARGO_PKG_VERSION`）补零为四段写入 `src/84_version.tess`；随后以 `src/90_main.tess` 为模块图根调用 `tessc build -o build/tess`，最后用 `--diag-digest` 自检零诊断。`tess --version` 与 `--help` 头部读取 `84_version.tess`。图标与 VERSIONINFO 只在 Windows 的 `build.ps1` 中通过自研 `tessc res` 编译，`build.sh` 不校验、不链接 `resources/tess.rc`。
 
-Windows PowerShell 下可用 `build.ps1`：它定位 `compiler/target/debug/tessc.exe`（可用 `-Tessc` 或 `TESS__TESSC` 覆盖），缺失时先在 `compiler/` 执行 `cargo build`。Windows 上默认用 `llvm-rc` 把 `resources/tess.rc` 编译为 `build/tess.res`，再通过 `--link-arg` 传给 `tessc build`，产物因此带有 `design/icon/tess.ico` 图标与 VERSIONINFO（`Tess Language` / `delly-net` / `0.5.2.0`）。`llvm-rc` 按 `TESS_LLVM_RC` → `TESS_LLVM_PREFIX/bin` → `LLVM_SYS_231_PREFIX/bin` → `C:\Program Files\LLVM\bin` → `PATH` 的顺序定位；缺失时报错退出 2，可传 `-NoResources` 跳过资源步骤做最小构建。它**不**重新生成 `src/84_version.tess` / `src/85_runtime_src.tess`，也**不**执行版本校验与 `--diag-digest` 自检；需要这些能力时仍使用 `build.sh`。`verify.ps1` 对应 `verify.sh`，会先调用 `build.ps1`（因此默认包含资源）再运行完整的 M5–M17 一致性与 ABI 测试。
+Windows PowerShell 下可用 `build.ps1`：它定位 `compiler/target/debug/tessc.exe`（可用 `-Tessc` 或 `TESS__TESSC` 覆盖），缺失时先在 `compiler/` 执行 `cargo build`。Windows 上默认用自研 `tessc res`（v0.5 M22L，等价于独立 `tess-res`）把 `resources/tess.rc` 编译为 COFF `.rsrc` 对象 `build/tess.obj`，再通过 `--link-arg` 传给 `tessc build`，产物因此带有 `design/icon/tess.ico` 图标与 VERSIONINFO（`Tess Language` / `delly-net` / `0.5.22.0`）。资源编译失败退出 2，可传 `-NoResources` 跳过资源步骤做最小构建；Windows 自举链接本身仍待 Win64 后端切片。它**不**重新生成 `src/84_version.tess` / `src/85_runtime_src.tess`，也**不**执行版本校验与 `--diag-digest` 自检；需要这些能力时仍使用 `build.sh`。`verify.ps1` 对应 `verify.sh`，会先调用 `build.ps1`（因此默认包含资源）再运行完整的 M5–M17 一致性与 ABI 测试。
 
 ```bash
 # 仓库根目录（Linux；构建 + 自检，产物 compiler-tess/build/tess）

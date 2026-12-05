@@ -59,6 +59,8 @@ pub enum SectionKind {
     EhFrame,
     NoteGnuStack,
     Debug,
+    /// PE resource section `.rsrc` (v0.5 M22L).
+    Resource,
 }
 
 impl SectionKind {
@@ -74,6 +76,7 @@ impl SectionKind {
             SectionKind::EhFrame => 6,
             SectionKind::Debug => 7,
             SectionKind::NoteGnuStack => 8,
+            SectionKind::Resource => 9,
         }
     }
 }

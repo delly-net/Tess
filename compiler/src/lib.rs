@@ -44,7 +44,7 @@
 //! ELF ABI verification (`abi verify --library`, no C compiler) are supported
 //! on Linux x86-64 (M22C–M22I), M22J adds Windows x64 PE32+ executable linking
 //! from COFF objects/archives (`tess-link --target x86_64-pc-windows-msvc`),
-//! and M22K adds `--shared` PE32+ DLL output with an `.edata` export directory.
+//! and M22K adds `--shared` PE32+ DLL output with an `.edata` export directory; M22L adds the self-hosted `tess-res` resource compiler (`ICON`/`VERSIONINFO`), whose COFF `.rsrc` object the PE linker merges and publishes through the resource data directory.
 
 pub mod abi;
 pub mod asm;
@@ -69,6 +69,7 @@ pub mod module;
 pub mod obj;
 pub mod parser;
 pub mod plugin;
+pub mod res;
 pub mod span;
 pub mod token;
 pub mod ty;

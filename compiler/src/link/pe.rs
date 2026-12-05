@@ -1,4 +1,4 @@
-//! Self-hosted PE32+ linker (v0.5 M22J/M22K).
+//! Self-hosted PE32+ linker (v0.5 M22J/M22K/M22L).
 //!
 //! `tess-link` consumes COFF x64 objects and COFF/GNU archives, resolves global
 //! symbols (pulling archive members on demand), applies the relocation kinds
@@ -15,6 +15,10 @@
 //! directory: name-sorted exports from command-line input objects plus the
 //! explicit `LinkOptions.exports` allowlist pulled from archives. DLLs have no
 //! default entry point; an explicit `--entry` symbol is still resolved.
+//!
+//! M22L merges input `.rsrc` sections and publishes the resource data
+//! directory (index 2); without resource inputs the directory stays zero and
+//! no `.rsrc` section is emitted, so existing images are byte-identical.
 //!
 //! Scope: Windows x64 PE executables and DLLs. Debug/unwind input sections,
 //! ELF inputs and non-allowlisted imports fail closed; no system linker,
@@ -466,6 +470,10 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
             SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ | SCN_ALIGN_4,
         ),
         OutSection::new(
+            ".rsrc",
+            SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ | SCN_ALIGN_4,
+        ),
+        OutSection::new(
             ".reloc",
             SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ | SCN_MEM_DISCARDABLE | SCN_ALIGN_2,
         ),
@@ -554,7 +562,7 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     let section_count = outputs
         .iter()
         .enumerate()
-        .filter(|(index, output)| !output.data.is_empty() || (*index == 8 && has_base_reloc))
+        .filter(|(index, output)| !output.data.is_empty() || (*index == 9 && has_base_reloc))
         .count();
     if section_count == 0 {
         return Err("no sections to link".to_string());
@@ -564,7 +572,7 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     let mut rva_cursor = size_of_headers;
     let mut file_cursor = size_of_headers;
     for (index, output) in outputs.iter_mut().enumerate() {
-        if index == 8 {
+        if index == 9 {
             continue;
         }
         if output.data.is_empty() {
@@ -875,7 +883,7 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
                 "internal: base relocations were expected but none were produced".to_string(),
             );
         }
-        let output = &mut outputs[8];
+        let output = &mut outputs[9];
         output.virtual_size = data.len() as u64;
         output.rva = align_up(rva_cursor, SECTION_ALIGN);
         output.raw_size = align_up(output.virtual_size, FILE_ALIGN);
@@ -910,10 +918,16 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         (outputs[4].rva, outputs[4].virtual_size)
     };
 
+    let resource_directory = if outputs[8].data.is_empty() {
+        (0, 0)
+    } else {
+        (outputs[8].rva, outputs[8].virtual_size)
+    };
+
     let sections: Vec<&OutSection> = outputs
         .iter()
         .enumerate()
-        .filter(|(index, output)| !output.data.is_empty() || (*index == 8 && has_base_reloc))
+        .filter(|(index, output)| !output.data.is_empty() || (*index == 9 && has_base_reloc))
         .map(|(_, output)| output)
         .collect();
 
@@ -960,6 +974,7 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         reloc_directory,
         iat_directory,
         export_directory,
+        resource_directory,
     )?;
 
     if let Some(parent) = options.output.parent() {
@@ -1117,6 +1132,7 @@ fn output_index_for_kind(kind: SectionKind) -> Option<usize> {
         SectionKind::Bss => Some(3),
         SectionKind::Pdata => Some(4),
         SectionKind::Xdata => Some(5),
+        SectionKind::Resource => Some(8),
         SectionKind::Debug | SectionKind::EhFrame | SectionKind::NoteGnuStack => None,
     }
 }
@@ -1212,6 +1228,7 @@ fn write_image(
     reloc_directory: (u64, u64),
     iat_directory: (u64, u64),
     export_directory: (u64, u64),
+    resource_directory: (u64, u64),
 ) -> Result<Vec<u8>, String> {
     let mut file = vec![0u8; size_of_headers as usize];
 
@@ -1270,7 +1287,7 @@ fn write_image(
     let directories = [
         export_directory,    // export
         idata_directory,     // import
-        (0, 0),              // resource
+        resource_directory,  // resource
         exception_directory, // exception
         (0, 0),              // certificate
         reloc_directory,     // base relocation

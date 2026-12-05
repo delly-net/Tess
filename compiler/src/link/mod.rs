@@ -15,7 +15,8 @@
 //! M22J adds a Windows x64 PE32+ path (`link::pe`): COFF objects and archives
 //! are linked into a console executable with `kernel32.dll` imports, `.pdata`
 //! exception data and `.reloc` base relocations; M22K adds `--shared` DLL
-//! output with an `.edata` export directory. The public [`link`] entry
+//! output with an `.edata` export directory, and M22L merges `.rsrc` sections
+//! and publishes the PE resource directory. The public [`link`] entry
 //! dispatches on the target triple; the Linux ELF logic below is unchanged.
 //!
 //! Unsupported Windows features (debug/unwind input sections, lazy binding)
@@ -1502,7 +1503,10 @@ fn output_index_for_kind(kind: SectionKind) -> Option<usize> {
         SectionKind::Text => Some(0),
         SectionKind::Rodata | SectionKind::Pdata | SectionKind::Xdata => Some(1),
         SectionKind::Data | SectionKind::Bss => Some(2),
-        SectionKind::Debug | SectionKind::EhFrame | SectionKind::NoteGnuStack => None,
+        SectionKind::Debug
+        | SectionKind::EhFrame
+        | SectionKind::NoteGnuStack
+        | SectionKind::Resource => None,
     }
 }
 

@@ -1,15 +1,15 @@
 // Windows program resources for the bootstrapped `tess` binary.
 //
-// Compiled by `build.sh` with LLVM's `llvm-rc` and passed to `tessc build` via
-// `--link-arg`. `llvm-rc` resolves the icon path against the current working
-// directory, and `build.sh` runs from `compiler-tess/`, so `../design/...`
-// points at the repository icon.
+// Compiled by the self-hosted `tessc res` (v0.5 M22L) into a COFF `.rsrc`
+// object and passed to the PE link step. The icon path is resolved against the
+// current working directory, and `build.ps1` runs from `compiler-tess/`, so
+// `../design/...` points at the repository icon.
 
 1 ICON "../design/icon/tess.ico"
 
 1 VERSIONINFO
- FILEVERSION 0, 5, 21, 0
- PRODUCTVERSION 0, 5, 21, 0
+ FILEVERSION 0, 5, 22, 0
+ PRODUCTVERSION 0, 5, 22, 0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -22,12 +22,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "delly-net"
       VALUE "FileDescription", "Tess Language Compiler"
-      VALUE "FileVersion", "0.5.21.0"
+      VALUE "FileVersion", "0.5.22.0"
       VALUE "InternalName", "tess"
       VALUE "LegalCopyright", "Copyright (c) delly-net"
       VALUE "OriginalFilename", "tess.exe"
       VALUE "ProductName", "Tess Language"
-      VALUE "ProductVersion", "0.5.21.0"
+      VALUE "ProductVersion", "0.5.22.0"
     END
   END
   BLOCK "VarFileInfo"

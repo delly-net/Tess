@@ -64,9 +64,11 @@ fn section_flags(kind: SectionKind) -> u64 {
     match kind {
         SectionKind::Text => SHF_ALLOC | SHF_EXECINSTR,
         SectionKind::Data | SectionKind::Bss => SHF_ALLOC | SHF_WRITE,
-        SectionKind::Rodata | SectionKind::Pdata | SectionKind::Xdata | SectionKind::EhFrame => {
-            SHF_ALLOC
-        }
+        SectionKind::Rodata
+        | SectionKind::Pdata
+        | SectionKind::Xdata
+        | SectionKind::EhFrame
+        | SectionKind::Resource => SHF_ALLOC,
         SectionKind::NoteGnuStack | SectionKind::Debug => 0,
     }
 }
@@ -759,6 +761,7 @@ fn kind_from_name(name: &str) -> SectionKind {
         ".xdata" => SectionKind::Xdata,
         ".eh_frame" => SectionKind::EhFrame,
         ".note.GNU-stack" => SectionKind::NoteGnuStack,
+        ".rsrc" => SectionKind::Resource,
         _ => SectionKind::Debug,
     }
 }

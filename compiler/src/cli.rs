@@ -39,6 +39,7 @@ enum Subcommand {
     Stdlib,
     BuildRuntime,
     Link,
+    Res,
 }
 
 impl Subcommand {
@@ -55,6 +56,7 @@ impl Subcommand {
             "stdlib" => Subcommand::Stdlib,
             "build-runtime" => Subcommand::BuildRuntime,
             "link" => Subcommand::Link,
+            "res" => Subcommand::Res,
             _ => return None,
         })
     }
@@ -72,6 +74,7 @@ impl Subcommand {
             Subcommand::Stdlib => "stdlib",
             Subcommand::BuildRuntime => "build-runtime",
             Subcommand::Link => "link",
+            Subcommand::Res => "res",
         }
     }
 }
@@ -141,7 +144,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M22K)");
+                println!("tessc {VERSION} (M0-M22L)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -311,6 +314,7 @@ fn run(args: &[String]) -> Result<u8, String> {
         Subcommand::Stdlib => run_stdlib(&paths, &options),
         Subcommand::BuildRuntime => run_build_runtime(&options),
         Subcommand::Link => run_link(&paths, &options),
+        Subcommand::Res => run_res(&paths, &options),
     }
 }
 
@@ -1473,7 +1477,7 @@ fn archive_is_fresh(runtime_dir: &Path, archive: &Path) -> bool {
     true
 }
 
-/// Link objects and archives with the self-hosted linker (v0.5 M22A/M22B/M22J/M22K).
+/// Link objects and archives with the self-hosted linker (v0.5 M22A/M22B/M22J/M22K/M22L).
 ///
 /// The Linux ELF path links against `libc.so.6` for the runtime allowlist; the
 /// Windows PE path links COFF objects into a PE32+ console executable or DLL
@@ -1507,6 +1511,32 @@ fn run_link(paths: &[String], options: &Options) -> Result<u8, String> {
         }
         Err(message) => {
             eprintln!("tess-link: error: {message}");
+            Ok(2)
+        }
+    }
+}
+
+/// Compile a restricted Windows resource script into a COFF `.rsrc` object
+/// (v0.5 M22L). The object is linked into PE32+ output by `tess-link`.
+fn run_res(paths: &[String], options: &Options) -> Result<u8, String> {
+    if paths.len() != 1 {
+        return Err("`res` expects exactly one resource script".to_string());
+    }
+    let input = PathBuf::from(&paths[0]);
+    if !input.is_file() {
+        return Err(format!("not a resource script: {}", input.display()));
+    }
+    let output = options
+        .output
+        .clone()
+        .unwrap_or_else(|| input.with_extension("obj"));
+    match crate::res::compile_file(&input, &output) {
+        Ok(()) => {
+            println!("emitted {}", output.display());
+            Ok(0)
+        }
+        Err(message) => {
+            eprintln!("tess-res: error: {message}");
             Ok(2)
         }
     }
@@ -2461,7 +2491,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M22K, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M22L, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
@@ -2481,6 +2511,7 @@ fn print_help() {
            tessc build-runtime [--target <triple>] [-o <archive>]
            tessc link [-o <output>] [--entry <symbol>] [--target <triple>]
                       [--shared] [--print-map] <object-or-archive>...
+           tessc res [-o <output.obj>] <script.rc>
 
          Options:
            -h, --help              Print this help
@@ -2508,6 +2539,7 @@ fn print_help() {
            --entry <symbol>         `link`: entry symbol (default `_start`; DLLs have no default entry, M22A/M22K)
            --shared                 `link`: emit a Linux `.so` (`ET_DYN`, M22F) or Windows `.dll` (`IMAGE_FILE_DLL` + `.edata` exports, M22K)
            --print-map              `link`: print the resolved symbol map (M22A/M22J)
+           -o, --output <path>      `res`: COFF `.rsrc` object (default `<script>.obj`, M22L)
 "
     );
 }

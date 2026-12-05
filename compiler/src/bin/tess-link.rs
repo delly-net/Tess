@@ -1,4 +1,4 @@
-//! `tess-link` — self-hosted ELF64/PE32+ linker (v0.5 M22A/M22B/M22F/M22J/M22K).
+//! `tess-link` — self-hosted ELF64/PE32+ linker (v0.5 M22A/M22B/M22F/M22J/M22K/M22L).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -90,7 +90,7 @@ fn run(args: &[String]) -> Result<u8, String> {
 
 fn print_help() {
     println!(
-        "tess-link — Tess self-hosted ELF64/PE32+ linker (v0.5 M22A/M22B/M22F/M22J/M22K)
+        "tess-link — Tess self-hosted ELF64/PE32+ linker (v0.5 M22A/M22B/M22F/M22J/M22K/M22L)
 
          Usage:
            tess-link [-o <output>] [--entry <symbol>] [--target <triple>]
