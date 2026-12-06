@@ -1,0 +1,51 @@
+import std::cli;
+import std::path;
+import std::string;
+
+fn main() -> Unit {
+    let joined = path::join("src", "main.tess");
+    print(format("{}\n", joined));
+    print(format("{}\n", path::basename(joined)));
+    print(format("{}\n", path::dirname(joined)));
+
+    let extension = path::extension(joined);
+    match (extension) {
+        case some(value) => {
+            print(format("ext {}\n", value));
+        }
+        case none => {
+            print("ext none\n");
+        }
+    }
+
+    let missing = path::extension("Makefile");
+    match (missing) {
+        case some(value) => {
+            print(format("missing {}\n", value));
+        }
+        case none => {
+            print("missing none\n");
+        }
+    }
+
+    let args = cli::args();
+    if (args.len() == 0) {
+        cli::exit(3);
+    }
+    print(format("args {}\n", args.len() > 0));
+
+    let env = cli::env("TESS_M23C_UNSET_ENV");
+    match (env) {
+        case some(value) => {
+            print(format("env {}\n", value));
+        }
+        case none => {
+            print("env none\n");
+        }
+    }
+
+    let slice = string::byte_slice("abcdef", 1, 4);
+    let found = string::byte_find("abcdef", "cd");
+    print(format("{} {}\n", slice, found));
+    return;
+}

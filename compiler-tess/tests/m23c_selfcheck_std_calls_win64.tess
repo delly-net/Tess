@@ -1,0 +1,45 @@
+/// M23C fourteenth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/std_calls.tess` (the source
+/// is embedded verbatim), runs the bootstrap lowering and assembly emitter for
+/// `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust integration
+/// test compares it with the reference backend's emission for the same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "import std::cli;\nimport std::path;\nimport std::string;\n\nfn main() -> Unit {\n    let joined = path::join(\"src\", \"main.tess\");\n    print(format(\"{}\\n\", joined));\n    print(format(\"{}\\n\", path::basename(joined)));\n    print(format(\"{}\\n\", path::dirname(joined)));\n\n    let extension = path::extension(joined);\n    match (extension) {\n        case some(value) => {\n            print(format(\"ext {}\\n\", value));\n        }\n        case none => {\n            print(\"ext none\\n\");\n        }\n    }\n\n    let missing = path::extension(\"Makefile\");\n    match (missing) {\n        case some(value) => {\n            print(format(\"missing {}\\n\", value));\n        }\n        case none => {\n            print(\"missing none\\n\");\n        }\n    }\n\n    let args = cli::args();\n    if (args.len() == 0) {\n        cli::exit(3);\n    }\n    print(format(\"args {}\\n\", args.len() > 0));\n\n    let env = cli::env(\"TESS_M23C_UNSET_ENV\");\n    match (env) {\n        case some(value) => {\n            print(format(\"env {}\\n\", value));\n        }\n        case none => {\n            print(\"env none\\n\");\n        }\n    }\n\n    let slice = string::byte_slice(\"abcdef\", 1, 4);\n    let found = string::byte_find(\"abcdef\", \"cd\");\n    print(format(\"{} {}\\n\", slice, found));\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program(lowered.program, false, false);
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

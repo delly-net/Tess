@@ -1090,6 +1090,20 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
                             }
                         }
                     }
+                    // Built-in standard library calls (v0.5 M23C fourteenth
+                    // slice): resolve the static result type without a type
+                    // table, mirroring the reference `lower_std_*` surface.
+                    if (path.segments.len() == 2) {
+                        match (self.std_builtin_module(path.segments[0].name)) {
+                            case some(module) => {
+                                match (self.std_call_ty(module, path.segments[1].name, hint)) {
+                                    case some(ty) => { return some(ty); }
+                                    case none => {}
+                                }
+                            }
+                            case none => {}
+                        }
+                    }
                 }
                 default => {}
             }
@@ -2796,6 +2810,30 @@ pub fn lower_call(
             if (name == "format") {
                 return self.lower_format(expr, args);
             }
+            // Built-in standard library calls (v0.5 M23C fourteenth slice):
+            // `std::cli`/`std::path`/`std::string` lower to the same runtime
+            // symbols as the reference backend, instruction for instruction.
+            // Unsupported std modules/functions fail closed with `E4008`
+            // instead of falling through to an unresolved symbol.
+            var std_module = "";
+            if (path.segments.len() == 2) {
+                match (self.std_builtin_module(path.segments[0].name)) {
+                    case some(module) => { std_module = module; }
+                    case none => {}
+                }
+            }
+            if (std_module != "") {
+                match (self.std_call_ty(std_module, name, hint)) {
+                    case some(ret_ty) => {
+                        return self.lower_std_call(expr, std_module, name, args, ret_ty);
+                    }
+                    case none => {
+                        self.fail("`std::" + std_module + "::" + name
+                            + "` is not supported by the MIR backend yet", expr.span);
+                        return none;
+                    }
+                }
+            }
             var ret = hint;
             var symbol = name;
             match (find_sig(self.sigs, name)) {
@@ -2847,6 +2885,377 @@ pub fn lower_call(
             return none;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in standard library calls (v0.5 M23C fourteenth slice)
+// ---------------------------------------------------------------------------
+
+/// Canonical std module name for a call path segment. Mirrors the reference
+/// `builtin_std_module`: root module names and non-root `<module>__m<id>`
+/// aliases both fold back to the canonical name.
+pub fn std_builtin_module(self: &Self, name: String) -> String? {
+    let modules: [String] = ["cli", "path", "string", "fs", "process", "dynlib"];
+    var i = 0;
+    while (i < modules.len()) {
+        let module = modules[i];
+        if (name == module) {
+            return some(module);
+        }
+        if (name.starts_with(module + "__m")) {
+            return some(module);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+/// Static result type of the supported `std::` calls. `Option` results follow
+/// an `Option` contextual hint when present (matching the reference checker's
+/// resolved type) and otherwise default to `Option<String>`.
+pub fn std_call_ty(self: &Self, module: String, function: String, hint: mir::MirTy?) -> mir::MirTy? {
+    if (module == "cli") {
+        if (function == "args") {
+            return some(mir::MirTy::MPtr(mir::MirTy::MArray(mir::MirTy::MString)));
+        }
+        if (function == "env") {
+            if (enum_hint_base(hint) == "Option") {
+                return hint;
+            }
+            return some(mir::MirTy::MPtr(mir::MirTy::MEnum("Option<string>")));
+        }
+        if (function == "exit") {
+            return some(mir::MirTy::MUnit);
+        }
+        return none;
+    }
+    if (module == "path") {
+        if (function == "join" || function == "basename" || function == "dirname") {
+            return some(mir::MirTy::MString);
+        }
+        if (function == "extension") {
+            if (enum_hint_base(hint) == "Option") {
+                return hint;
+            }
+            return some(mir::MirTy::MPtr(mir::MirTy::MEnum("Option<string>")));
+        }
+        return none;
+    }
+    if (module == "string") {
+        if (function == "byte_slice") {
+            return some(mir::MirTy::MString);
+        }
+        if (function == "byte_find") {
+            return some(mir::MirTy::MI64);
+        }
+        return none;
+    }
+    return none;
+}
+
+/// Dispatch a supported std call to its module-specific lowering.
+pub fn lower_std_call(
+    self: &var Self,
+    expr: ast::Expr,
+    module: String,
+    function: String,
+    args: [ast::Expr],
+    ret: mir::MirTy,
+) -> Int? {
+    if (module == "cli") {
+        return self.lower_std_cli(expr, function, args, ret);
+    }
+    if (module == "path") {
+        return self.lower_std_path(expr, function, args, ret);
+    }
+    if (module == "string") {
+        return self.lower_std_string(expr, function, args, ret);
+    }
+    self.fail("`std::" + module + "::" + function
+        + "` is not supported by the MIR backend yet", expr.span);
+    return none;
+}
+
+/// `call` with a result register (mirrors `lower.rs::call_value`).
+pub fn std_call_value(
+    self: &var Self,
+    symbol: String,
+    args: [Int],
+    ret: mir::MirTy,
+) -> Int {
+    let dst = self.temp();
+    self.emit(mir::MirInstr::ICall(some(dst), symbol, args, ret));
+    return dst;
+}
+
+/// `call` without a result register plus a unit constant (mirrors
+/// `lower.rs::call_void`).
+pub fn std_call_void(self: &var Self, symbol: String, args: [Int]) -> Int {
+    self.emit(mir::MirInstr::ICall(none, symbol, args, mir::MirTy::MUnit));
+    let dst = self.temp();
+    self.emit(mir::MirInstr::IConst(dst, mir::MirTy::MUnit, mir::Const::CUnit));
+    return dst;
+}
+
+/// `bitcast` with an explicit free temporary (mirrors `lower.rs::bitcast`).
+pub fn std_bitcast(
+    self: &var Self,
+    value: Int,
+    from: mir::MirTy,
+    to: mir::MirTy,
+) -> Int {
+    let dst = self.temp();
+    self.emit(mir::MirInstr::ICast(dst, from, to, mir::CastKind::KBitcast, value));
+    return dst;
+}
+
+/// `i64` constant helper.
+pub fn std_int_const(self: &var Self, value: Int) -> Int {
+    let dst = self.temp();
+    self.emit(mir::MirInstr::IConst(dst, mir::MirTy::MI64, mir::Const::CInt(value)));
+    return dst;
+}
+
+/// Build `Some(...)`/`None` with the same slot/block/temp order as the
+/// reference `build_option` (MIR has no phi nodes). The runtime value is an
+/// `i64` pointer that is bitcast to the payload type in the `Some` block.
+pub fn build_std_option(
+    self: &var Self,
+    option_ty: mir::MirTy,
+    is_none: Int,
+    raw: Int,
+    inner: mir::MirTy,
+    span: ast::Span,
+) -> Int {
+    let slot = self.alloc_slot(option_ty, "std_option");
+    let some_block = self.new_block();
+    let none_block = self.new_block();
+    let merge_block = self.new_block();
+    self.terminate(mir::MirTerm::TCondBr(is_none, none_block, some_block));
+    self.switch_to(some_block);
+    let inner_value = self.std_bitcast(raw, mir::MirTy::MI64, inner);
+    let some_dst = self.temp();
+    var some_payload: [Int] = [];
+    some_payload.push(inner_value);
+    self.emit(mir::MirInstr::IEnumNew(some_dst, option_ty, 0, some_payload));
+    let some_address = self.emit_stack_addr(slot, option_ty);
+    self.emit(mir::MirInstr::IStore(option_ty, some_address, some_dst));
+    self.terminate(mir::MirTerm::TGoto(merge_block));
+    self.switch_to(none_block);
+    let none_dst = self.temp();
+    var none_payload: [Int] = [];
+    self.emit(mir::MirInstr::IEnumNew(none_dst, option_ty, 1, none_payload));
+    let none_address = self.emit_stack_addr(slot, option_ty);
+    self.emit(mir::MirInstr::IStore(option_ty, none_address, none_dst));
+    self.terminate(mir::MirTerm::TGoto(merge_block));
+    self.switch_to(merge_block);
+    let final_address = self.emit_stack_addr(slot, option_ty);
+    let dst = self.temp();
+    self.emit(mir::MirInstr::ILoad(dst, option_ty, final_address));
+    return dst;
+}
+
+/// `std::cli`: `args`/`env`/`exit` (mirrors `lower.rs::lower_std_cli`).
+pub fn lower_std_cli(
+    self: &var Self,
+    expr: ast::Expr,
+    function: String,
+    args: [ast::Expr],
+    ret: mir::MirTy,
+) -> Int? {
+    if (function == "args") {
+        if (args.len() != 0) {
+            self.fail("`args` expects 0 argument(s)", expr.span);
+            return none;
+        }
+        var no_args: [Int] = [];
+        let raw = self.std_call_value("tess_cli_args", no_args, mir::MirTy::MI64);
+        return some(self.std_bitcast(raw, mir::MirTy::MI64, ret));
+    }
+    if (function == "env") {
+        if (args.len() != 1) {
+            self.fail("`env` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var name = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { name = value; }
+            case none => { return none; }
+        }
+        let name_ptr = self.std_bitcast(name, mir::MirTy::MString, mir::MirTy::MI64);
+        var call_args: [Int] = [];
+        call_args.push(name_ptr);
+        let raw = self.std_call_value("tess_cli_env", call_args, mir::MirTy::MI64);
+        let zero = self.std_int_const(0);
+        let is_none = self.temp();
+        self.emit(mir::MirInstr::ICompare(is_none, mir::MirTy::MI64,
+            mir::CmpPred::CEq, raw, zero));
+        return some(self.build_std_option(ret, is_none, raw, mir::MirTy::MString,
+            expr.span));
+    }
+    if (function == "exit") {
+        if (args.len() != 1) {
+            self.fail("`exit` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var code = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MI64))) {
+            case some(value) => { code = value; }
+            case none => { return none; }
+        }
+        var call_args: [Int] = [];
+        call_args.push(code);
+        return some(self.std_call_void("tess_exit", call_args));
+    }
+    self.fail("`cli::" + function + "` is not supported by the MIR backend yet",
+        expr.span);
+    return none;
+}
+
+/// `std::path`: `join`/`basename`/`dirname`/`extension` (mirrors
+/// `lower.rs::lower_std_path`; runtime strings travel as `i64` pointers).
+pub fn lower_std_path(
+    self: &var Self,
+    expr: ast::Expr,
+    function: String,
+    args: [ast::Expr],
+    ret: mir::MirTy,
+) -> Int? {
+    if (function == "join") {
+        if (args.len() != 2) {
+            self.fail("`join` expects 2 argument(s)", expr.span);
+            return none;
+        }
+        var left = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { left = value; }
+            case none => { return none; }
+        }
+        var right = 0;
+        match (self.lower_expr(args[1], some(mir::MirTy::MString))) {
+            case some(value) => { right = value; }
+            case none => { return none; }
+        }
+        let left_ptr = self.std_bitcast(left, mir::MirTy::MString, mir::MirTy::MI64);
+        let right_ptr = self.std_bitcast(right, mir::MirTy::MString, mir::MirTy::MI64);
+        var call_args: [Int] = [];
+        call_args.push(left_ptr);
+        call_args.push(right_ptr);
+        let raw = self.std_call_value("tess_path_join", call_args, mir::MirTy::MI64);
+        return some(self.std_bitcast(raw, mir::MirTy::MI64, ret));
+    }
+    if (function == "basename" || function == "dirname") {
+        if (args.len() != 1) {
+            self.fail("`" + function + "` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var value = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(reg) => { value = reg; }
+            case none => { return none; }
+        }
+        let value_ptr = self.std_bitcast(value, mir::MirTy::MString, mir::MirTy::MI64);
+        var symbol = "tess_path_basename";
+        if (function == "dirname") {
+            symbol = "tess_path_dirname";
+        }
+        var call_args: [Int] = [];
+        call_args.push(value_ptr);
+        let raw = self.std_call_value(symbol, call_args, mir::MirTy::MI64);
+        return some(self.std_bitcast(raw, mir::MirTy::MI64, ret));
+    }
+    if (function == "extension") {
+        if (args.len() != 1) {
+            self.fail("`extension` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var value = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(reg) => { value = reg; }
+            case none => { return none; }
+        }
+        let value_ptr = self.std_bitcast(value, mir::MirTy::MString, mir::MirTy::MI64);
+        var call_args: [Int] = [];
+        call_args.push(value_ptr);
+        let raw = self.std_call_value("tess_path_extension", call_args,
+            mir::MirTy::MI64);
+        let zero = self.std_int_const(0);
+        let is_none = self.temp();
+        self.emit(mir::MirInstr::ICompare(is_none, mir::MirTy::MI64,
+            mir::CmpPred::CEq, raw, zero));
+        return some(self.build_std_option(ret, is_none, raw, mir::MirTy::MString,
+            expr.span));
+    }
+    self.fail("`path::" + function + "` is not supported by the MIR backend yet",
+        expr.span);
+    return none;
+}
+
+/// `std::string`: `byte_slice`/`byte_find` (mirrors
+/// `lower.rs::lower_std_string`; runtime strings travel as `i64` pointers).
+pub fn lower_std_string(
+    self: &var Self,
+    expr: ast::Expr,
+    function: String,
+    args: [ast::Expr],
+    ret: mir::MirTy,
+) -> Int? {
+    if (function == "byte_slice") {
+        if (args.len() != 3) {
+            self.fail("`byte_slice` expects 3 argument(s)", expr.span);
+            return none;
+        }
+        var text = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { text = value; }
+            case none => { return none; }
+        }
+        var start = 0;
+        match (self.lower_expr(args[1], some(mir::MirTy::MI64))) {
+            case some(value) => { start = value; }
+            case none => { return none; }
+        }
+        var end = 0;
+        match (self.lower_expr(args[2], some(mir::MirTy::MI64))) {
+            case some(value) => { end = value; }
+            case none => { return none; }
+        }
+        let text_ptr = self.std_bitcast(text, mir::MirTy::MString, mir::MirTy::MI64);
+        var call_args: [Int] = [];
+        call_args.push(text_ptr);
+        call_args.push(start);
+        call_args.push(end);
+        let raw = self.std_call_value("tess_str_byte_slice", call_args,
+            mir::MirTy::MI64);
+        return some(self.std_bitcast(raw, mir::MirTy::MI64, ret));
+    }
+    if (function == "byte_find") {
+        if (args.len() != 2) {
+            self.fail("`byte_find` expects 2 argument(s)", expr.span);
+            return none;
+        }
+        var text = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { text = value; }
+            case none => { return none; }
+        }
+        var needle = 0;
+        match (self.lower_expr(args[1], some(mir::MirTy::MString))) {
+            case some(value) => { needle = value; }
+            case none => { return none; }
+        }
+        let text_ptr = self.std_bitcast(text, mir::MirTy::MString, mir::MirTy::MI64);
+        let needle_ptr = self.std_bitcast(needle, mir::MirTy::MString,
+            mir::MirTy::MI64);
+        var call_args: [Int] = [];
+        call_args.push(text_ptr);
+        call_args.push(needle_ptr);
+        return some(self.std_call_value("tess_str_byte_find", call_args,
+            mir::MirTy::MI64));
+    }
+    self.fail("`string::" + function + "` is not supported by the MIR backend yet",
+        expr.span);
+    return none;
 }
 
 /// `assert(cond)` / `assert(cond, message)` (v0.5 M23C second slice).
