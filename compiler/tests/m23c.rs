@@ -1263,3 +1263,173 @@ fn bootstrap_nested_variant_pattern_fails_closed() {
         "failed lowering must not leave a partial MIR file"
     );
 }
+
+// M23C eighth slice: built-in Option/Result construction, `some`/`none`
+// matching and `?` propagation
+// ---------------------------------------------------------------------------
+
+fn option_result_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("option_result.tess")
+}
+
+#[test]
+fn bootstrap_option_result_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("option-result-mir");
+    let source = option_result_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap MIR differs for Option/Result fixture");
+}
+
+#[test]
+fn bootstrap_option_result_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("option-result-asm");
+    let source = option_result_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(actual, expected, "bootstrap assembly differs for Option/Result fixture");
+}
+
+#[test]
+fn bootstrap_option_result_win64_asm_matches_reference() {
+    let dir = temp_dir("option-result-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_option_result_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&option_result_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for Option/Result fixture"
+    );
+}
+
+#[test]
+fn bootstrap_option_result_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("option-result-run");
+    let source = option_result_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, "value=42\n8 0 18\n");
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app).output().expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), output);
+}
+
+#[test]
+fn bootstrap_option_result_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("option-result-deterministic");
+    let source = option_result_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
+}
+
+#[test]
+fn bootstrap_option_try_in_unit_function_fails_closed() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("option-try-neg");
+    let source = dir.join("try_unit.tess");
+    fs::write(
+        &source,
+        "fn pick(value: Int) -> Option<Int> {\n\
+         \x20   return some(value);\n\
+         }\n\n\
+         fn main() -> Unit {\n\
+         \x20   let x = pick(1)?;\n\
+         \x20   print(format(\"{}\\n\", x));\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write unit try fixture");
+    let output_path = dir.join("neg");
+    let result = Command::new(compiler)
+        .arg("build")
+        .arg("--emit-mir")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output_path)
+        .arg(&source)
+        .env("PATH", "")
+        .output()
+        .expect("run bootstrap build");
+    assert!(!result.status.success(), "`?` in a Unit function must fail closed");
+    assert_eq!(result.status.code(), Some(1), "diagnostics exit 1");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("`?`"), "expected a `?` diagnostic, got: {stderr}");
+    assert!(
+        !output_path.with_extension("mir").exists(),
+        "failed lowering must not leave a partial MIR file"
+    );
+}
+
+#[test]
+fn bootstrap_nested_option_pattern_fails_closed() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("option-nested-neg");
+    let source = dir.join("nested_option.tess");
+    fs::write(
+        &source,
+        "fn main() -> Unit {\n\
+         \x20   let o: Option<Option<Int>> = some(some(1));\n\
+         \x20   match (o) {\n\
+         \x20       case some(some(v)) => {\n\
+         \x20           print(format(\"{}\\n\", v));\n\
+         \x20       }\n\
+         \x20       case some(none) => {\n\
+         \x20           print(\"inner none\\n\");\n\
+         \x20       }\n\
+         \x20       case none => {\n\
+         \x20           print(\"outer none\\n\");\n\
+         \x20       }\n\
+         \x20   }\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write nested option fixture");
+    let output_path = dir.join("neg");
+    let result = Command::new(compiler)
+        .arg("build")
+        .arg("--emit-mir")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output_path)
+        .arg(&source)
+        .env("PATH", "")
+        .output()
+        .expect("run bootstrap build");
+    assert!(!result.status.success(), "nested Option pattern must fail closed");
+    assert_eq!(result.status.code(), Some(1), "lowering errors exit 1");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("E4008"), "expected E4008, got: {stderr}");
+    assert!(
+        !output_path.with_extension("mir").exists(),
+        "failed lowering must not leave a partial MIR file"
+    );
+}

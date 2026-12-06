@@ -1,0 +1,46 @@
+/// M23C eighth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/option_result.tess` (the
+/// source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "fn read(value: Int) -> Result<Int, Error> {\n    if (value < 0) {\n        return err(Error::new(\"negative\"));\n    }\n    return ok(value);\n}\n\nfn double(value: Int) -> Result<Int, Error> {\n    let inner = read(value)?;\n    return ok(inner * 2);\n}\n\nfn lookup(flag: Bool) -> Option<Int> {\n    if (flag) {\n        return some(7);\n    }\n    return none;\n}\n\nfn describe(value: Option<Int>) -> Int {\n    match (value) {\n        case some(v) => {\n            return v + 1;\n        }\n        case none => {\n            return 0;\n        }\n    }\n}\n\nfn add_maybe(a: Int, b: Option<Int>) -> Option<Int> {\n    let x = b?;\n    return some(a + x);\n}\n\nfn main() -> Result<Unit, Error> {\n    let value = double(21)?;\n    print(format(\"value={}\\n\", value));\n    print(format(\"{} {} {}\\n\", describe(lookup(true)), describe(lookup(false)), describe(add_maybe(10, lookup(true)))));\n    return ok(());\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program(lowered.program, false, false);
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

@@ -1,0 +1,41 @@
+fn read(value: Int) -> Result<Int, Error> {
+    if (value < 0) {
+        return err(Error::new("negative"));
+    }
+    return ok(value);
+}
+
+fn double(value: Int) -> Result<Int, Error> {
+    let inner = read(value)?;
+    return ok(inner * 2);
+}
+
+fn lookup(flag: Bool) -> Option<Int> {
+    if (flag) {
+        return some(7);
+    }
+    return none;
+}
+
+fn describe(value: Option<Int>) -> Int {
+    match (value) {
+        case some(v) => {
+            return v + 1;
+        }
+        case none => {
+            return 0;
+        }
+    }
+}
+
+fn add_maybe(a: Int, b: Option<Int>) -> Option<Int> {
+    let x = b?;
+    return some(a + x);
+}
+
+fn main() -> Result<Unit, Error> {
+    let value = double(21)?;
+    print(format("value={}\n", value));
+    print(format("{} {} {}\n", describe(lookup(true)), describe(lookup(false)), describe(add_maybe(10, lookup(true)))));
+    return ok(());
+}
