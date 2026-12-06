@@ -1169,6 +1169,38 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
             if (args.len() == 0 && method.name == "is_empty") {
                 return some(mir::MirTy::MBool);
             }
+            // Array methods (v0.5 M23C ninth slice): mirror the reference
+            // checker's `array_method` result types so unannotated `let`
+            // bindings infer `pop`'s `Option<T>` and `slice`'s `[T]`.
+            var elem_opt: mir::MirTy? = none;
+            match (self.expr_ty(receiver, none)) {
+                case some(receiver_ty) => { elem_opt = array_element_ty(receiver_ty); }
+                case none => {}
+            }
+            match (elem_opt) {
+                case some(elem) => {
+                    if (args.len() == 1 && method.name == "push") {
+                        return some(mir::MirTy::MUnit);
+                    }
+                    if (args.len() == 2 && method.name == "set") {
+                        return some(mir::MirTy::MUnit);
+                    }
+                    if (args.len() == 0 && method.name == "sort") {
+                        return some(mir::MirTy::MUnit);
+                    }
+                    if (args.len() == 0 && method.name == "pop") {
+                        return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                            "Option<" + mir::mir_ty_text(elem) + ">")));
+                    }
+                    if (args.len() == 1 && method.name == "contains") {
+                        return some(mir::MirTy::MBool);
+                    }
+                    if (args.len() == 2 && method.name == "slice") {
+                        return some(mir::MirTy::MPtr(mir::MirTy::MArray(elem)));
+                    }
+                }
+                case none => {}
+            }
             match (self.expr_ty(receiver, hint)) {
                 case some(value) => { return some(value); }
                 case none => {}
@@ -1885,9 +1917,13 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
     }
 }
 
-/// Array methods supported by this slice (v0.5 M23C fifth slice): `.len()`
-/// and `.is_empty()`. Everything else (`push`/`get`/`pop`/...) stays closed
-/// with `E4008` until the enum/Option and COW runtime slices land.
+/// Array methods supported by the bootstrap M23C slice (v0.5 M23C fifth and
+/// ninth slices): `.len()`/`.is_empty()` plus `push`/`set`/`pop`/`sort`/
+/// `contains`/`slice`. Sequences mirror `lower.rs::lower_array_method`
+/// instruction-for-instruction (temp allocation order included) so the MIR
+/// text stays byte-identical to the reference backend. Unknown methods
+/// (including `get`, which the reference also rejects) fail closed with
+/// `E4008`.
 pub fn lower_array_method(
     self: &var Self,
     expr: ast::Expr,
@@ -1895,18 +1931,19 @@ pub fn lower_array_method(
     method: ast::Ident,
     args: [ast::Expr],
 ) -> Int? {
+    var receiver_ty = mir::MirTy::MUnit;
     match (self.expr_ty(receiver, none)) {
-        case some(receiver_ty) => {
-            match (array_element_ty(receiver_ty)) {
-                case some(_) => {}
-                case none => {
-                    self.fail("invalid array receiver for `" + method.name + "`", expr.span);
-                    return none;
-                }
-            }
-        }
+        case some(value) => { receiver_ty = value; }
         case none => {
             self.fail("unknown receiver type for array method `" + method.name + "`", expr.span);
+            return none;
+        }
+    }
+    var elem = mir::MirTy::MI64;
+    match (array_element_ty(receiver_ty)) {
+        case some(value) => { elem = value; }
+        case none => {
+            self.fail("invalid array receiver for `" + method.name + "`", expr.span);
             return none;
         }
     }
@@ -1927,6 +1964,194 @@ pub fn lower_array_method(
         self.emit(mir::MirInstr::IConst(zero, mir::MirTy::MI64, mir::Const::CInt(0)));
         let dst = self.temp();
         self.emit(mir::MirInstr::ICompare(dst, mir::MirTy::MI64, mir::CmpPred::CEq, len, zero));
+        return some(dst);
+    }
+    // `arr.push(value)`: lower the element with the array's element hint,
+    // then call the runtime append helper and yield Unit (M23C ninth slice).
+    if (method.name == "push" && args.len() == 1) {
+        var pushed = 0;
+        match (self.lower_expr(args[0], some(elem))) {
+            case some(reg) => { pushed = reg; }
+            case none => { return none; }
+        }
+        var call_args: [Int] = [];
+        call_args.push(value);
+        call_args.push(pushed);
+        self.emit(mir::MirInstr::ICall(none, "tess_mir_array_push", call_args,
+            mir::MirTy::MUnit));
+        let unit = self.temp();
+        self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
+        return some(unit);
+    }
+    // `arr.set(index, value)`: index (i64) then value (element), then
+    // `ArraySet`; the reference returns Unit through a trailing const.
+    if (method.name == "set" && args.len() == 2) {
+        var index = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MI64))) {
+            case some(reg) => { index = reg; }
+            case none => { return none; }
+        }
+        var stored = 0;
+        match (self.lower_expr(args[1], some(elem))) {
+            case some(reg) => { stored = reg; }
+            case none => { return none; }
+        }
+        self.emit(mir::MirInstr::IArraySet(elem, value, index, stored));
+        let unit = self.temp();
+        self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
+        return some(unit);
+    }
+    // `arr.pop()` -> `Option<T>`: mirror the reference slot/block order
+    // (slot, len, zero, cmp, cond_br, ok/empty/join).
+    if (method.name == "pop" && args.len() == 0) {
+        let ret = mir::MirTy::MPtr(mir::MirTy::MEnum(
+            "Option<" + mir::mir_ty_text(elem) + ">"));
+        let slot = self.alloc_slot(ret, "pop");
+        let len = self.temp();
+        self.emit(mir::MirInstr::IArrayLen(len, mir::MirTy::MI64, value));
+        let zero = self.temp();
+        self.emit(mir::MirInstr::IConst(zero, mir::MirTy::MI64, mir::Const::CInt(0)));
+        let has = self.temp();
+        self.emit(mir::MirInstr::ICompare(has, mir::MirTy::MI64, mir::CmpPred::CGt,
+            len, zero));
+        let ok_block = self.new_block();
+        let empty_block = self.new_block();
+        let join = self.new_block();
+        self.terminate(mir::MirTerm::TCondBr(has, ok_block, empty_block));
+        self.switch_to(ok_block);
+        var pop_args: [Int] = [];
+        pop_args.push(value);
+        let popped = self.temp();
+        self.emit(mir::MirInstr::ICall(some(popped), "tess_mir_array_pop",
+            pop_args, elem));
+        var some_payload: [Int] = [];
+        some_payload.push(popped);
+        let some_value = self.temp();
+        self.emit(mir::MirInstr::IEnumNew(some_value, ret, 0, some_payload));
+        let some_addr = self.emit_stack_addr(slot, ret);
+        self.emit(mir::MirInstr::IStore(ret, some_addr, some_value));
+        self.terminate(mir::MirTerm::TGoto(join));
+        self.switch_to(empty_block);
+        var none_payload: [Int] = [];
+        let none_value = self.temp();
+        self.emit(mir::MirInstr::IEnumNew(none_value, ret, 1, none_payload));
+        let none_addr = self.emit_stack_addr(slot, ret);
+        self.emit(mir::MirInstr::IStore(ret, none_addr, none_value));
+        self.terminate(mir::MirTerm::TGoto(join));
+        self.switch_to(join);
+        let load_addr = self.emit_stack_addr(slot, ret);
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ILoad(dst, ret, load_addr));
+        return some(dst);
+    }
+    // `arr.sort()`: kind is fixed by the element type (String=2,
+    // Bool/unsigned integer=1, otherwise 0), matching the reference.
+    if (method.name == "sort" && args.len() == 0) {
+        var kind = 0;
+        match (elem) {
+            case MString => { kind = 2; }
+            case MBool => { kind = 1; }
+            default => {
+                if (mir::mir_ty_is_integer(elem) && !mir::mir_ty_is_signed(elem)) {
+                    kind = 1;
+                }
+            }
+        }
+        let size = self.temp();
+        self.emit(mir::MirInstr::IConst(size, mir::MirTy::MI64, mir::Const::CInt(8)));
+        let kind_reg = self.temp();
+        self.emit(mir::MirInstr::IConst(kind_reg, mir::MirTy::MI64,
+            mir::Const::CInt(kind)));
+        var call_args: [Int] = [];
+        call_args.push(value);
+        call_args.push(size);
+        call_args.push(kind_reg);
+        self.emit(mir::MirInstr::ICall(none, "tess_array_sort", call_args,
+            mir::MirTy::MUnit));
+        let unit = self.temp();
+        self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
+        return some(unit);
+    }
+    // `arr.contains(value)`: pick the runtime helper by element type,
+    // bitcasting floats to their raw i64 bits like the reference.
+    if (method.name == "contains" && args.len() == 1) {
+        var needle = 0;
+        match (self.lower_expr(args[0], some(elem))) {
+            case some(reg) => { needle = reg; }
+            case none => { return none; }
+        }
+        var symbol = "tess_array_contains_ptr";
+        var use_int = false;
+        var int_value = needle;
+        match (elem) {
+            case MString => { symbol = "tess_array_contains_str"; }
+            case MF32 => {
+                int_value = self.temp();
+                self.emit(mir::MirInstr::ICast(int_value, elem, mir::MirTy::MI64,
+                    mir::CastKind::KBitcast, needle));
+                use_int = true;
+            }
+            case MF64 => {
+                int_value = self.temp();
+                self.emit(mir::MirInstr::ICast(int_value, elem, mir::MirTy::MI64,
+                    mir::CastKind::KBitcast, needle));
+                use_int = true;
+            }
+            case MBool => { use_int = true; }
+            case MChar => { use_int = true; }
+            default => {
+                if (mir::mir_ty_is_integer(elem)) {
+                    use_int = true;
+                }
+            }
+        }
+        var call_args: [Int] = [];
+        call_args.push(value);
+        call_args.push(int_value);
+        if (use_int) {
+            symbol = "tess_array_contains_int";
+            let eight = self.temp();
+            self.emit(mir::MirInstr::IConst(eight, mir::MirTy::MI64,
+                mir::Const::CInt(8)));
+            call_args.push(eight);
+        }
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ICall(some(dst), symbol, call_args,
+            mir::MirTy::MBool));
+        return some(dst);
+    }
+    // `arr.slice(start, end)`: element size 8; `String` payloads are
+    // retained by the runtime copy (retain=1).
+    if (method.name == "slice" && args.len() == 2) {
+        var start = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MI64))) {
+            case some(reg) => { start = reg; }
+            case none => { return none; }
+        }
+        var end = 0;
+        match (self.lower_expr(args[1], some(mir::MirTy::MI64))) {
+            case some(reg) => { end = reg; }
+            case none => { return none; }
+        }
+        let eight = self.temp();
+        self.emit(mir::MirInstr::IConst(eight, mir::MirTy::MI64, mir::Const::CInt(8)));
+        var retain = 0;
+        match (elem) {
+            case MString => { retain = 1; }
+            default => {}
+        }
+        let retain_reg = self.temp();
+        self.emit(mir::MirInstr::IConst(retain_reg, mir::MirTy::MI64,
+            mir::Const::CInt(retain)));
+        var call_args: [Int] = [];
+        call_args.push(value);
+        call_args.push(start);
+        call_args.push(end);
+        call_args.push(eight);
+        call_args.push(retain_reg);
+        let ret = mir::MirTy::MPtr(mir::MirTy::MArray(elem));
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ICall(some(dst), "tess_array_slice", call_args, ret));
         return some(dst);
     }
     self.fail("array method `" + method.name + "` is not supported by the bootstrap M23C slice",

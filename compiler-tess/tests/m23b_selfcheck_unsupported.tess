@@ -1,9 +1,9 @@
 /// M23B self-check driver (fail-closed path).
 ///
-/// Builds a MIR program containing `IArraySet`, which the M23B/M23C assembly
-/// slice does not implement yet (index assignment stays closed), and prints
-/// the emitter errors. The Rust integration test asserts the output contains
-/// `E4008` and no assembly.
+/// Builds a MIR program containing `ICallIndirect`, which the M23B/M23C
+/// assembly slice does not implement yet (indirect calls stay closed), and
+/// prints the emitter errors. The Rust integration test asserts the output
+/// contains `E4008` and no assembly.
 
 import "../src/15_ast.tess" as ast;
 import "../src/100_mir.tess" as mir;
@@ -13,7 +13,9 @@ pub fn main() -> Unit {
     let span = ast::Span { line: 1, col: 1, end_line: 1, end_col: 2 };
 
     var instrs: [mir::MirInstr] = [];
-    instrs.push(mir::MirInstr::IArraySet(mir::MirTy::MI64, 0, 1, 2));
+    var params_ty: [mir::MirTy] = [];
+    params_ty.push(mir::MirTy::MI64);
+    instrs.push(mir::MirInstr::ICallIndirect(none, 1, [], params_ty, mir::MirTy::MI64));
     var blocks: [mir::MirBlock] = [];
     blocks.push(mir::MirBlock {
         label: 0,

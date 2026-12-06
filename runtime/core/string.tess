@@ -103,7 +103,13 @@ pub fn tess_str_retain(value: Int) -> Int {
     if (value != 0) {
         unsafe {
             let count: Int = load_i64(value);
-            store_i64(value, count + 1);
+            // String literals carry the immortal refcount sentinel emitted by
+            // the code generator (`0x7fffffffffffffff`). Incrementing it would
+            // overflow checked arithmetic (R1001), so immortal strings are a
+            // no-op for retain/release, matching the sentinel contract.
+            if (count > 0 && count != 0x7fffffffffffffff) {
+                store_i64(value, count + 1);
+            }
         };
     }
     return value;
@@ -117,6 +123,10 @@ pub fn tess_str_release(value: Int) -> Unit {
     unsafe {
         count = load_i64(value);
     };
+    // Immortal string literals are never freed or decremented.
+    if (count <= 0 || count == 0x7fffffffffffffff) {
+        return;
+    }
     if (count == 1) {
         __tess_free(rt_str_data(value));
         __tess_free(value);

@@ -1,0 +1,46 @@
+/// M23C ninth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/arrays_methods.tess` (the
+/// source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "fn main() -> Unit {\n    var values: [Int] = [3, 1, 2];\n    values.push(5);\n    values.set(0, 9);\n    print(format(\"{} {} {} {}\\n\", values.len(), values[0], values[2], values[3]));\n    values.sort();\n    print(format(\"{} {} {} {}\\n\", values[0], values[1], values[2], values[3]));\n    print(format(\"{} {}\\n\", values.contains(2), values.contains(7)));\n    let sliced = values.slice(1, 3);\n    print(format(\"{} {} {}\\n\", sliced.len(), sliced[0], sliced[1]));\n    let last = values.pop();\n    match (last) {\n        case some(item) => {\n            print(format(\"pop={}\\n\", item));\n        }\n        case none => {\n            print(\"pop=none\\n\");\n        }\n    }\n    var empty: [Int] = [];\n    let nothing = empty.pop();\n    match (nothing) {\n        case some(item) => {\n            print(format(\"none={}\\n\", item));\n        }\n        case none => {\n            print(\"none\\n\");\n        }\n    }\n    print(format(\"{}\\n\", values.len()));\n\n    var names: [String] = [\"b\", \"a\", \"c\"];\n    names.sort();\n    print(format(\"{} {} {}\\n\", names[0], names[1], names[2]));\n    print(format(\"{} {}\\n\", names.contains(\"a\"), names.contains(\"z\")));\n    let head = names.slice(0, 2);\n    print(format(\"{} {} {}\\n\", head.len(), head[0], head[1]));\n\n    var reals: [Float64] = [2.5];\n    print(format(\"{}\\n\", reals.contains(2.5)));\n\n    var flags: [Bool] = [true, false];\n    flags.sort();\n    print(format(\"{} {}\\n\", flags[0], flags[1]));\n\n    var counts: [UInt8] = [2, 1];\n    counts.sort();\n    print(format(\"{} {}\\n\", counts[0], counts[1]));\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program(lowered.program, false, false);
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

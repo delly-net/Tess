@@ -927,6 +927,26 @@ pub fn emit_array_get(self: &var Self, dst: Int, array: Int, index: Int) -> AsmT
     return asm_text(out);
 }
 
+/// `array_set` sequence, mirroring the reference backend byte-for-byte
+/// (v0.5 M23C ninth slice): bounds-check the index like `array_get`, then
+/// load the value into `%r10` and store it at `8(%rax) + index*8`.
+pub fn emit_array_set(self: &var Self, array: Int, index: Int, value: Int) -> AsmText {
+    var out = self.load(array, "%rax");
+    out = out + "\tmovq (%rax), %rdx\n";
+    out = out + self.load(index, "%rcx");
+    let bounds_ok = self.fresh("bounds");
+    out = out + "\tcmpq %rdx, %rcx\n";
+    out = out + "\tjb " + bounds_ok + "\n";
+    out = out + "\tmovq %rcx, " + target::gp_reg(self.abi, 0) + "\n";
+    out = out + "\tmovq %rdx, " + target::gp_reg(self.abi, 1) + "\n";
+    out = out + "\tcall tess_panic_bounds\n";
+    out = out + bounds_ok + ":\n";
+    out = out + self.load(value, "%r10");
+    out = out + "\tmovq 8(%rax), %rax\n";
+    out = out + "\tmovq %r10, (%rax, %rcx, 8)\n";
+    return asm_text(out);
+}
+
 pub fn ty_of(self: &Self, reg: Int) -> mir::MirTy? {
     if (reg >= 0 && reg < self.reg_known.len() && self.reg_known[reg]) {
         return some(self.reg_types[reg]);
@@ -1093,6 +1113,9 @@ pub fn emit_instr(self: &var Self, instr: mir::MirInstr) -> AsmText {
         }
         case IArrayGet(dst, _, array, index) => {
             return self.emit_array_get(dst, array, index);
+        }
+        case IArraySet(_, array, index, value) => {
+            return self.emit_array_set(array, index, value);
         }
         case IStructNew(dst, ty, fields) => {
             return self.emit_struct_new(dst, ty, fields);
