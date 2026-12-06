@@ -1180,19 +1180,15 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_assign(&mut self, item: &crate::ast::AssignStmt) -> Result<(), Diagnostic> {
-        // Whole-element array assignment (`xs[i] = v`) is lowered directly to
-        // `ArraySet`: the element address is not modelled as a place yet, and
-        // the MIR/runtime already handle bounds checks in `array_set`. The
-        // operand order (array, index, value) matches an index read so the
-        // bootstrap lowering can mirror it instruction for instruction.
+        // Array element assignment (`xs[i] = v` and compound `xs[i] += v`) is
+        // lowered directly to `ArrayGet`/`ArraySet`: the element address is
+        // not modelled as a place yet, and the MIR/runtime already handle
+        // bounds checks in `array_set`. The operand order (array, index, value)
+        // matches an index read so the bootstrap lowering can mirror it
+        // instruction for instruction. Compound forms read the current value
+        // after evaluating the right-hand side, matching the generic place
+        // path (`lower_place` → rhs → load → binary → store).
         if let ExprKind::Index { target, index } = &item.target.kind {
-            if item.op != AssignOp::Assign {
-                return Err(Diagnostic::error(
-                    "E4008",
-                    "compound assignment to an array element is not supported by the MIR backend yet",
-                    item.target.span,
-                ));
-            }
             let array = self.lower_expr(target, None)?;
             let index = self.lower_expr(index, Some(&MirTy::I64))?;
             let array_ty = self.expr_ty(target, None).ok_or_else(|| {
@@ -1205,7 +1201,36 @@ impl<'a> Lowerer<'a> {
                     item.target.span,
                 )
             })?;
-            let value = self.lower_expr(&item.value, Some(&elem))?;
+            let rhs = self.lower_expr(&item.value, Some(&elem))?;
+            let value = if item.op == AssignOp::Assign {
+                rhs
+            } else {
+                let op = match item.op {
+                    AssignOp::AddAssign => BinOp::Add,
+                    AssignOp::SubAssign => BinOp::Sub,
+                    AssignOp::MulAssign => BinOp::Mul,
+                    AssignOp::DivAssign => BinOp::Div,
+                    AssignOp::RemAssign => BinOp::Rem,
+                    AssignOp::Assign => unreachable!(),
+                };
+                let current = self.temp();
+                self.emit(MirInstr::ArrayGet {
+                    dst: current,
+                    ty: elem.clone(),
+                    array,
+                    index,
+                });
+                let dst = self.temp();
+                self.emit(MirInstr::Binary {
+                    dst,
+                    ty: elem.clone(),
+                    op,
+                    lhs: current,
+                    rhs,
+                    checked: elem.is_integer() && op.is_checked(),
+                });
+                dst
+            };
             self.emit(MirInstr::ArraySet {
                 ty: elem,
                 array,
@@ -1346,13 +1371,13 @@ impl<'a> Lowerer<'a> {
                     Diagnostic::error("E4008", "index assignment requires an array", expr.span)
                 })?;
                 // The array element address is not modelled explicitly yet.
-                // Whole-element `xs[i] = v` is handled by `lower_assign`
-                // through `ArraySet`; only compound forms reach this place
-                // path, and they stay failed closed.
+                // Element assignments (`xs[i] = v` and `xs[i] += v`) are
+                // handled by `lower_assign` through `ArrayGet`/`ArraySet`;
+                // taking the address of an element still fails closed.
                 let _ = (array, index, elem);
                 Err(Diagnostic::error(
                     "E4008",
-                    "compound assignment to an array element is not supported by the MIR backend yet",
+                    "cannot take the address of an array element in MIR lowering",
                     expr.span,
                 ))
             }

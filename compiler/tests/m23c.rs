@@ -941,15 +941,18 @@ fn bootstrap_array_runs() {
 }
 
 #[test]
-fn bootstrap_compound_array_index_assignment_fails_closed() {
+fn bootstrap_compound_array_index_fixed_array_fails_closed() {
+    // Fixed-size array annotations (`[Int; N]`) are still unsupported, so a
+    // compound index assignment on one remains failed closed even though the
+    // dynamic-array form is now lowered.
     let compiler = bootstrap_compiler();
     let dir = temp_dir("array-neg");
-    let source = dir.join("index_assign.tess");
+    let source = dir.join("fixed_index_assign.tess");
     fs::write(
         &source,
         "fn main() -> Unit {\n\
-         \x20   var xs: [Int] = [1, 2];\n\
-         \x20   xs[0] += 5;\n\
+         \x20   var ys: [Int; 3] = [7; 3];\n\
+         \x20   ys[0] += 1;\n\
          \x20   return;\n\
          }\n",
     )
@@ -967,7 +970,7 @@ fn bootstrap_compound_array_index_assignment_fails_closed() {
         .expect("run bootstrap build");
     assert!(
         !result.status.success(),
-        "compound index assignment must fail closed"
+        "fixed-size compound index assignment must fail closed"
     );
     assert_eq!(result.status.code(), Some(1), "lowering errors exit 1");
     let stderr = String::from_utf8_lossy(&result.stderr);
@@ -1559,6 +1562,105 @@ fn bootstrap_array_get_method_fails_closed() {
     assert!(
         !output_path.with_extension("mir").exists(),
         "failed lowering must not leave a partial MIR file"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M23C eleventh slice: compound array index assignment (`xs[i] += v`)
+// ---------------------------------------------------------------------------
+
+fn compound_index_assign_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("compound_index_assign.tess")
+}
+
+#[test]
+fn bootstrap_compound_index_assign_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("compound-index-assign-mir");
+    let source = compound_index_assign_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for compound index assignment fixture"
+    );
+}
+
+#[test]
+fn bootstrap_compound_index_assign_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("compound-index-assign-asm");
+    let source = compound_index_assign_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for compound index assignment fixture"
+    );
+}
+
+#[test]
+fn bootstrap_compound_index_assign_win64_asm_matches_reference() {
+    let dir = temp_dir("compound-index-assign-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_compound_index_assign_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(
+        &compound_index_assign_fixture(),
+        "x86_64-pc-windows-msvc",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for compound index assignment fixture"
+    );
+}
+
+#[test]
+fn bootstrap_compound_index_assign_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("compound-index-assign-run");
+    let source = compound_index_assign_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, "1 25 3\n4 25 2\n4 5 0\n15\n1.75\n253\n");
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app).output().expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), output);
+}
+
+#[test]
+fn bootstrap_compound_index_assign_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("compound-index-assign-deterministic");
+    let source = compound_index_assign_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
     );
 }
 

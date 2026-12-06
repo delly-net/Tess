@@ -3044,16 +3044,12 @@ pub fn lower_assign(
     op: String,
     value: ast::Expr,
 ) -> Unit {
-    // Whole-element array assignment (`xs[i] = v`): mirror the reference
-    // lowering instruction for instruction, in the same operand order as an
-    // index read (array, index, value). Compound forms stay failed closed.
+    // Array element assignment (`xs[i] = v` and compound `xs[i] += v`):
+    // mirror the reference lowering instruction for instruction, in the same
+    // operand order as an index read (array, index, value). Compound forms
+    // read the current value after evaluating the right-hand side.
     match (target.kind) {
         case EIndex(array_expr, index_expr) => {
-            if (op != "=") {
-                self.fail("compound assignment to an array element is not supported by the MIR backend yet",
-                    target.span);
-                return;
-            }
             var array = 0;
             match (self.lower_expr(array_expr, none)) {
                 case some(reg) => { array = reg; }
@@ -3085,7 +3081,26 @@ pub fn lower_assign(
                 case some(reg) => { rhs = reg; }
                 case none => { return; }
             }
-            self.emit(mir::MirInstr::IArraySet(elem_ty, array, index, rhs));
+            var stored = rhs;
+            if (op != "=") {
+                let current = self.temp();
+                self.emit(mir::MirInstr::IArrayGet(current, elem_ty, array, index));
+                var bin = mir::BinOp::BAdd;
+                if (op == "-=") { bin = mir::BinOp::BSub; }
+                else if (op == "*=") { bin = mir::BinOp::BMul; }
+                else if (op == "/=") { bin = mir::BinOp::BDiv; }
+                else if (op == "%=") { bin = mir::BinOp::BRem; }
+                else if (op != "+=") {
+                    self.fail("unsupported assignment operator `" + op + "`", stmt.span);
+                    return;
+                }
+                let checked = mir::mir_ty_is_integer(elem_ty)
+                    && mir::bin_op_is_checked(bin);
+                let dst = self.temp();
+                self.emit(mir::MirInstr::IBinary(dst, elem_ty, bin, current, rhs, checked));
+                stored = dst;
+            }
+            self.emit(mir::MirInstr::IArraySet(elem_ty, array, index, stored));
             return;
         }
         default => {}
