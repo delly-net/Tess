@@ -2219,20 +2219,150 @@ fn bootstrap_std_fs_emit_is_deterministic() {
     assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
 }
 
+// ---------------------------------------------------------------------------
+// M23C sixteenth slice: `std::process` calls
+// (run/spawn/poll/read/write/wait/close_stdin/stdin_read/stdout_write)
+// ---------------------------------------------------------------------------
+
+fn std_process_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("std_process.tess")
+}
+
 #[test]
-fn bootstrap_std_process_call_fails_closed() {
+fn bootstrap_std_process_mir_matches_reference() {
     let compiler = bootstrap_compiler();
-    let dir = temp_dir("std-process-neg");
-    let source = dir.join("std_process_unsupported.tess");
+    let dir = temp_dir("std-process-mir");
+    let source = std_process_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for std::process fixture"
+    );
+}
+
+#[test]
+fn bootstrap_std_process_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-process-asm");
+    let source = std_process_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for std::process fixture"
+    );
+}
+
+#[test]
+fn bootstrap_std_process_win64_asm_matches_reference() {
+    let dir = temp_dir("std-process-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_std_process_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&std_process_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for std::process fixture"
+    );
+}
+
+#[test]
+fn bootstrap_std_process_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-process-run");
+    let source = std_process_fixture();
+    let expected = "code 0\nstdout hello-m23c\nbad true\nstderr true\nspawn true\n\
+                    written 0\nwait 0\nstream spawned\nstdout-write\nflushed 0\n\
+                    stdin 0\ndone\n";
+
+    let boot_dir = dir.join("boot");
+    fs::create_dir_all(&boot_dir).expect("create bootstrap run dir");
+    let boot_app = dir.join("boot-app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&boot_app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let output = Command::new(&boot_app)
+        .current_dir(&boot_dir)
+        .output()
+        .expect("run bootstrap app");
+    assert!(
+        output.status.success(),
+        "bootstrap app failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+
+    let reference_dir = dir.join("reference");
+    fs::create_dir_all(&reference_dir).expect("create reference run dir");
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .current_dir(&reference_dir)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), expected);
+}
+
+#[test]
+fn bootstrap_std_process_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-process-deterministic");
+    let source = std_process_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
+}
+
+#[test]
+fn bootstrap_std_dynlib_call_fails_closed() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-dynlib-neg");
+    let source = dir.join("std_dynlib_unsupported.tess");
     fs::write(
         &source,
-        "import std::process;\n\nfn main() -> Unit {\n\
-         \x20   let output = process::run(\"true\", []);\n\
+        "import std::dynlib;\n\nfn main() -> Unit {\n\
+         \x20   let module = dynlib::open(\"libc.so.6\");\n\
          \x20   print(\"done\\n\");\n\
          \x20   return;\n\
          }\n",
     )
-    .expect("write std::process fixture");
+    .expect("write std::dynlib fixture");
     let output_path = dir.join("neg");
     let result = Command::new(compiler)
         .arg("build")
@@ -2246,7 +2376,7 @@ fn bootstrap_std_process_call_fails_closed() {
         .expect("run bootstrap build");
     assert!(
         !result.status.success(),
-        "`std::process::run` must fail closed"
+        "`std::dynlib::abi_version` must fail closed"
     );
     assert_eq!(result.status.code(), Some(1), "lowering errors exit 1");
     let stderr = String::from_utf8_lossy(&result.stderr);

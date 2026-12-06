@@ -719,6 +719,31 @@ pub fn struct_type_name(ty: mir::MirTy) -> String? {
     }
 }
 
+/// Field type of the prelude/runtime records that are opaque to the
+/// source-level struct table (mirrors `lower.rs::lower_field`): `Error` is
+/// `{i64 code, TessStr *message}` and `Output` is
+/// `{i64 code, TessStr *stdout, TessStr *stderr}` (v0.5 M23C sixteenth slice).
+pub fn opaque_field_ty(struct_name: String, field_name: String) -> mir::MirTy? {
+    if (struct_name == "Error") {
+        if (field_name == "code") { return some(mir::MirTy::MI64); }
+        if (field_name == "message") { return some(mir::MirTy::MString); }
+    }
+    if (struct_name == "Output") {
+        if (field_name == "code") { return some(mir::MirTy::MI64); }
+        if (field_name == "stdout") { return some(mir::MirTy::MString); }
+        if (field_name == "stderr") { return some(mir::MirTy::MString); }
+    }
+    return none;
+}
+
+/// Byte offset of an opaque record field (`Error`/`Output`, 8 bytes per slot).
+pub fn opaque_field_offset(struct_name: String, field_name: String) -> Int {
+    if (field_name == "code") { return 0; }
+    if (field_name == "message" || field_name == "stdout") { return 8; }
+    if (field_name == "stderr") { return 16; }
+    return 0;
+}
+
 /// True for `ptr<ptr<struct<...>>>`, i.e. a `&Struct`/`&var Struct` slot whose
 /// heap pointer must be loaded once before a field operation.
 pub fn is_ref_struct(ty: mir::MirTy) -> Bool {
@@ -1313,6 +1338,10 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
                 case some(receiver_ty) => {
                     match (struct_type_name(receiver_ty)) {
                         case some(name) => {
+                            match (opaque_field_ty(name, field.name)) {
+                                case some(ty) => { return some(ty); }
+                                case none => {}
+                            }
                             match (find_struct(self.structs, name)) {
                                 case some(info) => {
                                     match (struct_field(info, field.name)) {
@@ -1917,6 +1946,20 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                     self.fail("field access requires a struct receiver", expr.span);
                     return none;
                 }
+            }
+            match (opaque_field_ty(struct_name, field.name)) {
+                case some(field_ty) => {
+                    let dst = self.temp();
+                    self.emit(mir::MirInstr::IFieldGet(dst, field_ty, base,
+                        opaque_field_offset(struct_name, field.name)));
+                    return some(dst);
+                }
+                case none => {}
+            }
+            if (struct_name == "Output" || struct_name == "Error") {
+                self.fail("unknown field `" + field.name + "` on `"
+                    + struct_name + "`", expr.span);
+                return none;
             }
             match (find_struct(self.structs, struct_name)) {
                 case some(info) => {
@@ -2978,6 +3021,26 @@ pub fn std_call_ty(self: &Self, module: String, function: String, hint: mir::Mir
         }
         return none;
     }
+    if (module == "process") {
+        if (function == "run") {
+            if (enum_hint_base(hint) == "Result") {
+                return hint;
+            }
+            return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                "Result<ptr<struct<Output>>,ptr<struct<Error>>>")));
+        }
+        if (function == "read" || function == "stdin_read") {
+            return some(mir::MirTy::MString);
+        }
+        if (function == "close_stdin") {
+            return some(mir::MirTy::MUnit);
+        }
+        if (function == "spawn" || function == "poll" || function == "write"
+            || function == "wait" || function == "stdout_write") {
+            return some(mir::MirTy::MI64);
+        }
+        return none;
+    }
     return none;
 }
 
@@ -3001,6 +3064,9 @@ pub fn lower_std_call(
     }
     if (module == "fs") {
         return self.lower_std_fs(expr, function, args, ret);
+    }
+    if (module == "process") {
+        return self.lower_std_process(expr, function, args, ret);
     }
     self.fail("`std::" + module + "::" + function
         + "` is not supported by the MIR backend yet", expr.span);
@@ -3348,8 +3414,9 @@ pub fn std_make_enum(self: &var Self, ty: mir::MirTy, tag: Int, payload: [Int]) 
 
 /// Build `Ok(...)`/`Err(...)` with an explicit merge block (mirrors
 /// `lower.rs::build_result`). `kind` selects the `Ok` payload: `"unit"` (no
-/// operand), `"string"` (`buffer` + `out_slot`) or `"array"` (`array` `i64`
-/// bitcast to `[String]`).
+/// operand), `"string"` (`buffer` + `out_slot`), `"array"` (`array` `i64`
+/// bitcast to `[String]`) or `"output"` (`array` `i64` bitcast to
+/// `ptr<struct<Output>>`).
 pub fn build_std_result(
     self: &var Self,
     result_ty: mir::MirTy,
@@ -3390,6 +3457,12 @@ pub fn build_std_result(
     if (kind == "array") {
         let elem_array = mir::MirTy::MArray(mir::MirTy::MString);
         let cast = self.std_bitcast(array, mir::MirTy::MI64, elem_array);
+        ok_payload.push(cast);
+        ok_value = self.std_make_enum(result_ty, 0, ok_payload);
+    }
+    if (kind == "output") {
+        let output_ty = mir::MirTy::MPtr(mir::MirTy::MStruct("Output"));
+        let cast = self.std_bitcast(array, mir::MirTy::MI64, output_ty);
         ok_payload.push(cast);
         ok_value = self.std_make_enum(result_ty, 0, ok_payload);
     }
@@ -3613,6 +3686,176 @@ pub fn lower_std_fs(
             0, 0, array));
     }
     self.fail("`fs::" + function + "` is not supported by the MIR backend yet",
+        expr.span);
+    return none;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in `std::process` calls (v0.5 M23C sixteenth slice)
+// ---------------------------------------------------------------------------
+
+/// `std::process` calls (mirrors `lower.rs::lower_std_process`). The streaming
+/// helpers map one-to-one onto runtime primitives; `run` builds
+/// `Result<Output, Error>` through the shared `build_std_result` helper.
+pub fn lower_std_process(
+    self: &var Self,
+    expr: ast::Expr,
+    function: String,
+    args: [ast::Expr],
+    ret: mir::MirTy,
+) -> Int? {
+    if (function == "run" || function == "spawn") {
+        if (args.len() != 2) {
+            self.fail("`" + function + "` expects 2 argument(s)", expr.span);
+            return none;
+        }
+        var program = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { program = value; }
+            case none => { return none; }
+        }
+        let list_ty = mir::MirTy::MPtr(mir::MirTy::MArray(mir::MirTy::MString));
+        var list = 0;
+        match (self.lower_expr(args[1], some(list_ty))) {
+            case some(value) => { list = value; }
+            case none => { return none; }
+        }
+        let parts = self.std_string_parts(program);
+        var call_args: [Int] = [];
+        call_args.push(parts[0]);
+        call_args.push(parts[1]);
+        call_args.push(list);
+        if (function == "spawn") {
+            return some(self.std_call_value("tess_proc_spawn", call_args,
+                mir::MirTy::MI64));
+        }
+        let result = self.std_call_value("tess_process_run", call_args,
+            mir::MirTy::MI64);
+        let zero = self.std_int_const(0);
+        let is_null = self.temp();
+        self.emit(mir::MirInstr::ICompare(is_null, mir::MirTy::MI64,
+            mir::CmpPred::CEq, result, zero));
+        return some(self.build_std_result(ret, is_null, expr.span, "output",
+            0, 0, result));
+    }
+    if (function == "poll") {
+        if (args.len() != 2) {
+            self.fail("`poll` expects 2 argument(s)", expr.span);
+            return none;
+        }
+        var handle = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MI64))) {
+            case some(value) => { handle = value; }
+            case none => { return none; }
+        }
+        var timeout = 0;
+        match (self.lower_expr(args[1], some(mir::MirTy::MI64))) {
+            case some(value) => { timeout = value; }
+            case none => { return none; }
+        }
+        var call_args: [Int] = [];
+        call_args.push(handle);
+        call_args.push(timeout);
+        return some(self.std_call_value("tess_stdio_poll", call_args,
+            mir::MirTy::MI64));
+    }
+    if (function == "read" || function == "stdin_read") {
+        if (args.len() != 1 && function == "stdin_read") {
+            self.fail("`stdin_read` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        if (args.len() != 2 && function == "read") {
+            self.fail("`read` expects 2 argument(s)", expr.span);
+            return none;
+        }
+        var call_args: [Int] = [];
+        if (function == "read") {
+            var handle = 0;
+            match (self.lower_expr(args[0], some(mir::MirTy::MI64))) {
+                case some(value) => { handle = value; }
+                case none => { return none; }
+            }
+            var max_bytes = 0;
+            match (self.lower_expr(args[1], some(mir::MirTy::MI64))) {
+                case some(value) => { max_bytes = value; }
+                case none => { return none; }
+            }
+            call_args.push(handle);
+            call_args.push(max_bytes);
+        }
+        if (function == "stdin_read") {
+            var max_bytes = 0;
+            match (self.lower_expr(args[0], some(mir::MirTy::MI64))) {
+                case some(value) => { max_bytes = value; }
+                case none => { return none; }
+            }
+            call_args.push(max_bytes);
+        }
+        let out_slot = self.alloc_slot(mir::MirTy::MI64, "std_process_out_len");
+        let out_ptr = self.emit_stack_addr(out_slot, mir::MirTy::MI64);
+        call_args.push(out_ptr);
+        var symbol = "tess_stdin_read_chunk";
+        if (function == "read") {
+            symbol = "tess_proc_read_chunk";
+        }
+        return some(self.std_call_value(symbol, call_args, mir::MirTy::MString));
+    }
+    if (function == "write") {
+        if (args.len() != 2) {
+            self.fail("`write` expects 2 argument(s)", expr.span);
+            return none;
+        }
+        var handle = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MI64))) {
+            case some(value) => { handle = value; }
+            case none => { return none; }
+        }
+        var text = 0;
+        match (self.lower_expr(args[1], some(mir::MirTy::MString))) {
+            case some(value) => { text = value; }
+            case none => { return none; }
+        }
+        var call_args: [Int] = [];
+        call_args.push(handle);
+        call_args.push(text);
+        return some(self.std_call_value("tess_proc_write_str", call_args,
+            mir::MirTy::MI64));
+    }
+    if (function == "wait" || function == "close_stdin") {
+        if (args.len() != 1) {
+            self.fail("`" + function + "` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var handle = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MI64))) {
+            case some(value) => { handle = value; }
+            case none => { return none; }
+        }
+        var call_args: [Int] = [];
+        call_args.push(handle);
+        if (function == "close_stdin") {
+            self.std_call_void("tess_proc_close_stdin", call_args);
+            return some(self.std_unit_const());
+        }
+        return some(self.std_call_value("tess_proc_wait", call_args,
+            mir::MirTy::MI64));
+    }
+    if (function == "stdout_write") {
+        if (args.len() != 1) {
+            self.fail("`stdout_write` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var text = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { text = value; }
+            case none => { return none; }
+        }
+        var call_args: [Int] = [];
+        call_args.push(text);
+        return some(self.std_call_value("tess_stdout_write_str", call_args,
+            mir::MirTy::MI64));
+    }
+    self.fail("`process::" + function + "` is not supported by the MIR backend yet",
         expr.span);
     return none;
 }
@@ -3933,6 +4176,51 @@ pub fn lower_binary(
     }
     if (op == "&&" || op == "||") {
         return self.lower_logic(expr, op, left, right);
+    }
+    match (ty) {
+        case MString => {
+            // String concatenation and comparison are runtime operations, not
+            // machine arithmetic (mirrors `lower.rs::lower_binary`).
+            var lhs = 0;
+            match (self.lower_expr(left, some(mir::MirTy::MString))) {
+                case some(value) => { lhs = value; }
+                case none => { return none; }
+            }
+            var rhs = 0;
+            match (self.lower_expr(right, some(mir::MirTy::MString))) {
+                case some(value) => { rhs = value; }
+                case none => { return none; }
+            }
+            if (op == "+") {
+                var call_args: [Int] = [];
+                call_args.push(lhs);
+                call_args.push(rhs);
+                return some(self.std_call_value("tess_str_concat", call_args,
+                    mir::MirTy::MString));
+            }
+            if (op == "==" || op == "!=" || op == "<" || op == "<="
+                || op == ">" || op == ">=") {
+                var call_args: [Int] = [];
+                call_args.push(lhs);
+                call_args.push(rhs);
+                let ordering = self.std_call_value("tess_str_cmp", call_args,
+                    mir::MirTy::MI64);
+                var pred = mir::CmpPred::CEq;
+                if (op == "!=") { pred = mir::CmpPred::CNe; }
+                else if (op == "<") { pred = mir::CmpPred::CLt; }
+                else if (op == "<=") { pred = mir::CmpPred::CLe; }
+                else if (op == ">") { pred = mir::CmpPred::CGt; }
+                else if (op == ">=") { pred = mir::CmpPred::CGe; }
+                let zero = self.std_int_const(0);
+                let dst = self.temp();
+                self.emit(mir::MirInstr::ICompare(dst, mir::MirTy::MI64, pred,
+                    ordering, zero));
+                return some(dst);
+            }
+            self.fail("unsupported String operator `" + op + "`", expr.span);
+            return none;
+        }
+        default => {}
     }
     match (self.lower_expr(left, some(ty))) {
         case some(lhs) => {

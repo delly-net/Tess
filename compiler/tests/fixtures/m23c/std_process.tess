@@ -1,0 +1,35 @@
+import std::process;
+
+fn main() -> Result<Unit, Error> {
+    let out = process::run("echo", ["hello-m23c"])?;
+    print(format("code {}\n", out.code));
+    print(format("stdout {}\n", out.stdout.trim()));
+    let bad = process::run("tess_missing_program_m23c", [])?;
+    print(format("bad {}\n", bad.code != 0));
+    print(format("stderr {}\n", bad.stderr.len() > 0));
+    let handle = process::spawn("cat", []);
+    print(format("spawn {}\n", handle != 0));
+    let written = process::write(handle, "spawned\n");
+    print(format("written {}\n", written));
+    process::close_stdin(handle);
+    var stream = "";
+    var done = 0;
+    while (done == 0) {
+        let mask = process::poll(handle, 1000);
+        if ((mask & 2) != 0) {
+            stream = stream + process::read(handle, 4096);
+        }
+        if ((mask & 4) != 0) {
+            done = 1;
+        }
+    }
+    let code = process::wait(handle);
+    print(format("wait {}\n", code));
+    print(format("stream {}\n", stream.trim()));
+    let flushed = process::stdout_write("stdout-write\n");
+    print(format("flushed {}\n", flushed));
+    let input = process::stdin_read(0);
+    print(format("stdin {}\n", input.len()));
+    print("done\n");
+    return ok(());
+}
