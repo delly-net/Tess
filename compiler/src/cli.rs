@@ -144,7 +144,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M23C)");
+                println!("tessc {VERSION} (M0-M23D)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -2578,7 +2578,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M23C, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M23D, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
