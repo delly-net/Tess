@@ -1,0 +1,46 @@
+/// M23C nineteenth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/generic_enum.tess` (the
+/// source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "enum Pair<A, B> {\n    Both(A, B),\n    Neither,\n}\n\nenum Holder<T> {\n    Has(T),\n    Empty,\n}\n\nenum Wrap {\n    One(Holder<Int>),\n    Nothing,\n}\n\nfn show(value: Holder<Int>) -> Unit {\n    match (value) {\n        case Has(v) => {\n            print(format(\"has {}\\n\", v));\n        }\n        case Empty => {\n            print(\"empty\\n\");\n        }\n    }\n    return;\n}\n\nfn main() -> Unit {\n    let p: Pair<Int, String> = Pair::Both(1, \"x\");\n    match (p) {\n        case Both(a, b) => {\n            print(format(\"{} {}\\n\", a, b));\n        }\n        case Neither => {\n            print(\"neither\\n\");\n        }\n    }\n    let h = Holder::Has(5);\n    show(h);\n    let e = Holder::Empty;\n    match (e) {\n        case Has(v) => {\n            print(\"unexpected\\n\");\n        }\n        case Empty => {\n            print(\"empty2\\n\");\n        }\n    }\n    let w = Wrap::One(Holder::Has(9));\n    match (w) {\n        case One(inner) => {\n            show(inner);\n        }\n        case Nothing => {\n            print(\"nothing\\n\");\n        }\n    }\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program(lowered.program, false, false);
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

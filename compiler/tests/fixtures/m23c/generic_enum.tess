@@ -1,0 +1,59 @@
+enum Pair<A, B> {
+    Both(A, B),
+    Neither,
+}
+
+enum Holder<T> {
+    Has(T),
+    Empty,
+}
+
+enum Wrap {
+    One(Holder<Int>),
+    Nothing,
+}
+
+fn show(value: Holder<Int>) -> Unit {
+    match (value) {
+        case Has(v) => {
+            print(format("has {}\n", v));
+        }
+        case Empty => {
+            print("empty\n");
+        }
+    }
+    return;
+}
+
+fn main() -> Unit {
+    let p: Pair<Int, String> = Pair::Both(1, "x");
+    match (p) {
+        case Both(a, b) => {
+            print(format("{} {}\n", a, b));
+        }
+        case Neither => {
+            print("neither\n");
+        }
+    }
+    let h = Holder::Has(5);
+    show(h);
+    let e = Holder::Empty;
+    match (e) {
+        case Has(v) => {
+            print("unexpected\n");
+        }
+        case Empty => {
+            print("empty2\n");
+        }
+    }
+    let w = Wrap::One(Holder::Has(9));
+    match (w) {
+        case One(inner) => {
+            show(inner);
+        }
+        case Nothing => {
+            print("nothing\n");
+        }
+    }
+    return;
+}

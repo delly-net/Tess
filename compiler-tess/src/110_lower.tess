@@ -22,7 +22,14 @@ pub struct MirFnSig {
 
 pub struct MirVar {
     pub var name: String,
+    /// Slot/load type (declaration type for generic-enum payload bindings).
     pub var ty: mir::MirTy,
+    /// Type used for expression typing decisions. Differs from `ty` for
+    /// generic-enum payload bindings whose declaration type is a generic
+    /// parameter: the reference checker reports the monomorphised argument
+    /// type even though the slot keeps `ptr<struct<T>>` (v0.5 M23C nineteenth
+    /// slice).
+    pub var val_ty: mir::MirTy,
     pub var slot: Int,
 }
 
@@ -55,11 +62,12 @@ pub struct MirEnumVariant {
     pub var payload: [ast::TypeExpr],
 }
 
-/// A non-generic enum declaration captured from the module graph (v0.5 M23C
-/// seventh slice). Generic enums are not collected; references to them fail
-/// closed instead of diverging from the reference monomorphisation.
+/// An enum declaration captured from the module graph (v0.5 M23C seventh
+/// slice). Generic enums keep their parameter names so construction can
+/// canonicalise the type as `Name<arg,...>` (v0.5 M23C nineteenth slice).
 pub struct MirEnumInfo {
     pub var name: String,
+    pub var generics: [String],
     pub var variants: [MirEnumVariant],
 }
 
@@ -221,11 +229,26 @@ pub fn lower_type_expr(
                 }
                 case none => {}
             }
-            // Non-generic user enums are heap objects too (v0.5 M23C seventh
-            // slice): `Name` is `ptr<enum<Name>>`.
+            // User enums are heap objects (v0.5 M23C seventh slice):
+            // `Name` is `ptr<enum<Name>>`. Generic instantiations keep the
+            // lowered type arguments in the canonical name (nineteenth
+            // slice), mirroring the reference `canonical_type_name`.
             match (find_enum_for_path(enums, path)) {
                 case some(info) => {
-                    return some(mir::MirTy::MPtr(mir::MirTy::MEnum(info.name)));
+                    if (args.len() == 0) {
+                        return some(mir::MirTy::MPtr(mir::MirTy::MEnum(info.name)));
+                    }
+                    var lowered: [mir::MirTy] = [];
+                    var a = 0;
+                    while (a < args.len()) {
+                        match (lower_type_expr(args[a], structs, enums)) {
+                            case some(ty) => { lowered.push(ty); }
+                            case none => { return none; }
+                        }
+                        a = a + 1;
+                    }
+                    return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                        canonical_enum_name(info.name, lowered))));
                 }
                 case none => {}
             }
@@ -303,28 +326,42 @@ pub fn find_struct_for_path(structs: [MirStructInfo], path: ast::Path) -> MirStr
     return find_struct(structs, path.segments[path.segments.len() - 1].name);
 }
 
-/// Collect non-generic enum declarations from the merged module graph (v0.5
-/// M23C seventh slice). Generic enums are skipped: the reference checker
-/// monomorphises them, and this slice fails closed rather than emitting a
-/// divergent layout.
+/// Generic parameter names of a declaration, in source order (v0.5 M23C
+/// nineteenth slice). Kept local so `110_lower` does not depend on `70_sema`.
+pub fn generic_param_names(params: [ast::GenericParam]) -> [String] {
+    var names: [String] = [];
+    var i = 0;
+    while (i < params.len()) {
+        names.push(params[i].name.name);
+        i = i + 1;
+    }
+    return names;
+}
+
+/// Collect enum declarations from the merged module graph (v0.5 M23C seventh
+/// slice). Generic enums are collected too (nineteenth slice); the reference
+/// checker monomorphises instantiation types and lowering only needs the
+/// declaration's generic names to canonicalise `Name<arg,...>`.
 pub fn collect_enums(program: ast::Program) -> [MirEnumInfo] {
     var enums: [MirEnumInfo] = [];
     var i = 0;
     while (i < program.decls.len()) {
         match (program.decls[i].kind) {
             case DEnum(name, params, variants) => {
-                if (params.len() == 0) {
-                    var lowered: [MirEnumVariant] = [];
-                    var v = 0;
-                    while (v < variants.len()) {
-                        lowered.push(MirEnumVariant {
-                            name: variants[v].name.name,
-                            payload: variants[v].payload,
-                        });
-                        v = v + 1;
-                    }
-                    enums.push(MirEnumInfo { name: name.name, variants: lowered });
+                var lowered: [MirEnumVariant] = [];
+                var v = 0;
+                while (v < variants.len()) {
+                    lowered.push(MirEnumVariant {
+                        name: variants[v].name.name,
+                        payload: variants[v].payload,
+                    });
+                    v = v + 1;
                 }
+                enums.push(MirEnumInfo {
+                    name: name.name,
+                    generics: generic_param_names(params),
+                    variants: lowered,
+                });
             }
             default => {}
         }
@@ -404,6 +441,47 @@ pub fn enum_type_name(ty: mir::MirTy) -> String? {
     return none;
 }
 
+/// Canonical enum type name with lowered type arguments
+/// (`Name<arg1,arg2>`), mirroring the reference `canonical_type_name`
+/// (commas without spaces; bare `Name` when there are no arguments).
+pub fn canonical_enum_name(name: String, args: [mir::MirTy]) -> String {
+    if (args.len() == 0) {
+        return name;
+    }
+    var out = name + "<";
+    var i = 0;
+    while (i < args.len()) {
+        if (i > 0) {
+            out = out + ",";
+        }
+        out = out + mir::mir_ty_text(args[i]);
+        i = i + 1;
+    }
+    return out + ">";
+}
+
+/// Index of the generic parameter named by a payload type expression, or
+/// `none` when the payload is not a bare generic parameter (v0.5 M23C
+/// nineteenth slice). Nested generic payloads are not inferred in this slice.
+pub fn payload_generic_index(info: MirEnumInfo, ty: ast::TypeExpr) -> Int? {
+    match (ty.kind) {
+        case TPath(path, args) => {
+            if (args.len() == 0 && path.segments.len() == 1) {
+                let name = path.segments[0].name;
+                var i = 0;
+                while (i < info.generics.len()) {
+                    if (info.generics[i] == name) {
+                        return some(i);
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+        default => {}
+    }
+    return none;
+}
+
 /// Strip generic arguments from a canonical enum name (`Option<i64>` →
 /// `Option`), mirroring `lower.rs::base_type_name`.
 pub fn enum_base_name(name: String) -> String {
@@ -412,6 +490,46 @@ pub fn enum_base_name(name: String) -> String {
         return name;
     }
     return parts[0];
+}
+
+/// Lower a variant payload type, falling back to an opaque heap value for
+/// unresolved path names (v0.5 M23C nineteenth slice). The reference
+/// `resolve_type_expr` treats checker-validated-but-undeclared names (notably
+/// generic parameters such as `T`) as `ptr<struct<Name>>`; this slice mirrors
+/// that for payload lowering only, so fixed-array and other explicit
+/// fail-closed branches stay closed.
+pub fn lower_payload_type(
+    ty: ast::TypeExpr,
+    structs: [MirStructInfo],
+    enums: [MirEnumInfo],
+) -> mir::MirTy? {
+    match (lower_type_expr(ty, structs, enums)) {
+        case some(value) => { return some(value); }
+        case none => {}
+    }
+    match (ty.kind) {
+        case TPath(path, args) => {
+            if (path.segments.len() == 0) {
+                return none;
+            }
+            let name = path.segments[path.segments.len() - 1].name;
+            if (args.len() == 0) {
+                return some(mir::MirTy::MPtr(mir::MirTy::MStruct(name)));
+            }
+            var lowered: [mir::MirTy] = [];
+            var i = 0;
+            while (i < args.len()) {
+                match (lower_payload_type(args[i], structs, enums)) {
+                    case some(value) => { lowered.push(value); }
+                    case none => { return none; }
+                }
+                i = i + 1;
+            }
+            return some(mir::MirTy::MPtr(mir::MirTy::MStruct(
+                canonical_enum_name(name, lowered))));
+        }
+        default => { return none; }
+    }
 }
 
 /// Lowered payload types for a variant of a user enum (v0.5 M23C seventh
@@ -428,7 +546,7 @@ pub fn enum_payload_types(
             var lowered: [mir::MirTy] = [];
             var i = 0;
             while (i < item.payload.len()) {
-                match (lower_type_expr(item.payload[i], structs, enums)) {
+                match (lower_payload_type(item.payload[i], structs, enums)) {
                     case some(ty) => { lowered.push(ty); }
                     case none => { return none; }
                 }
@@ -437,6 +555,65 @@ pub fn enum_payload_types(
             return some(lowered);
         }
         case none => { return none; }
+    }
+}
+
+/// Payload types with generic parameters substituted from the scrutinee's
+/// canonical enum name (v0.5 M23C nineteenth slice). The slot/load type keeps
+/// the declaration form (`ptr<struct<T>>`), while expression typing uses the
+/// monomorphised argument type, mirroring the reference checker. Returns
+/// `none` only when the declaration payloads themselves are unsupported.
+pub fn substituted_payload_types(
+    info: MirEnumInfo,
+    variant: String,
+    canonical: String,
+    structs: [MirStructInfo],
+    enums: [MirEnumInfo],
+) -> [mir::MirTy]? {
+    var types: [mir::MirTy] = [];
+    match (enum_payload_types(info, variant, structs, enums)) {
+        case some(value) => { types = value; }
+        case none => { return none; }
+    }
+    var args: [mir::MirTy] = [];
+    if (info.generics.len() > 0) {
+        let arg_texts = split_top_level(generic_body(canonical), ",");
+        var i = 0;
+        while (i < arg_texts.len()) {
+            if (arg_texts[i] != "") {
+                match (parse_mir_ty_text(arg_texts[i])) {
+                    case some(ty) => { args.push(ty); }
+                    case none => { return none; }
+                }
+            }
+            i = i + 1;
+        }
+    }
+    if (args.len() == 0) {
+        return some(types);
+    }
+    match (enum_variant(info, variant)) {
+        case none => { return none; }
+        case some(item) => {
+            var out: [mir::MirTy] = [];
+            var p = 0;
+            while (p < types.len()) {
+                var val = types[p];
+                if (p < item.payload.len()) {
+                    match (payload_generic_index(info, item.payload[p])) {
+                        case some(index) => {
+                            if (index < args.len()) {
+                                val = args[index];
+                            }
+                        }
+                        case none => {}
+                    }
+                }
+                out.push(val);
+                p = p + 1;
+            }
+            return some(out);
+        }
     }
 }
 
@@ -671,6 +848,85 @@ pub fn constructor_ty(enums: [MirEnumInfo], path: ast::Path) -> mir::MirTy? {
         case some(info) => {
             if (enum_variant_index(info, variant) >= 0) {
                 return some(mir::MirTy::MPtr(mir::MirTy::MEnum(info.name)));
+            }
+        }
+        case none => {}
+    }
+    return none;
+}
+
+/// Type produced by a `Type::Variant(args)` constructor call (v0.5 M23C
+/// nineteenth slice). A same-enum contextual hint wins (explicit annotation);
+/// otherwise generic arguments are inferred by binding bare generic payload
+/// parameters to the lowered argument types. Nested or unbound generic
+/// payloads fail closed.
+pub fn generic_ctor_ty(
+    enums: [MirEnumInfo],
+    path: ast::Path,
+    arg_tys: [mir::MirTy],
+    hint: mir::MirTy?,
+) -> mir::MirTy? {
+    if (path.segments.len() < 2) {
+        return none;
+    }
+    let enum_name = path.segments[path.segments.len() - 2].name;
+    let variant = path.segments[path.segments.len() - 1].name;
+    match (find_enum(enums, enum_name)) {
+        case some(info) => {
+            if (enum_variant_index(info, variant) < 0) {
+                return none;
+            }
+            match (hint) {
+                case some(value) => {
+                    match (enum_type_name(value)) {
+                        case some(canonical) => {
+                            if (enum_base_name(canonical) == info.name) {
+                                return some(value);
+                            }
+                        }
+                        case none => {}
+                    }
+                }
+                case none => {}
+            }
+            if (info.generics.len() == 0 || arg_tys.len() == 0) {
+                return some(mir::MirTy::MPtr(mir::MirTy::MEnum(info.name)));
+            }
+            match (enum_variant(info, variant)) {
+                case none => { return none; }
+                case some(item) => {
+                    var bound: [mir::MirTy] = [];
+                    var bound_flags: [Bool] = [];
+                    var i = 0;
+                    while (i < info.generics.len()) {
+                        bound.push(mir::MirTy::MUnit);
+                        bound_flags.push(false);
+                        i = i + 1;
+                    }
+                    var p = 0;
+                    while (p < item.payload.len() && p < arg_tys.len()) {
+                        match (payload_generic_index(info, item.payload[p])) {
+                            case some(index) => {
+                                if (bound_flags[index]) {
+                                    return none;
+                                }
+                                bound[index] = arg_tys[p];
+                                bound_flags[index] = true;
+                            }
+                            case none => {}
+                        }
+                        p = p + 1;
+                    }
+                    i = 0;
+                    while (i < bound_flags.len()) {
+                        if (!bound_flags[i]) {
+                            return none;
+                        }
+                        i = i + 1;
+                    }
+                    return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                        canonical_enum_name(info.name, bound))));
+                }
             }
         }
         case none => {}
@@ -1029,11 +1285,31 @@ pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig],
             }
             return none;
         }
-        case ECall(callee, _) => {
+        case ECall(callee, args) => {
             match (callee.kind) {
                 case EPath(path) => {
                     // `Type::Variant(args)` constructors (v0.5 M23C seventh
                     // slice) resolve to the enum's heap pointer type.
+                    // Generic constructors infer their type arguments from the
+                    // lowered argument types (nineteenth slice).
+                    if (path.segments.len() >= 2) {
+                        var arg_tys: [mir::MirTy] = [];
+                        var usable = true;
+                        var a = 0;
+                        while (a < args.len()) {
+                            match (lower_expr_ty(args[a], none, sigs, structs, enums)) {
+                                case some(ty) => { arg_tys.push(ty); }
+                                case none => { usable = false; }
+                            }
+                            a = a + 1;
+                        }
+                        if (usable) {
+                            match (generic_ctor_ty(enums, path, arg_tys, hint)) {
+                                case some(ty) => { return some(ty); }
+                                case none => {}
+                            }
+                        }
+                    }
                     match (constructor_ty(enums, path)) {
                         case some(ty) => { return some(ty); }
                         case none => {}
@@ -1080,7 +1356,7 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
         case EPath(path) => {
             if (path.segments.len() == 1) {
                 match (self.lookup_var(path.segments[0].name)) {
-                    case some(variable) => { return some(variable.ty); }
+                    case some(variable) => { return some(variable.val_ty); }
                     case none => {}
                 }
             }
@@ -1099,7 +1375,26 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
             match (callee.kind) {
                 case EPath(path) => {
                     // `Type::Variant(args)` constructors (v0.5 M23C seventh
-                    // slice).
+                    // slice). Generic constructors infer their type arguments
+                    // from the argument types (nineteenth slice).
+                    if (path.segments.len() >= 2) {
+                        var arg_tys: [mir::MirTy] = [];
+                        var usable = true;
+                        var a = 0;
+                        while (a < args.len()) {
+                            match (self.expr_ty(args[a], none)) {
+                                case some(ty) => { arg_tys.push(ty); }
+                                case none => { usable = false; }
+                            }
+                            a = a + 1;
+                        }
+                        if (usable) {
+                            match (generic_ctor_ty(self.enums, path, arg_tys, hint)) {
+                                case some(ty) => { return some(ty); }
+                                case none => {}
+                            }
+                        }
+                    }
                     match (constructor_ty(self.enums, path)) {
                         case some(ty) => { return some(ty); }
                         case none => {}
@@ -2762,19 +3057,48 @@ pub fn lower_call(
                     case some(info) => {
                         let index = enum_variant_index(info, name);
                         if (index >= 0) {
-                            var payload: [Int] = [];
+                            // Resolve the constructor type without emitting:
+                            // a same-enum hint wins, otherwise generic
+                            // arguments are inferred from the argument types
+                            // (v0.5 M23C nineteenth slice).
+                            var arg_tys: [mir::MirTy] = [];
+                            var infer_ok = true;
                             var a = 0;
                             while (a < args.len()) {
-                                match (self.lower_expr(args[a], none)) {
-                                    case some(value) => { payload.push(value); }
-                                    case none => { return none; }
+                                match (self.expr_ty(args[a], none)) {
+                                    case some(value) => { arg_tys.push(value); }
+                                    case none => { infer_ok = false; }
                                 }
                                 a = a + 1;
                             }
-                            let ty = mir::MirTy::MPtr(mir::MirTy::MEnum(info.name));
-                            let dst = self.temp();
-                            self.emit(mir::MirInstr::IEnumNew(dst, ty, index, payload));
-                            return some(dst);
+                            var ctor_ty = generic_ctor_ty(self.enums, path,
+                                arg_tys, hint);
+                            if (!infer_ok && info.generics.len() > 0) {
+                                ctor_ty = none;
+                            }
+                            match (ctor_ty) {
+                                case none => {
+                                    self.fail("cannot infer enum type arguments for `"
+                                        + enum_name + "::" + name
+                                        + "` in MIR lowering", expr.span);
+                                    return none;
+                                }
+                                case some(ty) => {
+                                    var payload: [Int] = [];
+                                    a = 0;
+                                    while (a < args.len()) {
+                                        match (self.lower_expr(args[a], none)) {
+                                            case some(value) => { payload.push(value); }
+                                            case none => { return none; }
+                                        }
+                                        a = a + 1;
+                                    }
+                                    let dst = self.temp();
+                                    self.emit(mir::MirInstr::IEnumNew(dst, ty,
+                                        index, payload));
+                                    return some(dst);
+                                }
+                            }
                         }
                     }
                     case none => {}
@@ -4911,7 +5235,8 @@ pub fn lower_let(
                 }
                 case some(actual) => {
                     let slot = self.alloc_slot(actual, name.name);
-                    self.vars.push(MirVar { name: name.name, ty: actual, slot: slot });
+                    self.vars.push(MirVar { name: name.name, ty: actual,
+                        val_ty: actual, slot: slot });
                     let address = self.emit_stack_addr(slot, actual);
                     self.emit(mir::MirInstr::IStore(actual, address, value_reg));
                 }
@@ -5120,7 +5445,8 @@ pub fn lower_for_range(
     }
     self.push_scope();
     let slot = self.alloc_slot(mir::MirTy::MI64, loop_var.name);
-    self.vars.push(MirVar { name: loop_var.name, ty: mir::MirTy::MI64, slot: slot });
+    self.vars.push(MirVar { name: loop_var.name, ty: mir::MirTy::MI64,
+        val_ty: mir::MirTy::MI64, slot: slot });
     let var_addr = self.emit_stack_addr(slot, mir::MirTy::MI64);
     self.emit(mir::MirInstr::IStore(mir::MirTy::MI64, var_addr, start_value));
 
@@ -5203,7 +5529,8 @@ pub fn lower_for_array(
     self.push_scope();
     let index_slot = self.alloc_slot(mir::MirTy::MI64, loop_var.name + "_index");
     let var_slot = self.alloc_slot(elem_ty, loop_var.name);
-    self.vars.push(MirVar { name: loop_var.name, ty: elem_ty, slot: var_slot });
+    self.vars.push(MirVar { name: loop_var.name, ty: elem_ty,
+        val_ty: elem_ty, slot: var_slot });
     let zero = self.temp();
     self.emit(mir::MirInstr::IConst(zero, mir::MirTy::MI64, mir::Const::CInt(0)));
     let index_addr = self.emit_stack_addr(index_slot, mir::MirTy::MI64);
@@ -5294,6 +5621,7 @@ pub fn lower_match(
         }
         var payload_names: [String] = [];
         var payload_tys: [mir::MirTy] = [];
+        var payload_val_tys: [mir::MirTy] = [];
         var payload_indices: [Int] = [];
 
         match (arm.pattern) {
@@ -5355,6 +5683,7 @@ pub fn lower_match(
                         let base = enum_base_name(enum_name);
                         var tag_value = 0 - 1;
                         var payload_types: [mir::MirTy]? = none;
+                        var payload_vals: [mir::MirTy]? = none;
                         if (base == "Option" || base == "Result") {
                             // Built-in Option/Result variants carry tag
                             // 0/1 and their payload comes from the canonical
@@ -5383,6 +5712,8 @@ pub fn lower_match(
                                     }
                                     payload_types = enum_payload_types(info, name.name,
                                         self.structs, self.enums);
+                                    payload_vals = substituted_payload_types(info,
+                                        name.name, enum_name, self.structs, self.enums);
                                 }
                             }
                         }
@@ -5412,8 +5743,18 @@ pub fn lower_match(
                                                 case PVariant(binding, binding_args) => {
                                                     match (binding_args) {
                                                         case none => {
+                                                            var val_ty = types[pi];
+                                                            match (payload_vals) {
+                                                                case some(vals) => {
+                                                                    if (pi < vals.len()) {
+                                                                        val_ty = vals[pi];
+                                                                    }
+                                                                }
+                                                                case none => {}
+                                                            }
                                                             payload_names.push(binding.name);
                                                             payload_tys.push(types[pi]);
+                                                            payload_val_tys.push(val_ty);
                                                             payload_indices.push(pi);
                                                         }
                                                         case some(_) => {
@@ -5475,6 +5816,7 @@ pub fn lower_match(
             self.vars.push(MirVar {
                 name: payload_names[bi],
                 ty: ty,
+                val_ty: payload_val_tys[bi],
                 slot: slot,
             });
             bi = bi + 1;
@@ -5576,7 +5918,8 @@ pub fn lower_function(
         let slot = self.alloc_slot(params[p].ty, params[p].name);
         let address = self.emit_stack_addr(slot, params[p].ty);
         self.emit(mir::MirInstr::IStore(params[p].ty, address, params[p].reg));
-        self.vars.push(MirVar { name: params[p].name, ty: params[p].ty, slot: slot });
+        self.vars.push(MirVar { name: params[p].name, ty: params[p].ty,
+            val_ty: params[p].ty, slot: slot });
         p = p + 1;
     }
     self.lower_block(function.body, true);

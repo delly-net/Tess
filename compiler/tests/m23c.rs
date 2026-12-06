@@ -1194,19 +1194,22 @@ fn bootstrap_enum_emit_is_deterministic() {
 }
 
 #[test]
-fn bootstrap_generic_enum_construction_fails_closed() {
+fn bootstrap_nested_generic_enum_payload_fails_closed() {
     let compiler = bootstrap_compiler();
-    let dir = temp_dir("enum-generic-neg");
-    let source = dir.join("generic_enum.tess");
+    let dir = temp_dir("enum-generic-nested-neg");
+    let source = dir.join("nested_generic_enum.tess");
+    // Annotated and inferred generic enum construction is supported, but a
+    // nested generic payload (`[T]`) is not inferred in this slice: fail
+    // closed instead of guessing the type arguments.
     fs::write(
         &source,
-        "enum Boxed<T> {\n    Wrap(T),\n}\n\nfn main() -> Unit {\n\
-         \x20   let item = Boxed::Wrap(1);\n\
-         \x20   print(format(\"{}\\n\", 1));\n\
+        "enum Grid<T> {\n    Row([T]),\n}\n\nfn main() -> Unit {\n\
+         \x20   let grid = Grid::Row([1, 2]);\n\
+         \x20   print(\"ok\\n\");\n\
          \x20   return;\n\
          }\n",
     )
-    .expect("write generic enum fixture");
+    .expect("write nested generic enum fixture");
     let output_path = dir.join("neg");
     let result = Command::new(compiler)
         .arg("build")
@@ -1218,7 +1221,10 @@ fn bootstrap_generic_enum_construction_fails_closed() {
         .env("PATH", "")
         .output()
         .expect("run bootstrap build");
-    assert!(!result.status.success(), "generic enum construction must fail closed");
+    assert!(
+        !result.status.success(),
+        "nested generic enum payload must fail closed"
+    );
     assert_eq!(result.status.code(), Some(1), "lowering errors exit 1");
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("E4008"), "expected E4008, got: {stderr}");
@@ -2654,4 +2660,133 @@ fn bootstrap_std_vec_call_fails_closed() {
         !output_path.with_extension("mir").exists(),
         "failed compilation must not leave a partial MIR file"
     );
+}
+
+// ---------------------------------------------------------------------------
+// M23C nineteenth slice: generic enums
+// (explicit annotations, argument inference and payload bindings)
+// ---------------------------------------------------------------------------
+
+fn generic_enum_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("generic_enum.tess")
+}
+
+#[test]
+fn bootstrap_generic_enum_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-enum-mir");
+    let source = generic_enum_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(
+        Path::new(env!("CARGO_BIN_EXE_tessc")),
+        &source,
+        &dir,
+        "ref",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for generic enum fixture"
+    );
+}
+
+#[test]
+fn bootstrap_generic_enum_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-enum-asm");
+    let source = generic_enum_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for generic enum fixture"
+    );
+}
+
+#[test]
+fn bootstrap_generic_enum_win64_asm_matches_reference() {
+    let dir = temp_dir("generic-enum-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_generic_enum_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&generic_enum_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for generic enum fixture"
+    );
+}
+
+#[test]
+fn bootstrap_generic_enum_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-enum-run");
+    let source = generic_enum_fixture();
+    let expected_stdout = "1 x\nhas 5\nempty2\nhas 9\n";
+
+    let boot_app = dir.join("boot-app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&boot_app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let output = Command::new(&boot_app)
+        .current_dir(&dir)
+        .output()
+        .expect("run bootstrap app");
+    assert!(
+        output.status.success(),
+        "bootstrap app failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected_stdout);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .current_dir(&dir)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), expected_stdout);
+}
+
+#[test]
+fn bootstrap_generic_enum_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-enum-deterministic");
+    let source = generic_enum_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
 }
