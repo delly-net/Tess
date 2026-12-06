@@ -1163,6 +1163,46 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
             }
         }
         case EMethod(receiver, method, args) => {
+            // Built-in `Option`/`Result` methods (v0.5 M23C twelfth slice):
+            // mirror the reference checker's result types so unannotated `let`
+            // bindings and `format` arguments infer correctly.
+            var enum_canonical = "";
+            var enum_receiver = mir::MirTy::MUnit;
+            match (self.expr_ty(receiver, none)) {
+                case some(receiver_ty) => {
+                    enum_receiver = receiver_ty;
+                    match (enum_type_name(receiver_ty)) {
+                        case some(name) => {
+                            let base = enum_base_name(name);
+                            if (base == "Option" || base == "Result") {
+                                enum_canonical = name;
+                            }
+                        }
+                        case none => {}
+                    }
+                }
+                case none => {}
+            }
+            if (enum_canonical != "" && args.len() == 0) {
+                if (method.name == "is_some" || method.name == "is_none"
+                    || method.name == "is_ok" || method.name == "is_err") {
+                    return some(mir::MirTy::MBool);
+                }
+                if (method.name == "unwrap") {
+                    return try_payload_ty(enum_receiver);
+                }
+                if (method.name == "unwrap_err") {
+                    match (builtin_variant_payload_types(enum_canonical, "err")) {
+                        case some(types) => {
+                            if (types.len() == 1) {
+                                return some(types[0]);
+                            }
+                        }
+                        case none => {}
+                    }
+                    return none;
+                }
+            }
             if (args.len() == 0 && method.name == "len") {
                 return some(mir::MirTy::MI64);
             }
@@ -1885,6 +1925,28 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
             return some(dst);
         }
         case EMethod(receiver, method, args) => {
+            // Built-in `Option`/`Result` receivers take the method lowering
+            // path (v0.5 M23C twelfth slice); everything else keeps the array
+            // method dispatch. This mirrors `lower_builtin_method` ordering in
+            // the reference backend.
+            var enum_base = "";
+            match (self.expr_ty(receiver, none)) {
+                case some(receiver_ty) => {
+                    match (enum_type_name(receiver_ty)) {
+                        case some(name) => {
+                            let base = enum_base_name(name);
+                            if (base == "Option" || base == "Result") {
+                                enum_base = base;
+                            }
+                        }
+                        case none => {}
+                    }
+                }
+                case none => {}
+            }
+            if (enum_base != "") {
+                return self.lower_option_method(expr, receiver, method, args, enum_base);
+            }
             return self.lower_array_method(expr, receiver, method, args);
         }
         case ECall(callee, args) => {
@@ -2156,6 +2218,136 @@ pub fn lower_array_method(
     }
     self.fail("array method `" + method.name + "` is not supported by the bootstrap M23C slice",
         expr.span);
+    return none;
+}
+
+/// Built-in `Option`/`Result` methods (v0.5 M23C twelfth slice):
+/// `.is_some()`/`.is_none()`/`.is_ok()`/`.is_err()`/`.unwrap()`/
+/// `.unwrap_err()`. Instruction, temporary and block order mirror
+/// `lower.rs::lower_option_method` exactly so the emitted `.mir`/`.s` stays
+/// byte-identical to the reference backend. Unknown methods (including the
+/// checker-supported but lowering-unsupported `unwrap_or`/`ok_or`) fail closed
+/// with `E4008`.
+pub fn lower_option_method(
+    self: &var Self,
+    expr: ast::Expr,
+    receiver: ast::Expr,
+    method: ast::Ident,
+    args: [ast::Expr],
+    base: String,
+) -> Int? {
+    var receiver_ty = mir::MirTy::MUnit;
+    match (self.expr_ty(receiver, none)) {
+        case some(value) => { receiver_ty = value; }
+        case none => {
+            self.fail("unknown receiver type for `" + base + "` method `"
+                + method.name + "`", expr.span);
+            return none;
+        }
+    }
+    var canonical = "";
+    match (enum_type_name(receiver_ty)) {
+        case some(name) => { canonical = name; }
+        case none => {
+            self.fail("invalid `" + base + "` receiver for method `"
+                + method.name + "`", expr.span);
+            return none;
+        }
+    }
+    // Lower the receiver before emitting the method body (the reference
+    // `lower_method_call` lowers it before dispatching to the builtin path).
+    var value = 0;
+    match (self.lower_expr(receiver, none)) {
+        case some(reg) => { value = reg; }
+        case none => { return none; }
+    }
+    if (args.len() == 0
+        && (method.name == "is_some" || method.name == "is_none"
+            || method.name == "is_ok" || method.name == "is_err")) {
+        var expected = 0;
+        if (method.name == "is_none" || method.name == "is_err") {
+            expected = 1;
+        }
+        let tag = self.temp();
+        self.emit(mir::MirInstr::IEnumTag(tag, mir::MirTy::MI64, value));
+        let constant = self.temp();
+        self.emit(mir::MirInstr::IConst(constant, mir::MirTy::MI64,
+            mir::Const::CInt(expected)));
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ICompare(dst, mir::MirTy::MI64,
+            mir::CmpPred::CEq, tag, constant));
+        return some(dst);
+    }
+    if (args.len() == 0 && (method.name == "unwrap" || method.name == "unwrap_err")) {
+        var ret = mir::MirTy::MUnit;
+        if (method.name == "unwrap") {
+            match (try_payload_ty(receiver_ty)) {
+                case some(ty) => { ret = ty; }
+                case none => {
+                    self.fail("cannot determine the payload type of `unwrap`", expr.span);
+                    return none;
+                }
+            }
+        } else {
+            match (builtin_variant_payload_types(canonical, "err")) {
+                case some(types) => {
+                    if (types.len() != 1) {
+                        self.fail("cannot determine the error type of `unwrap_err`",
+                            expr.span);
+                        return none;
+                    }
+                    ret = types[0];
+                }
+                case none => {
+                    self.fail("cannot determine the error type of `unwrap_err`", expr.span);
+                    return none;
+                }
+            }
+        }
+        let slot = self.alloc_slot(ret, method.name);
+        let tag = self.temp();
+        self.emit(mir::MirInstr::IEnumTag(tag, mir::MirTy::MI64, value));
+        var expected = 0;
+        if (method.name == "unwrap_err") {
+            expected = 1;
+        }
+        let constant = self.temp();
+        self.emit(mir::MirInstr::IConst(constant, mir::MirTy::MI64,
+            mir::Const::CInt(expected)));
+        let matched = self.temp();
+        self.emit(mir::MirInstr::ICompare(matched, mir::MirTy::MI64,
+            mir::CmpPred::CEq, tag, constant));
+        let ok_block = self.new_block();
+        let fail_block = self.new_block();
+        let join = self.new_block();
+        self.terminate(mir::MirTerm::TCondBr(matched, ok_block, fail_block));
+        self.switch_to(fail_block);
+        var message_text = "called `unwrap` on an empty value";
+        if (method.name == "unwrap_err") {
+            message_text = "called `unwrap_err` on an `Ok` value";
+        }
+        let message = self.temp();
+        self.emit(mir::MirInstr::IConst(message, mir::MirTy::MString,
+            mir::Const::CStr(message_text)));
+        var panic_args: [Int] = [];
+        panic_args.push(message);
+        self.emit(mir::MirInstr::ICall(none, "tess_panic", panic_args,
+            mir::MirTy::MUnit));
+        self.terminate(mir::MirTerm::TUnreachable);
+        self.switch_to(ok_block);
+        let payload = self.temp();
+        self.emit(mir::MirInstr::IEnumPayload(payload, ret, value, 0));
+        let address = self.emit_stack_addr(slot, ret);
+        self.emit(mir::MirInstr::IStore(ret, address, payload));
+        self.terminate(mir::MirTerm::TGoto(join));
+        self.switch_to(join);
+        let final_address = self.emit_stack_addr(slot, ret);
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ILoad(dst, ret, final_address));
+        return some(dst);
+    }
+    self.fail("`" + base + "` method `" + method.name
+        + "` is not supported by the MIR backend yet", expr.span);
     return none;
 }
 

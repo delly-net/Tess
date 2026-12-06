@@ -1441,6 +1441,132 @@ fn bootstrap_nested_option_pattern_fails_closed() {
 }
 
 // ---------------------------------------------------------------------------
+// M23C twelfth slice: built-in Option/Result methods
+// (is_some/is_none/is_ok/is_err/unwrap/unwrap_err)
+// ---------------------------------------------------------------------------
+
+fn option_methods_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("option_methods.tess")
+}
+
+#[test]
+fn bootstrap_option_methods_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("option-methods-mir");
+    let source = option_methods_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap MIR differs for Option/Result methods fixture");
+}
+
+#[test]
+fn bootstrap_option_methods_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("option-methods-asm");
+    let source = option_methods_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(actual, expected, "bootstrap assembly differs for Option/Result methods fixture");
+}
+
+#[test]
+fn bootstrap_option_methods_win64_asm_matches_reference() {
+    let dir = temp_dir("option-methods-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_option_methods_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&option_methods_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for Option/Result methods fixture"
+    );
+}
+
+#[test]
+fn bootstrap_option_methods_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("option-methods-run");
+    let source = option_methods_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, "true false true\n5\ntrue false true\n7 4\nhi\n");
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app).output().expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), output);
+}
+
+#[test]
+fn bootstrap_option_methods_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("option-methods-deterministic");
+    let source = option_methods_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
+}
+
+#[test]
+fn bootstrap_option_unwrap_or_fails_closed() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("option-unwrap-or-neg");
+    let source = dir.join("unwrap_or.tess");
+    fs::write(
+        &source,
+        "fn maybe() -> Option<Int> {\n\
+         \x20   return some(1);\n\
+         }\n\n\
+         fn main() -> Unit {\n\
+         \x20   let a = maybe();\n\
+         \x20   print(format(\"{}\\n\", a.unwrap_or(9)));\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write unwrap_or fixture");
+    let output_path = dir.join("neg");
+    let result = Command::new(compiler)
+        .arg("build")
+        .arg("--emit-mir")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output_path)
+        .arg(&source)
+        .env("PATH", "")
+        .output()
+        .expect("run bootstrap build");
+    assert!(!result.status.success(), "`unwrap_or` must fail closed");
+    assert_eq!(result.status.code(), Some(1), "diagnostics exit 1");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("E4008"), "expected E4008, got: {stderr}");
+    assert!(
+        !output_path.with_extension("mir").exists(),
+        "failed lowering must not leave a partial MIR file"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // M23C ninth slice: array methods (push/set/pop/sort/contains/slice)
 // ---------------------------------------------------------------------------
 

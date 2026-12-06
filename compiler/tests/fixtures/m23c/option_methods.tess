@@ -1,0 +1,29 @@
+fn positive(value: Int) -> Option<Int> {
+    if (value > 0) {
+        return some(value);
+    }
+    return none;
+}
+
+fn balance(value: Int) -> Result<Int, Int> {
+    if (value >= 0) {
+        return ok(value);
+    }
+    return err(0 - value);
+}
+
+fn main() -> Unit {
+    let a = positive(5);
+    let b = positive(-2);
+    print(format("{} {} {}\n", a.is_some(), b.is_some(), b.is_none()));
+    print(format("{}\n", a.unwrap()));
+
+    let c = balance(7);
+    let d = balance(-4);
+    print(format("{} {} {}\n", c.is_ok(), d.is_ok(), d.is_err()));
+    print(format("{} {}\n", c.unwrap(), d.unwrap_err()));
+
+    let text = some("hi").unwrap();
+    print(format("{}\n", text));
+    return;
+}
