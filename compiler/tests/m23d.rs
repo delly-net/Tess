@@ -210,7 +210,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, stage2_version, "stage1/stage2 version mismatch");
     assert_eq!(stage2_version, stage3_version, "stage2/stage3 version mismatch");
     assert!(
-        stage1_version.contains("0.5.68.0"),
+        stage1_version.contains("0.5.69.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -454,4 +454,258 @@ fn bootstrap_cdylib_matches_reference_and_verifies() {
             "a failed cdylib build must not leave `math.so` behind"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// M23D third slice: bootstrap plugin bridge mirror
+// ---------------------------------------------------------------------------
+
+fn plugin_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("plugins")
+        .join("dyn")
+}
+
+fn copy_tree(source: &Path, target: &Path) {
+    fs::create_dir_all(target).expect("create plugin project dir");
+    for entry in fs::read_dir(source).expect("read plugin fixture") {
+        let entry = entry.expect("plugin fixture entry");
+        let path = entry.path();
+        let destination = target.join(entry.file_name());
+        if path.is_dir() {
+            copy_tree(&path, &destination);
+        } else {
+            fs::copy(&path, &destination).expect("copy plugin fixture file");
+        }
+    }
+}
+
+fn set_plugin_mode(project: &Path, mode: &str) {
+    let manifest = fs::read_to_string(project.join("tess.toml")).expect("read manifest");
+    let updated = manifest.replace(
+        "plugin-mode = \"dynamic\"",
+        &format!("plugin-mode = \"{mode}\""),
+    );
+    fs::write(project.join("tess.toml"), updated).expect("write manifest");
+}
+
+/// Bootstrap plugin host build: empty `PATH` and absolute self-hosted tools.
+fn bootstrap_plugin_build(
+    compiler: &Path,
+    project: &Path,
+    output: &Path,
+    source: &Path,
+    extra: &[&str],
+) -> Output {
+    let mut command = Command::new(compiler);
+    command
+        .arg("build")
+        .arg("--manifest")
+        .arg(project.join("tess.toml"))
+        .args(extra)
+        .arg("-o")
+        .arg(output)
+        .arg(source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive());
+    command.output().expect("run bootstrap plugin build")
+}
+
+fn reference_plugin_build(project: &Path, source: &Path, extra: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    command
+        .arg("build")
+        .arg("--manifest")
+        .arg(project.join("tess.toml"))
+        .args(extra)
+        .arg(source)
+        .env("PATH", "");
+    command.output().expect("run reference plugin build")
+}
+
+#[test]
+fn bootstrap_plugin_matches_reference_and_runs() {
+    let _guard = serial();
+    let paths = stage_paths();
+    let dir = temp_dir("plugin");
+
+    for mode in ["dynamic", "static"] {
+        let project = dir.join(mode);
+        copy_tree(&plugin_fixture(), &project);
+        if mode == "static" {
+            set_plugin_mode(&project, "static");
+        }
+        let output_path = project.join("host").join("src").join("main");
+        let main_source = project.join("host").join("src").join("main.tess");
+
+        // Bootstrap build through MIR + self-hosted assembler + `tess-link`.
+        let boot = bootstrap_plugin_build(&paths.stage1, &project, &output_path,
+            &main_source, &["--emit-asm"]);
+        assert!(
+            boot.status.success(),
+            "bootstrap {mode} plugin build failed:\n{}{}",
+            String::from_utf8_lossy(&boot.stdout),
+            String::from_utf8_lossy(&boot.stderr)
+        );
+        let boot_asm = read(&output_path.with_extension("s"), "bootstrap host assembly");
+        let so_path = project
+            .join("dist")
+            .join("math")
+            .join("x86_64-unknown-linux-gnu")
+            .join("math.so");
+        let boot_so = if mode == "dynamic" {
+            Some(read(&so_path, "bootstrap plugin library"))
+        } else {
+            assert!(!project.join("dist").exists(), "static mode must not create dist/");
+            None
+        };
+        let boot_plugin_asm = if mode == "dynamic" {
+            Some(read(&so_path.with_extension("s"), "bootstrap plugin assembly"))
+        } else {
+            None
+        };
+
+        // Run the bootstrap-built host before the reference build replaces it.
+        let boot_run = Command::new(&output_path)
+            .current_dir(&project)
+            .output()
+            .expect("run bootstrap plugin host");
+        assert_eq!(boot_run.status.code(), Some(0));
+        let boot_stdout =
+            String::from_utf8_lossy(&boot_run.stdout).replace("\r\n", "\n");
+        assert_eq!(boot_stdout, "3\nHello, 4!\n7\n");
+
+        // MIR compared without the bridge functions (the reference emits the
+        // host plus extern mapping only for `--emit-mir`).
+        let boot_mir = project.join("host").join("src").join("mir-boot");
+        let boot_mir_out = bootstrap_plugin_build(&paths.stage1, &project, &boot_mir,
+            &main_source, &["--emit-mir", "--no-link"]);
+        assert!(
+            boot_mir_out.status.success(),
+            "bootstrap {mode} emit-mir failed:\n{}{}",
+            String::from_utf8_lossy(&boot_mir_out.stdout),
+            String::from_utf8_lossy(&boot_mir_out.stderr)
+        );
+        let ref_mir = project.join("host").join("src").join("mir-ref");
+        let ref_mir_text = ref_mir.to_string_lossy().to_string();
+        let ref_mir_out = reference_plugin_build(&project, &main_source,
+            &["--emit-mir", "--no-link", "-o", ref_mir_text.as_str()]);
+        assert!(
+            ref_mir_out.status.success(),
+            "reference {mode} emit-mir failed:\n{}{}",
+            String::from_utf8_lossy(&ref_mir_out.stdout),
+            String::from_utf8_lossy(&ref_mir_out.stderr)
+        );
+        assert_eq!(
+            read(&boot_mir.with_extension("mir"), "bootstrap plugin MIR"),
+            read(&ref_mir.with_extension("mir"), "reference plugin MIR"),
+            "`{mode}` plugin host MIR differs between the bootstrap and the reference"
+        );
+
+        // Reference build (default output path = source stem) and comparison.
+        let reference = reference_plugin_build(&project, &main_source, &["--emit-asm"]);
+        assert!(
+            reference.status.success(),
+            "reference {mode} plugin build failed:\n{}{}",
+            String::from_utf8_lossy(&reference.stdout),
+            String::from_utf8_lossy(&reference.stderr)
+        );
+        assert_eq!(
+            boot_asm,
+            read(&output_path.with_extension("s"), "reference host assembly"),
+            "`{mode}` host assembly differs between the bootstrap and the reference"
+        );
+        if let Some(so) = boot_so {
+            assert_eq!(
+                so,
+                read(&so_path, "reference plugin library"),
+                "`{mode}` plugin library differs between the bootstrap and the reference"
+            );
+        }
+        if let Some(asm) = boot_plugin_asm {
+            assert_eq!(
+                asm,
+                read(&so_path.with_extension("s"), "reference plugin assembly"),
+                "`{mode}` plugin assembly differs between the bootstrap and the reference"
+            );
+        }
+        let ref_run = Command::new(&output_path)
+            .current_dir(&project)
+            .output()
+            .expect("run reference plugin host");
+        assert_eq!(ref_run.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&ref_run.stdout).replace("\r\n", "\n"),
+            boot_stdout
+        );
+
+        // Panic round-trip exercises the dynamic error block
+        // (`tess_bridge_from_status_view`) and the static panic guard.
+        let panic_source = project.join("host").join("src").join("panic.tess");
+        let panic_output = project.join("host").join("src").join("panic");
+        let boot_panic = bootstrap_plugin_build(&paths.stage1, &project, &panic_output,
+            &panic_source, &["--emit-asm"]);
+        assert!(
+            boot_panic.status.success(),
+            "bootstrap {mode} panic build failed:\n{}{}",
+            String::from_utf8_lossy(&boot_panic.stdout),
+            String::from_utf8_lossy(&boot_panic.stderr)
+        );
+        let boot_panic_asm = read(&panic_output.with_extension("s"),
+            "bootstrap panic assembly");
+        let boot_panic_run = Command::new(&panic_output)
+            .current_dir(&project)
+            .output()
+            .expect("run bootstrap panic host");
+        assert_eq!(
+            String::from_utf8_lossy(&boot_panic_run.stdout).replace("\r\n", "\n"),
+            "caught code=1104\n"
+        );
+        let ref_panic = reference_plugin_build(&project, &panic_source, &["--emit-asm"]);
+        assert!(
+            ref_panic.status.success(),
+            "reference {mode} panic build failed:\n{}{}",
+            String::from_utf8_lossy(&ref_panic.stdout),
+            String::from_utf8_lossy(&ref_panic.stderr)
+        );
+        assert_eq!(
+            boot_panic_asm,
+            read(&panic_output.with_extension("s"), "reference panic assembly"),
+            "`{mode}` panic host assembly differs between the bootstrap and the reference"
+        );
+        let ref_panic_run = Command::new(&panic_output)
+            .current_dir(&project)
+            .output()
+            .expect("run reference panic host");
+        assert_eq!(
+            String::from_utf8_lossy(&ref_panic_run.stdout).replace("\r\n", "\n"),
+            "caught code=1104\n"
+        );
+    }
+
+    // `--debug` plugin builds fail closed with `E4020` and leave no host.
+    let project = dir.join("dynamic");
+    let debug_output = project.join("host").join("src").join("debug-main");
+    let debug = bootstrap_plugin_build(&paths.stage1, &project, &debug_output,
+        &project.join("host").join("src").join("main.tess"), &["--debug"]);
+    assert_eq!(
+        debug.status.code(),
+        Some(1),
+        "bootstrap plugin --debug must fail with exit 1:\n{}{}",
+        String::from_utf8_lossy(&debug.stdout),
+        String::from_utf8_lossy(&debug.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&debug.stderr).contains("E4020"),
+        "expected E4020 for plugin --debug, got:\n{}",
+        String::from_utf8_lossy(&debug.stderr)
+    );
+    assert!(
+        !debug_output.exists(),
+        "a failed plugin build must not leave a host executable behind"
+    );
 }

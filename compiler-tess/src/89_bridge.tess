@@ -1,0 +1,1252 @@
+/// v0.5 M23D third slice: self-hosted plugin bridge MIR mirror.
+///
+/// The bootstrap mirror of `compiler/src/bridge.rs` (v0.5 M22H). Every plugin
+/// export the host actually calls becomes a `tess_plugin_<alias>_<export>`
+/// MIR function appended to the host program:
+///
+/// * static: call the bundled plugin function behind a libc `setjmp` panic
+///   boundary and wrap the value with `tess_abi_result_ok`;
+/// * dynamic: resolve the C ABI wrapper through
+///   `tess_plugin_open`/`tess_plugin_symbol`, marshal borrowed strings and
+///   slices as `{data, len}` register pairs, call it indirectly and turn a
+///   non-zero `TessStatus` into the error `Result` built from the plugin's
+///   `tess_abi_last_error`.
+///
+/// `TessStrView`/`TessSliceView` are 16-byte aggregates that MIR cannot
+/// return, so hand-written assembly helpers copy their fields into caller
+/// stack slots (`tess_bridge_str_fields`/`tess_bridge_array_fields`) and
+/// convert a status view (`tess_bridge_from_status_view`). These helpers are
+/// identical to the reference implementation and are appended after the
+/// module assembly together with the bridge string constants.
+///
+/// Only the Linux x86-64 SysV layout is mirrored in this slice; plugin hosts
+/// on other `x86_64-pc-windows-msvc` targets fail closed with `E4020` before
+/// this module is invoked.
+
+import "15_ast.tess" as ast;
+import "87_abi.tess" as abi;
+import "100_mir.tess" as mir;
+import std::string;
+
+// ---------------------------------------------------------------------------
+// Bridge string pool (first-occurrence order, like `bridge.rs::Strings`)
+// ---------------------------------------------------------------------------
+
+pub struct BrgStrings {
+    pub var texts: [String],
+    pub var labels: [String],
+}
+
+pub fn brg_strings_new() -> BrgStrings {
+    let texts: [String] = [];
+    let labels: [String] = [];
+    return BrgStrings { texts: texts, labels: labels };
+}
+
+pub fn brg_intern(strings: &var BrgStrings, text: String) -> String {
+    var i = 0;
+    while (i < strings.texts.len()) {
+        if (strings.texts[i] == text) {
+            return strings.labels[i];
+        }
+        i = i + 1;
+    }
+    let label = ".Ltess_bridge_str_" + strings.texts.len().to_string();
+    strings.texts.push(text);
+    strings.labels.push(label);
+    return label;
+}
+
+/// Render the interned C strings as a `.rodata` block of `.byte` constants.
+/// Mirrors `Strings::render` in `bridge.rs` byte for byte.
+pub fn brg_render(strings: &BrgStrings) -> String {
+    if (strings.texts.len() == 0) {
+        return "";
+    }
+    var out = "\n\t.section .rodata\n";
+    var index = 0;
+    while (index < strings.texts.len()) {
+        let text = strings.texts[index];
+        out = out + strings.labels[index] + ":\n";
+        out = out + "\t.byte ";
+        var i = 0;
+        while (i < text.len()) {
+            if (i > 0) {
+                out = out + ", ";
+            }
+            out = out + string::byte_at(text, i).to_string();
+            i = i + 1;
+        }
+        if (text.len() > 0) {
+            out = out + ", ";
+        }
+        out = out + "0\n";
+        index = index + 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Call-site signature discovery
+// ---------------------------------------------------------------------------
+
+pub struct BrgCall {
+    pub var symbol: String,
+    pub var args: [mir::MirTy],
+    pub var ret: mir::MirTy,
+}
+
+pub struct BrgRegTy {
+    pub var reg: Int,
+    pub var ty: mir::MirTy,
+}
+
+/// Typed destination of one MIR instruction, mirroring `MirInstr::dst` in
+/// `compiler/src/mir.rs`: comparisons produce `bool`, casts produce their
+/// target type, and calls produce their declared return type.
+pub fn brg_instr_dst_typed(instr: mir::MirInstr) -> BrgRegTy? {
+    match (instr) {
+        case IConst(dst, ty, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case ICopy(dst, ty, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case IStackAddr(dst, ty, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case IGlobalAddr(dst, ty, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case ILoad(dst, ty, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case IPtrOffset(dst, ty, _, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case IBinary(dst, ty, _, _, _, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case IUnary(dst, ty, _, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case ICompare(dst, _, _, _, _) => {
+            return some(BrgRegTy { reg: dst, ty: mir::MirTy::MBool });
+        }
+        case ICast(dst, _, to, _, _) => { return some(BrgRegTy { reg: dst, ty: to }); }
+        case ICall(dst, _, _, ret) => {
+            match (dst) {
+                case some(reg) => { return some(BrgRegTy { reg: reg, ty: ret }); }
+                case none => { return none; }
+            }
+        }
+        case ICallIndirect(dst, _, _, _, ret) => {
+            match (dst) {
+                case some(reg) => { return some(BrgRegTy { reg: reg, ty: ret }); }
+                case none => { return none; }
+            }
+        }
+        case IStructNew(dst, ty, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case IFieldGet(dst, ty, _, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case IEnumNew(dst, ty, _, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case IEnumTag(dst, ty, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case IEnumPayload(dst, ty, _, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case IArrayNew(dst, ty, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case IArrayLen(dst, ty, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case IArrayGet(dst, ty, _, _) => { return some(BrgRegTy { reg: dst, ty: ty }); }
+        case IRuntimeCall(dst, _, _, ret) => {
+            match (dst) {
+                case some(reg) => { return some(BrgRegTy { reg: reg, ty: ret }); }
+                case none => { return none; }
+            }
+        }
+        default => { return none; }
+    }
+}
+
+pub fn brg_reg_type(regs: [BrgRegTy], reg: Int) -> mir::MirTy? {
+    var i = 0;
+    while (i < regs.len()) {
+        if (regs[i].reg == reg) {
+            return some(regs[i].ty);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+pub fn brg_find_call(calls: [BrgCall], symbol: String) -> BrgCall? {
+    var i = 0;
+    while (i < calls.len()) {
+        if (calls[i].symbol == symbol) {
+            return some(calls[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+pub fn brg_has_call(calls: [BrgCall], symbol: String) -> Bool {
+    match (brg_find_call(calls, symbol)) {
+        case some(_) => { return true; }
+        case none => { return false; }
+    }
+}
+
+/// Collect the first call site of every symbol, with the argument and result
+/// types inferred from the surrounding register table. Mirrors
+/// `bridge.rs::collect_calls`.
+pub fn brg_collect_calls(module: &var mir::MirProgram) -> [BrgCall] {
+    var out: [BrgCall] = [];
+    var f = 0;
+    while (f < module.functions.len()) {
+        let function = module.functions[f];
+        var regs: [BrgRegTy] = [];
+        var p = 0;
+        while (p < function.params.len()) {
+            regs.push(BrgRegTy { reg: function.params[p].reg, ty: function.params[p].ty });
+            p = p + 1;
+        }
+        var b = 0;
+        while (b < function.blocks.len()) {
+            let block = function.blocks[b];
+            var i = 0;
+            while (i < block.instrs.len()) {
+                let instr = block.instrs[i];
+                match (brg_instr_dst_typed(instr)) {
+                    case some(entry) => { regs.push(entry); }
+                    case none => {}
+                }
+                match (instr) {
+                    case ICall(_, symbol, args, ret) => {
+                        if (!brg_has_call(out, symbol)) {
+                            var arg_types: [mir::MirTy] = [];
+                            var a = 0;
+                            while (a < args.len()) {
+                                match (brg_reg_type(regs, args[a])) {
+                                    case some(ty) => { arg_types.push(ty); }
+                                    case none => { arg_types.push(mir::MirTy::MI64); }
+                                }
+                                a = a + 1;
+                            }
+                            out.push(BrgCall { symbol: symbol, args: arg_types, ret: ret });
+                        }
+                    }
+                    default => {}
+                }
+                i = i + 1;
+            }
+            b = b + 1;
+        }
+        f = f + 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// MIR builder (mirrors `bridge.rs::Builder`)
+// ---------------------------------------------------------------------------
+
+pub struct BrgBuilder {
+    pub var symbol: String,
+    pub var params: [mir::MirParam],
+    pub var ret: mir::MirTy,
+    pub var blocks: [mir::MirBlock],
+    pub var locals: [mir::MirLocal],
+    pub var span: ast::Span,
+    pub var export: Bool,
+    pub var next_reg: Int,
+    pub var next_slot: Int,
+    pub var current: Int,
+}
+
+pub fn brg_new(
+    symbol: String,
+    arg_types: [mir::MirTy],
+    ret: mir::MirTy,
+    span: ast::Span,
+    export: Bool,
+) -> BrgBuilder {
+    var params: [mir::MirParam] = [];
+    var i = 0;
+    while (i < arg_types.len()) {
+        params.push(mir::MirParam {
+            reg: i,
+            ty: arg_types[i],
+            name: "arg" + i.to_string(),
+        });
+        i = i + 1;
+    }
+    var blocks: [mir::MirBlock] = [];
+    let instrs: [mir::MirInstr] = [];
+    blocks.push(mir::MirBlock { label: 0, instrs: instrs, term: mir::MirTerm::TUnreachable });
+    let locals: [mir::MirLocal] = [];
+    return BrgBuilder {
+        symbol: symbol,
+        params: params,
+        ret: ret,
+        blocks: blocks,
+        locals: locals,
+        span: span,
+        export: export,
+        next_reg: params.len(),
+        next_slot: 0,
+        current: 0,
+    };
+}
+
+impl BrgBuilder {
+pub fn brg_temp(self: &var Self) -> Int {
+    let reg = self.next_reg;
+    self.next_reg = self.next_reg + 1;
+    return reg;
+}
+
+pub fn brg_emit(self: &var Self, instr: mir::MirInstr) -> Unit {
+    self.blocks[self.current].instrs.push(instr);
+    return;
+}
+
+pub fn brg_terminate(self: &var Self, term: mir::MirTerm) -> Unit {
+    self.blocks[self.current].term = term;
+    return;
+}
+
+pub fn brg_new_block(self: &var Self) -> Int {
+    let label = self.blocks.len();
+    let instrs: [mir::MirInstr] = [];
+    self.blocks.push(mir::MirBlock { label: label, instrs: instrs, term: mir::MirTerm::TUnreachable });
+    return label;
+}
+
+pub fn brg_switch_to(self: &var Self, block: Int) -> Unit {
+    self.current = block;
+    return;
+}
+
+pub fn brg_slot(self: &var Self, ty: mir::MirTy, name: String) -> Int {
+    let slot = self.next_slot;
+    self.next_slot = self.next_slot + 1;
+    self.locals.push(mir::MirLocal { slot: slot, ty: ty, name: name });
+    return slot;
+}
+
+pub fn brg_stack_addr(self: &var Self, slot: Int, pointee: mir::MirTy) -> Int {
+    let dst = self.brg_temp();
+    self.brg_emit(mir::MirInstr::IStackAddr(dst, mir::MirTy::MPtr(pointee), slot));
+    return dst;
+}
+
+pub fn brg_global_ptr(self: &var Self, symbol: String) -> Int {
+    let dst = self.brg_temp();
+    self.brg_emit(mir::MirInstr::IGlobalAddr(dst, mir::MirTy::MPtr(mir::MirTy::MU8), symbol));
+    return dst;
+}
+
+pub fn brg_global_i64(self: &var Self, symbol: String) -> Int {
+    let dst = self.brg_temp();
+    self.brg_emit(mir::MirInstr::IGlobalAddr(dst, mir::MirTy::MPtr(mir::MirTy::MI64), symbol));
+    return dst;
+}
+
+pub fn brg_load(self: &var Self, ty: mir::MirTy, ptr: Int) -> Int {
+    let dst = self.brg_temp();
+    self.brg_emit(mir::MirInstr::ILoad(dst, ty, ptr));
+    return dst;
+}
+
+pub fn brg_load_fnptr(self: &var Self, symbol: String, ty: mir::MirTy) -> Int {
+    let ptr = self.brg_temp();
+    self.brg_emit(mir::MirInstr::IGlobalAddr(ptr, mir::MirTy::MPtr(ty), symbol));
+    return self.brg_load(ty, ptr);
+}
+
+pub fn brg_store(self: &var Self, ty: mir::MirTy, ptr: Int, value: Int) -> Unit {
+    self.brg_emit(mir::MirInstr::IStore(ty, ptr, value));
+    return;
+}
+
+pub fn brg_ptr_offset(self: &var Self, base: Int, offset: Int, ty: mir::MirTy) -> Int {
+    let dst = self.brg_temp();
+    self.brg_emit(mir::MirInstr::IPtrOffset(dst, ty, base, offset));
+    return dst;
+}
+
+pub fn brg_const_i64(self: &var Self, value: Int) -> Int {
+    let dst = self.brg_temp();
+    self.brg_emit(mir::MirInstr::IConst(dst, mir::MirTy::MI64, mir::Const::CInt(value)));
+    return dst;
+}
+
+pub fn brg_const_i32(self: &var Self, value: Int) -> Int {
+    let dst = self.brg_temp();
+    self.brg_emit(mir::MirInstr::IConst(dst, mir::MirTy::MI32, mir::Const::CInt(value)));
+    return dst;
+}
+
+pub fn brg_compare(self: &var Self, ty: mir::MirTy, pred: mir::CmpPred, lhs: Int, rhs: Int) -> Int {
+    let dst = self.brg_temp();
+    self.brg_emit(mir::MirInstr::ICompare(dst, ty, pred, lhs, rhs));
+    return dst;
+}
+
+pub fn brg_cast(
+    self: &var Self,
+    value: Int,
+    from: mir::MirTy,
+    to: mir::MirTy,
+    kind: mir::CastKind,
+) -> Int {
+    let dst = self.brg_temp();
+    self.brg_emit(mir::MirInstr::ICast(dst, from, to, kind, value));
+    return dst;
+}
+
+pub fn brg_cast_if(self: &var Self, value: Int, from: mir::MirTy, to: mir::MirTy) -> Int {
+    if (mir::mir_ty_text(from) == mir::mir_ty_text(to)) {
+        return value;
+    }
+    return self.brg_cast(value, from, to, mir::CastKind::KBitcast);
+}
+
+pub fn brg_call(self: &var Self, symbol: String, args: [Int], ret: mir::MirTy) -> Int {
+    let dst = self.brg_temp();
+    self.brg_emit(mir::MirInstr::ICall(some(dst), symbol, args, ret));
+    return dst;
+}
+
+pub fn brg_call_unit(self: &var Self, symbol: String, args: [Int]) -> Unit {
+    self.brg_emit(mir::MirInstr::ICall(none, symbol, args, mir::MirTy::MUnit));
+    return;
+}
+
+pub fn brg_function(self: &Self) -> mir::MirFunction {
+    return mir::MirFunction {
+        symbol: self.symbol,
+        params: self.params,
+        ret: self.ret,
+        blocks: self.blocks,
+        locals: self.locals,
+        span: self.span,
+        export: self.export,
+    };
+}
+}
+
+// ---------------------------------------------------------------------------
+// ABI type helpers (mirrors `bridge.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn brg_abi_mir_ty(ty: abi::AbiTy) -> mir::MirTy? {
+    if (ty.kind == "bool") { return some(mir::MirTy::MU8); }
+    if (ty.kind == "char") { return some(mir::MirTy::MU32); }
+    if (ty.kind == "int") {
+        if (ty.name == "Int8") { return some(mir::MirTy::MI8); }
+        if (ty.name == "Int16") { return some(mir::MirTy::MI16); }
+        if (ty.name == "Int32") { return some(mir::MirTy::MI32); }
+        if (ty.name == "Int64") { return some(mir::MirTy::MI64); }
+        if (ty.name == "UInt8") { return some(mir::MirTy::MU8); }
+        if (ty.name == "UInt16") { return some(mir::MirTy::MU16); }
+        if (ty.name == "UInt32") { return some(mir::MirTy::MU32); }
+        if (ty.name == "UInt64") { return some(mir::MirTy::MU64); }
+        return none;
+    }
+    if (ty.kind == "float") {
+        if (ty.name == "Float32") { return some(mir::MirTy::MF32); }
+        return some(mir::MirTy::MF64);
+    }
+    if (ty.kind == "stro") { return some(mir::MirTy::MString); }
+    if (ty.kind == "array") {
+        let elem = abi::abi_ty(ty.inner_kind, ty.inner_name, false, "", "");
+        match (brg_abi_mir_ty(elem)) {
+            case some(inner) => {
+                return some(mir::MirTy::MPtr(mir::MirTy::MArray(inner)));
+            }
+            case none => { return none; }
+        }
+    }
+    if (ty.kind == "structref") {
+        return some(mir::MirTy::MPtr(mir::MirTy::MStruct(ty.name)));
+    }
+    return none;
+}
+
+pub fn brg_out_value_ty(ret: abi::AbiTy) -> mir::MirTy? {
+    if (ret.kind == "unit") {
+        return none;
+    }
+    if (ret.kind == "result") {
+        let ok_ty = abi::abi_ty(ret.inner_kind, ret.inner_name, false, "", "");
+        if (ok_ty.kind == "unit") {
+            return none;
+        }
+        return brg_abi_mir_ty(ok_ty);
+    }
+    return brg_abi_mir_ty(ret);
+}
+
+pub struct BrgFields {
+    pub var data: Int,
+    pub var len: Int,
+}
+
+/// Convert a scalar/pointer value into the `Int` payload accepted by
+/// `tess_abi_result_ok` (floats are reinterpreted as their bit patterns).
+impl BrgBuilder {
+pub fn brg_payload_to_i64(
+    self: &var BrgBuilder,
+    abi_ty: abi::AbiTy,
+    mir_ty: mir::MirTy,
+    value: Int,
+) -> Int {
+    if (abi_ty.kind == "float") {
+        if (abi_ty.name == "Float32") {
+            let bits = self.brg_cast(value, mir::MirTy::MF32, mir::MirTy::MU32,
+                mir::CastKind::KBitcast);
+            return self.brg_cast(bits, mir::MirTy::MU32, mir::MirTy::MI64,
+                mir::CastKind::KZExt);
+        }
+        let bits = self.brg_cast(value, mir::MirTy::MF64, mir::MirTy::MU64,
+            mir::CastKind::KBitcast);
+        return self.brg_cast(bits, mir::MirTy::MU64, mir::MirTy::MI64,
+            mir::CastKind::KBitcast);
+    }
+    if (abi_ty.kind == "bool" || abi_ty.kind == "char") {
+        return self.brg_cast(value, mir_ty, mir::MirTy::MI64, mir::CastKind::KZExt);
+    }
+    if (abi_ty.kind == "int") {
+        if (abi_ty.name == "Int8" || abi_ty.name == "Int16" || abi_ty.name == "Int32") {
+            return self.brg_cast(value, mir_ty, mir::MirTy::MI64, mir::CastKind::KSExt);
+        }
+        if (abi_ty.name == "Int64") {
+            return value;
+        }
+        return self.brg_cast(value, mir_ty, mir::MirTy::MI64, mir::CastKind::KZExt);
+    }
+    return value;
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic view helpers (mirrors `bridge.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn brg_load_string(self: &var BrgBuilder, value: Int, ty: mir::MirTy) -> Int? {
+    if (mir::mir_ty_text(ty) == "string") {
+        return some(value);
+    }
+    match (ty) {
+        case MPtr(inner) => {
+            if (mir::mir_ty_text(inner) == "string") {
+                return some(self.brg_load(mir::MirTy::MString, value));
+            }
+            match (inner) {
+                case MPtr(inner2) => {
+                    if (mir::mir_ty_text(inner2) == "string") {
+                        let slot = self.brg_load(inner, value);
+                        return some(self.brg_load(mir::MirTy::MString, slot));
+                    }
+                }
+                default => {}
+            }
+        }
+        default => {}
+    }
+    return none;
+}
+
+pub fn brg_load_array(self: &var BrgBuilder, value: Int, ty: mir::MirTy) -> Int? {
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MArray(_) => { return some(value); }
+                case MArrayN(_, _) => { return some(value); }
+                case MPtr(inner2) => {
+                    match (inner2) {
+                        case MArray(_) => { return some(self.brg_load(inner, value)); }
+                        case MArrayN(_, _) => { return some(self.brg_load(inner, value)); }
+                        default => {}
+                    }
+                }
+                default => {}
+            }
+        }
+        case MArray(_) => { return some(value); }
+        case MArrayN(_, _) => { return some(value); }
+        default => {}
+    }
+    return none;
+}
+
+pub fn brg_string_fields(self: &var BrgBuilder, string: Int) -> BrgFields {
+    let len_slot = self.brg_slot(mir::MirTy::MI64, "str_len");
+    let data_slot = self.brg_slot(mir::MirTy::MI64, "str_data");
+    let len_addr = self.brg_stack_addr(len_slot, mir::MirTy::MI64);
+    let data_addr = self.brg_stack_addr(data_slot, mir::MirTy::MI64);
+    self.brg_call_unit("tess_bridge_str_fields", [string, len_addr, data_addr]);
+    let len = self.brg_load(mir::MirTy::MI64, len_addr);
+    let data = self.brg_load(mir::MirTy::MI64, data_addr);
+    return BrgFields { data: data, len: len };
+}
+
+pub fn brg_array_fields(self: &var BrgBuilder, array: Int) -> BrgFields {
+    let len_slot = self.brg_slot(mir::MirTy::MI64, "arr_len");
+    let data_slot = self.brg_slot(mir::MirTy::MI64, "arr_data");
+    let len_addr = self.brg_stack_addr(len_slot, mir::MirTy::MI64);
+    let data_addr = self.brg_stack_addr(data_slot, mir::MirTy::MI64);
+    self.brg_call_unit("tess_bridge_array_fields", [array, len_addr, data_addr]);
+    let len = self.brg_load(mir::MirTy::MI64, len_addr);
+    let data = self.brg_load(mir::MirTy::MI64, data_addr);
+    return BrgFields { data: data, len: len };
+}
+
+pub fn brg_copy_plugin_string(
+    self: &var BrgBuilder,
+    handle_addr: Int,
+    release_label: String,
+    value: Int,
+) -> Int {
+    let fields = self.brg_string_fields(value);
+    let copy = self.brg_call("tess_str_new", [fields.data, fields.len], mir::MirTy::MString);
+    self.brg_release_plugin_value(handle_addr, release_label, value, mir::MirTy::MString);
+    return copy;
+}
+
+pub fn brg_copy_plugin_array(
+    self: &var BrgBuilder,
+    handle_addr: Int,
+    release_label: String,
+    value: Int,
+    elem: abi::AbiTy,
+) -> Int {
+    let fields = self.brg_array_fields(value);
+    let info = abi::abi_slice_elem(elem);
+    let size = self.brg_const_i64(info.size);
+    let strings = self.brg_const_i64(info.is_string);
+    var array_ty = mir::MirTy::MPtr(mir::MirTy::MArray(mir::MirTy::MI64));
+    match (brg_abi_mir_ty(elem)) {
+        case some(inner) => {
+            array_ty = mir::MirTy::MPtr(mir::MirTy::MArray(inner));
+        }
+        case none => {}
+    }
+    let copy = self.brg_call("tess_array_from_view",
+        [fields.data, fields.len, size, strings], array_ty);
+    self.brg_release_plugin_value(handle_addr, release_label, value, array_ty);
+    return copy;
+}
+
+pub fn brg_release_plugin_value(
+    self: &var BrgBuilder,
+    handle_addr: Int,
+    release_label: String,
+    value: Int,
+    value_ty: mir::MirTy,
+) -> Unit {
+    let handle = self.brg_load(mir::MirTy::MI64, handle_addr);
+    let release_ptr = self.brg_global_ptr(release_label);
+    let release = self.brg_call("tess_plugin_symbol", [handle, release_ptr], mir::MirTy::MI64);
+    let zero = self.brg_const_i64(0);
+    let missing = self.brg_compare(mir::MirTy::MI64, mir::CmpPred::CEq, release, zero);
+    let call_block = self.brg_new_block();
+    let join_block = self.brg_new_block();
+    self.brg_terminate(mir::MirTerm::TCondBr(missing, join_block, call_block));
+    self.brg_switch_to(call_block);
+    let release_ty = mir::MirTy::MFnPtr([value_ty], mir::MirTy::MUnit);
+    let callee = self.brg_cast(release, mir::MirTy::MI64, release_ty, mir::CastKind::KBitcast);
+    self.brg_emit(mir::MirInstr::ICallIndirect(none, callee, [value], [value_ty],
+        mir::MirTy::MUnit));
+    self.brg_terminate(mir::MirTerm::TGoto(join_block));
+    self.brg_switch_to(join_block);
+    return;
+}
+}
+
+// ---------------------------------------------------------------------------
+// Bridge symbol helpers
+// ---------------------------------------------------------------------------
+
+pub fn brg_sanitize(text: String) -> String {
+    var out = "";
+    let chars = text.chars();
+    var i = 0;
+    while (i < chars.len()) {
+        let ch = chars[i];
+        if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")
+            || (ch >= "0" && ch <= "9") || ch == "_") {
+            out = out + ch;
+        } else {
+            out = out + "_";
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn brg_find_internal(
+    module: &var mir::MirProgram,
+    spec: abi::AbiPluginSpec,
+    name: String,
+) -> mir::MirFunction? {
+    let exact = "tess_fn_" + spec.source_key + "::" + name;
+    var i = 0;
+    while (i < module.functions.len()) {
+        if (module.functions[i].symbol == exact) {
+            return some(module.functions[i]);
+        }
+        i = i + 1;
+    }
+    let suffix = "::" + name;
+    i = 0;
+    while (i < module.functions.len()) {
+        let symbol = module.functions[i].symbol;
+        if (symbol.starts_with("tess_fn_") && symbol.ends_with(suffix)
+            && symbol.contains(spec.source_key)) {
+            return some(module.functions[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+// ---------------------------------------------------------------------------
+// Static bridge
+// ---------------------------------------------------------------------------
+
+pub struct BrgBuild {
+    pub var error: String,
+    pub var function: mir::MirFunction,
+}
+
+pub fn brg_build_error(
+    symbol: String,
+    arg_types: [mir::MirTy],
+    ret_ty: mir::MirTy,
+    span: ast::Span,
+    message: String,
+) -> BrgBuild {
+    let builder = brg_new(symbol, arg_types, ret_ty, span, false);
+    return BrgBuild { error: message, function: builder.brg_function() };
+}
+
+pub fn brg_export_prefix(
+    spec: abi::AbiPluginSpec,
+    export: abi::AbiContractExport,
+    symbol: String,
+) -> String {
+    return "E4008: plugin export `" + spec.alias + "." + export.tess_name
+        + "` bridge `" + symbol + "`: ";
+}
+
+pub fn brg_build_static(
+    module: &var mir::MirProgram,
+    spec: abi::AbiPluginSpec,
+    export: abi::AbiContractExport,
+    symbol: String,
+    arg_types: [mir::MirTy],
+    ret_ty: mir::MirTy,
+    span: ast::Span,
+) -> BrgBuild {
+    match (brg_find_internal(module, spec, export.tess_name)) {
+        case none => {
+            return brg_build_error(symbol, arg_types, ret_ty, span,
+                "E4008: static plugin `" + spec.alias + "` export `" + export.tess_name
+                    + "` was not lowered to MIR (`tess_fn_" + spec.source_key + "::"
+                    + export.tess_name + "`)");
+        }
+        case some(internal) => {
+            var internal_params: [mir::MirTy] = [];
+            var i = 0;
+            while (i < internal.params.len()) {
+                internal_params.push(internal.params[i].ty);
+                i = i + 1;
+            }
+            let internal_ret = internal.ret;
+            let internal_symbol = internal.symbol;
+            if (internal_params.len() != arg_types.len()) {
+                return brg_build_error(symbol, arg_types, ret_ty, span,
+                    "E4008: static bridge `" + symbol + "` has "
+                        + arg_types.len().to_string() + " host argument(s) but `"
+                        + internal_symbol + "` takes " + internal_params.len().to_string());
+            }
+            var builder = brg_new(symbol, arg_types, ret_ty, span, false);
+            let buffer = builder.brg_call("tess_ffi_jmp_buffer", [],
+                mir::MirTy::MPtr(mir::MirTy::MU8));
+            let jump = builder.brg_call("setjmp", [buffer], mir::MirTy::MI32);
+            let zero = builder.brg_const_i32(0);
+            let panicking = builder.brg_compare(mir::MirTy::MI32, mir::CmpPred::CNe,
+                jump, zero);
+            let panic_block = builder.brg_new_block();
+            let body_block = builder.brg_new_block();
+            builder.brg_terminate(mir::MirTerm::TCondBr(panicking, panic_block, body_block));
+            builder.brg_switch_to(panic_block);
+            let panic_result = builder.brg_call("tess_plugin_panic_result", [],
+                mir::MirTy::MI64);
+            let panic_return = builder.brg_cast_if(panic_result, mir::MirTy::MI64, ret_ty);
+            builder.brg_terminate(mir::MirTerm::TReturn(some(panic_return)));
+            builder.brg_switch_to(body_block);
+            builder.brg_call_unit("tess_ffi_guard_arm", []);
+            var call_args: [Int] = [];
+            i = 0;
+            while (i < internal_params.len()) {
+                let value = builder.params[i].reg;
+                call_args.push(builder.brg_cast_if(value, arg_types[i], internal_params[i]));
+                i = i + 1;
+            }
+            let result_export = export.ret.kind == "result";
+            var has_value = false;
+            var value_reg = 0;
+            var value_ty = mir::MirTy::MUnit;
+            if (mir::mir_ty_is_unit(internal_ret)) {
+                builder.brg_call_unit(internal_symbol, call_args);
+            } else {
+                value_reg = builder.brg_call(internal_symbol, call_args, internal_ret);
+                value_ty = internal_ret;
+                has_value = true;
+            }
+            builder.brg_call_unit("tess_ffi_guard_disarm", []);
+            if (result_export) {
+                if (!has_value) {
+                    return BrgBuild { error: brg_export_prefix(spec, export, symbol)
+                        + "returns Result but the MIR function returns Unit",
+                        function: builder.brg_function() };
+                }
+                let returned = builder.brg_cast_if(value_reg, value_ty, ret_ty);
+                builder.brg_terminate(mir::MirTerm::TReturn(some(returned)));
+                return BrgBuild { error: "", function: builder.brg_function() };
+            }
+            let zero64 = builder.brg_const_i64(0);
+            let one = builder.brg_const_i64(1);
+            var ok_reg = 0;
+            if (export.ret.kind == "unit") {
+                ok_reg = builder.brg_call("tess_abi_result_ok", [zero64, zero64],
+                    mir::MirTy::MI64);
+            } else {
+                if (!has_value) {
+                    return BrgBuild { error: brg_export_prefix(spec, export, symbol)
+                        + "has no value to wrap", function: builder.brg_function() };
+                }
+                let payload = builder.brg_payload_to_i64(export.ret, value_ty, value_reg);
+                ok_reg = builder.brg_call("tess_abi_result_ok", [payload, one],
+                    mir::MirTy::MI64);
+            }
+            let returned = builder.brg_cast_if(ok_reg, mir::MirTy::MI64, ret_ty);
+            builder.brg_terminate(mir::MirTerm::TReturn(some(returned)));
+            return BrgBuild { error: "", function: builder.brg_function() };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic bridge
+// ---------------------------------------------------------------------------
+
+pub fn brg_build_dynamic(
+    spec: abi::AbiPluginSpec,
+    export: abi::AbiContractExport,
+    symbol: String,
+    arg_types: [mir::MirTy],
+    ret_ty: mir::MirTy,
+    span: ast::Span,
+    strings: &var BrgStrings,
+    globals: &var [mir::MirGlobal],
+) -> BrgBuild {
+    if (spec.lib_path == "") {
+        return brg_build_error(symbol, arg_types, ret_ty, span,
+            "E4008: dynamic plugin `" + spec.alias
+                + "` has no built library path; run `build` instead of an emit-only step");
+    }
+    if (export.params.len() != arg_types.len()) {
+        return brg_build_error(symbol, arg_types, ret_ty, span,
+            "E4008: dynamic bridge `" + symbol + "` has " + arg_types.len().to_string()
+                + " host argument(s) but the contract declares "
+                + export.params.len().to_string());
+    }
+    let handle_symbol = "tess_bridge_" + brg_sanitize(spec.alias) + "_"
+        + brg_sanitize(export.tess_name) + "_handle";
+    let cache_symbol = "tess_bridge_" + brg_sanitize(spec.alias) + "_"
+        + brg_sanitize(export.tess_name) + "_symbol";
+    globals.push(mir::MirGlobal {
+        symbol: handle_symbol,
+        ty: mir::MirTy::MI64,
+        init: mir::Const::CInt(0),
+        export: false,
+    });
+    globals.push(mir::MirGlobal {
+        symbol: cache_symbol,
+        ty: mir::MirTy::MI64,
+        init: mir::Const::CInt(0),
+        export: false,
+    });
+
+    let alias_label = brg_intern(strings, spec.alias);
+    let path_label = brg_intern(strings, spec.lib_path);
+    let hash_label = brg_intern(strings, spec.contract.hash);
+    var sha_label = "";
+    if (spec.sha256 != "") {
+        sha_label = brg_intern(strings, spec.sha256);
+    }
+    let name_label = brg_intern(strings, export.symbol);
+    let last_error_label = brg_intern(strings, "tess_abi_last_error");
+    let string_release_label = brg_intern(strings, "tess_abi_string_release");
+    let array_release_label = brg_intern(strings, "tess_abi_array_release");
+
+    var builder = brg_new(symbol, arg_types, ret_ty, span, false);
+    let handle_addr = builder.brg_global_i64(handle_symbol);
+    let cache_addr = builder.brg_global_i64(cache_symbol);
+
+    let handle = builder.brg_load(mir::MirTy::MI64, handle_addr);
+    let zero = builder.brg_const_i64(0);
+    let missing = builder.brg_compare(mir::MirTy::MI64, mir::CmpPred::CEq, handle, zero);
+    let open_block = builder.brg_new_block();
+    let symbol_block = builder.brg_new_block();
+    builder.brg_terminate(mir::MirTerm::TCondBr(missing, open_block, symbol_block));
+
+    builder.brg_switch_to(open_block);
+    let alias_ptr = builder.brg_global_ptr(alias_label);
+    let path_ptr = builder.brg_global_ptr(path_label);
+    let version = builder.brg_const_i64(spec.contract.abi_version);
+    let hash_ptr = builder.brg_global_ptr(hash_label);
+    var sha_ptr = 0;
+    if (sha_label != "") {
+        sha_ptr = builder.brg_global_ptr(sha_label);
+    } else {
+        sha_ptr = builder.brg_const_i64(0);
+    }
+    let opened = builder.brg_call("tess_plugin_open",
+        [alias_ptr, path_ptr, version, hash_ptr, sha_ptr], mir::MirTy::MI64);
+    builder.brg_store(mir::MirTy::MI64, handle_addr, opened);
+    let zero64 = builder.brg_const_i64(0);
+    let failed = builder.brg_compare(mir::MirTy::MI64, mir::CmpPred::CEq, opened, zero64);
+    let fail_block = builder.brg_new_block();
+    builder.brg_terminate(mir::MirTerm::TCondBr(failed, fail_block, symbol_block));
+
+    builder.brg_switch_to(symbol_block);
+    let cached = builder.brg_load(mir::MirTy::MI64, cache_addr);
+    let zero_cache = builder.brg_const_i64(0);
+    let unresolved = builder.brg_compare(mir::MirTy::MI64, mir::CmpPred::CEq, cached,
+        zero_cache);
+    let resolve_block = builder.brg_new_block();
+    let call_block = builder.brg_new_block();
+    builder.brg_terminate(mir::MirTerm::TCondBr(unresolved, resolve_block, call_block));
+
+    builder.brg_switch_to(resolve_block);
+    let handle_resolve = builder.brg_load(mir::MirTy::MI64, handle_addr);
+    let name_ptr = builder.brg_global_ptr(name_label);
+    let resolved = builder.brg_call("tess_plugin_symbol", [handle_resolve, name_ptr],
+        mir::MirTy::MI64);
+    builder.brg_store(mir::MirTy::MI64, cache_addr, resolved);
+    let zero_resolved = builder.brg_const_i64(0);
+    let unresolved_zero = builder.brg_compare(mir::MirTy::MI64, mir::CmpPred::CEq,
+        resolved, zero_resolved);
+    builder.brg_terminate(mir::MirTerm::TCondBr(unresolved_zero, fail_block, call_block));
+
+    builder.brg_switch_to(fail_block);
+    let error_result = builder.brg_call("tess_plugin_error_result", [],
+        mir::MirTy::MI64);
+    let returned_fail = builder.brg_cast_if(error_result, mir::MirTy::MI64, ret_ty);
+    builder.brg_terminate(mir::MirTerm::TReturn(some(returned_fail)));
+
+    builder.brg_switch_to(call_block);
+    var call_args: [Int] = [];
+    var call_arg_types: [mir::MirTy] = [];
+    var i = 0;
+    while (i < export.params.len()) {
+        let value = builder.params[i].reg;
+        let ty = arg_types[i];
+        let param = export.params[i];
+        if (param.ty.kind == "bool" || param.ty.kind == "char"
+            || param.ty.kind == "int" || param.ty.kind == "float") {
+            call_args.push(value);
+            call_arg_types.push(ty);
+        } else if (param.ty.kind == "strref") {
+            match (builder.brg_load_string(value, ty)) {
+                case some(string) => {
+                    let fields = builder.brg_string_fields(string);
+                    call_args.push(fields.data);
+                    call_arg_types.push(mir::MirTy::MI64);
+                    call_args.push(fields.len);
+                    call_arg_types.push(mir::MirTy::MI64);
+                }
+                case none => {
+                    return BrgBuild { error: "E4008: dynamic bridge `" + symbol
+                        + "` cannot marshal `&String` parameter `" + param.name
+                        + "` (type " + mir::mir_ty_text(ty) + ")", function:
+                        builder.brg_function() };
+                }
+            }
+        } else if (param.ty.kind == "slice") {
+            match (builder.brg_load_array(value, ty)) {
+                case some(array) => {
+                    let fields = builder.brg_array_fields(array);
+                    call_args.push(fields.data);
+                    call_arg_types.push(mir::MirTy::MI64);
+                    call_args.push(fields.len);
+                    call_arg_types.push(mir::MirTy::MI64);
+                }
+                case none => {
+                    return BrgBuild { error: "E4008: dynamic bridge `" + symbol
+                        + "` cannot marshal slice parameter `" + param.name
+                        + "` (type " + mir::mir_ty_text(ty) + ")", function:
+                        builder.brg_function() };
+                }
+            }
+        } else if (param.ty.kind == "structref") {
+            call_args.push(value);
+            call_arg_types.push(ty);
+        } else {
+            return BrgBuild { error: "E4008: dynamic bridge `" + symbol
+                + "` does not support parameter type " + abi::abi_ty_text(param.ty),
+                function: builder.brg_function() };
+        }
+        i = i + 1;
+    }
+
+    var out_ty = mir::MirTy::MUnit;
+    var has_out = false;
+    var out_addr = 0;
+    match (brg_out_value_ty(export.ret)) {
+        case some(ty) => {
+            let slot = builder.brg_slot(ty, "out_ret");
+            out_addr = builder.brg_stack_addr(slot, ty);
+            call_args.push(out_addr);
+            call_arg_types.push(mir::MirTy::MPtr(ty));
+            out_ty = ty;
+            has_out = true;
+        }
+        case none => {}
+    }
+
+    let callee_ty = mir::MirTy::MFnPtr(call_arg_types, mir::MirTy::MI32);
+    let callee = builder.brg_load_fnptr(cache_symbol, callee_ty);
+    let status = builder.brg_temp();
+    builder.brg_emit(mir::MirInstr::ICallIndirect(some(status), callee, call_args,
+        call_arg_types, mir::MirTy::MI32));
+
+    let zero32 = builder.brg_const_i32(0);
+    let errored = builder.brg_compare(mir::MirTy::MI32, mir::CmpPred::CNe, status, zero32);
+    let error_block = builder.brg_new_block();
+    let ok_block = builder.brg_new_block();
+    builder.brg_terminate(mir::MirTerm::TCondBr(errored, error_block, ok_block));
+
+    builder.brg_switch_to(error_block);
+    let handle_err = builder.brg_load(mir::MirTy::MI64, handle_addr);
+    let last_error_ptr = builder.brg_global_ptr(last_error_label);
+    let last_error = builder.brg_call("tess_plugin_symbol", [handle_err, last_error_ptr],
+        mir::MirTy::MI64);
+    let status_i64 = builder.brg_cast(status, mir::MirTy::MI32, mir::MirTy::MI64,
+        mir::CastKind::KSExt);
+    let reported = builder.brg_call("tess_bridge_from_status_view", [status_i64, last_error],
+        mir::MirTy::MI64);
+    let returned_err = builder.brg_cast_if(reported, mir::MirTy::MI64, ret_ty);
+    builder.brg_terminate(mir::MirTerm::TReturn(some(returned_err)));
+
+    builder.brg_switch_to(ok_block);
+    let zero_ok = builder.brg_const_i64(0);
+    let one = builder.brg_const_i64(1);
+    var ok_reg = 0;
+    if (export.ret.kind == "unit") {
+        ok_reg = builder.brg_call("tess_abi_result_ok", [zero_ok, zero_ok],
+            mir::MirTy::MI64);
+    } else if (export.ret.kind == "result" && export.ret.inner_kind == "unit") {
+        ok_reg = builder.brg_call("tess_abi_result_ok", [zero_ok, zero_ok],
+            mir::MirTy::MI64);
+    } else if (has_out) {
+        let value = builder.brg_load(out_ty, out_addr);
+        var payload = 0;
+        if (export.ret.kind == "result") {
+            let ok_ty = abi::abi_ty(export.ret.inner_kind, export.ret.inner_name, false, "", "");
+            if (ok_ty.kind == "stro") {
+                payload = builder.brg_copy_plugin_string(handle_addr,
+                    string_release_label, value);
+            } else if (ok_ty.kind == "array") {
+                let ok_elem = abi::abi_ty(ok_ty.inner_kind, ok_ty.inner_name, false, "", "");
+                payload = builder.brg_copy_plugin_array(handle_addr,
+                    array_release_label, value, ok_elem);
+            } else {
+                payload = builder.brg_payload_to_i64(ok_ty, out_ty, value);
+            }
+        } else if (export.ret.kind == "stro") {
+            payload = builder.brg_copy_plugin_string(handle_addr, string_release_label,
+                value);
+        } else if (export.ret.kind == "array") {
+            let elem = abi::abi_ty(export.ret.inner_kind, export.ret.inner_name, false, "", "");
+            payload = builder.brg_copy_plugin_array(handle_addr, array_release_label,
+                value, elem);
+        } else {
+            payload = builder.brg_payload_to_i64(export.ret, out_ty, value);
+        }
+        ok_reg = builder.brg_call("tess_abi_result_ok", [payload, one],
+            mir::MirTy::MI64);
+    } else {
+        return BrgBuild { error: "E4008: dynamic bridge `" + symbol
+            + "` cannot wrap return type " + abi::abi_ty_text(export.ret),
+            function: builder.brg_function() };
+    }
+    let returned_ok = builder.brg_cast_if(ok_reg, mir::MirTy::MI64, ret_ty);
+    builder.brg_terminate(mir::MirTerm::TReturn(some(returned_ok)));
+    return BrgBuild { error: "", function: builder.brg_function() };
+}
+
+// ---------------------------------------------------------------------------
+// Stable ordering and append
+// ---------------------------------------------------------------------------
+
+pub fn brg_sorted_specs(specs: [abi::AbiPluginSpec]) -> [abi::AbiPluginSpec] {
+    var out = specs;
+    var i = 1;
+    while (i < out.len()) {
+        let item = out[i];
+        var j = i;
+        while (j > 0 && out[j - 1].alias > item.alias) {
+            out.set(j, out[j - 1]);
+            j = j - 1;
+        }
+        out.set(j, item);
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn brg_sorted_exports(exports: [abi::AbiContractExport]) -> [abi::AbiContractExport] {
+    var out = exports;
+    var i = 1;
+    while (i < out.len()) {
+        let item = out[i];
+        var j = i;
+        while (j > 0 && out[j - 1].tess_name > item.tess_name) {
+            out.set(j, out[j - 1]);
+            j = j - 1;
+        }
+        out.set(j, item);
+        i = i + 1;
+    }
+    return out;
+}
+
+pub struct BrgAppend {
+    pub var error: String,
+    pub var extra: String,
+}
+
+/// Append bridge functions for every plugin export the host actually calls.
+/// `mode` is `static` or `dynamic`; returns the helper/`.rodata` assembly that
+/// the caller appends after the module assembly.
+pub fn brg_append(
+    program: &var mir::MirProgram,
+    specs: [abi::AbiPluginSpec],
+    mode: String,
+    span: ast::Span,
+) -> BrgAppend {
+    let calls = brg_collect_calls(program);
+    var strings = brg_strings_new();
+    var functions: [mir::MirFunction] = [];
+    var globals: [mir::MirGlobal] = [];
+    let sorted = brg_sorted_specs(specs);
+    var s = 0;
+    while (s < sorted.len()) {
+        let spec = sorted[s];
+        let exports = brg_sorted_exports(spec.contract.exports);
+        var e = 0;
+        while (e < exports.len()) {
+            let export = exports[e];
+            let symbol = "tess_plugin_" + spec.alias + "_" + export.tess_name;
+            match (brg_find_call(calls, symbol)) {
+                case none => {}
+                case some(call) => {
+                    if (mode == "static") {
+                        let built = brg_build_static(program, spec, export, symbol,
+                            call.args, call.ret, span);
+                        if (built.error != "") {
+                            return BrgAppend { error: built.error, extra: "" };
+                        }
+                        functions.push(built.function);
+                    } else {
+                        let built = brg_build_dynamic(spec, export, symbol,
+                            call.args, call.ret, span, &var strings, &var globals);
+                        if (built.error != "") {
+                            return BrgAppend { error: built.error, extra: "" };
+                        }
+                        functions.push(built.function);
+                    }
+                }
+            }
+            e = e + 1;
+        }
+        s = s + 1;
+    }
+    if (functions.len() == 0) {
+        return BrgAppend { error: "", extra: "" };
+    }
+    var g = 0;
+    while (g < globals.len()) {
+        program.globals.push(globals[g]);
+        g = g + 1;
+    }
+    var f = 0;
+    while (f < functions.len()) {
+        program.functions.push(functions[f]);
+        f = f + 1;
+    }
+    var extra = "";
+    if (mode == "dynamic") {
+        extra = brg_helpers();
+    }
+    extra = extra + brg_render(&strings);
+    return BrgAppend { error: "", extra: extra };
+}
+
+// ---------------------------------------------------------------------------
+// Extern call-site rewriting
+// ---------------------------------------------------------------------------
+
+pub fn brg_rewrite_symbol_pairs(
+    symbol: String,
+    externs: [String],
+    targets: [String],
+) -> String {
+    var i = 0;
+    while (i < externs.len() && i < targets.len()) {
+        if (symbol == "tess_fn_" + externs[i]) {
+            return targets[i];
+        }
+        i = i + 1;
+    }
+    return symbol;
+}
+
+pub fn brg_rewrite_function(
+    function: mir::MirFunction,
+    externs: [String],
+    targets: [String],
+) -> mir::MirFunction {
+    var out = function;
+    var b = 0;
+    while (b < out.blocks.len()) {
+        var instrs: [mir::MirInstr] = [];
+        var i = 0;
+        while (i < out.blocks[b].instrs.len()) {
+            let instr = out.blocks[b].instrs[i];
+            match (instr) {
+                case ICall(dst, symbol, args, ret) => {
+                    instrs.push(mir::MirInstr::ICall(dst,
+                        brg_rewrite_symbol_pairs(symbol, externs, targets), args, ret));
+                }
+                default => { instrs.push(instr); }
+            }
+            i = i + 1;
+        }
+        out.blocks[b].instrs = instrs;
+        b = b + 1;
+    }
+    return out;
+}
+
+/// Rewrite calls to compiler-injected plugin externs
+/// (`tess_fn_<api_key>::__tess_ffi_<name>`) to their bridge symbols
+/// (`tess_plugin_<alias>_<name>`), mirroring the reference
+/// `CodegenOptions::extern_symbols` mapping.
+pub fn brg_rewrite_calls(
+    program: &var mir::MirProgram,
+    externs: [String],
+    targets: [String],
+) -> Unit {
+    var i = 0;
+    while (i < program.functions.len()) {
+        program.functions[i] = brg_rewrite_function(program.functions[i], externs, targets);
+        i = i + 1;
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Hand-written assembly helpers (Linux x86-64 SysV)
+// ---------------------------------------------------------------------------
+
+/// Mirror of `BRIDGE_HELPERS` in `compiler/src/bridge.rs`.
+pub fn brg_helpers() -> String {
+    return "\n\t.text\n\t.type tess_bridge_str_fields, @function\ntess_bridge_str_fields:\n\ttestq %rdi, %rdi\n\tje .Ltess_bridge_str_empty\n\tmovq 8(%rdi), %rax\n\tmovq %rax, (%rsi)\n\tmovq 16(%rdi), %rax\n\tmovq %rax, (%rdx)\n\tret\n.Ltess_bridge_str_empty:\n\txorl %eax, %eax\n\tmovq %rax, (%rsi)\n\tmovq %rax, (%rdx)\n\tret\n\n\t.type tess_bridge_array_fields, @function\ntess_bridge_array_fields:\n\ttestq %rdi, %rdi\n\tje .Ltess_bridge_array_empty\n\tmovq (%rdi), %rax\n\tmovq %rax, (%rsi)\n\tmovq 8(%rdi), %rax\n\tmovq %rax, (%rdx)\n\tret\n.Ltess_bridge_array_empty:\n\txorl %eax, %eax\n\tmovq %rax, (%rsi)\n\tmovq %rax, (%rdx)\n\tret\n\n\t.type tess_bridge_from_status_view, @function\ntess_bridge_from_status_view:\n\tpushq %rbx\n\tmovq %rdi, %rbx\n\ttestq %rsi, %rsi\n\tje .Ltess_bridge_no_last_error\n\tcall *%rsi\n\tmovq %rax, %rsi\n\tjmp .Ltess_bridge_report_status\n.Ltess_bridge_no_last_error:\n\txorl %esi, %esi\n\txorl %edx, %edx\n.Ltess_bridge_report_status:\n\tmovl %ebx, %edi\n\tcall tess_abi_result_from_status\n\tpopq %rbx\n\tret\n";
+}
