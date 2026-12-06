@@ -1,0 +1,31 @@
+struct Counter {
+    var value: Int,
+    label: String,
+}
+
+impl Counter {
+    pub fn new(start: Int) -> Counter {
+        return Counter { value: start, label: "c" };
+    }
+
+    pub fn get(self: &Self) -> Int {
+        return self.value;
+    }
+
+    pub fn bump(self: &var Self) -> Unit {
+        self.value = self.value + 1;
+        return;
+    }
+
+    pub fn twice(self: &Self) -> Int {
+        return self.get() + self.get();
+    }
+}
+
+fn main() -> Unit {
+    var c = Counter::new(4);
+    c.bump();
+    let t = c.twice();
+    print(format("{} {} {}\n", c.get(), t, c.label));
+    return;
+}

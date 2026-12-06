@@ -1,0 +1,8 @@
+import "impl_lib.tess" as lib;
+
+fn main() -> Unit {
+    var p = lib::Point::new(2, 3);
+    p.shift(4);
+    print(format("{} {}\n", p.sum(), p.y));
+    return;
+}

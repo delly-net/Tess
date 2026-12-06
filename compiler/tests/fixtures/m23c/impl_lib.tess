@@ -1,0 +1,19 @@
+pub struct Point {
+    pub var x: Int,
+    pub var y: Int,
+}
+
+impl Point {
+    pub fn new(x: Int, y: Int) -> Point {
+        return Point { x: x, y: y };
+    }
+
+    pub fn sum(self: &Self) -> Int {
+        return self.x + self.y;
+    }
+
+    pub fn shift(self: &var Self, dx: Int) -> Unit {
+        self.x = self.x + dx;
+        return;
+    }
+}

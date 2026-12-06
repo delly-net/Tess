@@ -20,6 +20,19 @@ pub struct MirFnSig {
     pub var ret: mir::MirTy,
 }
 
+/// One `impl` method signature (v0.5 M23C twentieth slice). The bootstrap
+/// lowerer has no type table, so method calls and static `Type::method`
+/// calls resolve their result type and symbol from this table, mirroring the
+/// reference `DeclInfo::methods` map and its `tess_m_<Type>_<method>` naming.
+pub struct MirMethodSig {
+    /// Receiver type name as written in the impl header's last path segment
+    /// (e.g. `Lexer` or the canonical `a::S` after module rewriting).
+    pub var type_name: String,
+    pub var name: String,
+    pub var symbol: String,
+    pub var ret: mir::MirTy,
+}
+
 pub struct MirVar {
     pub var name: String,
     /// Slot/load type (declaration type for generic-enum payload bindings).
@@ -99,6 +112,13 @@ pub struct MirLower {
     /// Nesting depth of `unsafe` blocks (v0.5 M23C third slice). The M21A
     /// memory intrinsics are rejected outside an `unsafe` block.
     pub var unsafe_depth: Int,
+    /// `impl` receiver type for the method being lowered (empty for free
+    /// functions). Used to resolve `Self` annotations and the
+    /// `tess_m_<Type>_<method>` symbol (v0.5 M23C twentieth slice).
+    pub var self_type: String,
+    /// `impl` method signatures visible to call lowering (v0.5 M23C twentieth
+    /// slice).
+    pub var methods: [MirMethodSig],
 }
 
 pub struct MirLowerOutput {
@@ -120,11 +140,23 @@ pub fn lower_type_expr(
     structs: [MirStructInfo],
     enums: [MirEnumInfo],
 ) -> mir::MirTy? {
+    return lower_type_expr_ex(ty, structs, enums, none);
+}
+
+/// Struct/enum/`Self`-aware type resolution (v0.5 M23C twentieth slice).
+/// `self_type` is the enclosing `impl` receiver name; `Self` lowers to
+/// `ptr<struct<name>>` exactly like the reference `resolve_type_expr` branch.
+pub fn lower_type_expr_ex(
+    ty: ast::TypeExpr,
+    structs: [MirStructInfo],
+    enums: [MirEnumInfo],
+    self_type: String?,
+) -> mir::MirTy? {
     match (ty.kind) {
         case TUnit => { return some(mir::MirTy::MUnit); }
         case TError => { return none; }
         case TArray(elem) => {
-            match (lower_type_expr(elem, structs, enums)) {
+            match (lower_type_expr_ex(elem, structs, enums, self_type)) {
                 case some(inner) => { return some(mir::MirTy::MPtr(mir::MirTy::MArray(inner))); }
                 case none => { return none; }
             }
@@ -137,7 +169,7 @@ pub fn lower_type_expr(
             return none;
         }
         case TRef(_, inner) => {
-            match (lower_type_expr(inner, structs, enums)) {
+            match (lower_type_expr_ex(inner, structs, enums, self_type)) {
                 case some(value) => { return some(mir::MirTy::MPtr(value)); }
                 case none => { return none; }
             }
@@ -146,19 +178,19 @@ pub fn lower_type_expr(
             var lowered: [mir::MirTy] = [];
             var i = 0;
             while (i < params.len()) {
-                match (lower_type_expr(params[i], structs, enums)) {
+                match (lower_type_expr_ex(params[i], structs, enums, self_type)) {
                     case some(value) => { lowered.push(value); }
                     case none => { return none; }
                 }
                 i = i + 1;
             }
-            match (lower_type_expr(ret, structs, enums)) {
+            match (lower_type_expr_ex(ret, structs, enums, self_type)) {
                 case some(value) => { return some(mir::MirTy::MFnPtr(lowered, value)); }
                 case none => { return none; }
             }
         }
         case TOption(inner) => {
-            match (lower_type_expr(inner, structs, enums)) {
+            match (lower_type_expr_ex(inner, structs, enums, self_type)) {
                 case some(value) => {
                     return some(mir::MirTy::MPtr(mir::MirTy::MEnum("Option<" + mir::mir_ty_text(value) + ">")));
                 }
@@ -170,6 +202,17 @@ pub fn lower_type_expr(
                 return none;
             }
             let name = path.segments[path.segments.len() - 1].name;
+            // `Self` inside an `impl` block: the reference resolves it to
+            // `ptr<struct<Type>>`; outside an impl block it fails closed
+            // (v0.5 M23C twentieth slice).
+            if (name == "Self") {
+                match (self_type) {
+                    case some(value) => {
+                        return some(mir::MirTy::MPtr(mir::MirTy::MStruct(value)));
+                    }
+                    case none => { return none; }
+                }
+            }
             if (name == "Unit" || name == "Void") { return some(mir::MirTy::MUnit); }
             if (name == "Bool") { return some(mir::MirTy::MBool); }
             if (name == "Char") { return some(mir::MirTy::MChar); }
@@ -195,7 +238,7 @@ pub fn lower_type_expr(
                 if (args.len() == 0) {
                     return none;
                 }
-                match (lower_type_expr(args[0], structs, enums)) {
+                match (lower_type_expr_ex(args[0], structs, enums, self_type)) {
                     case some(value) => {
                         return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
                             "Option<" + mir::mir_ty_text(value) + ">")));
@@ -207,9 +250,9 @@ pub fn lower_type_expr(
                 if (args.len() != 2) {
                     return none;
                 }
-                match (lower_type_expr(args[0], structs, enums)) {
+                match (lower_type_expr_ex(args[0], structs, enums, self_type)) {
                     case some(ok_ty) => {
-                        match (lower_type_expr(args[1], structs, enums)) {
+                        match (lower_type_expr_ex(args[1], structs, enums, self_type)) {
                             case some(err_ty) => {
                                 return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
                                     "Result<" + mir::mir_ty_text(ok_ty) + ","
@@ -241,7 +284,7 @@ pub fn lower_type_expr(
                     var lowered: [mir::MirTy] = [];
                     var a = 0;
                     while (a < args.len()) {
-                        match (lower_type_expr(args[a], structs, enums)) {
+                        match (lower_type_expr_ex(args[a], structs, enums, self_type)) {
                             case some(ty) => { lowered.push(ty); }
                             case none => { return none; }
                         }
@@ -324,6 +367,136 @@ pub fn find_struct_for_path(structs: [MirStructInfo], path: ast::Path) -> MirStr
         case none => {}
     }
     return find_struct(structs, path.segments[path.segments.len() - 1].name);
+}
+
+/// Last path segment of a type annotation (e.g. `Self` or the canonical
+/// `a::S` produced by module rewriting). Mirrors the reference
+/// `type_expr_name` for the non-generic declarations this slice mirrors
+/// (v0.5 M23C twentieth slice).
+pub fn type_expr_last_name(ty: ast::TypeExpr) -> String {
+    match (ty.kind) {
+        case TPath(path, _) => {
+            if (path.segments.len() == 0) {
+                return "";
+            }
+            return path.segments[path.segments.len() - 1].name;
+        }
+        default => { return ""; }
+    }
+}
+
+/// True for ASCII letters and digits; every other character becomes `_` in
+/// method symbols (mirrors `compiler/src/lower.rs::sanitize`).
+pub fn ascii_alnum(ch: String) -> Bool {
+    if (ch >= "a" && ch <= "z") { return true; }
+    if (ch >= "A" && ch <= "Z") { return true; }
+    if (ch >= "0" && ch <= "9") { return true; }
+    return false;
+}
+
+/// Mirror of the reference `sanitize`: identifiers are ASCII, so each byte is
+/// kept when alphanumeric and replaced with `_` otherwise.
+pub fn sanitize_name(name: String) -> String {
+    let chars = name.chars();
+    var out = "";
+    var i = 0;
+    while (i < chars.len()) {
+        if (ascii_alnum(chars[i])) {
+            out = out + chars[i];
+        } else {
+            out = out + "_";
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Mirror of the reference `render_mir_ty_name`: the type name used for
+/// `tess_m_<Type>_<method>` symbols. `ptr<struct|enum<T>>` renders as `T`;
+/// any other pointer renders as its pointee text (v0.5 M23C twentieth slice).
+pub fn render_mir_ty_name(ty: mir::MirTy) -> String {
+    match (ty) {
+        case MString => { return "String"; }
+        case MPtr(inner) => {
+            match (inner) {
+                case MStruct(name) => { return name; }
+                case MEnum(name) => { return name; }
+                default => { return mir::mir_ty_text(inner); }
+            }
+        }
+        default => { return mir::mir_ty_text(ty); }
+    }
+}
+
+/// Look up an `impl` method by receiver type name and method name.
+pub fn find_method_sig(
+    methods: [MirMethodSig],
+    type_name: String,
+    name: String,
+) -> MirMethodSig? {
+    var i = 0;
+    while (i < methods.len()) {
+        if (methods[i].type_name == type_name && methods[i].name == name) {
+            return some(methods[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+/// Look up a static method by its rewritten call path (`<Type>::<method>`),
+/// where `<Type>` may itself contain `::` after module rewriting.
+pub fn find_method_by_joined(methods: [MirMethodSig], joined: String) -> MirMethodSig? {
+    var i = 0;
+    while (i < methods.len()) {
+        if (joined == methods[i].type_name + "::" + methods[i].name) {
+            return some(methods[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+/// Collect `impl` method signatures from the merged module graph (v0.5 M23C
+/// twentieth slice). Methods whose return type is not representable are
+/// skipped here; their definitions fail closed in `lower_function`.
+pub fn collect_methods(
+    program: ast::Program,
+    structs: [MirStructInfo],
+    enums: [MirEnumInfo],
+) -> [MirMethodSig] {
+    var methods: [MirMethodSig] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DImpl(_, self_ty, decls) => {
+                let type_name = type_expr_last_name(self_ty);
+                if (type_name != "") {
+                    var m = 0;
+                    while (m < decls.len()) {
+                        let method = decls[m];
+                        match (lower_type_expr_ex(method.ret, structs, enums,
+                            some(type_name))) {
+                            case some(ret) => {
+                                methods.push(MirMethodSig {
+                                    type_name: type_name,
+                                    name: method.name.name,
+                                    symbol: "tess_m_" + sanitize_name(type_name)
+                                        + "_" + method.name.name,
+                                    ret: ret,
+                                });
+                            }
+                            case none => {}
+                        }
+                        m = m + 1;
+                    }
+                }
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return methods;
 }
 
 /// Generic parameter names of a declaration, in source order (v0.5 M23C
@@ -1090,6 +1263,8 @@ pub fn lower_new(
     ret: mir::MirTy,
     structs: [MirStructInfo],
     enums: [MirEnumInfo],
+    methods: [MirMethodSig],
+    self_type: String,
 ) -> MirLower {
     var blocks: [mir::MirBlock] = [];
     var instrs: [mir::MirInstr] = [];
@@ -1118,6 +1293,8 @@ pub fn lower_new(
         structs: structs,
         enums: enums,
         unsafe_depth: 0,
+        self_type: self_type,
+        methods: methods,
     };
 }
 
@@ -1237,7 +1414,8 @@ pub fn fail(self: &var Self, message: String, span: ast::Span) -> Unit {
 }
 
 pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig],
-    structs: [MirStructInfo], enums: [MirEnumInfo]) -> mir::MirTy? {
+    structs: [MirStructInfo], enums: [MirEnumInfo],
+    methods: [MirMethodSig]) -> mir::MirTy? {
     match (expr.kind) {
         case EInt(text) => {
             let suffix = int_suffix(text);
@@ -1297,7 +1475,7 @@ pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig],
                         var usable = true;
                         var a = 0;
                         while (a < args.len()) {
-                            match (lower_expr_ty(args[a], none, sigs, structs, enums)) {
+                            match (lower_expr_ty(args[a], none, sigs, structs, enums, methods)) {
                                 case some(ty) => { arg_tys.push(ty); }
                                 case none => { usable = false; }
                             }
@@ -1313,6 +1491,21 @@ pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig],
                     match (constructor_ty(enums, path)) {
                         case some(ty) => { return some(ty); }
                         case none => {}
+                    }
+                    // Static methods (`Type::new`) resolve through the impl
+                    // method table (v0.5 M23C twentieth slice).
+                    if (path.segments.len() >= 2) {
+                        var joined = "";
+                        var j = 0;
+                        while (j < path.segments.len()) {
+                            if (j > 0) { joined = joined + "::"; }
+                            joined = joined + path.segments[j].name;
+                            j = j + 1;
+                        }
+                        match (find_method_by_joined(methods, joined)) {
+                            case some(sig) => { return some(sig.ret); }
+                            case none => {}
+                        }
                     }
                     if (path.segments.len() > 0) {
                         let name = path.segments[path.segments.len() - 1].name;
@@ -1330,21 +1523,21 @@ pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig],
             if (op == "!") {
                 return some(mir::MirTy::MBool);
             }
-            return lower_expr_ty(operand, hint, sigs, structs, enums);
+            return lower_expr_ty(operand, hint, sigs, structs, enums, methods);
         }
         case EBinary(op, left, right) => {
             if (op == "==" || op == "!=" || op == "<" || op == "<="
                 || op == ">" || op == ">=" || op == "&&" || op == "||") {
                 return some(mir::MirTy::MBool);
             }
-            match (lower_expr_ty(left, hint, sigs, structs, enums)) {
+            match (lower_expr_ty(left, hint, sigs, structs, enums, methods)) {
                 case some(value) => { return some(value); }
                 case none => {}
             }
-            return lower_expr_ty(right, hint, sigs, structs, enums);
+            return lower_expr_ty(right, hint, sigs, structs, enums, methods);
         }
         case ECast(_, ty, _) => { return lower_type_expr(ty, structs, enums); }
-        case EParen(inner) => { return lower_expr_ty(inner, hint, sigs, structs, enums); }
+        case EParen(inner) => { return lower_expr_ty(inner, hint, sigs, structs, enums, methods); }
         default => { return none; }
     }
 }
@@ -1353,6 +1546,15 @@ impl MirLower {
 
 pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
     match (expr.kind) {
+        case ESelf => {
+            // Checker-style type of `self`: the dereferenced struct pointer,
+            // while the stack slot holds `ptr<ptr<struct>>` (v0.5 M23C
+            // twentieth slice).
+            match (self.lookup_var("self")) {
+                case some(variable) => { return some(variable.val_ty); }
+                case none => {}
+            }
+        }
         case EPath(path) => {
             if (path.segments.len() == 1) {
                 match (self.lookup_var(path.segments[0].name)) {
@@ -1615,6 +1817,19 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
                 }
                 case none => {}
             }
+            // User `impl` methods (v0.5 M23C twentieth slice): resolve the
+            // result type from the collected method table, using the same
+            // rendered receiver name as the method symbol.
+            match (self.expr_ty(receiver, none)) {
+                case some(receiver_ty) => {
+                    match (find_method_sig(self.methods,
+                        render_mir_ty_name(receiver_ty), method.name)) {
+                        case some(sig) => { return some(sig.ret); }
+                        case none => {}
+                    }
+                }
+                case none => {}
+            }
             match (self.expr_ty(receiver, hint)) {
                 case some(value) => { return some(value); }
                 case none => {}
@@ -1655,12 +1870,44 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
         }
         default => {}
     }
-    return lower_expr_ty(expr, hint, self.sigs, self.structs, self.enums);
+    return lower_expr_ty(expr, hint, self.sigs, self.structs, self.enums,
+        self.methods);
 }
 
-/// Struct/enum-aware wrapper over `lower_type_expr` for the lowerer state.
+/// Struct/enum/`Self`-aware wrapper over `lower_type_expr_ex` for the lowerer
+/// state.
 pub fn lower_type(self: &Self, ty: ast::TypeExpr) -> mir::MirTy? {
-    return lower_type_expr(ty, self.structs, self.enums);
+    var self_type: String? = none;
+    if (self.self_type != "") {
+        self_type = some(self.self_type);
+    }
+    return lower_type_expr_ex(ty, self.structs, self.enums, self_type);
+}
+
+/// Type of the value actually produced by `lower_expr` for a place, mirroring
+/// the reference `Lowerer::actual_ty` (v0.5 M23C twentieth slice). `self` and
+/// plain variables load their stack slot's declaration type; everything else
+/// falls back to `expr_ty`. Field access uses this so a `&Struct`/`self`
+/// receiver (`ptr<ptr<struct>>`) is dereferenced exactly once.
+pub fn actual_ty(self: &Self, expr: ast::Expr) -> mir::MirTy? {
+    match (expr.kind) {
+        case ESelf => {
+            match (self.lookup_var("self")) {
+                case some(variable) => { return some(variable.ty); }
+                case none => {}
+            }
+        }
+        case EPath(path) => {
+            if (path.segments.len() == 1) {
+                match (self.lookup_var(path.segments[0].name)) {
+                    case some(variable) => { return some(variable.ty); }
+                    case none => {}
+                }
+            }
+        }
+        default => {}
+    }
+    return self.expr_ty(expr, none);
 }
 
 /// Element type carried by an array hint (`ptr<[T]>` / `ptr<[T; N]>`).
@@ -1698,6 +1945,21 @@ pub fn array_literal_ty(self: &Self, elements: [ast::Expr], hint: mir::MirTy?) -
 pub fn call_ty(self: &Self, callee: ast::Expr) -> mir::MirTy? {
     match (callee.kind) {
         case EPath(path) => {
+            // Static methods (`Type::new`) resolve through the impl method
+            // table (v0.5 M23C twentieth slice).
+            if (path.segments.len() >= 2) {
+                var joined = "";
+                var j = 0;
+                while (j < path.segments.len()) {
+                    if (j > 0) { joined = joined + "::"; }
+                    joined = joined + path.segments[j].name;
+                    j = j + 1;
+                }
+                match (find_method_by_joined(self.methods, joined)) {
+                    case some(sig) => { return some(sig.ret); }
+                    case none => {}
+                }
+            }
             if (path.segments.len() > 0) {
                 let name = path.segments[path.segments.len() - 1].name;
                 match (find_sig(self.sigs, name)) {
@@ -2054,6 +2316,12 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
         case ETry(inner) => {
             return self.lower_try(expr, inner);
         }
+        case ESelf => {
+            // `self` loads the method's receiver slot (`ptr<ptr<struct>>` for
+            // `self: &Self`), mirroring the reference `load_var("self")`
+            // (v0.5 M23C twentieth slice).
+            return self.load_var("self", expr.span);
+        }
         case EPath(path) => {
             if (path.segments.len() == 1) {
                 return self.load_var(path.segments[0].name, expr.span);
@@ -2214,7 +2482,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                 case none => { return none; }
             }
             var base_ty = mir::MirTy::MUnit;
-            match (self.expr_ty(receiver, none)) {
+            match (self.actual_ty(receiver)) {
                 case some(value) => { base_ty = value; }
                 case none => {
                     self.fail("unknown field receiver type", expr.span);
@@ -2353,6 +2621,17 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
             }
             if (enum_base != "") {
                 return self.lower_option_method(expr, receiver, method, args, enum_base);
+            }
+            // User `impl` methods (v0.5 M23C twentieth slice): dispatch after
+            // the built-in receivers, mirroring `lower_builtin_method` order.
+            if (known_receiver) {
+                match (find_method_sig(self.methods,
+                    render_mir_ty_name(receiver_ty), method.name)) {
+                    case some(_) => {
+                        return self.lower_user_method(expr, receiver, method, args);
+                    }
+                    case none => {}
+                }
             }
             return self.lower_array_method(expr, receiver, method, args);
         }
@@ -2975,6 +3254,119 @@ pub fn lower_option_method(
     return none;
 }
 
+/// User `impl` method call (v0.5 M23C twentieth slice), mirroring the
+/// reference `lower_method_call` user branch instruction for instruction:
+/// lower the receiver, resolve the `tess_m_<Type>_<method>` symbol, pass
+/// `&Self` receivers by the address of a `self` slot (already
+/// `ptr<ptr<struct>>` receivers are passed through), lower the arguments, then
+/// allocate the result temporary (`Const unit` after the call for Unit).
+pub fn lower_user_method(
+    self: &var Self,
+    expr: ast::Expr,
+    receiver: ast::Expr,
+    method: ast::Ident,
+    args: [ast::Expr],
+) -> Int? {
+    var receiver_reg = 0;
+    match (self.lower_expr(receiver, none)) {
+        case some(value) => { receiver_reg = value; }
+        case none => { return none; }
+    }
+    var receiver_ty = mir::MirTy::MUnit;
+    match (self.expr_ty(receiver, none)) {
+        case some(value) => { receiver_ty = value; }
+        case none => {
+            self.fail("unknown receiver type", expr.span);
+            return none;
+        }
+    }
+    var receiver_actual = receiver_ty;
+    match (self.actual_ty(receiver)) {
+        case some(value) => { receiver_actual = value; }
+        case none => {}
+    }
+    var sig = MirMethodSig {
+        type_name: "",
+        name: "",
+        symbol: "",
+        ret: mir::MirTy::MUnit,
+    };
+    var found = false;
+    match (find_method_sig(self.methods, render_mir_ty_name(receiver_ty),
+        method.name)) {
+        case some(value) => {
+            sig = value;
+            found = true;
+        }
+        case none => {}
+    }
+    if (!found) {
+        self.fail("unknown method `" + method.name + "`", expr.span);
+        return none;
+    }
+    var self_arg = receiver_reg;
+    var already_ref = false;
+    match (receiver_actual) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MPtr(inner2) => {
+                    match (inner2) {
+                        case MStruct(_) => { already_ref = true; }
+                        case MEnum(_) => { already_ref = true; }
+                        default => {}
+                    }
+                }
+                default => {}
+            }
+        }
+        default => {}
+    }
+    if (!already_ref) {
+        match (receiver_actual) {
+            case MPtr(inner) => {
+                match (inner) {
+                    case MStruct(_) => {
+                        let slot = self.alloc_slot(receiver_actual, "self");
+                        let address = self.emit_stack_addr(slot, receiver_actual);
+                        self.emit(mir::MirInstr::IStore(receiver_actual, address,
+                            receiver_reg));
+                        self_arg = address;
+                    }
+                    case MEnum(_) => {
+                        let slot = self.alloc_slot(receiver_actual, "self");
+                        let address = self.emit_stack_addr(slot, receiver_actual);
+                        self.emit(mir::MirInstr::IStore(receiver_actual, address,
+                            receiver_reg));
+                        self_arg = address;
+                    }
+                    default => {}
+                }
+            }
+            default => {}
+        }
+    }
+    var lowered: [Int] = [];
+    lowered.push(self_arg);
+    var i = 0;
+    while (i < args.len()) {
+        match (self.lower_expr(args[i], none)) {
+            case some(value) => { lowered.push(value); }
+            case none => { return none; }
+        }
+        i = i + 1;
+    }
+    if (mir::mir_ty_is_unit(sig.ret)) {
+        self.emit(mir::MirInstr::ICall(none, sig.symbol, lowered, sig.ret));
+        let unit = self.temp();
+        self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
+            mir::Const::CUnit));
+        return some(unit);
+    }
+    let dst = self.temp();
+    self.emit(mir::MirInstr::ICall(some(dst), sig.symbol, lowered, sig.ret));
+    return some(dst);
+}
+
 /// `?` propagation on `Option`/`Result` (v0.5 M23C eighth slice), mirroring
 /// the reference `lower_try` block/temp order: enum_tag → const 1 → cmp.eq →
 /// cond_br; the err block returns the operand (bitcast when the operand and
@@ -3203,16 +3595,40 @@ pub fn lower_call(
             }
             var ret = hint;
             var symbol = name;
-            match (find_sig(self.sigs, name)) {
-                case some(sig) => {
-                    ret = some(sig.ret);
-                    symbol = "tess_fn_" + sig.name;
+            var method_found = false;
+            // Static methods (`Type::new`) map to the
+            // `tess_m_<Type>_<method>` symbol from the impl method table
+            // (v0.5 M23C twentieth slice), mirroring the reference
+            // `decls.methods` rewrite in `lower_call`.
+            if (path.segments.len() >= 2) {
+                var joined = "";
+                var j = 0;
+                while (j < path.segments.len()) {
+                    if (j > 0) { joined = joined + "::"; }
+                    joined = joined + path.segments[j].name;
+                    j = j + 1;
                 }
-                case none => {
-                    let builtin = builtin_ret(name);
-                    match (builtin) {
-                        case some(value) => { ret = some(value); }
-                        case none => {}
+                match (find_method_by_joined(self.methods, joined)) {
+                    case some(sig) => {
+                        ret = some(sig.ret);
+                        symbol = sig.symbol;
+                        method_found = true;
+                    }
+                    case none => {}
+                }
+            }
+            if (!method_found) {
+                match (find_sig(self.sigs, name)) {
+                    case some(sig) => {
+                        ret = some(sig.ret);
+                        symbol = "tess_fn_" + sig.name;
+                    }
+                    case none => {
+                        let builtin = builtin_ret(name);
+                        match (builtin) {
+                            case some(value) => { ret = some(value); }
+                            case none => {}
+                        }
                     }
                 }
             }
@@ -5057,7 +5473,7 @@ pub fn lower_place(self: &var Self, expr: ast::Expr) -> MirPlace? {
                 case none => { return none; }
             }
             var base_ty = mir::MirTy::MUnit;
-            match (self.expr_ty(receiver, none)) {
+            match (self.actual_ty(receiver)) {
                 case some(value) => { base_ty = value; }
                 case none => {
                     self.fail("unknown field receiver type", expr.span);
@@ -5871,10 +6287,16 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
 pub fn lower_function(
     self: &var Self,
     function: ast::FnDecl,
+    self_type: String,
     program: &var mir::MirProgram,
 ) -> Unit {
+    self.self_type = self_type;
+    var self_hint: String? = none;
+    if (self_type != "") {
+        self_hint = some(self_type);
+    }
     var ret = mir::MirTy::MUnit;
-    match (lower_type_expr(function.ret, self.structs, self.enums)) {
+    match (lower_type_expr_ex(function.ret, self.structs, self.enums, self_hint)) {
         case some(value) => { ret = value; }
         case none => {
             self.errors.push("E4008: unsupported return type in `" + function.name.name + "`");
@@ -5887,7 +6309,7 @@ pub fn lower_function(
     while (i < function.params.len()) {
         match (function.params[i].ty) {
             case some(ty) => {
-                match (lower_type_expr(ty, self.structs, self.enums)) {
+                match (lower_type_expr_ex(ty, self.structs, self.enums, self_hint)) {
                     case some(value) => {
                         let reg = self.temp();
                         params.push(mir::MirParam {
@@ -5904,9 +6326,21 @@ pub fn lower_function(
                 }
             }
             case none => {
-                self.errors.push("E4008: parameter `" + function.params[i].name.name
-                    + "` has no type in MIR lowering");
-                return;
+                // Bare `self` inside an impl block is `&Self`'s heap pointer
+                // (the reference falls back to `ptr<struct<Type>>`,
+                // v0.5 M23C twentieth slice).
+                if (self_type != "") {
+                    let reg = self.temp();
+                    params.push(mir::MirParam {
+                        reg: reg,
+                        ty: mir::MirTy::MPtr(mir::MirTy::MStruct(self_type)),
+                        name: function.params[i].name.name,
+                    });
+                } else {
+                    self.errors.push("E4008: parameter `" + function.params[i].name.name
+                        + "` has no type in MIR lowering");
+                    return;
+                }
             }
         }
         i = i + 1;
@@ -5918,16 +6352,26 @@ pub fn lower_function(
         let slot = self.alloc_slot(params[p].ty, params[p].name);
         let address = self.emit_stack_addr(slot, params[p].ty);
         self.emit(mir::MirInstr::IStore(params[p].ty, address, params[p].reg));
+        var val_ty = params[p].ty;
+        if (self_type != "" && params[p].name == "self") {
+            // The checker reports `self` as the dereferenced struct pointer
+            // while the slot keeps the `&Self` annotation type.
+            val_ty = mir::MirTy::MPtr(mir::MirTy::MStruct(self_type));
+        }
         self.vars.push(MirVar { name: params[p].name, ty: params[p].ty,
-            val_ty: params[p].ty, slot: slot });
+            val_ty: val_ty, slot: slot });
         p = p + 1;
     }
     self.lower_block(function.body, true);
     if (!self.is_terminated() && mir::mir_ty_is_unit(ret)) {
         self.terminate(mir::MirTerm::TReturn(none));
     }
+    var symbol = "tess_fn_" + function.name.name;
+    if (self_type != "") {
+        symbol = "tess_m_" + sanitize_name(self_type) + "_" + function.name.name;
+    }
     var function_out = mir::MirFunction {
-        symbol: "tess_fn_" + function.name.name,
+        symbol: symbol,
         params: params,
         ret: ret,
         blocks: self.blocks,
@@ -6591,6 +7035,7 @@ pub fn lower_program_impl_ex(
     let structs = collect_structs(program);
     let enums = collect_enums(program);
     let sigs = collect_sigs(program);
+    let methods = collect_methods(program, structs, enums);
     var module = mir::mir_program_new(target);
     var errors: [String] = [];
     var test_count = 0;
@@ -6603,8 +7048,9 @@ pub fn lower_program_impl_ex(
                     i = i + 1;
                     continue;
                 }
-                var lower = lower_new(sigs, mir::MirTy::MUnit, structs, enums);
-                lower.lower_function(function, &var module);
+                var lower = lower_new(sigs, mir::MirTy::MUnit, structs, enums,
+                    methods, "");
+                lower.lower_function(function, "", &var module);
                 var e = 0;
                 while (e < lower.errors.len()) {
                     errors.push(lower.errors[e]);
@@ -6613,7 +7059,8 @@ pub fn lower_program_impl_ex(
             }
             case DTest(test_decl) => {
                 if (with_tests) {
-                    var lower = lower_new(sigs, mir::MirTy::MUnit, structs, enums);
+                    var lower = lower_new(sigs, mir::MirTy::MUnit, structs, enums,
+                        methods, "");
                     lower.lower_test(test_decl, test_count, &var module);
                     var e = 0;
                     while (e < lower.errors.len()) {
@@ -6623,8 +7070,24 @@ pub fn lower_program_impl_ex(
                     test_count = test_count + 1;
                 }
             }
-            case DImpl(_, _, _) => {
-                errors.push("E4008: impl methods are not supported by M23A lowering yet");
+            case DImpl(_, self_ty, decls) => {
+                // Lower each impl method as `tess_m_<Type>_<method>` in
+                // declaration order (v0.5 M23C twentieth slice).
+                let self_name = type_expr_last_name(self_ty);
+                if (self_name != "") {
+                    var m = 0;
+                    while (m < decls.len()) {
+                        var lower = lower_new(sigs, mir::MirTy::MUnit, structs,
+                            enums, methods, self_name);
+                        lower.lower_function(decls[m], self_name, &var module);
+                        var e = 0;
+                        while (e < lower.errors.len()) {
+                            errors.push(lower.errors[e]);
+                            e = e + 1;
+                        }
+                        m = m + 1;
+                    }
+                }
             }
             default => {}
         }
