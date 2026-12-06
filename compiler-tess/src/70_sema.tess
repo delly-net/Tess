@@ -1170,6 +1170,11 @@ impl Checker {
             name: "byte_find",
             info: simple_fn("byte_find", byte_find_params, ty::Ty::TInt("Int64")),
         });
+        let byte_at_params: [ty::Ty] = [string_ty, ty::Ty::TInt("Int64")];
+        string_fns.push(ModuleFn {
+            name: "byte_at",
+            info: simple_fn("byte_at", byte_at_params, ty::Ty::TInt("Int64")),
+        });
         self.modules.push(ModuleInfo { name: "std::string", functions: string_fns });
         let empty_vec: [ModuleFn] = [];
         self.modules.push(ModuleInfo { name: "std::vec", functions: empty_vec });

@@ -3226,7 +3226,7 @@ impl<'a> Lowerer<'a> {
         function: &str,
         args: &[Expr],
     ) -> Result<Option<VReg>, Diagnostic> {
-        if !matches!(function, "byte_slice" | "byte_find") {
+        if !matches!(function, "byte_slice" | "byte_find" | "byte_at") {
             return Ok(None);
         }
         match function {
@@ -3252,6 +3252,17 @@ impl<'a> Lowerer<'a> {
                 Ok(Some(self.call_value(
                     "tess_str_byte_find",
                     vec![text, needle],
+                    MirTy::I64,
+                )))
+            }
+            "byte_at" => {
+                self.expect_std_args(function, args, 2, expr.span)?;
+                let text = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let index = self.lower_expr(&args[1], Some(&MirTy::I64))?;
+                let text = self.bitcast(text, MirTy::String, MirTy::I64);
+                Ok(Some(self.call_value(
+                    "tess_str_byte_at",
+                    vec![text, index],
                     MirTy::I64,
                 )))
             }

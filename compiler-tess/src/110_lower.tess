@@ -4029,6 +4029,9 @@ pub fn std_call_ty(self: &Self, module: String, function: String, hint: mir::Mir
         if (function == "byte_find") {
             return some(mir::MirTy::MI64);
         }
+        if (function == "byte_at") {
+            return some(mir::MirTy::MI64);
+        }
         return none;
     }
     if (module == "fs") {
@@ -4453,6 +4456,28 @@ pub fn lower_std_string(
         call_args.push(text_ptr);
         call_args.push(needle_ptr);
         return some(self.std_call_value("tess_str_byte_find", call_args,
+            mir::MirTy::MI64));
+    }
+    if (function == "byte_at") {
+        if (args.len() != 2) {
+            self.fail("`byte_at` expects 2 argument(s)", expr.span);
+            return none;
+        }
+        var text = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { text = value; }
+            case none => { return none; }
+        }
+        var index = 0;
+        match (self.lower_expr(args[1], some(mir::MirTy::MI64))) {
+            case some(value) => { index = value; }
+            case none => { return none; }
+        }
+        let text_ptr = self.std_bitcast(text, mir::MirTy::MString, mir::MirTy::MI64);
+        var call_args: [Int] = [];
+        call_args.push(text_ptr);
+        call_args.push(index);
+        return some(self.std_call_value("tess_str_byte_at", call_args,
             mir::MirTy::MI64));
     }
     self.fail("`string::" + function + "` is not supported by the MIR backend yet",

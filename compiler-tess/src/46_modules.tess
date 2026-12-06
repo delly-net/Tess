@@ -49,11 +49,14 @@ pub fn mod_contains(items: [String], value: String) -> Bool {
 }
 
 pub fn mod_count_lines(source: String) -> Int {
-    let chars = source.chars();
+    // Count LF bytes directly: `source.chars()` allocates one String per scalar
+    // for the whole module graph (~1.5M allocations) and the MIR backend does
+    // not release them (v0.5 M23C 22nd slice).
+    let length = source.len();
     var count = 1;
     var i = 0;
-    while (i < chars.len()) {
-        if (chars[i] == "\n") {
+    while (i < length) {
+        if (string::byte_at(source, i) == 10) {
             count = count + 1;
         }
         i = i + 1;

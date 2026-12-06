@@ -2576,6 +2576,14 @@ TessStr *tess_str_byte_slice(TessStr *text, int64_t start, int64_t end) {
     return tess_str_new(text == NULL ? NULL : text->data + start, end - start);
 }
 
+/* Unsigned byte at a byte offset; -1 when the offset is out of range. */
+int64_t tess_str_byte_at(TessStr *text, int64_t index) {
+    if (text == NULL || index < 0 || index >= text->len) {
+        return -1;
+    }
+    return (int64_t)(unsigned char)text->data[index];
+}
+
 int64_t tess_str_byte_find(TessStr *text, TessStr *needle) {
     if (text == NULL || needle == NULL || needle->len <= 0 || needle->len > text->len) {
         return -1;

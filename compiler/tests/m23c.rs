@@ -721,6 +721,27 @@ fn emit_asm_with(compiler: &Path, source: &Path, dir: &Path, stem: &str) -> Stri
     fs::read_to_string(output.with_extension("s")).expect("read emitted assembly")
 }
 
+fn emit_obj_with(compiler: &Path, source: &Path, dir: &Path, stem: &str) -> Vec<u8> {
+    let output = dir.join(stem);
+    let result = Command::new(compiler)
+        .arg("build")
+        .arg("--emit-obj")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output)
+        .arg(source)
+        .env("PATH", "")
+        .output()
+        .expect("run --emit-obj");
+    assert!(
+        result.status.success(),
+        "--emit-obj failed:\n{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    fs::read(output.with_extension("o")).expect("read emitted object")
+}
+
 fn reference_asm(source: &Path) -> String {
     let text = fs::read_to_string(source).expect("read fixture source");
     let (outcome, table) = tessc::check_source_typed(&text);
@@ -3181,6 +3202,87 @@ fn bootstrap_arg_hints_emit_is_deterministic() {
         first_asm, second_asm,
         "bootstrap assembly is not deterministic"
     );
+}
+
+// ---------------------------------------------------------------------------
+// M23C twenty-second slice: UTF-8 string emission and `std::string::byte_at`
+// ---------------------------------------------------------------------------
+
+fn utf8_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("utf8_strings.tess")
+}
+
+#[test]
+fn bootstrap_utf8_strings_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("utf8-mir");
+    let source = utf8_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap MIR differs for the UTF-8 fixture");
+}
+
+#[test]
+fn bootstrap_utf8_strings_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("utf8-asm");
+    let source = utf8_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the UTF-8 fixture"
+    );
+}
+
+#[test]
+fn bootstrap_utf8_strings_win64_asm_matches_reference() {
+    let dir = temp_dir("utf8-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_utf8_strings_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&utf8_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the UTF-8 fixture"
+    );
+}
+
+#[test]
+fn bootstrap_utf8_strings_obj_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("utf8-obj");
+    let source = utf8_fixture();
+    let actual = emit_obj_with(compiler, &source, &dir, "boot");
+    let expected = emit_obj_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap object differs for the UTF-8 fixture");
+}
+
+#[test]
+fn bootstrap_utf8_strings_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("utf8-run");
+    let app = dir.join("app");
+    let output = build_and_run_bootstrap(compiler, &utf8_fixture(), &app);
+    assert_eq!(output, "héllo—§\n11\n195\n-1\né\n");
+}
+
+#[test]
+fn bootstrap_utf8_strings_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("utf8-determinism");
+    let source = utf8_fixture();
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
+    let first_obj = emit_obj_with(compiler, &source, &dir, "first-obj");
+    let second_obj = emit_obj_with(compiler, &source, &dir, "second-obj");
+    assert_eq!(first_obj, second_obj, "bootstrap object is not deterministic");
 }
 
 /// The bootstrap must lower its own module graph without MIR diagnostics.

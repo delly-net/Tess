@@ -1,0 +1,45 @@
+/// M23C twenty-second-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/utf8_strings.tess` (the
+/// source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "/// M23C twenty-second slice: non-ASCII string literals and character constants.\n///\n/// The bootstrap assembler emits the raw UTF-8 bytes of each string literal\n/// (matching the reference backend's `text.as_bytes()`) and the Unicode scalar\n/// value of each character constant (`char as u32`). `std::string::byte_at`\n/// exposes individual UTF-8 bytes without materialising `chars()`.\n\nimport std::string;\n\nfn main() -> Unit {\n    let text = \"héllo—§\";\n    print(text + \"\\n\");\n    print(text.len().to_string() + \"\\n\");\n    print(string::byte_at(text, 1).to_string() + \"\\n\");\n    print(string::byte_at(text, 99).to_string() + \"\\n\");\n    let mark = 'é';\n    print(mark.to_string() + \"\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program(lowered.program, false, false);
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

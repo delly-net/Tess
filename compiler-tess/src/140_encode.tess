@@ -10,6 +10,7 @@
 /// slice does not emit DWARF yet.
 
 import "00_prelude.tess" as prelude;
+import std::string;
 
 // ---------------------------------------------------------------------------
 // Object model
@@ -71,6 +72,144 @@ pub struct EncLabel {
     pub var name: String,
     pub var section: Int,
     pub var offset: Int,
+}
+
+/// Hash index over labels. Linear scans over ~34k labels per branch made the
+/// full self-source object pass take minutes; this keeps lookup amortised O(1)
+/// without maps in the bootstrap subset (v0.5 M23C 22nd slice).
+pub struct LabelIndex {
+    pub var labels: [EncLabel],
+    pub var heads: [Int],
+    pub var next: [Int],
+}
+
+pub fn label_bucket_count() -> Int {
+    return 16384;
+}
+
+pub fn empty_label_index() -> LabelIndex {
+    var labels: [EncLabel] = [];
+    var heads: [Int] = [];
+    var next: [Int] = [];
+    return LabelIndex { labels: labels, heads: heads, next: next };
+}
+
+pub fn label_hash(name: String) -> Int {
+    let length = name.len();
+    var hash = 2166136261;
+    var i = 0;
+    while (i < length) {
+        hash = (hash ^ byte_of(name, i)) * 16777619;
+        hash = hash & 4294967295;
+        i = i + 1;
+    }
+    return hash & (label_bucket_count() - 1);
+}
+
+/// Append `label`, returning the index of an existing equal name (duplicate)
+/// or -1 after insertion.
+pub fn label_index_add(index: &var LabelIndex, label: EncLabel) -> Int {
+    if (index.heads.len() == 0) {
+        var heads: [Int] = [];
+        var slot = 0;
+        while (slot < label_bucket_count()) {
+            heads.push(0 - 1);
+            slot = slot + 1;
+        }
+        index.heads = heads;
+    }
+    let bucket = label_hash(label.name);
+    var current = index.heads[bucket];
+    while (current >= 0) {
+        if (index.labels[current].name == label.name) {
+            return current;
+        }
+        current = index.next[current];
+    }
+    index.labels.push(label);
+    index.next.push(index.heads[bucket]);
+    index.heads.set(bucket, index.next.len() - 1);
+    return 0 - 1;
+}
+
+pub fn label_index_find(index: &LabelIndex, name: String) -> EncLabel? {
+    if (index.heads.len() == 0) {
+        return none;
+    }
+    let bucket = label_hash(name);
+    var current = index.heads[bucket];
+    while (current >= 0) {
+        if (index.labels[current].name == name) {
+            return some(index.labels[current]);
+        }
+        current = index.next[current];
+    }
+    return none;
+}
+
+/// Hash set of names, used for function/global membership and undefined-symbol
+/// de-duplication without O(n²) scans.
+pub struct StringIndex {
+    pub var names: [String],
+    pub var heads: [Int],
+    pub var next: [Int],
+}
+
+pub fn empty_string_index() -> StringIndex {
+    var names: [String] = [];
+    var heads: [Int] = [];
+    var next: [Int] = [];
+    return StringIndex { names: names, heads: heads, next: next };
+}
+
+/// Insert `name`; returns the existing index for a duplicate, else -1.
+pub fn string_index_add(index: &var StringIndex, name: String) -> Int {
+    if (index.heads.len() == 0) {
+        var heads: [Int] = [];
+        var slot = 0;
+        while (slot < label_bucket_count()) {
+            heads.push(0 - 1);
+            slot = slot + 1;
+        }
+        index.heads = heads;
+    }
+    let bucket = label_hash(name);
+    var current = index.heads[bucket];
+    while (current >= 0) {
+        if (index.names[current] == name) {
+            return current;
+        }
+        current = index.next[current];
+    }
+    index.names.push(name);
+    index.next.push(index.heads[bucket]);
+    index.heads.set(bucket, index.names.len() - 1);
+    return 0 - 1;
+}
+
+pub fn string_index_contains(index: &StringIndex, name: String) -> Bool {
+    if (index.heads.len() == 0) {
+        return false;
+    }
+    let bucket = label_hash(name);
+    var current = index.heads[bucket];
+    while (current >= 0) {
+        if (index.names[current] == name) {
+            return true;
+        }
+        current = index.next[current];
+    }
+    return false;
+}
+
+pub fn string_index_build(items: [String]) -> StringIndex {
+    var index = empty_string_index();
+    var i = 0;
+    while (i < items.len()) {
+        string_index_add(&var index, items[i]);
+        i = i + 1;
+    }
+    return index;
 }
 
 /// Assembled object model returned by `encode_text`.
@@ -249,30 +388,63 @@ pub fn meta_index(names: [String], name: String) -> Int {
 // Small string helpers
 // ---------------------------------------------------------------------------
 
-pub fn string_from_chars(chars: [String], start: Int, end: Int) -> String {
-    var out = "";
-    var i = start;
-    while (i < end) {
-        out = out + chars[i];
-        i = i + 1;
+/// Unsigned byte at `index` (the assembly text is ASCII, so byte and scalar
+/// offsets coincide). Returns -1 past the end.
+pub fn byte_of(text: String, index: Int) -> Int {
+    return string::byte_at(text, index);
+}
+
+/// Byte-based substring; offsets are clamped like `std::string::byte_slice`.
+pub fn substring(text: String, start: Int, end: Int) -> String {
+    return string::byte_slice(text, start, end);
+}
+
+/// Trim ASCII whitespace, returning the original string when no trimming is
+/// needed. `String.trim()` always allocates a copy; the assembler trims every
+/// token of every line, which dominated allocation volume (v0.5 M23C 22nd
+/// slice).
+pub fn trimmed_text(text: String) -> String {
+    let length = text.len();
+    var start = 0;
+    var end = length;
+    var scanning = true;
+    while (scanning && start < end) {
+        let byte = byte_of(text, start);
+        if (byte == 32 || byte == 9 || byte == 10 || byte == 13) {
+            start = start + 1;
+        } else {
+            scanning = false;
+        }
     }
-    return out;
+    scanning = true;
+    while (scanning && end > start) {
+        let byte = byte_of(text, end - 1);
+        if (byte == 32 || byte == 9 || byte == 10 || byte == 13) {
+            end = end - 1;
+        } else {
+            scanning = false;
+        }
+    }
+    if (start == 0 && end == length) {
+        return text;
+    }
+    return substring(text, start, end);
 }
 
 pub fn strip_percent(text: String) -> String {
-    let chars = text.chars();
-    if (chars.len() > 0 && chars[0] == "%") {
-        return string_from_chars(chars, 1, chars.len());
+    let length = text.len();
+    if (length > 0 && byte_of(text, 0) == 37) {
+        return substring(text, 1, length);
     }
     return text;
 }
 
 pub fn strip_comment(line: String) -> String {
-    let chars = line.chars();
+    let length = line.len();
     var i = 0;
-    while (i < chars.len()) {
-        if (chars[i] == "#") {
-            return string_from_chars(chars, 0, i);
+    while (i < length) {
+        if (byte_of(line, i) == 35) {
+            return substring(line, 0, i);
         }
         i = i + 1;
     }
@@ -285,173 +457,66 @@ pub struct StrPair {
 }
 
 pub fn split_once_whitespace(text: String) -> StrPair {
-    let chars = text.trim().chars();
+    let trimmed = trimmed_text(text);
+    let length = trimmed.len();
     var i = 0;
-    while (i < chars.len()) {
-        let ch = chars[i];
-        if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") {
+    while (i < length) {
+        let byte = byte_of(trimmed, i);
+        if (byte == 32 || byte == 9 || byte == 13 || byte == 10) {
             return StrPair {
-                first: string_from_chars(chars, 0, i),
-                rest: string_from_chars(chars, i + 1, chars.len()).trim(),
+                first: substring(trimmed, 0, i),
+                rest: trimmed_text(substring(trimmed, i + 1, length)),
             };
         }
         i = i + 1;
     }
-    return StrPair { first: text.trim(), rest: "" };
+    return StrPair { first: trimmed, rest: "" };
 }
 
 /// Split on commas outside parentheses.
 pub fn split_commas(text: String) -> [String] {
     var out: [String] = [];
-    let chars = text.chars();
+    let length = text.len();
     var depth = 0;
     var start = 0;
     var i = 0;
-    while (i < chars.len()) {
-        let ch = chars[i];
-        if (ch == "(") {
+    while (i < length) {
+        let byte = byte_of(text, i);
+        if (byte == 40) {
             depth = depth + 1;
-        } else if (ch == ")") {
+        } else if (byte == 41) {
             if (depth > 0) {
                 depth = depth - 1;
             }
-        } else if (ch == "," && depth == 0) {
-            out.push(string_from_chars(chars, start, i).trim());
+        } else if (byte == 44 && depth == 0) {
+            out.push(trimmed_text(substring(text, start, i)));
             start = i + 1;
         }
         i = i + 1;
     }
-    out.push(string_from_chars(chars, start, chars.len()).trim());
+    out.push(trimmed_text(substring(text, start, length)));
     return out;
 }
 
 pub fn unquote(text: String) -> String {
-    let chars = text.trim().chars();
-    if (chars.len() >= 2 && chars[0] == "\"" && chars[chars.len() - 1] == "\"") {
-        return string_from_chars(chars, 1, chars.len() - 1);
+    let trimmed = trimmed_text(text);
+    let length = trimmed.len();
+    if (length >= 2 && byte_of(trimmed, 0) == 34 && byte_of(trimmed, length - 1) == 34) {
+        return substring(trimmed, 1, length - 1);
     }
-    return text.trim();
+    return trimmed;
 }
 
 // ---------------------------------------------------------------------------
 // Registers
 // ---------------------------------------------------------------------------
 
-pub fn register_gpr(name: String, table: [String], width: Int) -> Int {
-    var i = 0;
-    while (i < table.len()) {
-        if (table[i] == name) {
-            return i;
-        }
-        i = i + 1;
-    }
-    return -1;
-}
-
-pub fn parse_register(text: String) -> EncReg? {
-    let name = strip_percent(text.trim());
-
-    var table8: [String] = [];
-    table8.push("rax");
-    table8.push("rcx");
-    table8.push("rdx");
-    table8.push("rbx");
-    table8.push("rsp");
-    table8.push("rbp");
-    table8.push("rsi");
-    table8.push("rdi");
-    var number = register_gpr(name, table8, 8);
-    if (number >= 0) {
-        return some(EncReg { number: number, width: 8 });
-    }
-
-    var table32: [String] = [];
-    table32.push("eax");
-    table32.push("ecx");
-    table32.push("edx");
-    table32.push("ebx");
-    table32.push("esp");
-    table32.push("ebp");
-    table32.push("esi");
-    table32.push("edi");
-    number = register_gpr(name, table32, 4);
-    if (number >= 0) {
-        return some(EncReg { number: number, width: 4 });
-    }
-
-    var table16: [String] = [];
-    table16.push("ax");
-    table16.push("cx");
-    table16.push("dx");
-    table16.push("bx");
-    table16.push("sp");
-    table16.push("bp");
-    table16.push("si");
-    table16.push("di");
-    number = register_gpr(name, table16, 2);
-    if (number >= 0) {
-        return some(EncReg { number: number, width: 2 });
-    }
-
-    var tableb: [String] = [];
-    tableb.push("al");
-    tableb.push("cl");
-    tableb.push("dl");
-    tableb.push("bl");
-    tableb.push("spl");
-    tableb.push("bpl");
-    tableb.push("sil");
-    tableb.push("dil");
-    number = register_gpr(name, tableb, 1);
-    if (number >= 0) {
-        return some(EncReg { number: number, width: 1 });
-    }
-
-    if (name.starts_with("xmm")) {
-        match (parse_decimal(strip_prefix_at(name, 3))) {
-            case some(value) => {
-                if (value >= 0 && value < 16) {
-                    return some(EncReg { number: value, width: 0 });
-                }
-            }
-            case none => {}
-        }
-    }
-
-    if (name.starts_with("r") && name.len() > 1) {
-        let chars = name.chars();
-        let last = chars[chars.len() - 1];
-        var width = 8;
-        var digits_end = chars.len();
-        if (last == "b") {
-            width = 1;
-            digits_end = chars.len() - 1;
-        } else if (last == "w") {
-            width = 2;
-            digits_end = chars.len() - 1;
-        } else if (last == "d") {
-            width = 4;
-            digits_end = chars.len() - 1;
-        }
-        let digits = string_from_chars(chars, 1, digits_end);
-        match (parse_decimal(digits)) {
-            case some(value) => {
-                if (value >= 8 && value <= 15) {
-                    return some(EncReg { number: value, width: width });
-                }
-            }
-            case none => {}
-        }
-    }
-    return none;
-}
-
 pub fn strip_prefix_at(text: String, count: Int) -> String {
-    let chars = text.chars();
-    if (chars.len() <= count) {
+    let length = text.len();
+    if (length <= count) {
         return "";
     }
-    return string_from_chars(chars, count, chars.len());
+    return substring(text, count, length);
 }
 
 // ---------------------------------------------------------------------------
@@ -459,30 +524,17 @@ pub fn strip_prefix_at(text: String, count: Int) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn parse_decimal(text: String) -> Int? {
-    let trimmed = text.trim();
+    let trimmed = trimmed_text(text);
     if (trimmed == "") {
         return none;
     }
     return trimmed.parse_int();
 }
 
-pub fn hex_digit(ch: String) -> Int {
-    if (ch == "0") { return 0; }
-    if (ch == "1") { return 1; }
-    if (ch == "2") { return 2; }
-    if (ch == "3") { return 3; }
-    if (ch == "4") { return 4; }
-    if (ch == "5") { return 5; }
-    if (ch == "6") { return 6; }
-    if (ch == "7") { return 7; }
-    if (ch == "8") { return 8; }
-    if (ch == "9") { return 9; }
-    if (ch == "a" || ch == "A") { return 10; }
-    if (ch == "b" || ch == "B") { return 11; }
-    if (ch == "c" || ch == "C") { return 12; }
-    if (ch == "d" || ch == "D") { return 13; }
-    if (ch == "e" || ch == "E") { return 14; }
-    if (ch == "f" || ch == "F") { return 15; }
+pub fn hex_digit_byte(byte: Int) -> Int {
+    if (byte >= 48 && byte <= 57) { return byte - 48; }
+    if (byte >= 97 && byte <= 102) { return byte - 97 + 10; }
+    if (byte >= 65 && byte <= 70) { return byte - 65 + 10; }
     return -1;
 }
 
@@ -491,16 +543,16 @@ pub fn hex_digit(ch: String) -> Int {
 /// `0x8000000000000000`, the sign bit of a negative `Float64` constant) are
 /// accepted as their two's-complement `Int` value.
 pub fn parse_integer(text: String) -> Int? {
-    let trimmed = text.trim();
+    let trimmed = trimmed_text(text);
     if (trimmed.starts_with("0x") || trimmed.starts_with("0X")) {
-        let chars = trimmed.chars();
+        let length = trimmed.len();
         var value = 0;
         var i = 2;
-        if (chars.len() <= 2) {
+        if (length <= 2) {
             return none;
         }
-        while (i < chars.len()) {
-            let digit = hex_digit(chars[i]);
+        while (i < length) {
+            let digit = hex_digit_byte(byte_of(trimmed, i));
             if (digit < 0) {
                 return none;
             }
@@ -514,29 +566,30 @@ pub fn parse_integer(text: String) -> Int? {
 
 pub fn parse_symbol_reference(text: String) -> [String] {
     // Returns [symbol, addend-text] or an empty array on failure.
-    let trimmed = text.trim();
+    let trimmed = trimmed_text(text);
+    let length = trimmed.len();
     var plus = -1;
     var minus = -1;
-    let chars = trimmed.chars();
     var i = 0;
-    while (i < chars.len()) {
-        if (chars[i] == "+" && plus < 0) {
+    while (i < length) {
+        let byte = byte_of(trimmed, i);
+        if (byte == 43 && plus < 0) {
             plus = i;
         }
-        if (chars[i] == "-" && i > 0) {
+        if (byte == 45 && i > 0) {
             minus = i;
         }
         i = i + 1;
     }
     var result: [String] = [];
     if (plus >= 0) {
-        result.push(string_from_chars(chars, 0, plus).trim());
-        result.push(string_from_chars(chars, plus + 1, chars.len()).trim());
+        result.push(trimmed_text(substring(trimmed, 0, plus)));
+        result.push(trimmed_text(substring(trimmed, plus + 1, length)));
         return result;
     }
     if (minus >= 0) {
-        result.push(string_from_chars(chars, 0, minus).trim());
-        result.push(string_from_chars(chars, minus + 1, chars.len()).trim());
+        result.push(trimmed_text(substring(trimmed, 0, minus)));
+        result.push(trimmed_text(substring(trimmed, minus + 1, length)));
         return result;
     }
     if (trimmed == "") {
@@ -548,56 +601,280 @@ pub fn parse_symbol_reference(text: String) -> [String] {
 }
 
 // ---------------------------------------------------------------------------
-// Operand parsing
+// Operand parsing (byte ranges)
 // ---------------------------------------------------------------------------
+//
+// Operands are parsed in place over byte ranges instead of materialising a
+// String per comma-separated piece, register name and trimmed token. The MIR
+// backend does not emit ARC, so every temporary String is retained for the
+// lifetime of the process; this keeps the self-source object pass within the
+// 8 GiB development machine (v0.5 M23C 22nd slice).
 
-pub fn parse_memory(text: String) -> EncOperandResult {
-    let chars = text.chars();
+pub fn is_asm_space(byte: Int) -> Bool {
+    return byte == 32 || byte == 9 || byte == 10 || byte == 13;
+}
+
+pub fn range_trim_start(text: String, start0: Int, end: Int) -> Int {
+    var start = start0;
+    while (start < end) {
+        if (is_asm_space(byte_of(text, start))) {
+            start = start + 1;
+        } else {
+            break;
+        }
+    }
+    return start;
+}
+
+pub fn range_trim_end(text: String, start: Int, end0: Int) -> Int {
+    var end = end0;
+    while (end > start) {
+        if (is_asm_space(byte_of(text, end - 1))) {
+            end = end - 1;
+        } else {
+            break;
+        }
+    }
+    return end;
+}
+
+pub fn range_equals(text: String, start: Int, end: Int, literal: String) -> Bool {
+    if (end - start != literal.len()) {
+        return false;
+    }
+    var i = 0;
+    while (i < end - start) {
+        if (byte_of(text, start + i) != byte_of(literal, i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+pub fn range_starts_with(text: String, start: Int, end: Int, literal: String) -> Bool {
+    let length = literal.len();
+    if (end - start < length) {
+        return false;
+    }
+    var i = 0;
+    while (i < length) {
+        if (byte_of(text, start + i) != byte_of(literal, i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Small non-negative decimal (register numbers, scales). Returns -1 when the
+/// range is empty, non-numeric, or unreasonably large.
+pub fn parse_small_digits(text: String, start: Int, end: Int) -> Int {
+    if (start >= end) {
+        return -1;
+    }
+    var value = 0;
+    var i = start;
+    while (i < end) {
+        let byte = byte_of(text, i);
+        if (byte < 48 || byte > 57) {
+            return -1;
+        }
+        value = value * 10 + (byte - 48);
+        if (value > 1000000) {
+            return -1;
+        }
+        i = i + 1;
+    }
+    return value;
+}
+
+/// Decimal or `0x` integer over a byte range. The decimal fallback uses the
+/// runtime's exact overflow semantics; hexadecimal is accumulated with
+/// shifts/ORs to accept full 64-bit bit patterns.
+pub fn parse_int_range(text: String, start0: Int, end0: Int) -> Int? {
+    let start = range_trim_start(text, start0, end0);
+    let end = range_trim_end(text, start, end0);
+    if (start >= end) {
+        return none;
+    }
+    if (end - start > 2 && byte_of(text, start) == 48
+        && (byte_of(text, start + 1) == 120 || byte_of(text, start + 1) == 88)) {
+        var value = 0;
+        var i = start + 2;
+        while (i < end) {
+            let digit = hex_digit_byte(byte_of(text, i));
+            if (digit < 0) {
+                return none;
+            }
+            value = (value << 4) | digit;
+            i = i + 1;
+        }
+        return some(value);
+    }
+    return substring(text, start, end).parse_int();
+}
+
+pub fn parse_register_range(text: String, start0: Int, end0: Int) -> EncReg? {
+    var start = range_trim_start(text, start0, end0);
+    let end = range_trim_end(text, start, end0);
+    if (start < end && byte_of(text, start) == 37) {
+        start = start + 1;
+    }
+
+    if (range_equals(text, start, end, "rax")) { return some(EncReg { number: 0, width: 8 }); }
+    if (range_equals(text, start, end, "rcx")) { return some(EncReg { number: 1, width: 8 }); }
+    if (range_equals(text, start, end, "rdx")) { return some(EncReg { number: 2, width: 8 }); }
+    if (range_equals(text, start, end, "rbx")) { return some(EncReg { number: 3, width: 8 }); }
+    if (range_equals(text, start, end, "rsp")) { return some(EncReg { number: 4, width: 8 }); }
+    if (range_equals(text, start, end, "rbp")) { return some(EncReg { number: 5, width: 8 }); }
+    if (range_equals(text, start, end, "rsi")) { return some(EncReg { number: 6, width: 8 }); }
+    if (range_equals(text, start, end, "rdi")) { return some(EncReg { number: 7, width: 8 }); }
+
+    if (range_equals(text, start, end, "eax")) { return some(EncReg { number: 0, width: 4 }); }
+    if (range_equals(text, start, end, "ecx")) { return some(EncReg { number: 1, width: 4 }); }
+    if (range_equals(text, start, end, "edx")) { return some(EncReg { number: 2, width: 4 }); }
+    if (range_equals(text, start, end, "ebx")) { return some(EncReg { number: 3, width: 4 }); }
+    if (range_equals(text, start, end, "esp")) { return some(EncReg { number: 4, width: 4 }); }
+    if (range_equals(text, start, end, "ebp")) { return some(EncReg { number: 5, width: 4 }); }
+    if (range_equals(text, start, end, "esi")) { return some(EncReg { number: 6, width: 4 }); }
+    if (range_equals(text, start, end, "edi")) { return some(EncReg { number: 7, width: 4 }); }
+
+    if (range_equals(text, start, end, "ax")) { return some(EncReg { number: 0, width: 2 }); }
+    if (range_equals(text, start, end, "cx")) { return some(EncReg { number: 1, width: 2 }); }
+    if (range_equals(text, start, end, "dx")) { return some(EncReg { number: 2, width: 2 }); }
+    if (range_equals(text, start, end, "bx")) { return some(EncReg { number: 3, width: 2 }); }
+    if (range_equals(text, start, end, "sp")) { return some(EncReg { number: 4, width: 2 }); }
+    if (range_equals(text, start, end, "bp")) { return some(EncReg { number: 5, width: 2 }); }
+    if (range_equals(text, start, end, "si")) { return some(EncReg { number: 6, width: 2 }); }
+    if (range_equals(text, start, end, "di")) { return some(EncReg { number: 7, width: 2 }); }
+
+    if (range_equals(text, start, end, "al")) { return some(EncReg { number: 0, width: 1 }); }
+    if (range_equals(text, start, end, "cl")) { return some(EncReg { number: 1, width: 1 }); }
+    if (range_equals(text, start, end, "dl")) { return some(EncReg { number: 2, width: 1 }); }
+    if (range_equals(text, start, end, "bl")) { return some(EncReg { number: 3, width: 1 }); }
+    if (range_equals(text, start, end, "spl")) { return some(EncReg { number: 4, width: 1 }); }
+    if (range_equals(text, start, end, "bpl")) { return some(EncReg { number: 5, width: 1 }); }
+    if (range_equals(text, start, end, "sil")) { return some(EncReg { number: 6, width: 1 }); }
+    if (range_equals(text, start, end, "dil")) { return some(EncReg { number: 7, width: 1 }); }
+
+    if (range_starts_with(text, start, end, "xmm")) {
+        let number = parse_small_digits(text, start + 3, end);
+        if (number >= 0 && number < 16) {
+            return some(EncReg { number: number, width: 0 });
+        }
+        return none;
+    }
+
+    if (start < end && byte_of(text, start) == 114 && end - start > 1) {
+        let last = byte_of(text, end - 1);
+        var width = 8;
+        var digits_end = end;
+        if (last == 98) {
+            width = 1;
+            digits_end = end - 1;
+        } else if (last == 119) {
+            width = 2;
+            digits_end = end - 1;
+        } else if (last == 100) {
+            width = 4;
+            digits_end = end - 1;
+        }
+        let number = parse_small_digits(text, start + 1, digits_end);
+        if (number >= 8 && number <= 15) {
+            return some(EncReg { number: number, width: width });
+        }
+    }
+    return none;
+}
+
+pub fn parse_memory_range(text: String, start: Int, end: Int) -> EncOperandResult {
     var open = -1;
     var close = -1;
-    var i = 0;
-    while (i < chars.len()) {
-        if (chars[i] == "(" && open < 0) {
+    var i = start;
+    while (i < end) {
+        let byte = byte_of(text, i);
+        if (byte == 40 && open < 0) {
             open = i;
         }
-        if (chars[i] == ")") {
+        if (byte == 41) {
             close = i;
         }
         i = i + 1;
     }
     if (open < 0 || close < open) {
-        return operand_error("bad memory operand `" + text + "`");
+        return operand_error("bad memory operand `" + substring(text, start, end) + "`");
     }
-    let disp_text = string_from_chars(chars, 0, open).trim();
-    let inner = string_from_chars(chars, open + 1, close);
-    let parts = split_commas(inner);
-    let base_text = parts[0];
-    var index_text = "";
-    var scale_text = "";
-    if (parts.len() > 1) { index_text = parts[1]; }
-    if (parts.len() > 2) { scale_text = parts[2]; }
-    if (parts.len() > 3) {
-        return operand_error("bad memory operand `" + text + "`");
+
+    let disp_start = range_trim_start(text, start, open);
+    let disp_end = range_trim_end(text, disp_start, open);
+    let inner_start = open + 1;
+    let inner_end = close;
+
+    var part_starts: [Int] = [];
+    var part_ends: [Int] = [];
+    var depth = 0;
+    var piece = inner_start;
+    i = inner_start;
+    while (i < inner_end) {
+        let byte = byte_of(text, i);
+        if (byte == 40) {
+            depth = depth + 1;
+        } else if (byte == 41) {
+            if (depth > 0) {
+                depth = depth - 1;
+            }
+        } else if (byte == 44 && depth == 0) {
+            part_starts.push(piece);
+            part_ends.push(i);
+            piece = i + 1;
+        }
+        i = i + 1;
+    }
+    part_starts.push(piece);
+    part_ends.push(inner_end);
+    if (part_starts.len() > 3) {
+        return operand_error("bad memory operand `" + substring(text, start, end) + "`");
+    }
+
+    let base_start = range_trim_start(text, part_starts[0], part_ends[0]);
+    let base_end = range_trim_end(text, base_start, part_ends[0]);
+    var index_start = 0;
+    var index_end = 0;
+    var has_index = false;
+    if (part_starts.len() > 1) {
+        index_start = range_trim_start(text, part_starts[1], part_ends[1]);
+        index_end = range_trim_end(text, index_start, part_ends[1]);
+        has_index = index_start < index_end;
+    }
+    var scale_start = 0;
+    var scale_end = 0;
+    var has_scale = false;
+    if (part_starts.len() > 2) {
+        scale_start = range_trim_start(text, part_starts[2], part_ends[2]);
+        scale_end = range_trim_end(text, scale_start, part_ends[2]);
+        has_scale = scale_start < scale_end;
     }
 
     var mem = EncMem { disp: 0, base: -1, index: -1, scale: 1, rip: "" };
-    if (base_text == "%rip") {
-        if (disp_text == "") {
+    if (range_equals(text, base_start, base_end, "%rip")) {
+        if (disp_start >= disp_end) {
             return operand_error("`(%rip)` requires a symbol");
         }
-        mem.rip = disp_text;
+        mem.rip = substring(text, disp_start, disp_end);
         return operand_value(EncOperand::EM(mem));
     }
-    if (disp_text != "") {
-        match (parse_integer(disp_text)) {
+    if (disp_start < disp_end) {
+        match (parse_int_range(text, disp_start, disp_end)) {
             case some(value) => { mem.disp = value; }
             case none => {
-                return operand_error("bad displacement `" + disp_text + "`");
+                return operand_error("bad displacement `"
+                    + substring(text, disp_start, disp_end) + "`");
             }
         }
     }
-    if (base_text != "") {
-        match (parse_register(base_text)) {
+    if (base_start < base_end) {
+        match (parse_register_range(text, base_start, base_end)) {
             case some(reg) => {
                 if (reg.width == 0) {
                     return operand_error("xmm cannot be a base register");
@@ -605,12 +882,13 @@ pub fn parse_memory(text: String) -> EncOperandResult {
                 mem.base = reg.number;
             }
             case none => {
-                return operand_error("bad base register `" + base_text + "`");
+                return operand_error("bad base register `"
+                    + substring(text, base_start, base_end) + "`");
             }
         }
     }
-    if (index_text != "") {
-        match (parse_register(index_text)) {
+    if (has_index) {
+        match (parse_register_range(text, index_start, index_end)) {
             case some(reg) => {
                 if (reg.width == 0) {
                     return operand_error("xmm cannot be an index register");
@@ -618,79 +896,107 @@ pub fn parse_memory(text: String) -> EncOperandResult {
                 mem.index = reg.number;
             }
             case none => {
-                return operand_error("bad index register `" + index_text + "`");
+                return operand_error("bad index register `"
+                    + substring(text, index_start, index_end) + "`");
             }
         }
     }
-    if (scale_text != "") {
-        match (parse_integer(scale_text)) {
+    if (has_scale) {
+        match (parse_int_range(text, scale_start, scale_end)) {
             case some(value) => {
                 if (value != 1 && value != 2 && value != 4 && value != 8) {
-                    return operand_error("invalid scale " + scale_text);
+                    return operand_error("invalid scale "
+                        + substring(text, scale_start, scale_end));
                 }
                 mem.scale = value;
             }
             case none => {
-                return operand_error("bad scale `" + scale_text + "`");
+                return operand_error("bad scale `"
+                    + substring(text, scale_start, scale_end) + "`");
             }
         }
     }
     return operand_value(EncOperand::EM(mem));
 }
 
-pub fn parse_operand(text: String) -> EncOperandResult {
-    let trimmed = text.trim();
-    if (trimmed == "") {
+pub fn parse_operand_range(text: String, start0: Int, end0: Int) -> EncOperandResult {
+    let start = range_trim_start(text, start0, end0);
+    let end = range_trim_end(text, start, end0);
+    if (start >= end) {
         return operand_error("empty operand");
     }
-    if (trimmed.starts_with("*")) {
-        let rest = strip_prefix_at(trimmed, 1);
-        match (parse_register(rest)) {
+    let first = byte_of(text, start);
+    if (first == 42) {
+        match (parse_register_range(text, start + 1, end)) {
             case some(reg) => {
                 return operand_value(EncOperand::EInd(reg.number, reg.width));
             }
             case none => {
-                return operand_error("bad indirect register `" + trimmed + "`");
+                return operand_error("bad indirect register `"
+                    + substring(text, start, end) + "`");
             }
         }
     }
-    if (trimmed.starts_with("$")) {
-        match (parse_integer(strip_prefix_at(trimmed, 1))) {
+    if (first == 36) {
+        match (parse_int_range(text, start + 1, end)) {
             case some(value) => {
                 return operand_value(EncOperand::EI(value));
             }
             case none => {
-                return operand_error("bad immediate `" + trimmed + "`");
+                return operand_error("bad immediate `" + substring(text, start, end) + "`");
             }
         }
     }
-    if (trimmed.starts_with("%")) {
-        match (parse_register(trimmed)) {
+    if (first == 37) {
+        match (parse_register_range(text, start, end)) {
             case some(reg) => {
                 return operand_value(EncOperand::ER(reg.number, reg.width));
             }
             case none => {
-                return operand_error("bad register `" + trimmed + "`");
+                return operand_error("bad register `" + substring(text, start, end) + "`");
             }
         }
     }
-    if (trimmed.contains("(")) {
-        return parse_memory(trimmed);
-    }
-    return operand_value(EncOperand::EL(trimmed));
-}
-
-pub fn parse_operands(text: String) -> [EncOperandResult] {
-    var out: [EncOperandResult] = [];
-    if (text.trim() == "") {
-        return out;
-    }
-    let parts = split_commas(text);
-    var i = 0;
-    while (i < parts.len()) {
-        out.push(parse_operand(parts[i]));
+    var has_open = false;
+    var i = start;
+    while (i < end) {
+        if (byte_of(text, i) == 40) {
+            has_open = true;
+            break;
+        }
         i = i + 1;
     }
+    if (has_open) {
+        return parse_memory_range(text, start, end);
+    }
+    return operand_value(EncOperand::EL(substring(text, start, end)));
+}
+
+pub fn parse_operands_range(text: String, start0: Int, end0: Int) -> [EncOperandResult] {
+    var out: [EncOperandResult] = [];
+    let start = range_trim_start(text, start0, end0);
+    let end = range_trim_end(text, start, end0);
+    if (start >= end) {
+        return out;
+    }
+    var depth = 0;
+    var piece = start;
+    var i = start;
+    while (i < end) {
+        let byte = byte_of(text, i);
+        if (byte == 40) {
+            depth = depth + 1;
+        } else if (byte == 41) {
+            if (depth > 0) {
+                depth = depth - 1;
+            }
+        } else if (byte == 44 && depth == 0) {
+            out.push(parse_operand_range(text, piece, i));
+            piece = i + 1;
+        }
+        i = i + 1;
+    }
+    out.push(parse_operand_range(text, piece, end));
     return out;
 }
 
@@ -717,12 +1023,10 @@ pub fn parse_asm(source: String) -> EncParsed {
     var line_index = 0;
     while (line_index < lines.len()) {
         let line_number = line_index + 1;
-        let line = strip_comment(lines[line_index]).trim();
+        let line = trimmed_text(strip_comment(lines[line_index]));
         if (line != "") {
             if (line.ends_with(":")) {
-                let label = strip_prefix_at(line, 0);
-                let chars = label.chars();
-                let name = string_from_chars(chars, 0, chars.len() - 1).trim();
+                let name = trimmed_text(substring(line, 0, line.len() - 1));
                 if (name == "") {
                     return parsed_error("line " + line_number.to_string() + ": empty label");
                 }
@@ -743,15 +1047,15 @@ pub fn parse_asm(source: String) -> EncParsed {
                     let name = unquote(args[0]);
                     section = section_index(&var sections, name, section_kind(name));
                 } else if (directive == "globl" || directive == "global") {
-                    globals.push(rest.trim());
+                    globals.push(trimmed_text(rest));
                 } else if (directive == "type") {
                     let args = split_commas(rest);
-                    let name = args[0].trim();
+                    let name = trimmed_text(args[0]);
                     if (rest.contains("@function")) {
                         functions.push(name);
                     }
                 } else if (directive == "p2align" || directive == "align") {
-                    match (parse_integer(rest.trim())) {
+                    match (parse_integer(trimmed_text(rest))) {
                         case some(value) => {
                             var align = value;
                             if (directive == "p2align") {
@@ -787,7 +1091,7 @@ pub fn parse_asm(source: String) -> EncParsed {
                     let args = split_commas(rest);
                     var b = 0;
                     while (b < args.len()) {
-                        if (args[b].trim() != "") {
+                        if (trimmed_text(args[b]) != "") {
                             match (parse_integer(args[b])) {
                                 case some(value) => {
                                     bytes.push((value & 255) as UInt8);
@@ -805,7 +1109,7 @@ pub fn parse_asm(source: String) -> EncParsed {
                         section: section,
                     });
                 } else if (directive == "quad") {
-                    let token = rest.trim();
+                    let token = trimmed_text(rest);
                     match (parse_integer(token)) {
                         case some(value) => {
                             items.push(EncItem {
@@ -840,7 +1144,7 @@ pub fn parse_asm(source: String) -> EncParsed {
                     || directive == "tessdbgscope") {
                     // Debug metadata is not mirrored by the bootstrap slice.
                 } else if (directive == "zero") {
-                    match (parse_integer(rest.trim())) {
+                    match (parse_integer(trimmed_text(rest))) {
                         case some(count) => {
                             if (count > 16777216) {
                                 return parsed_error("line " + line_number.to_string()
@@ -867,18 +1171,27 @@ pub fn parse_asm(source: String) -> EncParsed {
                         + ": unsupported directive `." + directive + "`");
                 }
             } else {
-                let pair = split_once_whitespace(line);
-                let mnemonic = pair.first;
-                var rest = pair.rest;
-                var effective = mnemonic;
-                if (mnemonic == "rep" && rest == "movsb") {
-                    effective = "rep_movsb";
-                    rest = "";
-                } else if (mnemonic == "rep" && rest == "stosb") {
-                    effective = "rep_stosb";
-                    rest = "";
+                let line_length = line.len();
+                var split = 0;
+                while (split < line_length && !is_asm_space(byte_of(line, split))) {
+                    split = split + 1;
                 }
-                let parsed_ops = parse_operands(rest);
+                let mnemonic = substring(line, 0, split);
+                var rest_start = split + 1;
+                while (rest_start < line_length && is_asm_space(byte_of(line, rest_start))) {
+                    rest_start = rest_start + 1;
+                }
+                let rest_end = range_trim_end(line, rest_start, line_length);
+                var effective = mnemonic;
+                if (mnemonic == "rep" && range_equals(line, rest_start, rest_end, "movsb")) {
+                    effective = "rep_movsb";
+                    rest_start = rest_end;
+                } else if (mnemonic == "rep"
+                    && range_equals(line, rest_start, rest_end, "stosb")) {
+                    effective = "rep_stosb";
+                    rest_start = rest_end;
+                }
+                let parsed_ops = parse_operands_range(line, rest_start, rest_end);
                 var operands: [EncOperand] = [];
                 var p = 0;
                 while (p < parsed_ops.len()) {
@@ -1006,30 +1319,19 @@ pub fn operand_mem_index(mem: EncMem) -> Int {
     return mem.index;
 }
 
-pub fn label_find(labels: [EncLabel], name: String) -> EncLabel? {
-    var i = 0;
-    while (i < labels.len()) {
-        if (labels[i].name == name) {
-            return some(labels[i]);
-        }
-        i = i + 1;
-    }
-    return none;
-}
-
 /// Emit a memory operand as the r/m field. REX was already emitted by the
 /// caller from `base`/`index`; this routine only writes ModRM, SIB and disp.
 pub fn emit_mem(
     out: &var Encoded,
     mem: EncMem,
     reg_field: Int,
-    labels: [EncLabel],
+    index: LabelIndex,
     section: Int,
     instruction_end: Int,
 ) -> Unit {
     if (mem.rip != "") {
         modrm(out, 0, reg_field, 5);
-        match (label_find(labels, mem.rip)) {
+        match (label_index_find(&index, mem.rip)) {
             case some(label) => {
                 if (label.section == section) {
                     let displacement = label.offset - instruction_end;
@@ -1104,13 +1406,13 @@ pub fn emit_mem(
 pub fn emit_relative(
     out: &var Encoded,
     target: String,
-    labels: [EncLabel],
+    index: LabelIndex,
     section: Int,
     offset: Int,
     length: Int,
     kind: Int,
 ) -> Unit {
-    match (label_find(labels, target)) {
+    match (label_index_find(&index, target)) {
         case some(label) => {
             if (label.section == section) {
                 let displacement = label.offset - (offset + length);
@@ -1268,7 +1570,7 @@ pub fn encode_movq(out: &var Encoded, operands: [EncOperand]) -> String {
                 case EM(mem) => {
                     emit_rex(out, true, 0, operand_mem_index(mem), operand_mem_base(mem));
                     push_byte(out, 0xc7);
-                    emit_mem(out, mem, 0, [], 0, 0);
+                    emit_mem(out, mem, 0, empty_label_index(), 0, 0);
                     push_u32(out, value);
                     return "";
                 }
@@ -1290,7 +1592,7 @@ pub fn encode_movq(out: &var Encoded, operands: [EncOperand]) -> String {
                         emit_rex(out, true, source_number,
                             operand_mem_index(mem), operand_mem_base(mem));
                         push_byte(out, 0x89);
-                        emit_mem(out, mem, source_number, [], 0, 0);
+                        emit_mem(out, mem, source_number, empty_label_index(), 0, 0);
                         return "";
                     }
                 }
@@ -1304,7 +1606,7 @@ pub fn encode_movq(out: &var Encoded, operands: [EncOperand]) -> String {
                         emit_rex(out, true, destination_number,
                             operand_mem_index(mem), operand_mem_base(mem));
                         push_byte(out, 0x8b);
-                        emit_mem(out, mem, destination_number, [], 0, 0);
+                        emit_mem(out, mem, destination_number, empty_label_index(), 0, 0);
                         return "";
                     }
                 }
@@ -1351,7 +1653,7 @@ pub fn encode_movl(out: &var Encoded, operands: [EncOperand]) -> String {
                         emit_rex(out, false, source_number,
                             operand_mem_index(mem), operand_mem_base(mem));
                         push_byte(out, 0x89);
-                        emit_mem(out, mem, source_number, [], 0, 0);
+                        emit_mem(out, mem, source_number, empty_label_index(), 0, 0);
                         return "";
                     }
                 }
@@ -1365,7 +1667,7 @@ pub fn encode_movl(out: &var Encoded, operands: [EncOperand]) -> String {
                         emit_rex(out, false, destination_number,
                             operand_mem_index(mem), operand_mem_base(mem));
                         push_byte(out, 0x8b);
-                        emit_mem(out, mem, destination_number, [], 0, 0);
+                        emit_mem(out, mem, destination_number, empty_label_index(), 0, 0);
                         return "";
                     }
                 }
@@ -1391,7 +1693,7 @@ pub fn encode_mov_width(out: &var Encoded, operands: [EncOperand], width: Int) -
                         emit_rex(out, false, source_number,
                             operand_mem_index(mem), operand_mem_base(mem));
                         push_byte(out, 0x88);
-                        emit_mem(out, mem, source_number, [], 0, 0);
+                        emit_mem(out, mem, source_number, empty_label_index(), 0, 0);
                         return "";
                     }
                 }
@@ -1405,7 +1707,7 @@ pub fn encode_mov_width(out: &var Encoded, operands: [EncOperand], width: Int) -
                         emit_rex(out, false, destination_number,
                             operand_mem_index(mem), operand_mem_base(mem));
                         push_byte(out, 0x8a);
-                        emit_mem(out, mem, destination_number, [], 0, 0);
+                        emit_mem(out, mem, destination_number, empty_label_index(), 0, 0);
                         return "";
                     }
                 }
@@ -1514,7 +1816,7 @@ pub fn encode_mov_extend(out: &var Encoded, mnemonic: String, operands: [EncOper
                 push_byte(out, instruction >> 8);
             }
             push_byte(out, instruction);
-            emit_mem(out, mem, destination_number, [], 0, 0);
+            emit_mem(out, mem, destination_number, empty_label_index(), 0, 0);
             return "";
         }
         default => {
@@ -1526,7 +1828,7 @@ pub fn encode_mov_extend(out: &var Encoded, mnemonic: String, operands: [EncOper
 pub fn encode_leaq(
     out: &var Encoded,
     operands: [EncOperand],
-    labels: [EncLabel],
+    index: LabelIndex,
     section: Int,
     offset: Int,
 ) -> String {
@@ -1540,7 +1842,7 @@ pub fn encode_leaq(
                     emit_rex(out, true, destination,
                         operand_mem_index(mem), operand_mem_base(mem));
                     push_byte(out, 0x8d);
-                    emit_mem(out, mem, destination, labels, section, offset + 7);
+                    emit_mem(out, mem, destination, index, section, offset + 7);
                     return "";
                 }
                 case none => {
@@ -1613,7 +1915,7 @@ pub fn encode_alu(
                     emit_rex(out, wide, source_number,
                         operand_mem_index(mem), operand_mem_base(mem));
                     push_byte(out, opcode);
-                    emit_mem(out, mem, source_number, [], 0, 0);
+                    emit_mem(out, mem, source_number, empty_label_index(), 0, 0);
                     return "";
                 }
                 default => {}
@@ -1660,7 +1962,7 @@ pub fn encode_alu(
                     } else {
                         push_byte(out, opcode + 2);
                     }
-                    emit_mem(out, mem, destination_number, [], 0, 0);
+                    emit_mem(out, mem, destination_number, empty_label_index(), 0, 0);
                     return "";
                 }
                 default => {}
@@ -1771,7 +2073,7 @@ pub fn encode_jump(
     out: &var Encoded,
     mnemonic: String,
     operands: [EncOperand],
-    labels: [EncLabel],
+    index: LabelIndex,
     section: Int,
     offset: Int,
 ) -> String {
@@ -1802,14 +2104,14 @@ pub fn encode_jump(
         push_byte(out, 0x0f);
         push_byte(out, 0x80 + code);
     }
-    emit_relative(out, target, labels, section, offset, length, reloc_pc32());
+    emit_relative(out, target, index, section, offset, length, reloc_pc32());
     return "";
 }
 
 pub fn encode_call(
     out: &var Encoded,
     operands: [EncOperand],
-    labels: [EncLabel],
+    index: LabelIndex,
     section: Int,
     offset: Int,
 ) -> String {
@@ -1831,7 +2133,7 @@ pub fn encode_call(
         }
         case EL(target) => {
             push_byte(out, 0xe8);
-            emit_relative(out, target, labels, section, offset, 5, reloc_plt32());
+            emit_relative(out, target, index, section, offset, 5, reloc_plt32());
             return "";
         }
         default => {
@@ -2014,14 +2316,30 @@ pub fn encode_sse(out: &var Encoded, mnemonic: String, operands: [EncOperand]) -
     return "unsupported SSE instruction `" + mnemonic + "`";
 }
 
+/// Reset a reusable `Encoded` scratch value. Popping keeps the underlying
+/// buffers, so the two encode passes allocate one byte/reloc buffer instead of
+/// one per instruction (v0.5 M23C 22nd slice).
+pub fn clear_encoded(out: &var Encoded) -> Unit {
+    while (out.bytes.len() > 0) {
+        out.bytes.pop();
+    }
+    while (out.relocs.len() > 0) {
+        out.relocs.pop();
+    }
+    out.error = "";
+    return;
+}
+
 pub fn encode_instruction(
     mnemonic: String,
     operands: [EncOperand],
-    labels: [EncLabel],
+    index: LabelIndex,
     section: Int,
     offset: Int,
+    scratch: Encoded,
 ) -> Encoded {
-    var out = encoded_new();
+    var out = scratch;
+    clear_encoded(&var out);
     var error = "";
     if (mnemonic == "movq") {
         error = encode_movq(&var out, operands);
@@ -2037,7 +2355,7 @@ pub fn encode_instruction(
         || mnemonic == "movzbq" || mnemonic == "movzwq" || mnemonic == "movzbl") {
         error = encode_mov_extend(&var out, mnemonic, operands);
     } else if (mnemonic == "leaq") {
-        error = encode_leaq(&var out, operands, labels, section, offset);
+        error = encode_leaq(&var out, operands, index, section, offset);
     } else if (mnemonic == "pushq" || mnemonic == "popq") {
         error = encode_push_pop(&var out, mnemonic, operands);
     } else if (is_alu(mnemonic)) {
@@ -2054,11 +2372,11 @@ pub fn encode_instruction(
     } else if (mnemonic == "shlq" || mnemonic == "shrq" || mnemonic == "sarq") {
         error = encode_shift(&var out, mnemonic, operands);
     } else if (mnemonic == "jmp") {
-        error = encode_jump(&var out, mnemonic, operands, labels, section, offset);
+        error = encode_jump(&var out, mnemonic, operands, index, section, offset);
     } else if (is_jump(mnemonic)) {
-        error = encode_jump(&var out, mnemonic, operands, labels, section, offset);
+        error = encode_jump(&var out, mnemonic, operands, index, section, offset);
     } else if (mnemonic == "call") {
-        error = encode_call(&var out, operands, labels, section, offset);
+        error = encode_call(&var out, operands, index, section, offset);
     } else if (mnemonic == "ret") {
         push_byte(&var out, 0xc3);
     } else if (mnemonic == "leave") {
@@ -2118,30 +2436,31 @@ pub fn encode_text(source: String) -> EncObject {
         offsets.push(0);
         s = s + 1;
     }
-    var labels: [EncLabel] = [];
+    var label_index = empty_label_index();
+    let no_labels = empty_label_index();
+    var scratch = encoded_new();
     var i = 0;
     while (i < parsed.items.len()) {
         let section = parsed.items[i].section;
         match (parsed.items[i].kind) {
             case KLabel(name) => {
-                match (label_find(labels, name)) {
-                    case some(_) => {
-                        return EncObject {
-                            sections: empty_sections,
-                            symbols: empty_symbols,
-                            error: "E4020: duplicate label `" + name + "`",
-                        };
-                    }
-                    case none => {}
-                }
-                labels.push(EncLabel {
+                let duplicate = label_index_add(&var label_index, EncLabel {
                     name: name,
                     section: section,
                     offset: offsets[section],
                 });
+                if (duplicate >= 0) {
+                    return EncObject {
+                        sections: empty_sections,
+                        symbols: empty_symbols,
+                        error: "E4020: duplicate label `" + name + "`",
+                    };
+                }
             }
             case KInstr(mnemonic, operands, line) => {
-                let encoded = encode_instruction(mnemonic, operands, [], section, offsets[section]);
+                let encoded = encode_instruction(mnemonic, operands, no_labels,
+                    section, offsets[section], scratch);
+                scratch = encoded;
                 if (encoded.error != "") {
                     return EncObject {
                         sections: empty_sections,
@@ -2166,6 +2485,10 @@ pub fn encode_text(source: String) -> EncObject {
         }
         i = i + 1;
     }
+
+    let labels = label_index.labels;
+    let function_index = string_index_build(parsed.functions);
+    let global_index = string_index_build(parsed.globals);
 
     // Materialise section buffers.
     s = 0;
@@ -2200,9 +2523,9 @@ pub fn encode_text(source: String) -> EncObject {
         let start = cursor[section];
         match (parsed.items[i].kind) {
             case KLabel(name) => {
-                if (name_in(parsed.functions, name)) {
+                if (string_index_contains(&function_index, name)) {
                     current_function = name;
-                    match (label_find(labels, name)) {
+                    match (label_index_find(&label_index, name)) {
                         case some(label) => {
                             current_start = label.offset;
                         }
@@ -2211,7 +2534,9 @@ pub fn encode_text(source: String) -> EncObject {
                 }
             }
             case KInstr(mnemonic, operands, line) => {
-                let encoded = encode_instruction(mnemonic, operands, labels, section, start);
+                let encoded = encode_instruction(mnemonic, operands, label_index,
+                    section, start, scratch);
+                scratch = encoded;
                 if (encoded.error != "") {
                     return EncObject {
                         sections: empty_sections,
@@ -2304,11 +2629,11 @@ pub fn encode_text(source: String) -> EncObject {
     while (l < labels.len()) {
         let label = labels[l];
         var global = false;
-        if (name_in(parsed.globals, label.name)) {
+        if (string_index_contains(&global_index, label.name)) {
             global = true;
         }
         var function = false;
-        if (name_in(parsed.functions, label.name)) {
+        if (string_index_contains(&function_index, label.name)) {
             function = true;
         }
         symbols.push(EncSymbol {
@@ -2356,26 +2681,19 @@ pub fn encode_text(source: String) -> EncObject {
     }
 
     // Undefined symbols referenced by relocations.
+    var undefined_index = empty_string_index();
     var sec = 0;
     while (sec < parsed.sections.len()) {
         var r = 0;
         while (r < parsed.sections[sec].relocs.len()) {
             let symbol = parsed.sections[sec].relocs[r].symbol;
             var known = false;
-            match (label_find(labels, symbol)) {
+            match (label_index_find(&label_index, symbol)) {
                 case some(_) => { known = true; }
                 case none => {}
             }
             if (!known) {
-                var existing = false;
-                var q = 0;
-                while (q < symbols.len()) {
-                    if (symbols[q].name == symbol) {
-                        existing = true;
-                    }
-                    q = q + 1;
-                }
-                if (!existing) {
+                if (string_index_add(&var undefined_index, symbol) < 0) {
                     symbols.push(EncSymbol {
                         name: symbol,
                         section: -1,

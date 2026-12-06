@@ -1,0 +1,19 @@
+/// M23C twenty-second slice: non-ASCII string literals and character constants.
+///
+/// The bootstrap assembler emits the raw UTF-8 bytes of each string literal
+/// (matching the reference backend's `text.as_bytes()`) and the Unicode scalar
+/// value of each character constant (`char as u32`). `std::string::byte_at`
+/// exposes individual UTF-8 bytes without materialising `chars()`.
+
+import std::string;
+
+fn main() -> Unit {
+    let text = "héllo—§";
+    print(text + "\n");
+    print(text.len().to_string() + "\n");
+    print(string::byte_at(text, 1).to_string() + "\n");
+    print(string::byte_at(text, 99).to_string() + "\n");
+    let mark = 'é';
+    print(mark.to_string() + "\n");
+    return;
+}

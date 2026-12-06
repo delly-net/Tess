@@ -12,7 +12,9 @@ root="$(dirname "$here")"
 "$here/build.sh"
 
 cd "$root/compiler"
-cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m11 --test m12a --test m12b --test m13 --test m14 --test m15 --test m17
+# Run one test at a time: each test may spawn a bootstrap compile that peaks
+# around 0.7 GiB, and the reference development machine has only 8 GiB.
+cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m11 --test m12a --test m12b --test m13 --test m14 --test m15 --test m17 -- --test-threads=1
 
 # v0.4 M13-M17: the bootstrap module graph must agree with the reference
 # compiler on diagnostics (code + span), run output and stdlib resolution.

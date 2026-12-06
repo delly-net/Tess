@@ -566,6 +566,19 @@ pub fn tess_str_byte_slice(text: Int, start: Int, end: Int) -> Int {
     return tess_str_new(source, last - first);
 }
 
+/// Unsigned byte at `index`; returns -1 when the offset is out of range.
+pub fn tess_str_byte_at(text: Int, index: Int) -> Int {
+    let length: Int = rt_str_length(text);
+    if (index < 0 || index >= length) {
+        return 0 - 1;
+    }
+    var byte: Int = 0;
+    unsafe {
+        byte = load_u8(rt_str_data(text) + index);
+    };
+    return byte;
+}
+
 pub fn tess_str_byte_find(text: Int, needle: Int) -> Int {
     if (text == 0 || needle == 0) {
         return 0 - 1;

@@ -813,6 +813,10 @@ impl Checker {
             "byte_find".to_string(),
             simple_fn(vec![string.clone(), string.clone()], int.clone()),
         );
+        string_mod.insert(
+            "byte_at".to_string(),
+            simple_fn(vec![string.clone(), int.clone()], int.clone()),
+        );
         self.modules.insert("std::string".to_string(), string_mod);
         self.modules.insert("std::vec".to_string(), HashMap::new());
         self.modules.insert("std::map".to_string(), HashMap::new());

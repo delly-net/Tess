@@ -9,6 +9,7 @@
 /// emitted by `130_asm.tess`; `140_encode.tess` parses and encodes it.
 
 import "140_encode.tess" as encode;
+import std::string;
 
 // ELF constants are inlined as literals: the MIR-lowerable subset does not
 // support module constants as first-class values.
@@ -116,31 +117,12 @@ pub fn push_u64(out: &var [UInt8], value: Int) -> Unit {
     return;
 }
 
-/// Byte value of an ASCII character (section and symbol names are ASCII in
-/// the emitted subset). Unknown code points become `?` to keep writing
-/// deterministic; callers only pass generated identifiers.
-pub fn ascii_code(ch: String) -> Int {
-    if (ch == "\n") { return 10; }
-    if (ch == "\t") { return 9; }
-    if (ch == "\r") { return 13; }
-    let printable = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
-    let chars = printable.chars();
-    var i = 0;
-    while (i < chars.len()) {
-        if (chars[i] == ch) {
-            return i + 32;
-        }
-        i = i + 1;
-    }
-    return 63;
-}
-
 pub fn text_bytes(text: String) -> [UInt8] {
     var out: [UInt8] = [];
-    let chars = text.chars();
+    let length = text.len();
     var i = 0;
-    while (i < chars.len()) {
-        out.push((ascii_code(chars[i]) & 255) as UInt8);
+    while (i < length) {
+        out.push((string::byte_at(text, i) & 255) as UInt8);
         i = i + 1;
     }
     return out;
@@ -201,51 +183,120 @@ pub fn ordered_sections(sections: [encode::EncSection]) -> [Int] {
     return indices;
 }
 
-/// Symbols ordered locals-by-name then globals-by-name.
-pub fn ordered_symbols(symbols: [encode::EncSymbol]) -> [Int] {
-    var indices: [Int] = [];
-    var i = 0;
-    while (i < symbols.len()) {
-        indices.push(i);
-        i = i + 1;
+pub fn symbol_before(left: encode::EncSymbol, right: encode::EncSymbol) -> Bool {
+    if (left.global != right.global) {
+        return !left.global;
     }
-    var a = 1;
-    while (a < indices.len()) {
-        var b = a;
-        while (b > 0) {
-            let left = symbols[indices[b - 1]];
-            let right = symbols[indices[b]];
-            var less = false;
-            if (left.global != right.global) {
-                if (left.global && !right.global) {
-                    less = true;
-                }
-            } else if (right.name < left.name) {
-                less = true;
-            }
-            if (less) {
-                let tmp = indices[b - 1];
-                indices.set(b - 1, indices[b]);
-                indices.set(b, tmp);
-            }
-            b = b - 1;
-        }
-        a = a + 1;
-    }
-    return indices;
+    return left.name < right.name;
 }
 
-pub fn symbol_table_index(
-    ordered: [Int],
-    symbols: [encode::EncSymbol],
-    name: String,
-) -> Int {
+/// Symbols ordered locals-by-name then globals-by-name. Merge sort keeps the
+/// pass O(n log n): the previous insertion sort compared ~34k symbols against
+/// each other and dominated the self-source object pass (v0.5 M23C 22nd slice).
+pub fn ordered_symbols(symbols: [encode::EncSymbol]) -> [Int] {
+    let count = symbols.len();
+    var current: [Int] = [];
+    var buffer: [Int] = [];
+    var i = 0;
+    while (i < count) {
+        current.push(i);
+        buffer.push(0);
+        i = i + 1;
+    }
+    var width = 1;
+    while (width < count) {
+        var left = 0;
+        while (left < count) {
+            var mid = left + width;
+            if (mid > count) {
+                mid = count;
+            }
+            var right = left + width + width;
+            if (right > count) {
+                right = count;
+            }
+            var a = left;
+            var b = mid;
+            var k = left;
+            while (a < mid && b < right) {
+                if (symbol_before(symbols[current[b]], symbols[current[a]])) {
+                    buffer.set(k, current[b]);
+                    b = b + 1;
+                } else {
+                    buffer.set(k, current[a]);
+                    a = a + 1;
+                }
+                k = k + 1;
+            }
+            while (a < mid) {
+                buffer.set(k, current[a]);
+                a = a + 1;
+                k = k + 1;
+            }
+            while (b < right) {
+                buffer.set(k, current[b]);
+                b = b + 1;
+                k = k + 1;
+            }
+            left = left + width + width;
+        }
+        let tmp = current;
+        current = buffer;
+        buffer = tmp;
+        width = width + width;
+    }
+    return current;
+}
+
+/// Name → symbol-table position. Relocation writing looked up each symbol with
+/// a linear scan over ~34k entries, which was the other half of the quadratic
+/// object pass (v0.5 M23C 22nd slice).
+pub struct SymbolPositions {
+    pub var names: [String],
+    pub var positions: [Int],
+    pub var heads: [Int],
+    pub var next: [Int],
+}
+
+pub fn positions_build(ordered: [Int], symbols: [encode::EncSymbol],
+    one_based: Bool) -> SymbolPositions {
+    var names: [String] = [];
+    var positions: [Int] = [];
+    var heads: [Int] = [];
+    var slot = 0;
+    while (slot < encode::label_bucket_count()) {
+        heads.push(0 - 1);
+        slot = slot + 1;
+    }
+    var next: [Int] = [];
     var i = 0;
     while (i < ordered.len()) {
-        if (symbols[ordered[i]].name == name) {
-            return i + 1;
+        let name = symbols[ordered[i]].name;
+        let bucket = encode::label_hash(name);
+        names.push(name);
+        if (one_based) {
+            positions.push(i + 1);
+        } else {
+            positions.push(i);
         }
+        next.push(heads[bucket]);
+        heads.set(bucket, names.len() - 1);
         i = i + 1;
+    }
+    return SymbolPositions { names: names, positions: positions, heads: heads, next: next };
+}
+
+pub fn positions_find(index: &SymbolPositions, name: String) -> Int {
+    if (index.heads.len() == 0) {
+        return -1;
+    }
+    let bucket = encode::label_hash(name);
+    var current = index.heads[bucket];
+    while (current >= 0) {
+        if (index.names[current] == name) {
+            return index.positions[current];
+        }
+        current = index.next[current];
     }
     return -1;
 }
@@ -296,6 +347,7 @@ pub fn write_object(object: encode::EncObject) -> ObjBytes {
 
     // Symbol order and string table.
     let symbol_order = ordered_symbols(object.symbols);
+    let symbol_positions = positions_build(symbol_order, object.symbols, true);
     var strtab: [UInt8] = [];
     strtab.push(0 as UInt8);
     var p = 0;
@@ -319,8 +371,7 @@ pub fn write_object(object: encode::EncObject) -> ObjBytes {
             var r = 0;
             while (r < section.relocs.len()) {
                 let reloc = section.relocs[r];
-                let symbol_position = symbol_table_index(symbol_order, object.symbols,
-                    reloc.symbol);
+                let symbol_position = positions_find(&symbol_positions, reloc.symbol);
                 if (symbol_position < 0) {
                     return obj_error("internal: relocation references unknown symbol `"
                         + reloc.symbol + "` in " + section.name);
@@ -552,11 +603,11 @@ pub fn push_u32_be(out: &var [UInt8], value: Int) -> Unit {
 }
 
 pub fn push_field(out: &var [UInt8], text: String, width: Int) -> Unit {
-    let chars = text.chars();
+    let length = text.len();
     var i = 0;
     while (i < width) {
-        if (i < chars.len()) {
-            push_byte(out, ascii_code(chars[i]));
+        if (i < length) {
+            push_byte(out, string::byte_at(text, i) & 255);
         } else {
             push_byte(out, 32);
         }
@@ -853,49 +904,90 @@ pub fn coff_section_order(sections: [CoffSec]) -> [Int] {
     return indices;
 }
 
-/// Locals by name, then globals by name (stable insertion sort).
-pub fn coff_ordered_symbols(symbols: [CoffSym]) -> [Int] {
-    var indices: [Int] = [];
-    var i = 0;
-    while (i < symbols.len()) {
-        indices.push(i);
-        i = i + 1;
+pub fn coff_symbol_before(left: CoffSym, right: CoffSym) -> Bool {
+    if (left.global != right.global) {
+        return !left.global;
     }
-    var a = 1;
-    while (a < indices.len()) {
-        var b = a;
-        while (b > 0) {
-            let left = symbols[indices[b - 1]];
-            let right = symbols[indices[b]];
-            var less = false;
-            if (left.global != right.global) {
-                if (left.global && !right.global) {
-                    less = true;
-                }
-            } else if (right.name < left.name) {
-                less = true;
-            }
-            if (less) {
-                let tmp = indices[b - 1];
-                indices.set(b - 1, indices[b]);
-                indices.set(b, tmp);
-            }
-            b = b - 1;
-        }
-        a = a + 1;
-    }
-    return indices;
+    return left.name < right.name;
 }
 
-pub fn coff_symbol_position(ordered: [Int], symbols: [CoffSym], name: String) -> Int {
+/// Locals by name, then globals by name (stable merge sort).
+pub fn coff_ordered_symbols(symbols: [CoffSym]) -> [Int] {
+    let count = symbols.len();
+    var current: [Int] = [];
+    var buffer: [Int] = [];
     var i = 0;
-    while (i < ordered.len()) {
-        if (symbols[ordered[i]].name == name) {
-            return i;
-        }
+    while (i < count) {
+        current.push(i);
+        buffer.push(0);
         i = i + 1;
     }
-    return -1;
+    var width = 1;
+    while (width < count) {
+        var left = 0;
+        while (left < count) {
+            var mid = left + width;
+            if (mid > count) {
+                mid = count;
+            }
+            var right = left + width + width;
+            if (right > count) {
+                right = count;
+            }
+            var a = left;
+            var b = mid;
+            var k = left;
+            while (a < mid && b < right) {
+                if (coff_symbol_before(symbols[current[b]], symbols[current[a]])) {
+                    buffer.set(k, current[b]);
+                    b = b + 1;
+                } else {
+                    buffer.set(k, current[a]);
+                    a = a + 1;
+                }
+                k = k + 1;
+            }
+            while (a < mid) {
+                buffer.set(k, current[a]);
+                a = a + 1;
+                k = k + 1;
+            }
+            while (b < right) {
+                buffer.set(k, current[b]);
+                b = b + 1;
+                k = k + 1;
+            }
+            left = left + width + width;
+        }
+        let tmp = current;
+        current = buffer;
+        buffer = tmp;
+        width = width + width;
+    }
+    return current;
+}
+
+pub fn coff_positions_build(ordered: [Int], symbols: [CoffSym]) -> SymbolPositions {
+    var names: [String] = [];
+    var positions: [Int] = [];
+    var heads: [Int] = [];
+    var slot = 0;
+    while (slot < encode::label_bucket_count()) {
+        heads.push(0 - 1);
+        slot = slot + 1;
+    }
+    var next: [Int] = [];
+    var i = 0;
+    while (i < ordered.len()) {
+        let name = symbols[ordered[i]].name;
+        let bucket = encode::label_hash(name);
+        names.push(name);
+        positions.push(i);
+        next.push(heads[bucket]);
+        heads.set(bucket, names.len() - 1);
+        i = i + 1;
+    }
+    return SymbolPositions { names: names, positions: positions, heads: heads, next: next };
 }
 
 pub fn coff_section_base(kind: Int) -> Int {
@@ -949,11 +1041,11 @@ pub fn coff_reloc_type(kind: Int) -> Int {
 }
 
 pub fn push_name8(out: &var [UInt8], name: String) -> Unit {
-    let chars = name.chars();
+    let length = name.len();
     var i = 0;
     while (i < 8) {
-        if (i < chars.len()) {
-            out.push((ascii_code(chars[i]) & 255) as UInt8);
+        if (i < length) {
+            out.push((string::byte_at(name, i) & 255) as UInt8);
         } else {
             out.push(0 as UInt8);
         }
@@ -1266,6 +1358,7 @@ pub fn write_coff_object(object: encode::EncObject) -> ObjBytes {
     }
 
     let symbol_order = coff_ordered_symbols(symbols);
+    let symbol_positions = coff_positions_build(symbol_order, symbols);
 
     // Long section and symbol names share one string table.
     var strings: [UInt8] = [];
@@ -1373,7 +1466,7 @@ pub fn write_coff_object(object: encode::EncObject) -> ObjBytes {
         var r = 0;
         while (r < section.relocs.len()) {
             let reloc = section.relocs[r];
-            let target = coff_symbol_position(symbol_order, symbols, reloc.symbol);
+            let target = positions_find(&symbol_positions, reloc.symbol);
             if (target < 0) {
                 return obj_error("internal: relocation references unknown symbol `"
                     + reloc.symbol + "` in " + section.name);

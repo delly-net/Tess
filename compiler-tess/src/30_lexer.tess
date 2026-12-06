@@ -22,6 +22,9 @@ pub fn decode_simple_escape(ch: String) -> String {
     if (ch == "'") {
         return "'";
     }
+    if (ch == "0") {
+        return "\0";
+    }
     return "";
 }
 
@@ -98,13 +101,10 @@ impl Lexer {
     }
 
     pub fn slice_range(self: &Self, start: Int, end: Int) -> String {
-        var text = "";
-        var i = start;
-        while (i < end) {
-            text = text + self.chars[i];
-            i = i + 1;
+        if (start >= end) {
+            return "";
         }
-        return text;
+        return prelude::join_strings(self.chars.slice(start, end));
     }
 
     pub fn push_token(self: &var Self, kind: String, text: String, sl: Int, sc: Int) -> Unit {
@@ -423,7 +423,10 @@ impl Lexer {
 
     pub fn lex_string(self: &var Self, sl: Int, sc: Int) -> Unit {
         self.bump();
-        var value = "";
+        // Collect fragments and join once with a balanced reduction: a
+        // character-by-character left fold is O(n²) and leaks every
+        // intermediate string under the MIR backend (v0.5 M23C 22nd slice).
+        var parts: [String] = [];
         var terminated = false;
         while (self.peek() != "") {
             let ch = self.peek();
@@ -438,19 +441,19 @@ impl Lexer {
                 self.bump();
                 let escaped = self.peek();
                 if (self.scan_escape(esl, esc)) {
-                    value = value + decode_simple_escape(escaped);
+                    parts.push(decode_simple_escape(escaped));
                 }
             } else if (ch == "\n") {
                 break;
             } else {
-                value = value + ch;
+                parts.push(ch);
                 self.bump();
             }
         }
         if (!terminated) {
             self.add_error("E1002", "unterminated string literal", sl, sc);
         }
-        self.push_token("str", value, sl, sc);
+        self.push_token("str", prelude::join_strings(parts), sl, sc);
         return;
     }
 

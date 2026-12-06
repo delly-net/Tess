@@ -15,6 +15,7 @@ import "00_prelude.tess" as prelude;
 import "15_ast.tess" as ast;
 import "100_mir.tess" as mir;
 import "120_target.tess" as target;
+import std::string;
 
 /// Result text plus an optional `E4008`/`E4020` error.
 pub struct AsmText {
@@ -101,6 +102,42 @@ pub fn ascii_code(ch: String) -> Int {
     if (ch == "\n") { return 10; }
     if (ch == "\t") { return 9; }
     if (ch == "\r") { return 13; }
+    return -1;
+}
+
+/// Decode one UTF-8 scalar string to its Unicode scalar value, mirroring the
+/// reference backend's `char as u32` emission. Escapes that decode to an empty
+/// string (for example `\u{...}`) and malformed bytes fail closed with -1.
+pub fn char_scalar(ch: String) -> Int {
+    let length = ch.len();
+    if (length <= 0) {
+        return -1;
+    }
+    let b0: Int = string::byte_at(ch, 0);
+    if (b0 < 0) {
+        return -1;
+    }
+    if (b0 < 128) {
+        return b0;
+    }
+    if (b0 >= 192 && b0 < 224 && length >= 2) {
+        let b1: Int = string::byte_at(ch, 1);
+        if (b1 < 128) { return -1; }
+        return ((b0 & 31) << 6) | (b1 & 63);
+    }
+    if (b0 >= 224 && b0 < 240 && length >= 3) {
+        let b1: Int = string::byte_at(ch, 1);
+        let b2: Int = string::byte_at(ch, 2);
+        if (b1 < 128 || b2 < 128) { return -1; }
+        return ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
+    }
+    if (b0 >= 240 && b0 < 248 && length >= 4) {
+        let b1: Int = string::byte_at(ch, 1);
+        let b2: Int = string::byte_at(ch, 2);
+        let b3: Int = string::byte_at(ch, 3);
+        if (b1 < 128 || b2 < 128 || b3 < 128) { return -1; }
+        return ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63);
+    }
     return -1;
 }
 
@@ -408,17 +445,16 @@ pub fn emit_strings(out: String, strings: [String]) -> AsmText {
     while (i < strings.len()) {
         let item = strings[i];
         parts.push(".Ltess_strdata" + i.to_string() + ":\n");
-        let chars = item.chars();
-        if (chars.len() == 0) {
+        // Emit the raw UTF-8 bytes exactly like the reference backend's
+        // `text.as_bytes()` (v0.5 M23C 22nd slice).
+        let length = item.len();
+        if (length == 0) {
             parts.push("\t.byte 0\n");
         } else {
             var bytes: [String] = [];
             var c = 0;
-            while (c < chars.len()) {
-                let code: Int = ascii_code(chars[c]);
-                if (code < 0) {
-                    return asm_error("E4008: non-ASCII string bytes are not supported by the bootstrap M23B assembly slice");
-                }
+            while (c < length) {
+                let code: Int = string::byte_at(item, c);
                 if (c > 0) {
                     bytes.push(", " + code.to_string());
                 } else {
@@ -472,7 +508,7 @@ pub fn global_quad(value: mir::Const, strings: [String]) -> String? {
             return some("\t.quad 0");
         }
         case CChar(ch) => {
-            let code: Int = ascii_code(ch);
+            let code: Int = char_scalar(ch);
             if (code < 0) {
                 return none;
             }
@@ -1258,9 +1294,9 @@ pub fn emit_const(
             }
         }
         case CChar(ch) => {
-            let code: Int = ascii_code(ch);
+            let code: Int = char_scalar(ch);
             if (code < 0) {
-                return asm_error("E4008: non-ASCII character literal is not supported by the bootstrap M23B assembly slice");
+                return asm_error("E4008: unsupported character literal in the bootstrap M23B assembly slice");
             }
             out = out + "\tmovl $0x" + hex_min(code) + ", %eax\n";
         }
