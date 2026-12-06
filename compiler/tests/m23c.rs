@@ -2975,3 +2975,246 @@ fn bootstrap_impl_cross_module_runs() {
     assert!(run.status.success());
     assert_eq!(String::from_utf8_lossy(&run.stdout), expected_stdout);
 }
+
+// ---------------------------------------------------------------------------
+// M23C twenty-first slice: reference method receivers, call argument hints
+// and built-in call result types
+// ---------------------------------------------------------------------------
+
+fn ref_receivers_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("ref_receivers.tess")
+}
+
+fn arg_hints_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("arg_hints.tess")
+}
+
+#[test]
+fn bootstrap_ref_receivers_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("ref-receivers-mir");
+    let source = ref_receivers_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(
+        Path::new(env!("CARGO_BIN_EXE_tessc")),
+        &source,
+        &dir,
+        "ref",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for reference receivers fixture"
+    );
+}
+
+#[test]
+fn bootstrap_ref_receivers_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("ref-receivers-asm");
+    let source = ref_receivers_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for reference receivers fixture"
+    );
+}
+
+#[test]
+fn bootstrap_ref_receivers_win64_asm_matches_reference() {
+    let dir = temp_dir("ref-receivers-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_ref_receivers_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&ref_receivers_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for reference receivers fixture"
+    );
+}
+
+#[test]
+fn bootstrap_ref_receivers_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("ref-receivers-run");
+    let source = ref_receivers_fixture();
+    let expected_stdout = "2\n1\n2\n3\n";
+
+    let boot_stdout = build_and_run_bootstrap(compiler, &source, &dir.join("boot-app"));
+    assert_eq!(boot_stdout, expected_stdout);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), expected_stdout);
+}
+
+#[test]
+fn bootstrap_ref_receivers_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("ref-receivers-deterministic");
+    let source = ref_receivers_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+#[test]
+fn bootstrap_arg_hints_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("arg-hints-mir");
+    let source = arg_hints_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(
+        Path::new(env!("CARGO_BIN_EXE_tessc")),
+        &source,
+        &dir,
+        "ref",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for argument hints fixture"
+    );
+}
+
+#[test]
+fn bootstrap_arg_hints_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("arg-hints-asm");
+    let source = arg_hints_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for argument hints fixture"
+    );
+}
+
+#[test]
+fn bootstrap_arg_hints_win64_asm_matches_reference() {
+    let dir = temp_dir("arg-hints-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_arg_hints_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&arg_hints_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for argument hints fixture"
+    );
+}
+
+#[test]
+fn bootstrap_arg_hints_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("arg-hints-run");
+    let source = arg_hints_fixture();
+    let expected_stdout = "0 0 2\n!0\nx 0\n";
+
+    let boot_stdout = build_and_run_bootstrap(compiler, &source, &dir.join("boot-app"));
+    assert_eq!(boot_stdout, expected_stdout);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), expected_stdout);
+}
+
+#[test]
+fn bootstrap_arg_hints_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("arg-hints-deterministic");
+    let source = arg_hints_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+/// The bootstrap must lower its own module graph without MIR diagnostics.
+/// This is the stage2 prerequisite the twenty-first slice converges on; it is
+/// memory-heavy for the 8 GiB development machine, so the test suite should be
+/// run with `--test-threads=1`.
+#[test]
+fn bootstrap_self_sources_lower_to_mir() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("self-sources-mir");
+    let entry = repo_root()
+        .join("compiler-tess")
+        .join("src")
+        .join("90_main.tess");
+    let output = dir.join("self");
+    let result = Command::new(compiler)
+        .arg("build")
+        .arg("--emit-mir")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output)
+        .arg(&entry)
+        .env("PATH", "")
+        .output()
+        .expect("run bootstrap self-source lowering");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        result.status.success(),
+        "bootstrap self-source lowering failed:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("E4008") && !stderr.contains("E3001"),
+        "unexpected lowering diagnostics:\n{stderr}"
+    );
+    let mir = fs::metadata(output.with_extension("mir")).expect("self-source MIR emitted");
+    assert!(mir.len() > 0, "self-source MIR is empty");
+}

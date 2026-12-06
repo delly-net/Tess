@@ -256,20 +256,24 @@ pub fn emit_program_mode(
     }
 
     let strings = collect_asm_strings(program);
-    var text = "\t.text\n";
-    let string_output = emit_strings(text, strings);
+    // Collect fragments and join once: appending every function to one
+    // growing string is O(n²) and exhausts memory when self-hosting
+    // (v0.5 M23C twenty-first slice; see `mir::join_strings`).
+    var parts: [String] = [];
+    parts.push("\t.text\n");
+    let string_output = emit_strings("", strings);
     if (string_output.error != "") {
         errors.push(string_output.error);
         return AsmOutput { text: "", errors: errors };
     }
-    text = string_output.text;
-    let global_output = emit_globals(text, program.globals, strings);
+    parts.push(string_output.text);
+    let global_output = emit_globals("", program.globals, strings);
     if (global_output.error != "") {
         errors.push(global_output.error);
         return AsmOutput { text: "", errors: errors };
     }
-    text = global_output.text;
-    text = text + "\t.text\n";
+    parts.push(global_output.text);
+    parts.push("\t.text\n");
 
     let functions = mir::sorted_functions(program.functions);
     f = 0;
@@ -279,17 +283,17 @@ pub fn emit_program_mode(
             errors.push(emitted.error);
             return AsmOutput { text: "", errors: errors };
         }
-        text = text + emitted.text;
+        parts.push(emitted.text);
         f = f + 1;
     }
 
     if (test_mode) {
-        text = text + emit_test_wrapper(json_errors, test_count, abi);
+        parts.push(emit_test_wrapper(json_errors, test_count, abi));
     } else {
-        text = text + emit_main_wrapper(json_errors, result_main, abi);
+        parts.push(emit_main_wrapper(json_errors, result_main, abi));
     }
-    text = text + "\t.section .note.GNU-stack,\"\",@progbits\n";
-    return AsmOutput { text: text, errors: errors };
+    parts.push("\t.section .note.GNU-stack,\"\",@progbits\n");
+    return AsmOutput { text: mir::join_strings(parts), errors: errors };
 }
 
 /// Emit a standalone module object (v0.5 M23C third slice), used by the
@@ -313,20 +317,21 @@ pub fn emit_module(program: mir::MirProgram, json_errors: Bool) -> AsmOutput {
     }
 
     let strings = collect_asm_strings(program);
-    var text = "\t.text\n";
-    let string_output = emit_strings(text, strings);
+    var parts: [String] = [];
+    parts.push("\t.text\n");
+    let string_output = emit_strings("", strings);
     if (string_output.error != "") {
         errors.push(string_output.error);
         return AsmOutput { text: "", errors: errors };
     }
-    text = string_output.text;
-    let global_output = emit_globals(text, program.globals, strings);
+    parts.push(string_output.text);
+    let global_output = emit_globals("", program.globals, strings);
     if (global_output.error != "") {
         errors.push(global_output.error);
         return AsmOutput { text: "", errors: errors };
     }
-    text = global_output.text;
-    text = text + "\t.text\n";
+    parts.push(global_output.text);
+    parts.push("\t.text\n");
 
     let functions = mir::sorted_functions(program.functions);
     var f = 0;
@@ -336,11 +341,11 @@ pub fn emit_module(program: mir::MirProgram, json_errors: Bool) -> AsmOutput {
             errors.push(emitted.error);
             return AsmOutput { text: "", errors: errors };
         }
-        text = text + emitted.text;
+        parts.push(emitted.text);
         f = f + 1;
     }
-    text = text + "\t.section .note.GNU-stack,\"\",@progbits\n";
-    return AsmOutput { text: text, errors: errors };
+    parts.push("\t.section .note.GNU-stack,\"\",@progbits\n");
+    return AsmOutput { text: mir::join_strings(parts), errors: errors };
 }
 
 // ---------------------------------------------------------------------------
@@ -394,16 +399,20 @@ pub fn emit_strings(out: String, strings: [String]) -> AsmText {
     if (strings.len() == 0) {
         return asm_text(out);
     }
-    var text = out + "\t.section .rodata\n";
+    // Fragments are joined once (see `mir::join_strings`). Long embedded
+    // strings (the runtime source is ~93 KiB) would otherwise make the byte
+    // list quadratic and exhaust memory (v0.5 M23C twenty-first slice).
+    var parts: [String] = [];
+    parts.push(out + "\t.section .rodata\n");
     var i = 0;
     while (i < strings.len()) {
         let item = strings[i];
-        text = text + ".Ltess_strdata" + i.to_string() + ":\n";
+        parts.push(".Ltess_strdata" + i.to_string() + ":\n");
         let chars = item.chars();
         if (chars.len() == 0) {
-            text = text + "\t.byte 0\n";
+            parts.push("\t.byte 0\n");
         } else {
-            text = text + "\t.byte ";
+            var bytes: [String] = [];
             var c = 0;
             while (c < chars.len()) {
                 let code: Int = ascii_code(chars[c]);
@@ -411,26 +420,27 @@ pub fn emit_strings(out: String, strings: [String]) -> AsmText {
                     return asm_error("E4008: non-ASCII string bytes are not supported by the bootstrap M23B assembly slice");
                 }
                 if (c > 0) {
-                    text = text + ", ";
+                    bytes.push(", " + code.to_string());
+                } else {
+                    bytes.push(code.to_string());
                 }
-                text = text + code.to_string();
                 c = c + 1;
             }
-            text = text + "\n";
+            parts.push("\t.byte " + mir::join_strings(bytes) + "\n");
         }
         i = i + 1;
     }
-    text = text + "\t.data\n";
+    parts.push("\t.data\n");
     i = 0;
     while (i < strings.len()) {
         let item = strings[i];
-        text = text + "\t.p2align 3\n.Ltess_str" + i.to_string() + ":\n";
-        text = text + "\t.quad " + target::immortal_str_rc() + "\n";
-        text = text + "\t.quad " + item.len().to_string() + "\n";
-        text = text + "\t.quad .Ltess_strdata" + i.to_string() + "\n";
+        parts.push("\t.p2align 3\n.Ltess_str" + i.to_string() + ":\n");
+        parts.push("\t.quad " + target::immortal_str_rc() + "\n");
+        parts.push("\t.quad " + item.len().to_string() + "\n");
+        parts.push("\t.quad .Ltess_strdata" + i.to_string() + "\n");
         i = i + 1;
     }
-    return asm_text(text);
+    return asm_text(mir::join_strings(parts));
 }
 
 pub fn sorted_globals(items: [mir::MirGlobal]) -> [mir::MirGlobal] {
@@ -481,19 +491,20 @@ pub fn emit_globals(out: String, globals: [mir::MirGlobal], strings: [String]) -
         return asm_text(out);
     }
     let sorted = sorted_globals(globals);
-    var text = out + "\t.data\n";
+    var parts: [String] = [];
+    parts.push(out + "\t.data\n");
     var i = 0;
     while (i < sorted.len()) {
         match (sanitize_symbol(sorted[i].symbol)) {
             case none => { return asm_error("E4008: empty symbol in MIR"); }
             case some(clean) => {
-                text = text + "\t.p2align 3\n";
+                parts.push("\t.p2align 3\n");
                 if (sorted[i].export) {
-                    text = text + "\t.globl " + clean + "\n";
+                    parts.push("\t.globl " + clean + "\n");
                 }
-                text = text + clean + ":\n";
+                parts.push(clean + ":\n");
                 match (global_quad(sorted[i].init, strings)) {
-                    case some(quad) => { text = text + quad + "\n"; }
+                    case some(quad) => { parts.push(quad + "\n"); }
                     case none => {
                         return asm_error("E4008: unsupported constant in global `" + clean + "`");
                     }
@@ -502,7 +513,7 @@ pub fn emit_globals(out: String, globals: [mir::MirGlobal], strings: [String]) -
         }
         i = i + 1;
     }
-    return asm_text(text);
+    return asm_text(mir::join_strings(parts));
 }
 
 // ---------------------------------------------------------------------------
@@ -973,54 +984,59 @@ pub fn emit(self: &var Self) -> AsmText {
         self.saved_bytes() + 8 * (self.reg_count + self.local_count)
     );
     self.epilogue = ".L" + self.symbol + "_ret";
-    var out = "\t.type " + self.symbol + ", @function\n";
+    // Collect both the fixup entries and the text fragments; join the text
+    // once. Per-instruction appends to a growing string are O(n²) and make
+    // large self-hosted functions exhaust memory (v0.5 M23C twenty-first
+    // slice).
+    var fixups: [String] = [];
+    fixups.push("\t.type " + self.symbol + ", @function\n");
     if (self.function.export) {
-        out = out + "\t.globl " + self.symbol + "\n";
+        fixups.push("\t.globl " + self.symbol + "\n");
     }
-    out = out + self.symbol + ":\n";
-    out = out + "\tpushq %rbp\n\tmovq %rsp, %rbp\n";
+    fixups.push(self.symbol + ":\n");
+    fixups.push("\tpushq %rbp\n\tmovq %rsp, %rbp\n");
     if (frame > 0) {
-        out = out + "\tsubq $" + frame.to_string() + ", %rsp\n";
+        fixups.push("\tsubq $" + frame.to_string() + ", %rsp\n");
     }
     if (target::saves_nonvolatile(self.abi)) {
         // Win64: `rdi`/`rsi` are nonvolatile, but the emitter uses them as
         // scratch registers. Save them into the frame (not via `push`) so the
         // `push rbp; mov rbp, rsp; sub rsp, N` unwind shape stays intact.
-        out = out + "\tmovq %rdi, -8(%rbp)\n\tmovq %rsi, -16(%rbp)\n";
+        fixups.push("\tmovq %rdi, -8(%rbp)\n\tmovq %rsi, -16(%rbp)\n");
     }
     let params = self.emit_param_stores();
     if (params.error != "") {
         return params;
     }
-    out = out + params.text;
+    fixups.push(params.text);
 
     var b = 0;
     while (b < self.function.blocks.len()) {
         let block = self.function.blocks[b];
-        out = out + ".L" + self.symbol + "_bb" + block.label.to_string() + ":\n";
+        fixups.push(".L" + self.symbol + "_bb" + block.label.to_string() + ":\n");
         var i = 0;
         while (i < block.instrs.len()) {
             let emitted = self.emit_instr(block.instrs[i]);
             if (emitted.error != "") {
                 return emitted;
             }
-            out = out + emitted.text;
+            fixups.push(emitted.text);
             i = i + 1;
         }
         let term = self.emit_terminator(block.term);
         if (term.error != "") {
             return term;
         }
-        out = out + term.text;
+        fixups.push(term.text);
         b = b + 1;
     }
 
-    out = out + self.epilogue + ":\n";
+    fixups.push(self.epilogue + ":\n");
     if (target::saves_nonvolatile(self.abi)) {
-        out = out + "\tmovq -8(%rbp), %rdi\n\tmovq -16(%rbp), %rsi\n";
+        fixups.push("\tmovq -8(%rbp), %rdi\n\tmovq -16(%rbp), %rsi\n");
     }
-    out = out + "\tleave\n\tret\n";
-    return asm_text(out);
+    fixups.push("\tleave\n\tret\n");
+    return asm_text(mir::join_strings(fixups));
 }
 
 pub fn emit_param_stores(self: &var Self) -> AsmText {

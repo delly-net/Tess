@@ -1,0 +1,45 @@
+/// M23C twenty-first-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/arg_hints.tess` (the source is
+/// embedded verbatim), runs the bootstrap lowering and assembly emitter for
+/// `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust integration
+/// test compares it with the reference backend's emission for the same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "/// M23C twenty-first slice: call argument type hints. Function parameters,\n/// static methods and enum constructors provide the expected type so `[]`,\n/// `none` and `format(...)` results can be lowered without a checker type\n/// table (mirroring the reference's `expr_ty` table lookups).\n\nenum Wrap {\n    Box([String]),\n    Tagged(String, [Int]),\n    Empty,\n}\n\nfn take(items: [String]) -> Int {\n    return items.len();\n}\n\nfn take_nums(items: [Int]) -> Int {\n    return items.len();\n}\n\nfn maybe(text: String?) -> Int {\n    match (text) {\n        case some(_) => { return 1; }\n        case none => { return 0; }\n    }\n}\n\nfn main() -> Unit {\n    let a = take([]);\n    let b = maybe(none);\n    let w = Wrap::Box([]);\n    let t = Wrap::Tagged(\"x\", []);\n    let n = take_nums([1, 2]);\n    let label = format(\"{} {} {}\\n\", a, b, n);\n    print(label + \"!\");\n    match (w) {\n        case Box(values) => { print(format(\"{}\\n\", values.len())); }\n        case Tagged(text, nums) => { print(text + format(\"{}\\n\", nums.len())); }\n        case Empty => { print(\"empty\\n\"); }\n    }\n    match (t) {\n        case Tagged(text, nums) => { print(format(\"{} {}\\n\", text, nums.len())); }\n        default => { print(\"other\\n\"); }\n    }\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program(lowered.program, false, false);
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

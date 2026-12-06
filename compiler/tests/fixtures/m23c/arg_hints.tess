@@ -1,0 +1,45 @@
+/// M23C twenty-first slice: call argument type hints. Function parameters,
+/// static methods and enum constructors provide the expected type so `[]`,
+/// `none` and `format(...)` results can be lowered without a checker type
+/// table (mirroring the reference's `expr_ty` table lookups).
+
+enum Wrap {
+    Box([String]),
+    Tagged(String, [Int]),
+    Empty,
+}
+
+fn take(items: [String]) -> Int {
+    return items.len();
+}
+
+fn take_nums(items: [Int]) -> Int {
+    return items.len();
+}
+
+fn maybe(text: String?) -> Int {
+    match (text) {
+        case some(_) => { return 1; }
+        case none => { return 0; }
+    }
+}
+
+fn main() -> Unit {
+    let a = take([]);
+    let b = maybe(none);
+    let w = Wrap::Box([]);
+    let t = Wrap::Tagged("x", []);
+    let n = take_nums([1, 2]);
+    let label = format("{} {} {}\n", a, b, n);
+    print(label + "!");
+    match (w) {
+        case Box(values) => { print(format("{}\n", values.len())); }
+        case Tagged(text, nums) => { print(text + format("{}\n", nums.len())); }
+        case Empty => { print("empty\n"); }
+    }
+    match (t) {
+        case Tagged(text, nums) => { print(format("{} {}\n", text, nums.len())); }
+        default => { print("other\n"); }
+    }
+    return;
+}

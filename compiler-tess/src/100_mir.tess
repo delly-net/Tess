@@ -817,8 +817,35 @@ pub fn sorted_functions(items: [MirFunction]) -> [MirFunction] {
     return out;
 }
 
-pub fn render_function(out: String, function: MirFunction, strings: [String]) -> String {
-    var text = out;
+/// Join string fragments with a balanced pairwise reduction.
+///
+/// Tess strings are immutable, so a left fold (`out = out + piece`) copies the
+/// whole accumulated text on every step: O(n²) bytes and, with the arena
+/// allocator, multi-gigabyte RSS when rendering a large MIR program. Folding
+/// pairwise halves the number of copies per level and keeps the working set at
+/// O(total) (v0.5 M23C twenty-first slice; memory fix for self-hosting).
+pub fn join_strings(parts: [String]) -> String {
+    if (parts.len() == 0) {
+        return "";
+    }
+    var current = parts;
+    while (current.len() > 1) {
+        var next: [String] = [];
+        var i = 0;
+        while (i + 1 < current.len()) {
+            next.push(current[i] + current[i + 1]);
+            i = i + 2;
+        }
+        if (i < current.len()) {
+            next.push(current[i]);
+        }
+        current = next;
+    }
+    return current[0];
+}
+
+pub fn render_function(function: MirFunction, strings: [String]) -> String {
+    var parts: [String] = [];
     var params = "";
     var i = 0;
     while (i < function.params.len()) {
@@ -833,30 +860,35 @@ pub fn render_function(out: String, function: MirFunction, strings: [String]) ->
     if (function.export) {
         prefix = "pub ";
     }
-    text = text + ".func " + prefix + function.symbol + " (" + params + ") -> "
-        + mir_ty_text(function.ret) + " {\n";
+    parts.push(".func " + prefix + function.symbol + " (" + params + ") -> "
+        + mir_ty_text(function.ret) + " {\n");
     var l = 0;
     while (l < function.locals.len()) {
-        text = text + "  .local slot" + function.locals[l].slot.to_string() + ": "
-            + mir_ty_text(function.locals[l].ty) + " ; " + function.locals[l].name + "\n";
+        parts.push("  .local slot" + function.locals[l].slot.to_string() + ": "
+            + mir_ty_text(function.locals[l].ty) + " ; " + function.locals[l].name + "\n");
         l = l + 1;
     }
     var b = 0;
     while (b < function.blocks.len()) {
-        text = text + "bb" + function.blocks[b].label.to_string() + ":\n";
+        parts.push("bb" + function.blocks[b].label.to_string() + ":\n");
         var j = 0;
         while (j < function.blocks[b].instrs.len()) {
-            text = text + "  " + mir_instr_text(function.blocks[b].instrs[j], strings) + "\n";
+            parts.push("  " + mir_instr_text(function.blocks[b].instrs[j], strings) + "\n");
             j = j + 1;
         }
-        text = text + "  " + mir_term_text(function.blocks[b].term) + "\n";
+        parts.push("  " + mir_term_text(function.blocks[b].term) + "\n");
         b = b + 1;
     }
-    return text + "}\n";
+    parts.push("}\n");
+    return join_strings(parts);
 }
 
 pub fn mir_render(program: MirProgram) -> String {
-    var out = ".mir mir-v1\n.target " + program.target + "\n\n";
+    // Collect fragments and join once (see `join_strings`): appending to one
+    // growing string is O(n²) and exhausts memory when self-hosting
+    // (v0.5 M23C twenty-first slice).
+    var parts: [String] = [];
+    parts.push(".mir mir-v1\n.target " + program.target + "\n\n");
     let strings = collect_strings(program);
     var sorted_strings: [String] = [];
     var copy_index = 0;
@@ -868,11 +900,11 @@ pub fn mir_render(program: MirProgram) -> String {
     if (sorted_strings.len() > 0) {
         var i = 0;
         while (i < sorted_strings.len()) {
-            out = out + ".string .Lstr" + i.to_string() + " = "
-                + mir_quote_string(sorted_strings[i]) + "\n";
+            parts.push(".string .Lstr" + i.to_string() + " = "
+                + mir_quote_string(sorted_strings[i]) + "\n");
             i = i + 1;
         }
-        out = out + "\n";
+        parts.push("\n");
     }
     if (program.globals.len() > 0) {
         var g = 0;
@@ -881,12 +913,12 @@ pub fn mir_render(program: MirProgram) -> String {
             if (program.globals[g].export) {
                 prefix = "pub ";
             }
-            out = out + ".global " + prefix + program.globals[g].symbol + ": "
+            parts.push(".global " + prefix + program.globals[g].symbol + ": "
                 + mir_ty_text(program.globals[g].ty) + " = "
-                + mir_const_text(program.globals[g].init) + "\n";
+                + mir_const_text(program.globals[g].init) + "\n");
             g = g + 1;
         }
-        out = out + "\n";
+        parts.push("\n");
     }
     if (program.externs.len() > 0) {
         var e = 0;
@@ -900,22 +932,22 @@ pub fn mir_render(program: MirProgram) -> String {
                 params = params + mir_ty_text(program.externs[e].params[p]);
                 p = p + 1;
             }
-            out = out + ".extern " + program.externs[e].symbol + " (" + params + ") -> "
-                + mir_ty_text(program.externs[e].ret) + "\n";
+            parts.push(".extern " + program.externs[e].symbol + " (" + params + ") -> "
+                + mir_ty_text(program.externs[e].ret) + "\n");
             e = e + 1;
         }
-        out = out + "\n";
+        parts.push("\n");
     }
     let functions = sorted_functions(program.functions);
     var f = 0;
     while (f < functions.len()) {
-        out = render_function(out, functions[f], strings);
+        parts.push(render_function(functions[f], strings));
         if (f + 1 < functions.len()) {
-            out = out + "\n";
+            parts.push("\n");
         }
         f = f + 1;
     }
-    return out;
+    return join_strings(parts);
 }
 
 // ---------------------------------------------------------------------------

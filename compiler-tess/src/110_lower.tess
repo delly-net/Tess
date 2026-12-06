@@ -30,6 +30,10 @@ pub struct MirMethodSig {
     pub var type_name: String,
     pub var name: String,
     pub var symbol: String,
+    /// Declared parameter types (receiver excluded), used as argument hints
+    /// when the bootstrap lowers a call without a checker type table
+    /// (v0.5 M23C twenty-first slice).
+    pub var params: [mir::MirTy],
     pub var ret: mir::MirTy,
 }
 
@@ -49,6 +53,24 @@ pub struct MirVar {
 pub struct MirLoop {
     pub var break_block: Int,
     pub var continue_block: Int,
+}
+
+/// Resolved receiver of a method call (v0.5 M23C twenty-first slice).
+///
+/// The reference [`Lowerer::lower_method_call`] loads `&String` / `&[T]` /
+/// `&Option`/`&Result` receivers once before built-in dispatch. The bootstrap
+/// has no checker type table, so this records the raw expression type, the
+/// slot type and the post-load dispatch type together with whether the load is
+/// needed.
+pub struct MethodReceiver {
+    /// Raw expression type (`expr_ty`), used for user `impl` method lookup.
+    pub var expr_ty: mir::MirTy,
+    /// Slot type produced by `lower_expr` (declaration type for parameters).
+    pub var actual_ty: mir::MirTy,
+    /// Type used for built-in method dispatch after one optional load.
+    pub var dispatch_ty: mir::MirTy,
+    /// Whether the lowered receiver register must be loaded once.
+    pub var deref: Bool,
 }
 
 /// One declared field of a struct, kept as the AST type/default until the
@@ -478,11 +500,41 @@ pub fn collect_methods(
                         match (lower_type_expr_ex(method.ret, structs, enums,
                             some(type_name))) {
                             case some(ret) => {
+                                // Declared parameter types become argument
+                                // hints; a bare `self` (no annotation) and
+                                // any unrepresentable type map to `unit`,
+                                // which `lower_expr` treats as "no hint"
+                                // (v0.5 M23C twenty-first slice).
+                                var param_tys: [mir::MirTy] = [];
+                                var p = 0;
+                                while (p < method.params.len()) {
+                                    let param = method.params[p];
+                                    // The receiver is passed separately; keep
+                                    // the hint list aligned with call
+                                    // arguments (v0.5 M23C twenty-first
+                                    // slice).
+                                    if (param.name.name != "self") {
+                                        var param_ty = mir::MirTy::MUnit;
+                                        match (param.ty) {
+                                            case some(ty) => {
+                                                match (lower_type_expr_ex(ty, structs,
+                                                    enums, some(type_name))) {
+                                                    case some(value) => { param_ty = value; }
+                                                    case none => {}
+                                                }
+                                            }
+                                            case none => {}
+                                        }
+                                        param_tys.push(param_ty);
+                                    }
+                                    p = p + 1;
+                                }
                                 methods.push(MirMethodSig {
                                     type_name: type_name,
                                     name: method.name.name,
                                     symbol: "tess_m_" + sanitize_name(type_name)
                                         + "_" + method.name.name,
+                                    params: param_tys,
                                     ret: ret,
                                 });
                             }
@@ -1231,7 +1283,8 @@ pub fn array_repeat_count(len: ast::Expr) -> Int? {
 /// Return type of the runtime builtins this M23A cut understands. Calls are
 /// emitted by name; the backend/linker resolves them later.
 pub fn builtin_ret(name: String) -> mir::MirTy? {
-    if (name == "print" || name == "eprint" || name == "eprintln" || name == "panic") {
+    if (name == "print" || name == "eprint" || name == "eprintln" || name == "panic"
+        || name == "assert") {
         return some(mir::MirTy::MUnit);
     }
     if (name == "format") {
@@ -1239,6 +1292,17 @@ pub fn builtin_ret(name: String) -> mir::MirTy? {
     }
     if (name == "tess_str_len" || name == "tess_str_cmp") {
         return some(mir::MirTy::MI64);
+    }
+    return none;
+}
+
+/// Declared parameter type for argument `index`, used as a lowering hint for
+/// `[]`/`none`/literal arguments. `unit` also marks a parameter whose type was
+/// not representable, so it is treated as "no hint" (v0.5 M23C twenty-first
+/// slice).
+pub fn param_hint(params: [mir::MirTy], index: Int) -> mir::MirTy? {
+    if (index >= 0 && index < params.len() && !mir::mir_ty_is_unit(params[index])) {
+        return some(params[index]);
     }
     return none;
 }
@@ -1513,6 +1577,15 @@ pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig],
                             case some(sig) => { return some(sig.ret); }
                             case none => {}
                         }
+                        // Built-in calls (`format`, `print`, `panic`, ...)
+                        // have no source signature; mirror the reference type
+                        // table's result types (v0.5 M23C twenty-first slice).
+                        if (path.segments.len() == 1) {
+                            match (builtin_ret(name)) {
+                                case some(value) => { return some(value); }
+                                case none => {}
+                            }
+                        }
                     }
                 }
                 default => {}
@@ -1626,6 +1699,15 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
                             case none => {}
                         }
                     }
+                    // Built-in calls (`format`, `print`, `panic`, ...) have
+                    // no source signature; mirror `builtin_ret` so unannotated
+                    // `let` bindings infer (v0.5 M23C twenty-first slice).
+                    if (path.segments.len() == 1) {
+                        match (builtin_ret(path.segments[0].name)) {
+                            case some(ty) => { return some(ty); }
+                            case none => {}
+                        }
+                    }
                 }
                 default => {}
             }
@@ -1693,8 +1775,33 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
             }
         }
         case EIndex(target, _) => {
-            match (self.expr_ty(target, none)) {
-                case some(target_ty) => { return array_element_ty(target_ty); }
+            // Mirror the reference table type: `&[T]` indexes as `[T]`.
+            match (self.actual_ty(target)) {
+                case some(target_ty) => {
+                    match (array_element_ty(target_ty)) {
+                        case some(elem) => { return some(elem); }
+                        case none => {}
+                    }
+                    match (target_ty) {
+                        case MPtr(inner) => {
+                            match (inner) {
+                                case MPtr(boxed) => {
+                                    match (boxed) {
+                                        case MArray(_) => {
+                                            return array_element_ty(inner);
+                                        }
+                                        case MArrayN(_, _) => {
+                                            return array_element_ty(inner);
+                                        }
+                                        default => {}
+                                    }
+                                }
+                                default => {}
+                            }
+                        }
+                        default => {}
+                    }
+                }
                 case none => {}
             }
         }
@@ -1702,22 +1809,34 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
             // Built-in `Option`/`Result` methods (v0.5 M23C twelfth slice):
             // mirror the reference checker's result types so unannotated `let`
             // bindings and `format` arguments infer correctly.
-            var enum_canonical = "";
-            var enum_receiver = mir::MirTy::MUnit;
-            match (self.expr_ty(receiver, none)) {
-                case some(receiver_ty) => {
-                    enum_receiver = receiver_ty;
-                    match (enum_type_name(receiver_ty)) {
-                        case some(name) => {
-                            let base = enum_base_name(name);
-                            if (base == "Option" || base == "Result") {
-                                enum_canonical = name;
-                            }
-                        }
-                        case none => {}
-                    }
+            var info = MethodReceiver {
+                expr_ty: mir::MirTy::MUnit,
+                actual_ty: mir::MirTy::MUnit,
+                dispatch_ty: mir::MirTy::MUnit,
+                deref: false,
+            };
+            var known_receiver = false;
+            match (self.method_receiver(receiver)) {
+                case some(value) => {
+                    info = value;
+                    known_receiver = true;
                 }
                 case none => {}
+            }
+            let receiver_ty = info.dispatch_ty;
+            var enum_canonical = "";
+            var enum_receiver = mir::MirTy::MUnit;
+            if (known_receiver) {
+                enum_receiver = receiver_ty;
+                match (enum_type_name(receiver_ty)) {
+                    case some(name) => {
+                        let base = enum_base_name(name);
+                        if (base == "Option" || base == "Result") {
+                            enum_canonical = name;
+                        }
+                    }
+                    case none => {}
+                }
             }
             if (enum_canonical != "" && args.len() == 0) {
                 if (method.name == "is_some" || method.name == "is_none"
@@ -1749,14 +1868,11 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
             // reference checker's `string_method` result types.
             var receiver_is_string = false;
             var receiver_scalar = mir::MirTy::MUnit;
-            match (self.expr_ty(receiver, none)) {
-                case some(receiver_ty) => {
-                    receiver_scalar = receiver_ty;
-                    if (mir::mir_ty_text(receiver_ty) == "string") {
-                        receiver_is_string = true;
-                    }
+            if (known_receiver) {
+                receiver_scalar = receiver_ty;
+                if (mir::mir_ty_text(receiver_ty) == "string") {
+                    receiver_is_string = true;
                 }
-                case none => {}
             }
             if (receiver_is_string) {
                 if (args.len() == 0 && (method.name == "trim" || method.name == "to_upper"
@@ -1789,9 +1905,8 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
             // checker's `array_method` result types so unannotated `let`
             // bindings infer `pop`'s `Option<T>` and `slice`'s `[T]`.
             var elem_opt: mir::MirTy? = none;
-            match (self.expr_ty(receiver, none)) {
-                case some(receiver_ty) => { elem_opt = array_element_ty(receiver_ty); }
-                case none => {}
+            if (known_receiver) {
+                elem_opt = array_element_ty(receiver_ty);
             }
             match (elem_opt) {
                 case some(elem) => {
@@ -1818,17 +1933,16 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
                 case none => {}
             }
             // User `impl` methods (v0.5 M23C twentieth slice): resolve the
-            // result type from the collected method table, using the same
-            // rendered receiver name as the method symbol.
-            match (self.expr_ty(receiver, none)) {
-                case some(receiver_ty) => {
-                    match (find_method_sig(self.methods,
-                        render_mir_ty_name(receiver_ty), method.name)) {
-                        case some(sig) => { return some(sig.ret); }
-                        case none => {}
-                    }
+            // result type from the collected method table, using the raw
+            // expression type and the same rendered receiver name as the
+            // method symbol (reference receivers keep the twentieth-slice
+            // behavior; v0.5 M23C twenty-first slice).
+            if (known_receiver) {
+                match (find_method_sig(self.methods,
+                    render_mir_ty_name(info.expr_ty), method.name)) {
+                    case some(sig) => { return some(sig.ret); }
+                    case none => {}
                 }
-                case none => {}
             }
             match (self.expr_ty(receiver, hint)) {
                 case some(value) => { return some(value); }
@@ -1908,6 +2022,93 @@ pub fn actual_ty(self: &Self, expr: ast::Expr) -> mir::MirTy? {
         default => {}
     }
     return self.expr_ty(expr, none);
+}
+
+/// Whether a type can be dispatched by a built-in method body: `String`,
+/// `[T]`/`[T; N]` arrays and the built-in `Option`/`Result` enums
+/// (v0.5 M23C twenty-first slice).
+pub fn is_builtin_receiver_ty(self: &Self, ty: mir::MirTy) -> Bool {
+    if (mir::mir_ty_text(ty) == "string") {
+        return true;
+    }
+    match (array_element_ty(ty)) {
+        case some(_) => { return true; }
+        case none => {}
+    }
+    match (enum_type_name(ty)) {
+        case some(name) => {
+            let base = enum_base_name(name);
+            return base == "Option" || base == "Result";
+        }
+        case none => {}
+    }
+    return false;
+}
+
+/// Resolve a method receiver the way `lower.rs::lower_method_call` does: the
+/// slot type (`actual_ty`) is tried first; a `&String`/`&[T]`/`&Option`/
+/// `&Result` receiver is loaded once and the pointee is used for built-in
+/// dispatch (v0.5 M23C twenty-first slice).
+pub fn method_receiver(self: &Self, receiver: ast::Expr) -> MethodReceiver? {
+    var expression = mir::MirTy::MUnit;
+    match (self.expr_ty(receiver, none)) {
+        case some(value) => { expression = value; }
+        case none => { return none; }
+    }
+    var actual = expression;
+    match (self.actual_ty(receiver)) {
+        case some(value) => { actual = value; }
+        case none => {}
+    }
+    if (self.is_builtin_receiver_ty(actual)) {
+        return some(MethodReceiver {
+            expr_ty: expression,
+            actual_ty: actual,
+            dispatch_ty: actual,
+            deref: false,
+        });
+    }
+    match (actual) {
+        case MPtr(inner) => {
+            if (self.is_builtin_receiver_ty(inner)) {
+                return some(MethodReceiver {
+                    expr_ty: expression,
+                    actual_ty: actual,
+                    dispatch_ty: inner,
+                    deref: true,
+                });
+            }
+        }
+        default => {}
+    }
+    return some(MethodReceiver {
+        expr_ty: expression,
+        actual_ty: actual,
+        dispatch_ty: actual,
+        deref: false,
+    });
+}
+
+/// Lower a method receiver and, when `info.deref` is set, load the slot
+/// payload once so built-in method bodies see the dispatch type. Mirrors the
+/// reference load placement (after the receiver expression, before the method
+/// body) so MIR stays byte-identical (v0.5 M23C twenty-first slice).
+pub fn lower_dispatch_receiver(
+    self: &var Self,
+    receiver: ast::Expr,
+    info: MethodReceiver,
+) -> Int? {
+    var value = 0;
+    match (self.lower_expr(receiver, none)) {
+        case some(reg) => { value = reg; }
+        case none => { return none; }
+    }
+    if (info.deref) {
+        let loaded = self.temp();
+        self.emit(mir::MirInstr::ILoad(loaded, info.dispatch_ty, value));
+        return some(loaded);
+    }
+    return some(value);
 }
 
 /// Element type carried by an array hint (`ptr<[T]>` / `ptr<[T; N]>`).
@@ -2564,19 +2765,58 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                 case some(value) => { index_reg = value; }
                 case none => { return none; }
             }
-            var elem_ty = mir::MirTy::MI64;
-            match (self.expr_ty(target, none)) {
-                case some(target_ty) => {
-                    match (array_element_ty(target_ty)) {
-                        case some(value) => { elem_ty = value; }
-                        case none => {
-                            self.fail("indexing requires an array", expr.span);
-                            return none;
-                        }
-                    }
-                }
+            var array_ty = mir::MirTy::MUnit;
+            match (self.actual_ty(target)) {
+                case some(value) => { array_ty = value; }
                 case none => {
                     self.fail("unknown indexed value type", expr.span);
+                    return none;
+                }
+            }
+            // `&[T]` / `&var [T]` are pointers to an array pointer; load once
+            // after the index expression so indexing reaches the `{len, data}`
+            // shell (mirrors `lower.rs` index lowering, v0.5 M23C
+            // twenty-first slice).
+            var elem_hint: mir::MirTy? = array_element_ty(array_ty);
+            match (elem_hint) {
+                case none => {
+                    match (array_ty) {
+                        case MPtr(inner) => {
+                            match (inner) {
+                                case MPtr(boxed) => {
+                                    match (boxed) {
+                                        case MArray(_) => {
+                                            let loaded = self.temp();
+                                            self.emit(mir::MirInstr::ILoad(loaded,
+                                                inner, array));
+                                            array = loaded;
+                                            array_ty = inner;
+                                            elem_hint = array_element_ty(array_ty);
+                                        }
+                                        case MArrayN(_, _) => {
+                                            let loaded = self.temp();
+                                            self.emit(mir::MirInstr::ILoad(loaded,
+                                                inner, array));
+                                            array = loaded;
+                                            array_ty = inner;
+                                            elem_hint = array_element_ty(array_ty);
+                                        }
+                                        default => {}
+                                    }
+                                }
+                                default => {}
+                            }
+                        }
+                        default => {}
+                    }
+                }
+                case some(_) => {}
+            }
+            var elem_ty = mir::MirTy::MI64;
+            match (elem_hint) {
+                case some(value) => { elem_ty = value; }
+                case none => {
+                    self.fail("indexing requires an array", expr.span);
                     return none;
                 }
             }
@@ -2591,15 +2831,21 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
             // path (v0.5 M23C twelfth slice); everything else keeps the array
             // method dispatch. This mirrors `lower_builtin_method` ordering in
             // the reference backend.
-            var receiver_ty = mir::MirTy::MUnit;
+            var info = MethodReceiver {
+                expr_ty: mir::MirTy::MUnit,
+                actual_ty: mir::MirTy::MUnit,
+                dispatch_ty: mir::MirTy::MUnit,
+                deref: false,
+            };
             var known_receiver = false;
-            match (self.expr_ty(receiver, none)) {
+            match (self.method_receiver(receiver)) {
                 case some(value) => {
-                    receiver_ty = value;
+                    info = value;
                     known_receiver = true;
                 }
                 case none => {}
             }
+            let receiver_ty = info.dispatch_ty;
             if (known_receiver && mir::mir_ty_text(receiver_ty) == "string") {
                 return self.lower_string_method(expr, receiver, method, args);
             }
@@ -2624,9 +2870,12 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
             }
             // User `impl` methods (v0.5 M23C twentieth slice): dispatch after
             // the built-in receivers, mirroring `lower_builtin_method` order.
+            // User methods keep the raw expression type (not the dispatch
+            // type) because `&Struct` receivers follow the twentieth-slice
+            // reference path unchanged.
             if (known_receiver) {
                 match (find_method_sig(self.methods,
-                    render_mir_ty_name(receiver_ty), method.name)) {
+                    render_mir_ty_name(info.expr_ty), method.name)) {
                     case some(_) => {
                         return self.lower_user_method(expr, receiver, method, args);
                     }
@@ -2753,8 +3002,20 @@ pub fn lower_string_method(
     method: ast::Ident,
     args: [ast::Expr],
 ) -> Int? {
+    // `&String` receivers are loaded once before dispatch (v0.5 M23C
+    // twenty-first slice), mirroring `lower_method_call`'s auto-dereference.
+    var info = MethodReceiver {
+        expr_ty: mir::MirTy::MUnit,
+        actual_ty: mir::MirTy::MUnit,
+        dispatch_ty: mir::MirTy::MString,
+        deref: false,
+    };
+    match (self.method_receiver(receiver)) {
+        case some(value) => { info = value; }
+        case none => {}
+    }
     var value = 0;
-    match (self.lower_expr(receiver, none)) {
+    match (self.lower_dispatch_receiver(receiver, info)) {
         case some(reg) => { value = reg; }
         case none => { return none; }
     }
@@ -2896,16 +3157,21 @@ pub fn lower_array_method(
     method: ast::Ident,
     args: [ast::Expr],
 ) -> Int? {
-    var receiver_ty = mir::MirTy::MUnit;
-    match (self.expr_ty(receiver, none)) {
-        case some(value) => { receiver_ty = value; }
+    var info = MethodReceiver {
+        expr_ty: mir::MirTy::MUnit,
+        actual_ty: mir::MirTy::MUnit,
+        dispatch_ty: mir::MirTy::MUnit,
+        deref: false,
+    };
+    match (self.method_receiver(receiver)) {
+        case some(value) => { info = value; }
         case none => {
             self.fail("unknown receiver type for array method `" + method.name + "`", expr.span);
             return none;
         }
     }
     var elem = mir::MirTy::MI64;
-    match (array_element_ty(receiver_ty)) {
+    match (array_element_ty(info.dispatch_ty)) {
         case some(value) => { elem = value; }
         case none => {
             self.fail("invalid array receiver for `" + method.name + "`", expr.span);
@@ -2913,7 +3179,7 @@ pub fn lower_array_method(
         }
     }
     var value = 0;
-    match (self.lower_expr(receiver, none)) {
+    match (self.lower_dispatch_receiver(receiver, info)) {
         case some(reg) => { value = reg; }
         case none => { return none; }
     }
@@ -3139,15 +3405,21 @@ pub fn lower_option_method(
     args: [ast::Expr],
     base: String,
 ) -> Int? {
-    var receiver_ty = mir::MirTy::MUnit;
-    match (self.expr_ty(receiver, none)) {
-        case some(value) => { receiver_ty = value; }
+    var info = MethodReceiver {
+        expr_ty: mir::MirTy::MUnit,
+        actual_ty: mir::MirTy::MUnit,
+        dispatch_ty: mir::MirTy::MUnit,
+        deref: false,
+    };
+    match (self.method_receiver(receiver)) {
+        case some(value) => { info = value; }
         case none => {
             self.fail("unknown receiver type for `" + base + "` method `"
                 + method.name + "`", expr.span);
             return none;
         }
     }
+    let receiver_ty = info.dispatch_ty;
     var canonical = "";
     match (enum_type_name(receiver_ty)) {
         case some(name) => { canonical = name; }
@@ -3158,9 +3430,10 @@ pub fn lower_option_method(
         }
     }
     // Lower the receiver before emitting the method body (the reference
-    // `lower_method_call` lowers it before dispatching to the builtin path).
+    // `lower_method_call` lowers it before dispatching to the builtin path,
+    // loading `&Option`/`&Result` slots once).
     var value = 0;
-    match (self.lower_expr(receiver, none)) {
+    match (self.lower_dispatch_receiver(receiver, info)) {
         case some(reg) => { value = reg; }
         case none => { return none; }
     }
@@ -3289,6 +3562,7 @@ pub fn lower_user_method(
         type_name: "",
         name: "",
         symbol: "",
+        params: [],
         ret: mir::MirTy::MUnit,
     };
     var found = false;
@@ -3349,7 +3623,7 @@ pub fn lower_user_method(
     lowered.push(self_arg);
     var i = 0;
     while (i < args.len()) {
-        match (self.lower_expr(args[i], none)) {
+        match (self.lower_expr(args[i], param_hint(sig.params, i))) {
             case some(value) => { lowered.push(value); }
             case none => { return none; }
         }
@@ -3476,10 +3750,29 @@ pub fn lower_call(
                                     return none;
                                 }
                                 case some(ty) => {
+                                    // Variant payload types serve as argument
+                                    // hints so `Wrap::Box([])` / `none`
+                                    // payloads infer without a type table
+                                    // (v0.5 M23C twenty-first slice).
+                                    var payload_hints: [mir::MirTy] = [];
+                                    match (enum_type_name(ty)) {
+                                        case some(canonical) => {
+                                            match (substituted_payload_types(info,
+                                                name, canonical, self.structs,
+                                                self.enums)) {
+                                                case some(types) => {
+                                                    payload_hints = types;
+                                                }
+                                                case none => {}
+                                            }
+                                        }
+                                        case none => {}
+                                    }
                                     var payload: [Int] = [];
                                     a = 0;
                                     while (a < args.len()) {
-                                        match (self.lower_expr(args[a], none)) {
+                                        match (self.lower_expr(args[a],
+                                            param_hint(payload_hints, a))) {
                                             case some(value) => { payload.push(value); }
                                             case none => { return none; }
                                         }
@@ -3596,6 +3889,9 @@ pub fn lower_call(
             var ret = hint;
             var symbol = name;
             var method_found = false;
+            // Declared parameter types hint literal/array/`none` arguments
+            // (v0.5 M23C twenty-first slice).
+            var param_tys: [mir::MirTy] = [];
             // Static methods (`Type::new`) map to the
             // `tess_m_<Type>_<method>` symbol from the impl method table
             // (v0.5 M23C twentieth slice), mirroring the reference
@@ -3612,6 +3908,7 @@ pub fn lower_call(
                     case some(sig) => {
                         ret = some(sig.ret);
                         symbol = sig.symbol;
+                        param_tys = sig.params;
                         method_found = true;
                     }
                     case none => {}
@@ -3622,6 +3919,7 @@ pub fn lower_call(
                     case some(sig) => {
                         ret = some(sig.ret);
                         symbol = "tess_fn_" + sig.name;
+                        param_tys = sig.params;
                     }
                     case none => {
                         let builtin = builtin_ret(name);
@@ -3642,7 +3940,7 @@ pub fn lower_call(
             var lowered_args: [Int] = [];
             var i = 0;
             while (i < args.len()) {
-                match (self.lower_expr(args[i], none)) {
+                match (self.lower_expr(args[i], param_hint(param_tys, i))) {
                     case some(value) => { lowered_args.push(value); }
                     case none => { return none; }
                 }

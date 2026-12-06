@@ -1,0 +1,34 @@
+/// M23C twenty-first slice: built-in method dispatch on reference receivers
+/// (`&var [T]`, `&String`, `&Option<T>`). The lowering must load the slot
+/// payload once before dispatching, mirroring `lower.rs::lower_method_call`.
+
+fn add(out: &var [String], text: String) -> Unit {
+    out.push(text);
+    return;
+}
+
+fn count(items: &var [Int]) -> Int {
+    return items.len();
+}
+
+fn shout(text: &String) -> Int {
+    return text.trim().len();
+}
+
+fn unwrap_it(value: &Option<Int>) -> Int {
+    return value.unwrap();
+}
+
+fn main() -> Unit {
+    var items: [String] = [];
+    add(&var items, "a");
+    add(&var items, "b");
+    print(format("{}\n", items.len()));
+    var nums: [Int] = [7];
+    print(format("{}\n", count(&var nums)));
+    let name = "  hi  ";
+    print(format("{}\n", shout(&name)));
+    let opt = some(3);
+    print(format("{}\n", unwrap_it(&opt)));
+    return;
+}
