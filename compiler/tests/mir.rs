@@ -96,11 +96,23 @@ fn cli_emits_mir_without_linking() {
 }
 
 #[test]
-fn generic_function_is_rejected_with_e4008() {
-    let (outcome, table) =
-        tessc::check_source_typed("fn id<T>(value: T) -> T {\n    return value;\n}\n");
+fn generic_function_is_monomorphised_on_call() {
+    let (outcome, table) = tessc::check_source_typed(
+        "fn id<T>(value: T) -> T {\n    return value;\n}\n\nfn main() -> Unit {\n    let value: Int = id(7);\n    return;\n}\n",
+    );
     assert!(outcome.diagnostics.is_empty());
-    let errors = lower_program(&outcome.program, &table, "x86_64-unknown-linux-gnu")
-        .expect_err("generic functions are not lowered yet");
-    assert!(errors.iter().any(|diagnostic| diagnostic.code == "E4008"));
+    let program = lower_program(&outcome.program, &table, "x86_64-unknown-linux-gnu")
+        .expect("generic free functions are monomorphised on call");
+    assert!(
+        program
+            .functions
+            .iter()
+            .any(|function| function.symbol == "tess_fn_id__i64"),
+        "expected the i64 specialization, got {:?}",
+        program
+            .functions
+            .iter()
+            .map(|function| function.symbol.as_str())
+            .collect::<Vec<_>>()
+    );
 }

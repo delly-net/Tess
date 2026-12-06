@@ -3776,6 +3776,133 @@ fn bootstrap_lambda_emit_is_deterministic() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// M23C twenty-seventh slice: generic function monomorphisation and static
+// trait dispatch
+// ---------------------------------------------------------------------------
+
+fn generic_mono_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("generic_mono.tess")
+}
+
+fn generic_trait_corpus_fixture(module: &str) -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("run")
+        .join(module)
+        .join("generic_trait.tess")
+}
+
+#[test]
+fn bootstrap_generic_mono_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-mono-mir");
+    let source = generic_mono_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for generic monomorphisation fixture"
+    );
+}
+
+#[test]
+fn bootstrap_generic_mono_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-mono-asm");
+    let source = generic_mono_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for generic monomorphisation fixture"
+    );
+}
+
+#[test]
+fn bootstrap_generic_mono_win64_asm_matches_reference() {
+    let dir = temp_dir("generic-mono-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_generic_mono_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&generic_mono_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for generic monomorphisation fixture"
+    );
+}
+
+#[test]
+fn bootstrap_generic_mono_obj_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-mono-obj");
+    let source = generic_mono_fixture();
+    let actual = emit_obj_with(compiler, &source, &dir, "boot");
+    let expected = emit_obj_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap object differs for generic monomorphisation fixture"
+    );
+}
+
+#[test]
+fn bootstrap_generic_trait_corpus_runs() {
+    let compiler = bootstrap_compiler();
+    for module in ["m3", "m7"] {
+        let dir = temp_dir(&format!("generic-trait-run-{module}"));
+        let source = generic_trait_corpus_fixture(module);
+        let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+        assert_eq!(output, "daily: 12 lines\n", "{module}/generic_trait output");
+
+        let reference_app = dir.join("reference-app");
+        let build = tessc()
+            .arg("build")
+            .arg("-o")
+            .arg(&reference_app)
+            .arg(&source)
+            .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+            .output()
+            .expect("reference build");
+        assert!(
+            build.status.success(),
+            "reference build failed:\n{}{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&reference_app)
+            .output()
+            .expect("run reference app");
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8_lossy(&run.stdout), output);
+    }
+}
+
+#[test]
+fn bootstrap_generic_mono_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-mono-det");
+    let source = generic_mono_fixture();
+    let first = emit_mir_with(compiler, &source, &dir, "a");
+    let second = emit_mir_with(compiler, &source, &dir, "b");
+    assert_eq!(
+        first, second,
+        "bootstrap generic monomorphisation MIR is not deterministic"
+    );
+    let first_asm = emit_asm_with(compiler, &source, &dir, "c");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "d");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap generic monomorphisation assembly is not deterministic"
+    );
+}
+
 #[test]
 fn capturing_lambda_fails_closed() {
     let dir = temp_dir("lambda-capture");

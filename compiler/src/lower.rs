@@ -24,7 +24,7 @@
 //! to the MIR optimisation/runtime stages (M19–M21): this pass keeps ownership
 //! information implicit, exactly like the current LLVM lowering does.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ast::*;
@@ -142,11 +142,19 @@ fn lower_program_impl(
     // Program-wide ordinal for raised lambdas (`tess_lambda_<n>`), matching
     // the legacy self-hosted codegen's naming and the Tess mirror.
     let lambda_seq = Cell::new(0usize);
+    // Shared specialisation registry for generic free functions (M23C 27th
+    // slice).
+    let mono = MonoState::default();
 
     for decl in &program.decls {
         match decl {
             Decl::Fn(function) => {
                 if extern_names.contains(&function.name.name) {
+                    continue;
+                }
+                // Generic free functions are lowered on demand at their call
+                // sites (M23C 27th slice); an unused generic emits nothing.
+                if function.generics.is_some() {
                     continue;
                 }
                 lower_function(
@@ -160,11 +168,25 @@ fn lower_program_impl(
                     &mut diagnostics,
                     debug_locs,
                     &lambda_seq,
+                    &mono,
+                    HashMap::new(),
+                    None,
                 );
             }
             Decl::Impl(implementation) => {
                 let self_name = type_expr_name(&implementation.self_ty);
                 for method in &implementation.methods {
+                    if method.generics.is_some() {
+                        diagnostics.push(Diagnostic::error(
+                            "E4008",
+                            format!(
+                                "MIR lowering does not support generic impl method `{}`",
+                                method.name.name
+                            ),
+                            method.span,
+                        ));
+                        continue;
+                    }
                     lower_function(
                         program,
                         table,
@@ -176,6 +198,9 @@ fn lower_program_impl(
                         &mut diagnostics,
                         debug_locs,
                         &lambda_seq,
+                        &mono,
+                        HashMap::new(),
+                        None,
                     );
                 }
             }
@@ -191,6 +216,7 @@ fn lower_program_impl(
                     &mut diagnostics,
                     debug_locs,
                     &lambda_seq,
+                    &mono,
                 );
                 test_index += 1;
             }
@@ -260,6 +286,9 @@ struct DeclInfo {
     structs: BTreeMap<String, StructDef>,
     enums: BTreeMap<String, EnumDef>,
     functions: BTreeMap<String, bool>,
+    /// Generic free functions, kept as declarations so call sites can
+    /// instantiate them on demand (M23C 27th slice).
+    generic_functions: BTreeMap<String, FnDecl>,
     /// Rewritten `Type::method` call path -> lowered function symbol (M23A
     /// bootstrap static methods such as `Lexer::new`).
     methods: BTreeMap<String, String>,
@@ -303,6 +332,10 @@ impl DeclInfo {
                 Decl::Fn(item) => {
                     info.functions
                         .insert(item.name.name.clone(), item.generics.is_some());
+                    if item.generics.is_some() {
+                        info.generic_functions
+                            .insert(item.name.name.clone(), item.clone());
+                    }
                 }
                 Decl::Impl(implementation) => {
                     if let Some(self_name) = type_expr_name(&implementation.self_ty) {
@@ -428,6 +461,16 @@ struct ScopeFrame {
     locals: Vec<usize>,
 }
 
+/// Program-wide monomorphisation state (M23C 27th slice). The symbol set is
+/// shared by every nested lowerer so a specialization is emitted at most once,
+/// and the first call site (in source order) decides where it is appended.
+#[derive(Default)]
+struct MonoState {
+    /// Specialisation key (function name plus concrete type arguments) and its
+    /// MIR symbol.
+    symbols: RefCell<HashMap<String, String>>,
+}
+
 struct Lowerer<'a> {
     table: &'a TypeTable,
     decls: &'a DeclInfo,
@@ -447,8 +490,14 @@ struct Lowerer<'a> {
     debug_locs: bool,
     /// Program-wide ordinal for non-capturing lambdas (M23C 26th slice).
     lambda_seq: &'a Cell<usize>,
-    /// Raised lambda functions, appended after the enclosing function.
+    /// Raised lambda and monomorphised functions, appended after the enclosing
+    /// function in depth-first order.
     pending: Vec<MirFunction>,
+    /// Rigid generic parameter -> concrete MIR type substitution for the
+    /// function being lowered (M23C 27th slice).
+    generic_subst: HashMap<String, MirTy>,
+    /// Shared specialisation registry (M23C 27th slice).
+    mono: &'a MonoState,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -463,24 +512,16 @@ fn lower_function(
     diagnostics: &mut Vec<Diagnostic>,
     debug_locs: bool,
     lambda_seq: &Cell<usize>,
+    mono: &MonoState,
+    generic_subst: HashMap<String, MirTy>,
+    symbol_override: Option<String>,
 ) {
     let _ = program;
-    if function.generics.is_some() {
-        diagnostics.push(Diagnostic::error(
-            "E4008",
-            format!(
-                "MIR lowering does not yet support generic function `{}` (M18 initial cut)",
-                function.name.name
-            ),
-            function.span,
-        ));
-        return;
-    }
 
-    let symbol = match self_type {
+    let symbol = symbol_override.unwrap_or_else(|| match self_type {
         Some(type_name) => format!("tess_m_{}_{}", sanitize(type_name), function.name.name),
         None => format!("tess_fn_{}", function.name.name),
-    };
+    });
 
     let mut lowerer = Lowerer {
         table,
@@ -510,6 +551,8 @@ fn lower_function(
         debug_locs,
         lambda_seq,
         pending: Vec::new(),
+        generic_subst: generic_subst.clone(),
+        mono,
     };
 
     // Resolve the return type first.
@@ -570,6 +613,7 @@ fn lower_test(
     diagnostics: &mut Vec<Diagnostic>,
     debug_locs: bool,
     lambda_seq: &Cell<usize>,
+    mono: &MonoState,
 ) {
     let _ = program;
     let mut lowerer = Lowerer {
@@ -600,6 +644,8 @@ fn lower_test(
         debug_locs,
         lambda_seq,
         pending: Vec::new(),
+        generic_subst: HashMap::new(),
+        mono,
     };
     if debug_locs {
         lowerer.emit(MirInstr::SourceLoc { span: test.span });
@@ -617,7 +663,372 @@ fn lower_test(
     module.functions.extend(pending);
 }
 
+// ---------------------------------------------------------------------------
+// Generic-function monomorphisation helpers (M23C 27th slice)
+// ---------------------------------------------------------------------------
+
+/// Split a canonical MIR type argument list (`Option<a,b>`) at top-level
+/// commas.
+fn split_mir_args(text: &str) -> Option<Vec<&str>> {
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '<' | '[' | '(' => depth += 1,
+            '>' | ']' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(text[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    parts.push(text[start..].trim());
+    Some(parts)
+}
+
+/// Parse the canonical instantiated arguments of a struct/enum name such as
+/// `Option<ptr<struct<Report>>>`.
+fn canonical_type_args(name: &str) -> Option<Vec<MirTy>> {
+    let open = name.find('<')?;
+    let rest = name.get(open + 1..)?;
+    let inner = rest.strip_suffix('>')?;
+    split_mir_args(inner)?
+        .iter()
+        .map(|part| parse_mir_ty_text(part))
+        .collect()
+}
+
+/// Parse a MIR type printed by [`MirTy`]'s `Display` implementation.
+fn parse_mir_ty_text(text: &str) -> Option<MirTy> {
+    let text = text.trim();
+    match text {
+        "unit" => return Some(MirTy::Unit),
+        "bool" => return Some(MirTy::Bool),
+        "char" => return Some(MirTy::Char),
+        "i8" => return Some(MirTy::I8),
+        "i16" => return Some(MirTy::I16),
+        "i32" => return Some(MirTy::I32),
+        "i64" => return Some(MirTy::I64),
+        "u8" => return Some(MirTy::U8),
+        "u16" => return Some(MirTy::U16),
+        "u32" => return Some(MirTy::U32),
+        "u64" => return Some(MirTy::U64),
+        "f32" => return Some(MirTy::F32),
+        "f64" => return Some(MirTy::F64),
+        "string" => return Some(MirTy::String),
+        _ => {}
+    }
+    if let Some(inner) = text.strip_prefix("ptr<").and_then(|t| t.strip_suffix('>')) {
+        return Some(MirTy::ptr(parse_mir_ty_text(inner)?));
+    }
+    if let Some(inner) = text.strip_prefix("struct<").and_then(|t| t.strip_suffix('>')) {
+        return Some(MirTy::Struct(inner.to_string()));
+    }
+    if let Some(inner) = text.strip_prefix("enum<").and_then(|t| t.strip_suffix('>')) {
+        return Some(MirTy::Enum(inner.to_string()));
+    }
+    if let Some(inner) = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+        let parts = split_mir_args(inner)?;
+        match parts.as_slice() {
+            [elem] => return Some(MirTy::Array(Box::new(parse_mir_ty_text(elem)?))),
+            [elem, len] => {
+                return Some(MirTy::ArrayN(
+                    Box::new(parse_mir_ty_text(elem)?),
+                    len.parse().ok()?,
+                ))
+            }
+            _ => return None,
+        }
+    }
+    if let Some(inner) = text.strip_prefix("fnptr(") {
+        let (params, ret) = inner.split_once(") -> ")?;
+        let params = split_mir_args(params)?
+            .iter()
+            .map(|part| parse_mir_ty_text(part))
+            .collect::<Option<Vec<_>>>()?;
+        return Some(MirTy::FnPtr(params, Box::new(parse_mir_ty_text(ret)?)));
+    }
+    None
+}
+
+/// `true` when the declared type mentions one of `generics`.
+fn type_expr_uses_generic(ty: &TypeExpr, generics: &HashSet<String>) -> bool {
+    match &ty.kind {
+        TypeExprKind::Path { path, args } => {
+            (path.segments.len() == 1
+                && args.is_empty()
+                && generics.contains(&path.segments[0].name))
+                || args.iter().any(|arg| type_expr_uses_generic(arg, generics))
+        }
+        TypeExprKind::Array { elem, .. } => type_expr_uses_generic(elem, generics),
+        TypeExprKind::Ref { ty, .. } => type_expr_uses_generic(ty, generics),
+        TypeExprKind::Fn { params, ret } => {
+            params.iter().any(|param| type_expr_uses_generic(param, generics))
+                || type_expr_uses_generic(ret, generics)
+        }
+        TypeExprKind::Option(inner) => type_expr_uses_generic(inner, generics),
+        TypeExprKind::Unit | TypeExprKind::Error => false,
+    }
+}
+
+/// Structurally unify a declared parameter type with the concrete argument
+/// type, extending `subst` with rigid generic parameters (M23C 27th slice).
+fn unify_type_expr(
+    ty: &TypeExpr,
+    actual: &MirTy,
+    generics: &HashSet<String>,
+    subst: &mut HashMap<String, MirTy>,
+) -> bool {
+    match &ty.kind {
+        TypeExprKind::Path {
+            path,
+            args: decl_args,
+        } => {
+            if path.segments.len() == 1 && decl_args.is_empty() {
+                let name = &path.segments[0].name;
+                if generics.contains(name) {
+                    return match subst.get(name) {
+                        Some(bound) => bound == actual,
+                        None => {
+                            subst.insert(name.clone(), actual.clone());
+                            true
+                        }
+                    };
+                }
+            }
+            let Some(actual_name) = (match actual {
+                MirTy::Ptr(inner) => match inner.as_ref() {
+                    MirTy::Struct(name) | MirTy::Enum(name) => Some(name.clone()),
+                    _ => None,
+                },
+                _ => None,
+            }) else {
+                // A non-generic leaf declaration type only needs to be a
+                // plausible match; the checker already validated the call.
+                return !decl_args
+                    .iter()
+                    .any(|arg| type_expr_uses_generic(arg, generics));
+            };
+            let Some(actual_args) = canonical_type_args(&actual_name) else {
+                return !decl_args
+                    .iter()
+                    .any(|arg| type_expr_uses_generic(arg, generics));
+            };
+            for (index, arg) in decl_args.iter().enumerate() {
+                if !type_expr_uses_generic(arg, generics) {
+                    continue;
+                }
+                let Some(actual_arg) = actual_args.get(index) else {
+                    return false;
+                };
+                if !unify_type_expr(arg, actual_arg, generics, subst) {
+                    return false;
+                }
+            }
+            true
+        }
+        TypeExprKind::Array { elem, len } => match actual {
+            MirTy::Ptr(inner) => match inner.as_ref() {
+                MirTy::Array(actual_elem) if len.is_none() => {
+                    unify_type_expr(elem, actual_elem, generics, subst)
+                }
+                MirTy::ArrayN(actual_elem, _) if len.is_some() => {
+                    unify_type_expr(elem, actual_elem, generics, subst)
+                }
+                _ => false,
+            },
+            _ => false,
+        },
+        TypeExprKind::Ref { ty, .. } => match actual {
+            MirTy::Ptr(inner) => unify_type_expr(ty, inner, generics, subst),
+            _ => false,
+        },
+        TypeExprKind::Fn { params, ret } => match actual {
+            MirTy::FnPtr(actual_params, actual_ret) => {
+                params.len() == actual_params.len()
+                    && params
+                        .iter()
+                        .zip(actual_params.iter())
+                        .all(|(param, actual)| {
+                            unify_type_expr(param, actual, generics, subst)
+                        })
+                    && unify_type_expr(ret, actual_ret, generics, subst)
+            }
+            _ => false,
+        },
+        TypeExprKind::Option(inner) => match actual {
+            MirTy::Ptr(boxed) => match boxed.as_ref() {
+                MirTy::Enum(name) if name.starts_with("Option<") => {
+                    match canonical_type_args(name).and_then(|args| args.first().cloned()) {
+                        Some(actual_inner) => {
+                            unify_type_expr(inner, &actual_inner, generics, subst)
+                        }
+                        None => false,
+                    }
+                }
+                _ => false,
+            },
+            _ => false,
+        },
+        TypeExprKind::Unit => matches!(actual, MirTy::Unit),
+        TypeExprKind::Error => false,
+    }
+}
+
+/// Infer a generic function's type arguments from its arguments' concrete
+/// types. Returns `None` when a parameter remains unresolved.
+fn infer_generic_subst(
+    function: &FnDecl,
+    arg_tys: &[MirTy],
+) -> Option<HashMap<String, MirTy>> {
+    let generics = function.generics.as_ref()?;
+    let names: HashSet<String> = generics
+        .params
+        .iter()
+        .map(|param| param.name.name.clone())
+        .collect();
+    if function.params.len() != arg_tys.len() {
+        return None;
+    }
+    let mut subst = HashMap::new();
+    for (param, actual) in function.params.iter().zip(arg_tys.iter()) {
+        let Some(declared) = &param.ty else {
+            continue;
+        };
+        if !unify_type_expr(declared, actual, &names, &mut subst) {
+            return None;
+        }
+    }
+    if names.iter().any(|name| !subst.contains_key(name)) {
+        return None;
+    }
+    Some(subst)
+}
+
 impl<'a> Lowerer<'a> {
+    /// Create a nested lowerer that shares this function's declaration and
+    /// monomorphisation state (M23C 27th slice).
+    fn child_lowerer(
+        &self,
+        symbol: String,
+        span: Span,
+        subst: HashMap<String, MirTy>,
+    ) -> Lowerer<'a> {
+        Lowerer {
+            table: self.table,
+            decls: self.decls,
+            self_type: None,
+            current: 0,
+            next_reg: 0,
+            next_slot: 0,
+            scopes: vec![HashMap::new()],
+            scope_frames: Vec::new(),
+            loops: Vec::new(),
+            function: MirFunction {
+                symbol,
+                params: Vec::new(),
+                ret: MirTy::Unit,
+                blocks: vec![MirBlock {
+                    label: 0,
+                    instrs: Vec::new(),
+                    terminator: Terminator::Unreachable,
+                }],
+                locals: Vec::new(),
+                span,
+                export: false,
+            },
+            unsafe_depth: 0,
+            extern_symbols: self.extern_symbols,
+            debug_locs: self.debug_locs,
+            lambda_seq: self.lambda_seq,
+            pending: Vec::new(),
+            generic_subst: subst,
+            mono: self.mono,
+        }
+    }
+
+    /// Lower one specialization of `function` and queue it after the caller in
+    /// depth-first order (M23C 27th slice). Repeated specializations reuse the
+    /// symbol registered by the first call site.
+    fn instantiate_generic(
+        &mut self,
+        function: &FnDecl,
+        subst: HashMap<String, MirTy>,
+        span: Span,
+    ) -> Result<String, Diagnostic> {
+        let generics = function
+            .generics
+            .as_ref()
+            .map(|generics| {
+                generics
+                    .params
+                    .iter()
+                    .map(|param| param.name.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut parts = Vec::with_capacity(generics.len());
+        for name in &generics {
+            let Some(concrete) = subst.get(name) else {
+                return Err(Diagnostic::error(
+                    "E4008",
+                    format!(
+                        "cannot infer type argument `{name}` for generic function `{}`",
+                        function.name.name
+                    ),
+                    span,
+                ));
+            };
+            parts.push(sanitize(&concrete.to_string()));
+        }
+        let symbol = if parts.is_empty() {
+            format!("tess_fn_{}", function.name.name)
+        } else {
+            format!(
+                "tess_fn_{}__{}",
+                function.name.name,
+                parts.join("_")
+            )
+        };
+        {
+            let mut registry = self.mono.symbols.borrow_mut();
+            if registry.contains_key(&symbol) {
+                return Ok(symbol);
+            }
+            // Register before lowering the body so recursive specializations
+            // terminate.
+            registry.insert(symbol.clone(), symbol.clone());
+        }
+
+        let mut child = self.child_lowerer(symbol.clone(), function.span, subst);
+        let ret = child
+            .resolve_type_expr(&function.ret)
+            .map_err(|message| Diagnostic::error("E4008", message, function.ret.span))?;
+        child.function.ret = ret;
+        child.install_params(&function.params, None)?;
+        if self.debug_locs {
+            child.emit(MirInstr::SourceLoc {
+                span: function.span,
+            });
+        }
+        child.lower_block(&function.body, true)?;
+        if !child.is_terminated() && child.function.ret == MirTy::Unit {
+            child.terminate(Terminator::Return(None));
+        }
+        let nested = std::mem::take(&mut child.pending);
+        self.pending.push(child.function);
+        self.pending.extend(nested);
+        Ok(symbol)
+    }
+
     // -- blocks ------------------------------------------------------------
 
     fn new_block(&mut self) -> BlockId {
@@ -860,6 +1271,8 @@ impl<'a> Lowerer<'a> {
             debug_locs: self.debug_locs,
             lambda_seq: self.lambda_seq,
             pending: Vec::new(),
+            generic_subst: self.generic_subst.clone(),
+            mono: self.mono,
         };
         let param_types = child.install_params(params, self.self_type.as_deref())?;
         if self.debug_locs {
@@ -907,6 +1320,13 @@ impl<'a> Lowerer<'a> {
                     return Err("empty type path".to_string());
                 };
                 let name = last.name.as_str();
+                // A rigid generic parameter is replaced by its monomorphised
+                // concrete type (M23C 27th slice).
+                if path.segments.len() == 1 && args.is_empty() {
+                    if let Some(concrete) = self.generic_subst.get(name) {
+                        return Ok(concrete.clone());
+                    }
+                }
                 let arg_tys = args
                     .iter()
                     .map(|arg| self.resolve_type_expr(arg))
@@ -995,17 +1415,21 @@ impl<'a> Lowerer<'a> {
                 base_type_name(name),
                 &args
                     .iter()
-                    .filter_map(|arg| self.mir_ty_from_ty(arg))
-                    .collect::<Vec<_>>(),
+                    .map(|arg| self.mir_ty_from_ty(arg))
+                    .collect::<Option<Vec<_>>>()?,
             ))),
             Ty::Enum(name, args) => MirTy::ptr(MirTy::Enum(canonical_type_name(
                 base_type_name(name),
                 &args
                     .iter()
-                    .filter_map(|arg| self.mir_ty_from_ty(arg))
-                    .collect::<Vec<_>>(),
+                    .map(|arg| self.mir_ty_from_ty(arg))
+                    .collect::<Option<Vec<_>>>()?,
             ))),
-            Ty::Generic(_) | Ty::Var(_) | Ty::Error => return None,
+            // Inside a monomorphised function the checker still reports the
+            // rigid parameter; substitute the inferred concrete type
+            // (M23C 27th slice).
+            Ty::Generic(name) => self.generic_subst.get(name)?.clone(),
+            Ty::Var(_) | Ty::Error => return None,
         })
     }
 
@@ -2591,6 +3015,81 @@ impl<'a> Lowerer<'a> {
         let ret = self
             .expr_ty(expr, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
+        // Generic free-function call: infer type arguments from the concrete
+        // argument types, lower one specialization and emit a direct call
+        // (M23C 27th slice). All other generic shapes stay closed.
+        if let ExprKind::Path(path) = &callee.kind {
+            if path.segments.len() == 1 {
+                let name = path.segments[0].name.as_str();
+                if let Some(function) = self.decls.generic_functions.get(name).cloned() {
+                    let mut arg_tys = Vec::with_capacity(args.len());
+                    for arg in args {
+                        let Some(actual) = self.expr_ty(arg, None) else {
+                            return Err(Diagnostic::error(
+                                "E4008",
+                                format!(
+                                    "cannot infer type arguments for generic function `{name}`"
+                                ),
+                                expr.span,
+                            ));
+                        };
+                        arg_tys.push(actual);
+                    }
+                    let Some(subst) = infer_generic_subst(&function, &arg_tys) else {
+                        return Err(Diagnostic::error(
+                            "E4008",
+                            format!(
+                                "cannot infer type arguments for generic function `{name}`"
+                            ),
+                            expr.span,
+                        ));
+                    };
+                    let hints = {
+                        let saved = std::mem::replace(&mut self.generic_subst, subst.clone());
+                        let hints = function
+                            .params
+                            .iter()
+                            .map(|param| {
+                                param
+                                    .ty
+                                    .as_ref()
+                                    .and_then(|ty| self.resolve_type_expr(ty).ok())
+                            })
+                            .collect::<Vec<_>>();
+                        self.generic_subst = saved;
+                        hints
+                    };
+                    let symbol = self.instantiate_generic(&function, subst, expr.span)?;
+                    let mut lowered_args = Vec::with_capacity(args.len());
+                    for (arg, hint) in args.iter().zip(hints.iter()) {
+                        lowered_args.push(self.lower_expr(arg, hint.as_ref())?);
+                    }
+                    let dst = if matches!(ret, MirTy::Unit) {
+                        None
+                    } else {
+                        Some(self.temp())
+                    };
+                    self.emit(MirInstr::Call {
+                        dst,
+                        symbol,
+                        args: lowered_args,
+                        ret: ret.clone(),
+                    });
+                    return Ok(match dst {
+                        Some(dst) => dst,
+                        None => {
+                            let dst = self.temp();
+                            self.emit(MirInstr::Const {
+                                dst,
+                                ty: MirTy::Unit,
+                                value: Const::Unit,
+                            });
+                            dst
+                        }
+                    });
+                }
+            }
+        }
         let mut lowered_args = Vec::with_capacity(args.len());
         for arg in args {
             lowered_args.push(self.lower_expr(arg, None)?);

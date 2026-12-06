@@ -21,6 +21,14 @@ pub struct MirFnSig {
     pub var ret: mir::MirTy,
 }
 
+/// One rigid generic parameter substitution (`T` -> concrete MIR type),
+/// mirroring the reference `Lowerer::generic_subst` map (v0.5 M23C
+/// twenty-seventh slice).
+pub struct MirTypeSubst {
+    pub var name: String,
+    pub var ty: mir::MirTy,
+}
+
 /// One `impl` method signature (v0.5 M23C twentieth slice). The bootstrap
 /// lowerer has no type table, so method calls and static `Type::method`
 /// calls resolve their result type and symbol from this table, mirroring the
@@ -163,6 +171,16 @@ pub struct MirLower {
     /// Lambda functions raised while lowering the current function; appended
     /// to the program after the enclosing function in depth-first order.
     pub var lambdas: [mir::MirFunction],
+    /// Generic free functions visible to lowering, kept as declarations so
+    /// call sites can instantiate them on demand (v0.5 M23C twenty-seventh
+    /// slice).
+    pub var generic_fns: [ast::FnDecl],
+    /// Rigid generic parameter substitutions for the function being lowered
+    /// (v0.5 M23C twenty-seventh slice).
+    pub var generic_subst: [MirTypeSubst],
+    /// Program-wide specialisation symbols already emitted, threaded through
+    /// nested lowerers like `lambda_seq` (v0.5 M23C twenty-seventh slice).
+    pub var mono_symbols: [String],
 }
 
 pub struct MirLowerOutput {
@@ -190,17 +208,45 @@ pub fn lower_type_expr(
 /// Struct/enum/`Self`-aware type resolution (v0.5 M23C twentieth slice).
 /// `self_type` is the enclosing `impl` receiver name; `Self` lowers to
 /// `ptr<struct<name>>` exactly like the reference `resolve_type_expr` branch.
+/// Struct/enum/`Self`-aware type resolution (v0.5 M23C twentieth slice).
+/// `self_type` is the enclosing `impl` receiver name; `Self` lowers to
+/// `ptr<struct<name>>` exactly like the reference `resolve_type_expr` branch.
 pub fn lower_type_expr_ex(
     ty: ast::TypeExpr,
     structs: [MirStructInfo],
     enums: [MirEnumInfo],
     self_type: String?,
 ) -> mir::MirTy? {
+    var subst: [MirTypeSubst] = [];
+    return lower_type_expr_subst(ty, structs, enums, self_type, subst);
+}
+
+/// Look up a rigid generic parameter in a substitution list.
+pub fn subst_lookup(subst: [MirTypeSubst], name: String) -> mir::MirTy? {
+    var i = 0;
+    while (i < subst.len()) {
+        if (subst[i].name == name) {
+            return some(subst[i].ty);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+/// Substitution-aware type resolution for monomorphised function bodies
+/// (v0.5 M23C twenty-seventh slice).
+pub fn lower_type_expr_subst(
+    ty: ast::TypeExpr,
+    structs: [MirStructInfo],
+    enums: [MirEnumInfo],
+    self_type: String?,
+    subst: [MirTypeSubst],
+) -> mir::MirTy? {
     match (ty.kind) {
         case TUnit => { return some(mir::MirTy::MUnit); }
         case TError => { return none; }
         case TArray(elem) => {
-            match (lower_type_expr_ex(elem, structs, enums, self_type)) {
+            match (lower_type_expr_subst(elem, structs, enums, self_type, subst)) {
                 case some(inner) => { return some(mir::MirTy::MPtr(mir::MirTy::MArray(inner))); }
                 case none => { return none; }
             }
@@ -213,7 +259,7 @@ pub fn lower_type_expr_ex(
             return none;
         }
         case TRef(_, inner) => {
-            match (lower_type_expr_ex(inner, structs, enums, self_type)) {
+            match (lower_type_expr_subst(inner, structs, enums, self_type, subst)) {
                 case some(value) => { return some(mir::MirTy::MPtr(value)); }
                 case none => { return none; }
             }
@@ -222,19 +268,19 @@ pub fn lower_type_expr_ex(
             var lowered: [mir::MirTy] = [];
             var i = 0;
             while (i < params.len()) {
-                match (lower_type_expr_ex(params[i], structs, enums, self_type)) {
+                match (lower_type_expr_subst(params[i], structs, enums, self_type, subst)) {
                     case some(value) => { lowered.push(value); }
                     case none => { return none; }
                 }
                 i = i + 1;
             }
-            match (lower_type_expr_ex(ret, structs, enums, self_type)) {
+            match (lower_type_expr_subst(ret, structs, enums, self_type, subst)) {
                 case some(value) => { return some(mir::MirTy::MFnPtr(lowered, value)); }
                 case none => { return none; }
             }
         }
         case TOption(inner) => {
-            match (lower_type_expr_ex(inner, structs, enums, self_type)) {
+            match (lower_type_expr_subst(inner, structs, enums, self_type, subst)) {
                 case some(value) => {
                     return some(mir::MirTy::MPtr(mir::MirTy::MEnum("Option<" + mir::mir_ty_text(value) + ">")));
                 }
@@ -246,6 +292,14 @@ pub fn lower_type_expr_ex(
                 return none;
             }
             let name = path.segments[path.segments.len() - 1].name;
+            // A rigid generic parameter is replaced by its monomorphised
+            // concrete type (v0.5 M23C twenty-seventh slice).
+            if (path.segments.len() == 1 && args.len() == 0) {
+                match (subst_lookup(subst, name)) {
+                    case some(value) => { return some(value); }
+                    case none => {}
+                }
+            }
             // `Self` inside an `impl` block: the reference resolves it to
             // `ptr<struct<Type>>`; outside an impl block it fails closed
             // (v0.5 M23C twentieth slice).
@@ -282,7 +336,7 @@ pub fn lower_type_expr_ex(
                 if (args.len() == 0) {
                     return none;
                 }
-                match (lower_type_expr_ex(args[0], structs, enums, self_type)) {
+                match (lower_type_expr_subst(args[0], structs, enums, self_type, subst)) {
                     case some(value) => {
                         return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
                             "Option<" + mir::mir_ty_text(value) + ">")));
@@ -294,9 +348,9 @@ pub fn lower_type_expr_ex(
                 if (args.len() != 2) {
                     return none;
                 }
-                match (lower_type_expr_ex(args[0], structs, enums, self_type)) {
+                match (lower_type_expr_subst(args[0], structs, enums, self_type, subst)) {
                     case some(ok_ty) => {
-                        match (lower_type_expr_ex(args[1], structs, enums, self_type)) {
+                        match (lower_type_expr_subst(args[1], structs, enums, self_type, subst)) {
                             case some(err_ty) => {
                                 return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
                                     "Result<" + mir::mir_ty_text(ok_ty) + ","
@@ -328,7 +382,7 @@ pub fn lower_type_expr_ex(
                     var lowered: [mir::MirTy] = [];
                     var a = 0;
                     while (a < args.len()) {
-                        match (lower_type_expr_ex(args[a], structs, enums, self_type)) {
+                        match (lower_type_expr_subst(args[a], structs, enums, self_type, subst)) {
                             case some(ty) => { lowered.push(ty); }
                             case none => { return none; }
                         }
@@ -583,6 +637,304 @@ pub fn generic_param_names(params: [ast::GenericParam]) -> [String] {
         i = i + 1;
     }
     return names;
+}
+
+// ---------------------------------------------------------------------------
+// Generic-function monomorphisation (v0.5 M23C twenty-seventh slice)
+// ---------------------------------------------------------------------------
+
+/// Collect generic free functions from the merged module graph.
+pub fn collect_generic_fns(program: ast::Program) -> [ast::FnDecl] {
+    var fns: [ast::FnDecl] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DFn(function) => {
+                if (function.generics.len() > 0) {
+                    fns.push(function);
+                }
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return fns;
+}
+
+pub fn find_generic_fn(fns: [ast::FnDecl], name: String) -> ast::FnDecl? {
+    var i = 0;
+    while (i < fns.len()) {
+        if (fns[i].name.name == name) {
+            return some(fns[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+/// `true` when a declared type mentions one of `generics`.
+pub fn type_expr_uses_generic(ty: ast::TypeExpr, generics: [String]) -> Bool {
+    match (ty.kind) {
+        case TPath(path, args) => {
+            if (path.segments.len() == 1 && args.len() == 0) {
+                if (find_symbol_index(generics, path.segments[0].name) >= 0) {
+                    return true;
+                }
+            }
+            var i = 0;
+            while (i < args.len()) {
+                if (type_expr_uses_generic(args[i], generics)) {
+                    return true;
+                }
+                i = i + 1;
+            }
+            return false;
+        }
+        case TArray(elem) => { return type_expr_uses_generic(elem, generics); }
+        case TArrayN(elem, _) => { return type_expr_uses_generic(elem, generics); }
+        case TRef(_, inner) => { return type_expr_uses_generic(inner, generics); }
+        case TFn(params, ret) => {
+            var i = 0;
+            while (i < params.len()) {
+                if (type_expr_uses_generic(params[i], generics)) {
+                    return true;
+                }
+                i = i + 1;
+            }
+            return type_expr_uses_generic(ret, generics);
+        }
+        case TOption(inner) => { return type_expr_uses_generic(inner, generics); }
+        default => { return false; }
+    }
+}
+
+/// Parse the canonical instantiated arguments of a struct/enum name such as
+/// `Option<ptr<struct<Report>>>`. Mirrors the reference `canonical_type_args`.
+pub fn canonical_type_args(name: String) -> [mir::MirTy]? {
+    let inner = generic_body(name);
+    if (inner == "") {
+        return none;
+    }
+    let texts = split_top_level(inner, ",");
+    var types: [mir::MirTy] = [];
+    var i = 0;
+    while (i < texts.len()) {
+        match (parse_mir_ty_text(texts[i])) {
+            case some(ty) => { types.push(ty); }
+            case none => { return none; }
+        }
+        i = i + 1;
+    }
+    return some(types);
+}
+
+/// Structurally unify a declared parameter type with a concrete argument
+/// type, extending `subst`. Returns `none` on a mismatch (v0.5 M23C
+/// twenty-seventh slice).
+pub fn unify_type_expr(
+    ty: ast::TypeExpr,
+    actual: mir::MirTy,
+    generics: [String],
+    subst: [MirTypeSubst],
+) -> [MirTypeSubst]? {
+    var state = subst;
+    match (ty.kind) {
+        case TPath(path, args) => {
+            if (path.segments.len() == 1 && args.len() == 0) {
+                let name = path.segments[0].name;
+                if (find_symbol_index(generics, name) >= 0) {
+                    var i = 0;
+                    while (i < state.len()) {
+                        if (state[i].name == name) {
+                            if (mir::mir_ty_text(state[i].ty)
+                                == mir::mir_ty_text(actual)) {
+                                return some(state);
+                            }
+                            return none;
+                        }
+                        i = i + 1;
+                    }
+                    state.push(MirTypeSubst { name: name, ty: actual });
+                    return some(state);
+                }
+            }
+            var uses = false;
+            var a = 0;
+            while (a < args.len()) {
+                if (type_expr_uses_generic(args[a], generics)) {
+                    uses = true;
+                }
+                a = a + 1;
+            }
+            if (!uses) {
+                return some(state);
+            }
+            var actual_name = "";
+            match (actual) {
+                case MPtr(inner) => {
+                    match (inner) {
+                        case MStruct(name) => { actual_name = name; }
+                        case MEnum(name) => { actual_name = name; }
+                        default => {}
+                    }
+                }
+                default => {}
+            }
+            if (actual_name == "") {
+                return none;
+            }
+            match (canonical_type_args(actual_name)) {
+                case some(actual_args) => {
+                    var index = 0;
+                    while (index < args.len()) {
+                        if (type_expr_uses_generic(args[index], generics)) {
+                            if (index >= actual_args.len()) {
+                                return none;
+                            }
+                            match (unify_type_expr(args[index], actual_args[index],
+                                generics, state)) {
+                                case some(next) => { state = next; }
+                                case none => { return none; }
+                            }
+                        }
+                        index = index + 1;
+                    }
+                    return some(state);
+                }
+                case none => { return none; }
+            }
+        }
+        case TArray(elem) => {
+            match (actual) {
+                case MPtr(inner) => {
+                    match (inner) {
+                        case MArray(actual_elem) => {
+                            return unify_type_expr(elem, actual_elem, generics, state);
+                        }
+                        case MArrayN(actual_elem, _) => {
+                            return unify_type_expr(elem, actual_elem, generics, state);
+                        }
+                        default => { return none; }
+                    }
+                }
+                default => { return none; }
+            }
+        }
+        case TArrayN(elem, _) => {
+            match (actual) {
+                case MPtr(inner) => {
+                    match (inner) {
+                        case MArrayN(actual_elem, _) => {
+                            return unify_type_expr(elem, actual_elem, generics, state);
+                        }
+                        case MArray(actual_elem) => {
+                            return unify_type_expr(elem, actual_elem, generics, state);
+                        }
+                        default => { return none; }
+                    }
+                }
+                default => { return none; }
+            }
+        }
+        case TRef(_, inner_ty) => {
+            match (actual) {
+                case MPtr(inner) => {
+                    return unify_type_expr(inner_ty, inner, generics, state);
+                }
+                default => { return none; }
+            }
+        }
+        case TFn(params, ret) => {
+            match (actual) {
+                case MFnPtr(actual_params, actual_ret) => {
+                    if (params.len() != actual_params.len()) {
+                        return none;
+                    }
+                    var i = 0;
+                    while (i < params.len()) {
+                        match (unify_type_expr(params[i], actual_params[i],
+                            generics, state)) {
+                            case some(next) => { state = next; }
+                            case none => { return none; }
+                        }
+                        i = i + 1;
+                    }
+                    return unify_type_expr(ret, actual_ret, generics, state);
+                }
+                default => { return none; }
+            }
+        }
+        case TOption(inner_ty) => {
+            match (actual) {
+                case MPtr(boxed) => {
+                    match (boxed) {
+                        case MEnum(name) => {
+                            if (!name.starts_with("Option<")) {
+                                return none;
+                            }
+                            match (canonical_type_args(name)) {
+                                case some(actual_args) => {
+                                    if (actual_args.len() == 0) {
+                                        return none;
+                                    }
+                                    return unify_type_expr(inner_ty, actual_args[0],
+                                        generics, state);
+                                }
+                                case none => { return none; }
+                            }
+                        }
+                        default => { return none; }
+                    }
+                }
+                default => { return none; }
+            }
+        }
+        case TUnit => {
+            if (mir::mir_ty_is_unit(actual)) {
+                return some(state);
+            }
+            return none;
+        }
+        default => { return none; }
+    }
+}
+
+/// Deterministic specialisation symbol shared with the reference lowering:
+/// `tess_fn_<name>__<sanitized type args>` (v0.5 M23C twenty-seventh slice).
+pub fn mono_symbol(function: ast::FnDecl, subst: [MirTypeSubst]) -> String? {
+    var parts: [String] = [];
+    var g = 0;
+    while (g < function.generics.len()) {
+        let name = function.generics[g].name.name;
+        var found = false;
+        var ty = mir::MirTy::MUnit;
+        var k = 0;
+        while (k < subst.len()) {
+            if (subst[k].name == name) {
+                ty = subst[k].ty;
+                found = true;
+            }
+            k = k + 1;
+        }
+        if (!found) {
+            return none;
+        }
+        parts.push(sanitize_name(mir::mir_ty_text(ty)));
+        g = g + 1;
+    }
+    if (parts.len() == 0) {
+        return some("tess_fn_" + function.name.name);
+    }
+    var symbol = "tess_fn_" + function.name.name + "__";
+    var i = 0;
+    while (i < parts.len()) {
+        if (i > 0) {
+            symbol = symbol + "_";
+        }
+        symbol = symbol + parts[i];
+        i = i + 1;
+    }
+    return some(symbol);
 }
 
 /// Collect enum declarations from the merged module graph (v0.5 M23C seventh
@@ -1383,6 +1735,9 @@ pub fn lower_new(
         methods: methods,
         lambda_seq: 0,
         lambdas: [],
+        generic_fns: [],
+        generic_subst: [],
+        mono_symbols: [],
     };
 }
 
@@ -1392,6 +1747,62 @@ pub struct MirPlace {
 }
 
 impl MirLower {
+
+/// Infer a generic function's type arguments from its concrete argument
+/// types; `none` when a parameter remains unresolved.
+pub fn infer_generic_subst(
+    self: &Self,
+    function: ast::FnDecl,
+    args: [ast::Expr],
+) -> [MirTypeSubst]? {
+    let generics = generic_param_names(function.generics);
+    if (function.params.len() != args.len()) {
+        return none;
+    }
+    var subst: [MirTypeSubst] = [];
+    var i = 0;
+    while (i < args.len()) {
+        match (function.params[i].ty) {
+            case some(declared) => {
+                var actual = mir::MirTy::MUnit;
+                var has = false;
+                match (self.expr_ty(args[i], none)) {
+                    case some(ty) => {
+                        actual = ty;
+                        has = true;
+                    }
+                    case none => {}
+                }
+                if (!has) {
+                    return none;
+                }
+                match (unify_type_expr(declared, actual, generics, subst)) {
+                    case some(next) => { subst = next; }
+                    case none => { return none; }
+                }
+            }
+            case none => {}
+        }
+        i = i + 1;
+    }
+    var g = 0;
+    while (g < generics.len()) {
+        var found = false;
+        var k = 0;
+        while (k < subst.len()) {
+            if (subst[k].name == generics[g]) {
+                found = true;
+            }
+            k = k + 1;
+        }
+        if (!found) {
+            return none;
+        }
+        g = g + 1;
+    }
+    return some(subst);
+}
+
 
 pub fn new_block(self: &var Self) -> Int {
     let id = self.blocks.len();
@@ -1692,6 +2103,36 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
             }
         }
         case ECall(callee, args) => {
+            // Generic free-function calls resolve their result type through
+            // the inferred substitution (v0.5 M23C twenty-seventh slice).
+            match (callee.kind) {
+                case EPath(path) => {
+                    if (path.segments.len() == 1) {
+                        match (find_generic_fn(self.generic_fns,
+                            path.segments[0].name)) {
+                            case some(function) => {
+                                match (self.infer_generic_subst(function, args)) {
+                                    case some(subst) => {
+                                        var gen_self_hint: String? = none;
+                                        if (self.self_type != "") {
+                                            gen_self_hint = some(self.self_type);
+                                        }
+                                        match (lower_type_expr_subst(function.ret,
+                                            self.structs, self.enums,
+                                            gen_self_hint, subst)) {
+                                            case some(ty) => { return some(ty); }
+                                            case none => {}
+                                        }
+                                    }
+                                    case none => {}
+                                }
+                            }
+                            case none => {}
+                        }
+                    }
+                }
+                default => {}
+            }
             let called = self.call_ty(callee);
             match (called) {
                 case some(value) => { return some(value); }
@@ -2076,7 +2517,8 @@ pub fn lower_type(self: &Self, ty: ast::TypeExpr) -> mir::MirTy? {
     if (self.self_type != "") {
         self_type = some(self.self_type);
     }
-    return lower_type_expr_ex(ty, self.structs, self.enums, self_type);
+    return lower_type_expr_subst(ty, self.structs, self.enums, self_type,
+        self.generic_subst);
 }
 
 /// Type of the value actually produced by `lower_expr` for a place, mirroring
@@ -4100,6 +4542,91 @@ pub fn lower_call(
                 self.emit(mir::MirInstr::ICallIndirect(some(dst), callee_reg,
                     lowered_args, lowered_arg_tys, call_ret));
                 return some(dst);
+            }
+            // Generic free-function call: infer type arguments from the
+            // concrete argument types, lower one specialisation and emit a
+            // direct call (v0.5 M23C twenty-seventh slice).
+            if (path.segments.len() == 1) {
+                match (find_generic_fn(self.generic_fns, name)) {
+                    case some(function) => {
+                        match (self.infer_generic_subst(function, args)) {
+                            case some(subst) => {
+                                var gen_self_hint: String? = none;
+                                if (self.self_type != "") {
+                                    gen_self_hint = some(self.self_type);
+                                }
+                                var gen_ret = mir::MirTy::MUnit;
+                                var gen_has_ret = false;
+                                match (lower_type_expr_subst(function.ret,
+                                    self.structs, self.enums, gen_self_hint,
+                                    subst)) {
+                                    case some(ty) => {
+                                        gen_ret = ty;
+                                        gen_has_ret = true;
+                                    }
+                                    case none => {}
+                                }
+                                if (!gen_has_ret) {
+                                    self.fail("unsupported generic return type in `"
+                                        + name + "`", expr.span);
+                                    return none;
+                                }
+                                var gen_symbol = "";
+                                match (self.instantiate_generic(function, subst)) {
+                                    case some(value) => { gen_symbol = value; }
+                                    case none => {
+                                        self.fail("cannot infer type arguments for generic function `"
+                                            + name + "`", expr.span);
+                                        return none;
+                                    }
+                                }
+                                var gen_args: [Int] = [];
+                                var ga = 0;
+                                while (ga < args.len()) {
+                                    var gen_hint: mir::MirTy? = none;
+                                    if (ga < function.params.len()) {
+                                        match (function.params[ga].ty) {
+                                            case some(declared) => {
+                                                match (lower_type_expr_subst(declared,
+                                                    self.structs, self.enums,
+                                                    gen_self_hint, subst)) {
+                                                    case some(ty) => {
+                                                        gen_hint = some(ty);
+                                                    }
+                                                    case none => {}
+                                                }
+                                            }
+                                            case none => {}
+                                        }
+                                    }
+                                    match (self.lower_expr(args[ga], gen_hint)) {
+                                        case some(value) => { gen_args.push(value); }
+                                        case none => { return none; }
+                                    }
+                                    ga = ga + 1;
+                                }
+                                if (mir::mir_ty_is_unit(gen_ret)) {
+                                    self.emit(mir::MirInstr::ICall(none,
+                                        gen_symbol, gen_args, gen_ret));
+                                    let unit = self.temp();
+                                    self.emit(mir::MirInstr::IConst(unit,
+                                        mir::MirTy::MUnit, mir::Const::CUnit));
+                                    return some(unit);
+                                }
+                                let dst = self.temp();
+                                self.emit(mir::MirInstr::ICall(some(dst),
+                                    gen_symbol, gen_args, gen_ret));
+                                return some(dst);
+                            }
+                            case none => {
+                                self.fail("cannot infer type arguments for generic function `"
+                                    + name + "`", expr.span);
+                                return none;
+                            }
+                        }
+                    }
+                    case none => {}
+                }
             }
             var ret = hint;
             var symbol = name;
@@ -7134,23 +7661,29 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
 // Functions and programs
 // ---------------------------------------------------------------------------
 
-pub fn lower_function(
+/// Lower one function body into a MIR function without appending it to the
+/// program. `symbol` overrides the default `tess_fn_*`/`tess_m_*` symbol for
+/// generic specialisations; raised lambdas and nested instantiations stay in
+/// `self.lambdas` for the caller to flush after the enclosing function
+/// (v0.5 M23C twenty-seventh slice).
+pub fn lower_function_mir(
     self: &var Self,
     function: ast::FnDecl,
     self_type: String,
-    program: &var mir::MirProgram,
-) -> Unit {
+    symbol: String,
+) -> mir::MirFunction? {
     self.self_type = self_type;
     var self_hint: String? = none;
     if (self_type != "") {
         self_hint = some(self_type);
     }
     var ret = mir::MirTy::MUnit;
-    match (lower_type_expr_ex(function.ret, self.structs, self.enums, self_hint)) {
+    match (lower_type_expr_subst(function.ret, self.structs, self.enums,
+        self_hint, self.generic_subst)) {
         case some(value) => { ret = value; }
         case none => {
             self.errors.push("E4008: unsupported return type in `" + function.name.name + "`");
-            return;
+            return none;
         }
     }
     self.ret = ret;
@@ -7159,7 +7692,8 @@ pub fn lower_function(
     while (i < function.params.len()) {
         match (function.params[i].ty) {
             case some(ty) => {
-                match (lower_type_expr_ex(ty, self.structs, self.enums, self_hint)) {
+                match (lower_type_expr_subst(ty, self.structs, self.enums,
+                    self_hint, self.generic_subst)) {
                     case some(value) => {
                         let reg = self.temp();
                         params.push(mir::MirParam {
@@ -7171,7 +7705,7 @@ pub fn lower_function(
                     case none => {
                         self.errors.push("E4008: unsupported parameter type in `"
                             + function.name.name + "`");
-                        return;
+                        return none;
                     }
                 }
             }
@@ -7189,7 +7723,7 @@ pub fn lower_function(
                 } else {
                     self.errors.push("E4008: parameter `" + function.params[i].name.name
                         + "` has no type in MIR lowering");
-                    return;
+                    return none;
                 }
             }
         }
@@ -7216,29 +7750,92 @@ pub fn lower_function(
     if (!self.is_terminated() && mir::mir_ty_is_unit(ret)) {
         self.terminate(mir::MirTerm::TReturn(none));
     }
-    var symbol = "tess_fn_" + function.name.name;
+    var resolved_symbol = "tess_fn_" + function.name.name;
     if (self_type != "") {
-        symbol = "tess_m_" + sanitize_name(self_type) + "_" + function.name.name;
+        resolved_symbol = "tess_m_" + sanitize_name(self_type) + "_" + function.name.name;
     }
-    var function_out = mir::MirFunction {
-        symbol: symbol,
+    if (symbol != "") {
+        resolved_symbol = symbol;
+    }
+    return some(mir::MirFunction {
+        symbol: resolved_symbol,
         params: params,
         ret: ret,
         blocks: self.blocks,
         locals: self.locals,
         span: function.span,
         export: function.is_pub,
-    };
-    program.functions.push(function_out);
-    // Raised lambdas follow their enclosing function in depth-first order, so
-    // the `.mir` string pool and the assembly stay deterministic (v0.5 M23C
-    // twenty-sixth slice).
-    var l = 0;
-    while (l < self.lambdas.len()) {
-        program.functions.push(self.lambdas[l]);
-        l = l + 1;
+    });
+}
+
+pub fn lower_function(
+    self: &var Self,
+    function: ast::FnDecl,
+    self_type: String,
+    program: &var mir::MirProgram,
+) -> Unit {
+    match (self.lower_function_mir(function, self_type, "")) {
+        case some(function_out) => {
+            program.functions.push(function_out);
+            // Raised lambdas and nested specialisations follow their enclosing
+            // function in depth-first order, so the `.mir` string pool and the
+            // assembly stay deterministic (v0.5 M23C 26th/27th slices).
+            var l = 0;
+            while (l < self.lambdas.len()) {
+                program.functions.push(self.lambdas[l]);
+                l = l + 1;
+            }
+        }
+        case none => {}
     }
     return;
+}
+
+/// Lower one specialisation of a generic free function and queue it after the
+/// caller in depth-first order (v0.5 M23C twenty-seventh slice). Repeated
+/// specialisations reuse the symbol registered by the first call site.
+pub fn instantiate_generic(
+    self: &var Self,
+    function: ast::FnDecl,
+    subst: [MirTypeSubst],
+) -> String? {
+    var symbol = "";
+    match (mono_symbol(function, subst)) {
+        case some(value) => { symbol = value; }
+        case none => { return none; }
+    }
+    if (find_symbol_index(self.mono_symbols, symbol) >= 0) {
+        return some(symbol);
+    }
+    // Register before lowering the body so recursive specialisations
+    // terminate.
+    self.mono_symbols.push(symbol);
+    var child = lower_new(self.sigs, mir::MirTy::MUnit, self.structs,
+        self.enums, self.methods, "");
+    child.lambda_seq = self.lambda_seq;
+    child.generic_fns = self.generic_fns;
+    child.generic_subst = subst;
+    child.mono_symbols = self.mono_symbols;
+    var lowered = child.lower_function_mir(function, "", symbol);
+    self.mono_symbols = child.mono_symbols;
+    self.lambda_seq = child.lambda_seq;
+    var e = 0;
+    while (e < child.errors.len()) {
+        self.errors.push(child.errors[e]);
+        e = e + 1;
+    }
+    match (lowered) {
+        case some(function_out) => {
+            self.lambdas.push(function_out);
+            var l = 0;
+            while (l < child.lambdas.len()) {
+                self.lambdas.push(child.lambdas[l]);
+                l = l + 1;
+            }
+        }
+        case none => {}
+    }
+    return some(symbol);
 }
 
 /// Lower a non-capturing lambda (v0.5 M23C twenty-sixth slice).
@@ -7259,7 +7856,8 @@ pub fn lower_lambda(
         self_hint = some(self.self_type);
     }
     var ret = mir::MirTy::MUnit;
-    match (lower_type_expr_ex(ret_ty, self.structs, self.enums, self_hint)) {
+    match (lower_type_expr_subst(ret_ty, self.structs, self.enums, self_hint,
+        self.generic_subst)) {
         case some(value) => { ret = value; }
         case none => {
             self.errors.push("E4008: unsupported lambda return type");
@@ -7271,6 +7869,9 @@ pub fn lower_lambda(
     var child = lower_new(self.sigs, ret, self.structs, self.enums,
         self.methods, self.self_type);
     child.lambda_seq = self.lambda_seq;
+    child.generic_fns = self.generic_fns;
+    child.generic_subst = self.generic_subst;
+    child.mono_symbols = self.mono_symbols;
     child.ret = ret;
     var mir_params: [mir::MirParam] = [];
     var param_tys: [mir::MirTy] = [];
@@ -7278,8 +7879,8 @@ pub fn lower_lambda(
     while (i < params.len()) {
         match (params[i].ty) {
             case some(ty) => {
-                match (lower_type_expr_ex(ty, child.structs, child.enums,
-                    self_hint)) {
+                match (lower_type_expr_subst(ty, child.structs, child.enums,
+                    self_hint, self.generic_subst)) {
                     case some(value) => {
                         let reg = child.temp();
                         mir_params.push(mir::MirParam {
@@ -7333,6 +7934,7 @@ pub fn lower_lambda(
         child.terminate(mir::MirTerm::TReturn(none));
     }
     self.lambda_seq = child.lambda_seq;
+    self.mono_symbols = child.mono_symbols;
     self.lambdas.push(mir::MirFunction {
         symbol: symbol,
         params: mir_params,
@@ -8106,6 +8708,7 @@ pub fn lower_program_impl_ex(
     let enums = collect_enums(program);
     let sigs = collect_sigs(program);
     let methods = collect_methods(program, structs, enums);
+    let generic_fns = collect_generic_fns(program);
     var module = mir::mir_program_new(target);
     var errors: [String] = [];
     var test_count = 0;
@@ -8113,6 +8716,9 @@ pub fn lower_program_impl_ex(
     // so `tess_lambda_<n>` matches the reference (v0.5 M23C twenty-sixth
     // slice).
     var lambda_seq = 0;
+    // Program-wide specialisation symbols, threaded like `lambda_seq`
+    // (v0.5 M23C twenty-seventh slice).
+    var mono_symbols: [String] = [];
     var i = 0;
     while (i < program.decls.len()) {
         match (program.decls[i].kind) {
@@ -8122,11 +8728,20 @@ pub fn lower_program_impl_ex(
                     i = i + 1;
                     continue;
                 }
+                // Generic free functions lower on demand at their call sites
+                // (v0.5 M23C twenty-seventh slice).
+                if (function.generics.len() > 0) {
+                    i = i + 1;
+                    continue;
+                }
                 var lower = lower_new(sigs, mir::MirTy::MUnit, structs, enums,
                     methods, "");
                 lower.lambda_seq = lambda_seq;
+                lower.generic_fns = generic_fns;
+                lower.mono_symbols = mono_symbols;
                 lower.lower_function(function, "", &var module);
                 lambda_seq = lower.lambda_seq;
+                mono_symbols = lower.mono_symbols;
                 var e = 0;
                 while (e < lower.errors.len()) {
                     errors.push(lower.errors[e]);
@@ -8138,8 +8753,11 @@ pub fn lower_program_impl_ex(
                     var lower = lower_new(sigs, mir::MirTy::MUnit, structs, enums,
                         methods, "");
                     lower.lambda_seq = lambda_seq;
+                    lower.generic_fns = generic_fns;
+                    lower.mono_symbols = mono_symbols;
                     lower.lower_test(test_decl, test_count, &var module);
                     lambda_seq = lower.lambda_seq;
+                    mono_symbols = lower.mono_symbols;
                     var e = 0;
                     while (e < lower.errors.len()) {
                         errors.push(lower.errors[e]);
@@ -8155,11 +8773,23 @@ pub fn lower_program_impl_ex(
                 if (self_name != "") {
                     var m = 0;
                     while (m < decls.len()) {
+                        // Generic impl methods are outside this slice and must
+                        // fail closed instead of lowering with unresolved
+                        // parameters (v0.5 M23C twenty-seventh slice).
+                        if (decls[m].generics.len() > 0) {
+                            errors.push("E4008: MIR lowering does not support generic impl method `"
+                                + decls[m].name.name + "`");
+                            m = m + 1;
+                            continue;
+                        }
                         var lower = lower_new(sigs, mir::MirTy::MUnit, structs,
                             enums, methods, self_name);
                         lower.lambda_seq = lambda_seq;
+                        lower.generic_fns = generic_fns;
+                        lower.mono_symbols = mono_symbols;
                         lower.lower_function(decls[m], self_name, &var module);
                         lambda_seq = lower.lambda_seq;
+                        mono_symbols = lower.mono_symbols;
                         var e = 0;
                         while (e < lower.errors.len()) {
                             errors.push(lower.errors[e]);

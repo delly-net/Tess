@@ -11,10 +11,10 @@
 //!   byte-identical (fixed point).
 //!
 //! The slice also records which fixtures under `compiler/tests/fixtures/run/`
-//! the bootstrap compiler can build today. Two fixtures are known gaps (both
-//! generic-trait fixtures, which need monomorphisation); the baseline test
-//! lists them explicitly so a later slice that fixes one must update the list
-//! instead of silently changing coverage.
+//! the bootstrap compiler can build today. The baseline test lists known gaps
+//! explicitly so a later slice that fixes one must update the list instead of
+//! silently changing coverage; since the twenty-seventh M23C slice
+//! (monomorphisation) the list is empty.
 //!
 //! These tests are memory-heavy (about 2.8 GiB per self-build) and are meant to
 //! run with `--test-threads=1`. The `SERIAL` lock keeps the two tests from
@@ -204,7 +204,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, stage2_version, "stage1/stage2 version mismatch");
     assert_eq!(stage2_version, stage3_version, "stage2/stage3 version mismatch");
     assert!(
-        stage1_version.contains("0.5.66.0"),
+        stage1_version.contains("0.5.67.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -233,10 +233,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
 /// `compiler/tests/fixtures/run/` without the `.tess` extension. When a later
 /// slice closes one of these gaps, remove it here — the baseline test then
 /// requires the fixture to build successfully.
-const KNOWN_UNSUPPORTED: &[&str] = &[
-    "m3/generic_trait",
-    "m7/generic_trait",
-];
+const KNOWN_UNSUPPORTED: &[&str] = &[];
 
 fn corpus_fixtures() -> Vec<(String, PathBuf)> {
     fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
@@ -314,8 +311,8 @@ fn bootstrap_corpus_baseline_matches_stage2_and_stage3() {
     );
     assert_eq!(
         successes.len(),
-        41,
-        "expected 41 buildable run fixtures, got {}:\n{}",
+        43,
+        "expected 43 buildable run fixtures, got {}:\n{}",
         successes.len(),
         successes.join("\n")
     );

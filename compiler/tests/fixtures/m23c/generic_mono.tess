@@ -1,0 +1,34 @@
+trait Summary {
+    fn summary(self: &Self) -> String;
+}
+
+struct Report {
+    pub title: String,
+    pub lines: Int,
+}
+
+impl Summary for Report {
+    fn summary(self: &Self) -> String {
+        return format("{}: {} lines", self.title, self.lines);
+    }
+}
+
+fn identity<T>(value: T) -> T {
+    return value;
+}
+
+fn print_all<T: Summary>(items: [T]) -> Unit {
+    for (item in items) {
+        print(item.summary());
+        print("\n");
+    }
+    return;
+}
+
+fn main() -> Unit {
+    print_all([Report { title: "daily", lines: 12 }]);
+    let value: Int = identity(7);
+    print(value.to_string());
+    print("\n");
+    return;
+}
