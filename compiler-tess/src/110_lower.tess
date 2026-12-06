@@ -3044,6 +3044,52 @@ pub fn lower_assign(
     op: String,
     value: ast::Expr,
 ) -> Unit {
+    // Whole-element array assignment (`xs[i] = v`): mirror the reference
+    // lowering instruction for instruction, in the same operand order as an
+    // index read (array, index, value). Compound forms stay failed closed.
+    match (target.kind) {
+        case EIndex(array_expr, index_expr) => {
+            if (op != "=") {
+                self.fail("compound assignment to an array element is not supported by the MIR backend yet",
+                    target.span);
+                return;
+            }
+            var array = 0;
+            match (self.lower_expr(array_expr, none)) {
+                case some(reg) => { array = reg; }
+                case none => { return; }
+            }
+            var index = 0;
+            match (self.lower_expr(index_expr, some(mir::MirTy::MI64))) {
+                case some(reg) => { index = reg; }
+                case none => { return; }
+            }
+            var elem_ty = mir::MirTy::MI64;
+            match (self.expr_ty(array_expr, none)) {
+                case some(array_ty) => {
+                    match (array_element_ty(array_ty)) {
+                        case some(ty) => { elem_ty = ty; }
+                        case none => {
+                            self.fail("index assignment requires an array", target.span);
+                            return;
+                        }
+                    }
+                }
+                case none => {
+                    self.fail("unknown indexed value type", target.span);
+                    return;
+                }
+            }
+            var rhs = 0;
+            match (self.lower_expr(value, some(elem_ty))) {
+                case some(reg) => { rhs = reg; }
+                case none => { return; }
+            }
+            self.emit(mir::MirInstr::IArraySet(elem_ty, array, index, rhs));
+            return;
+        }
+        default => {}
+    }
     match (self.lower_place(target)) {
         case none => { return; }
         case some(place) => {

@@ -1180,6 +1180,40 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_assign(&mut self, item: &crate::ast::AssignStmt) -> Result<(), Diagnostic> {
+        // Whole-element array assignment (`xs[i] = v`) is lowered directly to
+        // `ArraySet`: the element address is not modelled as a place yet, and
+        // the MIR/runtime already handle bounds checks in `array_set`. The
+        // operand order (array, index, value) matches an index read so the
+        // bootstrap lowering can mirror it instruction for instruction.
+        if let ExprKind::Index { target, index } = &item.target.kind {
+            if item.op != AssignOp::Assign {
+                return Err(Diagnostic::error(
+                    "E4008",
+                    "compound assignment to an array element is not supported by the MIR backend yet",
+                    item.target.span,
+                ));
+            }
+            let array = self.lower_expr(target, None)?;
+            let index = self.lower_expr(index, Some(&MirTy::I64))?;
+            let array_ty = self.expr_ty(target, None).ok_or_else(|| {
+                Diagnostic::error("E4008", "unknown indexed value type", item.target.span)
+            })?;
+            let elem = array_element_ty(&array_ty).ok_or_else(|| {
+                Diagnostic::error(
+                    "E4008",
+                    "index assignment requires an array",
+                    item.target.span,
+                )
+            })?;
+            let value = self.lower_expr(&item.value, Some(&elem))?;
+            self.emit(MirInstr::ArraySet {
+                ty: elem,
+                array,
+                index,
+                value,
+            });
+            return Ok(());
+        }
         let (addr, ty) = self.lower_place(&item.target)?;
         let rhs = self.lower_expr(&item.value, Some(&ty))?;
         let value = if item.op == AssignOp::Assign {
@@ -1311,12 +1345,14 @@ impl<'a> Lowerer<'a> {
                 let elem = array_element_ty(&array_ty).ok_or_else(|| {
                     Diagnostic::error("E4008", "index assignment requires an array", expr.span)
                 })?;
-                // The array element address is not modelled explicitly yet; M18
-                // only supports whole-element updates through `array_set`.
+                // The array element address is not modelled explicitly yet.
+                // Whole-element `xs[i] = v` is handled by `lower_assign`
+                // through `ArraySet`; only compound forms reach this place
+                // path, and they stay failed closed.
                 let _ = (array, index, elem);
                 Err(Diagnostic::error(
                     "E4008",
-                    "index assignment is not yet supported by MIR lowering (M18 initial cut)",
+                    "compound assignment to an array element is not supported by the MIR backend yet",
                     expr.span,
                 ))
             }
