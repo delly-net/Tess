@@ -24,6 +24,7 @@
 //! to the MIR optimisation/runtime stages (M19–M21): this pass keeps ownership
 //! information implicit, exactly like the current LLVM lowering does.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ast::*;
@@ -138,6 +139,9 @@ fn lower_program_impl(
     let mut module = MirProgram::new(target);
     let mut diagnostics = Vec::new();
     let mut test_index = 0usize;
+    // Program-wide ordinal for raised lambdas (`tess_lambda_<n>`), matching
+    // the legacy self-hosted codegen's naming and the Tess mirror.
+    let lambda_seq = Cell::new(0usize);
 
     for decl in &program.decls {
         match decl {
@@ -155,6 +159,7 @@ fn lower_program_impl(
                     &mut module,
                     &mut diagnostics,
                     debug_locs,
+                    &lambda_seq,
                 );
             }
             Decl::Impl(implementation) => {
@@ -170,6 +175,7 @@ fn lower_program_impl(
                         &mut module,
                         &mut diagnostics,
                         debug_locs,
+                        &lambda_seq,
                     );
                 }
             }
@@ -184,6 +190,7 @@ fn lower_program_impl(
                     &mut module,
                     &mut diagnostics,
                     debug_locs,
+                    &lambda_seq,
                 );
                 test_index += 1;
             }
@@ -438,6 +445,10 @@ struct Lowerer<'a> {
     extern_symbols: &'a HashMap<String, String>,
     /// Emit `MirInstr::SourceLoc` markers for the DWARF line table (M22E).
     debug_locs: bool,
+    /// Program-wide ordinal for non-capturing lambdas (M23C 26th slice).
+    lambda_seq: &'a Cell<usize>,
+    /// Raised lambda functions, appended after the enclosing function.
+    pending: Vec<MirFunction>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -451,6 +462,7 @@ fn lower_function(
     module: &mut MirProgram,
     diagnostics: &mut Vec<Diagnostic>,
     debug_locs: bool,
+    lambda_seq: &Cell<usize>,
 ) {
     let _ = program;
     if function.generics.is_some() {
@@ -496,6 +508,8 @@ fn lower_function(
         unsafe_depth: 0,
         extern_symbols,
         debug_locs,
+        lambda_seq,
+        pending: Vec::new(),
     };
 
     // Resolve the return type first.
@@ -508,56 +522,9 @@ fn lower_function(
     };
     lowerer.function.ret = ret;
 
-    // Parameters become virtual registers and are copied into stack slots so
-    // that they can be reassigned like any other local. Registers are assigned
-    // in a first pass so that parameter numbering stays contiguous (v0..vN).
-    let mut parameters = Vec::with_capacity(function.params.len());
-    for param in &function.params {
-        let ty = match &param.ty {
-            Some(ty) => match lowerer.resolve_type_expr(ty) {
-                Ok(ty) => ty,
-                Err(message) => {
-                    diagnostics.push(Diagnostic::error("E4008", message, ty.span));
-                    return;
-                }
-            },
-            None => match self_type {
-                Some(name) => MirTy::ptr(MirTy::Struct(name.to_string())),
-                None => {
-                    diagnostics.push(Diagnostic::error(
-                        "E4008",
-                        format!(
-                            "parameter `{}` has no type in MIR lowering",
-                            param.name.name
-                        ),
-                        param.span,
-                    ));
-                    return;
-                }
-            },
-        };
-        let reg = lowerer.next_reg;
-        lowerer.next_reg += 1;
-        lowerer.function.params.push(MirParam {
-            reg,
-            ty: ty.clone(),
-            name: param.name.name.clone(),
-        });
-        parameters.push((param.name.name.clone(), ty, reg, param.span));
-    }
-    for (name, ty, reg, span) in parameters {
-        let slot = lowerer.alloc_slot(ty.clone(), name.clone());
-        let addr = lowerer.emit_stack_addr(slot, ty.clone(), span);
-        lowerer.emit(MirInstr::Store {
-            ty: ty.clone(),
-            ptr: addr,
-            value: reg,
-        });
-        lowerer
-            .scopes
-            .last_mut()
-            .expect("root scope")
-            .insert(name, VarInfo { slot, ty });
+    if let Err(diagnostic) = lowerer.install_params(&function.params, self_type) {
+        diagnostics.push(diagnostic);
+        return;
     }
     if debug_locs {
         lowerer.emit(MirInstr::SourceLoc {
@@ -577,7 +544,12 @@ fn lower_function(
         lowerer.terminate(Terminator::Return(None));
     }
 
+    // Raised lambdas follow their enclosing function in depth-first order, so
+    // the `.mir` string pool and the assembly stay deterministic (M23C 26th
+    // slice).
+    let pending = std::mem::take(&mut lowerer.pending);
     module.functions.push(lowerer.function);
+    module.functions.extend(pending);
 }
 
 /// Lower one root-module `test` block into `tess_test_<index>` (v0.5 M22C).
@@ -597,6 +569,7 @@ fn lower_test(
     module: &mut MirProgram,
     diagnostics: &mut Vec<Diagnostic>,
     debug_locs: bool,
+    lambda_seq: &Cell<usize>,
 ) {
     let _ = program;
     let mut lowerer = Lowerer {
@@ -625,6 +598,8 @@ fn lower_test(
         unsafe_depth: 0,
         extern_symbols,
         debug_locs,
+        lambda_seq,
+        pending: Vec::new(),
     };
     if debug_locs {
         lowerer.emit(MirInstr::SourceLoc { span: test.span });
@@ -637,7 +612,9 @@ fn lower_test(
     if !lowerer.is_terminated() {
         lowerer.terminate(Terminator::Return(None));
     }
+    let pending = std::mem::take(&mut lowerer.pending);
     module.functions.push(lowerer.function);
+    module.functions.extend(pending);
 }
 
 impl<'a> Lowerer<'a> {
@@ -777,6 +754,130 @@ impl<'a> Lowerer<'a> {
         let addr = self.emit_stack_addr(slot, ty.clone(), span);
         let dst = self.temp();
         self.emit(MirInstr::Load { dst, ty, ptr: addr });
+        Ok(dst)
+    }
+
+    /// Install function/lambda parameters: assign contiguous virtual registers
+    /// (v0..vN), copy them into stack slots and bind them in the root scope.
+    /// Returns the parameter types for `FnPtr` construction (M23C 26th slice).
+    fn install_params(
+        &mut self,
+        params: &[Param],
+        self_type: Option<&str>,
+    ) -> Result<Vec<MirTy>, Diagnostic> {
+        let mut types = Vec::with_capacity(params.len());
+        let mut parameters = Vec::with_capacity(params.len());
+        for param in params {
+            let ty = match &param.ty {
+                Some(ty) => self
+                    .resolve_type_expr(ty)
+                    .map_err(|message| Diagnostic::error("E4008", message, ty.span))?,
+                None => match self_type {
+                    Some(name) => MirTy::ptr(MirTy::Struct(name.to_string())),
+                    None => {
+                        return Err(Diagnostic::error(
+                            "E4008",
+                            format!(
+                                "parameter `{}` has no type in MIR lowering",
+                                param.name.name
+                            ),
+                            param.span,
+                        ))
+                    }
+                },
+            };
+            let reg = self.next_reg;
+            self.next_reg += 1;
+            self.function.params.push(MirParam {
+                reg,
+                ty: ty.clone(),
+                name: param.name.name.clone(),
+            });
+            parameters.push((param.name.name.clone(), ty.clone(), reg, param.span));
+            types.push(ty);
+        }
+        for (name, ty, reg, span) in parameters {
+            let slot = self.alloc_slot(ty.clone(), name.clone());
+            let addr = self.emit_stack_addr(slot, ty.clone(), span);
+            self.emit(MirInstr::Store {
+                ty: ty.clone(),
+                ptr: addr,
+                value: reg,
+            });
+            self.scopes
+                .last_mut()
+                .expect("root scope")
+                .insert(name, VarInfo { slot, ty });
+        }
+        Ok(types)
+    }
+
+    /// Lower a non-capturing lambda (M23C 26th slice).
+    ///
+    /// The lambda is raised to a top-level MIR function `tess_lambda_<n>` (the
+    /// ordinal follows lowering order, matching the legacy self-hosted
+    /// codegen) and the expression evaluates to that function's address. The
+    /// child lowerer starts with an empty scope, so references to outer locals
+    /// fail closed instead of silently miscompiling a closure.
+    fn lower_lambda(
+        &mut self,
+        expr: &Expr,
+        params: &[Param],
+        ret: &TypeExpr,
+        body: &Block,
+    ) -> Result<VReg, Diagnostic> {
+        let seq = self.lambda_seq.get();
+        self.lambda_seq.set(seq + 1);
+        let symbol = format!("tess_lambda_{seq}");
+        let ret_ty = self
+            .resolve_type_expr(ret)
+            .map_err(|message| Diagnostic::error("E4008", message, ret.span))?;
+        let mut child = Lowerer {
+            table: self.table,
+            decls: self.decls,
+            self_type: self.self_type.clone(),
+            current: 0,
+            next_reg: 0,
+            next_slot: 0,
+            scopes: vec![HashMap::new()],
+            scope_frames: Vec::new(),
+            loops: Vec::new(),
+            function: MirFunction {
+                symbol: symbol.clone(),
+                params: Vec::new(),
+                ret: ret_ty.clone(),
+                blocks: vec![MirBlock {
+                    label: 0,
+                    instrs: Vec::new(),
+                    terminator: Terminator::Unreachable,
+                }],
+                locals: Vec::new(),
+                span: expr.span,
+                export: false,
+            },
+            unsafe_depth: 0,
+            extern_symbols: self.extern_symbols,
+            debug_locs: self.debug_locs,
+            lambda_seq: self.lambda_seq,
+            pending: Vec::new(),
+        };
+        let param_types = child.install_params(params, self.self_type.as_deref())?;
+        if self.debug_locs {
+            child.emit(MirInstr::SourceLoc { span: expr.span });
+        }
+        child.lower_block(body, true)?;
+        if !child.is_terminated() && child.function.ret == MirTy::Unit {
+            child.terminate(Terminator::Return(None));
+        }
+        let nested = std::mem::take(&mut child.pending);
+        self.pending.push(child.function);
+        self.pending.extend(nested);
+        let dst = self.temp();
+        self.emit(MirInstr::GlobalAddr {
+            dst,
+            ty: MirTy::FnPtr(param_types, Box::new(ret_ty)),
+            symbol,
+        });
         Ok(dst)
     }
 
@@ -2340,11 +2441,7 @@ impl<'a> Lowerer<'a> {
             ExprKind::Array(elements) => self.lower_array(expr, elements),
             ExprKind::ArrayRepeat { elem, len } => self.lower_array_repeat(expr, elem, len),
             ExprKind::StructLiteral { ty, fields } => self.lower_struct_literal(expr, ty, fields),
-            ExprKind::Lambda { .. } => Err(Diagnostic::error(
-                "E4008",
-                "closures are not yet supported by MIR lowering (M18 initial cut)",
-                expr.span,
-            )),
+            ExprKind::Lambda { params, ret, body } => self.lower_lambda(expr, params, ret, body),
             ExprKind::Paren(inner) => self.lower_expr(inner, hint),
             ExprKind::UnsafeBlock(block) => {
                 self.unsafe_depth += 1;
@@ -2542,6 +2639,41 @@ impl<'a> Lowerer<'a> {
                         });
                         return Ok(dst);
                     }
+                }
+                // A single-segment path that names a local binding is a call
+                // through a function-pointer value, not a free function (M23C
+                // 26th slice). Arguments are already lowered, so lower the
+                // callee now, matching the generic indirect-call order.
+                if path.segments.len() == 1 && self.lookup_var(&path.segments[0].name).is_some() {
+                    let callee_reg = self.lower_expr(callee, None)?;
+                    let params = args
+                        .iter()
+                        .map(|arg| self.expr_ty(arg, None).unwrap_or(MirTy::I64))
+                        .collect::<Vec<_>>();
+                    let dst = if matches!(ret, MirTy::Unit) {
+                        None
+                    } else {
+                        Some(self.temp())
+                    };
+                    self.emit(MirInstr::CallIndirect {
+                        dst,
+                        callee: callee_reg,
+                        args: lowered_args,
+                        params,
+                        ret: ret.clone(),
+                    });
+                    return Ok(match dst {
+                        Some(dst) => dst,
+                        None => {
+                            let dst = self.temp();
+                            self.emit(MirInstr::Const {
+                                dst,
+                                ty: MirTy::Unit,
+                                value: Const::Unit,
+                            });
+                            dst
+                        }
+                    });
                 }
                 let mut symbol = call_symbol(path, self.decls);
                 // Static methods (`Type::new`) after module rewriting: map the

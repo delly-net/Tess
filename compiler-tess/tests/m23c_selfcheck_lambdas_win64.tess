@@ -1,0 +1,45 @@
+/// M23C twenty-sixth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/lambdas.tess` (the source is
+/// embedded verbatim), runs the bootstrap lowering and assembly emitter for
+/// `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust integration
+/// test compares it with the reference backend's emission for the same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "fn apply(f: fn(Int) -> Int, value: Int) -> Int {\n    return f(value);\n}\n\nfn choose(flag: Bool) -> fn(Int) -> Int {\n    if (flag) {\n        return fn(x: Int) -> Int {\n            return x + 1;\n        };\n    }\n    return fn(x: Int) -> Int {\n        return x * 2;\n    };\n}\n\nfn main() -> Unit {\n    let inc = fn(x: Int) -> Int {\n        return x + 1;\n    };\n    print(format(\"{}\\n\", inc(41).to_string()));\n    print(format(\"{}\\n\", apply(inc, 9).to_string()));\n    let doubled = choose(false);\n    print(format(\"{}\\n\", doubled(21).to_string()));\n    let nested = fn(x: Int) -> Int {\n        let twice = fn(y: Int) -> Int {\n            return y * 2;\n        };\n        return twice(x) + 1;\n    };\n    print(format(\"{}\\n\", nested(5).to_string()));\n    unsafe {\n        print(\"unsafe\\n\");\n    };\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program(lowered.program, false, false);
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

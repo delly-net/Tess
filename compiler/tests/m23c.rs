@@ -3660,3 +3660,180 @@ fn bootstrap_self_sources_lower_to_mir() {
     let mir = fs::metadata(output.with_extension("mir")).expect("self-source MIR emitted");
     assert!(mir.len() > 0, "self-source MIR is empty");
 }
+
+// ---------------------------------------------------------------------------
+// M23C twenty-sixth slice: non-capturing lambdas (function pointers)
+// ---------------------------------------------------------------------------
+
+fn lambdas_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("lambdas.tess")
+}
+
+fn lambda_corpus_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("run")
+        .join("m7")
+        .join("lambda_unsafe.tess")
+}
+
+#[test]
+fn bootstrap_lambda_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("lambda-mir");
+    let source = lambdas_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap MIR differs for lambda fixture");
+}
+
+#[test]
+fn bootstrap_lambda_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("lambda-asm");
+    let source = lambdas_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for lambda fixture"
+    );
+}
+
+#[test]
+fn bootstrap_lambda_win64_asm_matches_reference() {
+    let dir = temp_dir("lambda-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_lambdas_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&lambdas_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for lambda fixture"
+    );
+}
+
+#[test]
+fn bootstrap_lambda_obj_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("lambda-obj");
+    let source = lambdas_fixture();
+    let actual = emit_obj_with(compiler, &source, &dir, "boot");
+    let expected = emit_obj_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap object differs for lambda fixture");
+}
+
+#[test]
+fn bootstrap_lambda_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("lambda-run");
+    let source = lambda_corpus_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, "42\n10\n42\n11\nunsafe\n");
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), output);
+}
+
+#[test]
+fn bootstrap_lambda_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("lambda-det");
+    let source = lambdas_fixture();
+    let first = emit_mir_with(compiler, &source, &dir, "a");
+    let second = emit_mir_with(compiler, &source, &dir, "b");
+    assert_eq!(first, second, "bootstrap lambda MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "c");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "d");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap lambda assembly is not deterministic"
+    );
+}
+
+#[test]
+fn capturing_lambda_fails_closed() {
+    let dir = temp_dir("lambda-capture");
+    let source = dir.join("capture.tess");
+    fs::write(
+        &source,
+        "fn main() -> Unit {\n\
+         \x20   let base = 5;\n\
+         \x20   let add = fn(x: Int) -> Int {\n\
+         \x20       return x + base;\n\
+         \x20   };\n\
+         \x20   print(format(\"{}\\n\", add(1).to_string()));\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write capture fixture");
+
+    let reference = Command::new(env!("CARGO_BIN_EXE_tessc"))
+        .arg("build")
+        .arg("--emit-mir")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(dir.join("ref"))
+        .arg(&source)
+        .output()
+        .expect("run reference build");
+    assert!(!reference.status.success(), "reference must reject captures");
+    let reference_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&reference.stdout),
+        String::from_utf8_lossy(&reference.stderr)
+    );
+    assert!(
+        reference_text.contains("E4008"),
+        "reference capture rejection: {reference_text}"
+    );
+
+    let compiler = bootstrap_compiler();
+    let output = dir.join("boot");
+    let bootstrap = Command::new(compiler)
+        .arg("build")
+        .arg("--emit-mir")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output)
+        .arg(&source)
+        .env("PATH", "")
+        .output()
+        .expect("run bootstrap build");
+    assert!(!bootstrap.status.success(), "bootstrap must reject captures");
+    assert_eq!(bootstrap.status.code(), Some(1), "lowering errors exit 1");
+    assert!(
+        String::from_utf8_lossy(&bootstrap.stderr).contains("E4008"),
+        "bootstrap capture rejection: {}",
+        String::from_utf8_lossy(&bootstrap.stderr)
+    );
+    assert!(
+        !output.with_extension("mir").exists(),
+        "failed lowering must not leave a partial MIR file"
+    );
+}

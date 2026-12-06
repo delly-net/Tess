@@ -659,6 +659,7 @@ pub fn instr_dst_ty(instr: mir::MirInstr) -> mir::MirTy? {
         case IConst(_, ty, _) => { return some(ty); }
         case ICopy(_, ty, _) => { return some(ty); }
         case IStackAddr(_, ty, _) => { return some(ty); }
+        case IGlobalAddr(_, ty, _) => { return some(ty); }
         case ILoad(_, ty, _) => { return some(ty); }
         case IBinary(_, ty, _, _, _, _) => { return some(ty); }
         case IUnary(_, ty, _, _) => { return some(ty); }
@@ -680,6 +681,12 @@ pub fn instr_dst_ty(instr: mir::MirInstr) -> mir::MirTy? {
             }
         }
         case IRuntimeCall(dst, _, _, ret) => {
+            match (dst) {
+                case some(reg) => { return some(ret); }
+                case none => { return none; }
+            }
+        }
+        case ICallIndirect(dst, _, _, _, ret) => {
             match (dst) {
                 case some(reg) => { return some(ret); }
                 case none => { return none; }
@@ -1125,6 +1132,18 @@ pub fn emit_instr(self: &var Self, instr: mir::MirInstr) -> AsmText {
             out = out + self.store(dst, "%rax");
             return asm_text(out);
         }
+        case IGlobalAddr(dst, _, symbol) => {
+            match (sanitize_symbol(symbol)) {
+                case some(clean) => {
+                    var out = "\tleaq " + clean + "(%rip), %rax\n";
+                    out = out + self.store(dst, "%rax");
+                    return asm_text(out);
+                }
+                case none => {
+                    return asm_error("E4008: empty symbol in MIR");
+                }
+            }
+        }
         case ILoad(dst, ty, ptr) => {
             var out = self.load(ptr, "%rax");
             match (ty) {
@@ -1207,6 +1226,9 @@ pub fn emit_instr(self: &var Self, instr: mir::MirInstr) -> AsmText {
         }
         case IRuntimeCall(dst, symbol, args, ret) => {
             return self.emit_call(symbol, args, dst, ret);
+        }
+        case ICallIndirect(dst, callee, args, params, ret) => {
+            return self.emit_call_indirect(callee, args, params, dst, ret);
         }
         case IMemCopy(dst, src, len) => {
             // Mirror the reference backend's `MemCopy` sequence.
@@ -1694,6 +1716,86 @@ pub fn emit_call(
         r = r + 1;
     }
     out = out + "\tcall " + symbol + "\n";
+    if (call_frame > 0) {
+        out = out + "\taddq $" + call_frame.to_string() + ", %rsp\n";
+    }
+    match (dst_opt) {
+        case some(dst) => {
+            if (mir_ty_is_float(ret)) {
+                out = out + "\tmovq %xmm0, %rax\n";
+            } else {
+                out = out + self.normalize(ret);
+            }
+            out = out + self.store(dst, "%rax");
+        }
+        case none => {}
+    }
+    return asm_text(out);
+}
+
+/// Call through a function pointer (v0.5 M23C twenty-sixth slice). Mirrors the
+/// reference `emit_call_typed` with `callee = Some(reg)`: arguments are placed
+/// by the supplied MIR parameter types, then the callee is loaded into `%r11`
+/// and invoked indirectly.
+pub fn emit_call_indirect(
+    self: &var Self,
+    callee: Int,
+    args: [Int],
+    params: [mir::MirTy],
+    dst_opt: Int?,
+    ret: mir::MirTy,
+) -> AsmText {
+    var stack_args: [Int] = [];
+    var reg_args: [Int] = [];
+    var reg_names: [String] = [];
+    var gp_used = 0;
+    var fp_used = 0;
+    let gp_len = target::gp_reg_count(self.abi);
+    let fp_len = target::fp_reg_count(self.abi);
+    var a = 0;
+    while (a < args.len()) {
+        var ty = mir::MirTy::MI64;
+        if (a < params.len()) {
+            ty = params[a];
+        }
+        if (mir_ty_is_float(ty)) {
+            if (fp_used < fp_len) {
+                reg_args.push(a);
+                reg_names.push(target::fp_reg(self.abi, fp_used));
+                fp_used = fp_used + 1;
+            } else {
+                stack_args.push(a);
+            }
+        } else if (gp_used < gp_len) {
+            reg_args.push(a);
+            reg_names.push(target::gp_reg(self.abi, gp_used));
+            gp_used = gp_used + 1;
+        } else {
+            stack_args.push(a);
+        }
+        a = a + 1;
+    }
+    let shadow: Int = target::shadow_bytes(self.abi);
+    let stack_bytes: Int = target::align16(8 * stack_args.len());
+    let call_frame: Int = shadow + stack_bytes;
+    var out = "";
+    if (call_frame > 0) {
+        out = out + "\tsubq $" + call_frame.to_string() + ", %rsp\n";
+        var p = 0;
+        while (p < stack_args.len()) {
+            out = out + self.load(args[stack_args[p]], "%rax");
+            out = out + "\tmovq %rax, " + (shadow + p * 8).to_string() + "(%rsp)\n";
+            p = p + 1;
+        }
+    }
+    var r = 0;
+    while (r < reg_args.len()) {
+        out = out + self.load(args[reg_args[r]], "%rax");
+        out = out + "\tmovq %rax, " + reg_names[r] + "\n";
+        r = r + 1;
+    }
+    out = out + self.load(callee, "%r11");
+    out = out + "\tcall *%r11\n";
     if (call_frame > 0) {
         out = out + "\taddq $" + call_frame.to_string() + ", %rsp\n";
     }

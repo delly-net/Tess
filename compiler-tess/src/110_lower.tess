@@ -156,6 +156,13 @@ pub struct MirLower {
     /// `impl` method signatures visible to call lowering (v0.5 M23C twentieth
     /// slice).
     pub var methods: [MirMethodSig],
+    /// Program-wide ordinal for raised non-capturing lambdas (v0.5 M23C
+    /// twenty-sixth slice). Symbol names are `tess_lambda_<n>`, matching the
+    /// reference lowering and the legacy self-hosted codegen.
+    pub var lambda_seq: Int,
+    /// Lambda functions raised while lowering the current function; appended
+    /// to the program after the enclosing function in depth-first order.
+    pub var lambdas: [mir::MirFunction],
 }
 
 pub struct MirLowerOutput {
@@ -1374,6 +1381,8 @@ pub fn lower_new(
         unsafe_depth: 0,
         self_type: self_type,
         methods: methods,
+        lambda_seq: 0,
+        lambdas: [],
     };
 }
 
@@ -1607,6 +1616,32 @@ pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig],
             }
             return hint;
         }
+        case ELambda(params, ret_ty, _) => {
+            var param_tys: [mir::MirTy] = [];
+            var all_ok = true;
+            var i = 0;
+            while (i < params.len()) {
+                match (params[i].ty) {
+                    case some(ty) => {
+                        match (lower_type_expr(ty, structs, enums)) {
+                            case some(value) => { param_tys.push(value); }
+                            case none => { all_ok = false; }
+                        }
+                    }
+                    case none => { all_ok = false; }
+                }
+                i = i + 1;
+            }
+            if (all_ok) {
+                match (lower_type_expr(ret_ty, structs, enums)) {
+                    case some(value) => {
+                        return some(mir::MirTy::MFnPtr(param_tys, value));
+                    }
+                    case none => {}
+                }
+            }
+            return none;
+        }
         case EUnary(op, operand) => {
             if (op == "!") {
                 return some(mir::MirTy::MBool);
@@ -1725,6 +1760,33 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
                     }
                 }
                 default => {}
+            }
+        }
+        case ELambda(params, ret_ty, _) => {
+            // Non-capturing lambda types come from the declared parameter and
+            // return annotations (v0.5 M23C twenty-sixth slice).
+            var param_tys: [mir::MirTy] = [];
+            var all_ok = true;
+            var i = 0;
+            while (i < params.len()) {
+                match (params[i].ty) {
+                    case some(ty) => {
+                        match (self.lower_type(ty)) {
+                            case some(value) => { param_tys.push(value); }
+                            case none => { all_ok = false; }
+                        }
+                    }
+                    case none => { all_ok = false; }
+                }
+                i = i + 1;
+            }
+            if (all_ok) {
+                match (self.lower_type(ret_ty)) {
+                    case some(value) => {
+                        return some(mir::MirTy::MFnPtr(param_tys, value));
+                    }
+                    case none => {}
+                }
             }
         }
         case ENone => {
@@ -2165,6 +2227,20 @@ pub fn array_literal_ty(self: &Self, elements: [ast::Expr], hint: mir::MirTy?) -
 pub fn call_ty(self: &Self, callee: ast::Expr) -> mir::MirTy? {
     match (callee.kind) {
         case EPath(path) => {
+            // A single-segment path naming a local binding is a function
+            // pointer value; its call result type is the pointer's return type
+            // (v0.5 M23C twenty-sixth slice).
+            if (path.segments.len() == 1) {
+                match (self.lookup_var(path.segments[0].name)) {
+                    case some(variable) => {
+                        match (variable.ty) {
+                            case MFnPtr(_, inner_ret) => { return some(inner_ret); }
+                            default => {}
+                        }
+                    }
+                    case none => {}
+                }
+            }
             // Static methods (`Type::new`) resolve through the impl method
             // table (v0.5 M23C twentieth slice).
             if (path.segments.len() >= 2) {
@@ -2539,7 +2615,18 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
         }
         case EPath(path) => {
             if (path.segments.len() == 1) {
-                return self.load_var(path.segments[0].name, expr.span);
+                match (self.lookup_var(path.segments[0].name)) {
+                    case some(_) => {
+                        return self.load_var(path.segments[0].name, expr.span);
+                    }
+                    case none => {}
+                }
+                // Match the reference: a bare name that is not a local is not
+                // a first-class MIR value (this also covers lambda captures,
+                // whose child scope intentionally excludes outer locals).
+                self.fail("function or constant value `" + path.segments[0].name
+                    + "` is not supported as a first-class MIR value", expr.span);
+                return none;
             }
             // Unit variant `Type::Variant` (v0.5 M23C seventh slice).
             let enum_name = path.segments[path.segments.len() - 2].name;
@@ -2900,6 +2987,9 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
         }
         case ECall(callee, args) => {
             return self.lower_call(expr, callee, args, hint);
+        }
+        case ELambda(params, ret, body) => {
+            return self.lower_lambda(params, ret, body, expr.span);
         }
         case EUnary(op, operand) => {
             return self.lower_unary(expr, op, operand);
@@ -3952,6 +4042,64 @@ pub fn lower_call(
                         return none;
                     }
                 }
+            }
+            // A single-segment path naming a local binding is a call through a
+            // function-pointer value, not a free function (v0.5 M23C
+            // twenty-sixth slice). Arguments are lowered first, then the
+            // callee, matching the reference indirect-call order.
+            var callee_is_local = false;
+            if (path.segments.len() == 1) {
+                match (self.lookup_var(name)) {
+                    case some(_) => { callee_is_local = true; }
+                    case none => {}
+                }
+            }
+            if (callee_is_local) {
+                var call_ret = mir::MirTy::MUnit;
+                var has_ret = false;
+                match (self.expr_ty(expr, hint)) {
+                    case some(value) => {
+                        call_ret = value;
+                        has_ret = true;
+                    }
+                    case none => {}
+                }
+                if (!has_ret) {
+                    self.fail("unknown call result type for `" + name + "`",
+                        expr.span);
+                    return none;
+                }
+                var lowered_args: [Int] = [];
+                var lowered_arg_tys: [mir::MirTy] = [];
+                var a = 0;
+                while (a < args.len()) {
+                    match (self.expr_ty(args[a], none)) {
+                        case some(value) => { lowered_arg_tys.push(value); }
+                        case none => { lowered_arg_tys.push(mir::MirTy::MI64); }
+                    }
+                    match (self.lower_expr(args[a], none)) {
+                        case some(value) => { lowered_args.push(value); }
+                        case none => { return none; }
+                    }
+                    a = a + 1;
+                }
+                var callee_reg = 0;
+                match (self.lower_expr(callee, none)) {
+                    case some(value) => { callee_reg = value; }
+                    case none => { return none; }
+                }
+                if (mir::mir_ty_is_unit(call_ret)) {
+                    self.emit(mir::MirInstr::ICallIndirect(none, callee_reg,
+                        lowered_args, lowered_arg_tys, call_ret));
+                    let unit = self.temp();
+                    self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
+                        mir::Const::CUnit));
+                    return some(unit);
+                }
+                let dst = self.temp();
+                self.emit(mir::MirInstr::ICallIndirect(some(dst), callee_reg,
+                    lowered_args, lowered_arg_tys, call_ret));
+                return some(dst);
             }
             var ret = hint;
             var symbol = name;
@@ -7082,7 +7230,127 @@ pub fn lower_function(
         export: function.is_pub,
     };
     program.functions.push(function_out);
+    // Raised lambdas follow their enclosing function in depth-first order, so
+    // the `.mir` string pool and the assembly stay deterministic (v0.5 M23C
+    // twenty-sixth slice).
+    var l = 0;
+    while (l < self.lambdas.len()) {
+        program.functions.push(self.lambdas[l]);
+        l = l + 1;
+    }
     return;
+}
+
+/// Lower a non-capturing lambda (v0.5 M23C twenty-sixth slice).
+///
+/// The lambda is raised to a top-level MIR function `tess_lambda_<n>` (ordinal
+/// follows lowering order, matching the reference) and the expression value is
+/// that function's address. The child lowerer starts with an empty scope, so
+/// references to outer locals fail closed instead of miscompiling a closure.
+pub fn lower_lambda(
+    self: &var Self,
+    params: [ast::Param],
+    ret_ty: ast::TypeExpr,
+    body: ast::Block,
+    span: ast::Span,
+) -> Int? {
+    var self_hint: String? = none;
+    if (self.self_type != "") {
+        self_hint = some(self.self_type);
+    }
+    var ret = mir::MirTy::MUnit;
+    match (lower_type_expr_ex(ret_ty, self.structs, self.enums, self_hint)) {
+        case some(value) => { ret = value; }
+        case none => {
+            self.errors.push("E4008: unsupported lambda return type");
+            return none;
+        }
+    }
+    let symbol = "tess_lambda_" + self.lambda_seq.to_string();
+    self.lambda_seq = self.lambda_seq + 1;
+    var child = lower_new(self.sigs, ret, self.structs, self.enums,
+        self.methods, self.self_type);
+    child.lambda_seq = self.lambda_seq;
+    child.ret = ret;
+    var mir_params: [mir::MirParam] = [];
+    var param_tys: [mir::MirTy] = [];
+    var i = 0;
+    while (i < params.len()) {
+        match (params[i].ty) {
+            case some(ty) => {
+                match (lower_type_expr_ex(ty, child.structs, child.enums,
+                    self_hint)) {
+                    case some(value) => {
+                        let reg = child.temp();
+                        mir_params.push(mir::MirParam {
+                            reg: reg,
+                            ty: value,
+                            name: params[i].name.name,
+                        });
+                        param_tys.push(value);
+                    }
+                    case none => {
+                        self.errors.push("E4008: unsupported lambda parameter type");
+                        return none;
+                    }
+                }
+            }
+            case none => {
+                self.errors.push("E4008: lambda parameter `"
+                    + params[i].name.name + "` has no type in MIR lowering");
+                return none;
+            }
+        }
+        i = i + 1;
+    }
+    // Copy parameters into stack slots after assigning all registers, keeping
+    // numbering contiguous (v0..vN) like `lower_function`.
+    var p = 0;
+    while (p < mir_params.len()) {
+        let slot = child.alloc_slot(mir_params[p].ty, mir_params[p].name);
+        let address = child.emit_stack_addr(slot, mir_params[p].ty);
+        child.emit(mir::MirInstr::IStore(mir_params[p].ty, address, mir_params[p].reg));
+        child.vars.push(MirVar {
+            name: mir_params[p].name,
+            ty: mir_params[p].ty,
+            val_ty: mir_params[p].ty,
+            slot: slot,
+        });
+        p = p + 1;
+    }
+    child.lower_block(body, true);
+    // Propagate child diagnostics (including nested lambda failures) so an
+    // unsupported body never leaves a partial program behind.
+    var e = 0;
+    while (e < child.errors.len()) {
+        self.errors.push(child.errors[e]);
+        e = e + 1;
+    }
+    if (child.errors.len() > 0) {
+        return none;
+    }
+    if (!child.is_terminated() && mir::mir_ty_is_unit(ret)) {
+        child.terminate(mir::MirTerm::TReturn(none));
+    }
+    self.lambda_seq = child.lambda_seq;
+    self.lambdas.push(mir::MirFunction {
+        symbol: symbol,
+        params: mir_params,
+        ret: ret,
+        blocks: child.blocks,
+        locals: child.locals,
+        span: span,
+        export: false,
+    });
+    var l = 0;
+    while (l < child.lambdas.len()) {
+        self.lambdas.push(child.lambdas[l]);
+        l = l + 1;
+    }
+    let dst = self.temp();
+    self.emit(mir::MirInstr::IGlobalAddr(dst,
+        mir::MirTy::MFnPtr(param_tys, ret), symbol));
+    return some(dst);
 }
 
 /// Lower one root-module `test` block into `tess_test_<index>` (v0.5 M23C
@@ -7114,6 +7382,11 @@ pub fn lower_test(
         export: false,
     };
     program.functions.push(function_out);
+    var l = 0;
+    while (l < self.lambdas.len()) {
+        program.functions.push(self.lambdas[l]);
+        l = l + 1;
+    }
     return;
 }
 
@@ -7836,6 +8109,10 @@ pub fn lower_program_impl_ex(
     var module = mir::mir_program_new(target);
     var errors: [String] = [];
     var test_count = 0;
+    // Program-wide lambda ordinal, threaded through the per-function lowerers
+    // so `tess_lambda_<n>` matches the reference (v0.5 M23C twenty-sixth
+    // slice).
+    var lambda_seq = 0;
     var i = 0;
     while (i < program.decls.len()) {
         match (program.decls[i].kind) {
@@ -7847,7 +8124,9 @@ pub fn lower_program_impl_ex(
                 }
                 var lower = lower_new(sigs, mir::MirTy::MUnit, structs, enums,
                     methods, "");
+                lower.lambda_seq = lambda_seq;
                 lower.lower_function(function, "", &var module);
+                lambda_seq = lower.lambda_seq;
                 var e = 0;
                 while (e < lower.errors.len()) {
                     errors.push(lower.errors[e]);
@@ -7858,7 +8137,9 @@ pub fn lower_program_impl_ex(
                 if (with_tests) {
                     var lower = lower_new(sigs, mir::MirTy::MUnit, structs, enums,
                         methods, "");
+                    lower.lambda_seq = lambda_seq;
                     lower.lower_test(test_decl, test_count, &var module);
+                    lambda_seq = lower.lambda_seq;
                     var e = 0;
                     while (e < lower.errors.len()) {
                         errors.push(lower.errors[e]);
@@ -7876,7 +8157,9 @@ pub fn lower_program_impl_ex(
                     while (m < decls.len()) {
                         var lower = lower_new(sigs, mir::MirTy::MUnit, structs,
                             enums, methods, self_name);
+                        lower.lambda_seq = lambda_seq;
                         lower.lower_function(decls[m], self_name, &var module);
+                        lambda_seq = lower.lambda_seq;
                         var e = 0;
                         while (e < lower.errors.len()) {
                             errors.push(lower.errors[e]);

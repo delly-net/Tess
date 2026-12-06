@@ -11,8 +11,8 @@
 //!
 //! The final tests lower the whole `compiler-tess` module graph to MIR with
 //! the reference backend (the new modules stay within the MIR-lowerable
-//! subset) and check that unsupported MIR instructions fail closed with
-//! `E4008` instead of emitting partial assembly.
+//! subset) and check that unsupported MIR constructs fail closed with `E4008`
+//! instead of emitting partial assembly.
 
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
 
@@ -226,7 +226,7 @@ fn unsupported_instruction_fails_closed() {
     build_driver("m23b_selfcheck_unsupported.tess", &driver);
     let output = run_driver(&driver);
     assert!(
-        output.contains("E4008: instruction `call_indirect"),
+        output.contains("E4008: floating-point operator `rem`"),
         "unexpected fail-closed output:\n{output}"
     );
     assert!(!output.contains(".text"), "partial assembly leaked:\n{output}");
