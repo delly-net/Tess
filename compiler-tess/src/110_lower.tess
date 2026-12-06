@@ -2938,7 +2938,7 @@ pub fn lower_call(
 /// `builtin_std_module`: root module names and non-root `<module>__m<id>`
 /// aliases both fold back to the canonical name.
 pub fn std_builtin_module(self: &Self, name: String) -> String? {
-    let modules: [String] = ["cli", "path", "string", "fs", "process", "dynlib"];
+    let modules: [String] = ["cli", "path", "string", "fs", "process", "io", "dynlib"];
     var i = 0;
     while (i < modules.len()) {
         let module = modules[i];
@@ -3018,6 +3018,30 @@ pub fn std_call_ty(self: &Self, module: String, function: String, hint: mir::Mir
             }
             return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
                 "Result<ptr<[string]>,ptr<struct<Error>>>")));
+        }
+        return none;
+    }
+    if (module == "io") {
+        if (function == "stdin" || function == "stdout" || function == "stderr") {
+            if (enum_hint_base(hint) == "Result") {
+                return hint;
+            }
+            return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                "Result<i64,ptr<struct<Error>>>")));
+        }
+        if (function == "read_line") {
+            if (enum_hint_base(hint) == "Result") {
+                return hint;
+            }
+            return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                "Result<string,ptr<struct<Error>>>")));
+        }
+        if (function == "write" || function == "flush") {
+            if (enum_hint_base(hint) == "Result") {
+                return hint;
+            }
+            return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                "Result<unit,ptr<struct<Error>>>")));
         }
         return none;
     }
@@ -3104,6 +3128,9 @@ pub fn lower_std_call(
     }
     if (module == "process") {
         return self.lower_std_process(expr, function, args, ret);
+    }
+    if (module == "io") {
+        return self.lower_std_io(expr, function, args, ret);
     }
     if (module == "dynlib") {
         return self.lower_std_dynlib(expr, function, args, ret);
@@ -3922,6 +3949,96 @@ pub fn lower_std_process(
             mir::MirTy::MI64));
     }
     self.fail("`process::" + function + "` is not supported by the MIR backend yet",
+        expr.span);
+    return none;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in `std::io` calls (v0.5 M23C eighteenth slice)
+// ---------------------------------------------------------------------------
+
+/// `std::io` calls (mirrors `lower.rs::lower_std_io`). Stream handles are
+/// plain `Int`s; the three handle constructors always succeed, `read_line`
+/// maps a null runtime buffer to `Err(last_error)`, and `write`/`flush` treat
+/// a non-zero status as failure.
+pub fn lower_std_io(
+    self: &var Self,
+    expr: ast::Expr,
+    function: String,
+    args: [ast::Expr],
+    ret: mir::MirTy,
+) -> Int? {
+    if (function == "stdin" || function == "stdout" || function == "stderr") {
+        if (args.len() != 0) {
+            self.fail("`" + function + "` expects 0 argument(s)", expr.span);
+            return none;
+        }
+        var which = 0;
+        if (function == "stdout") {
+            which = 1;
+        }
+        if (function == "stderr") {
+            which = 2;
+        }
+        var call_args: [Int] = [];
+        call_args.push(self.std_int_const(which));
+        let handle = self.std_call_value("tess_io_std_handle", call_args,
+            mir::MirTy::MI64);
+        var payload: [Int] = [];
+        payload.push(handle);
+        return some(self.std_make_enum(ret, 0, payload));
+    }
+    if (function == "read_line") {
+        if (args.len() != 0) {
+            self.fail("`read_line` expects 0 argument(s)", expr.span);
+            return none;
+        }
+        let out_slot = self.alloc_slot(mir::MirTy::MI64, "std_io_line_len");
+        let out_ptr = self.emit_stack_addr(out_slot, mir::MirTy::MI64);
+        var call_args: [Int] = [];
+        call_args.push(out_ptr);
+        let buffer = self.std_call_value("tess_io_read_line", call_args,
+            mir::MirTy::MI64);
+        let zero = self.std_int_const(0);
+        let is_null = self.temp();
+        self.emit(mir::MirInstr::ICompare(is_null, mir::MirTy::MI64,
+            mir::CmpPred::CEq, buffer, zero));
+        return some(self.build_std_result(ret, is_null, expr.span, "string",
+            buffer, out_slot, 0));
+    }
+    if (function == "write" || function == "flush") {
+        var expected = 1;
+        if (function == "write") {
+            expected = 2;
+        }
+        if (args.len() != expected) {
+            self.fail("`" + function + "` expects " + expected.to_string()
+                + " argument(s)", expr.span);
+            return none;
+        }
+        var stream = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MI64))) {
+            case some(value) => { stream = value; }
+            case none => { return none; }
+        }
+        var call_args: [Int] = [];
+        call_args.push(stream);
+        if (function == "write") {
+            var text = 0;
+            match (self.lower_expr(args[1], some(mir::MirTy::MString))) {
+                case some(value) => { text = value; }
+                case none => { return none; }
+            }
+            call_args.push(text);
+        }
+        var symbol = "tess_io_flush";
+        if (function == "write") {
+            symbol = "tess_io_write";
+        }
+        let status = self.std_call_value(symbol, call_args, mir::MirTy::MI64);
+        return some(self.std_finish_unit_result(ret, status, expr.span));
+    }
+    self.fail("`io::" + function + "` is not supported by the MIR backend yet",
         expr.span);
     return none;
 }

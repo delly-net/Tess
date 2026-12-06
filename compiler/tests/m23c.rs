@@ -11,8 +11,9 @@
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2478,20 +2479,161 @@ fn bootstrap_std_dynlib_emit_is_deterministic() {
     assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
 }
 
+// ---------------------------------------------------------------------------
+// M23C eighteenth slice: `std::io` calls
+// (stdin/stdout/stderr/read_line/write/flush)
+// ---------------------------------------------------------------------------
+
+fn std_io_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("std_io.tess")
+}
+
+fn run_with_stdin(exe: &Path, cwd: &Path, input: &str) -> std::process::Output {
+    let mut child = Command::new(exe)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn std::io app");
+    {
+        let mut stdin = child.stdin.take().expect("child stdin");
+        stdin
+            .write_all(input.as_bytes())
+            .expect("write std::io stdin");
+    }
+    child.wait_with_output().expect("wait for std::io app")
+}
+
 #[test]
-fn bootstrap_std_io_call_fails_closed() {
+fn bootstrap_std_io_mir_matches_reference() {
     let compiler = bootstrap_compiler();
-    let dir = temp_dir("std-io-neg");
-    let source = dir.join("std_io_unsupported.tess");
+    let dir = temp_dir("std-io-mir");
+    let source = std_io_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap MIR differs for std::io fixture");
+}
+
+#[test]
+fn bootstrap_std_io_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-io-asm");
+    let source = std_io_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for std::io fixture"
+    );
+}
+
+#[test]
+fn bootstrap_std_io_win64_asm_matches_reference() {
+    let dir = temp_dir("std-io-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_std_io_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&std_io_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for std::io fixture"
+    );
+}
+
+#[test]
+fn bootstrap_std_io_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-io-run");
+    let source = std_io_fixture();
+    let input = "hello-m23c\n";
+    let expected_stdout = "handles 0 1 2\nio-out\nline hello-m23c\neof true\n";
+    let expected_stderr = "io-err\n";
+
+    let boot_dir = dir.join("boot");
+    fs::create_dir_all(&boot_dir).expect("create bootstrap run dir");
+    let boot_app = dir.join("boot-app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&boot_app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let output = run_with_stdin(&boot_app, &boot_dir, input);
+    assert!(
+        output.status.success(),
+        "bootstrap app failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected_stdout);
+    assert_eq!(String::from_utf8_lossy(&output.stderr), expected_stderr);
+
+    let reference_dir = dir.join("reference");
+    fs::create_dir_all(&reference_dir).expect("create reference run dir");
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = run_with_stdin(&reference_app, &reference_dir, input);
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), expected_stdout);
+    assert_eq!(String::from_utf8_lossy(&run.stderr), expected_stderr);
+}
+
+#[test]
+fn bootstrap_std_io_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-io-deterministic");
+    let source = std_io_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
+}
+
+#[test]
+fn bootstrap_std_vec_call_fails_closed() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-vec-neg");
+    let source = dir.join("std_vec_unsupported.tess");
     fs::write(
         &source,
-        "import std::io;\n\nfn main() -> Unit {\n\
-         \x20   let status = io::flush(1);\n\
+        "import std::vec;\n\nfn main() -> Unit {\n\
+         \x20   let values: [Int] = [];\n\
+         \x20   vec::push(values, 1);\n\
          \x20   print(\"done\\n\");\n\
          \x20   return;\n\
          }\n",
     )
-    .expect("write std::io fixture");
+    .expect("write std::vec fixture");
     let output_path = dir.join("neg");
     let result = Command::new(compiler)
         .arg("build")
@@ -2505,13 +2647,11 @@ fn bootstrap_std_io_call_fails_closed() {
         .expect("run bootstrap build");
     assert!(
         !result.status.success(),
-        "`std::io::flush` must fail closed"
+        "`std::vec::push` must fail closed"
     );
-    assert_eq!(result.status.code(), Some(1), "lowering errors exit 1");
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.contains("E4008"), "expected E4008, got: {stderr}");
+    assert_eq!(result.status.code(), Some(1), "compile errors exit 1");
     assert!(
         !output_path.with_extension("mir").exists(),
-        "failed lowering must not leave a partial MIR file"
+        "failed compilation must not leave a partial MIR file"
     );
 }

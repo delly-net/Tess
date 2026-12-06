@@ -2198,6 +2198,7 @@ impl<'a> Lowerer<'a> {
                         "cli" => self.lower_std_cli(expr, function, args)?,
                         "path" => self.lower_std_path(expr, function, args)?,
                         "string" => self.lower_std_string(expr, function, args)?,
+                        "io" => self.lower_std_io(expr, function, args)?,
                         "dynlib" => self.lower_std_dynlib(expr, function, args)?,
                         _ => None,
                     };
@@ -3253,6 +3254,92 @@ impl<'a> Lowerer<'a> {
                     vec![text, needle],
                     MirTy::I64,
                 )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // -- builtin `std::io` calls (M23C) ------------------------------------
+
+    /// Lower `std::io` (`stdin`/`stdout`/`stderr`/`read_line`/`write`/
+    /// `flush`). The three handle constructors are infallible `Ok(Int)`
+    /// values; `read_line` maps a null runtime buffer to `Err(last_error)`,
+    /// and `write`/`flush` treat a non-zero status as failure. Runtime strings
+    /// travel as `TessStr *` pointers, matching the process helpers.
+    fn lower_std_io(
+        &mut self,
+        expr: &Expr,
+        function: &str,
+        args: &[Expr],
+    ) -> Result<Option<VReg>, Diagnostic> {
+        if !matches!(
+            function,
+            "read_line" | "stdin" | "stdout" | "stderr" | "write" | "flush"
+        ) {
+            return Ok(None);
+        }
+        let result_ty = self
+            .expr_ty(expr, None)
+            .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
+        match function {
+            "stdin" | "stdout" | "stderr" => {
+                self.expect_std_args(function, args, 0, expr.span)?;
+                let which = match function {
+                    "stdout" => 1,
+                    "stderr" => 2,
+                    _ => 0,
+                };
+                let which = self.int_const(which);
+                let handle =
+                    self.call_value("tess_io_std_handle", vec![which], MirTy::I64);
+                Ok(Some(self.make_enum(&result_ty, 0, vec![handle])))
+            }
+            "read_line" => {
+                self.expect_std_args(function, args, 0, expr.span)?;
+                let out_slot = self.alloc_slot(MirTy::I64, "std_io_line_len".to_string());
+                let out_ptr = self.emit_stack_addr(out_slot, MirTy::I64, expr.span);
+                let buffer = self.call_value("tess_io_read_line", vec![out_ptr], MirTy::I64);
+                let zero = self.int_const(0);
+                let is_null = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: is_null,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Eq,
+                    lhs: buffer,
+                    rhs: zero,
+                });
+                let ok_ty = result_ty.clone();
+                let span = expr.span;
+                let value = self.build_result(&result_ty, is_null, span, move |this| {
+                    let out_ptr = this.emit_stack_addr(out_slot, MirTy::I64, span);
+                    let length = this.temp();
+                    this.emit(MirInstr::Load {
+                        dst: length,
+                        ty: MirTy::I64,
+                        ptr: out_ptr,
+                    });
+                    let text = this.call_value("tess_str_new", vec![buffer, length], MirTy::String);
+                    this.call_void("tess_free", vec![buffer]);
+                    Ok(this.make_enum(&ok_ty, 0, vec![text]))
+                })?;
+                Ok(Some(value))
+            }
+            "write" | "flush" => {
+                let expected = if function == "write" { 2 } else { 1 };
+                self.expect_std_args(function, args, expected, expr.span)?;
+                let stream = self.lower_expr(&args[0], Some(&MirTy::I64))?;
+                let mut call_args = vec![stream];
+                if function == "write" {
+                    let text = self.lower_expr(&args[1], Some(&MirTy::String))?;
+                    call_args.push(text);
+                }
+                let symbol = if function == "write" {
+                    "tess_io_write"
+                } else {
+                    "tess_io_flush"
+                };
+                let status = self.call_value(symbol, call_args, MirTy::I64);
+                Ok(Some(self.finish_unit_result(result_ty, status, expr.span)?))
             }
             _ => Ok(None),
         }
