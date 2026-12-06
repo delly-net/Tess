@@ -1683,42 +1683,6 @@ fn bootstrap_array_methods_emit_is_deterministic() {
     assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
 }
 
-#[test]
-fn bootstrap_array_get_method_fails_closed() {
-    let compiler = bootstrap_compiler();
-    let dir = temp_dir("array-get-neg");
-    let source = dir.join("array_get.tess");
-    fs::write(
-        &source,
-        "fn main() -> Unit {\n\
-         \x20   let xs = [1, 2, 3];\n\
-         \x20   let first = xs.get(0);\n\
-         \x20   print(format(\"{}\\n\", xs[0]));\n\
-         \x20   return;\n\
-         }\n",
-    )
-    .expect("write array get fixture");
-    let output_path = dir.join("neg");
-    let result = Command::new(compiler)
-        .arg("build")
-        .arg("--emit-mir")
-        .arg("--no-link")
-        .arg("-o")
-        .arg(&output_path)
-        .arg(&source)
-        .env("PATH", "")
-        .output()
-        .expect("run bootstrap build");
-    assert!(!result.status.success(), "`get` method must fail closed");
-    assert_eq!(result.status.code(), Some(1), "lowering errors exit 1");
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.contains("E4008"), "expected E4008, got: {stderr}");
-    assert!(
-        !output_path.with_extension("mir").exists(),
-        "failed lowering must not leave a partial MIR file"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // M23C eleventh slice: compound array index assignment (`xs[i] += v`)
 // ---------------------------------------------------------------------------
@@ -3283,6 +3247,201 @@ fn bootstrap_utf8_strings_emit_is_deterministic() {
     let first_obj = emit_obj_with(compiler, &source, &dir, "first-obj");
     let second_obj = emit_obj_with(compiler, &source, &dir, "second-obj");
     assert_eq!(first_obj, second_obj, "bootstrap object is not deterministic");
+}
+
+// ---------------------------------------------------------------------------
+// M23C twenty-third slice: array `get` and Int64 boundary literals
+// ---------------------------------------------------------------------------
+
+fn array_get_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("array_get.tess")
+}
+
+fn int_min_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("int_min.tess")
+}
+
+#[test]
+fn bootstrap_array_get_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-get-mir");
+    let source = array_get_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap MIR differs for the array get fixture");
+}
+
+#[test]
+fn bootstrap_array_get_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-get-asm");
+    let source = array_get_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the array get fixture"
+    );
+}
+
+#[test]
+fn bootstrap_array_get_win64_asm_matches_reference() {
+    let dir = temp_dir("array-get-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_array_get_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&array_get_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the array get fixture"
+    );
+}
+
+#[test]
+fn bootstrap_array_get_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-get-run");
+    let app = dir.join("app");
+    let output = build_and_run_bootstrap(compiler, &array_get_fixture(), &app);
+    assert_eq!(output, "hit 20\noob\nneg\nempty\nunwrap 30\nname ann\n");
+}
+
+#[test]
+fn bootstrap_array_get_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-get-determinism");
+    let source = array_get_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first-mir");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second-mir");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
+}
+
+#[test]
+fn bootstrap_int_min_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("int-min-mir");
+    let source = int_min_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap MIR differs for the Int64 boundary fixture");
+}
+
+#[test]
+fn bootstrap_int_min_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("int-min-asm");
+    let source = int_min_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the Int64 boundary fixture"
+    );
+}
+
+#[test]
+fn bootstrap_int_min_win64_asm_matches_reference() {
+    let dir = temp_dir("int-min-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_int_min_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&int_min_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the Int64 boundary fixture"
+    );
+}
+
+#[test]
+fn bootstrap_int_min_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("int-min-run");
+    let app = dir.join("app");
+    let output = build_and_run_bootstrap(compiler, &int_min_fixture(), &app);
+    assert_eq!(
+        output,
+        "min -9223372036854775808 max 9223372036854775807 hex -9223372036854775808\nneg -42\n"
+    );
+}
+
+#[test]
+fn bootstrap_int_min_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("int-min-determinism");
+    let source = int_min_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first-mir");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second-mir");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
+}
+
+/// The two run-corpus fixtures closed by this slice must build and behave the
+/// same through the bootstrap and the reference compiler.
+#[test]
+fn bootstrap_corpus_gap_fixtures_run() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("corpus-gaps-run");
+    let cases: [(&str, &str); 2] = [
+        (
+            "m3/arrays_for.tess",
+            "total=10\nv=20\nmissing\ni=0\ni=1\ni=2\nlen=2 first=5\nnine\n",
+        ),
+        (
+            "ok/cast.tess",
+            "y=200\nz=200\nk=-5\ns=255\nmin=-9223372036854775808\n",
+        ),
+    ];
+    for (index, (relative, expected)) in cases.iter().enumerate() {
+        let source = repo_root()
+            .join("compiler")
+            .join("tests")
+            .join("fixtures")
+            .join("run")
+            .join(relative);
+        let app = dir.join(format!("boot-{index}"));
+        let output = build_and_run_bootstrap(compiler, &source, &app);
+        assert_eq!(output, *expected, "bootstrap output differs for `{relative}`");
+
+        let reference_app = dir.join(format!("ref-{index}"));
+        let build = tessc()
+            .arg("build")
+            .arg("-o")
+            .arg(&reference_app)
+            .arg(&source)
+            .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+            .output()
+            .expect("reference build");
+        assert!(
+            build.status.success(),
+            "reference build failed for `{relative}`:\n{}{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&reference_app)
+            .output()
+            .expect("run reference app");
+        assert!(run.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            *expected,
+            "reference output differs for `{relative}`"
+        );
+    }
 }
 
 /// The bootstrap must lower its own module graph without MIR diagnostics.

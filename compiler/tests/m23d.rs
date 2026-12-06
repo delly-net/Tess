@@ -11,7 +11,7 @@
 //!   byte-identical (fixed point).
 //!
 //! The slice also records which fixtures under `compiler/tests/fixtures/run/`
-//! the bootstrap compiler can build today. Ten fixtures are known gaps; the
+//! the bootstrap compiler can build today. Six fixtures are known gaps; the
 //! baseline test lists them explicitly so a later slice that fixes one must
 //! update the list instead of silently changing coverage.
 //!
@@ -203,7 +203,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, stage2_version, "stage1/stage2 version mismatch");
     assert_eq!(stage2_version, stage3_version, "stage2/stage3 version mismatch");
     assert!(
-        stage1_version.contains("0.5.62.0"),
+        stage1_version.contains("0.5.63.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -233,16 +233,12 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
 /// slice closes one of these gaps, remove it here — the baseline test then
 /// requires the fixture to build successfully.
 const KNOWN_UNSUPPORTED: &[&str] = &[
-    "m3/array_value_semantics",
-    "m3/arrays_for",
     "m3/enum_match",
     "m3/generic_trait",
-    "m7/arrays_for",
     "m7/enum_match",
     "m7/float_char",
     "m7/generic_trait",
     "m7/lambda_unsafe",
-    "ok/cast",
 ];
 
 fn corpus_fixtures() -> Vec<(String, PathBuf)> {
@@ -321,8 +317,8 @@ fn bootstrap_corpus_baseline_matches_stage2_and_stage3() {
     );
     assert_eq!(
         successes.len(),
-        33,
-        "expected 33 buildable run fixtures, got {}:\n{}",
+        37,
+        "expected 37 buildable run fixtures, got {}:\n{}",
         successes.len(),
         successes.join("\n")
     );

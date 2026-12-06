@@ -4067,6 +4067,91 @@ impl<'a> Lowerer<'a> {
                 });
                 Ok(dst)
             }
+            "get" if args.len() == 1 => {
+                // `get` is safe indexing: negative or out-of-range indexes
+                // yield `None` instead of panicking. The block/temp order is
+                // mirrored by `compiler-tess/src/110_lower.tess` (M23C
+                // twenty-third slice).
+                let index = self.lower_expr(&args[0], Some(&MirTy::I64))?;
+                let slot = self.alloc_slot(ret.clone(), "get".to_string());
+                let len = self.temp();
+                self.emit(MirInstr::ArrayLen {
+                    dst: len,
+                    ty: MirTy::I64,
+                    array: receiver,
+                });
+                let zero = self.temp();
+                self.emit(MirInstr::Const {
+                    dst: zero,
+                    ty: MirTy::I64,
+                    value: Const::Int(0),
+                });
+                let nonneg = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: nonneg,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Ge,
+                    lhs: index,
+                    rhs: zero,
+                });
+                let probe_block = self.new_block();
+                let ok_block = self.new_block();
+                let empty_block = self.new_block();
+                let join = self.new_block();
+                self.terminate(Terminator::CondBr {
+                    cond: nonneg,
+                    then_block: probe_block,
+                    else_block: empty_block,
+                });
+                self.switch_to(probe_block);
+                let in_range = self.temp();
+                self.emit(MirInstr::Compare {
+                    dst: in_range,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Lt,
+                    lhs: index,
+                    rhs: len,
+                });
+                self.terminate(Terminator::CondBr {
+                    cond: in_range,
+                    then_block: ok_block,
+                    else_block: empty_block,
+                });
+                self.switch_to(ok_block);
+                let value = self.temp();
+                self.emit(MirInstr::ArrayGet {
+                    dst: value,
+                    ty: elem.clone(),
+                    array: receiver,
+                    index,
+                });
+                let some = self.make_enum(ret, 0, vec![value]);
+                let address = self.emit_stack_addr(slot, ret.clone(), span);
+                self.emit(MirInstr::Store {
+                    ty: ret.clone(),
+                    ptr: address,
+                    value: some,
+                });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(empty_block);
+                let none = self.make_enum(ret, 1, Vec::new());
+                let address = self.emit_stack_addr(slot, ret.clone(), span);
+                self.emit(MirInstr::Store {
+                    ty: ret.clone(),
+                    ptr: address,
+                    value: none,
+                });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+                let address = self.emit_stack_addr(slot, ret.clone(), span);
+                let dst = self.temp();
+                self.emit(MirInstr::Load {
+                    dst,
+                    ty: ret.clone(),
+                    ptr: address,
+                });
+                Ok(dst)
+            }
             "sort" if args.is_empty() => {
                 let kind = match &elem {
                     MirTy::String => 2,

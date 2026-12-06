@@ -380,42 +380,77 @@ pub fn parse_int_literal(text: String) -> Int? {
     if (prefix >= digit_chars.len()) {
         return none;
     }
-    var value = 0;
-    var i = prefix;
-    while (i < digit_chars.len()) {
-        let ch = digit_chars[i];
-        var digit = 0;
-        var valid = false;
-        if (ch >= "0" && ch <= "9") {
-            match (ch.parse_int()) {
-                case some(parsed) => {
-                    digit = parsed;
-                    valid = true;
-                }
-                case none => {}
-            }
-        } else if (ch >= "a" && ch <= "f") {
-            if (ch == "a") { digit = 10; valid = true; }
-            else if (ch == "b") { digit = 11; valid = true; }
-            else if (ch == "c") { digit = 12; valid = true; }
-            else if (ch == "d") { digit = 13; valid = true; }
-            else if (ch == "e") { digit = 14; valid = true; }
-            else if (ch == "f") { digit = 15; valid = true; }
-        } else if (ch >= "A" && ch <= "F") {
-            if (ch == "A") { digit = 10; valid = true; }
-            else if (ch == "B") { digit = 11; valid = true; }
-            else if (ch == "C") { digit = 12; valid = true; }
-            else if (ch == "D") { digit = 13; valid = true; }
-            else if (ch == "E") { digit = 14; valid = true; }
-            else if (ch == "F") { digit = 15; valid = true; }
+    return parse_int_digits(digit_chars, prefix, radix);
+}
+
+/// Numeric value of one digit character, or -1 when it is not a digit.
+pub fn int_digit_value(ch: String) -> Int {
+    if (ch >= "0" && ch <= "9") {
+        match (ch.parse_int()) {
+            case some(parsed) => { return parsed; }
+            case none => { return -1; }
         }
-        if (!valid || digit >= radix) {
+    }
+    if (ch >= "a" && ch <= "f") {
+        if (ch == "a") { return 10; }
+        if (ch == "b") { return 11; }
+        if (ch == "c") { return 12; }
+        if (ch == "d") { return 13; }
+        if (ch == "e") { return 14; }
+        if (ch == "f") { return 15; }
+    }
+    if (ch >= "A" && ch <= "F") {
+        if (ch == "A") { return 10; }
+        if (ch == "B") { return 11; }
+        if (ch == "C") { return 12; }
+        if (ch == "D") { return 13; }
+        if (ch == "E") { return 14; }
+        if (ch == "F") { return 15; }
+    }
+    return -1;
+}
+
+/// Parse base-`radix` digits into the same two's-complement 64-bit value that
+/// the reference `parse_int_literal` produces (M23C twenty-third slice).
+///
+/// The reference accumulates in `i128` and casts to `i64`, which keeps the low
+/// 64 bits. Accumulating in a checked `i64` would panic on `9223372036854775808`
+/// before the enclosing unary `-` runs, so this helper keeps the magnitude in
+/// two 32-bit limbs and rebuilds the signed value afterwards. Every
+/// intermediate stays below `2^36`, so the checked multiplications never trap.
+pub fn parse_int_digits(chars: [String], start: Int, radix: Int) -> Int? {
+    var low = 0;
+    var high = 0;
+    var i = start;
+    while (i < chars.len()) {
+        let digit = int_digit_value(chars[i]);
+        if (digit < 0 || digit >= radix) {
             return none;
         }
-        value = value * radix + digit;
+        let low_mul = low * radix + digit;
+        let carry = low_mul / 4294967296;
+        low = low_mul % 4294967296;
+        let high_mul = high * radix + carry;
+        // Carry out of the top limb is discarded: the reference keeps the low
+        // 64 bits of its `i128` accumulator.
+        high = high_mul % 4294967296;
         i = i + 1;
     }
-    return some(value);
+    if (high < 2147483648) {
+        return some(high * 4294967296 + low);
+    }
+    // Negative two's-complement value: `value = -(2^64 - magnitude)`.
+    var delta_high = 4294967295 - high;
+    var delta_low = 4294967296 - low;
+    if (delta_low == 4294967296) {
+        delta_low = 0;
+        delta_high = delta_high + 1;
+    }
+    if (delta_high == 2147483648) {
+        // Exactly 2^63: Int64 minimum.
+        return some(0 - 9223372036854775807 - 1);
+    }
+    return some(0 - (delta_high * 4294967296 + delta_low));
 }
 
 pub fn int_suffix_ty(text: String) -> ty::Ty? {

@@ -3811,6 +3811,13 @@ pub fn cg_unary(self: &var Self, op: String, operand: ast::Expr, span: ast::Span
                 match (sema::parse_int_literal(text)) {
                     case some(value) => {
                         let ty = self.cg_ty_of(operand);
+                        // `-(-9223372036854775808)` overflows i64; the literal
+                        // itself is already the minimum (M23C twenty-third
+                        // slice).
+                        let min_value = 0 - 9223372036854775807 - 1;
+                        if (value == min_value) {
+                            return cg_val(ty, min_value.to_string());
+                        }
                         let negated = 0 - value;
                         return cg_val(ty, negated.to_string());
                     }

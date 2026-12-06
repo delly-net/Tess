@@ -1,0 +1,57 @@
+// M23C twenty-third slice: safe array indexing via `get`.
+//
+// `get` returns `Option<T>` for hits, out-of-range indexes and negative
+// indexes. The reference backend and the bootstrap lowering must agree on the
+// emitted MIR (ArrayGet in the hit block, `some`/`none` slots otherwise).
+
+fn pick(items: &var [String], index: Int) -> Option<String> {
+    return items.get(index);
+}
+
+fn main() -> Unit {
+    var xs: [Int] = [10, 20, 30];
+    match (xs.get(1)) {
+        case some(value) => {
+            print(format("hit {}\n", value));
+        }
+        case none => {
+            print("miss\n");
+        }
+    }
+    match (xs.get(3)) {
+        case some(value) => {
+            print("bad\n");
+        }
+        case none => {
+            print("oob\n");
+        }
+    }
+    match (xs.get(-1)) {
+        case some(value) => {
+            print("bad\n");
+        }
+        case none => {
+            print("neg\n");
+        }
+    }
+    let empty: [Int] = [];
+    match (empty.get(0)) {
+        case some(value) => {
+            print("bad\n");
+        }
+        case none => {
+            print("empty\n");
+        }
+    }
+    print(format("unwrap {}\n", xs.get(2).unwrap()));
+    var names: [String] = ["ann", "bob"];
+    match (pick(&var names, 0)) {
+        case some(name) => {
+            print(format("name {}\n", name));
+        }
+        case none => {
+            print("missing\n");
+        }
+    }
+    return;
+}

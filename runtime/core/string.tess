@@ -515,6 +515,8 @@ pub fn tess_str_parse_int(value: Int, out: Int) -> Int {
     if (index >= length) {
         return 0;
     }
+    // Accumulate the magnitude in negative space so `-9223372036854775808`
+    // parses without overflowing; `-922337203685477580` is Int64::MIN / 10.
     var number: Int = 0;
     var digits: Int = 0;
     while (index < length) {
@@ -525,14 +527,26 @@ pub fn tess_str_parse_int(value: Int, out: Int) -> Int {
         if (byte < 48 || byte > 57) {
             return 0;
         }
-        number = number * 10 + (byte - 48);
+        let digit: Int = byte - 48;
+        if (number < -922337203685477580) {
+            return 0;
+        }
+        if (number == -922337203685477580 && digit > 8) {
+            return 0;
+        }
+        number = number * 10 - digit;
         digits = digits + 1;
         index = index + 1;
     }
     if (digits == 0) {
         return 0;
     }
-    if (negative) {
+    if (!negative) {
+        // Magnitudes above Int64::MAX cannot be negated back safely; this
+        // covers exactly `-Int64::MIN` (M23C twenty-third slice).
+        if (number < 0 - 9223372036854775807) {
+            return 0;
+        }
         number = 0 - number;
     }
     unsafe {

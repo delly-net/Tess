@@ -1,0 +1,45 @@
+/// M23C twenty-third-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/array_get.tess` (the source is
+/// embedded verbatim), runs the bootstrap lowering and assembly emitter for
+/// `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust integration
+/// test compares it with the reference backend's emission for the same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// M23C twenty-third slice: safe array indexing via `get`.\n//\n// `get` returns `Option<T>` for hits, out-of-range indexes and negative\n// indexes. The reference backend and the bootstrap lowering must agree on the\n// emitted MIR (ArrayGet in the hit block, `some`/`none` slots otherwise).\n\nfn pick(items: &var [String], index: Int) -> Option<String> {\n    return items.get(index);\n}\n\nfn main() -> Unit {\n    var xs: [Int] = [10, 20, 30];\n    match (xs.get(1)) {\n        case some(value) => {\n            print(format(\"hit {}\\n\", value));\n        }\n        case none => {\n            print(\"miss\\n\");\n        }\n    }\n    match (xs.get(3)) {\n        case some(value) => {\n            print(\"bad\\n\");\n        }\n        case none => {\n            print(\"oob\\n\");\n        }\n    }\n    match (xs.get(-1)) {\n        case some(value) => {\n            print(\"bad\\n\");\n        }\n        case none => {\n            print(\"neg\\n\");\n        }\n    }\n    let empty: [Int] = [];\n    match (empty.get(0)) {\n        case some(value) => {\n            print(\"bad\\n\");\n        }\n        case none => {\n            print(\"empty\\n\");\n        }\n    }\n    print(format(\"unwrap {}\\n\", xs.get(2).unwrap()));\n    var names: [String] = [\"ann\", \"bob\"];\n    match (pick(&var names, 0)) {\n        case some(name) => {\n            print(format(\"name {}\\n\", name));\n        }\n        case none => {\n            print(\"missing\\n\");\n        }\n    }\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program(lowered.program, false, false);
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

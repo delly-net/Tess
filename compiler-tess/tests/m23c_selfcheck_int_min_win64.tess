@@ -1,0 +1,45 @@
+/// M23C twenty-third-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/int_min.tess` (the source is
+/// embedded verbatim), runs the bootstrap lowering and assembly emitter for
+/// `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust integration
+/// test compares it with the reference backend's emission for the same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// M23C twenty-third slice: Int64 boundary literals.\n//\n// The reference parses integer literals in i128 and truncates to i64, so\n// `9223372036854775808` (the magnitude of Int64::MIN) and its hexadecimal\n// form `0x8000000000000000` must not overflow during bootstrap compilation.\n\nfn main() -> Unit {\n    let min: Int64 = -9223372036854775808;\n    let max: Int64 = 9223372036854775807;\n    let hex_min: Int64 = 0x8000000000000000;\n    let negative = -42;\n    print(format(\"min {} max {} hex {}\\n\", min, max, hex_min));\n    print(format(\"neg {}\\n\", negative));\n    assert(min < max, \"min < max\");\n    assert(hex_min == min, \"hex min\");\n    assert(max > 0, \"max\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program(lowered.program, false, false);
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

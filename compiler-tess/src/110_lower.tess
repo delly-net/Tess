@@ -12,6 +12,7 @@
 /// the bootstrap's full module graph.
 
 import "15_ast.tess" as ast;
+import "70_sema.tess" as sema;
 import "100_mir.tess" as mir;
 
 pub struct MirFnSig {
@@ -1923,6 +1924,10 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
                         return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
                             "Option<" + mir::mir_ty_text(elem) + ">")));
                     }
+                    if (args.len() == 1 && method.name == "get") {
+                        return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                            "Option<" + mir::mir_ty_text(elem) + ">")));
+                    }
                     if (args.len() == 1 && method.name == "contains") {
                         return some(mir::MirTy::MBool);
                     }
@@ -2354,26 +2359,6 @@ pub fn clean_int_text(text: String) -> String {
     return out;
 }
 
-pub fn int_digit_value(ch: String) -> Int {
-    if (ch == "0") { return 0; }
-    if (ch == "1") { return 1; }
-    if (ch == "2") { return 2; }
-    if (ch == "3") { return 3; }
-    if (ch == "4") { return 4; }
-    if (ch == "5") { return 5; }
-    if (ch == "6") { return 6; }
-    if (ch == "7") { return 7; }
-    if (ch == "8") { return 8; }
-    if (ch == "9") { return 9; }
-    if (ch == "a" || ch == "A") { return 10; }
-    if (ch == "b" || ch == "B") { return 11; }
-    if (ch == "c" || ch == "C") { return 12; }
-    if (ch == "d" || ch == "D") { return 13; }
-    if (ch == "e" || ch == "E") { return 14; }
-    if (ch == "f" || ch == "F") { return 15; }
-    return -1;
-}
-
 pub fn parse_int_text(text: String) -> Int? {
     let cleaned = clean_int_text(text);
     let suffix = int_suffix(cleaned);
@@ -2397,17 +2382,10 @@ pub fn parse_int_text(text: String) -> Int? {
     if (start >= chars.len()) {
         return none;
     }
-    var value = 0;
-    var i = start;
-    while (i < chars.len()) {
-        let digit = int_digit_value(chars[i]);
-        if (digit < 0 || digit >= radix) {
-            return none;
-        }
-        value = value * radix + digit;
-        i = i + 1;
-    }
-    return some(value);
+    // Shared two's-complement limb parser (M23C twenty-third slice): the
+    // reference truncates its `i128` accumulator to `i64`, so literals such as
+    // `9223372036854775808` must not trap here.
+    return sema::parse_int_digits(chars, start, radix);
 }
 
 // ---------------------------------------------------------------------------
@@ -3257,6 +3235,59 @@ pub fn lower_array_method(
             pop_args, elem));
         var some_payload: [Int] = [];
         some_payload.push(popped);
+        let some_value = self.temp();
+        self.emit(mir::MirInstr::IEnumNew(some_value, ret, 0, some_payload));
+        let some_addr = self.emit_stack_addr(slot, ret);
+        self.emit(mir::MirInstr::IStore(ret, some_addr, some_value));
+        self.terminate(mir::MirTerm::TGoto(join));
+        self.switch_to(empty_block);
+        var none_payload: [Int] = [];
+        let none_value = self.temp();
+        self.emit(mir::MirInstr::IEnumNew(none_value, ret, 1, none_payload));
+        let none_addr = self.emit_stack_addr(slot, ret);
+        self.emit(mir::MirInstr::IStore(ret, none_addr, none_value));
+        self.terminate(mir::MirTerm::TGoto(join));
+        self.switch_to(join);
+        let load_addr = self.emit_stack_addr(slot, ret);
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ILoad(dst, ret, load_addr));
+        return some(dst);
+    }
+    // `arr.get(index)` -> `Option<T>` (M23C twenty-third slice): safe
+    // indexing. Negative or out-of-range indexes yield `none`; the hit path
+    // reads the element with `ArrayGet`. Block/temp order mirrors the
+    // reference `lower_array_method`.
+    if (method.name == "get" && args.len() == 1) {
+        var index = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MI64))) {
+            case some(reg) => { index = reg; }
+            case none => { return none; }
+        }
+        let ret = mir::MirTy::MPtr(mir::MirTy::MEnum(
+            "Option<" + mir::mir_ty_text(elem) + ">"));
+        let slot = self.alloc_slot(ret, "get");
+        let len = self.temp();
+        self.emit(mir::MirInstr::IArrayLen(len, mir::MirTy::MI64, value));
+        let zero = self.temp();
+        self.emit(mir::MirInstr::IConst(zero, mir::MirTy::MI64, mir::Const::CInt(0)));
+        let nonneg = self.temp();
+        self.emit(mir::MirInstr::ICompare(nonneg, mir::MirTy::MI64,
+            mir::CmpPred::CGe, index, zero));
+        let probe_block = self.new_block();
+        let ok_block = self.new_block();
+        let empty_block = self.new_block();
+        let join = self.new_block();
+        self.terminate(mir::MirTerm::TCondBr(nonneg, probe_block, empty_block));
+        self.switch_to(probe_block);
+        let in_range = self.temp();
+        self.emit(mir::MirInstr::ICompare(in_range, mir::MirTy::MI64,
+            mir::CmpPred::CLt, index, len));
+        self.terminate(mir::MirTerm::TCondBr(in_range, ok_block, empty_block));
+        self.switch_to(ok_block);
+        let element = self.temp();
+        self.emit(mir::MirInstr::IArrayGet(element, elem, value, index));
+        var some_payload: [Int] = [];
+        some_payload.push(element);
         let some_value = self.temp();
         self.emit(mir::MirInstr::IEnumNew(some_value, ret, 0, some_payload));
         let some_addr = self.emit_stack_addr(slot, ret);
