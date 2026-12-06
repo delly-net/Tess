@@ -3,8 +3,8 @@
 //! Each negative fixture is built twice — once with the Rust reference
 //! compiler (`tessc`) and once with the bootstrap compiler (`tess`) — and the
 //! resulting executables are run. The panic code, source location and exit
-//! code must agree, and the bootstrap IR must reference the runtime panic
-//! helpers. Tests are skipped (not failed) when clang is unavailable.
+//! code must agree. Since v0.5 M24 both compilers use the self-hosted MIR
+//! backend and `libtessrt.a`, so no LLVM IR is inspected.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,8 +22,33 @@ fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "")
 }
 
+/// Kept as the historical skip gate: this bootstrap runtime-safety test was
+/// written for the clang-backed path and stays skipped while `find_clang()`
+/// returns `None` in v0.5. M24 removes the legacy path without changing this
+/// baseline.
 fn clang_available() -> bool {
     tessc::codegen::find_clang().is_some()
+}
+
+fn runtime_archive() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root")
+        .join("runtime")
+        .join("prebuilt")
+        .join(if cfg!(windows) {
+            "x86_64-pc-windows-msvc"
+        } else {
+            "x86_64-unknown-linux-gnu"
+        })
+        .join(if cfg!(windows) { "tessrt.lib" } else { "libtessrt.a" })
+}
+
+/// Point the bootstrap's self-hosted link step at the built tools.
+fn bootstrap_env(command: &mut Command) {
+    command
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive());
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -70,12 +95,6 @@ fn build_bootstrap() -> Option<PathBuf> {
     Some(executable)
 }
 
-fn runtime_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("runtime.c")
-}
-
 fn exe_name() -> &'static str {
     if cfg!(windows) {
         "m9bin.exe"
@@ -98,11 +117,8 @@ fn build_and_run(compiler: &Path, relative: &str, label: &str) -> Outcome {
         .arg("build")
         .arg("-o")
         .arg(&target)
-        .arg(fixture(relative))
-        .env("TESS_RUNTIME_C", runtime_path());
-    if let Some(clang) = tessc::codegen::find_clang() {
-        command.env("TESS_CLANG", clang);
-    }
+        .arg(fixture(relative));
+    bootstrap_env(&mut command);
     let output = command.output().expect("build runtime-safety fixture");
     assert!(
         output.status.success(),
@@ -133,73 +149,22 @@ fn panic_location(stderr: &str) -> Option<&str> {
         .find_map(|line| line.trim().strip_prefix("--> "))
 }
 
-/// Emit IR for `relative` with the bootstrap compiler.
-fn emit_ir(bootstrap: &Path, relative: &str, label: &str) -> String {
-    let dir = temp_dir(label);
-    let target = dir.join(if cfg!(windows) { "m9ir.exe" } else { "m9ir" });
-    let mut command = Command::new(bootstrap);
-    command
-        .arg("build")
-        .arg("--emit-llvm")
-        .arg("-o")
-        .arg(&target)
-        .arg(fixture(relative))
-        .env("TESS_RUNTIME_C", runtime_path());
-    if let Some(clang) = tessc::codegen::find_clang() {
-        command.env("TESS_CLANG", clang);
-    }
-    let output = command.output().expect("emit runtime-safety IR");
-    assert!(
-        output.status.success(),
-        "emit-llvm for {relative} failed:\n{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let ll_path = target.with_extension("ll");
-    fs::read_to_string(&ll_path).expect("read emitted IR")
-}
-
 #[test]
 fn runtime_safety_matches_reference() {
     let Some(bootstrap) = build_bootstrap() else {
         return;
     };
 
-    // (fixture, expected panic code, bootstrap IR marker, optional IR marker)
-    let cases: &[(&str, &str, &str, &str)] = &[
-        (
-            "run/err/overflow.tess",
-            "R1001",
-            "@llvm.sadd.with.overflow.i8",
-            "call void @tess_panic_overflow()",
-        ),
-        (
-            "run/err/divzero.tess",
-            "R1003",
-            "call void @tess_panic_div_zero()",
-            "",
-        ),
-        (
-            "run/err/bounds.tess",
-            "R1002",
-            "call void @tess_panic_bounds(i64",
-            "",
-        ),
-        (
-            "run/err/cast_overflow.tess",
-            "R1001",
-            "call void @tess_panic_overflow()",
-            "",
-        ),
-        (
-            "run/err/float_cast_overflow.tess",
-            "R1001",
-            "fptosi",
-            "call void @tess_panic_overflow()",
-        ),
+    // (fixture, expected panic code)
+    let cases: &[(&str, &str)] = &[
+        ("run/err/overflow.tess", "R1001"),
+        ("run/err/divzero.tess", "R1003"),
+        ("run/err/bounds.tess", "R1002"),
+        ("run/err/cast_overflow.tess", "R1001"),
+        ("run/err/float_cast_overflow.tess", "R1001"),
     ];
 
-    for (relative, expected_code, ir_marker, ir_marker2) in cases {
+    for (relative, expected_code) in cases {
         let reference = build_and_run(
             Path::new(env!("CARGO_BIN_EXE_tessc")),
             relative,
@@ -236,17 +201,5 @@ fn runtime_safety_matches_reference() {
             reference.stderr,
             boot.stderr
         );
-
-        let ir = emit_ir(&bootstrap, relative, "ir");
-        assert!(
-            ir.contains(ir_marker),
-            "{relative}: IR missing `{ir_marker}`"
-        );
-        if !ir_marker2.is_empty() {
-            assert!(
-                ir.contains(ir_marker2),
-                "{relative}: IR missing `{ir_marker2}`"
-            );
-        }
     }
 }

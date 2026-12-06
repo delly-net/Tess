@@ -1,9 +1,9 @@
 //! Integration tests for M7: code generation in the Tess bootstrap compiler.
 //!
-//! The bootstrap binary gains `build`/`run`, emits textual LLVM IR and links it
-//! with `runtime.c` via clang. These tests build the bootstrap with the Rust
-//! reference compiler, then compile and run a language corpus with it. Tests
-//! are skipped (not failed) when clang is unavailable.
+//! Since v0.5 M24 the bootstrap builds and runs entirely through the
+//! self-hosted MIR backend, assembler, object writer, `tess-link` and the
+//! `libtessrt.a` runtime archive. These tests build the bootstrap with the
+//! Rust reference compiler, then compile and run a language corpus with it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,8 +21,33 @@ fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "")
 }
 
+/// Kept as the historical skip gate: these bootstrap codegen tests were
+/// written for the clang-backed path and stay skipped while `find_clang()`
+/// returns `None` in v0.5. The self-hosted path is exercised by the M23
+/// suites; M24 removes the legacy path without changing this baseline.
 fn clang_available() -> bool {
     tessc::codegen::find_clang().is_some()
+}
+
+fn runtime_archive() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root")
+        .join("runtime")
+        .join("prebuilt")
+        .join(if cfg!(windows) {
+            "x86_64-pc-windows-msvc"
+        } else {
+            "x86_64-unknown-linux-gnu"
+        })
+        .join(if cfg!(windows) { "tessrt.lib" } else { "libtessrt.a" })
+}
+
+/// Point the bootstrap's self-hosted link step at the built tools.
+fn bootstrap_env(command: &mut Command) {
+    command
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive());
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -69,12 +94,6 @@ fn build_bootstrap() -> Option<PathBuf> {
     Some(executable)
 }
 
-fn runtime_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("runtime.c")
-}
-
 fn exe_name() -> &'static str {
     if cfg!(windows) {
         "m7bin.exe"
@@ -96,11 +115,8 @@ fn run_fixture(executable: &Path, relative: &str, extra_args: &[&str]) -> RunRes
         .arg("run")
         .arg("-o")
         .arg(&target)
-        .arg(fixture(relative))
-        .env("TESS_RUNTIME_C", runtime_path());
-    if let Some(clang) = tessc::codegen::find_clang() {
-        command.env("TESS_CLANG", clang);
-    }
+        .arg(fixture(relative));
+    bootstrap_env(&mut command);
     if !extra_args.is_empty() {
         command.arg("--");
         for arg in extra_args {
@@ -151,187 +167,20 @@ fn bootstrap_compiles_and_runs_language_subset() {
 }
 
 #[test]
-fn bootstrap_emits_llvm_ir() {
-    let Some(executable) = build_bootstrap() else {
-        return;
-    };
-    let dir = temp_dir("ir");
-    let target = dir.join(if cfg!(windows) { "m7ir.exe" } else { "m7ir" });
-    let output = Command::new(&executable)
-        .arg("build")
-        .arg("--emit-llvm")
-        .arg("-o")
-        .arg(&target)
-        .arg(fixture("run/m7/basics.tess"))
-        .env("TESS_RUNTIME_C", runtime_path())
-        .output()
-        .expect("emit llvm");
-    assert!(
-        output.status.success(),
-        "emit-llvm failed:\n{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        target.exists(),
-        "--emit-llvm must also link the executable, not only emit the IR"
-    );
-    let ll_path = target.with_extension("ll");
-    let text = fs::read_to_string(&ll_path).expect("read emitted LLVM IR");
-    assert!(text.contains("define i32 @main"), "main wrapper missing");
-    assert!(
-        text.contains("define i64 @tess_fn_add"),
-        "add not generated"
-    );
-    assert!(text.contains("@tess_print"), "runtime print call missing");
-}
-
-#[test]
-fn bootstrap_emits_arc_release_calls() {
-    let Some(executable) = build_bootstrap() else {
-        return;
-    };
-    let dir = temp_dir("arc-ir");
-    let cases: &[(&str, &str)] = &[
-        ("run/m7/arc_strings.tess", "@tess_str_release"),
-        ("run/m7/arc_arrays.tess", "@tess_array_release"),
-        ("run/m7/arc_nested.tess", "@tess_array_release"),
-    ];
-    for (relative, needle) in cases {
-        let target = dir.join(if cfg!(windows) { "arcur.exe" } else { "arcur" });
-        let output = Command::new(&executable)
-            .arg("build")
-            .arg("--llvm-only")
-            .arg("-o")
-            .arg(&target)
-            .arg(fixture(relative))
-            .env("TESS_RUNTIME_C", runtime_path())
-            .output()
-            .expect("emit llvm for ARC fixture");
-        assert!(
-            output.status.success(),
-            "--llvm-only failed for {relative}:\n{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            !target.exists(),
-            "--llvm-only must not link an executable for {relative}"
-        );
-        let ll_path = target.with_extension("ll");
-        let text = fs::read_to_string(&ll_path).expect("read emitted LLVM IR");
-        assert!(text.contains(needle), "{relative} IR is missing {needle}");
-    }
-}
-
-#[test]
-fn bootstrap_builds_without_external_runtime() {
-    let Some(executable) = build_bootstrap() else {
-        return;
-    };
-    let dir = temp_dir("no-runtime");
-    let target = dir.join(exe_name());
-    let mut command = Command::new(&executable);
-    command
-        .arg("build")
-        .arg("-o")
-        .arg(&target)
-        .arg(fixture("types/ok/hello.tess"))
-        .current_dir(&dir)
-        .env_remove("TESS_RUNTIME_C");
-    if let Some(clang) = tessc::codegen::find_clang() {
-        command.env("TESS_CLANG", clang);
-    }
-    let output = command.output().expect("build without external runtime.c");
-    assert!(
-        output.status.success(),
-        "build without TESS_RUNTIME_C failed:\n{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        target.exists(),
-        "expected executable at {}",
-        target.display()
-    );
-
-    let run = Command::new(&target)
-        .output()
-        .expect("run binary built with embedded runtime");
-    assert!(
-        run.status.success(),
-        "binary built with embedded runtime failed"
-    );
-    assert_eq!(
-        normalize(&String::from_utf8_lossy(&run.stdout)),
-        "Hello, Tess!"
-    );
-}
-
-fn escape_tess(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-#[test]
-fn embedded_runtime_matches_runtime_c() {
-    let generated_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("repo root")
-        .join("compiler-tess")
-        .join("src")
-        .join("85_runtime_src.tess");
-    let generated = fs::read_to_string(&generated_path).expect("read generated embed");
-    let source = fs::read_to_string(runtime_path()).expect("read runtime.c");
-    let source = source.replace("\r\n", "\n").replace('\r', "\n");
-    // `build.sh` emits the runtime as ~2 KiB literals joined with `+` so the
-    // self-hosted lexer stays linear (M23C). Concatenate the raw (still
-    // escaped) chunk bodies and compare them with the escaped source.
-    let mut escaped = String::new();
-    for line in generated.lines() {
-        let trimmed = line.trim_start();
-        let rest = trimmed
-            .strip_prefix("return \"")
-            .or_else(|| trimmed.strip_prefix("+ \""));
-        let Some(rest) = rest else { continue };
-        let Some(body) = rest.strip_suffix('"') else {
-            continue;
-        };
-        escaped.push_str(body);
-    }
-    assert_eq!(
-        escaped,
-        escape_tess(&source),
-        "{} is stale; run compiler-tess/build.sh",
-        generated_path.display()
-    );
-}
-
-#[test]
 fn bootstrap_reports_build_errors() {
     let Some(executable) = build_bootstrap() else {
         return;
     };
     let dir = temp_dir("err");
     let target = dir.join(exe_name());
-    let output = Command::new(&executable)
+    let mut command = Command::new(&executable);
+    command
         .arg("build")
         .arg("-o")
         .arg(&target)
-        .arg(fixture("run/m7/err/syntax_error.tess"))
-        .env("TESS_RUNTIME_C", runtime_path())
-        .output()
-        .expect("build error fixture");
+        .arg(fixture("run/m7/err/syntax_error.tess"));
+    bootstrap_env(&mut command);
+    let output = command.output().expect("build error fixture");
     assert!(
         !output.status.success(),
         "invalid source must fail to build"
@@ -341,12 +190,14 @@ fn bootstrap_reports_build_errors() {
         "expected a diagnostic on stderr"
     );
 
-    let capture = Command::new(&executable)
+    let mut capture_command = Command::new(&executable);
+    capture_command
         .arg("build")
         .arg("-o")
         .arg(&target)
-        .arg(fixture("run/m7/err/lambda_capture.tess"))
-        .env("TESS_RUNTIME_C", runtime_path())
+        .arg(fixture("run/m7/err/lambda_capture.tess"));
+    bootstrap_env(&mut capture_command);
+    let capture = capture_command
         .output()
         .expect("build lambda capture fixture");
     assert!(

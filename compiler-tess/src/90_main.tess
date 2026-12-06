@@ -13,7 +13,6 @@ import "58_doc.tess" as docx;
 import "70_sema.tess" as sema;
 import "80_codegen.tess" as cg;
 import "84_version.tess" as ver;
-import "85_runtime_src.tess" as rtsrc;
 import "87_abi.tess" as abi;
 import "87_plugin.tess" as plug;
 import "88_cdylib.tess" as cdl;
@@ -288,34 +287,6 @@ pub fn default_output(path: String) -> String {
     return with_exe(strip_tess_suffix(path));
 }
 
-pub fn ll_output_path(target: String) -> String {
-    let chars = target.chars();
-    var last_sep = -1;
-    var last_dot = -1;
-    var i = 0;
-    while (i < chars.len()) {
-        let ch = chars[i];
-        if (ch == "/" || ch == "\\") {
-            last_sep = i;
-            last_dot = -1;
-        } else if (ch == ".") {
-            last_dot = i;
-        }
-        i = i + 1;
-    }
-    var limit = chars.len();
-    if (last_dot > last_sep) {
-        limit = last_dot;
-    }
-    var out = "";
-    i = 0;
-    while (i < limit) {
-        out = out + chars[i];
-        i = i + 1;
-    }
-    return out + ".ll";
-}
-
 /// M23A: `<output-stem>.mir`, matching the reference compiler's
 /// `with_extension("mir")` (the `.exe` suffix is stripped first).
 pub fn mir_output_path(target: String) -> String {
@@ -488,7 +459,7 @@ pub fn analyze_asm_root(
         );
         return false;
     }
-    if (options.debug && setup.specs.len() > 0 && !bootstrap_legacy_llvm()) {
+    if (options.debug && setup.specs.len() > 0) {
         eprintln("tess: E4020: debug information is not supported for plugin bridge builds yet");
         return false;
     }
@@ -602,7 +573,7 @@ pub fn analyze_obj_root(
         );
         return false;
     }
-    if (options.debug && setup.specs.len() > 0 && !bootstrap_legacy_llvm()) {
+    if (options.debug && setup.specs.len() > 0) {
         eprintln("tess: E4020: debug information is not supported for plugin bridge builds yet");
         return false;
     }
@@ -765,7 +736,7 @@ pub fn run_temp_target(path: String) -> String {
     let base = path::join(temp_dir(), "tess-run-" + stem);
     var candidate = with_exe(base);
     var n: Int = 0;
-    while (fs::exists(candidate) || fs::exists(ll_output_path(candidate))) {
+    while (fs::exists(candidate)) {
         n = n + 1;
         candidate = with_exe(base + "-" + n.to_string());
     }
@@ -777,7 +748,7 @@ pub fn test_temp_target(path: String) -> String {
     let base = path::join(temp_dir(), "tess-test-" + stem);
     var candidate = with_exe(base);
     var n: Int = 0;
-    while (fs::exists(candidate) || fs::exists(ll_output_path(candidate))) {
+    while (fs::exists(candidate)) {
         n = n + 1;
         candidate = with_exe(base + "-" + n.to_string());
     }
@@ -794,115 +765,9 @@ pub fn remove_if_exists(path: String) -> Unit {
     return;
 }
 
-pub fn find_clang_path() -> String {
-    let configured = tool_env("TESS_CLANG");
-    if (configured != "" && fs::exists(configured)) {
-        return configured;
-    }
-    let fallback = "C:\\Program Files\\LLVM\\bin\\clang.exe";
-    if (fs::exists(fallback)) {
-        return fallback;
-    }
-    return "clang";
-}
-
-pub fn auto_generate_runtime(target: String) -> String {
-    let content = rtsrc::embedded_runtime_c();
-    var dir = tool_env("TEMP");
-    if (dir == "") {
-        dir = tool_env("TMP");
-    }
-    if (dir != "") {
-        let generated = path::join(dir, "tess_runtime.c");
-        match (fs::write_text(generated, content)) {
-            case ok(_) => {
-                return generated;
-            }
-            case err(_) => {}
-        }
-    }
-    if (target != "") {
-        let fallback = target + ".runtime.c";
-        match (fs::write_text(fallback, content)) {
-            case ok(_) => {
-                return fallback;
-            }
-        case err(_) => {}
-        }
-    }
-    return "";
-}
-
-pub fn find_runtime_path(target: String) -> String {
-    let configured = tool_env("TESS_RUNTIME_C");
-    if (configured != "" && fs::exists(configured)) {
-        return configured;
-    }
-    let relative = "compiler/src/runtime.c";
-    if (fs::exists(relative)) {
-        return relative;
-    }
-    let crate_relative = "src/runtime.c";
-    if (fs::exists(crate_relative)) {
-        return crate_relative;
-    }
-    return auto_generate_runtime(target);
-}
-
-pub fn analyze_root(
-    path: String,
-    roots: mods::ModStdRoots,
-    json: Bool,
-    digest: Bool,
-    options: cg::CgOptions,
-    setup: &var PluginHostSetup,
-) -> cg::CgOutput? {
-    var loaded = mods::mod_load_graph(path, roots);
-    if (setup.defs.len() > 0) {
-        loaded = mods::mod_load_graph_with_plugins(path, roots, setup.defs);
-    }
-    if (loaded.root_error != "") {
-        eprintln("tess: " + loaded.root_error);
-        return none;
-    }
-    var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
-    if (entries.len() > 0) {
-        print_entries(loaded.graph, sort_entries(entries), json, digest);
-        return none;
-    }
-    plugin_finalize(setup, loaded);
-    var effective = options;
-    effective.externs = setup.externs;
-    effective.bridge = setup.bridge;
-    let sema = sema::check_program_semantics_typed_with(loaded.graph.lowered,
-        plugin_extern_names(setup.externs));
-    if (sema.diagnostics.len() > 0) {
-        print_entries(
-            loaded.graph,
-            sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
-            json,
-            digest,
-        );
-        return none;
-    }
-    let generated = cg::cg_compile_program_with(loaded.graph.lowered, sema, effective);
-    if (generated.failed) {
-        print_entries(
-            loaded.graph,
-            sort_entries(entries_from_raw(loaded.graph, generated.diagnostics)),
-            json,
-            digest,
-        );
-        return none;
-    }
-    return some(generated);
-}
-
 pub fn build_file(
     path: String,
     output: String,
-    emit_llvm: Bool,
-    llvm_only: Bool,
     emit_mir: Bool,
     emit_asm: Bool,
     emit_obj: Bool,
@@ -915,7 +780,7 @@ pub fn build_file(
     roots: mods::ModStdRoots,
     setup: &var PluginHostSetup,
 ) -> Bool {
-    if (options.debug && setup.specs.len() > 0 && !bootstrap_legacy_llvm()) {
+    if (options.debug && setup.specs.len() > 0) {
         eprintln("tess: E4020: debug information is not supported for plugin bridge builds yet");
         return false;
     }
@@ -950,93 +815,6 @@ pub fn build_file(
     if (no_link) {
         return true;
     }
-    // Transitional LLVM path: `--emit-llvm`/`--llvm-only`, plus the explicit
-    // `TESS_BOOTSTRAP_LEGACY_LLVM=1` opt-in used by the M5–M17 bootstrap
-    // verification until the self-hosted backend covers the full language
-    // (removed in v0.5 M24). There is no implicit fallback.
-    if (emit_llvm || llvm_only || bootstrap_legacy_llvm()) {
-        match (fs::exists(path)) {
-            case true => {
-                match (analyze_root(path, roots, json, digest, options, setup)) {
-                    case some(generated) => {
-                        let ll_path = ll_output_path(target);
-                        fs::write_text(ll_path, generated.ir);
-                        if (llvm_only) {
-                            print("emitted " + ll_path + "\n");
-                            return true;
-                        }
-                        var bridge_path = "";
-                        if (setup.bridge != "") {
-                            bridge_path = ll_path + ".plugins.c";
-                            match (fs::write_text(bridge_path, setup.bridge)) {
-                                case ok(_) => {}
-                                case err(error) => {
-                                    eprintln(format("tess: cannot write {}: {}", bridge_path, error.message));
-                                    return false;
-                                }
-                            }
-                        }
-                        let runtime = find_runtime_path(target);
-                        if (runtime == "") {
-                            eprintln("tess: cannot generate runtime.c; set TESS_RUNTIME_C");
-                            return false;
-                        }
-                        let clang = find_clang_path();
-                        var args: [String] = [];
-                        if (options.debug) {
-                            args.push("-O0");
-                            args.push("-g");
-                            args.push("-gdwarf-4");
-                        } else {
-                            args.push("-O2");
-                        }
-                        args.push("-Wno-override-module");
-                        args.push(ll_path);
-                        args.push(runtime);
-                        if (bridge_path != "") {
-                            args.push(bridge_path);
-                        }
-                        args.push("-o");
-                        args.push(target);
-                        var link_index = 0;
-                        while (link_index < link_args.len()) {
-                            args.push(link_args[link_index]);
-                            link_index = link_index + 1;
-                        }
-                        match (process::run(clang, args)) {
-                            case ok(result) => {
-                                remove_if_exists(bridge_path);
-                                if (result.code != 0) {
-                                    eprintln(result.stderr);
-                                    return false;
-                                }
-                                if (emit_llvm) {
-                                    print("emitted " + ll_path + "\n");
-                                }
-                                if (announce) {
-                                    print("built " + target + "\n");
-                                }
-                                return true;
-                            }
-                            case err(error) => {
-                                remove_if_exists(bridge_path);
-                                eprintln(format("tess: cannot run clang `{}`: {}", clang, error.message));
-                                return false;
-                            }
-                        }
-                    }
-                    case none => {
-                        return false;
-                    }
-                }
-            }
-            case false => {
-                eprintln("tess: path not found: " + path);
-                return false;
-            }
-        }
-        return false;
-    }
     // M23C default path: self-hosted object writer + `tess-link` + runtime.
     if (!fs::exists(path)) {
         eprintln("tess: path not found: " + path);
@@ -1063,14 +841,6 @@ pub fn build_file(
         print("built " + target + "\n");
     }
     return true;
-}
-
-/// Explicit opt-in for the transitional LLVM-IR/clang build path. The
-/// self-hosted object/link path (M23C) only covers the M23A MIR subset, so
-/// the bootstrap M5–M17 verification can request the legacy path until the
-/// backend lands the full language. Never enabled implicitly.
-pub fn bootstrap_legacy_llvm() -> Bool {
-    return tool_env("TESS_BOOTSTRAP_LEGACY_LLVM") == "1";
 }
 
 /// M23C: locate the `tess-link` driver (env `TESS_LINK`, else `tess-link` on
@@ -1511,10 +1281,9 @@ pub fn run_file(
         externs: [],
         bridge: "",
     };
-    if (!build_file(path, target, false, false, false, false, false, false, json, digest, false, options, link_args, roots, setup)) {
+    if (!build_file(path, target, false, false, false, false, json, digest, false, options, link_args, roots, setup)) {
         if (cleanup) {
             remove_if_exists(target);
-            remove_if_exists(ll_output_path(target));
         }
         return 1;
     }
@@ -1531,7 +1300,6 @@ pub fn run_file(
     }
     if (cleanup) {
         remove_if_exists(target);
-        remove_if_exists(ll_output_path(target));
     }
     return code;
 }
@@ -1609,7 +1377,7 @@ pub fn emit_test_line(format: String, file: String, index: Int, name: String, pa
     return;
 }
 
-pub fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, json: Bool, emit_llvm: Bool, roots: mods::ModStdRoots) -> Int {
+pub fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int, json: Bool, roots: mods::ModStdRoots) -> Int {
     var next = index;
     var failures = failed;
     if (!suite.checked) {
@@ -1633,9 +1401,8 @@ pub fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int,
         bridge: "",
     };
     var test_setup = plugin_setup_empty();
-    if (!build_file(suite.file, exe, false, false, false, false, false, false, json, false, false, options, [], roots, &var test_setup)) {
+    if (!build_file(suite.file, exe, false, false, false, false, json, false, false, options, [], roots, &var test_setup)) {
         remove_if_exists(exe);
-        remove_if_exists(ll_output_path(exe));
         var x = 0;
         while (x < suite.names.len()) {
             next = next + 1;
@@ -1644,9 +1411,6 @@ pub fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int,
             x = x + 1;
         }
         return failures;
-    }
-    if (emit_llvm) {
-        eprintln("emitted " + ll_output_path(exe));
     }
     var case_index = 0;
     while (case_index < suite.names.len()) {
@@ -1683,13 +1447,10 @@ pub fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int,
         case_index = case_index + 1;
     }
     remove_if_exists(exe);
-    if (!emit_llvm) {
-        remove_if_exists(ll_output_path(exe));
-    }
     return failures;
 }
 
-pub fn run_test(paths: [String], format: String, json: Bool, emit_llvm: Bool, roots: mods::ModStdRoots) -> Int {
+pub fn run_test(paths: [String], format: String, json: Bool, roots: mods::ModStdRoots) -> Int {
     let files = collect_tess_files(paths);
     var suites: [TestSuite] = [];
     var total = 0;
@@ -1755,7 +1516,7 @@ pub fn run_test(paths: [String], format: String, json: Bool, emit_llvm: Bool, ro
     var index = 0;
     var k = 0;
     while (k < suites.len()) {
-        failed = run_test_suite(suites[k], format, index, failed, json, emit_llvm, roots);
+        failed = run_test_suite(suites[k], format, index, failed, json, roots);
         index = index + suites[k].names.len();
         k = k + 1;
     }
@@ -1913,9 +1674,9 @@ pub fn usage() -> Unit {
     print("\n");
     print("Commands:\n");
     print("  check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...\n");
-    print("  build [-o <output>] [--link-arg <arg>]... [--emit-mir] [--emit-asm] [--emit-obj] [--no-link] [--emit-llvm] [--llvm-only] [--debug] [--json-errors] <file.tess>\n");
+    print("  build [-o <output>] [--link-arg <arg>]... [--emit-mir] [--emit-asm] [--emit-obj] [--no-link] [--debug] [--json-errors] <file.tess>\n");
     print("  run   [-o <output>] [--link-arg <arg>]... [--debug] [--json-errors] <file.tess> [-- <program args>...]\n");
-    print("  test  [--format=tap|json] [--emit-llvm] <file-or-directory>...\n");
+    print("  test  [--format=tap|json] <file-or-directory>...\n");
     print("  fmt   [--check] <file-or-directory>...\n");
     print("  doc   [--format=md|html] [-o <dir>] <file-or-directory>...\n");
     print("  dap   [<file.tess>] [-- <program args>...]\n");
@@ -1937,7 +1698,6 @@ pub fn usage() -> Unit {
     print("  --emit-asm              Write `<output-stem>.s` (v0.5 M23B core subset, Linux SysV/Win64)\n");
     print("  --emit-obj              Write `<output-stem>.o`/`.obj` (v0.5 M23B ELF64 or Win64 COFF, host target)\n");
     print("  --no-link               Stop after the requested MIR/assembly/object artifact (requires --emit-mir, --emit-asm or --emit-obj)\n");
-    print("  --emit-llvm             Also write the generated LLVM IR (`.ll`)\n");
     print("  --debug                 Emit DWARF line tables and compile at -O0\n");
     print("  --json-errors           Report runtime panics as JSON Lines (§7.3)\n");
     print("  --check                 `fmt`: report files that would change, exit 1\n");
@@ -1947,7 +1707,6 @@ pub fn usage() -> Unit {
     print("  --manifest <path>       Manifest path (default tess.toml; host plugins use the same file)\n");
     print("  --plugin-mode=dynamic|static\n");
     print("                          `build`/`run`: plugin build mode (overrides `[build] plugin-mode`)\n");
-    print("  --llvm-only             `build`: write `<output-stem>.ll` only; do not link (bootstrap only)\n");
     print("  --stdlib-dir <dir>      Standard-library root (repeatable; absolute path only)\n");
     print("  --target <triple>       `build-runtime` target (host `x86_64-unknown-linux-gnu` only)\n");
     print("  --diag-digest           Internal: print one `<code> <line> <col> <end_line> <end_col>`\n");
@@ -1957,11 +1716,11 @@ pub fn usage() -> Unit {
     print("Notes:\n");
     print("  `check` ends with `checked N file(s): no errors` (stdout) or\n");
     print("  `checked N file(s): N error(s)` (stderr); JSONL and `--diag-digest` omit it.\n");
-    print("  `build --emit-llvm` writes <output-stem>.ll and then links the executable.\n");
-    print("  `run` also accepts `-o`: it builds in TEMP and removes the executable and\n");
-    print("  .ll after the program exits, while `-o` keeps them at the given path.\n");
-    print("  `test` builds each suite in TEMP (tess-test-<stem>[-n]) and removes its exe\n");
-    print("  and .ll; --emit-llvm keeps the .ll and reports its path on stderr.\n");
+    print("  `--emit-llvm`/`--llvm-only` were removed in v0.5; use `--emit-mir`,\n");
+    print("  `--emit-asm` or `--emit-obj` instead.\n");
+    print("  `run` also accepts `-o`: it builds in TEMP and removes the executable\n");
+    print("  after the program exits, while `-o` keeps it at the given path.\n");
+    print("  `test` builds each suite in TEMP (tess-test-<stem>[-n]) and removes its exe.\n");
     return;
 }
 
@@ -2032,8 +1791,6 @@ pub fn main() -> Unit {
     var json = false;
     var digest = false;
     var syntax_only = false;
-    var emit_llvm = false;
-    var llvm_only = false;
     var emit_mir = false;
     var emit_asm = false;
     var emit_obj = false;
@@ -2074,8 +1831,10 @@ pub fn main() -> Unit {
             digest = true;
         } else if (arg == "--syntax-only") {
             syntax_only = true;
-        } else if (arg == "--emit-llvm") {
-            emit_llvm = true;
+        } else if (arg == "--emit-llvm" || arg == "--llvm-only") {
+            eprintln("tess: LLVM output was removed in v0.5; use `--emit-mir`, `--emit-asm` or `--emit-obj`");
+            cli::exit(2);
+            return;
         } else if (arg == "--emit-mir") {
             emit_mir = true;
         } else if (arg == "--emit-asm") {
@@ -2084,8 +1843,6 @@ pub fn main() -> Unit {
             emit_obj = true;
         } else if (arg == "--no-link") {
             no_link = true;
-        } else if (arg == "--llvm-only") {
-            llvm_only = true;
         } else if (arg == "--debug") {
             debug = true;
         } else if (arg == "--json-errors") {
@@ -2257,11 +2014,6 @@ pub fn main() -> Unit {
     }
 
     if (mode == "build" && lib_flag) {
-        if (emit_llvm || llvm_only) {
-            eprintln("tess: LLVM output was removed in v0.5; use `--emit-asm` for cdylibs");
-            cli::exit(2);
-            return;
-        }
         cli::exit(abi_build_command(manifest_path, output, emit_asm, debug, json, digest, link_args));
         return;
     }
@@ -2291,7 +2043,7 @@ pub fn main() -> Unit {
             externs: [],
             bridge: "",
         };
-        if (!build_file(path, output, emit_llvm, llvm_only, emit_mir, emit_asm, emit_obj, no_link, json, digest, true, options, link_args, roots, &var setup)) {
+        if (!build_file(path, output, emit_mir, emit_asm, emit_obj, no_link, json, digest, true, options, link_args, roots, &var setup)) {
             cli::exit(1);
             return;
         }
@@ -2332,7 +2084,7 @@ pub fn main() -> Unit {
             cli::exit(2);
             return;
         }
-        let code = run_test(files, test_format, json, emit_llvm, roots);
+        let code = run_test(files, test_format, json, roots);
         cli::exit(code);
         return;
     }
@@ -2829,10 +2581,6 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
     json: Bool, digest: Bool, link_args: [String], emit_asm: Bool) -> PluginLibBuild {
     let keep_hash = spec.contract.hash;
     let keep_version = spec.contract.abi_version;
-    if (bootstrap_legacy_llvm()) {
-        let legacy_ok = plugin_build_lib_legacy(spec, manifest_dir, roots, json, digest, link_args);
-        return PluginLibBuild { built: legacy_ok, hash: keep_hash, abi_version: keep_version };
-    }
     let target = host_target_triple();
     if (target != "x86_64-unknown-linux-gnu") {
         eprintln("tess: E4020: the self-hosted bootstrap plugin library build supports x86_64-unknown-linux-gnu only in this slice");
@@ -2958,104 +2706,6 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
     print("built " + lib_path + "\n");
     return PluginLibBuild { built: true, hash: artifacts.hash,
         abi_version: artifacts.abi_version };
-}
-
-/// Transitional LLVM/clang plugin library build, retained for the explicit
-/// `TESS_BOOTSTRAP_LEGACY_LLVM=1` path (removed in v0.5 M24).
-pub fn plugin_build_lib_legacy(spec: abi::AbiPluginSpec, manifest_dir: String, roots: mods::ModStdRoots,
-    json: Bool, digest: Bool, link_args: [String]) -> Bool {
-    let source = spec.source_path;
-    let loaded = mods::mod_load_graph(source, roots);
-    if (loaded.root_error != "") {
-        eprintln("tess: " + loaded.root_error);
-        return false;
-    }
-    var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
-    if (entries.len() > 0) {
-        print_entries(loaded.graph, sort_entries(entries), json, digest);
-        return false;
-    }
-    let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
-    if (sema.diagnostics.len() > 0) {
-        print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
-            json, digest);
-        return false;
-    }
-    let manifest = plugin_contract_manifest(spec);
-    var diags: [tok::Diagnostic] = [];
-    var manifest_diags: [tok::Diagnostic] = [];
-    let exports = abi::abi_build_exports(manifest, loaded.graph.lowered, &var diags, &var manifest_diags);
-    if (manifest_diags.len() > 0 || diags.len() > 0) {
-        var all: [tok::Diagnostic] = [];
-        var i = 0;
-        while (i < diags.len()) {
-            all.push(diags[i]);
-            i = i + 1;
-        }
-        i = 0;
-        while (i < manifest_diags.len()) {
-            all.push(manifest_diags[i]);
-            i = i + 1;
-        }
-        print_diagnostics(source, diagx::sort_diagnostics(all), json, digest);
-        return false;
-    }
-    let used = abi_collect_used(exports);
-    let structs = abi::abi_layout_structs(loaded.graph.lowered, used, &var diags);
-    if (diags.len() > 0) {
-        print_diagnostics(source, diagx::sort_diagnostics(diags), json, digest);
-        return false;
-    }
-    let artifacts = abi::abi_generate(manifest, exports, structs, host_target_triple());
-    let dist = plugin_join(manifest_dir, "dist");
-    let lib_dir = path::join(dist, spec.alias);
-    let target_dir = path::join(lib_dir, plug::plugin_target());
-    abi_mkdir(dist);
-    abi_mkdir(lib_dir);
-    abi_mkdir(target_dir);
-    let abi_header_path = path::join(dist, "tess_abi.h");
-    let header_path = path::join(lib_dir, spec.alias + ".h");
-    let json_path = path::join(lib_dir, spec.alias + ".tessabi.json");
-    let export_path = path::join(lib_dir, "exports.c");
-    let info_path = path::join(lib_dir, "abi_info.c");
-    if (!abi_write(abi_header_path, artifacts.abi_header)) { return false; }
-    if (!abi_write(header_path, artifacts.header)) { return false; }
-    if (!abi_write(json_path, artifacts.manifest_json)) { return false; }
-    if (!abi_write(export_path, artifacts.export_c)) { return false; }
-    if (!abi_write(info_path, artifacts.info_c)) { return false; }
-    let options = cg::CgOptions {
-        debug: false,
-        json_errors: false,
-        source_file: source,
-        test_mode: false,
-        lib_mode: true,
-        externs: [],
-        bridge: "",
-    };
-    let generated = cg::cg_compile_program_with(loaded.graph.lowered, sema, options);
-    if (generated.failed) {
-        print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, generated.diagnostics)),
-            json, digest);
-        return false;
-    }
-    let ll_path = path::join(lib_dir, spec.alias + ".ll");
-    if (!abi_write(ll_path, generated.ir)) { return false; }
-    let lib_path = path::join(target_dir, spec.alias + "." + plug::plugin_ext());
-    let runtime = find_runtime_path(lib_path);
-    if (runtime == "") {
-        eprintln("tess: cannot generate runtime.c; set TESS_RUNTIME_C");
-        return false;
-    }
-    let clang = find_clang_path();
-    var linked = abi_link_shared(clang, lib_path, ll_path, export_path, info_path, runtime, link_args, 0);
-    if (!linked) {
-        linked = abi_link_shared(clang, lib_path, ll_path, export_path, info_path, runtime, link_args, 1);
-    }
-    if (!linked) {
-        return false;
-    }
-    print("built " + lib_path + "\n");
-    return true;
 }
 
 pub fn plugin_setup(
@@ -3308,58 +2958,6 @@ pub fn abi_replace_ext(path: String, ext: String) -> String {
         return path + "." + ext;
     }
     return string::byte_slice(path, 0, dot) + "." + ext;
-}
-
-pub fn abi_link_shared(
-    clang: String,
-    lib_path: String,
-    ll_path: String,
-    exports_path: String,
-    info_path: String,
-    runtime: String,
-    link_args: [String],
-    attempt: Int,
-) -> Bool {
-    var args: [String] = [];
-    args.push("-O2");
-    args.push("-Wno-override-module");
-    args.push("-shared");
-    if (attempt == 1) {
-        args.push("-fPIC");
-    }
-    if (attempt == 0) {
-        args.push("-Wl,/implib:" + abi_replace_ext(lib_path, "lib"));
-    } else {
-        args.push("-Wl,--out-implib," + abi_replace_ext(lib_path, "lib"));
-    }
-    args.push("-DTESS_CDYLIB");
-    args.push("-o");
-    args.push(lib_path);
-    args.push(ll_path);
-    args.push(exports_path);
-    args.push(info_path);
-    args.push(runtime);
-    var i = 0;
-    while (i < link_args.len()) {
-        args.push(link_args[i]);
-        i = i + 1;
-    }
-    match (process::run(clang, args)) {
-        case ok(result) => {
-            if (result.code == 0) {
-                return true;
-            }
-            if (attempt == 0) {
-                return false;
-            }
-            eprintln(result.stderr);
-            return false;
-        }
-        case err(error) => {
-            eprintln(format("tess: cannot run clang `{}`: {}", clang, error.message));
-            return false;
-        }
-    }
 }
 
 pub fn abi_library_ext() -> String {
@@ -3998,7 +3596,7 @@ pub fn dap_build_debug(source: String, output: String, roots: mods::ModStdRoots)
         bridge: "",
     };
     var setup = plugin_setup_empty();
-    return build_file(source, output, false, false, false, false, false, false, false, false, false, options, [], roots, &var setup);
+    return build_file(source, output, false, false, false, false, false, false, false, options, [], roots, &var setup);
 }
 
 pub fn dap_proxy(lldb: String, has_program: Bool, program: String, program_args: [String]) -> Int {

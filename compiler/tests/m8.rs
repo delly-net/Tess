@@ -118,36 +118,6 @@ fn bootstrap_test_runner_reports_tap_and_json() {
 }
 
 #[test]
-fn bootstrap_test_emit_llvm_keeps_ir() {
-    let Some(exe) = bootstrap() else { return };
-    let ok = fixture("test/ok.tess");
-    let emit = std::ffi::OsStr::new("--emit-llvm");
-    let (code, stdout, stderr) = run(exe, &[std::ffi::OsStr::new("test"), emit, ok.as_os_str()]);
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(stdout.contains("TAP version 13"), "{stdout}");
-    assert!(stdout.contains("ok 1 - adds"), "{stdout}");
-    assert!(
-        !stdout.contains("emitted"),
-        "emitted must go to stderr so the TAP stream stays clean: {stdout}"
-    );
-    let ll_path = stderr
-        .lines()
-        .find_map(|line| line.strip_prefix("emitted "))
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .expect("stderr should report the emitted IR path");
-    assert!(
-        ll_path.exists(),
-        "emitted IR must be kept: {}",
-        ll_path.display()
-    );
-    let ir = fs::read_to_string(&ll_path).expect("read emitted test IR");
-    assert!(ir.contains("define"), "unexpected IR: {ir}");
-    let _ = fs::remove_file(&ll_path);
-}
-
-#[test]
 fn bootstrap_test_concurrent_suites_do_not_collide() {
     let Some(exe) = bootstrap() else { return };
     let dir = temp_dir("test-concurrent");

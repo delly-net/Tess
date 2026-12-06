@@ -210,7 +210,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, stage2_version, "stage1/stage2 version mismatch");
     assert_eq!(stage2_version, stage3_version, "stage2/stage3 version mismatch");
     assert!(
-        stage1_version.contains("0.5.69.0"),
+        stage1_version.contains("0.5.70.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -233,6 +233,77 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage2.status.success(), stage3.status.success());
     assert_eq!(stage2.stdout, stage3.stdout);
     assert_eq!(stage2.stderr, stage3.stderr);
+}
+
+/// M24 first slice: the bootstrap no longer accepts the removed LLVM output
+/// options. They must fail closed with exit code 2 before writing anything.
+#[test]
+fn bootstrap_rejects_removed_llvm_options() {
+    let _guard = serial();
+    let paths = stage_paths();
+    let dir = temp_dir("removed-llvm-options");
+    let source = repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("run")
+        .join("ok")
+        .join("hello.tess");
+
+    for option in ["--emit-llvm", "--llvm-only"] {
+        let output_path = dir.join("removed");
+        let result = Command::new(&paths.stage1)
+            .arg("build")
+            .arg(option)
+            .arg("-o")
+            .arg(&output_path)
+            .arg(&source)
+            .env("PATH", "")
+            .output()
+            .expect("run bootstrap with a removed option");
+        assert_eq!(
+            result.status.code(),
+            Some(2),
+            "{option} must exit 2:\n{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("LLVM output was removed in v0.5"),
+            "{option} must print the migration hint, got:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            !output_path.exists(),
+            "{option} must not write the output binary"
+        );
+        assert!(
+            !output_path.with_extension("ll").exists(),
+            "{option} must not write a `.ll` file"
+        );
+    }
+
+    let test_result = Command::new(&paths.stage1)
+        .arg("test")
+        .arg("--emit-llvm")
+        .arg(&source)
+        .env("PATH", "")
+        .output()
+        .expect("run bootstrap test with a removed option");
+    assert_eq!(
+        test_result.status.code(),
+        Some(2),
+        "test --emit-llvm must exit 2:\n{}{}",
+        String::from_utf8_lossy(&test_result.stdout),
+        String::from_utf8_lossy(&test_result.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&test_result.stderr)
+            .contains("LLVM output was removed in v0.5"),
+        "test --emit-llvm must print the migration hint, got:\n{}",
+        String::from_utf8_lossy(&test_result.stderr)
+    );
 }
 
 /// Fixtures the bootstrap compiler cannot build yet. Each entry is relative to
