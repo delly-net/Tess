@@ -1255,8 +1255,92 @@ fn bootstrap_nested_generic_enum_payload_fails_closed() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// M23C twenty-fourth slice: nested match payload patterns
+// ---------------------------------------------------------------------------
+
+fn nested_enum_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_enum.tess")
+}
+
 #[test]
-fn bootstrap_nested_variant_pattern_fails_closed() {
+fn bootstrap_nested_enum_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("nested-enum-mir");
+    let source = nested_enum_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap MIR differs for nested enum fixture");
+}
+
+#[test]
+fn bootstrap_nested_enum_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("nested-enum-asm");
+    let source = nested_enum_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(actual, expected, "bootstrap assembly differs for nested enum fixture");
+}
+
+#[test]
+fn bootstrap_nested_enum_win64_asm_matches_reference() {
+    let dir = temp_dir("nested-enum-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_nested_enum_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&nested_enum_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(actual, expected, "bootstrap Win64 assembly differs for nested enum fixture");
+}
+
+#[test]
+fn bootstrap_nested_enum_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("nested-enum-run");
+    let source = nested_enum_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, "yes 3\nempty\npair 4 5\nname x\n");
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app).output().expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), output);
+}
+
+#[test]
+fn bootstrap_nested_enum_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("nested-enum-deterministic");
+    let source = nested_enum_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
+}
+
+#[test]
+fn bootstrap_nested_literal_pattern_fails_closed() {
     let compiler = bootstrap_compiler();
     let dir = temp_dir("enum-nested-neg");
     let source = dir.join("nested_pattern.tess");
@@ -1266,8 +1350,8 @@ fn bootstrap_nested_variant_pattern_fails_closed() {
          fn main() -> Unit {\n\
          \x20   let item = Outer::B(Inner::A(3));\n\
          \x20   match (item) {\n\
-         \x20       case B(A(n)) => {\n\
-         \x20           print(format(\"{}\\n\", n));\n\
+         \x20       case B(A(0)) => {\n\
+         \x20           print(\"zero\\n\");\n\
          \x20       }\n\
          \x20       case B(_) => {\n\
          \x20           print(\"x\\n\");\n\
@@ -1288,7 +1372,7 @@ fn bootstrap_nested_variant_pattern_fails_closed() {
         .env("PATH", "")
         .output()
         .expect("run bootstrap build");
-    assert!(!result.status.success(), "nested variant pattern must fail closed");
+    assert!(!result.status.success(), "nested literal pattern must fail closed");
     assert_eq!(result.status.code(), Some(1), "lowering errors exit 1");
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("E4008"), "expected E4008, got: {stderr}");

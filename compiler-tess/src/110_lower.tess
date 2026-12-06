@@ -107,6 +107,20 @@ pub struct MirEnumInfo {
     pub var variants: [MirEnumVariant],
 }
 
+/// One payload binding collected while lowering a `match` arm (v0.5 M23C
+/// twenty-fourth slice). `value` is the SSA register the payload is extracted
+/// from; `ty` is the declaration-form slot type and `val_ty` the substituted
+/// expression type.
+pub struct MirPayloadBinding {
+    pub var name: String,
+    pub var ty: mir::MirTy,
+    pub var val_ty: mir::MirTy,
+    pub var index: Int,
+    pub var value: Int,
+    /// Pre-bound stack slot; -1 means the arm body materialises the payload.
+    pub var slot: Int,
+}
+
 /// One piece of a `format` template (v0.5 M23C fourth slice). Mirrors the
 /// reference `FormatPart`: literal text runs are emitted as string constants
 /// and each `{}` is replaced by the next lowered argument.
@@ -6389,10 +6403,11 @@ pub fn lower_match(
         if (!is_last) {
             next_block = self.new_block();
         }
-        var payload_names: [String] = [];
-        var payload_tys: [mir::MirTy] = [];
-        var payload_val_tys: [mir::MirTy] = [];
-        var payload_indices: [Int] = [];
+        var payload_bindings: [MirPayloadBinding] = [];
+        var nested_args: [ast::Pattern] = [];
+        var nested_tys: [mir::MirTy] = [];
+        var nested_vals: [mir::MirTy] = [];
+        var has_nested_arm = false;
 
         match (arm.pattern) {
             case none => {
@@ -6506,42 +6521,66 @@ pub fn lower_match(
                                                 pattern.span);
                                             return;
                                         }
-                                        var pi = 0;
-                                        while (pi < arg_patterns.len()) {
-                                            let arg = arg_patterns[pi];
-                                            match (arg.kind) {
-                                                case PVariant(binding, binding_args) => {
-                                                    match (binding_args) {
-                                                        case none => {
-                                                            var val_ty = types[pi];
-                                                            match (payload_vals) {
-                                                                case some(vals) => {
-                                                                    if (pi < vals.len()) {
-                                                                        val_ty = vals[pi];
+                                        var has_nested = false;
+                                        var ni = 0;
+                                        while (ni < arg_patterns.len()) {
+                                            if (self.pattern_is_nested(arg_patterns[ni],
+                                                types[ni])) {
+                                                has_nested = true;
+                                            }
+                                            ni = ni + 1;
+                                        }
+                                        if (has_nested) {
+                                            has_nested_arm = true;
+                                            nested_args = arg_patterns;
+                                            nested_tys = types;
+                                            match (payload_vals) {
+                                                case some(vals) => { nested_vals = vals; }
+                                                case none => { nested_vals = types; }
+                                            }
+                                        } else {
+                                            var pi = 0;
+                                            while (pi < arg_patterns.len()) {
+                                                let arg = arg_patterns[pi];
+                                                match (arg.kind) {
+                                                    case PVariant(binding, binding_args) => {
+                                                        match (binding_args) {
+                                                            case none => {
+                                                                var val_ty = types[pi];
+                                                                match (payload_vals) {
+                                                                    case some(vals) => {
+                                                                        if (pi < vals.len()) {
+                                                                            val_ty = vals[pi];
+                                                                        }
                                                                     }
+                                                                    case none => {}
                                                                 }
-                                                                case none => {}
+                                                                payload_bindings.push(
+                                                                    MirPayloadBinding {
+                                                                        name: binding.name,
+                                                                        ty: types[pi],
+                                                                        val_ty: val_ty,
+                                                                        index: pi,
+                                                                        value: scrutinee,
+                                                                        slot: 0 - 1,
+                                                                    });
                                                             }
-                                                            payload_names.push(binding.name);
-                                                            payload_tys.push(types[pi]);
-                                                            payload_val_tys.push(val_ty);
-                                                            payload_indices.push(pi);
-                                                        }
-                                                        case some(_) => {
-                                                            self.fail("nested match payload patterns are not yet supported by MIR lowering",
-                                                                arg.span);
-                                                            return;
+                                                            case some(_) => {
+                                                                self.fail("nested match payload patterns must be variant patterns",
+                                                                    arg.span);
+                                                                return;
+                                                            }
                                                         }
                                                     }
+                                                    case PWildcard => {}
+                                                    default => {
+                                                        self.fail("nested match payload patterns must be variant patterns",
+                                                            arg.span);
+                                                        return;
+                                                    }
                                                 }
-                                                case PWildcard => {}
-                                                default => {
-                                                    self.fail("nested match payload patterns are not yet supported by MIR lowering",
-                                                        arg.span);
-                                                    return;
-                                                }
+                                                pi = pi + 1;
                                             }
-                                            pi = pi + 1;
                                         }
                                     }
                                 }
@@ -6561,8 +6600,18 @@ pub fn lower_match(
                         if (fallthrough < 0) {
                             fallthrough = self.new_block();
                         }
-                        self.terminate(mir::MirTerm::TCondBr(cond, body_block,
-                            fallthrough));
+                        if (has_nested_arm) {
+                            let cont = self.new_block();
+                            self.terminate(mir::MirTerm::TCondBr(cond, cont,
+                                fallthrough));
+                            self.switch_to(cont);
+                            self.lower_pattern_args(nested_args, scrutinee,
+                                nested_tys, nested_vals, body_block, fallthrough,
+                                &var payload_bindings);
+                        } else {
+                            self.terminate(mir::MirTerm::TCondBr(cond, body_block,
+                                fallthrough));
+                        }
                     }
                     case PError => {
                         self.fail("invalid match pattern", pattern.span);
@@ -6575,18 +6624,22 @@ pub fn lower_match(
         self.switch_to(body_block);
         self.push_scope();
         var bi = 0;
-        while (bi < payload_names.len()) {
-            let ty = payload_tys[bi];
-            let value = self.temp();
-            self.emit(mir::MirInstr::IEnumPayload(value, ty, scrutinee,
-                payload_indices[bi]));
-            let slot = self.alloc_slot(ty, payload_names[bi]);
-            let address = self.emit_stack_addr(slot, ty);
-            self.emit(mir::MirInstr::IStore(ty, address, value));
+        while (bi < payload_bindings.len()) {
+            let binding = payload_bindings[bi];
+            let ty = binding.ty;
+            var slot = binding.slot;
+            if (slot < 0) {
+                let value = self.temp();
+                self.emit(mir::MirInstr::IEnumPayload(value, ty, binding.value,
+                    binding.index));
+                slot = self.alloc_slot(ty, binding.name);
+                let address = self.emit_stack_addr(slot, ty);
+                self.emit(mir::MirInstr::IStore(ty, address, value));
+            }
             self.vars.push(MirVar {
-                name: payload_names[bi],
+                name: binding.name,
                 ty: ty,
-                val_ty: payload_val_tys[bi],
+                val_ty: binding.val_ty,
                 slot: slot,
             });
             bi = bi + 1;
@@ -6613,6 +6666,249 @@ pub fn lower_match(
         }
     }
     self.switch_to(join);
+    return;
+}
+
+/// Whether a payload pattern needs its own variant test (v0.5 M23C
+/// twenty-fourth slice). A variant pattern with arguments is always nested; a
+/// bare identifier is a nested unit variant only when the payload type is a
+/// source-declared enum with that variant, otherwise it stays a binding.
+pub fn pattern_is_nested(
+    self: &var Self,
+    pattern: ast::Pattern,
+    ty: mir::MirTy,
+) -> Bool {
+    match (pattern.kind) {
+        case PVariant(name, args) => {
+            match (args) {
+                case some(_) => { return true; }
+                case none => {
+                    match (enum_type_name(ty)) {
+                        case none => { return false; }
+                        case some(canonical) => {
+                            let base = enum_base_name(canonical);
+                            match (find_enum(self.enums, base)) {
+                                case none => { return false; }
+                                case some(info) => {
+                                    if (enum_variant_index(info, name.name) >= 0) {
+                                        return true;
+                                    }
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        default => { return false; }
+    }
+}
+
+/// Materialise one payload binding at the point it is matched (v0.5 M23C
+/// twenty-fourth slice). The store belongs to the chain block so the arm body
+/// only needs the stack slot, keeping definitions textually before every use.
+pub fn bind_payload(
+    self: &var Self,
+    name: String,
+    ty: mir::MirTy,
+    val_ty: mir::MirTy,
+    index: Int,
+    value: Int,
+    bindings: &var [MirPayloadBinding],
+) -> Unit {
+    let payload = self.temp();
+    self.emit(mir::MirInstr::IEnumPayload(payload, ty, value, index));
+    let slot = self.alloc_slot(ty, name);
+    let address = self.emit_stack_addr(slot, ty);
+    self.emit(mir::MirInstr::IStore(ty, address, payload));
+    bindings.push(MirPayloadBinding {
+        name: name,
+        ty: ty,
+        val_ty: val_ty,
+        index: index,
+        value: value,
+        slot: slot,
+    });
+    return;
+}
+
+/// Lower the argument patterns of a matched variant (v0.5 M23C twenty-fourth
+/// slice). Bindings are stored immediately; nested variant arguments extract
+/// their payload and recurse, with trailing arguments continuing in a fresh
+/// block.
+pub fn lower_pattern_args(
+    self: &var Self,
+    arg_patterns: [ast::Pattern],
+    value: Int,
+    payload_tys: [mir::MirTy],
+    payload_vals: [mir::MirTy],
+    success: Int,
+    fail: Int,
+    bindings: &var [MirPayloadBinding],
+) -> Unit {
+    var i = 0;
+    while (i < arg_patterns.len()) {
+        let arg = arg_patterns[i];
+        if (self.pattern_is_nested(arg, payload_tys[i])) {
+            let payload = self.temp();
+            self.emit(mir::MirInstr::IEnumPayload(payload, payload_tys[i], value, i));
+            let has_trailing = i + 1 < arg_patterns.len();
+            var next_success = success;
+            if (has_trailing) {
+                next_success = self.new_block();
+            }
+            self.lower_pattern_chain(payload, payload_tys[i], arg, next_success,
+                fail, bindings);
+            if (!has_trailing) {
+                return;
+            }
+            self.switch_to(next_success);
+        } else {
+            match (arg.kind) {
+                case PVariant(name, args) => {
+                    match (args) {
+                        case none => {
+                            self.bind_payload(name.name, payload_tys[i],
+                                payload_vals[i], i, value, bindings);
+                        }
+                        case some(_) => {
+                            self.fail("nested match payload patterns must be variant patterns",
+                                arg.span);
+                            return;
+                        }
+                    }
+                }
+                case PWildcard => {}
+                default => {
+                    self.fail("nested match payload patterns must be variant patterns",
+                        arg.span);
+                    return;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    self.terminate(mir::MirTerm::TGoto(success));
+    return;
+}
+
+/// Recursively test one nested variant pattern (v0.5 M23C twenty-fourth slice).
+/// Success continues at `success`; a mismatched tag jumps to `fail` (the
+/// arm's fallthrough).
+pub fn lower_pattern_chain(
+    self: &var Self,
+    value: Int,
+    value_ty: mir::MirTy,
+    pattern: ast::Pattern,
+    success: Int,
+    fail: Int,
+    bindings: &var [MirPayloadBinding],
+) -> Unit {
+    match (pattern.kind) {
+        case PVariant(name, args) => {
+            var enum_name = "";
+            match (enum_type_name(value_ty)) {
+                case some(canonical) => { enum_name = canonical; }
+                case none => {
+                    self.fail("match on a non-enum value", pattern.span);
+                    return;
+                }
+            }
+            let base = enum_base_name(enum_name);
+            var tag_value = 0 - 1;
+            var payload_tys: [mir::MirTy] = [];
+            var payload_vals: [mir::MirTy] = [];
+            if (base == "Option" || base == "Result") {
+                tag_value = builtin_enum_variant_index(base, name.name);
+                if (tag_value < 0) {
+                    self.fail("unknown variant `" + name.name + "` for `" + base + "`",
+                        pattern.span);
+                    return;
+                }
+                match (builtin_variant_payload_types(enum_name, name.name)) {
+                    case none => {
+                        self.fail("cannot determine payload types for `" + enum_name
+                            + "::" + name.name + "` in MIR lowering", pattern.span);
+                        return;
+                    }
+                    case some(types) => {
+                        payload_tys = types;
+                        payload_vals = types;
+                    }
+                }
+            } else {
+                match (find_enum(self.enums, base)) {
+                    case none => {
+                        self.fail("match on a non-enum value", pattern.span);
+                        return;
+                    }
+                    case some(info) => {
+                        tag_value = enum_variant_index(info, name.name);
+                        if (tag_value < 0) {
+                            self.fail("unknown variant `" + name.name + "` for `"
+                                + info.name + "`", pattern.span);
+                            return;
+                        }
+                        match (enum_payload_types(info, name.name, self.structs,
+                            self.enums)) {
+                            case none => {
+                                self.fail("cannot determine payload types for `"
+                                    + enum_name + "::" + name.name
+                                    + "` in MIR lowering", pattern.span);
+                                return;
+                            }
+                            case some(types) => {
+                                payload_tys = types;
+                                payload_vals = types;
+                                match (substituted_payload_types(info, name.name,
+                                    enum_name, self.structs, self.enums)) {
+                                    case some(vals) => { payload_vals = vals; }
+                                    case none => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            var arg_list: [ast::Pattern] = [];
+            var has_args = false;
+            match (args) {
+                case some(items) => {
+                    arg_list = items;
+                    has_args = true;
+                    if (payload_tys.len() != items.len()) {
+                        self.fail("variant `" + name.name + "` binds "
+                            + items.len().to_string() + " payload(s), expected "
+                            + payload_tys.len().to_string(), pattern.span);
+                        return;
+                    }
+                }
+                case none => {}
+            }
+            let tag = self.temp();
+            self.emit(mir::MirInstr::IEnumTag(tag, mir::MirTy::MI64, value));
+            let expected = self.temp();
+            self.emit(mir::MirInstr::IConst(expected, mir::MirTy::MI64,
+                mir::Const::CInt(tag_value)));
+            let cond = self.temp();
+            self.emit(mir::MirInstr::ICompare(cond, mir::MirTy::MI64,
+                mir::CmpPred::CEq, tag, expected));
+            if (has_args) {
+                let cont = self.new_block();
+                self.terminate(mir::MirTerm::TCondBr(cond, cont, fail));
+                self.switch_to(cont);
+                self.lower_pattern_args(arg_list, value, payload_tys,
+                    payload_vals, success, fail, bindings);
+            } else {
+                self.terminate(mir::MirTerm::TCondBr(cond, success, fail));
+            }
+        }
+        default => {
+            self.fail("invalid nested match pattern", pattern.span);
+            return;
+        }
+    }
     return;
 }
 

@@ -1,0 +1,57 @@
+enum Item {
+    Num(Int),
+    Name(String),
+}
+
+enum Maybe<T> {
+    Yes(T),
+    No,
+}
+
+enum Wrapper {
+    Wrap(Maybe<Int>),
+    Empty,
+}
+
+enum Pair {
+    Both(Maybe<Int>, Item),
+    Neither,
+}
+
+fn show(value: Wrapper) -> Unit {
+    match (value) {
+        case Wrap(Yes(n)) => {
+            print(format("yes {}\n", n));
+        }
+        case Wrap(No) => {
+            print("no\n");
+        }
+        case Empty => {
+            print("empty\n");
+        }
+    }
+    return;
+}
+
+fn pair(value: Pair) -> Unit {
+    match (value) {
+        case Both(Yes(n), Num(m)) => {
+            print(format("pair {} {}\n", n, m));
+        }
+        case Both(_, Name(s)) => {
+            print(format("name {}\n", s));
+        }
+        case Neither => {
+            print("neither\n");
+        }
+    }
+    return;
+}
+
+fn main() -> Unit {
+    show(Wrapper::Wrap(Maybe::Yes(3)));
+    show(Wrapper::Empty);
+    pair(Pair::Both(Maybe::Yes(4), Item::Num(5)));
+    pair(Pair::Both(Maybe::Yes(9), Item::Name("x")));
+    return;
+}

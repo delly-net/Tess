@@ -1725,7 +1725,9 @@ impl<'a> Lowerer<'a> {
             } else {
                 Some(self.new_block())
             };
-            let mut payload_bindings: Vec<(String, MirTy, u32)> = Vec::new();
+            let mut payload_bindings: Vec<(String, MirTy, u32, VReg, Option<SlotId>)> =
+                Vec::new();
+            let mut nested_chain: Option<(Vec<Pattern>, Vec<MirTy>)> = None;
 
             match &arm.pattern {
                 None
@@ -1843,23 +1845,32 @@ impl<'a> Lowerer<'a> {
                                     pattern.span,
                                 ));
                             }
-                            for (payload_index, arg) in arg_patterns.iter().enumerate() {
-                                match &arg.kind {
-                                    PatternKind::Variant {
-                                        name: binding,
-                                        args: None,
-                                    } => payload_bindings.push((
-                                        binding.name.clone(),
-                                        payload_types[payload_index].clone(),
-                                        payload_index as u32,
-                                    )),
-                                    PatternKind::Wildcard => {}
-                                    _ => {
-                                        return Err(Diagnostic::error(
-                                            "E4008",
-                                            "nested match payload patterns are not yet supported by MIR lowering (M18 initial cut)",
-                                            arg.span,
-                                        ))
+                            let has_nested = arg_patterns.iter().enumerate().any(|(index, arg)| {
+                                self.pattern_is_nested(arg, &payload_types[index])
+                            });
+                            if has_nested {
+                                nested_chain = Some((arg_patterns.clone(), payload_types));
+                            } else {
+                                for (payload_index, arg) in arg_patterns.iter().enumerate() {
+                                    match &arg.kind {
+                                        PatternKind::Variant {
+                                            name: binding,
+                                            args: None,
+                                        } => payload_bindings.push((
+                                            binding.name.clone(),
+                                            payload_types[payload_index].clone(),
+                                            payload_index as u32,
+                                            scrutinee,
+                                            None,
+                                        )),
+                                        PatternKind::Wildcard => {}
+                                        _ => {
+                                            return Err(Diagnostic::error(
+                                                "E4008",
+                                                "nested match payload patterns are not yet supported by MIR lowering (M18 initial cut)",
+                                                arg.span,
+                                            ))
+                                        }
                                     }
                                 }
                             }
@@ -1885,11 +1896,32 @@ impl<'a> Lowerer<'a> {
                             rhs: expected,
                         });
                         let fallthrough = next_block.unwrap_or_else(|| self.new_block());
-                        self.terminate(Terminator::CondBr {
-                            cond,
-                            then_block: body_block,
-                            else_block: fallthrough,
-                        });
+                        match nested_chain.take() {
+                            Some((arg_patterns, payload_types)) => {
+                                let cont = self.new_block();
+                                self.terminate(Terminator::CondBr {
+                                    cond,
+                                    then_block: cont,
+                                    else_block: fallthrough,
+                                });
+                                self.switch_to(cont);
+                                self.lower_pattern_args(
+                                    &arg_patterns,
+                                    scrutinee,
+                                    &payload_types,
+                                    body_block,
+                                    fallthrough,
+                                    &mut payload_bindings,
+                                )?;
+                            }
+                            None => {
+                                self.terminate(Terminator::CondBr {
+                                    cond,
+                                    then_block: body_block,
+                                    else_block: fallthrough,
+                                });
+                            }
+                        }
                     }
                     PatternKind::Error => {
                         return Err(Diagnostic::error(
@@ -1903,21 +1935,27 @@ impl<'a> Lowerer<'a> {
 
             self.switch_to(body_block);
             self.push_scope();
-            for (binding, ty, payload_index) in payload_bindings {
-                let value = self.temp();
-                self.emit(MirInstr::EnumPayload {
-                    dst: value,
-                    ty: ty.clone(),
-                    value: scrutinee,
-                    index: payload_index,
-                });
-                let slot = self.alloc_user_slot(ty.clone(), binding.clone());
-                let address = self.emit_stack_addr(slot, ty.clone(), arm.span);
-                self.emit(MirInstr::Store {
-                    ty: ty.clone(),
-                    ptr: address,
-                    value,
-                });
+            for (binding, ty, payload_index, payload_source, prebound) in payload_bindings {
+                let slot = match prebound {
+                    Some(slot) => slot,
+                    None => {
+                        let value = self.temp();
+                        self.emit(MirInstr::EnumPayload {
+                            dst: value,
+                            ty: ty.clone(),
+                            value: payload_source,
+                            index: payload_index,
+                        });
+                        let slot = self.alloc_user_slot(ty.clone(), binding.clone());
+                        let address = self.emit_stack_addr(slot, ty.clone(), arm.span);
+                        self.emit(MirInstr::Store {
+                            ty: ty.clone(),
+                            ptr: address,
+                            value,
+                        });
+                        slot
+                    }
+                };
                 self.scopes
                     .last_mut()
                     .expect("scope")
@@ -1943,6 +1981,251 @@ impl<'a> Lowerer<'a> {
             }
         }
         self.switch_to(join);
+        Ok(())
+    }
+
+    /// Whether a payload pattern needs its own variant test (v0.5 M23C
+    /// twenty-fourth slice). A `Variant` with args is always nested; a bare
+    /// identifier is a nested unit variant only when the payload type is a
+    /// source-declared enum with that variant — otherwise it stays a binding,
+    /// matching the single-level pattern rules.
+    fn pattern_is_nested(&self, pattern: &Pattern, ty: &MirTy) -> bool {
+        match &pattern.kind {
+            PatternKind::Variant { args: Some(_), .. } => true,
+            PatternKind::Variant { name, args: None } => {
+                let MirTy::Ptr(inner) = ty else {
+                    return false;
+                };
+                let MirTy::Enum(enum_name) = inner.as_ref() else {
+                    return false;
+                };
+                self.decls
+                    .enums
+                    .get(base_type_name(enum_name))
+                    .is_some_and(|definition| {
+                        definition
+                            .variants
+                            .iter()
+                            .any(|(variant, _)| variant == &name.name)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Materialise one payload binding at the point it is matched (v0.5 M23C
+    /// twenty-fourth slice). The store belongs to the chain block so the arm
+    /// body only needs the stack slot — this keeps definitions textually
+    /// before every use, which the structural verifier requires.
+    fn bind_payload(
+        &mut self,
+        name: &str,
+        ty: &MirTy,
+        index: u32,
+        value: VReg,
+        span: Span,
+        bindings: &mut Vec<(String, MirTy, u32, VReg, Option<SlotId>)>,
+    ) -> Result<(), Diagnostic> {
+        let payload = self.temp();
+        self.emit(MirInstr::EnumPayload {
+            dst: payload,
+            ty: ty.clone(),
+            value,
+            index,
+        });
+        let slot = self.alloc_user_slot(ty.clone(), name.to_string());
+        let address = self.emit_stack_addr(slot, ty.clone(), span);
+        self.emit(MirInstr::Store {
+            ty: ty.clone(),
+            ptr: address,
+            value: payload,
+        });
+        bindings.push((name.to_string(), ty.clone(), index, value, Some(slot)));
+        Ok(())
+    }
+
+    /// Lower the argument patterns of a matched variant (v0.5 M23C
+    /// twenty-fourth slice). Bindings are stored immediately; nested variant
+    /// arguments extract their payload and recurse, with trailing arguments
+    /// continuing in a fresh block.
+    fn lower_pattern_args(
+        &mut self,
+        arg_patterns: &[Pattern],
+        value: VReg,
+        payload_types: &[MirTy],
+        success: BlockId,
+        fail: BlockId,
+        bindings: &mut Vec<(String, MirTy, u32, VReg, Option<SlotId>)>,
+    ) -> Result<(), Diagnostic> {
+        for (payload_index, arg) in arg_patterns.iter().enumerate() {
+            if self.pattern_is_nested(arg, &payload_types[payload_index]) {
+                let payload = self.temp();
+                self.emit(MirInstr::EnumPayload {
+                    dst: payload,
+                    ty: payload_types[payload_index].clone(),
+                    value,
+                    index: payload_index as u32,
+                });
+                let has_trailing = payload_index + 1 < arg_patterns.len();
+                let next_success = if has_trailing {
+                    self.new_block()
+                } else {
+                    success
+                };
+                self.lower_pattern_chain(
+                    payload,
+                    &payload_types[payload_index],
+                    arg,
+                    next_success,
+                    fail,
+                    bindings,
+                )?;
+                if !has_trailing {
+                    return Ok(());
+                }
+                self.switch_to(next_success);
+            } else {
+                match &arg.kind {
+                    PatternKind::Variant {
+                        name: binding,
+                        args: None,
+                    } => self.bind_payload(
+                        &binding.name,
+                        &payload_types[payload_index],
+                        payload_index as u32,
+                        value,
+                        arg.span,
+                        bindings,
+                    )?,
+                    PatternKind::Wildcard => {}
+                    _ => {
+                        return Err(Diagnostic::error(
+                            "E4008",
+                            "nested match payload patterns must be variant patterns",
+                            arg.span,
+                        ))
+                    }
+                }
+            }
+        }
+        self.terminate(Terminator::Goto(success));
+        Ok(())
+    }
+
+    /// Recursively test one nested variant pattern (v0.5 M23C twenty-fourth
+    /// slice). On success control continues at `success`; a mismatched tag
+    /// jumps to `fail` (the arm's fallthrough).
+    fn lower_pattern_chain(
+        &mut self,
+        value: VReg,
+        ty: &MirTy,
+        pattern: &Pattern,
+        success: BlockId,
+        fail: BlockId,
+        bindings: &mut Vec<(String, MirTy, u32, VReg, Option<SlotId>)>,
+    ) -> Result<(), Diagnostic> {
+        let PatternKind::Variant { name, args } = &pattern.kind else {
+            return Err(Diagnostic::error(
+                "E4008",
+                "invalid nested match pattern",
+                pattern.span,
+            ));
+        };
+        let enum_name = match ty {
+            MirTy::Ptr(inner) => match inner.as_ref() {
+                MirTy::Enum(enum_name) => enum_name.clone(),
+                _ => {
+                    return Err(Diagnostic::error(
+                        "E4008",
+                        "match on a non-enum value",
+                        pattern.span,
+                    ))
+                }
+            },
+            _ => {
+                return Err(Diagnostic::error(
+                    "E4008",
+                    "match on a non-enum value",
+                    pattern.span,
+                ))
+            }
+        };
+        let tag_value = self.decls.enum_tag(&enum_name, &name.name).ok_or_else(|| {
+            Diagnostic::error(
+                "E4008",
+                format!("unknown variant `{}` for `{enum_name}`", name.name),
+                pattern.span,
+            )
+        })?;
+        let payload_types = self
+            .variant_payload_types(&enum_name, &name.name, None)
+            .ok_or_else(|| {
+                Diagnostic::error(
+                    "E4008",
+                    format!(
+                        "cannot determine payload types for `{enum_name}::{}` in MIR lowering",
+                        name.name
+                    ),
+                    pattern.span,
+                )
+            })?;
+        if let Some(arg_patterns) = args {
+            if payload_types.len() != arg_patterns.len() {
+                return Err(Diagnostic::error(
+                    "E4008",
+                    format!(
+                        "variant `{}` binds {} payload(s), expected {}",
+                        name.name,
+                        arg_patterns.len(),
+                        payload_types.len()
+                    ),
+                    pattern.span,
+                ));
+            }
+        }
+        let tag = self.temp();
+        self.emit(MirInstr::EnumTag {
+            dst: tag,
+            ty: MirTy::I64,
+            value,
+        });
+        let expected = self.temp();
+        self.emit(MirInstr::Const {
+            dst: expected,
+            ty: MirTy::I64,
+            value: Const::Int(tag_value as i64),
+        });
+        let cond = self.temp();
+        self.emit(MirInstr::Compare {
+            dst: cond,
+            ty: MirTy::I64,
+            pred: CmpPred::Eq,
+            lhs: tag,
+            rhs: expected,
+        });
+        if let Some(arg_patterns) = args {
+            let cont = self.new_block();
+            self.terminate(Terminator::CondBr {
+                cond,
+                then_block: cont,
+                else_block: fail,
+            });
+            self.switch_to(cont);
+            self.lower_pattern_args(
+                arg_patterns,
+                value,
+                &payload_types,
+                success,
+                fail,
+                bindings,
+            )?;
+        } else {
+            self.terminate(Terminator::CondBr {
+                cond,
+                then_block: success,
+                else_block: fail,
+            });
+        }
         Ok(())
     }
 
