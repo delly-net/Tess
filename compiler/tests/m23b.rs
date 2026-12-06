@@ -226,7 +226,7 @@ fn unsupported_instruction_fails_closed() {
     build_driver("m23b_selfcheck_unsupported.tess", &driver);
     let output = run_driver(&driver);
     assert!(
-        output.contains("E4008: instruction `v0 = enum_new enum<Color> tag 0 []`"),
+        output.contains("E4008: instruction `array_set i64 v0, v1, v2`"),
         "unexpected fail-closed output:\n{output}"
     );
     assert!(!output.contains(".text"), "partial assembly leaked:\n{output}");

@@ -623,6 +623,9 @@ pub fn instr_dst_ty(instr: mir::MirInstr) -> mir::MirTy? {
         case IStructNew(_, ty, _) => { return some(ty); }
         case IFieldGet(_, ty, _, _) => { return some(ty); }
         case IPtrOffset(_, ty, _, _) => { return some(ty); }
+        case IEnumNew(_, ty, _, _) => { return some(ty); }
+        case IEnumTag(_, ty, _) => { return some(ty); }
+        case IEnumPayload(_, ty, _, _) => { return some(ty); }
         case ICall(dst, _, _, ret) => {
             match (dst) {
                 case some(reg) => { return some(ret); }
@@ -831,6 +834,42 @@ pub fn emit_field_set(self: &var Self, base: Int, offset: Int, value: Int) -> As
 pub fn emit_ptr_offset(self: &var Self, dst: Int, base: Int, offset: Int) -> AsmText {
     var out = self.load(base, "%rax");
     out = out + "\tleaq " + offset.to_string() + "(%rax), %rax\n";
+    out = out + self.store(dst, "%rax");
+    return asm_text(out);
+}
+
+/// `enum_new` sequence, mirroring the reference backend byte-for-byte
+/// (v0.5 M23C seventh slice): `(payload.len() + 1)` 8-byte slots, tag at
+/// offset 0, payloads at offset `8 * (i + 1)`.
+pub fn emit_enum_new(self: &var Self, dst: Int, tag: Int, payload: [Int]) -> AsmText {
+    let bytes = 8 * (payload.len() + 1);
+    var out = self.shadow_open();
+    out = out + "\tmovq $" + bytes.to_string() + ", "
+        + target::gp_reg(self.abi, 0) + "\n";
+    out = out + "\tcall tess_mir_alloc\n";
+    out = out + self.shadow_close();
+    out = out + "\tmovq %rax, %r11\n";
+    out = out + "\tmovq $" + tag.to_string() + ", (%r11)\n";
+    var i = 0;
+    while (i < payload.len()) {
+        out = out + self.load(payload[i], "%rcx");
+        out = out + "\tmovq %rcx, " + ((i + 1) * 8).to_string() + "(%r11)\n";
+        i = i + 1;
+    }
+    out = out + self.store(dst, "%r11");
+    return asm_text(out);
+}
+
+pub fn emit_enum_tag(self: &var Self, dst: Int, value: Int) -> AsmText {
+    var out = self.load(value, "%rax");
+    out = out + "\tmovq (%rax), %rax\n";
+    out = out + self.store(dst, "%rax");
+    return asm_text(out);
+}
+
+pub fn emit_enum_payload(self: &var Self, dst: Int, value: Int, index: Int) -> AsmText {
+    var out = self.load(value, "%rax");
+    out = out + "\tmovq " + ((index + 1) * 8).to_string() + "(%rax), %rax\n";
     out = out + self.store(dst, "%rax");
     return asm_text(out);
 }
@@ -1066,6 +1105,15 @@ pub fn emit_instr(self: &var Self, instr: mir::MirInstr) -> AsmText {
         }
         case IPtrOffset(dst, _, base, offset) => {
             return self.emit_ptr_offset(dst, base, offset);
+        }
+        case IEnumNew(dst, _, tag, payload) => {
+            return self.emit_enum_new(dst, tag, payload);
+        }
+        case IEnumTag(dst, _, value) => {
+            return self.emit_enum_tag(dst, value);
+        }
+        case IEnumPayload(dst, _, value, index) => {
+            return self.emit_enum_payload(dst, value, index);
         }
         case IBinary(dst, ty, op, lhs, rhs, checked) => {
             return self.emit_binary(dst, ty, op, lhs, rhs, checked);

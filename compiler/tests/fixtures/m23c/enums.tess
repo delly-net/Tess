@@ -1,0 +1,38 @@
+enum Token {
+    Number(Int),
+    Pair(Int, Int),
+    Empty,
+}
+
+fn describe(token: Token) -> Int {
+    match (token) {
+        case Number(n) => {
+            return n + 1;
+        }
+        case Pair(a, b) => {
+            return a * 10 + b;
+        }
+        case Empty => {
+            return 0;
+        }
+    }
+}
+
+fn pick(flag: Bool) -> Int {
+    match (flag) {
+        case true => {
+            return 7;
+        }
+        case false => {
+            return 9;
+        }
+    }
+}
+
+fn main() -> Unit {
+    let a = Token::Number(4);
+    let b: Token = Token::Pair(2, 3);
+    let c = Token::Empty;
+    print(format("{} {} {} {}\n", describe(a), describe(b), describe(c), pick(true)));
+    return;
+}
