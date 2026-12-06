@@ -11,7 +11,7 @@
 //!   byte-identical (fixed point).
 //!
 //! The slice also records which fixtures under `compiler/tests/fixtures/run/`
-//! the bootstrap compiler can build today. Four fixtures are known gaps; the
+//! the bootstrap compiler can build today. Three fixtures are known gaps; the
 //! baseline test lists them explicitly so a later slice that fixes one must
 //! update the list instead of silently changing coverage.
 //!
@@ -203,7 +203,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, stage2_version, "stage1/stage2 version mismatch");
     assert_eq!(stage2_version, stage3_version, "stage2/stage3 version mismatch");
     assert!(
-        stage1_version.contains("0.5.64.0"),
+        stage1_version.contains("0.5.65.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -234,7 +234,6 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
 /// requires the fixture to build successfully.
 const KNOWN_UNSUPPORTED: &[&str] = &[
     "m3/generic_trait",
-    "m7/float_char",
     "m7/generic_trait",
     "m7/lambda_unsafe",
 ];
@@ -315,8 +314,8 @@ fn bootstrap_corpus_baseline_matches_stage2_and_stage3() {
     );
     assert_eq!(
         successes.len(),
-        39,
-        "expected 39 buildable run fixtures, got {}:\n{}",
+        40,
+        "expected 40 buildable run fixtures, got {}:\n{}",
         successes.len(),
         successes.join("\n")
     );

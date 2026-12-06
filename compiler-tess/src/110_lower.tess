@@ -2445,14 +2445,36 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
             }
         }
         case EFloat(text) => {
+            // Mirror `lower_float`: the suffix wins, then a float hint, then
+            // Float64. The literal is parsed as f64 first and only rounded to
+            // f32 afterwards (v0.5 M23C twenty-fifth slice).
+            var ty = mir::MirTy::MF64;
+            var digits = text;
             if (text.ends_with("f32")) {
-                self.fail("float32 literals are not supported by the bootstrap runtime slice", expr.span);
-                return none;
+                ty = mir::MirTy::MF32;
+                digits = drop_last_char(drop_last_char(drop_last_char(text)));
+            } else if (text.ends_with("f64")) {
+                ty = mir::MirTy::MF64;
+                digits = drop_last_char(drop_last_char(drop_last_char(text)));
+            } else {
+                match (hint) {
+                    case some(value) => {
+                        let name = mir::mir_ty_text(value);
+                        if (name == "f32" || name == "f64") { ty = value; }
+                    }
+                    case none => {}
+                }
             }
-            match (f64_bits_from_text(text)) {
+            match (f64_bits_from_text(digits)) {
                 case some(bits) => {
                     let dst = self.temp();
-                    self.emit(mir::MirInstr::IConst(dst, mir::MirTy::MF64, mir::Const::CF64(bits)));
+                    if (mir::mir_ty_text(ty) == "f32") {
+                        self.emit(mir::MirInstr::IConst(dst, mir::MirTy::MF32,
+                            mir::Const::CF32(f32_bits_from_f64_bits(bits))));
+                    } else {
+                        self.emit(mir::MirInstr::IConst(dst, mir::MirTy::MF64,
+                            mir::Const::CF64(bits)));
+                    }
                     return some(dst);
                 }
                 case none => {
@@ -5793,15 +5815,45 @@ pub fn lower_cast(self: &var Self, expr: ast::Expr, inner: ast::Expr, ty: ast::T
     }
     match (self.lower_expr(inner, some(from))) {
         case some(value) => {
+            // Mirror the reference `cast_kind` exactly so the emitted MIR is
+            // byte-identical (v0.5 M23C twenty-fifth slice).
             var kind = mir::CastKind::KBitcast;
-            if (mir::mir_ty_is_integer(from) && mir::mir_ty_is_integer(to)) {
-                kind = mir::CastKind::KTrunc;
+            var supported = true;
+            if (mir::mir_ty_text(from) == mir::mir_ty_text(to)) {
+                kind = mir::CastKind::KBitcast;
+            } else if (mir::mir_ty_is_integer(from) && mir::mir_ty_is_integer(to)) {
+                if (mir_ty_int_width(to) < mir_ty_int_width(from)) {
+                    kind = mir::CastKind::KTrunc;
+                } else if (mir::mir_ty_is_signed(from)) {
+                    kind = mir::CastKind::KSExt;
+                } else {
+                    kind = mir::CastKind::KZExt;
+                }
+            } else if (mir_ty_is_char(from) && mir::mir_ty_is_integer(to)) {
+                if (mir_ty_int_width(to) < mir_ty_int_width(from)) {
+                    kind = mir::CastKind::KTrunc;
+                } else {
+                    kind = mir::CastKind::KZExt;
+                }
+            } else if (mir::mir_ty_is_integer(from) && mir_ty_is_char(to)) {
+                if (mir_ty_int_width(to) < mir_ty_int_width(from)) {
+                    kind = mir::CastKind::KTrunc;
+                } else {
+                    kind = mir::CastKind::KZExt;
+                }
             } else if (mir::mir_ty_is_integer(from) && mir_ty_is_float(to)) {
                 kind = mir::CastKind::KIntToFloat;
             } else if (mir_ty_is_float(from) && mir::mir_ty_is_integer(to)) {
                 kind = mir::CastKind::KFloatToInt;
             } else if (mir_ty_is_float(from) && mir_ty_is_float(to)) {
                 kind = mir::CastKind::KBitcast;
+            } else {
+                supported = false;
+            }
+            if (!supported) {
+                self.fail("unsupported MIR cast from " + mir::mir_ty_text(from) +
+                    " to " + mir::mir_ty_text(to), expr.span);
+                return none;
             }
             let dst = self.temp();
             self.emit(mir::MirInstr::ICast(dst, from, to, kind, value));
@@ -7092,6 +7144,27 @@ pub fn mir_ty_is_float(ty: mir::MirTy) -> Bool {
     }
 }
 
+pub fn mir_ty_is_char(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MChar => { return true; }
+        default => { return false; }
+    }
+}
+
+/// Bit width used by the cast-kind rules; `Char` is a 4-byte unsigned scalar.
+pub fn mir_ty_int_width(ty: mir::MirTy) -> Int {
+    match (ty) {
+        case MI8 => { return 8; }
+        case MU8 => { return 8; }
+        case MI16 => { return 16; }
+        case MU16 => { return 16; }
+        case MI32 => { return 32; }
+        case MU32 => { return 32; }
+        case MChar => { return 32; }
+        default => { return 64; }
+    }
+}
+
 pub fn float_digit_value(ch: String) -> Int {
     if (ch >= "0" && ch <= "9") {
         match (ch.parse_int()) {
@@ -7239,7 +7312,17 @@ pub fn float_bits_round(significand: Int, exponent: Int, round: Int, sticky: Boo
 
 /// Convert a decimal `Float64` literal into its IEEE-754 bit pattern.
 pub fn f64_bits_from_text(raw: String) -> Int? {
-    var text = raw.trim();
+    let trimmed = raw.trim();
+    // `parse_float_literal` in the reference strips `_` separators.
+    var text = "";
+    let raw_chars = trimmed.chars();
+    var c = 0;
+    while (c < raw_chars.len()) {
+        if (raw_chars[c] != "_") {
+            text = text + raw_chars[c];
+        }
+        c = c + 1;
+    }
     if (text.ends_with("f32")) {
         return none;
     }
@@ -7440,6 +7523,70 @@ pub fn f64_bits_from_text(raw: String) -> Int? {
     }
     let sticky = sticky_bit == 1 || fraction_rest != 0;
     return some(float_bits_round(s, p0, round_bit, sticky, negative));
+}
+
+/// Round an IEEE-754 binary64 bit pattern to binary32 bits, mirroring
+/// `(value as f32)` in `lower_float` (round to nearest, ties to even). Handles
+/// normals, subnormals, zero, overflow to infinity and NaN.
+pub fn f32_bits_from_f64_bits(bits: Int) -> Int {
+    let sign = (bits >> 63) & 1;
+    let exp = (bits >> 52) & 0x7FF;
+    let frac = bits & 0xFFFFFFFFFFFFF;
+    if (exp == 0x7FF) {
+        if (frac == 0) {
+            return (sign << 31) | 0x7F800000;
+        }
+        return (sign << 31) | 0x7FC00000;
+    }
+    // Every binary64 subnormal is far below the smallest binary32 subnormal.
+    if (exp == 0) {
+        return sign << 31;
+    }
+    let e = exp - 1023;
+    let sig = frac | (1 << 52);
+    if (e > 127) {
+        return (sign << 31) | 0x7F800000;
+    }
+    if (e >= 0 - 126) {
+        // Normal binary32: keep 24 significant bits (drop 29 low bits).
+        let kept = sig >> 29;
+        let rem = sig & ((1 << 29) - 1);
+        let half = 1 << 28;
+        var m = kept;
+        if (rem > half || (rem == half && (kept & 1) == 1)) {
+            m = m + 1;
+        }
+        var fexp = e + 127;
+        if (m == (1 << 24)) {
+            // Rounding carried into the next exponent.
+            m = 0;
+            fexp = fexp + 1;
+        } else {
+            // Drop the implicit leading bit from the 24-bit significand.
+            m = m - (1 << 23);
+        }
+        if (fexp >= 255) {
+            return (sign << 31) | 0x7F800000;
+        }
+        return (sign << 31) | (fexp << 23) | m;
+    }
+    // Subnormal binary32: value = sig * 2^(e-52) = m * 2^-149.
+    let shift = 0 - (e + 97);
+    if (shift > 54) {
+        return sign << 31;
+    }
+    let kept = sig >> shift;
+    let rem = sig & ((1 << shift) - 1);
+    let half = 1 << (shift - 1);
+    var m2 = kept;
+    if (rem > half || (rem == half && (kept & 1) == 1)) {
+        m2 = m2 + 1;
+    }
+    if (m2 >= (1 << 23)) {
+        // Rounded up into the smallest normal binary32.
+        return (sign << 31) | (1 << 23);
+    }
+    return (sign << 31) | m2;
 }
 
 pub fn big_bitlen_int(value: Int) -> Int {

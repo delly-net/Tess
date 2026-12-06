@@ -1,0 +1,47 @@
+// M23C twenty-fifth slice: Float32 literals and Int<->Char casts.
+//
+// `1.5f32`, Float32-annotated literals (suffix and hint) and `as` conversions
+// between Int and Char must lower identically on the reference and bootstrap
+// compilers: the suffix wins over the hint, an unsuffixed literal follows a
+// Float32/Float64 annotation, and Char is a 4-byte unsigned scalar.
+
+fn to_code(ch: Char) -> Int {
+    return ch as Int;
+}
+
+fn from_code(code: Int) -> Char {
+    return code as Char;
+}
+
+fn main() -> Unit {
+    let a: Float64 = 3.5;
+    let b = 2.0;
+    print(format("sum={} ratio={} neg={}\n", a * b + 1.0, 9.0 / 4.0, -a));
+    let suffix: Float32 = 1.5f32;
+    let hinted: Float32 = 2.5;
+    let promoted: Float64 = 1.25f64;
+    print(format("f32={} {} f64={}\n", suffix, hinted, promoted));
+    print(format("str={} {}\n", suffix.to_string(), hinted.to_string()));
+    let ch = 'A';
+    let next = from_code(to_code(ch) + 1);
+    print(format(
+        "ch={} next={} code={} upper={}\n",
+        ch,
+        next,
+        to_code(ch),
+        next.to_string()
+    ));
+    match (next) {
+        case 'B' => {
+            print("match=B\n");
+        }
+        default => {
+            print("match=other\n");
+        }
+    }
+    assert(suffix < hinted, "f32 cmp");
+    assert(ch < 'Z', "char cmp");
+    assert(to_code(next) == 66, "char to int");
+    assert(next == from_code(66), "int to char");
+    return;
+}

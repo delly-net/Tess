@@ -5288,7 +5288,7 @@ fn int_width(ty: &MirTy) -> u32 {
     match ty {
         MirTy::I8 | MirTy::U8 => 8,
         MirTy::I16 | MirTy::U16 => 16,
-        MirTy::I32 | MirTy::U32 => 32,
+        MirTy::I32 | MirTy::U32 | MirTy::Char => 32,
         _ => 64,
     }
 }
@@ -5328,6 +5328,22 @@ fn cast_kind(from: &MirTy, to: &MirTy) -> Option<CastKind> {
             CastKind::Trunc
         } else if from.is_signed() {
             CastKind::SExt
+        } else {
+            CastKind::ZExt
+        });
+    }
+    // `Char` is a 4-byte unsigned scalar; `as` accepts Char ↔ integer on both
+    // sides (v0.5 M23C twenty-fifth slice).
+    if matches!(from, MirTy::Char) && to.is_integer() {
+        return Some(if int_width(to) < int_width(from) {
+            CastKind::Trunc
+        } else {
+            CastKind::ZExt
+        });
+    }
+    if from.is_integer() && matches!(to, MirTy::Char) {
+        return Some(if int_width(to) < int_width(from) {
+            CastKind::Trunc
         } else {
             CastKind::ZExt
         });
