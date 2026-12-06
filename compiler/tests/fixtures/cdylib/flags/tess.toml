@@ -1,0 +1,14 @@
+[package]
+name = "flags"
+version = "0.3.0"
+
+[lib]
+kind = "cdylib"
+root = "src/flags.tess"
+abi = "c"
+abi-version = 1
+
+[lib.exports]
+echo_bool = { symbol = "tess_flags_echo_bool" }
+echo_char = { symbol = "tess_flags_echo_char" }
+keep = { symbol = "tess_flags_keep" }

@@ -120,6 +120,7 @@ struct Options {
     entry: Option<String>,
     print_map: bool,
     shared: bool,
+    exports: Vec<String>,
 }
 
 fn run(args: &[String]) -> Result<u8, String> {
@@ -181,6 +182,18 @@ fn run(args: &[String]) -> Result<u8, String> {
             }
             "--print-map" => options.print_map = true,
             "--shared" => options.shared = true,
+            "--export" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing value for `--export`".to_string())?;
+                options.exports.push(value.clone());
+            }
+            _ if arg.starts_with("--export=") => {
+                options
+                    .exports
+                    .push(arg["--export=".len()..].to_string());
+            }
             "--target" => {
                 index += 1;
                 let value = args
@@ -1570,7 +1583,7 @@ fn run_link(paths: &[String], options: &Options) -> Result<u8, String> {
         entry: options.entry.clone(),
         print_map: options.print_map,
         shared: options.shared,
-        exports: Vec::new(),
+        exports: options.exports.clone(),
     };
     match crate::link::link(&link_options) {
         Ok(summary) => {
@@ -2597,7 +2610,7 @@ fn print_help() {
            tessc abi diff <a.json> <b.json>
            tessc build-runtime [--target <triple>] [-o <archive>]
            tessc link [-o <output>] [--entry <symbol>] [--target <triple>]
-                      [--shared] [--print-map] <object-or-archive>...
+                      [--shared] [--export <symbol>]... [--print-map] <object-or-archive>...
            tessc res [-o <output.obj>] <script.rc>
 
          Options:
@@ -2625,6 +2638,7 @@ fn print_help() {
            --target <triple>        `build-runtime`/`link`: target triple (M22A/M22K: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc)
            --entry <symbol>         `link`: entry symbol (default `_start`; DLLs have no default entry, M22A/M22K)
            --shared                 `link`: emit a Linux `.so` (`ET_DYN`, M22F) or Windows `.dll` (`IMAGE_FILE_DLL` + `.edata` exports, M22K)
+           --export <symbol>        `link`: also export this symbol from an archive member (M22G/M23D)
            --print-map              `link`: print the resolved symbol map (M22A/M22J)
            -o, --output <path>      `res`: COFF `.rsrc` object (default `<script>.obj`, M22L)
 "

@@ -1506,7 +1506,7 @@ pub fn abi_header(package: String, abi_version: Int, hash: String, exports: [Abi
     return out;
 }
 
-pub fn abi_json_body(manifest: AbiManifest, exports: [AbiExport], structs: [AbiStruct]) -> String {
+pub fn abi_json_body(manifest: AbiManifest, exports: [AbiExport], structs: [AbiStruct], target: String) -> String {
     var out = "";
     out = out + "{\n";
     out = out + "  \"schema\": \"tess-abi/1\",\n";
@@ -1518,7 +1518,7 @@ pub fn abi_json_body(manifest: AbiManifest, exports: [AbiExport], structs: [AbiS
         version = "0.0.0";
     }
     out = out + "    \"version\": " + abi_json_string(version) + ",\n";
-    out = out + "    \"target\": \"x86_64-pc-windows-msvc\",\n";
+    out = out + "    \"target\": " + abi_json_string(target) + ",\n";
     out = out + "    \"kind\": \"cdylib\"\n";
     out = out + "  },\n";
     out = out + "  \"runtime\": {\n";
@@ -1657,12 +1657,12 @@ pub fn abi_struct_json(item: AbiStruct) -> String {
     return out;
 }
 
-pub fn abi_generate(manifest: AbiManifest, exports: [AbiExport], structs: [AbiStruct]) -> AbiArtifacts {
-    let body = abi_json_body(manifest, exports, structs);
+pub fn abi_generate(manifest: AbiManifest, exports: [AbiExport], structs: [AbiStruct], target: String) -> AbiArtifacts {
+    let body = abi_json_body(manifest, exports, structs, target);
     // Rust hashes the canonical serialization including the closing newline
     // and brace. `body` ends with `\n}` already (empty structs) or `\n}`.
     let hash = abi_hash(body);
-    let json = abi_json_body_with_hash(manifest, exports, structs, hash);
+    let json = abi_json_body_with_hash(manifest, exports, structs, hash, target);
     return AbiArtifacts {
         package: manifest.package_name,
         abi_version: manifest.abi_version,
@@ -1680,8 +1680,9 @@ pub fn abi_json_body_with_hash(
     exports: [AbiExport],
     structs: [AbiStruct],
     hash: String,
+    target: String,
 ) -> String {
-    let body = abi_json_body(manifest, exports, structs);
+    let body = abi_json_body(manifest, exports, structs, target);
     // Insert `hash` before the final `}`.
     let chars = body.chars();
     let inner = string::byte_slice(body, 0, chars.len() - 1).trim();

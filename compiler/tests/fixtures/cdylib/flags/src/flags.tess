@@ -1,0 +1,15 @@
+/// Echo a Bool (the wrapper validates `0`/`1` and bitcasts to the internal
+/// `bool` value).
+pub fn echo_bool(flag: Bool) -> Bool {
+    return flag;
+}
+
+/// Echo a Char (the wrapper validates the Unicode scalar range).
+pub fn echo_char(ch: Char) -> Char {
+    return ch;
+}
+
+/// Echo a narrow unsigned integer (no validation branch).
+pub fn keep(value: UInt8) -> UInt8 {
+    return value;
+}

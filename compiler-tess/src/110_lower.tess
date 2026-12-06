@@ -1634,6 +1634,27 @@ pub fn array_element_ty(ty: mir::MirTy) -> mir::MirTy? {
     }
 }
 
+/// `ptr<ptr<[T]>>` / `ptr<ptr<[T; N]>>` is a reference to an array; the
+/// iterable lowering loads the array pointer once before the loop (v0.5 M23D
+/// second slice, mirroring `lower_for_iterable`).
+pub fn ref_array_inner(ty: mir::MirTy) -> mir::MirTy? {
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MPtr(elem) => {
+                    match (elem) {
+                        case MArray(_) => { return some(inner); }
+                        case MArrayN(_, _) => { return some(inner); }
+                        default => { return none; }
+                    }
+                }
+                default => { return none; }
+            }
+        }
+        default => { return none; }
+    }
+}
+
 /// Repeat count of `[value; N]` (v0.5 M23C fifth slice). Mirrors the
 /// reference `lower_array_repeat` restriction to integer literals in
 /// `0..=4096`.
@@ -7025,6 +7046,17 @@ pub fn lower_for_array(
             self.fail("unknown iterable type", iter.span);
             return;
         }
+    }
+    // `for (x in &array)` iterates through a reference: load the array
+    // pointer once before the loop (mirrors `lower_for_iterable`).
+    match (ref_array_inner(array_ty)) {
+        case some(loaded_ty) => {
+            let loaded = self.temp();
+            self.emit(mir::MirInstr::ILoad(loaded, loaded_ty, array));
+            array = loaded;
+            array_ty = loaded_ty;
+        }
+        case none => {}
     }
     var elem_ty = mir::MirTy::MI64;
     match (array_element_ty(array_ty)) {

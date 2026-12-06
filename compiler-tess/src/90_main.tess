@@ -16,6 +16,7 @@ import "84_version.tess" as ver;
 import "85_runtime_src.tess" as rtsrc;
 import "87_abi.tess" as abi;
 import "87_plugin.tess" as plug;
+import "88_cdylib.tess" as cdl;
 import "100_mir.tess" as mir;
 import "110_lower.tess" as lower;
 import "120_target.tess" as target;
@@ -2163,7 +2164,12 @@ pub fn main() -> Unit {
     }
 
     if (mode == "build" && lib_flag) {
-        cli::exit(abi_build_command(manifest_path, output, emit_llvm, llvm_only, json, digest, link_args));
+        if (emit_llvm || llvm_only) {
+            eprintln("tess: LLVM output was removed in v0.5; use `--emit-asm` for cdylibs");
+            cli::exit(2);
+            return;
+        }
+        cli::exit(abi_build_command(manifest_path, output, emit_asm, debug, json, digest, link_args));
         return;
     }
 
@@ -2758,7 +2764,7 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
         print_diagnostics(source, diagx::sort_diagnostics(diags), json, digest);
         return false;
     }
-    let artifacts = abi::abi_generate(manifest, exports, structs);
+    let artifacts = abi::abi_generate(manifest, exports, structs, host_target_triple());
     let dist = plugin_join(manifest_dir, "dist");
     let lib_dir = path::join(dist, spec.alias);
     let target_dir = path::join(lib_dir, plug::plugin_target());
@@ -3109,14 +3115,66 @@ pub fn abi_link_shared(
 }
 
 pub fn abi_library_ext() -> String {
-    return "dll";
+    if (host_target_triple() == "x86_64-pc-windows-msvc") {
+        return "dll";
+    }
+    return "so";
 }
 
+pub fn abi_object_ext() -> String {
+    if (host_target_triple() == "x86_64-pc-windows-msvc") {
+        return "obj";
+    }
+    return "o";
+}
+
+/// M23D: link a self-hosted cdylib object with `tess-link --shared`, the
+/// runtime archive and the fixed `tess_abi_*` export list (M22G).
+pub fn link_shared_with_tess_link(obj_path: String, lib_path: String) -> Bool {
+    let runtime = find_runtime_archive();
+    if (runtime == "") {
+        eprintln("tess: cannot find the runtime archive; set TESS_RUNTIME_ARCHIVE or build runtime/prebuilt/" + host_target_triple());
+        return false;
+    }
+    let linker = find_tess_link_path();
+    var args: [String] = [];
+    args.push("-o");
+    args.push(lib_path);
+    args.push("--shared");
+    let names = cdl::cdl_export_names();
+    var n = 0;
+    while (n < names.len()) {
+        args.push("--export");
+        args.push(names[n]);
+        n = n + 1;
+    }
+    args.push(obj_path);
+    args.push(runtime);
+    match (process::run(linker, args)) {
+        case ok(result) => {
+            if (result.code != 0) {
+                eprintln(result.stderr);
+                return false;
+            }
+            return true;
+        }
+        case err(error) => {
+            eprintln(format("tess: cannot run tess-link `{}`: {}", linker, error.message));
+            return false;
+        }
+    }
+    return false;
+}
+
+/// M23D second slice: `build --lib` through the self-hosted MIR backend.
+/// Every export becomes a C ABI wrapper (mirroring `compiler/src/cdylib.rs`),
+/// the module is assembled with the self-hosted encoder and linked with
+/// `tess-link --shared`. No `.ll`, no generated C and no clang.
 pub fn abi_build_command(
     manifest_path: String,
     output: String,
-    emit_llvm: Bool,
-    llvm_only: Bool,
+    emit_asm: Bool,
+    debug: Bool,
     json: Bool,
     digest: Bool,
     link_args: [String],
@@ -3125,12 +3183,27 @@ pub fn abi_build_command(
         eprintln("tess: manifest not found: " + manifest_path + " (pass --manifest <path>)");
         return 2;
     }
+    if (debug) {
+        eprintln("tess: E4020: debug information is not supported for shared objects by the self-hosted bootstrap path yet");
+        return 1;
+    }
+    if (link_args.len() > 0) {
+        eprintln("tess: E4020: `--link-arg` is not supported by the self-hosted bootstrap cdylib path");
+        return 1;
+    }
+    let target = host_target_triple();
+    if (target != "x86_64-unknown-linux-gnu" && target != "x86_64-pc-windows-msvc") {
+        eprintln("tess: E4020: bootstrap cdylib code generation supports x86_64 Linux and Windows only; target `"
+            + target + "` is on the migration list");
+        return 1;
+    }
+    let windows = target == "x86_64-pc-windows-msvc";
     match (abi_load_project(manifest_path, json, digest)) {
         case none => {
             return 1;
         }
         case some(project) => {
-            let artifacts = abi::abi_generate(project.manifest, project.exports, project.structs);
+            let artifacts = abi::abi_generate(project.manifest, project.exports, project.structs, target);
             let dir = path::dirname(manifest_path);
             var dist = output;
             if (dist == "") {
@@ -3153,52 +3226,61 @@ pub fn abi_build_command(
             if (!abi_write(json_path, artifacts.manifest_json)) {
                 return 2;
             }
-            let export_path = path::join(lib_dir, "exports.c");
-            let info_path = path::join(lib_dir, "abi_info.c");
-            if (!abi_write(export_path, artifacts.export_c)) {
-                return 2;
-            }
-            if (!abi_write(info_path, artifacts.info_c)) {
-                return 2;
-            }
-            let options = cg::CgOptions {
-                debug: false,
-                json_errors: false,
-                source_file: manifest_path,
-                test_mode: false,
-                lib_mode: true,
-                externs: [],
-                bridge: "",
-            };
-            let generated = cg::cg_compile_program_with(project.program, project.sema, options);
-            if (generated.failed) {
-                print_diagnostics(manifest_path, diagx::sort_diagnostics(generated.diagnostics), json, digest);
-                return 1;
-            }
-            let ll_path = path::join(lib_dir, artifacts.package + ".ll");
-            if (!abi_write(ll_path, generated.ir)) {
-                return 2;
-            }
             let lib_path = path::join(lib_dir, artifacts.package + "." + abi_library_ext());
-            if (llvm_only) {
-                print("emitted " + ll_path + "\n");
-                return 0;
-            }
-            let runtime = find_runtime_path(lib_path);
-            if (runtime == "") {
-                eprintln("tess: cannot generate runtime.c; set TESS_RUNTIME_C");
-                return 2;
-            }
-            let clang = find_clang_path();
-            var linked = abi_link_shared(clang, lib_path, ll_path, export_path, info_path, runtime, link_args, 0);
-            if (!linked) {
-                linked = abi_link_shared(clang, lib_path, ll_path, export_path, info_path, runtime, link_args, 1);
-            }
-            if (!linked) {
+
+            let lowered = lower::lower_program(project.program, target);
+            if (!lowered.succeeded) {
+                var le = 0;
+                while (le < lowered.errors.len()) {
+                    eprintln("tess: " + lowered.errors[le]);
+                    le = le + 1;
+                }
                 return 1;
             }
-            if (emit_llvm) {
-                print("emitted " + ll_path + "\n");
+            var module = lowered.program;
+            let built = cdl::cdl_build(&var module, project.exports, artifacts.manifest_json,
+                artifacts.abi_version, ast::span_new(1, 1, 1, 1), windows);
+            if (built.error != "") {
+                eprintln("tess: " + built.error);
+                return 1;
+            }
+            let emitted = asm::emit_module(module, false);
+            if (emitted.errors.len() > 0) {
+                var ae = 0;
+                while (ae < emitted.errors.len()) {
+                    eprintln("tess: " + emitted.errors[ae]);
+                    ae = ae + 1;
+                }
+                return 1;
+            }
+            let asm_text = emitted.text + built.abi_info;
+            if (emit_asm) {
+                let asm_path = abi_replace_ext(lib_path, "s");
+                if (!abi_write(asm_path, asm_text)) {
+                    return 2;
+                }
+            }
+
+            var object = obj::write_elf(asm_text);
+            if (windows) {
+                object = obj::write_coff(asm_text);
+            }
+            if (object.error != "") {
+                eprintln("tess: " + object.error);
+                return 2;
+            }
+            let obj_path = abi_replace_ext(lib_path, abi_object_ext());
+            match (fs::write_bytes(obj_path, object.bytes)) {
+                case ok(_) => {}
+                case err(error) => {
+                    eprintln(format("tess: cannot write {}: {}", obj_path, error.message));
+                    return 2;
+                }
+            }
+            let linked = link_shared_with_tess_link(obj_path, lib_path);
+            remove_if_exists(obj_path);
+            if (!linked) {
+                return 2;
             }
             print("built " + lib_path + "\n");
             print("emitted " + header_path + "\n");

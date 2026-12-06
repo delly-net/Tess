@@ -1,0 +1,1016 @@
+/// v0.5 M23D second slice: self-hosted cdylib export wrappers.
+///
+/// The bootstrap mirror of `compiler/src/cdylib.rs`. Every `tess.toml` export
+/// becomes a `TessStatus` wrapper that follows the v0.3 generated C wrapper
+/// semantics: a libc `setjmp` panic boundary on the runtime guard buffer,
+/// argument validation, copy/coercion of borrowed strings and slices,
+/// `Result` unpacking and temporary release. `tess_abi_version` is a small
+/// MIR function; `tess_abi_info` returns the 16-byte view in `rax:rdx`, which
+/// MIR cannot express (aggregate returns use a hidden sret), so it is emitted
+/// as a hand-written assembly block appended after the module assembly.
+///
+/// Win64 view parameters arrive by reference (the caller owns the 16-byte
+/// `TessStrView`/`TessSliceView`), matching M22Q; Linux SysV passes
+/// `{data, len}` in two integer registers. The caller turns the module into
+/// an ELF64/COFF object with the self-hosted assembler and links it with
+/// `tess-link --shared`.
+
+import "15_ast.tess" as ast;
+import "87_abi.tess" as abi;
+import "100_mir.tess" as mir;
+import "150_obj.tess" as obj;
+
+pub fn cdl_msg_bool() -> String {
+    return "Bool parameter must be 0 or 1";
+}
+
+pub fn cdl_msg_char() -> String {
+    return "Char parameter is not a Unicode scalar";
+}
+
+pub fn cdl_msg_str() -> String {
+    return "string view length must be non-negative";
+}
+
+pub fn cdl_msg_slice() -> String {
+    return "slice length must be non-negative";
+}
+
+/// Runtime ABI helpers exported by every Tess cdylib (M22G). Ordered
+/// lexicographically; `tess-link` sorts and de-duplicates requested exports
+/// again, so the order only mirrors the reference list.
+pub fn cdl_export_names() -> [String] {
+    var names: [String] = [];
+    names.push("tess_abi_array_release");
+    names.push("tess_abi_array_view");
+    names.push("tess_abi_info");
+    names.push("tess_abi_last_error");
+    names.push("tess_abi_string_release");
+    names.push("tess_abi_string_view");
+    names.push("tess_abi_version");
+    return names;
+}
+
+// ---------------------------------------------------------------------------
+// Wrapper MIR builder
+// ---------------------------------------------------------------------------
+
+/// One validation message was used by a wrapper. The reference stores a
+/// `BTreeSet<&str>`, so the emitted order is by message text: Bool, Char,
+/// slice, string (the four literals above sort in that order).
+pub struct CdlMessages {
+    pub var bool_used: Bool,
+    pub var char_used: Bool,
+    pub var str_used: Bool,
+    pub var slice_used: Bool,
+}
+
+pub fn cdl_messages_new() -> CdlMessages {
+    return CdlMessages {
+        bool_used: false,
+        char_used: false,
+        str_used: false,
+        slice_used: false,
+    };
+}
+
+pub fn cdl_mark_message(used: &var CdlMessages, message: String) -> Unit {
+    if (message == cdl_msg_bool()) {
+        used.bool_used = true;
+    } else if (message == cdl_msg_char()) {
+        used.char_used = true;
+    } else if (message == cdl_msg_str()) {
+        used.str_used = true;
+    } else {
+        used.slice_used = true;
+    }
+    return;
+}
+
+/// One parameter plan, mirroring `Plan` in `compiler/src/cdylib.rs`. A struct
+/// keeps the bootstrap MIR lowering of this module inside the supported
+/// subset (enum payloads of module-qualified struct types are not exercised
+/// elsewhere in the bootstrap sources).
+pub struct CdlPlan {
+    /// `scalar`, `str`, `slice`, `structref`, `strview` or `sliceview`.
+    pub var kind: String,
+    /// Scalar/struct register, or the view register / data register.
+    pub var a: Int,
+    /// String/slice length register.
+    pub var b: Int,
+    /// Scalar ABI type or slice element ABI type.
+    pub var abi: abi::AbiTy,
+    /// Scalar MIR type or slice element MIR type.
+    pub var mir_ty: mir::MirTy,
+    /// Struct name for `structref`.
+    pub var name: String,
+}
+
+pub fn cdl_plan(
+    kind: String,
+    a: Int,
+    b: Int,
+    ty: abi::AbiTy,
+    mir_ty: mir::MirTy,
+    name: String,
+) -> CdlPlan {
+    return CdlPlan {
+        kind: kind,
+        a: a,
+        b: b,
+        abi: ty,
+        mir_ty: mir_ty,
+        name: name,
+    };
+}
+
+/// A produced argument register and its MIR type.
+pub struct CdlValue {
+    pub var reg: Int,
+    pub var ty: mir::MirTy,
+}
+
+pub fn cdl_value(reg: Int, ty: mir::MirTy) -> CdlValue {
+    return CdlValue { reg: reg, ty: ty };
+}
+
+/// A temporary that the wrapper releases after the internal call.
+pub struct CdlRelease {
+    pub var is_string: Bool,
+    pub var value: Int,
+}
+
+pub fn cdl_release(is_string: Bool, value: Int) -> CdlRelease {
+    return CdlRelease { is_string: is_string, value: value };
+}
+
+pub struct CdlBuilder {
+    pub var symbol: String,
+    pub var params: [mir::MirParam],
+    pub var ret: mir::MirTy,
+    pub var blocks: [mir::MirBlock],
+    pub var locals: [mir::MirLocal],
+    pub var span: ast::Span,
+    pub var export: Bool,
+    pub var next_reg: Int,
+    pub var next_slot: Int,
+    pub var current: Int,
+}
+
+pub fn cdl_new(symbol: String, ret: mir::MirTy, span: ast::Span, export: Bool) -> CdlBuilder {
+    let params: [mir::MirParam] = [];
+    var blocks: [mir::MirBlock] = [];
+    let instrs: [mir::MirInstr] = [];
+    blocks.push(mir::MirBlock {
+        label: 0,
+        instrs: instrs,
+        term: mir::MirTerm::TUnreachable,
+    });
+    let locals: [mir::MirLocal] = [];
+    return CdlBuilder {
+        symbol: symbol,
+        params: params,
+        ret: ret,
+        blocks: blocks,
+        locals: locals,
+        span: span,
+        export: export,
+        next_reg: 0,
+        next_slot: 0,
+        current: 0,
+    };
+}
+
+impl CdlBuilder {
+pub fn cdl_add_param(self: &var Self, name: String, ty: mir::MirTy) -> Int {
+    let reg = self.params.len();
+    self.params.push(mir::MirParam { reg: reg, ty: ty, name: name });
+    self.next_reg = self.params.len();
+    return reg;
+}
+
+pub fn cdl_temp(self: &var Self) -> Int {
+    let reg = self.next_reg;
+    self.next_reg = self.next_reg + 1;
+    return reg;
+}
+
+pub fn cdl_emit(self: &var Self, instr: mir::MirInstr) -> Unit {
+    self.blocks[self.current].instrs.push(instr);
+    return;
+}
+
+pub fn cdl_terminate(self: &var Self, term: mir::MirTerm) -> Unit {
+    self.blocks[self.current].term = term;
+    return;
+}
+
+pub fn cdl_new_block(self: &var Self) -> Int {
+    let label = self.blocks.len();
+    let instrs: [mir::MirInstr] = [];
+    self.blocks.push(mir::MirBlock {
+        label: label,
+        instrs: instrs,
+        term: mir::MirTerm::TUnreachable,
+    });
+    return label;
+}
+
+pub fn cdl_switch_to(self: &var Self, block: Int) -> Unit {
+    self.current = block;
+    return;
+}
+
+pub fn cdl_slot(self: &var Self, ty: mir::MirTy, name: String) -> Int {
+    let slot = self.next_slot;
+    self.next_slot = self.next_slot + 1;
+    self.locals.push(mir::MirLocal { slot: slot, ty: ty, name: name });
+    return slot;
+}
+
+pub fn cdl_stack_addr(self: &var Self, slot: Int, pointee: mir::MirTy) -> Int {
+    let dst = self.cdl_temp();
+    self.cdl_emit(mir::MirInstr::IStackAddr(dst, mir::MirTy::MPtr(pointee), slot));
+    return dst;
+}
+
+pub fn cdl_global_addr(self: &var Self, symbol: String) -> Int {
+    let dst = self.cdl_temp();
+    self.cdl_emit(mir::MirInstr::IGlobalAddr(dst, mir::MirTy::MPtr(mir::MirTy::MU8), symbol));
+    return dst;
+}
+
+pub fn cdl_load(self: &var Self, ty: mir::MirTy, ptr: Int) -> Int {
+    let dst = self.cdl_temp();
+    self.cdl_emit(mir::MirInstr::ILoad(dst, ty, ptr));
+    return dst;
+}
+
+pub fn cdl_store(self: &var Self, ty: mir::MirTy, ptr: Int, value: Int) -> Unit {
+    self.cdl_emit(mir::MirInstr::IStore(ty, ptr, value));
+    return;
+}
+
+pub fn cdl_ptr_offset(self: &var Self, base: Int, offset: Int, ty: mir::MirTy) -> Int {
+    let dst = self.cdl_temp();
+    self.cdl_emit(mir::MirInstr::IPtrOffset(dst, ty, base, offset));
+    return dst;
+}
+
+pub fn cdl_const_i64(self: &var Self, value: Int) -> Int {
+    let dst = self.cdl_temp();
+    self.cdl_emit(mir::MirInstr::IConst(dst, mir::MirTy::MI64, mir::Const::CInt(value)));
+    return dst;
+}
+
+pub fn cdl_const_i32(self: &var Self, value: Int) -> Int {
+    let dst = self.cdl_temp();
+    self.cdl_emit(mir::MirInstr::IConst(dst, mir::MirTy::MI32, mir::Const::CInt(value)));
+    return dst;
+}
+
+pub fn cdl_const_u8(self: &var Self, value: Int) -> Int {
+    let dst = self.cdl_temp();
+    self.cdl_emit(mir::MirInstr::IConst(dst, mir::MirTy::MU8, mir::Const::CUInt(value)));
+    return dst;
+}
+
+pub fn cdl_const_u32(self: &var Self, value: Int) -> Int {
+    let dst = self.cdl_temp();
+    self.cdl_emit(mir::MirInstr::IConst(dst, mir::MirTy::MU32, mir::Const::CUInt(value)));
+    return dst;
+}
+
+pub fn cdl_compare(self: &var Self, ty: mir::MirTy, pred: mir::CmpPred, lhs: Int, rhs: Int) -> Int {
+    let dst = self.cdl_temp();
+    self.cdl_emit(mir::MirInstr::ICompare(dst, ty, pred, lhs, rhs));
+    return dst;
+}
+
+pub fn cdl_cast(
+    self: &var Self,
+    value: Int,
+    from: mir::MirTy,
+    to: mir::MirTy,
+    kind: mir::CastKind,
+) -> Int {
+    let dst = self.cdl_temp();
+    self.cdl_emit(mir::MirInstr::ICast(dst, from, to, kind, value));
+    return dst;
+}
+
+pub fn cdl_call(self: &var Self, symbol: String, args: [Int], ret: mir::MirTy) -> Int {
+    let dst = self.cdl_temp();
+    self.cdl_emit(mir::MirInstr::ICall(some(dst), symbol, args, ret));
+    return dst;
+}
+
+pub fn cdl_call_unit(self: &var Self, symbol: String, args: [Int]) -> Unit {
+    self.cdl_emit(mir::MirInstr::ICall(none, symbol, args, mir::MirTy::MUnit));
+    return;
+}
+
+pub fn cdl_function(self: &Self) -> mir::MirFunction {
+    return mir::MirFunction {
+        symbol: self.symbol,
+        params: self.params,
+        ret: self.ret,
+        blocks: self.blocks,
+        locals: self.locals,
+        span: self.span,
+        export: self.export,
+    };
+}
+
+}
+
+// ---------------------------------------------------------------------------
+// ABI type helpers
+// ---------------------------------------------------------------------------
+
+/// `abi_mir_ty` in `compiler/src/cdylib.rs`: value representation of an ABI
+/// type. References and results return `none` because they are handled by the
+/// plan/return logic instead of being passed as values.
+pub fn cdl_abi_mir_ty(ty: abi::AbiTy) -> mir::MirTy? {
+    if (ty.kind == "bool") { return some(mir::MirTy::MU8); }
+    if (ty.kind == "char") { return some(mir::MirTy::MU32); }
+    if (ty.kind == "int") {
+        if (ty.name == "Int8") { return some(mir::MirTy::MI8); }
+        if (ty.name == "Int16") { return some(mir::MirTy::MI16); }
+        if (ty.name == "Int32") { return some(mir::MirTy::MI32); }
+        if (ty.name == "Int64") { return some(mir::MirTy::MI64); }
+        if (ty.name == "UInt8") { return some(mir::MirTy::MU8); }
+        if (ty.name == "UInt16") { return some(mir::MirTy::MU16); }
+        if (ty.name == "UInt32") { return some(mir::MirTy::MU32); }
+        if (ty.name == "UInt64") { return some(mir::MirTy::MU64); }
+        return none;
+    }
+    if (ty.kind == "float") {
+        if (ty.name == "Float32") { return some(mir::MirTy::MF32); }
+        return some(mir::MirTy::MF64);
+    }
+    if (ty.kind == "stro") { return some(mir::MirTy::MString); }
+    if (ty.kind == "array") {
+        let inner = abi::abi_ty(ty.inner_kind, ty.inner_name, false, "", "");
+        match (cdl_abi_mir_ty(inner)) {
+            case some(value) => { return some(mir::MirTy::MPtr(mir::MirTy::MArray(value))); }
+            case none => { return none; }
+        }
+    }
+    if (ty.kind == "structref") {
+        return some(mir::MirTy::MPtr(mir::MirTy::MStruct(ty.name)));
+    }
+    return none;
+}
+
+pub fn cdl_scalar_mir_ty(ty: abi::AbiTy) -> mir::MirTy? {
+    if (ty.kind == "bool" || ty.kind == "char" || ty.kind == "int" || ty.kind == "float") {
+        return cdl_abi_mir_ty(ty);
+    }
+    return none;
+}
+
+pub fn cdl_message_label(message: String) -> String {
+    if (message == cdl_msg_bool()) { return ".Ltess_cdylib_msg_bool"; }
+    if (message == cdl_msg_char()) { return ".Ltess_cdylib_msg_char"; }
+    if (message == cdl_msg_str()) { return ".Ltess_cdylib_msg_str"; }
+    return ".Ltess_cdylib_msg_slice";
+}
+
+// ---------------------------------------------------------------------------
+// Wrapper construction
+// ---------------------------------------------------------------------------
+
+pub struct CdlWrapperOut {
+    pub var func: mir::MirFunction?,
+    pub var error: String,
+    pub var used: CdlMessages,
+}
+
+pub fn cdl_wrapper_error(message: String) -> CdlWrapperOut {
+    let empty: mir::MirFunction? = none;
+    return CdlWrapperOut {
+        func: empty,
+        error: message,
+        used: cdl_messages_new(),
+    };
+}
+
+pub fn cdl_wrapper_ok(function: mir::MirFunction, used: CdlMessages) -> CdlWrapperOut {
+    return CdlWrapperOut { func: some(function), error: "", used: used };
+}
+
+pub fn cdl_merge_messages(total: &var CdlMessages, other: CdlMessages) -> Unit {
+    if (other.bool_used) { total.bool_used = true; }
+    if (other.char_used) { total.char_used = true; }
+    if (other.str_used) { total.str_used = true; }
+    if (other.slice_used) { total.slice_used = true; }
+    return;
+}
+
+impl CdlBuilder {
+/// Emit one validation branch: `cond` true jumps to a block that records
+/// `message` through `tess_ffi_set_invalid` and returns status 2.
+pub fn cdl_guard_check(
+    self: &var Self,
+    cond: Int,
+    message: String,
+    used: &var CdlMessages,
+) -> Unit {
+    cdl_mark_message(used, message);
+    let invalid = self.cdl_new_block();
+    let next = self.cdl_new_block();
+    self.cdl_terminate(mir::MirTerm::TCondBr(cond, invalid, next));
+    self.cdl_switch_to(invalid);
+    let address = self.cdl_global_addr(cdl_message_label(message));
+    self.cdl_call_unit("tess_ffi_set_invalid", [address]);
+    let two = self.cdl_const_i32(2);
+    self.cdl_terminate(mir::MirTerm::TReturn(some(two)));
+    self.cdl_switch_to(next);
+    return;
+}
+
+pub fn cdl_emit_releases(self: &var Self, releases: [CdlRelease]) -> Unit {
+    var i = 0;
+    while (i < releases.len()) {
+        if (releases[i].is_string) {
+            self.cdl_call_unit("tess_str_release", [releases[i].value]);
+        } else {
+            self.cdl_call_unit("tess_array_release", [releases[i].value]);
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+pub fn cdl_finish_success(self: &var Self, releases: [CdlRelease]) -> Unit {
+    self.cdl_call_unit("tess_ffi_guard_disarm", []);
+    self.cdl_emit_releases(releases);
+    let zero = self.cdl_const_i32(0);
+    self.cdl_terminate(mir::MirTerm::TReturn(some(zero)));
+    return;
+}
+
+}
+
+/// `build_wrapper` in `compiler/src/cdylib.rs`: plan the C ABI parameters,
+/// open the panic boundary, validate, marshal the arguments, call the
+/// internal `tess_fn_<name>` function and unpack the result.
+pub fn cdl_build_wrapper(
+    export: abi::AbiExport,
+    internal_params: [mir::MirTy],
+    internal_ret: mir::MirTy,
+    span: ast::Span,
+    windows_views: Bool,
+) -> CdlWrapperOut {
+    var used = cdl_messages_new();
+    var plans: [CdlPlan] = [];
+    var builder = cdl_new(export.symbol, mir::MirTy::MI32, span, true);
+
+    var p = 0;
+    while (p < export.params.len()) {
+        let param = export.params[p];
+        let index = builder.params.len();
+        if (param.ty.kind == "bool" || param.ty.kind == "char"
+            || param.ty.kind == "int" || param.ty.kind == "float") {
+            match (cdl_scalar_mir_ty(param.ty)) {
+                case some(value) => {
+                    builder.cdl_add_param(param.name, value);
+                    plans.push(cdl_plan("scalar", index, 0, param.ty, value, ""));
+                }
+                case none => {
+                    return cdl_wrapper_error("E4008: cdylib parameter `" + param.name
+                        + "` type " + abi::abi_ty_text(param.ty) + " is not supported");
+                }
+            }
+        } else if (param.ty.kind == "strref") {
+            if (windows_views) {
+                builder.cdl_add_param(param.name + "_view",
+                    mir::MirTy::MPtr(mir::MirTy::MPtr(mir::MirTy::MU8)));
+                plans.push(cdl_plan("strview", index, 0,
+                    abi::abi_ty("", "", false, "", ""), mir::MirTy::MUnit, ""));
+            } else {
+                builder.cdl_add_param(param.name + "_ptr", mir::MirTy::MPtr(mir::MirTy::MU8));
+                builder.cdl_add_param(param.name + "_len", mir::MirTy::MI64);
+                plans.push(cdl_plan("str", index, index + 1,
+                    abi::abi_ty("", "", false, "", ""), mir::MirTy::MUnit, ""));
+            }
+        } else if (param.ty.kind == "slice") {
+            let elem = abi::abi_ty(param.ty.inner_kind, param.ty.inner_name, false, "", "");
+            var elem_mir = mir::MirTy::MUnit;
+            match (cdl_scalar_mir_ty(elem)) {
+                case some(value) => { elem_mir = value; }
+                case none => {
+                    return cdl_wrapper_error(
+                        "E4008: slice elements must be scalars for cdylib generation");
+                }
+            }
+            if (windows_views) {
+                builder.cdl_add_param(param.name + "_view",
+                    mir::MirTy::MPtr(mir::MirTy::MPtr(mir::MirTy::MU8)));
+                plans.push(cdl_plan("sliceview", index, 0, elem, elem_mir, ""));
+            } else {
+                builder.cdl_add_param(param.name + "_ptr", mir::MirTy::MPtr(mir::MirTy::MU8));
+                builder.cdl_add_param(param.name + "_len", mir::MirTy::MI64);
+                plans.push(cdl_plan("slice", index, index + 1, elem, elem_mir, ""));
+            }
+        } else if (param.ty.kind == "structref") {
+            builder.cdl_add_param(param.name, mir::MirTy::MPtr(mir::MirTy::MStruct(param.ty.name)));
+            plans.push(cdl_plan("structref", index, 0,
+                abi::abi_ty("", "", false, "", ""), mir::MirTy::MUnit, param.ty.name));
+        } else {
+            return cdl_wrapper_error("E4008: cdylib parameter `" + param.name
+                + "` type " + abi::abi_ty_text(param.ty) + " is not supported");
+        }
+        p = p + 1;
+    }
+
+    // Return value passed through the C ABI out pointer (if any).
+    var out_value: mir::MirTy? = none;
+    if (export.ret.kind == "result") {
+        let inner = abi::abi_ty(export.ret.inner_kind, export.ret.inner_name, false, "", "");
+        if (inner.kind != "unit") {
+            match (cdl_abi_mir_ty(inner)) {
+                case some(value) => { out_value = some(value); }
+                case none => {
+                    return cdl_wrapper_error(
+                        "E4008: `Result` payload is not cdylib-compatible");
+                }
+            }
+        }
+    } else if (export.ret.kind != "unit") {
+        match (cdl_abi_mir_ty(export.ret)) {
+            case some(value) => { out_value = some(value); }
+            case none => {
+                return cdl_wrapper_error("E4008: return type "
+                    + abi::abi_ty_text(export.ret) + " is not cdylib-compatible");
+            }
+        }
+    }
+    var out_reg: Int? = none;
+    match (out_value) {
+        case some(value) => {
+            let reg = builder.cdl_add_param("out_ret", mir::MirTy::MPtr(value));
+            out_reg = some(reg);
+        }
+        case none => {}
+    }
+
+    // Win64: view parameters arrive as pointers to the 16-byte view; load
+    // `{data, len}` here and continue on the shared Str/Slice path.
+    var resolved: [CdlPlan] = [];
+    var rp = 0;
+    while (rp < plans.len()) {
+        let plan = plans[rp];
+        if (plan.kind == "strview") {
+            let view = plan.a;
+            let data = builder.cdl_load(mir::MirTy::MPtr(mir::MirTy::MU8), view);
+            let len_addr = builder.cdl_ptr_offset(view, 8, mir::MirTy::MPtr(mir::MirTy::MI64));
+            let len = builder.cdl_load(mir::MirTy::MI64, len_addr);
+            resolved.push(cdl_plan("str", data, len,
+                abi::abi_ty("", "", false, "", ""), mir::MirTy::MUnit, ""));
+        } else if (plan.kind == "sliceview") {
+            let view = plan.a;
+            let data = builder.cdl_load(mir::MirTy::MPtr(mir::MirTy::MU8), view);
+            let len_addr = builder.cdl_ptr_offset(view, 8, mir::MirTy::MPtr(mir::MirTy::MI64));
+            let len = builder.cdl_load(mir::MirTy::MI64, len_addr);
+            resolved.push(cdl_plan("slice", data, len, plan.abi, plan.mir_ty, ""));
+        } else {
+            resolved.push(plan);
+        }
+        rp = rp + 1;
+    }
+    plans = resolved;
+
+    // Panic boundary: `setjmp(*tess_ffi_jmp_buffer())`.
+    let buffer = builder.cdl_call("tess_ffi_jmp_buffer", [],
+        mir::MirTy::MPtr(mir::MirTy::MU8));
+    let jump = builder.cdl_call("setjmp", [buffer], mir::MirTy::MI32);
+    let zero = builder.cdl_const_i32(0);
+    let panicking = builder.cdl_compare(mir::MirTy::MI32, mir::CmpPred::CNe, jump, zero);
+    let panic_block = builder.cdl_new_block();
+    let checks_block = builder.cdl_new_block();
+    builder.cdl_terminate(mir::MirTerm::TCondBr(panicking, panic_block, checks_block));
+    builder.cdl_switch_to(panic_block);
+    let one = builder.cdl_const_i32(1);
+    builder.cdl_terminate(mir::MirTerm::TReturn(some(one)));
+    builder.cdl_switch_to(checks_block);
+
+    var vp = 0;
+    while (vp < plans.len()) {
+        let plan = plans[vp];
+        if (plan.kind == "scalar") {
+            if (plan.abi.kind == "bool") {
+                let limit = builder.cdl_const_u8(1);
+                let over = builder.cdl_compare(mir::MirTy::MU8, mir::CmpPred::CGt,
+                    plan.a, limit);
+                builder.cdl_guard_check(over, cdl_msg_bool(), &var used);
+            } else if (plan.abi.kind == "char") {
+                let limit = builder.cdl_const_u32(1114111);
+                let over = builder.cdl_compare(mir::MirTy::MU32, mir::CmpPred::CGt,
+                    plan.a, limit);
+                builder.cdl_guard_check(over, cdl_msg_char(), &var used);
+            }
+        } else if (plan.kind == "str" || plan.kind == "slice") {
+            let zero_len = builder.cdl_const_i64(0);
+            let negative = builder.cdl_compare(mir::MirTy::MI64, mir::CmpPred::CLt,
+                plan.b, zero_len);
+            if (plan.kind == "str") {
+                builder.cdl_guard_check(negative, cdl_msg_str(), &var used);
+            } else {
+                builder.cdl_guard_check(negative, cdl_msg_slice(), &var used);
+            }
+        }
+        vp = vp + 1;
+    }
+
+    builder.cdl_call_unit("tess_ffi_guard_arm", []);
+
+    var call_args: [Int] = [];
+    var releases: [CdlRelease] = [];
+    var mp = 0;
+    while (mp < plans.len()) {
+        let plan = plans[mp];
+        let index = mp;
+        var produced = cdl_value(plan.a, plan.mir_ty);
+        if (plan.kind == "scalar") {
+            if (plan.abi.kind == "bool") {
+                let value = builder.cdl_cast(plan.a, mir::MirTy::MU8, mir::MirTy::MBool,
+                    mir::CastKind::KBitcast);
+                produced = cdl_value(value, mir::MirTy::MBool);
+            } else if (plan.abi.kind == "char") {
+                let value = builder.cdl_cast(plan.a, mir::MirTy::MU32, mir::MirTy::MChar,
+                    mir::CastKind::KBitcast);
+                produced = cdl_value(value, mir::MirTy::MChar);
+            }
+        } else if (plan.kind == "str") {
+            let copy = builder.cdl_call("tess_str_new", [plan.a, plan.b], mir::MirTy::MString);
+            let slot = builder.cdl_slot(mir::MirTy::MString, "arg" + index.to_string());
+            let addr = builder.cdl_stack_addr(slot, mir::MirTy::MString);
+            builder.cdl_store(mir::MirTy::MString, addr, copy);
+            releases.push(cdl_release(true, copy));
+            produced = cdl_value(addr, mir::MirTy::MPtr(mir::MirTy::MString));
+        } else if (plan.kind == "slice") {
+            let info = abi::abi_slice_elem(plan.abi);
+            let size = builder.cdl_const_i64(info.size);
+            let strings = builder.cdl_const_i32(info.is_string);
+            let array_ty = mir::MirTy::MPtr(mir::MirTy::MArray(plan.mir_ty));
+            let copy = builder.cdl_call("tess_array_from_view",
+                [plan.a, plan.b, size, strings], array_ty);
+            let slot = builder.cdl_slot(array_ty, "arg" + index.to_string());
+            let addr = builder.cdl_stack_addr(slot, array_ty);
+            builder.cdl_store(array_ty, addr, copy);
+            releases.push(cdl_release(false, copy));
+            produced = cdl_value(addr, mir::MirTy::MPtr(array_ty));
+        } else if (plan.kind == "structref") {
+            let pointer_ty = mir::MirTy::MPtr(mir::MirTy::MStruct(plan.name));
+            let slot = builder.cdl_slot(pointer_ty, "arg" + index.to_string());
+            let addr = builder.cdl_stack_addr(slot, pointer_ty);
+            builder.cdl_store(pointer_ty, addr, plan.a);
+            produced = cdl_value(addr, mir::MirTy::MPtr(pointer_ty));
+        }
+
+        if (index < internal_params.len()) {
+            let expected = internal_params[index];
+            if (mir::mir_ty_text(expected) != mir::mir_ty_text(produced.ty)) {
+                return cdl_wrapper_error("E4008: cdylib wrapper for `" + export.symbol
+                    + "` argument " + index.to_string() + " has type "
+                    + mir::mir_ty_text(produced.ty) + ", but the internal function expects "
+                    + mir::mir_ty_text(expected));
+            }
+        }
+        call_args.push(produced.reg);
+        mp = mp + 1;
+    }
+
+    let internal_symbol = "tess_fn_" + export.name;
+    var call_result: Int? = none;
+    if (mir::mir_ty_is_unit(internal_ret)) {
+        builder.cdl_call_unit(internal_symbol, call_args);
+    } else {
+        call_result = some(builder.cdl_call(internal_symbol, call_args, internal_ret));
+    }
+
+    if (export.ret.kind == "unit") {
+        builder.cdl_finish_success(releases);
+    } else if (export.ret.kind == "result") {
+        var raw = 0;
+        match (call_result) {
+            case some(value) => { raw = value; }
+            case none => {
+                return cdl_wrapper_error("internal: `Result` wrapper lost its return value");
+            }
+        }
+        let tag_addr = builder.cdl_ptr_offset(raw, 0, mir::MirTy::MPtr(mir::MirTy::MI64));
+        let tag = builder.cdl_load(mir::MirTy::MI64, tag_addr);
+        let zero_tag = builder.cdl_const_i64(0);
+        let is_err = builder.cdl_compare(mir::MirTy::MI64, mir::CmpPred::CNe, tag, zero_tag);
+        let err_block = builder.cdl_new_block();
+        let ok_block = builder.cdl_new_block();
+        builder.cdl_terminate(mir::MirTerm::TCondBr(is_err, err_block, ok_block));
+
+        builder.cdl_switch_to(ok_block);
+        match (out_value) {
+            case some(value_ty) => {
+                match (out_reg) {
+                    case some(out) => {
+                        let payload_addr = builder.cdl_ptr_offset(raw, 8,
+                            mir::MirTy::MPtr(value_ty));
+                        let value = builder.cdl_load(value_ty, payload_addr);
+                        builder.cdl_store(value_ty, out, value);
+                    }
+                    case none => {}
+                }
+            }
+            case none => {}
+        }
+        builder.cdl_finish_success(releases);
+
+        builder.cdl_switch_to(err_block);
+        let error_addr = builder.cdl_ptr_offset(raw, 8,
+            mir::MirTy::MPtr(mir::MirTy::MPtr(mir::MirTy::MU8)));
+        let error = builder.cdl_load(mir::MirTy::MPtr(mir::MirTy::MU8), error_addr);
+        let zero_error = builder.cdl_const_i64(0);
+        let error_int = builder.cdl_cast(error, mir::MirTy::MPtr(mir::MirTy::MU8),
+            mir::MirTy::MI64, mir::CastKind::KBitcast);
+        let has_error = builder.cdl_compare(mir::MirTy::MI64, mir::CmpPred::CNe,
+            error_int, zero_error);
+        let set_block = builder.cdl_new_block();
+        let after_block = builder.cdl_new_block();
+        builder.cdl_terminate(mir::MirTerm::TCondBr(has_error, set_block, after_block));
+        builder.cdl_switch_to(set_block);
+        let code_addr = builder.cdl_ptr_offset(error, 0, mir::MirTy::MPtr(mir::MirTy::MI64));
+        let code = builder.cdl_load(mir::MirTy::MI64, code_addr);
+        let message_addr = builder.cdl_ptr_offset(error, 8,
+            mir::MirTy::MPtr(mir::MirTy::MString));
+        let message = builder.cdl_load(mir::MirTy::MString, message_addr);
+        builder.cdl_call_unit("tess_ffi_set_error_from_handle", [code, message]);
+        builder.cdl_terminate(mir::MirTerm::TGoto(after_block));
+
+        builder.cdl_switch_to(after_block);
+        builder.cdl_call_unit("tess_ffi_guard_disarm", []);
+        builder.cdl_emit_releases(releases);
+        let three = builder.cdl_const_i32(3);
+        builder.cdl_terminate(mir::MirTerm::TReturn(some(three)));
+    } else {
+        match (out_value) {
+            case some(out_ty) => {
+                match (out_reg) {
+                    case some(out) => {
+                        var result = 0;
+                        match (call_result) {
+                            case some(value) => { result = value; }
+                            case none => {
+                                return cdl_wrapper_error(
+                                    "internal: value wrapper lost its return value");
+                            }
+                        }
+                        var value = result;
+                        if (export.ret.kind == "bool") {
+                            value = builder.cdl_cast(result, mir::MirTy::MBool,
+                                mir::MirTy::MU8, mir::CastKind::KBitcast);
+                        } else if (export.ret.kind == "char") {
+                            value = builder.cdl_cast(result, mir::MirTy::MChar,
+                                mir::MirTy::MU32, mir::CastKind::KBitcast);
+                        }
+                        builder.cdl_store(out_ty, out, value);
+                    }
+                    case none => {}
+                }
+            }
+            case none => {}
+        }
+        builder.cdl_finish_success(releases);
+    }
+
+    let function = builder.cdl_function();
+    return cdl_wrapper_ok(function, used);
+}
+
+pub fn cdl_abi_version_function(version: Int, span: ast::Span) -> mir::MirFunction {
+    var builder = cdl_new("tess_abi_version", mir::MirTy::MI32, span, true);
+    let value = builder.cdl_const_i32(version);
+    builder.cdl_terminate(mir::MirTerm::TReturn(some(value)));
+    return builder.cdl_function();
+}
+
+// ---------------------------------------------------------------------------
+// Hand-written assembly block
+// ---------------------------------------------------------------------------
+
+pub fn cdl_emit_bytes(label: String, data: [UInt8], nul: Bool) -> String {
+    var out = label + ":\n\t.byte ";
+    var i = 0;
+    while (i < data.len()) {
+        if (i > 0) {
+            out = out + ", ";
+        }
+        out = out + data[i].to_string();
+        i = i + 1;
+    }
+    if (nul) {
+        if (data.len() > 0) {
+            out = out + ", ";
+        }
+        out = out + "0";
+    }
+    if (data.len() == 0 && !nul) {
+        out = out + "0";
+    }
+    out = out + "\n";
+    return out;
+}
+
+/// `append_abi_info`: `tess_abi_info` and the invalid-argument message
+/// strings. MIR aggregate returns use a hidden sret pointer, so this one
+/// C-ABI view function is emitted directly: SysV returns `{data, len}` in
+/// `rax:rdx`; Win64 returns it through the hidden pointer in `rcx`.
+pub fn cdl_append_abi_info(
+    manifest_json: String,
+    used: CdlMessages,
+    windows: Bool,
+) -> String {
+    var out = "";
+    out = out + "\n\t.text\n";
+    out = out + "\t.globl tess_abi_info\n";
+    out = out + "\t.type tess_abi_info, @function\n";
+    out = out + "tess_abi_info:\n";
+    if (windows) {
+        out = out + "\tmovq %rcx, %rax\n";
+        out = out + "\tleaq .Ltess_abi_info_json(%rip), %rdx\n";
+        out = out + "\tmovq %rdx, 0(%rcx)\n";
+        out = out + "\tmovq $" + manifest_json.len().to_string() + ", %rdx\n";
+        out = out + "\tmovq %rdx, 8(%rcx)\n";
+    } else {
+        out = out + "\tleaq .Ltess_abi_info_json(%rip), %rax\n";
+        out = out + "\tmovq $" + manifest_json.len().to_string() + ", %rdx\n";
+    }
+    out = out + "\tret\n";
+    out = out + "\t.section .rodata\n";
+    out = out + cdl_emit_bytes(".Ltess_abi_info_json", obj::text_bytes(manifest_json), false);
+    if (used.bool_used) {
+        out = out + cdl_emit_bytes(cdl_message_label(cdl_msg_bool()),
+            obj::text_bytes(cdl_msg_bool()), true);
+    }
+    if (used.char_used) {
+        out = out + cdl_emit_bytes(cdl_message_label(cdl_msg_char()),
+            obj::text_bytes(cdl_msg_char()), true);
+    }
+    if (used.slice_used) {
+        out = out + cdl_emit_bytes(cdl_message_label(cdl_msg_slice()),
+            obj::text_bytes(cdl_msg_slice()), true);
+    }
+    if (used.str_used) {
+        out = out + cdl_emit_bytes(cdl_message_label(cdl_msg_str()),
+            obj::text_bytes(cdl_msg_str()), true);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Module integration
+// ---------------------------------------------------------------------------
+
+pub struct CdlOutput {
+    pub var error: String,
+    pub var abi_info: String,
+}
+
+pub fn cdl_output_error(message: String) -> CdlOutput {
+    return CdlOutput { error: message, abi_info: "" };
+}
+
+pub fn cdl_find_function(program: &var mir::MirProgram, symbol: String) -> mir::MirFunction? {
+    var i = 0;
+    while (i < program.functions.len()) {
+        if (program.functions[i].symbol == symbol) {
+            return some(program.functions[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+pub fn cdl_has_function(program: &var mir::MirProgram, symbol: String) -> Bool {
+    var i = 0;
+    while (i < program.functions.len()) {
+        if (program.functions[i].symbol == symbol) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Append the cdylib wrappers to a lowered module and return the
+/// `tess_abi_info` assembly fragment. The module's internal functions and
+/// globals stop being exported; only the wrappers, `tess_abi_version` and the
+/// hand-written `tess_abi_info` stay visible.
+pub fn cdl_build(
+    module: &var mir::MirProgram,
+    exports: [abi::AbiExport],
+    manifest_json: String,
+    abi_version: Int,
+    span: ast::Span,
+    windows: Bool,
+) -> CdlOutput {
+    var f = 0;
+    while (f < module.functions.len()) {
+        module.functions[f].export = false;
+        f = f + 1;
+    }
+    var g = 0;
+    while (g < module.globals.len()) {
+        module.globals[g].export = false;
+        g = g + 1;
+    }
+
+    var used = cdl_messages_new();
+    var wrappers: [mir::MirFunction] = [];
+    var e = 0;
+    while (e < exports.len()) {
+        let export = exports[e];
+        let internal_symbol = "tess_fn_" + export.name;
+        var internal: mir::MirFunction? = none;
+        match (cdl_find_function(module, internal_symbol)) {
+            case some(value) => { internal = some(value); }
+            case none => {
+                return cdl_output_error("E4008: exported function `" + export.name
+                    + "` was not lowered to MIR (`" + internal_symbol + "`)");
+            }
+        }
+        if (cdl_has_function(module, export.symbol)
+            || export.symbol == "tess_abi_version"
+            || export.symbol == "tess_abi_info") {
+            return cdl_output_error("E4008: export symbol `" + export.symbol
+                + "` collides with an internal symbol");
+        }
+        var internal_params: [mir::MirTy] = [];
+        var internal_ret = mir::MirTy::MUnit;
+        match (internal) {
+            case some(function) => {
+                var ip = 0;
+                while (ip < function.params.len()) {
+                    internal_params.push(function.params[ip].ty);
+                    ip = ip + 1;
+                }
+                internal_ret = function.ret;
+            }
+            case none => {}
+        }
+        let outcome = cdl_build_wrapper(export, internal_params, internal_ret, span, windows);
+        if (outcome.error != "") {
+            return cdl_output_error(outcome.error);
+        }
+        match (outcome.func) {
+            case some(function) => { wrappers.push(function); }
+            case none => {
+                return cdl_output_error("internal: cdylib wrapper was not produced");
+            }
+        }
+        cdl_merge_messages(&var used, outcome.used);
+        e = e + 1;
+    }
+
+    module.functions.push(cdl_abi_version_function(abi_version, span));
+
+    var symbols: [String] = [];
+    var s = 0;
+    while (s < module.functions.len()) {
+        symbols.push(module.functions[s].symbol);
+        s = s + 1;
+    }
+    var w = 0;
+    while (w < wrappers.len()) {
+        if (symbols.contains(wrappers[w].symbol)) {
+            return cdl_output_error("E4008: duplicate wrapper symbol `"
+                + wrappers[w].symbol + "`");
+        }
+        symbols.push(wrappers[w].symbol);
+        module.functions.push(wrappers[w]);
+        w = w + 1;
+    }
+
+    // `mir_verify` takes the program by value; rebuild a shallow copy of the
+    // function table (struct values are heap pointers, so this is cheap).
+    var for_verify = mir::mir_program_new(module.target);
+    var vf = 0;
+    while (vf < module.functions.len()) {
+        for_verify.functions.push(module.functions[vf]);
+        vf = vf + 1;
+    }
+    let errors = mir::mir_verify(for_verify);
+    if (errors.len() > 0) {
+        var message = "internal MIR verification failed for cdylib ("
+            + errors.len().to_string() + " error(s)):";
+        var ei = 0;
+        while (ei < errors.len() && ei < 8) {
+            message = message + "\n  " + errors[ei];
+            ei = ei + 1;
+        }
+        return cdl_output_error(message);
+    }
+
+    let abi_info = cdl_append_abi_info(manifest_json, used, windows);
+    return CdlOutput { error: "", abi_info: abi_info };
+}

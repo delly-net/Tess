@@ -61,6 +61,18 @@ fn run(args: &[String]) -> Result<u8, String> {
             }
             "--print-map" => options.print_map = true,
             "--shared" => options.shared = true,
+            "--export" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing value for `--export`".to_string())?;
+                options.exports.push(value.clone());
+            }
+            _ if arg.starts_with("--export=") => {
+                options
+                    .exports
+                    .push(arg["--export=".len()..].to_string());
+            }
             _ if arg.starts_with('-') => return Err(format!("unknown option `{arg}`")),
             _ => options.inputs.push(PathBuf::from(arg)),
         }
@@ -94,7 +106,7 @@ fn print_help() {
 
          Usage:
            tess-link [-o <output>] [--entry <symbol>] [--target <triple>]
-                     [--shared] [--print-map] <object-or-archive>...
+                     [--shared] [--export <symbol>]... [--print-map] <object-or-archive>...
 
          Options:
            -h, --help              Print this help
@@ -103,6 +115,7 @@ fn print_help() {
            --target <triple>       Target triple (x86_64-unknown-linux-gnu ELF,
                                    x86_64-pc-windows-msvc PE32+ COFF)
            --shared                Emit an ET_DYN Linux shared object (M22F)
+           --export <symbol>       Also export this symbol from an archive member (M22G/M23D)
                                    or a PE32+ Windows DLL (M22K)
            --print-map             Print the resolved symbol map
 "

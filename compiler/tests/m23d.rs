@@ -16,6 +16,12 @@
 //! silently changing coverage; since the twenty-seventh M23C slice
 //! (monomorphisation) the list is empty.
 //!
+//! The second M23D slice adds `bootstrap_cdylib_matches_reference_and_verifies`:
+//! the bootstrap `build --lib` path must produce `.s` and `.so` files that are
+//! byte-identical to the reference compiler for the `math`, `point` and
+//! `flags` fixtures, pass `abi verify`, and fail closed (`E4020`) for
+//! `--debug`/`--link-arg`.
+//!
 //! These tests are memory-heavy (about 2.8 GiB per self-build) and are meant to
 //! run with `--test-threads=1`. The `SERIAL` lock keeps the two tests from
 //! building stages concurrently even under the default test-thread count.
@@ -204,7 +210,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, stage2_version, "stage1/stage2 version mismatch");
     assert_eq!(stage2_version, stage3_version, "stage2/stage3 version mismatch");
     assert!(
-        stage1_version.contains("0.5.67.0"),
+        stage1_version.contains("0.5.68.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -316,4 +322,136 @@ fn bootstrap_corpus_baseline_matches_stage2_and_stage3() {
         successes.len(),
         successes.join("\n")
     );
+}
+
+// ---------------------------------------------------------------------------
+// M23D second slice: bootstrap cdylib code generation
+// ---------------------------------------------------------------------------
+
+fn cdylib_fixture(name: &str) -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("cdylib")
+        .join(name)
+}
+
+/// Build one cdylib fixture with the bootstrap compiler through the
+/// self-hosted MIR/object/`tess-link --shared` path. `PATH` is empty: no
+/// clang, `as` or `cc` may be involved.
+fn bootstrap_cdylib(compiler: &Path, name: &str, dist: &Path, extra: &[&str]) -> Output {
+    fs::create_dir_all(dist.join(name)).expect("create cdylib dist dir");
+    let mut command = Command::new(compiler);
+    command
+        .arg("build")
+        .arg("--lib")
+        .arg("--emit-asm")
+        .args(extra)
+        .arg("--manifest")
+        .arg(cdylib_fixture(name).join("tess.toml"))
+        .arg("-o")
+        .arg(dist)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive());
+    command.output().expect("run bootstrap cdylib build")
+}
+
+fn reference_cdylib(name: &str, dist: &Path, extra: &[&str]) -> Output {
+    fs::create_dir_all(dist.join(name)).expect("create cdylib dist dir");
+    Command::new(env!("CARGO_BIN_EXE_tessc"))
+        .arg("build")
+        .arg("--lib")
+        .arg("--emit-asm")
+        .args(extra)
+        .arg("--manifest")
+        .arg(cdylib_fixture(name).join("tess.toml"))
+        .arg("-o")
+        .arg(dist)
+        .output()
+        .expect("run reference cdylib build")
+}
+
+#[test]
+fn bootstrap_cdylib_matches_reference_and_verifies() {
+    let _guard = serial();
+    let paths = stage_paths();
+    let dir = temp_dir("cdylib");
+
+    for name in ["math", "point", "flags"] {
+        let boot_dist = dir.join("boot");
+        let ref_dist = dir.join("ref");
+        let boot = bootstrap_cdylib(&paths.stage1, name, &boot_dist, &[]);
+        assert!(
+            boot.status.success(),
+            "bootstrap cdylib `{name}` failed:\n{}{}",
+            String::from_utf8_lossy(&boot.stdout),
+            String::from_utf8_lossy(&boot.stderr)
+        );
+        let reference = reference_cdylib(name, &ref_dist, &[]);
+        assert!(
+            reference.status.success(),
+            "reference cdylib `{name}` failed:\n{}{}",
+            String::from_utf8_lossy(&reference.stdout),
+            String::from_utf8_lossy(&reference.stderr)
+        );
+
+        let boot_s = boot_dist.join(name).join(format!("{name}.s"));
+        let ref_s = ref_dist.join(name).join(format!("{name}.s"));
+        assert_eq!(
+            read(&boot_s, "bootstrap assembly"),
+            read(&ref_s, "reference assembly"),
+            "`{name}.s` differs between the bootstrap and the reference compiler"
+        );
+
+        let boot_so = boot_dist.join(name).join(format!("{name}.so"));
+        let ref_so = ref_dist.join(name).join(format!("{name}.so"));
+        assert_eq!(
+            read(&boot_so, "bootstrap shared object"),
+            read(&ref_so, "reference shared object"),
+            "`{name}.so` differs between the bootstrap and the reference compiler"
+        );
+
+        // The bootstrap-produced manifest and library pass the static ABI
+        // check (exports, hash, ABI version).
+        let verify = Command::new(env!("CARGO_BIN_EXE_tessc"))
+            .arg("abi")
+            .arg("verify")
+            .arg(boot_dist.join(name).join(format!("{name}.tessabi.json")))
+            .arg("--library")
+            .arg(&boot_so)
+            .output()
+            .expect("run abi verify");
+        let stdout = String::from_utf8_lossy(&verify.stdout);
+        assert!(
+            verify.status.success() && stdout.starts_with("ok:"),
+            "abi verify failed for bootstrap `{name}`:\n{}{}",
+            stdout,
+            String::from_utf8_lossy(&verify.stderr)
+        );
+    }
+
+    // `--debug` and `--link-arg` fail closed for shared objects and leave no
+    // half-written library behind.
+    for extra in [vec!["--debug"], vec!["--link-arg=-ldl"]] {
+        let dist = dir.join("negative");
+        let output = bootstrap_cdylib(&paths.stage1, "math", &dist, &extra);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "bootstrap cdylib with {extra:?} must fail with exit 1:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("E4020"),
+            "expected E4020 for {extra:?}, got:\n{stderr}"
+        );
+        assert!(
+            !dist.join("math").join("math.so").exists(),
+            "a failed cdylib build must not leave `math.so` behind"
+        );
+    }
 }
