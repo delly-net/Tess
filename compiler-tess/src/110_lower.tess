@@ -1209,6 +1209,46 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
             if (args.len() == 0 && method.name == "is_empty") {
                 return some(mir::MirTy::MBool);
             }
+            // `String` methods (v0.5 M23C thirteenth slice): mirror the
+            // reference checker's `string_method` result types.
+            var receiver_is_string = false;
+            var receiver_scalar = mir::MirTy::MUnit;
+            match (self.expr_ty(receiver, none)) {
+                case some(receiver_ty) => {
+                    receiver_scalar = receiver_ty;
+                    if (mir::mir_ty_text(receiver_ty) == "string") {
+                        receiver_is_string = true;
+                    }
+                }
+                case none => {}
+            }
+            if (receiver_is_string) {
+                if (args.len() == 0 && (method.name == "trim" || method.name == "to_upper"
+                    || method.name == "to_lower" || method.name == "to_string")) {
+                    return some(mir::MirTy::MString);
+                }
+                if (args.len() == 1 && (method.name == "contains"
+                    || method.name == "starts_with" || method.name == "ends_with")) {
+                    return some(mir::MirTy::MBool);
+                }
+                if (args.len() == 1 && method.name == "split") {
+                    return some(mir::MirTy::MPtr(
+                        mir::MirTy::MArray(mir::MirTy::MString)));
+                }
+                if (args.len() == 0 && method.name == "chars") {
+                    return some(mir::MirTy::MPtr(
+                        mir::MirTy::MArray(mir::MirTy::MString)));
+                }
+                if (args.len() == 0 && method.name == "parse_int") {
+                    return some(mir::MirTy::MPtr(
+                        mir::MirTy::MEnum("Option<i64>")));
+                }
+            }
+            // Scalar `.to_string()` (v0.5 M23C thirteenth slice).
+            if (args.len() == 0 && method.name == "to_string"
+                && self.is_to_string_receiver(receiver_scalar)) {
+                return some(mir::MirTy::MString);
+            }
             // Array methods (v0.5 M23C ninth slice): mirror the reference
             // checker's `array_method` result types so unannotated `let`
             // bindings infer `pop`'s `Option<T>` and `slice`'s `[T]`.
@@ -1925,24 +1965,39 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
             return some(dst);
         }
         case EMethod(receiver, method, args) => {
-            // Built-in `Option`/`Result` receivers take the method lowering
+            // `String` receivers take the string-method path and scalar
+            // `.to_string()` the to-string path (v0.5 M23C thirteenth slice);
+            // built-in `Option`/`Result` receivers take the method lowering
             // path (v0.5 M23C twelfth slice); everything else keeps the array
             // method dispatch. This mirrors `lower_builtin_method` ordering in
             // the reference backend.
-            var enum_base = "";
+            var receiver_ty = mir::MirTy::MUnit;
+            var known_receiver = false;
             match (self.expr_ty(receiver, none)) {
-                case some(receiver_ty) => {
-                    match (enum_type_name(receiver_ty)) {
-                        case some(name) => {
-                            let base = enum_base_name(name);
-                            if (base == "Option" || base == "Result") {
-                                enum_base = base;
-                            }
-                        }
-                        case none => {}
-                    }
+                case some(value) => {
+                    receiver_ty = value;
+                    known_receiver = true;
                 }
                 case none => {}
+            }
+            if (known_receiver && mir::mir_ty_text(receiver_ty) == "string") {
+                return self.lower_string_method(expr, receiver, method, args);
+            }
+            if (known_receiver && args.len() == 0
+                && self.is_to_string_receiver(receiver_ty)) {
+                return self.lower_to_string_value(expr, receiver, receiver_ty);
+            }
+            var enum_base = "";
+            if (known_receiver) {
+                match (enum_type_name(receiver_ty)) {
+                    case some(name) => {
+                        let base = enum_base_name(name);
+                        if (base == "Option" || base == "Result") {
+                            enum_base = base;
+                        }
+                    }
+                    case none => {}
+                }
             }
             if (enum_base != "") {
                 return self.lower_option_method(expr, receiver, method, args, enum_base);
@@ -1977,6 +2032,223 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
             return none;
         }
     }
+}
+
+/// Whether a scalar receiver supports `.to_string()` (v0.5 M23C thirteenth
+/// slice): integers, floats, `Bool` and `Char`, matching
+/// `lower.rs::lower_builtin_method`.
+pub fn is_to_string_receiver(self: &Self, ty: mir::MirTy) -> Bool {
+    if (mir::mir_ty_is_integer(ty)) {
+        return true;
+    }
+    if (mir_ty_is_float(ty)) {
+        return true;
+    }
+    let text = mir::mir_ty_text(ty);
+    if (text == "bool" || text == "char") {
+        return true;
+    }
+    return false;
+}
+
+/// Scalar `.to_string()` (v0.5 M23C thirteenth slice): mirror
+/// `lower.rs::lower_to_string` — widen narrow integers to `i64` first, then
+/// call the runtime conversion for the receiver type. Instruction and
+/// temporary order are kept identical so `.mir` text matches the reference.
+pub fn lower_to_string_value(
+    self: &var Self,
+    expr: ast::Expr,
+    receiver: ast::Expr,
+    ty: mir::MirTy,
+) -> Int? {
+    var value = 0;
+    match (self.lower_expr(receiver, none)) {
+        case some(reg) => { value = reg; }
+        case none => { return none; }
+    }
+    var symbol = "";
+    if (mir::mir_ty_is_integer(ty)) {
+        var widened = value;
+        if (mir::mir_ty_text(ty) != "i64") {
+            let dst = self.temp();
+            var kind = mir::CastKind::KSExt;
+            if (mir::mir_ty_is_unsigned(ty)) {
+                kind = mir::CastKind::KZExt;
+            }
+            self.emit(mir::MirInstr::ICast(dst, ty, mir::MirTy::MI64, kind, value));
+            widened = dst;
+        }
+        symbol = "tess_i64_to_str";
+        var call_args: [Int] = [];
+        call_args.push(widened);
+        let out = self.temp();
+        self.emit(mir::MirInstr::ICall(some(out), symbol, call_args,
+            mir::MirTy::MString));
+        return some(out);
+    }
+    let text = mir::mir_ty_text(ty);
+    if (text == "bool") {
+        symbol = "tess_bool_to_str";
+    } else if (text == "f32") {
+        symbol = "tess_f32_to_str";
+    } else if (text == "f64") {
+        symbol = "tess_f64_to_str";
+    } else if (text == "char") {
+        symbol = "tess_char_to_str";
+    } else {
+        self.fail("`to_string` is not supported for this type", expr.span);
+        return none;
+    }
+    var call_args: [Int] = [];
+    call_args.push(value);
+    let out = self.temp();
+    self.emit(mir::MirInstr::ICall(some(out), symbol, call_args,
+        mir::MirTy::MString));
+    return some(out);
+}
+
+/// `String` methods supported by the bootstrap M23C slice (v0.5 M23C
+/// thirteenth slice): `.len()`/`.trim()`/`.to_upper()`/`.to_lower()`/
+/// `.to_string()`/`.contains()`/`.starts_with()`/`.ends_with()`/`.split()`/
+/// `.chars()`/`.parse_int()`. Sequences mirror
+/// `lower.rs::lower_string_method` instruction-for-instruction (temp and slot
+/// order included) so the MIR text stays byte-identical to the reference
+/// backend. Unknown methods (including `is_empty`, which the reference also
+/// rejects) fail closed with `E4008`.
+pub fn lower_string_method(
+    self: &var Self,
+    expr: ast::Expr,
+    receiver: ast::Expr,
+    method: ast::Ident,
+    args: [ast::Expr],
+) -> Int? {
+    var value = 0;
+    match (self.lower_expr(receiver, none)) {
+        case some(reg) => { value = reg; }
+        case none => { return none; }
+    }
+    if (method.name == "len" && args.len() == 0) {
+        var call_args: [Int] = [];
+        call_args.push(value);
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ICall(some(dst), "tess_str_len", call_args,
+            mir::MirTy::MI64));
+        return some(dst);
+    }
+    if (args.len() == 0 && (method.name == "trim" || method.name == "to_upper"
+        || method.name == "to_lower")) {
+        var symbol = "tess_str_trim";
+        if (method.name == "to_upper") {
+            symbol = "tess_str_to_upper";
+        }
+        if (method.name == "to_lower") {
+            symbol = "tess_str_to_lower";
+        }
+        var call_args: [Int] = [];
+        call_args.push(value);
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ICall(some(dst), symbol, call_args,
+            mir::MirTy::MString));
+        return some(dst);
+    }
+    if (args.len() == 0 && method.name == "to_string") {
+        return some(value);
+    }
+    if (args.len() == 1 && (method.name == "contains"
+        || method.name == "starts_with" || method.name == "ends_with")) {
+        var needle = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(reg) => { needle = reg; }
+            case none => { return none; }
+        }
+        var symbol = "tess_str_contains";
+        if (method.name == "starts_with") {
+            symbol = "tess_str_starts_with";
+        }
+        if (method.name == "ends_with") {
+            symbol = "tess_str_ends_with";
+        }
+        var call_args: [Int] = [];
+        call_args.push(value);
+        call_args.push(needle);
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ICall(some(dst), symbol, call_args,
+            mir::MirTy::MBool));
+        return some(dst);
+    }
+    let string_array_ty = mir::MirTy::MPtr(mir::MirTy::MArray(mir::MirTy::MString));
+    if (args.len() == 1 && method.name == "split") {
+        var separator = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(reg) => { separator = reg; }
+            case none => { return none; }
+        }
+        var call_args: [Int] = [];
+        call_args.push(value);
+        call_args.push(separator);
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ICall(some(dst), "tess_str_split", call_args,
+            string_array_ty));
+        return some(dst);
+    }
+    if (args.len() == 0 && method.name == "chars") {
+        var call_args: [Int] = [];
+        call_args.push(value);
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ICall(some(dst), "tess_str_chars", call_args,
+            string_array_ty));
+        return some(dst);
+    }
+    if (args.len() == 0 && method.name == "parse_int") {
+        // The runtime helper writes the parsed value through an out pointer
+        // and returns 1 on success; mirror the reference slot/block order.
+        let ret = mir::MirTy::MPtr(mir::MirTy::MEnum("Option<i64>"));
+        let out_slot = self.alloc_slot(mir::MirTy::MI64, "parse_int.out");
+        let out_address = self.emit_stack_addr(out_slot, mir::MirTy::MI64);
+        var parse_args: [Int] = [];
+        parse_args.push(value);
+        parse_args.push(out_address);
+        let parse_ok = self.temp();
+        self.emit(mir::MirInstr::ICall(some(parse_ok), "tess_str_parse_int",
+            parse_args, mir::MirTy::MI32));
+        let zero = self.temp();
+        self.emit(mir::MirInstr::IConst(zero, mir::MirTy::MI32,
+            mir::Const::CInt(0)));
+        let is_ok = self.temp();
+        self.emit(mir::MirInstr::ICompare(is_ok, mir::MirTy::MI32,
+            mir::CmpPred::CNe, parse_ok, zero));
+        let value_slot = self.alloc_slot(ret, "parse_int");
+        let ok_block = self.new_block();
+        let none_block = self.new_block();
+        let join = self.new_block();
+        self.terminate(mir::MirTerm::TCondBr(is_ok, ok_block, none_block));
+        self.switch_to(ok_block);
+        let load_address = self.emit_stack_addr(out_slot, mir::MirTy::MI64);
+        let loaded = self.temp();
+        self.emit(mir::MirInstr::ILoad(loaded, mir::MirTy::MI64, load_address));
+        var some_payload: [Int] = [];
+        some_payload.push(loaded);
+        let some_value = self.temp();
+        self.emit(mir::MirInstr::IEnumNew(some_value, ret, 0, some_payload));
+        let some_addr = self.emit_stack_addr(value_slot, ret);
+        self.emit(mir::MirInstr::IStore(ret, some_addr, some_value));
+        self.terminate(mir::MirTerm::TGoto(join));
+        self.switch_to(none_block);
+        var none_payload: [Int] = [];
+        let none_value = self.temp();
+        self.emit(mir::MirInstr::IEnumNew(none_value, ret, 1, none_payload));
+        let none_addr = self.emit_stack_addr(value_slot, ret);
+        self.emit(mir::MirInstr::IStore(ret, none_addr, none_value));
+        self.terminate(mir::MirTerm::TGoto(join));
+        self.switch_to(join);
+        let join_addr = self.emit_stack_addr(value_slot, ret);
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ILoad(dst, ret, join_addr));
+        return some(dst);
+    }
+    self.fail("String method `" + method.name + "` is not supported by the MIR backend yet",
+        expr.span);
+    return none;
 }
 
 /// Array methods supported by the bootstrap M23C slice (v0.5 M23C fifth and

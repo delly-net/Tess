@@ -1876,3 +1876,129 @@ fn bootstrap_index_assign_emit_is_deterministic() {
     let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
     assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
 }
+
+// ---------------------------------------------------------------------------
+// M23C thirteenth slice: String methods and scalar `to_string`
+// (len/trim/to_upper/to_lower/to_string/contains/starts_with/ends_with/
+// split/chars/parse_int)
+// ---------------------------------------------------------------------------
+
+fn string_methods_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("string_methods.tess")
+}
+
+#[test]
+fn bootstrap_string_methods_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("string-methods-mir");
+    let source = string_methods_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap MIR differs for String methods fixture");
+}
+
+#[test]
+fn bootstrap_string_methods_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("string-methods-asm");
+    let source = string_methods_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(actual, expected, "bootstrap assembly differs for String methods fixture");
+}
+
+#[test]
+fn bootstrap_string_methods_win64_asm_matches_reference() {
+    let dir = temp_dir("string-methods-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_string_methods_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&string_methods_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for String methods fixture"
+    );
+}
+
+#[test]
+fn bootstrap_string_methods_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("string-methods-run");
+    let source = string_methods_fixture();
+    let expected = "11 HELLO, TESS hello, tess\ntrue true\ntrue\n3 a b c\n3 a c\n\
+                    true 42 true\n200 -5 true x 1.5\nraw\n";
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, expected);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app).output().expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), output);
+}
+
+#[test]
+fn bootstrap_string_methods_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("string-methods-deterministic");
+    let source = string_methods_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
+}
+
+#[test]
+fn bootstrap_string_is_empty_fails_closed() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("string-is-empty-neg");
+    let source = dir.join("string_is_empty.tess");
+    fs::write(
+        &source,
+        "fn main() -> Unit {\n\
+         \x20   let text = \"abc\";\n\
+         \x20   print(format(\"{}\\n\", text.is_empty()));\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write String is_empty fixture");
+    let output_path = dir.join("neg");
+    let result = Command::new(compiler)
+        .arg("build")
+        .arg("--emit-mir")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output_path)
+        .arg(&source)
+        .env("PATH", "")
+        .output()
+        .expect("run bootstrap build");
+    assert!(!result.status.success(), "`String.is_empty` must fail closed");
+    assert_eq!(result.status.code(), Some(1), "lowering errors exit 1");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("E4008"), "expected E4008, got: {stderr}");
+    assert!(
+        !output_path.with_extension("mir").exists(),
+        "failed lowering must not leave a partial MIR file"
+    );
+}

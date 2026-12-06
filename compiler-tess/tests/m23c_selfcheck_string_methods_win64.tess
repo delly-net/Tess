@@ -1,0 +1,46 @@
+/// M23C thirteenth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/string_methods.tess` (the
+/// source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "fn main() -> Unit {\n    let text = \"  Hello, Tess  \";\n    let trimmed = text.trim();\n    print(format(\"{} {} {}\\n\", trimmed.len(), trimmed.to_upper(), trimmed.to_lower()));\n    print(format(\"{} {}\\n\", trimmed.starts_with(\"Hello\"), trimmed.ends_with(\"Tess\")));\n    print(format(\"{}\\n\", trimmed.contains(\"lo, T\")));\n\n    let parts = \"a,b,c\".split(\",\");\n    print(format(\"{} {} {} {}\\n\", parts.len(), parts[0], parts[1], parts[2]));\n\n    let chars = \"abc\".chars();\n    print(format(\"{} {} {}\\n\", chars.len(), chars[0], chars[2]));\n\n    let parsed = \"42\".parse_int();\n    let bad = \"x\".parse_int();\n    print(format(\"{} {} {}\\n\", parsed.is_some(), parsed.unwrap(), bad.is_none()));\n\n    let small: UInt8 = 200;\n    let negative: Int = 0 - 5;\n    let flag: Bool = true;\n    let letter: Char = 'x';\n    let ratio: Float64 = 1.5;\n    print(format(\"{} {} {} {} {}\\n\", small.to_string(), negative.to_string(),\n        flag.to_string(), letter.to_string(), ratio.to_string()));\n\n    let raw = \"raw\".to_string();\n    print(format(\"{}\\n\", raw));\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program(lowered.program, false, false);
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

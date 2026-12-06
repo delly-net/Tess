@@ -1,0 +1,29 @@
+fn main() -> Unit {
+    let text = "  Hello, Tess  ";
+    let trimmed = text.trim();
+    print(format("{} {} {}\n", trimmed.len(), trimmed.to_upper(), trimmed.to_lower()));
+    print(format("{} {}\n", trimmed.starts_with("Hello"), trimmed.ends_with("Tess")));
+    print(format("{}\n", trimmed.contains("lo, T")));
+
+    let parts = "a,b,c".split(",");
+    print(format("{} {} {} {}\n", parts.len(), parts[0], parts[1], parts[2]));
+
+    let chars = "abc".chars();
+    print(format("{} {} {}\n", chars.len(), chars[0], chars[2]));
+
+    let parsed = "42".parse_int();
+    let bad = "x".parse_int();
+    print(format("{} {} {}\n", parsed.is_some(), parsed.unwrap(), bad.is_none()));
+
+    let small: UInt8 = 200;
+    let negative: Int = 0 - 5;
+    let flag: Bool = true;
+    let letter: Char = 'x';
+    let ratio: Float64 = 1.5;
+    print(format("{} {} {} {} {}\n", small.to_string(), negative.to_string(),
+        flag.to_string(), letter.to_string(), ratio.to_string()));
+
+    let raw = "raw".to_string();
+    print(format("{}\n", raw));
+    return;
+}
