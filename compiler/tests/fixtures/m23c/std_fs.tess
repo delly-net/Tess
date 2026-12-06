@@ -1,0 +1,25 @@
+import std::fs;
+
+fn main() -> Result<Unit, Error> {
+    let base = "m23c_fs_data.txt";
+    let duplicate = "m23c_fs_copy.txt";
+    let binary = "m23c_fs_data.bin";
+    print(format("exists0 {}\n", fs::exists(base)));
+    fs::write_text(base, "hello")?;
+    print(format("exists1 {}\n", fs::exists(base)));
+    print(format("isdir {}\n", fs::is_dir(base)));
+    let text = fs::read_text(base)?;
+    print(format("read {}\n", text));
+    let payload: [UInt8] = [65, 66, 67];
+    fs::write_bytes(binary, payload)?;
+    let blob = fs::read_text(binary)?;
+    print(format("bytes {}\n", blob.len()));
+    fs::copy(base, duplicate)?;
+    let entries = fs::list_dir(".")?;
+    print(format("listed {}\n", entries.len() >= 2));
+    fs::remove(base)?;
+    fs::remove(duplicate)?;
+    fs::remove(binary)?;
+    print(format("gone {}\n", fs::exists(base)));
+    return ok(());
+}

@@ -2950,6 +2950,34 @@ pub fn std_call_ty(self: &Self, module: String, function: String, hint: mir::Mir
         }
         return none;
     }
+    if (module == "fs") {
+        if (function == "exists" || function == "is_dir") {
+            return some(mir::MirTy::MBool);
+        }
+        if (function == "write_text" || function == "write_bytes"
+            || function == "copy" || function == "remove") {
+            if (enum_hint_base(hint) == "Result") {
+                return hint;
+            }
+            return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                "Result<unit,ptr<struct<Error>>>")));
+        }
+        if (function == "read_text") {
+            if (enum_hint_base(hint) == "Result") {
+                return hint;
+            }
+            return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                "Result<string,ptr<struct<Error>>>")));
+        }
+        if (function == "list_dir") {
+            if (enum_hint_base(hint) == "Result") {
+                return hint;
+            }
+            return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                "Result<ptr<[string]>,ptr<struct<Error>>>")));
+        }
+        return none;
+    }
     return none;
 }
 
@@ -2970,6 +2998,9 @@ pub fn lower_std_call(
     }
     if (module == "string") {
         return self.lower_std_string(expr, function, args, ret);
+    }
+    if (module == "fs") {
+        return self.lower_std_fs(expr, function, args, ret);
     }
     self.fail("`std::" + module + "::" + function
         + "` is not supported by the MIR backend yet", expr.span);
@@ -3254,6 +3285,334 @@ pub fn lower_std_string(
             mir::MirTy::MI64));
     }
     self.fail("`string::" + function + "` is not supported by the MIR backend yet",
+        expr.span);
+    return none;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in `std::fs` calls (v0.5 M23C fifteenth slice)
+// ---------------------------------------------------------------------------
+
+/// `tess_str_data`/`tess_str_len` pair used by the `std::fs` runtime ABI
+/// (mirrors `lower.rs::string_parts`; returned as `[data, len]`).
+pub fn std_string_parts(self: &var Self, value: Int) -> [Int] {
+    var data_args: [Int] = [];
+    data_args.push(value);
+    let data = self.std_call_value("tess_str_data", data_args,
+        mir::MirTy::MPtr(mir::MirTy::MU8));
+    var len_args: [Int] = [];
+    len_args.push(value);
+    let len = self.std_call_value("tess_str_len", len_args, mir::MirTy::MI64);
+    var out: [Int] = [];
+    out.push(data);
+    out.push(len);
+    return out;
+}
+
+/// Unit constant helper shared by the `Result` builders.
+pub fn std_unit_const(self: &var Self) -> Int {
+    let dst = self.temp();
+    self.emit(mir::MirInstr::IConst(dst, mir::MirTy::MUnit, mir::Const::CUnit));
+    return dst;
+}
+
+/// `Err(Error { code: 1, message: tess_last_error() })` (mirrors
+/// `lower.rs::construct_last_error`).
+pub fn std_construct_last_error(self: &var Self) -> Int {
+    var no_args: [Int] = [];
+    let pointer = self.std_call_value("tess_last_error", no_args,
+        mir::MirTy::MPtr(mir::MirTy::MU8));
+    var len_args: [Int] = [];
+    len_args.push(pointer);
+    let length = self.std_call_value("tess_cstr_len", len_args, mir::MirTy::MI64);
+    var msg_args: [Int] = [];
+    msg_args.push(pointer);
+    msg_args.push(length);
+    let message = self.std_call_value("tess_str_new", msg_args, mir::MirTy::MString);
+    let code = self.std_int_const(1);
+    let dst = self.temp();
+    var fields: [Int] = [];
+    fields.push(code);
+    fields.push(message);
+    self.emit(mir::MirInstr::IStructNew(dst,
+        mir::MirTy::MPtr(mir::MirTy::MStruct("Error")), fields));
+    return dst;
+}
+
+/// `enum_new` helper (mirrors `lower.rs::make_enum`).
+pub fn std_make_enum(self: &var Self, ty: mir::MirTy, tag: Int, payload: [Int]) -> Int {
+    let dst = self.temp();
+    self.emit(mir::MirInstr::IEnumNew(dst, ty, tag, payload));
+    return dst;
+}
+
+/// Build `Ok(...)`/`Err(...)` with an explicit merge block (mirrors
+/// `lower.rs::build_result`). `kind` selects the `Ok` payload: `"unit"` (no
+/// operand), `"string"` (`buffer` + `out_slot`) or `"array"` (`array` `i64`
+/// bitcast to `[String]`).
+pub fn build_std_result(
+    self: &var Self,
+    result_ty: mir::MirTy,
+    is_bad: Int,
+    span: ast::Span,
+    kind: String,
+    buffer: Int,
+    out_slot: Int,
+    array: Int,
+) -> Int {
+    let slot = self.alloc_slot(result_ty, "std_result");
+    let ok_block = self.new_block();
+    let err_block = self.new_block();
+    let merge_block = self.new_block();
+    self.terminate(mir::MirTerm::TCondBr(is_bad, err_block, ok_block));
+    self.switch_to(ok_block);
+    var ok_value = 0;
+    var ok_payload: [Int] = [];
+    if (kind == "unit") {
+        let unit = self.std_unit_const();
+        ok_payload.push(unit);
+        ok_value = self.std_make_enum(result_ty, 0, ok_payload);
+    }
+    if (kind == "string") {
+        let out_ptr = self.emit_stack_addr(out_slot, mir::MirTy::MI64);
+        let length = self.temp();
+        self.emit(mir::MirInstr::ILoad(length, mir::MirTy::MI64, out_ptr));
+        var new_args: [Int] = [];
+        new_args.push(buffer);
+        new_args.push(length);
+        let text = self.std_call_value("tess_str_new", new_args, mir::MirTy::MString);
+        var free_args: [Int] = [];
+        free_args.push(buffer);
+        self.std_call_void("tess_free", free_args);
+        ok_payload.push(text);
+        ok_value = self.std_make_enum(result_ty, 0, ok_payload);
+    }
+    if (kind == "array") {
+        let elem_array = mir::MirTy::MArray(mir::MirTy::MString);
+        let cast = self.std_bitcast(array, mir::MirTy::MI64, elem_array);
+        ok_payload.push(cast);
+        ok_value = self.std_make_enum(result_ty, 0, ok_payload);
+    }
+    let ok_addr = self.emit_stack_addr(slot, result_ty);
+    self.emit(mir::MirInstr::IStore(result_ty, ok_addr, ok_value));
+    self.terminate(mir::MirTerm::TGoto(merge_block));
+    self.switch_to(err_block);
+    let error = self.std_construct_last_error();
+    var err_payload: [Int] = [];
+    err_payload.push(error);
+    let err_value = self.std_make_enum(result_ty, 1, err_payload);
+    let err_addr = self.emit_stack_addr(slot, result_ty);
+    self.emit(mir::MirInstr::IStore(result_ty, err_addr, err_value));
+    self.terminate(mir::MirTerm::TGoto(merge_block));
+    self.switch_to(merge_block);
+    let final_addr = self.emit_stack_addr(slot, result_ty);
+    let dst = self.temp();
+    self.emit(mir::MirInstr::ILoad(dst, result_ty, final_addr));
+    return dst;
+}
+
+/// `Ok(())` for a runtime primitive returning 0 on success (mirrors
+/// `lower.rs::finish_unit_result`).
+pub fn std_finish_unit_result(
+    self: &var Self,
+    result_ty: mir::MirTy,
+    status: Int,
+    span: ast::Span,
+) -> Int {
+    let zero = self.std_int_const(0);
+    let is_bad = self.temp();
+    self.emit(mir::MirInstr::ICompare(is_bad, mir::MirTy::MI64,
+        mir::CmpPred::CNe, status, zero));
+    return self.build_std_result(result_ty, is_bad, span, "unit", 0, 0, 0);
+}
+
+/// `std::fs` calls (mirrors `lower.rs::lower_std_fs`; runtime strings travel
+/// as `i64` pointers and results are built with the shared `Result` helpers).
+pub fn lower_std_fs(
+    self: &var Self,
+    expr: ast::Expr,
+    function: String,
+    args: [ast::Expr],
+    ret: mir::MirTy,
+) -> Int? {
+    if (function == "exists" || function == "is_dir") {
+        if (args.len() != 1) {
+            self.fail("`" + function + "` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var path = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { path = value; }
+            case none => { return none; }
+        }
+        let parts = self.std_string_parts(path);
+        var call_args: [Int] = [];
+        call_args.push(parts[0]);
+        call_args.push(parts[1]);
+        var symbol = "tess_fs_exists";
+        if (function == "is_dir") {
+            symbol = "tess_fs_is_dir";
+        }
+        let status = self.std_call_value(symbol, call_args, mir::MirTy::MI64);
+        let zero = self.std_int_const(0);
+        let dst = self.temp();
+        self.emit(mir::MirInstr::ICompare(dst, mir::MirTy::MI64,
+            mir::CmpPred::CNe, status, zero));
+        return some(dst);
+    }
+    if (function == "write_text") {
+        if (args.len() != 2) {
+            self.fail("`write_text` expects 2 argument(s)", expr.span);
+            return none;
+        }
+        var path = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { path = value; }
+            case none => { return none; }
+        }
+        var text = 0;
+        match (self.lower_expr(args[1], some(mir::MirTy::MString))) {
+            case some(value) => { text = value; }
+            case none => { return none; }
+        }
+        let path_parts = self.std_string_parts(path);
+        let text_parts = self.std_string_parts(text);
+        var call_args: [Int] = [];
+        call_args.push(path_parts[0]);
+        call_args.push(path_parts[1]);
+        call_args.push(text_parts[0]);
+        call_args.push(text_parts[1]);
+        let status = self.std_call_value("tess_fs_write_text", call_args,
+            mir::MirTy::MI64);
+        return some(self.std_finish_unit_result(ret, status, expr.span));
+    }
+    if (function == "write_bytes") {
+        if (args.len() != 2) {
+            self.fail("`write_bytes` expects 2 argument(s)", expr.span);
+            return none;
+        }
+        var path = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { path = value; }
+            case none => { return none; }
+        }
+        var bytes = 0;
+        match (self.lower_expr(args[1],
+            some(mir::MirTy::MPtr(mir::MirTy::MArray(mir::MirTy::MU8))))) {
+            case some(value) => { bytes = value; }
+            case none => { return none; }
+        }
+        let path_parts = self.std_string_parts(path);
+        let length = self.temp();
+        self.emit(mir::MirInstr::IArrayLen(length, mir::MirTy::MI64, bytes));
+        let data_ptr = self.temp();
+        self.emit(mir::MirInstr::IPtrOffset(data_ptr,
+            mir::MirTy::MPtr(mir::MirTy::MI64), bytes, 8));
+        let data = self.temp();
+        self.emit(mir::MirInstr::ILoad(data, mir::MirTy::MI64, data_ptr));
+        var call_args: [Int] = [];
+        call_args.push(path_parts[0]);
+        call_args.push(path_parts[1]);
+        call_args.push(data);
+        call_args.push(length);
+        let status = self.std_call_value("tess_fs_write_bytes", call_args,
+            mir::MirTy::MI64);
+        return some(self.std_finish_unit_result(ret, status, expr.span));
+    }
+    if (function == "copy") {
+        if (args.len() != 2) {
+            self.fail("`copy` expects 2 argument(s)", expr.span);
+            return none;
+        }
+        var from = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { from = value; }
+            case none => { return none; }
+        }
+        var to = 0;
+        match (self.lower_expr(args[1], some(mir::MirTy::MString))) {
+            case some(value) => { to = value; }
+            case none => { return none; }
+        }
+        let from_parts = self.std_string_parts(from);
+        let to_parts = self.std_string_parts(to);
+        var call_args: [Int] = [];
+        call_args.push(from_parts[0]);
+        call_args.push(from_parts[1]);
+        call_args.push(to_parts[0]);
+        call_args.push(to_parts[1]);
+        let status = self.std_call_value("tess_fs_copy", call_args,
+            mir::MirTy::MI64);
+        return some(self.std_finish_unit_result(ret, status, expr.span));
+    }
+    if (function == "remove") {
+        if (args.len() != 1) {
+            self.fail("`remove` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var path = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { path = value; }
+            case none => { return none; }
+        }
+        let parts = self.std_string_parts(path);
+        var call_args: [Int] = [];
+        call_args.push(parts[0]);
+        call_args.push(parts[1]);
+        let status = self.std_call_value("tess_fs_remove", call_args,
+            mir::MirTy::MI64);
+        return some(self.std_finish_unit_result(ret, status, expr.span));
+    }
+    if (function == "read_text") {
+        if (args.len() != 1) {
+            self.fail("`read_text` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var path = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { path = value; }
+            case none => { return none; }
+        }
+        let parts = self.std_string_parts(path);
+        let out_slot = self.alloc_slot(mir::MirTy::MI64, "std_fs_out_len");
+        let out_ptr = self.emit_stack_addr(out_slot, mir::MirTy::MI64);
+        var call_args: [Int] = [];
+        call_args.push(parts[0]);
+        call_args.push(parts[1]);
+        call_args.push(out_ptr);
+        let buffer = self.std_call_value("tess_fs_read_text", call_args,
+            mir::MirTy::MI64);
+        let zero = self.std_int_const(0);
+        let is_null = self.temp();
+        self.emit(mir::MirInstr::ICompare(is_null, mir::MirTy::MI64,
+            mir::CmpPred::CEq, buffer, zero));
+        return some(self.build_std_result(ret, is_null, expr.span, "string",
+            buffer, out_slot, 0));
+    }
+    if (function == "list_dir") {
+        if (args.len() != 1) {
+            self.fail("`list_dir` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var path = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { path = value; }
+            case none => { return none; }
+        }
+        let parts = self.std_string_parts(path);
+        var call_args: [Int] = [];
+        call_args.push(parts[0]);
+        call_args.push(parts[1]);
+        let array = self.std_call_value("tess_fs_list_dir", call_args,
+            mir::MirTy::MI64);
+        let zero = self.std_int_const(0);
+        let is_null = self.temp();
+        self.emit(mir::MirInstr::ICompare(is_null, mir::MirTy::MI64,
+            mir::CmpPred::CEq, array, zero));
+        return some(self.build_std_result(ret, is_null, expr.span, "array",
+            0, 0, array));
+    }
+    self.fail("`fs::" + function + "` is not supported by the MIR backend yet",
         expr.span);
     return none;
 }

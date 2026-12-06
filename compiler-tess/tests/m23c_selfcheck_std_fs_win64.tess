@@ -1,0 +1,45 @@
+/// M23C fifteenth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/std_fs.tess` (the source
+/// is embedded verbatim), runs the bootstrap lowering and assembly emitter for
+/// `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust integration
+/// test compares it with the reference backend's emission for the same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "import std::fs;\n\nfn main() -> Result<Unit, Error> {\n    let base = \"m23c_fs_data.txt\";\n    let duplicate = \"m23c_fs_copy.txt\";\n    let binary = \"m23c_fs_data.bin\";\n    print(format(\"exists0 {}\\n\", fs::exists(base)));\n    fs::write_text(base, \"hello\")?;\n    print(format(\"exists1 {}\\n\", fs::exists(base)));\n    print(format(\"isdir {}\\n\", fs::is_dir(base)));\n    let text = fs::read_text(base)?;\n    print(format(\"read {}\\n\", text));\n    let payload: [UInt8] = [65, 66, 67];\n    fs::write_bytes(binary, payload)?;\n    let blob = fs::read_text(binary)?;\n    print(format(\"bytes {}\\n\", blob.len()));\n    fs::copy(base, duplicate)?;\n    let entries = fs::list_dir(\".\")?;\n    print(format(\"listed {}\\n\", entries.len() >= 2));\n    fs::remove(base)?;\n    fs::remove(duplicate)?;\n    fs::remove(binary)?;\n    print(format(\"gone {}\\n\", fs::exists(base)));\n    return ok(());\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program(lowered.program, false, false);
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

@@ -2093,21 +2093,146 @@ fn bootstrap_std_calls_emit_is_deterministic() {
     assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
 }
 
+// ---------------------------------------------------------------------------
+// M23C fifteenth slice: `std::fs` calls
+// (read_text/write_text/write_bytes/copy/exists/is_dir/remove/list_dir)
+// ---------------------------------------------------------------------------
+
+fn std_fs_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("std_fs.tess")
+}
+
 #[test]
-fn bootstrap_std_fs_call_fails_closed() {
+fn bootstrap_std_fs_mir_matches_reference() {
     let compiler = bootstrap_compiler();
-    let dir = temp_dir("std-fs-neg");
-    let source = dir.join("std_fs_unsupported.tess");
+    let dir = temp_dir("std-fs-mir");
+    let source = std_fs_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap MIR differs for std::fs fixture");
+}
+
+#[test]
+fn bootstrap_std_fs_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-fs-asm");
+    let source = std_fs_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for std::fs fixture"
+    );
+}
+
+#[test]
+fn bootstrap_std_fs_win64_asm_matches_reference() {
+    let dir = temp_dir("std-fs-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_std_fs_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&std_fs_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for std::fs fixture"
+    );
+}
+
+#[test]
+fn bootstrap_std_fs_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-fs-run");
+    let source = std_fs_fixture();
+    let expected = "exists0 false\nexists1 true\nisdir false\nread hello\n\
+                    bytes 3\nlisted true\ngone false\n";
+
+    let boot_dir = dir.join("boot");
+    fs::create_dir_all(&boot_dir).expect("create bootstrap run dir");
+    let boot_app = dir.join("boot-app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&boot_app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let output = Command::new(&boot_app)
+        .current_dir(&boot_dir)
+        .output()
+        .expect("run bootstrap app");
+    assert!(
+        output.status.success(),
+        "bootstrap app failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+
+    let reference_dir = dir.join("reference");
+    fs::create_dir_all(&reference_dir).expect("create reference run dir");
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .current_dir(&reference_dir)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), expected);
+}
+
+#[test]
+fn bootstrap_std_fs_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-fs-deterministic");
+    let source = std_fs_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
+}
+
+#[test]
+fn bootstrap_std_process_call_fails_closed() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-process-neg");
+    let source = dir.join("std_process_unsupported.tess");
     fs::write(
         &source,
-        "import std::fs;\n\nfn main() -> Unit {\n\
-         \x20   if (fs::exists(\"missing\")) {\n\
-         \x20       print(\"present\\n\");\n\
-         \x20   }\n\
+        "import std::process;\n\nfn main() -> Unit {\n\
+         \x20   let output = process::run(\"true\", []);\n\
+         \x20   print(\"done\\n\");\n\
          \x20   return;\n\
          }\n",
     )
-    .expect("write std::fs fixture");
+    .expect("write std::process fixture");
     let output_path = dir.join("neg");
     let result = Command::new(compiler)
         .arg("build")
@@ -2119,7 +2244,10 @@ fn bootstrap_std_fs_call_fails_closed() {
         .env("PATH", "")
         .output()
         .expect("run bootstrap build");
-    assert!(!result.status.success(), "`std::fs::exists` must fail closed");
+    assert!(
+        !result.status.success(),
+        "`std::process::run` must fail closed"
+    );
     assert_eq!(result.status.code(), Some(1), "lowering errors exit 1");
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("E4008"), "expected E4008, got: {stderr}");
