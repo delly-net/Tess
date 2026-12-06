@@ -1,0 +1,46 @@
+/// M23C seventeenth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/std_dynlib.tess` (the
+/// source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "import std::dynlib;\n\nfn main() -> Result<Unit, Error> {\n    // Build the path at runtime so the runtime receives a NUL-terminated\n    // buffer (string literals are emitted without a trailing NUL).\n    let library = \"libc.so\" + \".6\";\n    var module = dynlib::open(library)?;\n    let printf_symbol = \"print\" + \"f\";\n    let has = dynlib::has_symbol(&module, printf_symbol)?;\n    print(format(\"printf {}\\n\", has));\n    let missing_symbol = \"tess_missing_symbol_\" + \"m23c\";\n    let missing = dynlib::has_symbol(&module, missing_symbol)?;\n    print(format(\"missing {}\\n\", missing));\n    let version = dynlib::abi_version(&module);\n    print(format(\"version err {}\\n\", version.is_err()));\n    let info = dynlib::info(&module);\n    print(format(\"info err {}\\n\", info.is_err()));\n    let message = dynlib::last_error(&module);\n    print(format(\"error {}\\n\", message.len()));\n    dynlib::close(&var module);\n    let closed = dynlib::has_symbol(&module, printf_symbol);\n    print(format(\"closed err {}\\n\", closed.is_err()));\n    let missing_library = \"tess_missing_library_\" + \"m23c\";\n    let bad = dynlib::open(missing_library);\n    print(format(\"open err {}\\n\", bad.is_err()));\n    return ok(());\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program(lowered.program, false, false);
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

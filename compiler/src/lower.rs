@@ -3260,6 +3260,24 @@ impl<'a> Lowerer<'a> {
 
     // -- builtin `std::dynlib` calls (M23C) --------------------------------
 
+    /// Lower a `&Module`/`&var Module` argument for the `std::dynlib`
+    /// runtime. `Module` is already a heap pointer, and the runtime receives
+    /// the module cell itself (`tess_dynlib_handle` dereferences it once), so
+    /// the borrow yields the variable's value rather than the stack slot
+    /// address. MIR refs on variables produce the slot address, which would
+    /// hand the runtime a `ptr<ptr<Module>>` and crash `dlsym`; unwrap the
+    /// reference here instead.
+    fn lower_dynlib_module(&mut self, arg: &Expr) -> Result<VReg, Diagnostic> {
+        if let ExprKind::Unary {
+            op: UnaryOp::Ref { .. },
+            operand,
+        } = &arg.kind
+        {
+            return self.lower_expr(operand, None);
+        }
+        self.lower_expr(arg, None)
+    }
+
     /// Lower `std::dynlib`. `Module` is an opaque 8-byte handle pointer; the
     /// runtime writes its diagnostic into the shared last-error buffer, so
     /// the generic `Result` error path still applies.
@@ -3304,7 +3322,7 @@ impl<'a> Lowerer<'a> {
             }
             "close" => {
                 self.expect_std_args(function, args, 1, expr.span)?;
-                let module = self.lower_expr(&args[0], None)?;
+                let module = self.lower_dynlib_module(&args[0])?;
                 Ok(Some(self.call_void("tess_dynlib_close", vec![module])))
             }
             "abi_version" => {
@@ -3312,7 +3330,7 @@ impl<'a> Lowerer<'a> {
                 let result_ty = self
                     .expr_ty(expr, None)
                     .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
-                let module = self.lower_expr(&args[0], None)?;
+                let module = self.lower_dynlib_module(&args[0])?;
                 let out_slot = self.alloc_slot(MirTy::I64, "std_dynlib_version".to_string());
                 let out_ptr = self.emit_stack_addr(out_slot, MirTy::I64, expr.span);
                 let status = self.call_value(
@@ -3348,7 +3366,7 @@ impl<'a> Lowerer<'a> {
                 let result_ty = self
                     .expr_ty(expr, None)
                     .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
-                let module = self.lower_expr(&args[0], None)?;
+                let module = self.lower_dynlib_module(&args[0])?;
                 let raw = self.call_value("tess_dynlib_info", vec![module], MirTy::I64);
                 let zero = self.int_const(0);
                 let is_bad = self.temp();
@@ -3372,7 +3390,7 @@ impl<'a> Lowerer<'a> {
                 let result_ty = self
                     .expr_ty(expr, None)
                     .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
-                let module = self.lower_expr(&args[0], None)?;
+                let module = self.lower_dynlib_module(&args[0])?;
                 let name = self.lower_expr(&args[1], Some(&MirTy::String))?;
                 let name = self.bitcast(name, MirTy::String, MirTy::I64);
                 let status = self.call_value(
@@ -3407,7 +3425,7 @@ impl<'a> Lowerer<'a> {
             }
             "last_error" => {
                 self.expect_std_args(function, args, 1, expr.span)?;
-                let module = self.lower_expr(&args[0], None)?;
+                let module = self.lower_dynlib_module(&args[0])?;
                 let raw = self.call_value("tess_dynlib_last_error", vec![module], MirTy::I64);
                 Ok(Some(self.bitcast(raw, MirTy::I64, MirTy::String)))
             }

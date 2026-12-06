@@ -3041,6 +3041,43 @@ pub fn std_call_ty(self: &Self, module: String, function: String, hint: mir::Mir
         }
         return none;
     }
+    if (module == "dynlib") {
+        if (function == "open") {
+            if (enum_hint_base(hint) == "Result") {
+                return hint;
+            }
+            return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                "Result<ptr<struct<Module>>,ptr<struct<Error>>>")));
+        }
+        if (function == "abi_version") {
+            if (enum_hint_base(hint) == "Result") {
+                return hint;
+            }
+            return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                "Result<i64,ptr<struct<Error>>>")));
+        }
+        if (function == "info") {
+            if (enum_hint_base(hint) == "Result") {
+                return hint;
+            }
+            return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                "Result<string,ptr<struct<Error>>>")));
+        }
+        if (function == "has_symbol") {
+            if (enum_hint_base(hint) == "Result") {
+                return hint;
+            }
+            return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                "Result<bool,ptr<struct<Error>>>")));
+        }
+        if (function == "last_error") {
+            return some(mir::MirTy::MString);
+        }
+        if (function == "close") {
+            return some(mir::MirTy::MUnit);
+        }
+        return none;
+    }
     return none;
 }
 
@@ -3067,6 +3104,9 @@ pub fn lower_std_call(
     }
     if (module == "process") {
         return self.lower_std_process(expr, function, args, ret);
+    }
+    if (module == "dynlib") {
+        return self.lower_std_dynlib(expr, function, args, ret);
     }
     self.fail("`std::" + module + "::" + function
         + "` is not supported by the MIR backend yet", expr.span);
@@ -3466,6 +3506,32 @@ pub fn build_std_result(
         ok_payload.push(cast);
         ok_value = self.std_make_enum(result_ty, 0, ok_payload);
     }
+    if (kind == "module") {
+        let module_ty = mir::MirTy::MPtr(mir::MirTy::MStruct("Module"));
+        let cast = self.std_bitcast(buffer, mir::MirTy::MI64, module_ty);
+        ok_payload.push(cast);
+        ok_value = self.std_make_enum(result_ty, 0, ok_payload);
+    }
+    if (kind == "text") {
+        let cast = self.std_bitcast(buffer, mir::MirTy::MI64, mir::MirTy::MString);
+        ok_payload.push(cast);
+        ok_value = self.std_make_enum(result_ty, 0, ok_payload);
+    }
+    if (kind == "int") {
+        let out_ptr = self.emit_stack_addr(out_slot, mir::MirTy::MI64);
+        let loaded = self.temp();
+        self.emit(mir::MirInstr::ILoad(loaded, mir::MirTy::MI64, out_ptr));
+        ok_payload.push(loaded);
+        ok_value = self.std_make_enum(result_ty, 0, ok_payload);
+    }
+    if (kind == "bool") {
+        let zero = self.std_int_const(0);
+        let found = self.temp();
+        self.emit(mir::MirInstr::ICompare(found, mir::MirTy::MI64,
+            mir::CmpPred::CNe, buffer, zero));
+        ok_payload.push(found);
+        ok_value = self.std_make_enum(result_ty, 0, ok_payload);
+    }
     let ok_addr = self.emit_stack_addr(slot, result_ty);
     self.emit(mir::MirInstr::IStore(result_ty, ok_addr, ok_value));
     self.terminate(mir::MirTerm::TGoto(merge_block));
@@ -3860,6 +3926,167 @@ pub fn lower_std_process(
     return none;
 }
 
+// ---------------------------------------------------------------------------
+// Built-in `std::dynlib` calls (v0.5 M23C seventeenth slice)
+// ---------------------------------------------------------------------------
+
+/// Lower a `&Module`/`&var Module` argument for the `std::dynlib` runtime.
+/// `Module` is already a heap pointer, and the runtime receives the module
+/// cell itself (`rt_handle` dereferences it once), so the borrow yields the
+/// variable's value rather than the stack slot address (mirrors
+/// `lower.rs::lower_dynlib_module`).
+pub fn lower_std_dynlib_module(self: &var Self, argument: ast::Expr) -> Int? {
+    match (argument.kind) {
+        case EUnary(op, operand) => {
+            if (op == "&" || op == "&var") {
+                return self.lower_expr(operand, none);
+            }
+            return self.lower_expr(argument, none);
+        }
+        default => { return self.lower_expr(argument, none); }
+    }
+}
+
+/// `std::dynlib` calls (mirrors `lower.rs::lower_std_dynlib`). `Module` is an
+/// opaque 8-byte handle pointer; the runtime writes diagnostics into the
+/// shared last-error buffer, so the generic `Result` error path applies.
+pub fn lower_std_dynlib(
+    self: &var Self,
+    expr: ast::Expr,
+    function: String,
+    args: [ast::Expr],
+    ret: mir::MirTy,
+) -> Int? {
+    if (function == "open") {
+        if (args.len() != 1) {
+            self.fail("`open` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var path = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { path = value; }
+            case none => { return none; }
+        }
+        let encoded = self.std_bitcast(path, mir::MirTy::MString, mir::MirTy::MI64);
+        var call_args: [Int] = [];
+        call_args.push(encoded);
+        let raw = self.std_call_value("tess_dynlib_open", call_args,
+            mir::MirTy::MI64);
+        let zero = self.std_int_const(0);
+        let is_bad = self.temp();
+        self.emit(mir::MirInstr::ICompare(is_bad, mir::MirTy::MI64,
+            mir::CmpPred::CEq, raw, zero));
+        return some(self.build_std_result(ret, is_bad, expr.span, "module",
+            raw, 0, 0));
+    }
+    if (function == "close") {
+        if (args.len() != 1) {
+            self.fail("`close` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var module = 0;
+        match (self.lower_std_dynlib_module(args[0])) {
+            case some(value) => { module = value; }
+            case none => { return none; }
+        }
+        var call_args: [Int] = [];
+        call_args.push(module);
+        return some(self.std_call_void("tess_dynlib_close", call_args));
+    }
+    if (function == "abi_version") {
+        if (args.len() != 1) {
+            self.fail("`abi_version` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var module = 0;
+        match (self.lower_std_dynlib_module(args[0])) {
+            case some(value) => { module = value; }
+            case none => { return none; }
+        }
+        let out_slot = self.alloc_slot(mir::MirTy::MI64, "std_dynlib_version");
+        let out_ptr = self.emit_stack_addr(out_slot, mir::MirTy::MI64);
+        var call_args: [Int] = [];
+        call_args.push(module);
+        call_args.push(out_ptr);
+        let status = self.std_call_value("tess_dynlib_abi_version", call_args,
+            mir::MirTy::MI64);
+        let zero = self.std_int_const(0);
+        let is_bad = self.temp();
+        self.emit(mir::MirInstr::ICompare(is_bad, mir::MirTy::MI64,
+            mir::CmpPred::CNe, status, zero));
+        return some(self.build_std_result(ret, is_bad, expr.span, "int",
+            0, out_slot, 0));
+    }
+    if (function == "info") {
+        if (args.len() != 1) {
+            self.fail("`info` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var module = 0;
+        match (self.lower_std_dynlib_module(args[0])) {
+            case some(value) => { module = value; }
+            case none => { return none; }
+        }
+        var call_args: [Int] = [];
+        call_args.push(module);
+        let raw = self.std_call_value("tess_dynlib_info", call_args,
+            mir::MirTy::MI64);
+        let zero = self.std_int_const(0);
+        let is_bad = self.temp();
+        self.emit(mir::MirInstr::ICompare(is_bad, mir::MirTy::MI64,
+            mir::CmpPred::CEq, raw, zero));
+        return some(self.build_std_result(ret, is_bad, expr.span, "text",
+            raw, 0, 0));
+    }
+    if (function == "has_symbol") {
+        if (args.len() != 2) {
+            self.fail("`has_symbol` expects 2 argument(s)", expr.span);
+            return none;
+        }
+        var module = 0;
+        match (self.lower_std_dynlib_module(args[0])) {
+            case some(value) => { module = value; }
+            case none => { return none; }
+        }
+        var name = 0;
+        match (self.lower_expr(args[1], some(mir::MirTy::MString))) {
+            case some(value) => { name = value; }
+            case none => { return none; }
+        }
+        let encoded = self.std_bitcast(name, mir::MirTy::MString, mir::MirTy::MI64);
+        var call_args: [Int] = [];
+        call_args.push(module);
+        call_args.push(encoded);
+        let status = self.std_call_value("tess_dynlib_has_symbol", call_args,
+            mir::MirTy::MI64);
+        let zero = self.std_int_const(0);
+        let is_bad = self.temp();
+        self.emit(mir::MirInstr::ICompare(is_bad, mir::MirTy::MI64,
+            mir::CmpPred::CLt, status, zero));
+        return some(self.build_std_result(ret, is_bad, expr.span, "bool",
+            status, 0, 0));
+    }
+    if (function == "last_error") {
+        if (args.len() != 1) {
+            self.fail("`last_error` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var module = 0;
+        match (self.lower_std_dynlib_module(args[0])) {
+            case some(value) => { module = value; }
+            case none => { return none; }
+        }
+        var call_args: [Int] = [];
+        call_args.push(module);
+        let raw = self.std_call_value("tess_dynlib_last_error", call_args,
+            mir::MirTy::MI64);
+        return some(self.std_bitcast(raw, mir::MirTy::MI64, mir::MirTy::MString));
+    }
+    self.fail("`dynlib::" + function + "` is not supported by the MIR backend yet",
+        expr.span);
+    return none;
+}
+
 /// `assert(cond)` / `assert(cond, message)` (v0.5 M23C second slice).
 ///
 /// Mirrors the reference `lower_assert`: the condition branches to an `ok`
@@ -4126,6 +4353,26 @@ pub fn lower_unsafe_builtin(
 pub fn lower_unary(self: &var Self, expr: ast::Expr, op: String, operand: ast::Expr) -> Int? {
     if (op == "+") {
         return self.lower_expr(operand, none);
+    }
+    // `&`/`&var` borrow an addressable local or field (v0.5 M23C seventeenth
+    // slice); mirror the reference `UnaryOp::Ref` branch through
+    // `lower_place`. Any other operand fails closed.
+    if (op == "&" || op == "&var") {
+        var addressable = false;
+        match (operand.kind) {
+            case EPath(_) => { addressable = true; }
+            case EField(_, _) => { addressable = true; }
+            default => {}
+        }
+        if (!addressable) {
+            self.fail("MIR lowering only supports `&` on variables and fields",
+                expr.span);
+            return none;
+        }
+        match (self.lower_place(operand)) {
+            case some(place) => { return some(place.address); }
+            case none => { return none; }
+        }
     }
     var ty = mir::MirTy::MUnit;
     match (self.expr_ty(expr, none)) {

@@ -1,0 +1,27 @@
+import std::dynlib;
+
+fn main() -> Result<Unit, Error> {
+    // Build the path at runtime so the runtime receives a NUL-terminated
+    // buffer (string literals are emitted without a trailing NUL).
+    let library = "libc.so" + ".6";
+    var module = dynlib::open(library)?;
+    let printf_symbol = "print" + "f";
+    let has = dynlib::has_symbol(&module, printf_symbol)?;
+    print(format("printf {}\n", has));
+    let missing_symbol = "tess_missing_symbol_" + "m23c";
+    let missing = dynlib::has_symbol(&module, missing_symbol)?;
+    print(format("missing {}\n", missing));
+    let version = dynlib::abi_version(&module);
+    print(format("version err {}\n", version.is_err()));
+    let info = dynlib::info(&module);
+    print(format("info err {}\n", info.is_err()));
+    let message = dynlib::last_error(&module);
+    print(format("error {}\n", message.len()));
+    dynlib::close(&var module);
+    let closed = dynlib::has_symbol(&module, printf_symbol);
+    print(format("closed err {}\n", closed.is_err()));
+    let missing_library = "tess_missing_library_" + "m23c";
+    let bad = dynlib::open(missing_library);
+    print(format("open err {}\n", bad.is_err()));
+    return ok(());
+}
