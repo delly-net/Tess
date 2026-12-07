@@ -371,7 +371,7 @@ pub fn analyze_mir_root(
         return false;
     }
     let lowered = plugin_lower_host(loaded.graph.lowered, host_target_triple(),
-        setup, false);
+        setup, false, graph_line_units(loaded.graph));
     if (lowered.error != "") {
         eprintln("tess: " + lowered.error);
         return false;
@@ -464,7 +464,7 @@ pub fn analyze_asm_root(
         return false;
     }
     let lowered = plugin_lower_host(loaded.graph.lowered, host_target_triple(),
-        setup, true);
+        setup, true, graph_line_units(loaded.graph));
     if (lowered.error != "") {
         eprintln("tess: " + lowered.error);
         return false;
@@ -580,7 +580,8 @@ pub fn analyze_obj_root(
     }
     var emitted = asm::AsmOutput { text: "", errors: [] };
     if (setup.externs.len() > 0 && !options.test_mode) {
-        let plugin_lowered = plugin_lower_host(loaded.graph.lowered, host_target, setup, true);
+        let plugin_lowered = plugin_lower_host(loaded.graph.lowered, host_target, setup, true,
+            graph_line_units(loaded.graph));
         if (plugin_lowered.error != "") {
             eprintln("tess: " + plugin_lowered.error);
             return false;
@@ -666,29 +667,48 @@ pub fn plugin_lower_errors(lowered: lower::MirLowerOutput) -> String {
     return out;
 }
 
+/// Map the loader's global line windows to lowering's file-local
+/// `source_loc` lines (v0.5 M23D fourth slice).
+pub fn graph_line_units(graph: mods::ModGraph) -> [lower::MirLineUnit] {
+    var out: [lower::MirLineUnit] = [];
+    var i = 0;
+    while (i < graph.units.len()) {
+        out.push(lower::MirLineUnit {
+            start: graph.units[i].line_base,
+            end: graph.units[i].line_base + graph.units[i].line_count,
+            shift: graph.units[i].line_base - 1,
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
 pub fn plugin_lower_host(
     program: ast::Program,
     target: String,
     setup: &var PluginHostSetup,
     with_bridge: Bool,
+    units: [lower::MirLineUnit],
 ) -> PluginHostLower {
     let empty = mir::mir_program_new(target);
     if (setup.externs.len() == 0) {
-        let lowered = lower::lower_program(program, target);
+        let lowered = lower::lower_program_with_lines(program, target, units);
         if (!lowered.succeeded) {
             return PluginHostLower { error: plugin_lower_errors(lowered), program: empty, extra: "" };
         }
         return PluginHostLower { error: "", program: lowered.program, extra: "" };
     }
-    if (host_target_triple() != "x86_64-unknown-linux-gnu") {
+    if (target != "x86_64-unknown-linux-gnu" && target != "x86_64-pc-windows-msvc") {
         return PluginHostLower {
-            error: "E4020: the self-hosted bootstrap plugin bridge supports x86_64-unknown-linux-gnu only in this slice",
+            error: "E4020: the self-hosted bootstrap plugin bridge supports x86_64 Linux and Windows only; target `"
+                + target + "` is on the migration list",
             program: empty,
             extra: "",
         };
     }
+    let windows = target == "x86_64-pc-windows-msvc";
     let names = plugin_extern_names(setup.externs);
-    let lowered = lower::lower_program_with_externs(program, target, names);
+    let lowered = lower::lower_program_with_externs_and_lines(program, target, names, units);
     if (!lowered.succeeded) {
         return PluginHostLower { error: plugin_lower_errors(lowered), program: empty, extra: "" };
     }
@@ -703,7 +723,7 @@ pub fn plugin_lower_host(
     var extra = "";
     if (with_bridge) {
         let appended = brg::brg_append(&var module, setup.specs, setup.mode,
-            ast::span_new(1, 1, 1, 1));
+            ast::span_new(1, 1, 1, 1), windows);
         if (appended.error != "") {
             return PluginHostLower { error: appended.error, program: empty, extra: "" };
         }
@@ -2575,8 +2595,9 @@ pub struct PluginLibBuild {
     pub var abi_version: Int,
 }
 
-/// M23D third slice: build one dynamic plugin library through the self-hosted
-/// cdylib path (mirrors `cli.rs::prepare_plugins` + the M22G cdylib build).
+/// M23D third/fourth slices: build one dynamic plugin library through the
+/// self-hosted cdylib path (mirrors `cli.rs::prepare_plugins` + the M22G/M22Q
+/// cdylib build). Linux writes ELF64 `.so`, Windows writes COFF/PE32+ `.dll`.
 /// Writes the header and `.tessabi.json`, optionally `<alias>.s`, and returns
 /// the generated contract hash/version so the host bridge uses fresh values.
 pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: mods::ModStdRoots,
@@ -2584,10 +2605,12 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
     let keep_hash = spec.contract.hash;
     let keep_version = spec.contract.abi_version;
     let target = host_target_triple();
-    if (target != "x86_64-unknown-linux-gnu") {
-        eprintln("tess: E4020: the self-hosted bootstrap plugin library build supports x86_64-unknown-linux-gnu only in this slice");
+    if (target != "x86_64-unknown-linux-gnu" && target != "x86_64-pc-windows-msvc") {
+        eprintln("tess: E4020: the self-hosted bootstrap plugin library build supports x86_64 Linux and Windows only; target `"
+            + target + "` is on the migration list");
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
     }
+    let windows = target == "x86_64-pc-windows-msvc";
     if (link_args.len() > 0) {
         eprintln("tess: E4020: `--link-arg` is not supported by the self-hosted bootstrap plugin library path");
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
@@ -2666,7 +2689,7 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
     }
     var module = lowered.program;
     let built_cdl = cdl::cdl_build(&var module, exports, artifacts.manifest_json,
-        artifacts.abi_version, ast::span_new(1, 1, 1, 1), false);
+        artifacts.abi_version, ast::span_new(1, 1, 1, 1), windows);
     if (built_cdl.error != "") {
         eprintln("tess: " + built_cdl.error);
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
@@ -2687,7 +2710,10 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
             return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
         }
     }
-    let object = obj::write_elf(asm_text);
+    var object = obj::write_elf(asm_text);
+    if (windows) {
+        object = obj::write_coff(asm_text);
+    }
     if (object.error != "") {
         eprintln("tess: " + object.error);
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };

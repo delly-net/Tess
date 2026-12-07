@@ -141,6 +141,18 @@ pub enum FormatPart {
     FHole,
 }
 
+/// One loaded module's line-number window (v0.5 M23D fourth slice).
+///
+/// The bootstrap loader merges every module into one global line space, while
+/// the reference lowering emits file-local line numbers in `source_loc`. The
+/// plugin paths pass these windows so lowering can subtract the module base
+/// and match the reference byte for byte.
+pub struct MirLineUnit {
+    pub var start: Int,
+    pub var end: Int,
+    pub var shift: Int,
+}
+
 pub struct MirLower {
     pub var next_reg: Int,
     pub var next_slot: Int,
@@ -188,6 +200,12 @@ pub struct MirLower {
     /// Program-wide specialisation symbols already emitted, threaded through
     /// nested lowerers like `lambda_seq` (v0.5 M23C twenty-seventh slice).
     pub var mono_symbols: [String],
+    /// Module line windows used to emit file-local `source_loc` lines
+    /// (v0.5 M23D fourth slice). Empty keeps the loader's global line numbers.
+    pub var line_units: [MirLineUnit],
+    /// Line offset subtracted from spans while lowering the current function
+    /// (`line_base - 1` of the owning module).
+    pub var line_shift: Int,
 }
 
 pub struct MirLowerOutput {
@@ -1828,7 +1846,21 @@ pub fn lower_new(
         generic_fns: [],
         generic_subst: [],
         mono_symbols: [],
+        line_units: [],
+        line_shift: 0,
     };
+}
+
+/// Determine the `source_loc` line offset for a global line number.
+pub fn lower_line_shift(units: [MirLineUnit], line: Int) -> Int {
+    var i = 0;
+    while (i < units.len()) {
+        if (line >= units[i].start && line < units[i].end) {
+            return units[i].shift;
+        }
+        i = i + 1;
+    }
+    return 0;
 }
 
 pub struct MirPlace {
@@ -1913,6 +1945,16 @@ pub fn switch_to(self: &var Self, block: Int) -> Unit {
 pub fn emit(self: &var Self, instr: mir::MirInstr) -> Unit {
     self.blocks[self.current].instrs.push(instr);
     return;
+}
+
+/// Convert a span's global lines to the owning module's file-local lines
+/// (v0.5 M23D fourth slice). `line_shift` is zero for ordinary lowering.
+pub fn local_span(self: &Self, span: ast::Span) -> ast::Span {
+    if (self.line_shift == 0) {
+        return span;
+    }
+    return ast::span_new(span.line - self.line_shift, span.col,
+        span.end_line - self.line_shift, span.end_col);
 }
 
 pub fn terminate(self: &var Self, term: mir::MirTerm) -> Unit {
@@ -6804,7 +6846,7 @@ pub fn lower_block(self: &var Self, block: ast::Block, new_scope: Bool) -> Unit 
         if (self.is_terminated()) {
             break;
         }
-        self.emit(mir::MirInstr::ISourceLoc(block.stmts[i].span));
+        self.emit(mir::MirInstr::ISourceLoc(self.local_span(block.stmts[i].span)));
         self.lower_stmt(block.stmts[i]);
         i = i + 1;
     }
@@ -7854,6 +7896,7 @@ pub fn lower_function_mir(
     symbol: String,
 ) -> mir::MirFunction? {
     self.self_type = self_type;
+    self.line_shift = lower_line_shift(self.line_units, function.span.line);
     var self_hint: String? = none;
     if (self_type != "") {
         self_hint = some(self_type);
@@ -7931,7 +7974,7 @@ pub fn lower_function_mir(
     }
     // `source_loc` markers are always emitted (v0.5 M24 fourth slice) so panic
     // reports carry a statement location without `--debug`.
-    self.emit(mir::MirInstr::ISourceLoc(function.span));
+    self.emit(mir::MirInstr::ISourceLoc(self.local_span(function.span)));
     self.lower_block(function.body, true);
     if (!self.is_terminated() && mir::mir_ty_is_unit(ret)) {
         self.terminate(mir::MirTerm::TReturn(none));
@@ -7949,7 +7992,7 @@ pub fn lower_function_mir(
         ret: ret,
         blocks: self.blocks,
         locals: self.locals,
-        span: function.span,
+        span: self.local_span(function.span),
         export: function.is_pub,
     });
 }
@@ -8002,6 +8045,7 @@ pub fn instantiate_generic(
     child.generic_fns = self.generic_fns;
     child.generic_subst = subst;
     child.mono_symbols = self.mono_symbols;
+    child.line_units = self.line_units;
     var lowered = child.lower_function_mir(function, "", symbol);
     self.mono_symbols = child.mono_symbols;
     self.lambda_seq = child.lambda_seq;
@@ -8058,6 +8102,8 @@ pub fn lower_lambda(
     child.generic_fns = self.generic_fns;
     child.generic_subst = self.generic_subst;
     child.mono_symbols = self.mono_symbols;
+    child.line_units = self.line_units;
+    child.line_shift = self.line_shift;
     child.ret = ret;
     var mir_params: [mir::MirParam] = [];
     var param_tys: [mir::MirTy] = [];
@@ -8105,7 +8151,7 @@ pub fn lower_lambda(
         });
         p = p + 1;
     }
-    child.emit(mir::MirInstr::ISourceLoc(span));
+    child.emit(mir::MirInstr::ISourceLoc(child.local_span(span)));
     child.lower_block(body, true);
     // Propagate child diagnostics (including nested lambda failures) so an
     // unsupported body never leaves a partial program behind.
@@ -8128,7 +8174,7 @@ pub fn lower_lambda(
         ret: ret,
         blocks: child.blocks,
         locals: child.locals,
-        span: span,
+        span: child.local_span(span),
         export: false,
     });
     var l = 0;
@@ -8156,7 +8202,8 @@ pub fn lower_test(
     program: &var mir::MirProgram,
 ) -> Unit {
     self.ret = mir::MirTy::MUnit;
-    self.emit(mir::MirInstr::ISourceLoc(test_decl.span));
+    self.line_shift = lower_line_shift(self.line_units, test_decl.span.line);
+    self.emit(mir::MirInstr::ISourceLoc(self.local_span(test_decl.span)));
     self.lower_block(test_decl.body, true);
     if (!self.is_terminated()) {
         self.terminate(mir::MirTerm::TReturn(none));
@@ -8168,7 +8215,7 @@ pub fn lower_test(
         ret: mir::MirTy::MUnit,
         blocks: self.blocks,
         locals: self.locals,
-        span: test_decl.span,
+        span: self.local_span(test_decl.span),
         export: false,
     };
     program.functions.push(function_out);
@@ -8755,7 +8802,19 @@ pub fn collect_sigs(program: ast::Program) -> [MirFnSig] {
 }
 
 pub fn lower_program(program: ast::Program, target: String) -> MirLowerOutput {
-    return lower_program_impl(program, target, false);
+    let units: [MirLineUnit] = [];
+    return lower_program_impl(program, target, false, units);
+}
+
+/// Lower a merged module graph with file-local `source_loc` lines
+/// (v0.5 M23D fourth slice). `units` maps the loader's global line windows to
+/// each module's base, so plugin hosts match the reference `.mir`/`.s`.
+pub fn lower_program_with_lines(
+    program: ast::Program,
+    target: String,
+    units: [MirLineUnit],
+) -> MirLowerOutput {
+    return lower_program_impl(program, target, false, units);
 }
 
 /// Lower a program whose empty-bodied declarations named in `externs` are
@@ -8768,7 +8827,20 @@ pub fn lower_program_with_externs(
     target: String,
     externs: [String],
 ) -> MirLowerOutput {
-    return lower_program_impl_ex(program, target, false, externs);
+    let units: [MirLineUnit] = [];
+    return lower_program_impl_ex(program, target, false, externs, units);
+}
+
+/// Extern-surface lowering with file-local `source_loc` lines
+/// (v0.5 M23D fourth slice). Used by the plugin host path, whose module graph
+/// merges the root, imported modules and the synthetic plugin surface.
+pub fn lower_program_with_externs_and_lines(
+    program: ast::Program,
+    target: String,
+    externs: [String],
+    units: [MirLineUnit],
+) -> MirLowerOutput {
+    return lower_program_impl_ex(program, target, false, externs, units);
 }
 
 /// Lower a program for the bootstrap `tess test` path (v0.5 M23C second
@@ -8776,7 +8848,8 @@ pub fn lower_program_with_externs(
 /// source order. Ordinary `build`/`run` keeps using `lower_program`, which
 /// skips them.
 pub fn lower_program_with_tests(program: ast::Program, target: String) -> MirLowerOutput {
-    return lower_program_impl(program, target, true);
+    let units: [MirLineUnit] = [];
+    return lower_program_impl(program, target, true, units);
 }
 
 /// Rewrite a lowered runtime module for `build-runtime` (v0.5 M23C third
@@ -8930,9 +9003,10 @@ pub fn lower_program_impl(
     program: ast::Program,
     target: String,
     with_tests: Bool,
+    line_units: [MirLineUnit],
 ) -> MirLowerOutput {
     var externs: [String] = [];
-    return lower_program_impl_ex(program, target, with_tests, externs);
+    return lower_program_impl_ex(program, target, with_tests, externs, line_units);
 }
 
 pub fn lower_program_impl_ex(
@@ -8940,6 +9014,7 @@ pub fn lower_program_impl_ex(
     target: String,
     with_tests: Bool,
     externs: [String],
+    line_units: [MirLineUnit],
 ) -> MirLowerOutput {
     let structs = collect_structs(program);
     let enums = collect_enums(program);
@@ -8977,6 +9052,7 @@ pub fn lower_program_impl_ex(
                 lower.lambda_seq = lambda_seq;
                 lower.generic_fns = generic_fns;
                 lower.mono_symbols = mono_symbols;
+                lower.line_units = line_units;
                 lower.lower_function(function, "", &var module);
                 lambda_seq = lower.lambda_seq;
                 mono_symbols = lower.mono_symbols;
@@ -8993,6 +9069,7 @@ pub fn lower_program_impl_ex(
                     lower.lambda_seq = lambda_seq;
                     lower.generic_fns = generic_fns;
                     lower.mono_symbols = mono_symbols;
+                    lower.line_units = line_units;
                     lower.lower_test(test_decl, test_count, &var module);
                     lambda_seq = lower.lambda_seq;
                     mono_symbols = lower.mono_symbols;
@@ -9025,6 +9102,7 @@ pub fn lower_program_impl_ex(
                         lower.lambda_seq = lambda_seq;
                         lower.generic_fns = generic_fns;
                         lower.mono_symbols = mono_symbols;
+                        lower.line_units = line_units;
                         lower.lower_function(decls[m], self_name, &var module);
                         lambda_seq = lower.lambda_seq;
                         mono_symbols = lower.mono_symbols;

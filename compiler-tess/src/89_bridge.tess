@@ -19,9 +19,12 @@
 /// identical to the reference implementation and are appended after the
 /// module assembly together with the bridge string constants.
 ///
-/// Only the Linux x86-64 SysV layout is mirrored in this slice; plugin hosts
-/// on other `x86_64-pc-windows-msvc` targets fail closed with `E4020` before
-/// this module is invoked.
+/// Both host layouts are mirrored: Linux x86-64 SysV passes `{data, len}`
+/// register pairs directly, while Win64 (M23D fourth slice) passes the
+/// 16-byte `TessStrView`/`TessSliceView` aggregates by reference through a
+/// heap block built with `tess_alloc` and released after the indirect call.
+/// Plugin hosts on any other target fail closed with `E4020` before this
+/// module is invoked.
 
 import "15_ast.tess" as ast;
 import "87_abi.tess" as abi;
@@ -643,6 +646,32 @@ pub fn brg_release_plugin_value(
     self.brg_switch_to(join_block);
     return;
 }
+
+/// Build the Win64 `TessStrView`/`TessSliceView` aggregate for one argument.
+///
+/// Win64 passes 16-byte aggregates by reference, so the bridge allocates a
+/// 16-byte block, stores `{data, len}` at offsets 0 and 8, and passes its
+/// address as a single argument (the shape the M22Q cdylib wrappers load).
+/// The block is recorded in `frees` and released after the indirect call.
+/// Mirrors `bridge.rs::make_windows_view`.
+pub fn brg_make_windows_view(
+    self: &var BrgBuilder,
+    data: Int,
+    len: Int,
+    frees: &var [Int],
+) -> Int {
+    let size = self.brg_const_i64(16);
+    let raw = self.brg_call("tess_alloc", [size], mir::MirTy::MI64);
+    frees.push(raw);
+    let data_ptr = self.brg_cast(data, mir::MirTy::MI64,
+        mir::MirTy::MPtr(mir::MirTy::MU8), mir::CastKind::KBitcast);
+    self.brg_store(mir::MirTy::MPtr(mir::MirTy::MU8), raw, data_ptr);
+    let len_addr = self.brg_ptr_offset(raw, 8, mir::MirTy::MPtr(mir::MirTy::MI64));
+    self.brg_store(mir::MirTy::MI64, len_addr, len);
+    return self.brg_cast(raw, mir::MirTy::MI64,
+        mir::MirTy::MPtr(mir::MirTy::MPtr(mir::MirTy::MU8)),
+        mir::CastKind::KBitcast);
+}
 }
 
 // ---------------------------------------------------------------------------
@@ -833,6 +862,7 @@ pub fn brg_build_dynamic(
     span: ast::Span,
     strings: &var BrgStrings,
     globals: &var [mir::MirGlobal],
+    windows: Bool,
 ) -> BrgBuild {
     if (spec.lib_path == "") {
         return brg_build_error(symbol, arg_types, ret_ty, span,
@@ -933,6 +963,10 @@ pub fn brg_build_dynamic(
     builder.brg_switch_to(call_block);
     var call_args: [Int] = [];
     var call_arg_types: [mir::MirTy] = [];
+    // Win64 passes 16-byte `TessStrView`/`TessSliceView` aggregates by
+    // reference; each view lives in a heap block for the call and is released
+    // once the wrapper has copied it (`view_frees`).
+    var view_frees: [Int] = [];
     var i = 0;
     while (i < export.params.len()) {
         let value = builder.params[i].reg;
@@ -946,10 +980,18 @@ pub fn brg_build_dynamic(
             match (builder.brg_load_string(value, ty)) {
                 case some(string) => {
                     let fields = builder.brg_string_fields(string);
-                    call_args.push(fields.data);
-                    call_arg_types.push(mir::MirTy::MI64);
-                    call_args.push(fields.len);
-                    call_arg_types.push(mir::MirTy::MI64);
+                    if (windows) {
+                        let view = builder.brg_make_windows_view(fields.data,
+                            fields.len, &var view_frees);
+                        call_args.push(view);
+                        call_arg_types.push(mir::MirTy::MPtr(mir::MirTy::MPtr(
+                            mir::MirTy::MU8)));
+                    } else {
+                        call_args.push(fields.data);
+                        call_arg_types.push(mir::MirTy::MI64);
+                        call_args.push(fields.len);
+                        call_arg_types.push(mir::MirTy::MI64);
+                    }
                 }
                 case none => {
                     return BrgBuild { error: "E4008: dynamic bridge `" + symbol
@@ -962,10 +1004,18 @@ pub fn brg_build_dynamic(
             match (builder.brg_load_array(value, ty)) {
                 case some(array) => {
                     let fields = builder.brg_array_fields(array);
-                    call_args.push(fields.data);
-                    call_arg_types.push(mir::MirTy::MI64);
-                    call_args.push(fields.len);
-                    call_arg_types.push(mir::MirTy::MI64);
+                    if (windows) {
+                        let view = builder.brg_make_windows_view(fields.data,
+                            fields.len, &var view_frees);
+                        call_args.push(view);
+                        call_arg_types.push(mir::MirTy::MPtr(mir::MirTy::MPtr(
+                            mir::MirTy::MU8)));
+                    } else {
+                        call_args.push(fields.data);
+                        call_arg_types.push(mir::MirTy::MI64);
+                        call_args.push(fields.len);
+                        call_arg_types.push(mir::MirTy::MI64);
+                    }
                 }
                 case none => {
                     return BrgBuild { error: "E4008: dynamic bridge `" + symbol
@@ -1005,6 +1055,11 @@ pub fn brg_build_dynamic(
     let status = builder.brg_temp();
     builder.brg_emit(mir::MirInstr::ICallIndirect(some(status), callee, call_args,
         call_arg_types, mir::MirTy::MI32));
+    var vf = 0;
+    while (vf < view_frees.len()) {
+        builder.brg_call_unit("tess_free", [view_frees[vf]]);
+        vf = vf + 1;
+    }
 
     let zero32 = builder.brg_const_i32(0);
     let errored = builder.brg_compare(mir::MirTy::MI32, mir::CmpPred::CNe, status, zero32);
@@ -1120,6 +1175,7 @@ pub fn brg_append(
     specs: [abi::AbiPluginSpec],
     mode: String,
     span: ast::Span,
+    windows: Bool,
 ) -> BrgAppend {
     let calls = brg_collect_calls(program);
     var strings = brg_strings_new();
@@ -1146,7 +1202,8 @@ pub fn brg_append(
                         functions.push(built.function);
                     } else {
                         let built = brg_build_dynamic(spec, export, symbol,
-                            call.args, call.ret, span, &var strings, &var globals);
+                            call.args, call.ret, span, &var strings, &var globals,
+                            windows);
                         if (built.error != "") {
                             return BrgAppend { error: built.error, extra: "" };
                         }
@@ -1173,7 +1230,7 @@ pub fn brg_append(
     }
     var extra = "";
     if (mode == "dynamic") {
-        extra = brg_helpers();
+        extra = brg_helpers(windows);
     }
     extra = extra + brg_render(&strings);
     return BrgAppend { error: "", extra: extra };
@@ -1243,10 +1300,14 @@ pub fn brg_rewrite_calls(
 }
 
 // ---------------------------------------------------------------------------
-// Hand-written assembly helpers (Linux x86-64 SysV)
+// Hand-written assembly helpers (Linux x86-64 SysV and Win64)
 // ---------------------------------------------------------------------------
 
-/// Mirror of `BRIDGE_HELPERS` in `compiler/src/bridge.rs`.
-pub fn brg_helpers() -> String {
+/// Mirror of `BRIDGE_HELPERS`/`BRIDGE_HELPERS_WINDOWS` in
+/// `compiler/src/bridge.rs`.
+pub fn brg_helpers(windows: Bool) -> String {
+    if (windows) {
+        return "\n\t.text\ntess_bridge_str_fields:\n\ttestq %rcx, %rcx\n\tje .Ltess_bridge_str_empty\n\tmovq 8(%rcx), %rax\n\tmovq %rax, (%rdx)\n\tmovq 16(%rcx), %rax\n\tmovq %rax, (%r8)\n\tret\n.Ltess_bridge_str_empty:\n\txorl %eax, %eax\n\tmovq %rax, (%rdx)\n\tmovq %rax, (%r8)\n\tret\n\ntess_bridge_array_fields:\n\ttestq %rcx, %rcx\n\tje .Ltess_bridge_array_empty\n\tmovq (%rcx), %rax\n\tmovq %rax, (%rdx)\n\tmovq 8(%rcx), %rax\n\tmovq %rax, (%r8)\n\tret\n.Ltess_bridge_array_empty:\n\txorl %eax, %eax\n\tmovq %rax, (%rdx)\n\tmovq %rax, (%r8)\n\tret\n\ntess_bridge_from_status_view:\n\tpushq %rbx\n\tsubq $48, %rsp\n\tmovl %ecx, %ebx\n\ttestq %rdx, %rdx\n\tje .Ltess_bridge_no_last_error\n\tleaq 32(%rsp), %rcx\n\tcall *%rdx\n\tmovq 32(%rsp), %rdx\n\tmovq 40(%rsp), %r8\n\tjmp .Ltess_bridge_report_status\n.Ltess_bridge_no_last_error:\n\txorl %edx, %edx\n\txorl %r8d, %r8d\n.Ltess_bridge_report_status:\n\tmovl %ebx, %ecx\n\tcall tess_abi_result_from_status\n\taddq $48, %rsp\n\tpopq %rbx\n\tret\n";
+    }
     return "\n\t.text\n\t.type tess_bridge_str_fields, @function\ntess_bridge_str_fields:\n\ttestq %rdi, %rdi\n\tje .Ltess_bridge_str_empty\n\tmovq 8(%rdi), %rax\n\tmovq %rax, (%rsi)\n\tmovq 16(%rdi), %rax\n\tmovq %rax, (%rdx)\n\tret\n.Ltess_bridge_str_empty:\n\txorl %eax, %eax\n\tmovq %rax, (%rsi)\n\tmovq %rax, (%rdx)\n\tret\n\n\t.type tess_bridge_array_fields, @function\ntess_bridge_array_fields:\n\ttestq %rdi, %rdi\n\tje .Ltess_bridge_array_empty\n\tmovq (%rdi), %rax\n\tmovq %rax, (%rsi)\n\tmovq 8(%rdi), %rax\n\tmovq %rax, (%rdx)\n\tret\n.Ltess_bridge_array_empty:\n\txorl %eax, %eax\n\tmovq %rax, (%rsi)\n\tmovq %rax, (%rdx)\n\tret\n\n\t.type tess_bridge_from_status_view, @function\ntess_bridge_from_status_view:\n\tpushq %rbx\n\tmovq %rdi, %rbx\n\ttestq %rsi, %rsi\n\tje .Ltess_bridge_no_last_error\n\tcall *%rsi\n\tmovq %rax, %rsi\n\tjmp .Ltess_bridge_report_status\n.Ltess_bridge_no_last_error:\n\txorl %esi, %esi\n\txorl %edx, %edx\n.Ltess_bridge_report_status:\n\tmovl %ebx, %edi\n\tcall tess_abi_result_from_status\n\tpopq %rbx\n\tret\n";
 }

@@ -68,7 +68,7 @@ try {
     & cargo test --test m11 -- --test-threads=1
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    & cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m12a --test m12b --test m13 --test m14 --test m15 --test m17
+    & cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m12a --test m12b --test m13 --test m14 --test m15 --test m17 --test m23d_windows -- --test-threads=1
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 finally {
@@ -172,11 +172,11 @@ try {
     # the plugin runtime and the R1101/R1103/R1105 bridge regressions; the
     # white-box C probe included runtime.c and was removed with M24.
 
-    # The bootstrap plugin bridge supports Linux x86-64 only and fails closed
-    # with E4020 on Windows (M23D). Plugin parity on Windows is covered by the
-    # Rust reference tests (m12a/m12b) above; the bootstrap side runs on Linux
-    # in verify.sh.
-    Write-Host 'bootstrap plugin bridge: skipped on Windows (Linux x86-64 only, E4020)'
+    # M23D fourth slice: the Windows x64 bootstrap plugin bridge (dynamic and
+    # static) is exercised by `compiler/tests/m23d_windows.rs` in the cargo
+    # test step above: dual-end MIR/assembly/DLL parity, run output and the
+    # panic 1104 round-trip under an empty PATH.
+    Write-Host 'bootstrap plugin bridge: covered by cargo test m23d_windows (Windows x64)'
 }
 finally {
     # Best-effort cleanup: a still-locked probe executable must not turn a
