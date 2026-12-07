@@ -2368,9 +2368,16 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
                     if (path.segments.len() == 2) {
                         match (self.std_builtin_module(path.segments[0].name)) {
                             case some(module) => {
-                                match (self.std_call_ty(module, path.segments[1].name, hint)) {
-                                    case some(ty) => { return some(ty); }
-                                    case none => {}
+                                if (module == "vec") {
+                                    match (self.vec_call_ty(path.segments[1].name, args)) {
+                                        case some(ty) => { return some(ty); }
+                                        case none => {}
+                                    }
+                                } else {
+                                    match (self.std_call_ty(module, path.segments[1].name, hint)) {
+                                        case some(ty) => { return some(ty); }
+                                        case none => {}
+                                    }
                                 }
                             }
                             case none => {}
@@ -4680,6 +4687,9 @@ pub fn lower_call(
                 }
             }
             if (std_module != "") {
+                if (std_module == "vec") {
+                    return self.lower_std_vec(expr, name, args);
+                }
                 match (self.std_call_ty(std_module, name, hint)) {
                     case some(ret_ty) => {
                         return self.lower_std_call(expr, std_module, name, args, ret_ty);
@@ -4924,7 +4934,7 @@ pub fn lower_call(
 /// `builtin_std_module`: root module names and non-root `<module>__m<id>`
 /// aliases both fold back to the canonical name.
 pub fn std_builtin_module(self: &Self, name: String) -> String? {
-    let modules: [String] = ["cli", "path", "string", "fs", "process", "io", "dynlib"];
+    let modules: [String] = ["cli", "path", "string", "fs", "process", "io", "dynlib", "vec"];
     var i = 0;
     while (i < modules.len()) {
         let module = modules[i];
@@ -5092,6 +5102,86 @@ pub fn std_call_ty(self: &Self, module: String, function: String, hint: mir::Mir
         return none;
     }
     return none;
+}
+
+/// Static result type of the supported `std::vec` calls (v0.5 M23C
+/// twenty-eighth slice). The element type comes from the first argument's
+/// static array type, mirroring the reference checker's generic
+/// instantiation of `std::vec` signatures.
+pub fn vec_call_ty(
+    self: &Self,
+    function: String,
+    args: [ast::Expr],
+) -> mir::MirTy? {
+    if (function == "len") {
+        return some(mir::MirTy::MI64);
+    }
+    if (function == "contains") {
+        return some(mir::MirTy::MBool);
+    }
+    if (function == "push" || function == "set" || function == "sort") {
+        return some(mir::MirTy::MUnit);
+    }
+    if (args.len() == 0) {
+        return none;
+    }
+    var receiver_ty = mir::MirTy::MUnit;
+    var known = false;
+    match (self.expr_ty(args[0], none)) {
+        case some(ty) => {
+            receiver_ty = ty;
+            known = true;
+        }
+        case none => {}
+    }
+    if (!known) {
+        return none;
+    }
+    var elem = mir::MirTy::MI64;
+    match (array_element_ty(receiver_ty)) {
+        case some(value) => { elem = value; }
+        case none => { return none; }
+    }
+    if (function == "pop" || function == "get") {
+        return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+            "Option<" + mir::mir_ty_text(elem) + ">")));
+    }
+    if (function == "slice") {
+        return some(mir::MirTy::MPtr(mir::MirTy::MArray(elem)));
+    }
+    return none;
+}
+
+/// `std::vec::{len,push,set,pop,get,contains,slice,sort}` (v0.5 M23C
+/// twenty-eighth slice): module-qualified forms of the `[T]` extension
+/// methods. The first argument is the array receiver; lowering delegates to
+/// `lower_array_method` so `vec::push(xs, v)` emits exactly the same MIR as
+/// `xs.push(v)` (element hint, COW write barrier and temp order included).
+pub fn lower_std_vec(
+    self: &var Self,
+    expr: ast::Expr,
+    function: String,
+    args: [ast::Expr],
+) -> Int? {
+    if (!(function == "len" || function == "push" || function == "set"
+        || function == "pop" || function == "get" || function == "contains"
+        || function == "slice" || function == "sort")) {
+        self.fail("`std::vec::" + function
+            + "` is not supported by the MIR backend yet", expr.span);
+        return none;
+    }
+    if (args.len() == 0) {
+        self.fail("`std::vec::" + function + "` expects an array argument", expr.span);
+        return none;
+    }
+    var rest: [ast::Expr] = [];
+    var i = 1;
+    while (i < args.len()) {
+        rest.push(args[i]);
+        i = i + 1;
+    }
+    let method = ast::ident_new(function, expr.span);
+    return self.lower_array_method(expr, args[0], method, rest);
 }
 
 /// Dispatch a supported std call to its module-specific lowering.

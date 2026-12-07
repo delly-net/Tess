@@ -1,0 +1,19 @@
+import std::vec;
+
+fn main() -> Unit {
+    var values: [Int] = [1, 2, 3];
+    print(format("len {}\n", vec::len(values)));
+    vec::push(values, 4);
+    vec::set(values, 0, 9);
+    print(format("get {}\n", vec::get(values, 2).unwrap()));
+    print(format("pop {}\n", vec::pop(values).unwrap()));
+    print(format("has {}\n", vec::contains(values, 9)));
+    vec::sort(values);
+    let first = vec::slice(values, 0, 2);
+    print(format("slice {} {}\n", first.len(), first[0]));
+    print(format("empty {}\n", values.is_empty()));
+    var words: [String] = ["b", "a"];
+    vec::sort(words);
+    print(format("words {} {}\n", words[0], words[1]));
+    return;
+}

@@ -818,7 +818,71 @@ impl Checker {
             simple_fn(vec![string.clone(), int.clone()], int.clone()),
         );
         self.modules.insert("std::string".to_string(), string_mod);
-        self.modules.insert("std::vec".to_string(), HashMap::new());
+
+        // `std::vec` (v0.5 M23C twenty-eighth slice): module-qualified forms of
+        // the `[T]` extension methods. Signatures mirror `array_method` and are
+        // generic over the element type; MIR lowering reuses the method path so
+        // `vec::push(xs, v)` stays instruction-identical to `xs.push(v)`.
+        let mut vec_mod = HashMap::new();
+        let elem = Ty::Generic("T".to_string());
+        let array_ty = Ty::Array(Box::new(elem.clone()));
+        vec_mod.insert(
+            "len".to_string(),
+            generic_fn(vec!["T"], vec![array_ty.clone()], int.clone()),
+        );
+        vec_mod.insert(
+            "push".to_string(),
+            generic_fn(
+                vec!["T"],
+                vec![array_ty.clone(), elem.clone()],
+                unit.clone(),
+            ),
+        );
+        vec_mod.insert(
+            "set".to_string(),
+            generic_fn(
+                vec!["T"],
+                vec![array_ty.clone(), int.clone(), elem.clone()],
+                unit.clone(),
+            ),
+        );
+        vec_mod.insert(
+            "pop".to_string(),
+            generic_fn(
+                vec!["T"],
+                vec![array_ty.clone()],
+                Ty::Option(Box::new(elem.clone())),
+            ),
+        );
+        vec_mod.insert(
+            "get".to_string(),
+            generic_fn(
+                vec!["T"],
+                vec![array_ty.clone(), int.clone()],
+                Ty::Option(Box::new(elem.clone())),
+            ),
+        );
+        vec_mod.insert(
+            "contains".to_string(),
+            generic_fn(
+                vec!["T"],
+                vec![array_ty.clone(), elem.clone()],
+                bool_ty.clone(),
+            ),
+        );
+        vec_mod.insert(
+            "slice".to_string(),
+            generic_fn(
+                vec!["T"],
+                vec![array_ty.clone(), int.clone(), int.clone()],
+                array_ty.clone(),
+            ),
+        );
+        vec_mod.insert(
+            "sort".to_string(),
+            generic_fn(vec!["T"], vec![array_ty], unit.clone()),
+        );
+        self.modules.insert("std::vec".to_string(), vec_mod);
         self.modules.insert("std::map".to_string(), HashMap::new());
     }
 
@@ -3585,6 +3649,28 @@ fn simple_fn(params: Vec<Ty>, ret: Ty) -> FnInfo {
         .collect();
     FnInfo {
         generics: vec![],
+        bounds: HashMap::new(),
+        params,
+        ret,
+        span: Span::default(),
+        visibility: Visibility::Public,
+    }
+}
+
+/// Generic builtin signature (`std::vec`): `params`/`ret` mention
+/// `Ty::Generic` names from `generics`, and `call_fn` instantiates them from
+/// the argument types exactly like a user-defined generic function.
+fn generic_fn(generics: Vec<&str>, params: Vec<Ty>, ret: Ty) -> FnInfo {
+    let params = params
+        .into_iter()
+        .enumerate()
+        .map(|(index, ty)| ParamInfo {
+            name: format!("arg{index}"),
+            ty,
+        })
+        .collect();
+    FnInfo {
+        generics: generics.into_iter().map(|name| name.to_string()).collect(),
         bounds: HashMap::new(),
         params,
         ret,

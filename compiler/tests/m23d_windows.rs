@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.80.0"),
+        stage1_version.contains("0.5.81.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -730,5 +730,88 @@ fn bootstrap_corpus_baseline_matches_stage2_and_stage3() {
         "expected 43 buildable run fixtures, got {}:\n{}",
         successes.len(),
         successes.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M23C twenty-eighth slice: `std::vec` module-qualified calls
+// ---------------------------------------------------------------------------
+
+fn std_vec_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("std_vec.tess")
+}
+
+fn emit_via(compiler: &Path, extra: &[&str], source: &Path, output: &Path) -> Output {
+    let mut command = Command::new(compiler);
+    command
+        .arg("build")
+        .args(extra)
+        .arg("--no-link")
+        .arg("-o")
+        .arg(output)
+        .arg(source)
+        .env("PATH", "");
+    memguard::output_limited(&mut command, memory_cap_mb()).expect("run emit")
+}
+
+#[test]
+fn bootstrap_std_vec_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("std-vec");
+    let source = std_vec_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the std::vec fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap std::vec build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap std::vec app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(
+        text(&run),
+        "len 3\nget 3\npop 4\nhas true\nslice 2 2\nempty false\nwords a b\n"
     );
 }

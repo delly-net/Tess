@@ -3002,6 +3002,7 @@ impl<'a> Lowerer<'a> {
                         "string" => self.lower_std_string(expr, function, args)?,
                         "io" => self.lower_std_io(expr, function, args)?,
                         "dynlib" => self.lower_std_dynlib(expr, function, args)?,
+                        "vec" => self.lower_std_vec(expr, function, args)?,
                         _ => None,
                     };
                     if let Some(lowered) = lowered {
@@ -4177,6 +4178,54 @@ impl<'a> Lowerer<'a> {
 
     /// Lower byte-oriented `std::string` helpers used by the DAP/plugin
     /// tooling. Arguments and results are `TessStr *` carried as `Int`.
+    /// `std::vec::{len,push,set,pop,get,contains,slice,sort}` (v0.5 M23C
+    /// twenty-eighth slice): module-qualified forms of the `[T]` extension
+    /// methods. The first argument is the array receiver; lowering reuses
+    /// `lower_array_method` so `vec::push(xs, v)` emits exactly the same MIR as
+    /// `xs.push(v)` (element hint, COW write barrier and temp order included).
+    fn lower_std_vec(
+        &mut self,
+        expr: &Expr,
+        function: &str,
+        args: &[Expr],
+    ) -> Result<Option<VReg>, Diagnostic> {
+        if !matches!(
+            function,
+            "len" | "push" | "set" | "pop" | "get" | "contains" | "slice" | "sort"
+        ) {
+            return Ok(None);
+        }
+        let Some(receiver) = args.first() else {
+            return Err(Diagnostic::error(
+                "E4002",
+                format!("`std::vec::{function}` expects an array argument"),
+                expr.span,
+            ));
+        };
+        let receiver_reg = self.lower_expr(receiver, None)?;
+        let receiver_ty = self.expr_ty(receiver, None).ok_or_else(|| {
+            Diagnostic::error(
+                "E4008",
+                format!("unknown array type for `std::vec::{function}`"),
+                expr.span,
+            )
+        })?;
+        let receiver_actual = self
+            .actual_ty(receiver)
+            .unwrap_or_else(|| receiver_ty.clone());
+        let ret = self
+            .expr_ty(expr, None)
+            .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
+        Ok(Some(self.lower_array_method(
+            receiver_reg,
+            &receiver_actual,
+            function,
+            &args[1..],
+            &ret,
+            expr.span,
+        )?))
+    }
+
     fn lower_std_string(
         &mut self,
         expr: &Expr,

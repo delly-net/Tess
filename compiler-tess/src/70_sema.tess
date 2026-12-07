@@ -668,6 +668,27 @@ pub fn simple_fn(name: String, params: [ty::Ty], ret: ty::Ty) -> FnInfo {
     };
 }
 
+/// Generic builtin signature (`std::vec`, v0.5 M23C twenty-eighth slice):
+/// `params`/`ret` mention `TGeneric` names from `generics`, and `call_fn`
+/// instantiates them from the argument types like a user generic function.
+pub fn generic_fn(name: String, generics: [String], params: [ty::Ty], ret: ty::Ty) -> FnInfo {
+    var infos: [ParamInfo] = [];
+    var i = 0;
+    while (i < params.len()) {
+        infos.push(ParamInfo { name: "", ty: params[i] });
+        i = i + 1;
+    }
+    let bounds: [BoundInfo] = [];
+    return FnInfo {
+        name: name,
+        generics: generics,
+        bounds: bounds,
+        params: infos,
+        ret: ret,
+        span: ast::span_new(0, 0, 0, 0),
+    };
+}
+
 pub fn place_key(expr: ast::Expr) -> String? {
     match (expr.kind) {
         case EParen(inner) => {
@@ -1211,8 +1232,69 @@ impl Checker {
             info: simple_fn("byte_at", byte_at_params, ty::Ty::TInt("Int64")),
         });
         self.modules.push(ModuleInfo { name: "std::string", functions: string_fns });
-        let empty_vec: [ModuleFn] = [];
-        self.modules.push(ModuleInfo { name: "std::vec", functions: empty_vec });
+        // `std::vec` (v0.5 M23C twenty-eighth slice): module-qualified forms of
+        // the `[T]` extension methods. Signatures mirror `array_method` and are
+        // generic over the element type, matching the reference checker.
+        var vec_fns: [ModuleFn] = [];
+        let vec_elem = ty::Ty::TGeneric("T");
+        let vec_array = ty::Ty::TArray(vec_elem);
+        let vec_len_generics: [String] = ["T"];
+        let vec_len_params: [ty::Ty] = [vec_array];
+        vec_fns.push(ModuleFn {
+            name: "len",
+            info: generic_fn("len", vec_len_generics,
+                vec_len_params, ty::Ty::TInt("Int64")),
+        });
+        let vec_push_generics: [String] = ["T"];
+        let vec_push_params: [ty::Ty] = [vec_array, vec_elem];
+        vec_fns.push(ModuleFn {
+            name: "push",
+            info: generic_fn("push", vec_push_generics,
+                vec_push_params, ty::Ty::TUnit),
+        });
+        let vec_set_generics: [String] = ["T"];
+        let vec_set_params: [ty::Ty] = [vec_array, ty::Ty::TInt("Int64"), vec_elem];
+        vec_fns.push(ModuleFn {
+            name: "set",
+            info: generic_fn("set", vec_set_generics,
+                vec_set_params, ty::Ty::TUnit),
+        });
+        let vec_pop_generics: [String] = ["T"];
+        let vec_pop_params: [ty::Ty] = [vec_array];
+        vec_fns.push(ModuleFn {
+            name: "pop",
+            info: generic_fn("pop", vec_pop_generics,
+                vec_pop_params, ty::Ty::TOption(vec_elem)),
+        });
+        let vec_get_generics: [String] = ["T"];
+        let vec_get_params: [ty::Ty] = [vec_array, ty::Ty::TInt("Int64")];
+        vec_fns.push(ModuleFn {
+            name: "get",
+            info: generic_fn("get", vec_get_generics,
+                vec_get_params, ty::Ty::TOption(vec_elem)),
+        });
+        let vec_contains_generics: [String] = ["T"];
+        let vec_contains_params: [ty::Ty] = [vec_array, vec_elem];
+        vec_fns.push(ModuleFn {
+            name: "contains",
+            info: generic_fn("contains", vec_contains_generics,
+                vec_contains_params, ty::Ty::TBool),
+        });
+        let vec_slice_generics: [String] = ["T"];
+        let vec_slice_params: [ty::Ty] = [vec_array, ty::Ty::TInt("Int64"), ty::Ty::TInt("Int64")];
+        vec_fns.push(ModuleFn {
+            name: "slice",
+            info: generic_fn("slice", vec_slice_generics,
+                vec_slice_params, vec_array),
+        });
+        let vec_sort_generics: [String] = ["T"];
+        let vec_sort_params: [ty::Ty] = [vec_array];
+        vec_fns.push(ModuleFn {
+            name: "sort",
+            info: generic_fn("sort", vec_sort_generics,
+                vec_sort_params, ty::Ty::TUnit),
+        });
+        self.modules.push(ModuleInfo { name: "std::vec", functions: vec_fns });
         let empty_map: [ModuleFn] = [];
         self.modules.push(ModuleInfo { name: "std::map", functions: empty_map });
         return;

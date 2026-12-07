@@ -2791,21 +2791,113 @@ fn bootstrap_std_io_emit_is_deterministic() {
     assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
 }
 
+// ---------------------------------------------------------------------------
+// M23C twenty-eighth slice: `std::vec` module-qualified calls
+// (len/push/set/pop/get/contains/slice/sort)
+// ---------------------------------------------------------------------------
+
+fn std_vec_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("std_vec.tess")
+}
+
 #[test]
-fn bootstrap_std_vec_call_fails_closed() {
+fn bootstrap_std_vec_mir_matches_reference() {
     let compiler = bootstrap_compiler();
-    let dir = temp_dir("std-vec-neg");
-    let source = dir.join("std_vec_unsupported.tess");
+    let dir = temp_dir("std-vec-mir");
+    let source = std_vec_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap MIR differs for std::vec fixture");
+}
+
+#[test]
+fn bootstrap_std_vec_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-vec-asm");
+    let source = std_vec_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for std::vec fixture"
+    );
+}
+
+#[test]
+fn bootstrap_std_vec_win64_asm_matches_reference() {
+    let dir = temp_dir("std-vec-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_std_vec_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&std_vec_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for std::vec fixture"
+    );
+}
+
+#[test]
+fn bootstrap_std_vec_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-vec-run");
+    let source = std_vec_fixture();
+    let expected = "len 3\nget 3\npop 4\nhas true\nslice 2 2\nempty false\nwords a b\n";
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, expected);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app).output().expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), expected);
+}
+
+#[test]
+fn bootstrap_std_vec_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-vec-deterministic");
+    let source = std_vec_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
+}
+
+#[test]
+fn bootstrap_std_map_call_fails_closed() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-map-neg");
+    let source = dir.join("std_map_unsupported.tess");
     fs::write(
         &source,
-        "import std::vec;\n\nfn main() -> Unit {\n\
+        "import std::map;\n\nfn main() -> Unit {\n\
          \x20   let values: [Int] = [];\n\
-         \x20   vec::push(values, 1);\n\
+         \x20   map::insert(values, 1, 2);\n\
          \x20   print(\"done\\n\");\n\
          \x20   return;\n\
          }\n",
     )
-    .expect("write std::vec fixture");
+    .expect("write std::map fixture");
     let output_path = dir.join("neg");
     let result = Command::new(compiler)
         .arg("build")
@@ -2819,7 +2911,7 @@ fn bootstrap_std_vec_call_fails_closed() {
         .expect("run bootstrap build");
     assert!(
         !result.status.success(),
-        "`std::vec::push` must fail closed"
+        "`std::map::insert` must fail closed"
     );
     assert_eq!(result.status.code(), Some(1), "compile errors exit 1");
     assert!(
