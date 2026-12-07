@@ -318,10 +318,10 @@ dotnet run --project csharp
 
 ### M7 — 自举代码生成
 
-- `compiler-tess/` 新增直接生成**文本 LLVM IR** 的后端：`tess build` 产出 `.ll`，调用 `clang` 与 `compiler/src/runtime.c` 链接为原生可执行文件；`tess run` 构建并运行，透传参数与退出码。
+- `compiler-tess/` 最初新增直接生成**文本 LLVM IR** 的后端；该路径已在 v0.5 M24 删除并替换为自研 MIR → x86-64 汇编 → 目标文件 → `tess-link` 管线。`tess run` 构建并运行，透传参数与退出码。
 - 覆盖 `Int`/`Bool`/`String`、函数、控制流、`struct` + `impl`、`enum`/`match`、`Option`/`Result`/`?`、动态数组（COW 值语义）、泛型单态化，以及最小标准库（`std::cli`、`std::fs`、`std::process`、`std::path`）。
 - 代码生成复用语义阶段记录的表达式类型表（按 span 查询），并按调用点实参类型做泛型单态化。
-- 端到端语料位于 [`compiler/tests/fixtures/run/m7/`](compiler/tests/fixtures/run/m7/)，由 `compiler/tests/m7.rs` 覆盖；无 `clang` 时跳过。
+- 端到端语料位于 [`compiler/tests/fixtures/run/m7/`](compiler/tests/fixtures/run/m7/)，由 `compiler/tests/m7.rs` 在自研原生后端上覆盖（v0.5 M24 起不再需要 `clang`）。
 
 ### M8 — 自举工具链
 

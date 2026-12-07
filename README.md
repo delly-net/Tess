@@ -318,10 +318,10 @@ Status: ✅ shipped · 🚧 in progress · 📋 planned.
 
 ### M7 — Bootstrap Code Generation
 
-- `compiler-tess/` adds a backend that emits **textual LLVM IR** directly: `tess build` produces `.ll` and invokes `clang` plus `compiler/src/runtime.c` to link a native executable; `tess run` builds, runs, and forwards arguments and the exit code.
+- `compiler-tess/` originally added a backend that emitted **textual LLVM IR** directly; that path was removed in v0.5 M24 and replaced by the self-hosted MIR → x86-64 assembly → object-file → `tess-link` pipeline. `tess run` builds, runs, and forwards arguments and the exit code.
 - Coverage includes `Int`/`Bool`/`String`, functions, control flow, `struct` + `impl`, `enum`/`match`, `Option`/`Result`/`?`, dynamic arrays (COW value semantics), generic monomorphization, and a minimal standard library (`std::cli`, `std::fs`, `std::process`, `std::path`).
 - Code generation reuses the expression type table recorded during semantic analysis (queried by span) and monomorphizes generics from call-site argument types.
-- End-to-end fixtures live in [`compiler/tests/fixtures/run/m7/`](compiler/tests/fixtures/run/m7/) and are covered by `compiler/tests/m7.rs`; they are skipped when `clang` is unavailable.
+- End-to-end fixtures live in [`compiler/tests/fixtures/run/m7/`](compiler/tests/fixtures/run/m7/) and are covered by `compiler/tests/m7.rs` on the native self-hosted backend (no `clang` required since v0.5 M24).
 
 ### M8 — Bootstrap Toolchain
 
