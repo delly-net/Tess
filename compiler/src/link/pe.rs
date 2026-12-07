@@ -25,6 +25,10 @@
 //! images carry DWARF debug information directly (no PDB). Windows unwinding
 //! uses `.pdata`/`.xdata`; `.eh_frame` input still fails closed.
 //!
+//! M23D fifth slice raises the PE32+ stack reserve from the 1 MiB Windows
+//! default to 8 MiB (`STACK_RESERVE`): the self-hosted compiler's recursive
+//! parser/MIR lowering overflowed 1 MiB on its own module graph.
+//!
 //! Scope: Windows x64 PE executables and DLLs. `.eh_frame` input, ELF inputs
 //! and non-allowlisted imports fail closed; no system linker, `clang`, `ld` or
 //! `link.exe` is invoked.
@@ -43,6 +47,15 @@ const IMAGE_BASE: u64 = 0x1_4000_0000;
 const SECTION_ALIGN: u64 = 0x1000;
 const FILE_ALIGN: u64 = 0x200;
 const OPTIONAL_HEADER_SIZE: usize = 240;
+/// Main-thread stack reserve for PE32+ images (v0.5 M23D fifth slice).
+///
+/// Windows defaults to 1 MiB; the self-hosted compiler's recursive parser and
+/// MIR lowering overflow that for its own module graph and die with a silent
+/// exit 127. Eight MiB matches the Linux default stack and lets stage1 build
+/// stage2/stage3 on Windows. The commit stays at one page so the reserve is
+/// virtual address space, not resident memory.
+const STACK_RESERVE: u64 = 0x80_0000;
+const STACK_COMMIT: u64 = 0x1000;
 const NUMBER_OF_DIRECTORIES: usize = 16;
 const IMPORT_DLL: &str = "kernel32.dll";
 
@@ -1335,8 +1348,8 @@ fn write_image(
     put_u32(&mut file, opt + 64, 0)?; // CheckSum
     put_u16(&mut file, opt + 68, 3)?; // Subsystem: console
     put_u16(&mut file, opt + 70, dll_characteristics)?;
-    put_u64(&mut file, opt + 72, 0x10_0000)?; // SizeOfStackReserve
-    put_u64(&mut file, opt + 80, 0x1000)?; // SizeOfStackCommit
+    put_u64(&mut file, opt + 72, STACK_RESERVE)?; // SizeOfStackReserve
+    put_u64(&mut file, opt + 80, STACK_COMMIT)?; // SizeOfStackCommit
     put_u64(&mut file, opt + 88, 0x10_0000)?; // SizeOfHeapReserve
     put_u64(&mut file, opt + 96, 0x1000)?; // SizeOfHeapCommit
     put_u32(&mut file, opt + 104, 0)?; // LoaderFlags

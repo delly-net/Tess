@@ -18,6 +18,24 @@ function Stop-With([int]$Code, [string]$Message) {
     exit $Code
 }
 
+# v0.5 M23D fifth slice: never drain the machine. Verification needs the
+# bootstrap self-build, so require at least 4 GiB usable after reserving 20%
+# of physical memory for the system. The Rust tests additionally hard-cap each
+# compiler child through a Job Object.
+try {
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem
+    $totalKb = [double]$os.TotalVisibleMemorySize
+    $freeKb = [double]$os.FreePhysicalMemory
+    $budgetKb = $freeKb - ($totalKb * 0.20)
+    $needKb = 4 * 1024 * 1024
+    if ($budgetKb -lt $needKb) {
+        Stop-With 2 ("skipped: usable memory {0:N0} MiB after the 20% reserve is below the {1:N0} MiB verification budget" -f ($budgetKb / 1024), ($needKb / 1024))
+    }
+}
+catch {
+    # Memory reporting is best-effort; the Rust tests still enforce Job caps.
+}
+
 function Assert-SameFile([string]$Expected, [string]$Actual) {
     $expectedHash = (Get-FileHash -LiteralPath $Expected -Algorithm SHA256).Hash
     $actualHash = (Get-FileHash -LiteralPath $Actual -Algorithm SHA256).Hash

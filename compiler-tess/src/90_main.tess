@@ -619,9 +619,11 @@ pub fn analyze_obj_root(
         }
         return false;
     }
-    var object = obj::write_elf(emitted.text);
+    var object = obj::obj_error("");
     if (host_target == "x86_64-pc-windows-msvc") {
         object = obj::write_coff(emitted.text);
+    } else {
+        object = obj::write_elf(emitted.text);
     }
     if (object.error != "") {
         eprintln("tess: " + object.error);
@@ -2710,9 +2712,11 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
             return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
         }
     }
-    var object = obj::write_elf(asm_text);
+    var object = obj::obj_error("");
     if (windows) {
         object = obj::write_coff(asm_text);
+    } else {
+        object = obj::write_elf(asm_text);
     }
     if (object.error != "") {
         eprintln("tess: " + object.error);
@@ -3135,9 +3139,11 @@ pub fn abi_build_command(
                 }
             }
 
-            var object = obj::write_elf(asm_text);
+            var object = obj::obj_error("");
             if (windows) {
                 object = obj::write_coff(asm_text);
+            } else {
+                object = obj::write_elf(asm_text);
             }
             if (object.error != "") {
                 eprintln("tess: " + object.error);

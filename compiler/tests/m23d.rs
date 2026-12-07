@@ -34,6 +34,15 @@ use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "support/memguard.rs"]
+mod memguard;
+
+/// Hard cap for every compiler child: usable memory after the 20% system
+/// reserve. Falls back to 1 GiB when the OS refuses to report memory.
+fn memory_cap_mb() -> u64 {
+    memguard::memory_budget_mb().unwrap_or(1024)
+}
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -73,13 +82,14 @@ fn entry_point() -> PathBuf {
 fn build_stage1() -> PathBuf {
     let dir = temp_dir("stage1");
     let output = dir.join("tess");
-    let result = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    command
         .arg("build")
         .arg("-o")
         .arg(&output)
         .arg(entry_point())
-        .env("PATH", "")
-        .output()
+        .env("PATH", "");
+    let result = memguard::output_limited(&mut command, memory_cap_mb())
         .expect("run tessc build");
     assert!(
         result.status.success(),
@@ -89,9 +99,9 @@ fn build_stage1() -> PathBuf {
     );
     // The self-hosted link path consumes the prebuilt runtime archive; refresh
     // it so stage2/stage3 link against the same runtime as stage1.
-    let result = Command::new(env!("CARGO_BIN_EXE_tessc"))
-        .arg("build-runtime")
-        .output()
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    command.arg("build-runtime");
+    let result = memguard::output_limited(&mut command, memory_cap_mb())
         .expect("run tessc build-runtime");
     assert!(
         result.status.success(),
@@ -105,16 +115,16 @@ fn build_stage1() -> PathBuf {
 /// Build one compiler stage with another stage, using only the self-developed
 /// object writer plus `tess-link` (empty `PATH`, absolute tool paths).
 fn build_with(compiler: &Path, source: &Path, output: &Path) -> Output {
-    Command::new(compiler)
+    let mut command = Command::new(compiler);
+    command
         .arg("build")
         .arg("-o")
         .arg(output)
         .arg(source)
         .env("PATH", "")
         .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
-        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
-        .output()
-        .expect("run bootstrap build")
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive());
+    memguard::output_limited(&mut command, memory_cap_mb()).expect("run bootstrap build")
 }
 
 fn read(path: &Path, what: &str) -> Vec<u8> {
@@ -210,7 +220,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, stage2_version, "stage1/stage2 version mismatch");
     assert_eq!(stage2_version, stage3_version, "stage2/stage3 version mismatch");
     assert!(
-        stage1_version.contains("0.5.78.0"),
+        stage1_version.contains("0.5.79.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 

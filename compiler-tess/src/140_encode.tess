@@ -2507,9 +2507,12 @@ pub fn encode_text(source: String) -> EncObject {
     // `compiler/src/asm/mod.rs::encode_all`: the first `subq $N, %rsp` in
     // each function records the stack size and prologue end.
     var cursor: [Int] = [];
+    var reloc_lists: [[EncReloc]] = [];
     s = 0;
     while (s < parsed.sections.len()) {
         cursor.push(0);
+        var empty_relocs: [EncReloc] = [];
+        reloc_lists.push(empty_relocs);
         s = s + 1;
     }
     var current_function = "";
@@ -2551,7 +2554,7 @@ pub fn encode_text(source: String) -> EncObject {
                 }
                 var r = 0;
                 while (r < encoded.relocs.len()) {
-                    parsed.sections[section].relocs.push(EncReloc {
+                    reloc_lists[section].push(EncReloc {
                         offset: start + encoded.relocs[r].offset,
                         symbol: encoded.relocs[r].symbol,
                         kind: encoded.relocs[r].kind,
@@ -2608,7 +2611,7 @@ pub fn encode_text(source: String) -> EncObject {
                 cursor.set(section, start + 8);
             }
             case KQuadSym(symbol, addend) => {
-                parsed.sections[section].relocs.push(EncReloc {
+                reloc_lists[section].push(EncReloc {
                     offset: start,
                     symbol: symbol,
                     kind: reloc_abs64(),
@@ -2621,6 +2624,12 @@ pub fn encode_text(source: String) -> EncObject {
             }
         }
         i = i + 1;
+    }
+
+    s = 0;
+    while (s < parsed.sections.len()) {
+        parsed.sections[s].relocs = reloc_lists[s];
+        s = s + 1;
     }
 
     // Symbols for defined labels.

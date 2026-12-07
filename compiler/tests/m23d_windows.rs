@@ -28,6 +28,15 @@ use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "support/memguard.rs"]
+mod memguard;
+
+/// Hard cap for every compiler child: usable memory after the 20% system
+/// reserve. Falls back to 1 GiB when the OS refuses to report memory.
+fn memory_cap_mb() -> u64 {
+    memguard::memory_budget_mb().unwrap_or(1024)
+}
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -69,10 +78,9 @@ fn entry_point() -> PathBuf {
 fn stage1() -> &'static PathBuf {
     static STAGE1: OnceLock<PathBuf> = OnceLock::new();
     STAGE1.get_or_init(|| {
-        let runtime = Command::new(env!("CARGO_BIN_EXE_tessc"))
-            .arg("build-runtime")
-            .env("PATH", "")
-            .output()
+        let mut runtime = Command::new(env!("CARGO_BIN_EXE_tessc"));
+        runtime.arg("build-runtime").env("PATH", "");
+        let runtime = memguard::output_limited(&mut runtime, memory_cap_mb())
             .expect("run tessc build-runtime");
         assert!(
             runtime.status.success(),
@@ -84,13 +92,14 @@ fn stage1() -> &'static PathBuf {
 
         let dir = temp_dir("stage1");
         let output = dir.join("tess.exe");
-        let result = Command::new(env!("CARGO_BIN_EXE_tessc"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+        command
             .arg("build")
             .arg("-o")
             .arg(&output)
             .arg(entry_point())
-            .env("PATH", "")
-            .output()
+            .env("PATH", "");
+        let result = memguard::output_limited(&mut command, memory_cap_mb())
             .expect("run tessc build");
         assert!(
             result.status.success(),
@@ -176,19 +185,21 @@ fn bootstrap_build(
         .env("TESS_CC", project.join("missing-cc"))
         .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
         .env("TESS_RUNTIME_ARCHIVE", runtime_archive());
-    command.output().expect("run bootstrap plugin build")
+    memguard::output_limited(&mut command, memory_cap_mb())
+        .expect("run bootstrap plugin build")
 }
 
 fn reference_build(project: &Path, source: &Path, extra: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    command
         .arg("build")
         .arg("--manifest")
         .arg(project.join("tess.toml"))
         .args(extra)
         .arg(source)
         .current_dir(project)
-        .env("PATH", "")
-        .output()
+        .env("PATH", "");
+    memguard::output_limited(&mut command, memory_cap_mb())
         .expect("run reference plugin build")
 }
 

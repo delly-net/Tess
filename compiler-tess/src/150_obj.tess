@@ -1067,6 +1067,16 @@ pub fn read_u64_at(data: [UInt8], offset: Int) -> Int {
 pub fn coff_apply_addends(sections: &var [CoffSec]) -> String {
     var s = 0;
     while (s < sections.len()) {
+        // Work on a uniquely owned copy: reading `sections[s].data` through a
+        // value parameter makes the buffer shared, and every subsequent
+        // `set` then clones the whole section (memory blow-up on the
+        // self-hosted compiler). One local copy keeps `set` in place.
+        var data: [UInt8] = [];
+        var d = 0;
+        while (d < sections[s].data.len()) {
+            data.push(sections[s].data[d]);
+            d = d + 1;
+        }
         var r = 0;
         while (r < sections[s].relocs.len()) {
             let reloc = sections[s].relocs[r];
@@ -1074,22 +1084,31 @@ pub fn coff_apply_addends(sections: &var [CoffSec]) -> String {
             if (reloc.kind == encode::reloc_abs64()) {
                 bytes = 8;
             }
-            if (reloc.offset < 0 || reloc.offset + bytes > sections[s].data.len()) {
+            if (reloc.offset < 0 || reloc.offset + bytes > data.len()) {
                 return "relocation offset outside section";
             }
             var value = 0;
             if (bytes == 8) {
-                value = read_u64_at(sections[s].data, reloc.offset) + reloc.addend;
+                let lo = (data[reloc.offset] as Int) | ((data[reloc.offset + 1] as Int) << 8)
+                    | ((data[reloc.offset + 2] as Int) << 16)
+                    | ((data[reloc.offset + 3] as Int) << 24);
+                let hi = (data[reloc.offset + 4] as Int) | ((data[reloc.offset + 5] as Int) << 8)
+                    | ((data[reloc.offset + 6] as Int) << 16)
+                    | ((data[reloc.offset + 7] as Int) << 24);
+                value = lo + (hi << 32) + reloc.addend;
             } else {
-                value = read_u32_at(sections[s].data, reloc.offset) + reloc.addend;
+                value = ((data[reloc.offset] as Int) | ((data[reloc.offset + 1] as Int) << 8)
+                    | ((data[reloc.offset + 2] as Int) << 16)
+                    | ((data[reloc.offset + 3] as Int) << 24)) + reloc.addend;
             }
             var b = 0;
             while (b < bytes) {
-                sections[s].data.set(reloc.offset + b, ((value >> (8 * b)) & 255) as UInt8);
+                data.set(reloc.offset + b, ((value >> (8 * b)) & 255) as UInt8);
                 b = b + 1;
             }
             r = r + 1;
         }
+        sections[s].data = data;
         s = s + 1;
     }
     return "";
@@ -1197,6 +1216,12 @@ pub fn coff_add_unwind_tables(sections: &var [CoffSec], symbols: &var [CoffSym])
     var pending_names: [String] = [];
     var pending_sizes: [Int] = [];
     var pending_offsets: [Int] = [];
+    // Accumulate in locals: pushing through `sections[i].data` copies the
+    // whole section buffer for every push, which exploded memory on the
+    // self-hosted compiler (M23D fifth slice).
+    var xdata_data: [UInt8] = [];
+    var pdata_data: [UInt8] = [];
+    var pdata_relocs: [encode::EncReloc] = [];
     var f = 0;
     while (f < functions.len()) {
         let symbol = symbols[functions[f]];
@@ -1205,13 +1230,13 @@ pub fn coff_add_unwind_tables(sections: &var [CoffSec], symbols: &var [CoffSym])
             size = 1;
         }
         let unwind = encode_unwind_info(symbol.stack_size, symbol.prologue_size);
-        while (sections[xdata_index].data.len() % 4 != 0) {
-            sections[xdata_index].data.push(0 as UInt8);
+        while (xdata_data.len() % 4 != 0) {
+            xdata_data.push(0 as UInt8);
         }
-        let unwind_offset = sections[xdata_index].data.len();
+        let unwind_offset = xdata_data.len();
         var u = 0;
         while (u < unwind.len()) {
-            sections[xdata_index].data.push(unwind[u]);
+            xdata_data.push(unwind[u]);
             u = u + 1;
         }
         let label = ".Lxdata" + unwind_offset.to_string();
@@ -1233,25 +1258,25 @@ pub fn coff_add_unwind_tables(sections: &var [CoffSec], symbols: &var [CoffSym])
 
     var p = 0;
     while (p < pending_names.len()) {
-        let offset = sections[pdata_index].data.len();
+        let offset = pdata_data.len();
         var z = 0;
         while (z < 12) {
-            sections[pdata_index].data.push(0 as UInt8);
+            pdata_data.push(0 as UInt8);
             z = z + 1;
         }
-        sections[pdata_index].relocs.push(encode::EncReloc {
+        pdata_relocs.push(encode::EncReloc {
             offset: offset,
             symbol: pending_names[p],
             kind: encode::reloc_abs32nb(),
             addend: 0,
         });
-        sections[pdata_index].relocs.push(encode::EncReloc {
+        pdata_relocs.push(encode::EncReloc {
             offset: offset + 4,
             symbol: pending_names[p],
             kind: encode::reloc_abs32nb(),
             addend: pending_sizes[p],
         });
-        sections[pdata_index].relocs.push(encode::EncReloc {
+        pdata_relocs.push(encode::EncReloc {
             offset: offset + 8,
             symbol: ".Lxdata" + pending_offsets[p].to_string(),
             kind: encode::reloc_abs32nb(),
@@ -1259,6 +1284,9 @@ pub fn coff_add_unwind_tables(sections: &var [CoffSec], symbols: &var [CoffSym])
         });
         p = p + 1;
     }
+    sections[xdata_index].data = xdata_data;
+    sections[pdata_index].data = pdata_data;
+    sections[pdata_index].relocs = pdata_relocs;
     return;
 }
 

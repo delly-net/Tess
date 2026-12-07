@@ -45,6 +45,21 @@ if [[ ! -f "$archive" ]]; then
     exit 2
 fi
 
+# v0.5 M23D fifth slice: never drain the machine. Keep 20% of physical memory
+# for the system and cap this shell (and every build it spawns) at the rest.
+if [[ -r /proc/meminfo ]]; then
+    mem_total_kb="$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
+    mem_avail_kb="$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)"
+    reserve_kb=$((mem_total_kb / 5))
+    budget_kb=$((mem_avail_kb - reserve_kb))
+    need_kb=$((4 * 1024 * 1024))
+    if (( budget_kb < need_kb )); then
+        echo "skipped: usable memory $((budget_kb / 1024)) MiB after the 20% reserve is below the 4 GiB fixed-point budget" >&2
+        exit 2
+    fi
+    ulimit -v "$budget_kb" 2>/dev/null || true
+fi
+
 mkdir -p "$work"
 stage2="$work/tess-stage2"
 stage3="$work/tess-stage3"

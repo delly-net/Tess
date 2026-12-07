@@ -17,6 +17,15 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "support/memguard.rs"]
+mod memguard;
+
+/// Hard cap for every compiler child: usable memory after the 20% system
+/// reserve. Falls back to 1 GiB when the OS refuses to report memory.
+fn memory_cap_mb() -> u64 {
+    memguard::memory_budget_mb().unwrap_or(1024)
+}
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -62,12 +71,9 @@ fn bootstrap_compiler() -> &'static Path {
             .join("compiler-tess")
             .join("src")
             .join("90_main.tess");
-        let result = tessc()
-            .arg("build")
-            .arg("-o")
-            .arg(&output)
-            .arg(&entry)
-            .output()
+        let mut command = tessc();
+        command.arg("build").arg("-o").arg(&output).arg(&entry);
+        let result = memguard::output_limited(&mut command, memory_cap_mb())
             .expect("run tessc build");
         assert!(
             result.status.success(),
@@ -77,9 +83,9 @@ fn bootstrap_compiler() -> &'static Path {
         );
         // Building the bootstrap also refreshes the runtime archive; make
         // sure it exists for the self-hosted link test.
-        let result = tessc()
-            .arg("build-runtime")
-            .output()
+        let mut command = tessc();
+        command.arg("build-runtime");
+        let result = memguard::output_limited(&mut command, memory_cap_mb())
             .expect("run tessc build-runtime");
         assert!(
             result.status.success(),
@@ -257,12 +263,9 @@ fn build_driver(driver: &str, output: &Path) {
         .join("compiler-tess")
         .join("tests")
         .join(driver);
-    let result = tessc()
-        .arg("build")
-        .arg("-o")
-        .arg(output)
-        .arg(&path)
-        .output()
+    let mut command = tessc();
+    command.arg("build").arg("-o").arg(output).arg(&path);
+    let result = memguard::output_limited(&mut command, memory_cap_mb())
         .expect("run tessc build");
     assert!(
         result.status.success(),
