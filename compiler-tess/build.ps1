@@ -49,11 +49,11 @@ if ($outDir) {
 # Compile the program icon and VERSIONINFO resource with the self-hosted
 # `tessc res` (v0.5 M22L) and forward the COFF `.rsrc` object to the build.
 # `tess-res` resolves the icon path against the current directory first, so
-# run from `compiler-tess/` where `../design/icon/tess.ico` resolves. M22M
-# delivered Win64 linking for ordinary Tess programs, but the self-hosted link
-# path still rejects `--link-arg` (`E4020`) and the bootstrap front end itself
-# awaits the M23 MIR mirror; `-NoResources` skips this step.
-$linkArgs = @()
+# run from `compiler-tess/` where `../design/icon/tess.ico` resolves. The
+# self-hosted linker rejects raw `--link-arg` (`E4020`); resource objects
+# travel through the supported `--link-object` input instead (M24).
+# `-NoResources` skips this step.
+$linkObjects = @()
 $isWindows = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
 if ($NoResources) {
     Write-Host 'resources skipped (-NoResources)'
@@ -85,7 +85,7 @@ if ($NoResources) {
         [Console]::Error.WriteLine("resource compilation produced no output: $resPath")
         exit 2
     }
-    $linkArgs = @('--link-arg', $resPath)
+    $linkObjects = @('--link-object', $resPath)
 }
 
 # The driver root imports the other fragments directly; there is no textual
@@ -93,7 +93,7 @@ if ($NoResources) {
 # reference compiler loads the whole graph.
 $entry = Join-Path $here 'src/90_main.tess'
 
-$buildArgs = @('build', '-o', $out) + $linkArgs + @($entry)
+$buildArgs = @('build', '-o', $out) + $linkObjects + @($entry)
 & $tesscPath @buildArgs
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE

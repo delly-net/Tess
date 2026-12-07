@@ -47,6 +47,8 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
 
 - **M24 第七切片 性能基准与门槛（0.5.76）**：新增 `compiler/tests/fixtures/bench/`（`startup`/`arrays`/`strings`/`structs_enums`/`generics` 五个夹具）与 `compiler/tests/bench.rs`。默认 `cargo test` 的 `bench_programs_build_and_run` 用 `tessc build` 构建并运行五个夹具、断言固定校验值；`#[ignore]` 的 `performance_gate` 经 `cargo test --release --test bench -- --ignored --nocapture` 触发，测量运行时中位数、空程序启动与 16 模块 6400+ 行生成项目的编译中位数（各含 warmup）。门槛：每项相对基线 ≤2×、编译 ≤1500ms；启动在 Linux 执行 ≤5ms 绝对门槛，Windows 因进程创建 + PE 加载下限（空程序的外部计时下限已高于 5ms）打印说明并只执行相对门槛。计划要求的 clang `-O2` 基线随 LLVM 删除不可复现（§12.6 禁止默认构建探测 clang），改为 v0.5 自基线：`compiler/target/bench-baseline.txt` 首次运行记录、`TESS_BENCH_UPDATE=1` 重录、`TESS_BENCH_BASELINE` 可改路径，基线/报告均不入库。无编译器行为与产物字节变化；M24 仍进行中。
 
+- **M24 第八切片 收口：`--link-object` 与自举别名/常量（0.5.77）**：新增 `tessc build --link-object <path>`（可重复）把额外目标文件交给自研链接器；`compiler-tess/build.ps1` 用它合并 `tessc res` 的 COFF `.rsrc` 对象（原始 `--link-arg` 仍以 `E4020`/退出码 2 拒绝），修复 `verify.ps1` 首步失败。自举端 `compiler-tess/src/110_lower.tess` 补齐类型别名展开（`collect_structs` 的别名条目、`find_alias_target`）与模块级常量引用（`collect_consts`/`find_const`），`verify_v04.sh` 自行解析 `TESS_LINK`/`TESS_RUNTIME_ARCHIVE`；自举端 `dap_find_lldb` 删除 `TESS_LLVM_PREFIX`/`LLVM_SYS_231_PREFIX` 探测。验收：`tests/m22l.rs` 新增 CLI 级 PE 资源合并/运行/`--link-arg` 拒绝断言；Windows x86-64 全量 `cargo test` 与 `verify.ps1` 通过，v0.4 `types` 夹具恢复一致；Linux 专属套件仍需 Linux x86-64 复跑。M24 仍进行中。
+
 - **M22N PE 导出表读取与 `abi verify` Windows 路径（0.5.24）**：新增 `obj/pe.rs` 的 PE32+ 只读解析器，校验 DOS/`PE\0\0`/`Machine=0x8664`/PE32+ 可选头与 `IMAGE_FILE_DLL`，解析节区表、RVA→文件偏移、`.edata` 导出目录（DLL 名、EAT、名称 RVA 表、序号表、`Base + 索引` 序号），以 `IMAGE_SCN_MEM_EXECUTE` 判定函数导出并按名称排序；`abi.rs` 抽取格式中立的 `LibraryImage`，ELF 与 PE 共用 `verify_contract_in_library`（保留 `verify_contract_in_image`，新增 `verify_contract_in_pe_image`），内嵌清单优先搜索 `.rodata`/`.rdata`/`.data`；`abi verify --library` 按 `MZ` 魔数分派，非 PE/截断/非 DLL 退出 2，清单/导出不匹配退出 1。验收：`tests/m22n.rs` 覆盖导出排序/序号/函数判定、`.rdata` 清单、成功校验、哈希/版本/导出篡改、非 PE/截断/EXE 失败闭合。
 - **M22O Windows x64 文件系统运行时（0.5.25）**：`runtime/platform/windows/shim.s` 新增 `tess_rt_open/close/lseek/unlink/rmdir/getdents64/error_buffer/error_default` 与路径转换、错误映射助手，用 kernel32 W API（`CreateFileW`/`ReadFile`/`WriteFile`/`SetFilePointerEx`/`DeleteFileW`/`RemoveDirectoryW`/`GetFileAttributesW`/`FindFirstFileW`/`FindNextFileW`/`MultiByteToWideChar`/`WideCharToMultiByte`）实现 `fs.tess` 所需的 POSIX 形状原语，UTF-8 ↔ UTF-16 转换；`tessrt.lib` 纳入 `fs.obj`，`std::fs` 的读写/复制/存在/目录判定/删除/列目录在 Windows x64 走自研 runtime。MIR 降级新增 `std::fs` 内建调用（字符串 `(data,len)` 编组、`Result` 以显式控制流与栈槽合并构造、`tess_cstr_len` 生成 `Error` 消息），并修复 `[T].len` 的 MIR 结果类型。目录枚举使用单线程单上下文（`std::fs` 不暴露目录句柄），列出记录由垫片合成 `dirent64`，`fs.tess` 继续负责过滤点号项与排序；`DeleteFileW` 对目录返回 `ACCESS_DENIED` 时映射为 `EISDIR` 以触发 `rmdir` 回退。已知边界：路径按 UTF-8 解释，非 ASCII 命令行参数仍需 `chcp 65001`；不支持符号链接语义。验收：`tests/m22o.rs` 在空 `PATH` 与失效 `TESS_AS`/`TESS_CC` 下覆盖往返、复制、存在/目录判定、排序与点号项过滤、空目录删除、错误文本、两遍构建逐字节一致。
 
@@ -134,8 +136,9 @@ cargo run -- run tests/fixtures/run/ok/hello.tess
 cargo run -- build -o hello --emit-asm tests/fixtures/run/ok/hello.tess
 ./hello.exe
 
-# 透传额外链接参数（可重复）
-cargo run -- build --link-arg hello.res -o hello.exe tests/fixtures/run/ok/hello.tess
+# 合并额外目标文件（可重复；例如 `tessc res` 产出的 `.rsrc` 对象）
+cargo run -- res -o hello.obj resources/hello.rc
+cargo run -- build --link-object hello.obj -o hello.exe tests/fixtures/run/ok/hello.tess
 
 # M3：结构体/枚举/泛型/标准库
 cargo run -- run tests/fixtures/run/m3/struct_impl.tess

@@ -3531,14 +3531,6 @@ pub fn dap_find_lldb() -> String {
         names.push("lldb-dap.exe");
     }
     var prefixes: [String] = [];
-    let configured_prefix = tool_env("TESS_LLVM_PREFIX");
-    if (configured_prefix != "") {
-        prefixes.push(configured_prefix);
-    }
-    let llvm_prefix = tool_env("LLVM_SYS_231_PREFIX");
-    if (llvm_prefix != "") {
-        prefixes.push(llvm_prefix);
-    }
     if (windows) {
         prefixes.push("C:\\Program Files\\LLVM");
     }

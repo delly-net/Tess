@@ -666,3 +666,84 @@ fn tess_res_without_input_fails() {
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+/// M24 第八切片: `tessc build --link-object` merges a `tessc res` object into
+/// the PE image and runs; raw `--link-arg` stays rejected with `E4020`.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn tessc_build_merges_resource_object_via_link_object() {
+    let dir = temp_dir("cli-link-object");
+    let resource = dir.join("tess.obj");
+    let compiled = std::process::Command::new(env!("CARGO_BIN_EXE_tessc"))
+        .current_dir(manifest_dir().join("../compiler-tess"))
+        .arg("res")
+        .arg(&resource_script())
+        .arg("-o")
+        .arg(&resource)
+        .output()
+        .expect("run tessc res");
+    assert!(
+        compiled.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&compiled.stdout),
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let source = dir.join("main.tess");
+    fs::write(
+        &source,
+        "fn main() -> Unit {\n    print(\"resource-ok\\n\");\n    return;\n}\n",
+    )
+    .expect("write source");
+
+    let executable = dir.join("app.exe");
+    let built = std::process::Command::new(env!("CARGO_BIN_EXE_tessc"))
+        .arg("build")
+        .arg("--link-object")
+        .arg(&resource)
+        .arg("-o")
+        .arg(&executable)
+        .arg(&source)
+        .output()
+        .expect("run tessc build");
+    assert!(
+        built.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let pe = Pe::parse(fs::read(&executable).expect("read executable"));
+    assert_ne!(
+        pe.directories[2],
+        (0, 0),
+        "resource data directory is populated"
+    );
+    let tree = ResourceTree::read(&pe);
+    let type_ids: Vec<u32> = tree.types.iter().map(|(id, _)| *id).collect();
+    assert_eq!(type_ids, vec![RT_ICON, RT_GROUP_ICON, RT_VERSION]);
+
+    let run = std::process::Command::new(&executable)
+        .output()
+        .expect("run built executable");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "resource-ok\n");
+
+    let rejected = std::process::Command::new(env!("CARGO_BIN_EXE_tessc"))
+        .arg("build")
+        .arg("--link-arg")
+        .arg(&resource)
+        .arg("-o")
+        .arg(dir.join("rejected.exe"))
+        .arg(&source)
+        .output()
+        .expect("run tessc build --link-arg");
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("E4020"),
+        "stderr={}",
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

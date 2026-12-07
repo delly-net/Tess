@@ -96,6 +96,10 @@ pub struct MirStructField {
 pub struct MirStructInfo {
     pub var name: String,
     pub var fields: [MirStructField],
+    /// `some(ty)` marks a type-alias entry collected by `collect_structs`
+    /// (v0.5 M24 eighth slice). Alias entries carry no fields and are skipped
+    /// by `find_struct`; `lower_type_expr` expands them lazily.
+    pub var alias_target: ast::TypeExpr?,
 }
 
 /// One declared variant of a user enum, kept as AST payload types until the
@@ -154,6 +158,9 @@ pub struct MirLower {
     /// Non-generic enum declarations visible to lowering (v0.5 M23C seventh
     /// slice).
     pub var enums: [MirEnumInfo],
+    /// Module-level constants visible to expression lowering (v0.5 M24
+    /// eighth slice).
+    pub var consts: [MirConstInfo],
     /// Nesting depth of `unsafe` blocks (v0.5 M23C third slice). The M21A
     /// memory intrinsics are rejected outside an `unsafe` block.
     pub var unsafe_depth: Int,
@@ -300,6 +307,16 @@ pub fn lower_type_expr_subst(
                     case none => {}
                 }
             }
+            // Type aliases are expanded lazily against the shared struct
+            // table (v0.5 M24 eighth slice). Cyclic aliases are rejected by
+            // the sema pass, so recursion terminates.
+            match (find_alias_target(structs, path)) {
+                case some(target) => {
+                    return lower_type_expr_subst(target, structs, enums,
+                        self_type, subst);
+                }
+                case none => {}
+            }
             // `Self` inside an `impl` block: the reference resolves it to
             // `ptr<struct<Type>>`; outside an impl block it fails closed
             // (v0.5 M23C twentieth slice).
@@ -421,8 +438,24 @@ pub fn collect_structs(program: ast::Program) -> [MirStructInfo] {
                         });
                         f = f + 1;
                     }
-                    structs.push(MirStructInfo { name: name.name, fields: lowered });
+                    structs.push(MirStructInfo {
+                        name: name.name,
+                        fields: lowered,
+                        alias_target: none,
+                    });
                 }
+            }
+            case DAlias(name, ty) => {
+                // Type aliases share the struct table so every
+                // `lower_type_expr` call site can expand them without a new
+                // parameter (v0.5 M24 eighth slice). The sema pass rejects
+                // cyclic aliases, so expansion terminates.
+                var fields: [MirStructField] = [];
+                structs.push(MirStructInfo {
+                    name: name.name,
+                    fields: fields,
+                    alias_target: some(ty),
+                });
             }
             default => {}
         }
@@ -436,7 +469,12 @@ pub fn collect_structs(program: ast::Program) -> [MirStructInfo] {
 pub fn find_struct(structs: [MirStructInfo], name: String) -> MirStructInfo? {
     var i = 0;
     while (i < structs.len()) {
-        if (structs[i].name == name) {
+        var is_alias = false;
+        match (structs[i].alias_target) {
+            case some(_) => { is_alias = true; }
+            case none => {}
+        }
+        if (!is_alias && structs[i].name == name) {
             return some(structs[i]);
         }
         i = i + 1;
@@ -444,8 +482,37 @@ pub fn find_struct(structs: [MirStructInfo], name: String) -> MirStructInfo? {
     let suffix = "::" + name;
     i = 0;
     while (i < structs.len()) {
-        if (structs[i].name.ends_with(suffix)) {
+        var is_alias = false;
+        match (structs[i].alias_target) {
+            case some(_) => { is_alias = true; }
+            case none => {}
+        }
+        if (!is_alias && structs[i].name.ends_with(suffix)) {
             return some(structs[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+/// Resolve a type path to an alias target (v0.5 M24 eighth slice). The module
+/// graph rewrites `model::Coord` to a single canonical segment, so the full
+/// text matches first; the last segment is only a fallback.
+pub fn find_alias_target(structs: [MirStructInfo], path: ast::Path) -> ast::TypeExpr? {
+    if (path.segments.len() == 0) {
+        return none;
+    }
+    let full = ast::path_text(path);
+    let last = path.segments[path.segments.len() - 1].name;
+    var i = 0;
+    while (i < structs.len()) {
+        match (structs[i].alias_target) {
+            case some(target) => {
+                if (structs[i].name == full || structs[i].name == last) {
+                    return some(target);
+                }
+            }
+            case none => {}
         }
         i = i + 1;
     }
@@ -1722,6 +1789,7 @@ pub fn lower_new(
     ret: mir::MirTy,
     structs: [MirStructInfo],
     enums: [MirEnumInfo],
+    consts: [MirConstInfo],
     methods: [MirMethodSig],
     self_type: String,
 ) -> MirLower {
@@ -1751,6 +1819,7 @@ pub fn lower_new(
         sigs: sigs,
         structs: structs,
         enums: enums,
+        consts: consts,
         unsafe_depth: 0,
         self_type: self_type,
         methods: methods,
@@ -3135,6 +3204,23 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                 match (self.lookup_var(path.segments[0].name)) {
                     case some(_) => {
                         return self.load_var(path.segments[0].name, expr.span);
+                    }
+                    case none => {}
+                }
+                // Module-level constants are lowered at the reference site
+                // with their declared type as the value hint (v0.5 M24 eighth
+                // slice), mirroring the reference `DeclInfo.consts` path.
+                match (find_const(self.consts, path.segments[0].name)) {
+                    case some(info) => {
+                        match (lower_type_expr(info.ty, self.structs, self.enums)) {
+                            case some(ty) => {
+                                return self.lower_expr(info.value, some(ty));
+                            }
+                            case none => {
+                                self.fail("unsupported constant type", expr.span);
+                                return none;
+                            }
+                        }
                     }
                     case none => {}
                 }
@@ -7911,7 +7997,7 @@ pub fn instantiate_generic(
     // terminate.
     self.mono_symbols.push(symbol);
     var child = lower_new(self.sigs, mir::MirTy::MUnit, self.structs,
-        self.enums, self.methods, "");
+        self.enums, self.consts, self.methods, "");
     child.lambda_seq = self.lambda_seq;
     child.generic_fns = self.generic_fns;
     child.generic_subst = subst;
@@ -7967,7 +8053,7 @@ pub fn lower_lambda(
     let symbol = "tess_lambda_" + self.lambda_seq.to_string();
     self.lambda_seq = self.lambda_seq + 1;
     var child = lower_new(self.sigs, ret, self.structs, self.enums,
-        self.methods, self.self_type);
+        self.consts, self.methods, self.self_type);
     child.lambda_seq = self.lambda_seq;
     child.generic_fns = self.generic_fns;
     child.generic_subst = self.generic_subst;
@@ -8576,6 +8662,55 @@ pub fn big_bitlen_int(value: Int) -> Int {
     return bits;
 }
 
+/// One module-level `const` declaration (v0.5 M24 eighth slice). The value
+/// expression is lowered at each reference site, mirroring the reference
+/// `DeclInfo.consts`. Non-root modules carry their canonical `module::Name`.
+pub struct MirConstInfo {
+    pub var name: String,
+    pub var ty: ast::TypeExpr,
+    pub var value: ast::Expr,
+}
+
+pub fn collect_consts(program: ast::Program) -> [MirConstInfo] {
+    var consts: [MirConstInfo] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DConst(name, ty, value) => {
+                consts.push(MirConstInfo {
+                    name: name.name,
+                    ty: ty,
+                    value: value,
+                });
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return consts;
+}
+
+/// Look up a constant by canonical name, falling back to the last `::`
+/// segment for unqualified references.
+pub fn find_const(consts: [MirConstInfo], name: String) -> MirConstInfo? {
+    var i = 0;
+    while (i < consts.len()) {
+        if (consts[i].name == name) {
+            return some(consts[i]);
+        }
+        i = i + 1;
+    }
+    let suffix = "::" + name;
+    i = 0;
+    while (i < consts.len()) {
+        if (consts[i].name.ends_with(suffix)) {
+            return some(consts[i]);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
 pub fn collect_sigs(program: ast::Program) -> [MirFnSig] {
     let structs = collect_structs(program);
     let enums = collect_enums(program);
@@ -8808,6 +8943,7 @@ pub fn lower_program_impl_ex(
 ) -> MirLowerOutput {
     let structs = collect_structs(program);
     let enums = collect_enums(program);
+    let consts = collect_consts(program);
     let sigs = collect_sigs(program);
     let methods = collect_methods(program, structs, enums);
     let generic_fns = collect_generic_fns(program);
@@ -8837,7 +8973,7 @@ pub fn lower_program_impl_ex(
                     continue;
                 }
                 var lower = lower_new(sigs, mir::MirTy::MUnit, structs, enums,
-                    methods, "");
+                    consts, methods, "");
                 lower.lambda_seq = lambda_seq;
                 lower.generic_fns = generic_fns;
                 lower.mono_symbols = mono_symbols;
@@ -8853,7 +8989,7 @@ pub fn lower_program_impl_ex(
             case DTest(test_decl) => {
                 if (with_tests) {
                     var lower = lower_new(sigs, mir::MirTy::MUnit, structs, enums,
-                        methods, "");
+                        consts, methods, "");
                     lower.lambda_seq = lambda_seq;
                     lower.generic_fns = generic_fns;
                     lower.mono_symbols = mono_symbols;
@@ -8885,7 +9021,7 @@ pub fn lower_program_impl_ex(
                             continue;
                         }
                         var lower = lower_new(sigs, mir::MirTy::MUnit, structs,
-                            enums, methods, self_name);
+                            enums, consts, methods, self_name);
                         lower.lambda_seq = lambda_seq;
                         lower.generic_fns = generic_fns;
                         lower.mono_symbols = mono_symbols;

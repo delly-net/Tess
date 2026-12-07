@@ -26,6 +26,29 @@ tess="$here/build/tess"
 if [[ ! -x "$tess" && -x "$tess.exe" ]]; then
     tess="$tess.exe"
 fi
+# The bootstrap `run` path (M23C) links through the self-hosted `tess-link`
+# and the prebuilt runtime archive. Resolve both here so this script also works
+# when invoked directly or before the caller exports them. `verify.sh` and
+# `verify.ps1` call this script before their own ABI/ctypes steps, and Windows
+# Git Bash needs the `.exe` suffix on the linker path.
+case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*)
+        runtime_triple="x86_64-pc-windows-msvc"
+        runtime_name="tessrt.lib"
+        ;;
+    *)
+        runtime_triple="x86_64-unknown-linux-gnu"
+        runtime_name="libtessrt.a"
+        ;;
+esac
+: "${TESS_LINK:=$root/compiler/target/debug/tess-link}"
+if [[ ! -x "$TESS_LINK" && -x "$TESS_LINK.exe" ]]; then
+    TESS_LINK="$TESS_LINK.exe"
+fi
+export TESS_LINK
+: "${TESS_RUNTIME_ARCHIVE:=$root/runtime/prebuilt/$runtime_triple/$runtime_name}"
+export TESS_RUNTIME_ARCHIVE
+
 root_a="$fixtures/stdlib/root_a"
 root_b="$fixtures/stdlib/root_b"
 stdlib_main="$fixtures/stdlib/main"

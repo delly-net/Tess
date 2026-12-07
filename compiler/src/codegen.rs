@@ -75,6 +75,11 @@ pub struct CodegenOptions {
     pub source_file: String,
     /// Extra arguments forwarded verbatim to the link step.
     pub link_args: Vec<String>,
+    /// Extra object files passed to the self-hosted linker (M24).
+    ///
+    /// `--link-arg` remains rejected with `E4020`; resource objects produced
+    /// by `tessc res` travel through this field instead.
+    pub link_objects: Vec<PathBuf>,
     /// Emit a shared library (not supported by the current backend).
     pub cdylib: bool,
     /// v0.4 module key -> module id (reserved for the M20 backend).
@@ -542,8 +547,11 @@ fn self_hosted_link(
             .unwrap_or_else(|_| output.to_path_buf())
     };
     let target = crate::plugin::target_triple().to_string();
+    let mut inputs = vec![object_path];
+    inputs.extend(options.link_objects.iter().cloned());
+    inputs.push(archive.to_path_buf());
     let link_options = crate::link::LinkOptions {
-        inputs: vec![object_path, archive.to_path_buf()],
+        inputs,
         output: output_abs.clone(),
         target,
         entry: None,

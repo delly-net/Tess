@@ -113,6 +113,7 @@ struct Options {
     output: Option<PathBuf>,
     format: Option<String>,
     link_args: Vec<String>,
+    link_objects: Vec<PathBuf>,
     program_args: Vec<String>,
     stdlib_dirs: Vec<String>,
     plugin_mode: Option<String>,
@@ -281,6 +282,18 @@ fn run(args: &[String]) -> Result<u8, String> {
                 options
                     .link_args
                     .push(arg["--link-arg=".len()..].to_string());
+            }
+            "--link-object" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing value for `--link-object`".to_string())?;
+                options.link_objects.push(PathBuf::from(value));
+            }
+            _ if arg.starts_with("--link-object=") => {
+                options
+                    .link_objects
+                    .push(PathBuf::from(&arg["--link-object=".len()..]));
             }
             "--" => after_separator = true,
             _ if arg.starts_with('-') => {
@@ -1907,6 +1920,7 @@ fn codegen_options(
         json_errors: options.json_errors,
         source_file: source_path.to_string_lossy().to_string(),
         link_args: options.link_args.clone(),
+        link_objects: options.link_objects.clone(),
         cdylib: false,
         module_ids: module_ids.clone(),
         extern_symbols: plugins.externs.clone(),
@@ -2363,6 +2377,7 @@ fn run_build_lib(options: &Options) -> Result<u8, String> {
         json_errors: options.json_errors,
         source_file: project.source_path.to_string_lossy().to_string(),
         link_args: options.link_args.clone(),
+        link_objects: Vec::new(),
         cdylib: true,
         module_ids: project.module_ids.clone(),
         extern_symbols: HashMap::new(),
@@ -2596,7 +2611,7 @@ fn print_help() {
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
-           tessc build [-o <output>] [--link-arg <arg>]... [--emit-asm] [--emit-mir] [--emit-obj]
+           tessc build [-o <output>] [--link-object <path>]... [--emit-asm] [--emit-mir] [--emit-obj]
                        [--no-link] [--rebuild-runtime] [--debug] [--json-errors] [--manifest <path>]
                        [--plugin-mode=dynamic|static] <file.tess>
            tessc run [--debug] [--json-errors] [--manifest <path>]
@@ -2621,7 +2636,8 @@ fn print_help() {
            --diagnostics=human     Emit human-readable diagnostics (default)
            --syntax-only           Only lex and parse (skip M1 semantic checks)
            -o, --output <path>     Output path for `build` or output directory for `doc`
-           --link-arg <arg>        Extra argument for the legacy `cc` link step (unsupported by `tess-link`)
+           --link-object <path>    Extra object merged by the self-hosted linker (e.g. `tessc res` output)
+           --link-arg <arg>        Legacy `cc` link argument; rejected with E4020 by the self-hosted linker
            --emit-asm              Also write the generated x86-64 assembly (`.s`)
            --emit-mir              Also write the target-independent MIR (`.mir`, M18)
            --emit-obj              Also write the object file (`.o`/`.obj`, M20)
