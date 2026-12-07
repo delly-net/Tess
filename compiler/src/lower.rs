@@ -1222,11 +1222,14 @@ impl<'a> Lowerer<'a> {
         }
         for (name, ty, reg, span) in parameters {
             let slot = self.alloc_slot(ty.clone(), name.clone());
+            // Arrays are values: the callee gets its own shell so `push`/`set`
+            // cannot change the caller's length or data (M24 third slice).
+            let value = self.clone_array_value(reg, &ty);
             let addr = self.emit_stack_addr(slot, ty.clone(), span);
             self.emit(MirInstr::Store {
                 ty: ty.clone(),
                 ptr: addr,
-                value: reg,
+                value,
             });
             self.scopes
                 .last_mut()
@@ -1670,6 +1673,9 @@ impl<'a> Lowerer<'a> {
                         ty: ty.clone(),
                     },
                 );
+                // `let b = a` copies the array value: a fresh shell shares the
+                // buffer, and the first write copies it (M24 third slice).
+                let value = self.clone_array_value(value, &ty);
                 let addr = self.emit_stack_addr(slot, ty.clone(), item.span);
                 self.emit(MirInstr::Store {
                     ty,
@@ -1774,6 +1780,7 @@ impl<'a> Lowerer<'a> {
                 });
                 dst
             };
+            self.ensure_unique_array(array, &elem);
             self.emit(MirInstr::ArraySet {
                 ty: elem,
                 array,
@@ -1812,6 +1819,9 @@ impl<'a> Lowerer<'a> {
             });
             dst
         };
+        // Assignment is a value copy as well: `xs = ys` must not alias the
+        // target's shell with `ys` (M24 third slice).
+        let value = self.clone_array_value(value, &ty);
         self.emit(MirInstr::Store {
             ty,
             ptr: addr,
@@ -3572,6 +3582,51 @@ impl<'a> Lowerer<'a> {
         dst
     }
 
+    /// Copy-on-write value semantics (v0.5 M24 third slice): clone the 16-byte
+    /// array shell so every binding owns its own `{len, data}` header while the
+    /// buffer stays shared until the first write. Mirrors
+    /// `compiler-tess/src/110_lower.tess` instruction for instruction.
+    fn clone_array_value(&mut self, value: VReg, ty: &MirTy) -> VReg {
+        // Array values are `ptr<[T]>` (a 16-byte shell on the heap); `&[T]`
+        // references are `ptr<ptr<[T]>>` and are not copied.
+        let is_array_value = matches!(
+            ty,
+            MirTy::Ptr(inner)
+                if matches!(inner.as_ref(), MirTy::Array(_) | MirTy::ArrayN(_, _))
+        );
+        if !is_array_value {
+            return value;
+        }
+        let eight = self.temp();
+        self.emit(MirInstr::Const {
+            dst: eight,
+            ty: MirTy::I64,
+            value: Const::Int(8),
+        });
+        self.call_value("tess_array_clone", vec![value, eight], ty.clone())
+    }
+
+    /// Write barrier for COW arrays: give the shell an exclusive buffer before
+    /// mutating its elements. Callers mirror this in the bootstrap lowering.
+    fn ensure_unique_array(&mut self, array: VReg, elem: &MirTy) {
+        let eight = self.temp();
+        self.emit(MirInstr::Const {
+            dst: eight,
+            ty: MirTy::I64,
+            value: Const::Int(8),
+        });
+        let is_string = self.temp();
+        self.emit(MirInstr::Const {
+            dst: is_string,
+            ty: MirTy::I64,
+            value: Const::Int(if matches!(elem, MirTy::String) { 1 } else { 0 }),
+        });
+        self.call_void(
+            "tess_array_ensure_unique",
+            vec![array, eight, is_string],
+        );
+    }
+
     fn string_const(&mut self, text: &str) -> VReg {
         let dst = self.temp();
         self.emit(MirInstr::Const {
@@ -4925,11 +4980,13 @@ impl<'a> Lowerer<'a> {
             }
             "push" if args.len() == 1 => {
                 let value = self.lower_expr(&args[0], Some(&elem))?;
+                self.ensure_unique_array(receiver, &elem);
                 Ok(self.call_void("tess_mir_array_push", vec![receiver, value]))
             }
             "set" if args.len() == 2 => {
                 let index = self.lower_expr(&args[0], Some(&MirTy::I64))?;
                 let value = self.lower_expr(&args[1], Some(&elem))?;
+                self.ensure_unique_array(receiver, &elem);
                 self.emit(MirInstr::ArraySet {
                     ty: elem.clone(),
                     array: receiver,
@@ -5113,6 +5170,7 @@ impl<'a> Lowerer<'a> {
                     ty: MirTy::I64,
                     value: Const::Int(kind),
                 });
+                self.ensure_unique_array(receiver, &elem);
                 Ok(self.call_void(
                     "tess_array_sort",
                     vec![receiver, size, kind_reg],

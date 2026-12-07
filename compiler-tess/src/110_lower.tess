@@ -1877,6 +1877,60 @@ pub fn emit_stack_addr(self: &var Self, slot: Int, ty: mir::MirTy) -> Int {
     return dst;
 }
 
+/// Copy-on-write value semantics (v0.5 M24 third slice): clone the 16-byte
+/// array shell so each binding owns its own `{len, data}` header. Mirrors
+/// `lower.rs::clone_array_value` instruction for instruction.
+pub fn clone_array_value(self: &var Self, value: Int, ty: mir::MirTy) -> Int {
+    // Array values are `ptr<[T]>` (a 16-byte shell on the heap); `&[T]`
+    // references are `ptr<ptr<[T]>>` and are not copied.
+    var is_array_value = false;
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MArray(_) => { is_array_value = true; }
+                case MArrayN(_, _) => { is_array_value = true; }
+                default => {}
+            }
+        }
+        default => {}
+    }
+    if (!is_array_value) {
+        return value;
+    }
+    let eight = self.temp();
+    self.emit(mir::MirInstr::IConst(eight, mir::MirTy::MI64, mir::Const::CInt(8)));
+    var call_args: [Int] = [];
+    call_args.push(value);
+    call_args.push(eight);
+    let dst = self.temp();
+    self.emit(mir::MirInstr::ICall(some(dst), "tess_array_clone", call_args, ty));
+    return dst;
+}
+
+/// Write barrier for COW arrays: copy a shared buffer before mutating its
+/// elements. Mirrors `lower.rs::ensure_unique_array`.
+pub fn ensure_unique_array(self: &var Self, array: Int, elem: mir::MirTy) -> Unit {
+    let eight = self.temp();
+    self.emit(mir::MirInstr::IConst(eight, mir::MirTy::MI64, mir::Const::CInt(8)));
+    var is_string = 0;
+    match (elem) {
+        case MString => { is_string = 1; }
+        default => {}
+    }
+    let flag = self.temp();
+    self.emit(mir::MirInstr::IConst(flag, mir::MirTy::MI64,
+        mir::Const::CInt(is_string)));
+    var call_args: [Int] = [];
+    call_args.push(array);
+    call_args.push(eight);
+    call_args.push(flag);
+    self.emit(mir::MirInstr::ICall(none, "tess_array_ensure_unique", call_args,
+        mir::MirTy::MUnit));
+    let unit = self.temp();
+    self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
+    return;
+}
+
 pub fn push_scope(self: &var Self) -> Unit {
     self.scope_marks.push(self.vars.len());
     return;
@@ -3772,6 +3826,7 @@ pub fn lower_array_method(
             case some(reg) => { pushed = reg; }
             case none => { return none; }
         }
+        self.ensure_unique_array(value, elem);
         var call_args: [Int] = [];
         call_args.push(value);
         call_args.push(pushed);
@@ -3794,6 +3849,7 @@ pub fn lower_array_method(
             case some(reg) => { stored = reg; }
             case none => { return none; }
         }
+        self.ensure_unique_array(value, elem);
         self.emit(mir::MirInstr::IArraySet(elem, value, index, stored));
         let unit = self.temp();
         self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
@@ -3913,6 +3969,7 @@ pub fn lower_array_method(
         let kind_reg = self.temp();
         self.emit(mir::MirInstr::IConst(kind_reg, mir::MirTy::MI64,
             mir::Const::CInt(kind)));
+        self.ensure_unique_array(value, elem);
         var call_args: [Int] = [];
         call_args.push(value);
         call_args.push(size);
@@ -6769,8 +6826,10 @@ pub fn lower_let(
                     let slot = self.alloc_slot(actual, name.name);
                     self.vars.push(MirVar { name: name.name, ty: actual,
                         val_ty: actual, slot: slot });
+                    // `let b = a` copies the array value (M24 third slice).
+                    let stored = self.clone_array_value(value_reg, actual);
                     let address = self.emit_stack_addr(slot, actual);
-                    self.emit(mir::MirInstr::IStore(actual, address, value_reg));
+                    self.emit(mir::MirInstr::IStore(actual, address, stored));
                 }
             }
         }
@@ -6841,6 +6900,7 @@ pub fn lower_assign(
                 self.emit(mir::MirInstr::IBinary(dst, elem_ty, bin, current, rhs, checked));
                 stored = dst;
             }
+            self.ensure_unique_array(array, elem_ty);
             self.emit(mir::MirInstr::IArraySet(elem_ty, array, index, stored));
             return;
         }
@@ -6871,6 +6931,8 @@ pub fn lower_assign(
                         self.emit(mir::MirInstr::IBinary(dst, place.ty, bin, current, rhs, checked));
                         stored = dst;
                     }
+                    // Assignment is a value copy as well (M24 third slice).
+                    stored = self.clone_array_value(stored, place.ty);
                     self.emit(mir::MirInstr::IStore(place.ty, place.address, stored));
                 }
             }
@@ -7766,8 +7828,10 @@ pub fn lower_function_mir(
     var p = 0;
     while (p < params.len()) {
         let slot = self.alloc_slot(params[p].ty, params[p].name);
+        // Arrays are values: the callee gets its own shell (M24 third slice).
+        let value_reg = self.clone_array_value(params[p].reg, params[p].ty);
         let address = self.emit_stack_addr(slot, params[p].ty);
-        self.emit(mir::MirInstr::IStore(params[p].ty, address, params[p].reg));
+        self.emit(mir::MirInstr::IStore(params[p].ty, address, value_reg));
         var val_ty = params[p].ty;
         if (self_type != "" && params[p].name == "self") {
             // The checker reports `self` as the dereferenced struct pointer

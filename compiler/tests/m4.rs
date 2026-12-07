@@ -253,13 +253,9 @@ fn stdlib_path_and_env_run() {
         .expect("run path fixture");
     assert_eq!(output.status.code(), Some(0));
     let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
-    // Windows `tess_cli_env` is documented as unset (M22M: Win64 start shim
-    // passes `envp = 0`); the fixture prints `env-missing` there.
-    if cfg!(windows) {
-        assert_eq!(stdout, "src/main.tess\nmain.tess\nsrc\ntess\nenv-missing\n");
-    } else {
-        assert_eq!(stdout, "src/main.tess\nmain.tess\nsrc\ntess\nhello-env\n");
-    }
+    // v0.5 M24 third slice: the Windows shim builds `envp` from
+    // `GetEnvironmentStringsW`, so `std::cli::env` behaves like Linux.
+    assert_eq!(stdout, "src/main.tess\nmain.tess\nsrc\ntess\nhello-env\n");
 }
 
 #[test]

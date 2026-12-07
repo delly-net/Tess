@@ -118,6 +118,18 @@ tess_proc_startup:
 tess_proc_shell_prefix:
 	.byte 99, 109, 100, 46, 101, 120, 101, 32, 47, 67, 32, 99, 97, 108, 108, 32, 0
 
+# Environment staging (v0.5 M24 third slice). Windows caps the environment
+# block at 32767 WCHARs; UTF-8 expansion is at most 4 bytes per surrogate pair
+# and an entry is at least `A=\0` (3 bytes), so both buffers are comfortably
+# larger than the maximum. Kept in `.bss` so the zero-fill does not bloat the
+# runtime archive.
+	.section .bss
+	.p2align 3
+tess_env_utf8:
+	.zero 131072
+tess_env_ptrs:
+	.zero 131072
+
 	.text
 	.globl tess_rt_state
 tess_rt_state:
@@ -444,8 +456,8 @@ tess_rt_exit:
 	ud2
 
 # tess_set_args(argc, argv) -> Unit
-# Windows has no envp array available here, so `tess_cli_env` reports every
-# variable as unset (a documented M22M boundary).
+# Windows passes no envp at the entry point; `tess_rt_envp` builds it lazily
+# from `GetEnvironmentStringsW` on first use (v0.5 M24 third slice).
 	.globl tess_set_args
 tess_set_args:
 	leaq tess_cli_state_area(%rip), %rax
@@ -466,10 +478,89 @@ tess_rt_argv:
 	movq 8(%rax), %rax
 	ret
 
+# tess_rt_envp() -> UTF-8 `NAME=value\0...\0` pointer array.
+# Built once from the UTF-16 `GetEnvironmentStringsW` block and cached in the
+# CLI state. The source block and the converted data live for the process
+# lifetime (the runtime is single-threaded and exits with the process).
 	.globl tess_rt_envp
 tess_rt_envp:
 	leaq tess_cli_state_area(%rip), %rax
 	movq 16(%rax), %rax
+	testq %rax, %rax
+	jne .Ltess_envp_done
+	pushq %rbp
+	movq %rsp, %rbp
+	pushq %rbx
+	pushq %rsi
+	pushq %rdi
+	pushq %r12
+	subq $64, %rsp
+	call GetEnvironmentStringsW
+	testq %rax, %rax
+	je .Ltess_envp_fail
+	movq %rax, %rbx
+	# Find the final double NUL; wchar_len includes the last entry terminator.
+	xorl %ecx, %ecx
+.Ltess_envp_scan:
+	movzwq (%rbx,%rcx,2), %rdx
+	testl %edx, %edx
+	jne .Ltess_envp_scan_next
+	movzwq 2(%rbx,%rcx,2), %rdx
+	testl %edx, %edx
+	je .Ltess_envp_scan_done
+.Ltess_envp_scan_next:
+	addq $1, %rcx
+	jmp .Ltess_envp_scan
+.Ltess_envp_scan_done:
+	addq $1, %rcx
+	movq %rcx, %r12
+	leaq tess_env_utf8(%rip), %rdi
+	# WideCharToMultiByte(CP_UTF8, 0, block, wchar_len, utf8, cap, 0, 0)
+	movq $65001, %rcx
+	xorl %edx, %edx
+	movq %rbx, %r8
+	movq %r12, %r9
+	movq %rdi, 32(%rsp)
+	movq $131072, %rax
+	movq %rax, 40(%rsp)
+	xorl %eax, %eax
+	movq %rax, 48(%rsp)
+	movq %rax, 56(%rsp)
+	call WideCharToMultiByte
+	testl %eax, %eax
+	jle .Ltess_envp_fail
+	movslq %eax, %rsi
+	# Split the converted multi-string into a NULL-terminated pointer array.
+	leaq tess_env_ptrs(%rip), %rdx
+	movq %rdi, %r8
+	xorl %r9d, %r9d
+.Ltess_envp_entries:
+	movq %r8, (%rdx,%r9,8)
+	addq $1, %r9
+.Ltess_envp_advance:
+	movzbq (%r8), %rax
+	addq $1, %r8
+	testl %eax, %eax
+	jne .Ltess_envp_advance
+	leaq (%rdi,%rsi), %rcx
+	cmpq %rcx, %r8
+	jb .Ltess_envp_entries
+	xorl %eax, %eax
+	movq %rax, (%rdx,%r9,8)
+	leaq tess_cli_state_area(%rip), %rax
+	movq %rdx, 16(%rax)
+	movq %rdx, %rax
+	jmp .Ltess_envp_restore
+.Ltess_envp_fail:
+	xorl %eax, %eax
+.Ltess_envp_restore:
+	addq $64, %rsp
+	popq %r12
+	popq %rdi
+	popq %rsi
+	popq %rbx
+	popq %rbp
+.Ltess_envp_done:
 	ret
 
 # tess_rt_ffi_state() -> address of the FFI state area.

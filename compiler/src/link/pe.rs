@@ -62,6 +62,7 @@ const KERNEL32_IMPORTS: &[&str] = &[
     "GetCommandLineA",
     "GetCommandLineW",
     "GetConsoleMode",
+    "GetEnvironmentStringsW",
     "GetEnvironmentVariableW",
     "GetExitCodeProcess",
     "GetFileAttributesW",
