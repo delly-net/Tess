@@ -16,6 +16,12 @@
 //! `dist/` directory is pre-created so the compiler never shells out (the
 //! shared `abi_mkdir` helper uses `cmd` and is exercised elsewhere).
 //!
+//! The sixth slice closes the Windows fixed point: the bootstrap `build` object
+//! path localises `source_loc` lines like the `--emit-*` paths, and the AST
+//! parser gives an `if` statement its own span instead of the following
+//! token's. Stage1, stage2 and stage3 must then be byte-identical, and the
+//! bootstrap must build the whole run corpus.
+//!
 //! These tests build the bootstrap stage1 (memory-heavy) and are meant to run
 //! with `--test-threads=1`; the `SERIAL` lock keeps them from building stages
 //! concurrently.
@@ -452,5 +458,277 @@ fn bootstrap_plugin_bridge_matches_reference_and_runs() {
     assert!(
         !debug_output.exists(),
         "a failed plugin build must not leave a host executable behind"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M23D sixth slice: Windows stage1 -> stage2 -> stage3 fixed point
+// ---------------------------------------------------------------------------
+
+/// Build one compiler stage with another stage through the self-developed
+/// object writer plus `tess-link` (empty `PATH`, absolute tool paths).
+fn build_with(compiler: &Path, source: &Path, output: &Path) -> Output {
+    let mut command = Command::new(compiler);
+    command
+        .arg("build")
+        .arg("-o")
+        .arg(output)
+        .arg(source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive());
+    memguard::output_limited(&mut command, memory_cap_mb()).expect("run bootstrap build")
+}
+
+fn reference_emit(extra: &[&str], output: &Path) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    command
+        .arg("build")
+        .args(extra)
+        .arg("--no-link")
+        .arg("-o")
+        .arg(output)
+        .arg(entry_point())
+        .env("PATH", "");
+    memguard::output_limited(&mut command, memory_cap_mb()).expect("run reference emit")
+}
+
+fn bootstrap_emit(compiler: &Path, extra: &[&str], output: &Path) -> Output {
+    let mut command = Command::new(compiler);
+    command
+        .arg("build")
+        .args(extra)
+        .arg("--no-link")
+        .arg("-o")
+        .arg(output)
+        .arg(entry_point())
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive());
+    memguard::output_limited(&mut command, memory_cap_mb())
+        .expect("run bootstrap emit")
+}
+
+struct StagePaths {
+    stage1: PathBuf,
+    stage2: PathBuf,
+    stage3: PathBuf,
+}
+
+fn stage_paths() -> &'static StagePaths {
+    static PATHS: OnceLock<StagePaths> = OnceLock::new();
+    PATHS.get_or_init(|| {
+        let dir = temp_dir("stages");
+        let stage1 = stage1().clone();
+
+        let stage2 = dir.join("tess-stage2.exe");
+        let result = build_with(&stage1, &entry_point(), &stage2);
+        assert!(
+            result.status.success(),
+            "stage1 failed to build stage2:\n{}{}",
+            text(&result),
+            stderr(&result)
+        );
+        assert_eq!(
+            read(&stage1, "stage1"),
+            read(&stage2, "stage2"),
+            "stage1 and stage2 are not byte-identical"
+        );
+
+        let stage3 = dir.join("tess-stage3.exe");
+        let result = build_with(&stage2, &entry_point(), &stage3);
+        assert!(
+            result.status.success(),
+            "stage2 failed to build stage3:\n{}{}",
+            text(&result),
+            stderr(&result)
+        );
+        assert_eq!(
+            read(&stage2, "stage2"),
+            read(&stage3, "stage3"),
+            "stage2 and stage3 are not byte-identical"
+        );
+
+        StagePaths {
+            stage1,
+            stage2,
+            stage3,
+        }
+    })
+}
+
+/// The bootstrap self-build must reproduce the reference `--emit-mir` and
+/// `--emit-asm` output byte for byte: the merged module graph's global line
+/// windows are localised back to file-local `source_loc` lines.
+#[test]
+fn bootstrap_self_build_emit_matches_reference() {
+    let _guard = serial();
+    let paths = stage_paths();
+    let dir = temp_dir("self-emit");
+
+    for (label, flag) in [("mir", "--emit-mir"), ("asm", "--emit-asm")] {
+        let extension = if label == "mir" { "mir" } else { "s" };
+        let reference = dir.join(format!("reference-{label}"));
+        let result = reference_emit(&[flag], &reference);
+        assert!(
+            result.status.success(),
+            "reference {flag} failed:\n{}{}",
+            text(&result),
+            stderr(&result)
+        );
+        let bootstrap = dir.join(format!("bootstrap-{label}"));
+        let result = bootstrap_emit(&paths.stage1, &[flag], &bootstrap);
+        assert!(
+            result.status.success(),
+            "bootstrap {flag} failed:\n{}{}",
+            text(&result),
+            stderr(&result)
+        );
+        assert_eq!(
+            read(&reference.with_extension(extension), "reference emit"),
+            read(&bootstrap.with_extension(extension), "bootstrap emit"),
+            "bootstrap self-build `{flag}` differs from the reference"
+        );
+    }
+}
+
+#[test]
+fn bootstrap_stage2_and_stage3_reach_fixed_point() {
+    let _guard = serial();
+    let paths = stage_paths();
+
+    let version = |compiler: &Path| -> String {
+        let output = Command::new(compiler)
+            .arg("--version")
+            .env("PATH", "")
+            .output()
+            .expect("run --version");
+        assert!(
+            output.status.success(),
+            "--version failed for {}:\n{}{}",
+            compiler.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    let stage1_version = version(&paths.stage1);
+    assert_eq!(stage1_version, version(&paths.stage2));
+    assert_eq!(stage1_version, version(&paths.stage3));
+    assert!(
+        stage1_version.contains("0.5.80.0"),
+        "unexpected bootstrap version: {stage1_version:?}"
+    );
+
+    let digest = |compiler: &Path| -> Output {
+        Command::new(compiler)
+            .arg("--diag-digest")
+            .arg(entry_point())
+            .env("PATH", "")
+            .output()
+            .expect("run --diag-digest")
+    };
+    let stage2 = digest(&paths.stage2);
+    let stage3 = digest(&paths.stage3);
+    assert!(
+        stage2.status.success(),
+        "stage2 self-check failed:\n{}{}",
+        text(&stage2),
+        stderr(&stage2)
+    );
+    assert!(
+        stage2.stdout.is_empty(),
+        "stage2 self-check reported diagnostics:\n{}",
+        text(&stage2)
+    );
+    assert_eq!(stage2.stdout, stage3.stdout);
+    assert_eq!(stage2.stderr, stage3.stderr);
+}
+
+/// Fixtures the bootstrap compiler cannot build on Windows yet. Empty since
+/// the sixth slice; a later gap must be listed here explicitly.
+const KNOWN_UNSUPPORTED: &[&str] = &[];
+
+fn corpus_fixtures() -> Vec<(String, PathBuf)> {
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
+        let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap_or_else(|error| panic!("read corpus dir {}: {error}", dir.display()))
+            .map(|entry| entry.expect("corpus entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                if path.file_name().and_then(|name| name.to_str()) == Some("err") {
+                    continue;
+                }
+                walk(&path, base, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("tess") {
+                let name = path
+                    .strip_prefix(base)
+                    .expect("fixture under corpus root")
+                    .with_extension("")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((name, path));
+            }
+        }
+    }
+
+    let base = repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("run");
+    let mut out = Vec::new();
+    walk(&base, &base, &mut out);
+    out
+}
+
+#[test]
+fn bootstrap_corpus_baseline_matches_stage2_and_stage3() {
+    let _guard = serial();
+    let paths = stage_paths();
+    let dir = temp_dir("corpus");
+
+    let mut successes = Vec::new();
+    let mut failures = Vec::new();
+    for (name, source) in corpus_fixtures() {
+        let stem = name.replace('/', "-");
+        let stage2_out = dir.join(format!("stage2-{stem}.exe"));
+        let stage2 = build_with(&paths.stage2, &source, &stage2_out);
+        let stage3_out = dir.join(format!("stage3-{stem}.exe"));
+        let stage3 = build_with(&paths.stage3, &source, &stage3_out);
+
+        assert_eq!(
+            stage2.status.success(),
+            stage3.status.success(),
+            "stage2/stage3 disagree on `{name}`\nstage2 stderr:\n{}\nstage3 stderr:\n{}",
+            stderr(&stage2),
+            stderr(&stage3)
+        );
+
+        if stage2.status.success() {
+            successes.push(name);
+        } else {
+            failures.push(name);
+        }
+    }
+
+    successes.sort();
+    failures.sort();
+    let mut expected: Vec<String> = KNOWN_UNSUPPORTED.iter().map(|s| s.to_string()).collect();
+    expected.sort();
+
+    assert_eq!(
+        failures, expected,
+        "bootstrap corpus failure baseline changed; update KNOWN_UNSUPPORTED when a slice closes a gap"
+    );
+    assert_eq!(
+        successes.len(),
+        43,
+        "expected 43 buildable run fixtures, got {}:\n{}",
+        successes.len(),
+        successes.join("\n")
     );
 }

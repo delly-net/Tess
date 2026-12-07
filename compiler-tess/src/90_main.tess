@@ -590,11 +590,17 @@ pub fn analyze_obj_root(
             options.json_errors, path);
         emitted.text = emitted.text + plugin_lowered.extra;
     } else {
-        var lowered = lower::lower_program(loaded.graph.lowered, host_target);
+        // v0.5 M23D sixth slice: the ordinary `build`/`run`/`test` object path
+        // also localises `source_loc` lines, so the bootstrap's self-build
+        // matches the reference byte for byte.
+        let line_units = graph_line_units(loaded.graph);
+        var lowered = lower::lower_program_with_lines(loaded.graph.lowered, host_target,
+            line_units);
         if (options.test_mode) {
             // M23C second slice: root `test` blocks become `tess_test_<index>`
             // and the backend emits the `argv[1]` dispatch wrapper.
-            lowered = lower::lower_program_with_tests(loaded.graph.lowered, host_target);
+            lowered = lower::lower_program_with_tests_and_lines(loaded.graph.lowered,
+                host_target, line_units);
         }
         if (!lowered.succeeded) {
             var i = 0;
@@ -2680,7 +2686,8 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
     }
     let lib_path = path::join(target_dir, spec.alias + "." + abi_library_ext());
-    let lowered = lower::lower_program(loaded.graph.lowered, target);
+    let lowered = lower::lower_program_with_lines(loaded.graph.lowered, target,
+        graph_line_units(loaded.graph));
     if (!lowered.succeeded) {
         var le = 0;
         while (le < lowered.errors.len()) {

@@ -709,7 +709,11 @@ impl AstParser {
             return self.parse_let(true);
         }
         if (kind == "if") {
-            return ast::stmt_new(ast::StmtKind::SIf(self.parse_if()), self.cur_span());
+            // The statement span is the `if` statement's own span; taking
+            // `cur_span()` after parsing would capture the next token and
+            // shift `source_loc` lines (v0.5 M23D sixth slice).
+            let if_stmt = self.parse_if();
+            return ast::stmt_new(ast::StmtKind::SIf(if_stmt), if_stmt.span);
         }
         if (kind == "while") {
             return self.parse_while();

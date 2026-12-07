@@ -18,16 +18,17 @@ function Stop-With([int]$Code, [string]$Message) {
     exit $Code
 }
 
-# v0.5 M23D fifth slice: never drain the machine. Verification needs the
-# bootstrap self-build, so require at least 4 GiB usable after reserving 20%
-# of physical memory for the system. The Rust tests additionally hard-cap each
-# compiler child through a Job Object.
+# v0.5 M23D fifth/sixth slices: never drain the machine. Verification needs
+# the bootstrap self-build (stage1->stage2->stage3, about 4.5 GiB peak), so
+# require at least 6 GiB usable after reserving 20% of physical memory for the
+# system. The Rust tests additionally hard-cap each compiler child through a
+# Job Object.
 try {
     $os = Get-CimInstance -ClassName Win32_OperatingSystem
     $totalKb = [double]$os.TotalVisibleMemorySize
     $freeKb = [double]$os.FreePhysicalMemory
     $budgetKb = $freeKb - ($totalKb * 0.20)
-    $needKb = 4 * 1024 * 1024
+    $needKb = 6 * 1024 * 1024
     if ($budgetKb -lt $needKb) {
         Stop-With 2 ("skipped: usable memory {0:N0} MiB after the 20% reserve is below the {1:N0} MiB verification budget" -f ($budgetKb / 1024), ($needKb / 1024))
     }
@@ -190,11 +191,13 @@ try {
     # the plugin runtime and the R1101/R1103/R1105 bridge regressions; the
     # white-box C probe included runtime.c and was removed with M24.
 
-    # M23D fourth slice: the Windows x64 bootstrap plugin bridge (dynamic and
-    # static) is exercised by `compiler/tests/m23d_windows.rs` in the cargo
-    # test step above: dual-end MIR/assembly/DLL parity, run output and the
-    # panic 1104 round-trip under an empty PATH.
-    Write-Host 'bootstrap plugin bridge: covered by cargo test m23d_windows (Windows x64)'
+    # M23D fourth/sixth slices: the Windows x64 bootstrap plugin bridge
+    # (dynamic and static) and the stage1->stage2->stage3 fixed point are
+    # exercised by `compiler/tests/m23d_windows.rs` in the cargo test step
+    # above: dual-end MIR/assembly/DLL parity, byte-identical stages, the
+    # 43-fixture run corpus, run output and the panic 1104 round-trip under an
+    # empty PATH.
+    Write-Host 'bootstrap plugin bridge and stage fixed point: covered by cargo test m23d_windows (Windows x64)'
 }
 finally {
     # Best-effort cleanup: a still-locked probe executable must not turn a

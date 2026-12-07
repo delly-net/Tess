@@ -8852,6 +8852,18 @@ pub fn lower_program_with_tests(program: ast::Program, target: String) -> MirLow
     return lower_program_impl(program, target, true, units);
 }
 
+/// Test-path lowering with file-local `source_loc` lines (v0.5 M23D sixth
+/// slice). The bootstrap `build`/`test` object path merges every module into
+/// one global line space, so the same windows the `--emit-*` paths use must be
+/// applied here for stage1/stage2 to stay byte-identical.
+pub fn lower_program_with_tests_and_lines(
+    program: ast::Program,
+    target: String,
+    units: [MirLineUnit],
+) -> MirLowerOutput {
+    return lower_program_impl(program, target, true, units);
+}
+
 /// Rewrite a lowered runtime module for `build-runtime` (v0.5 M23C third
 /// slice): compiler-injected extern declarations are dropped from the object
 /// and their call sites are retargeted to the sibling module's C ABI symbol;
