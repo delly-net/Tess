@@ -25,6 +25,9 @@ fn __tess_str_data(value: String) -> Int {
 fn __tess_str_len(value: String) -> Int {
 }
 
+fn __tess_str_release(value: Int) -> Unit {
+}
+
 // Integer-typed alias for the same runtime symbol; the `std::dynlib` surface
 // carries `TessStr *` as `Int`, matching the plugin primitives.
 fn __rt_str_data(value: Int) -> Int {
@@ -131,7 +134,19 @@ pub fn tess_dynlib_open(path: Int) -> Int {
         rt_set_error("dynlib path is empty");
         return 0;
     }
-    let handle: Int = __tess_rt_plugin_os_open(__rt_str_data(path));
+    // String literals are not NUL-terminated (they point straight at
+    // `.rodata`). The platform loader takes a C string, so copy the path into
+    // a runtime string, which is always NUL-terminated (M24 Windows fix).
+    let data: Int = __rt_str_data(path);
+    // TessStr header layout: { i64 rc, i64 len, i64 data }.
+    let length: Int = rt_load_word(path + 8);
+    let cpath: Int = __tess_str_new(data, length);
+    if (cpath == 0) {
+        rt_set_error("out of memory");
+        return 0;
+    }
+    let handle: Int = __tess_rt_plugin_os_open(__rt_str_data(cpath));
+    __tess_str_release(cpath);
     if (handle == 0) {
         rt_set_error_cstr(__tess_rt_plugin_os_error());
         return 0;
@@ -204,7 +219,14 @@ pub fn tess_dynlib_has_symbol(module: Int, name: Int) -> Int {
     if (name == 0) {
         return 0;
     }
-    let symbol: Int = __tess_rt_plugin_os_symbol(handle, __rt_str_data(name));
+    // `GetProcAddress`/`dlsym` take a C string; literals are not NUL-terminated.
+    let cname: Int = __tess_str_new(__rt_str_data(name), rt_load_word(name + 8));
+    if (cname == 0) {
+        rt_set_error("out of memory");
+        return 0 - 1;
+    }
+    let symbol: Int = __tess_rt_plugin_os_symbol(handle, __rt_str_data(cname));
+    __tess_str_release(cname);
     if (symbol == 0) {
         return 0;
     }

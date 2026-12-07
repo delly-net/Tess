@@ -1,7 +1,9 @@
 //! M11 integration tests: cdylib code generation, export visibility, C
 //! consumption, ownership, errors and the panic boundary.
 //!
-//! Tests are skipped (not failed) when clang is unavailable.
+//! Since v0.5 M24 the consumers are Python ``ctypes`` programs and export
+//! visibility is checked with the self-hosted object readers; no C compiler
+//! or LLVM tool is required.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,14 @@ fn fixture(relative: &str) -> PathBuf {
         .join("fixtures")
         .join("cdylib")
         .join(relative)
+}
+
+/// v0.5 M24: the self-hosted backend supports x86-64 Linux and Windows.
+fn native_backend_available() -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -105,64 +115,27 @@ fn build_lib(name: &str, dir: &Path) -> Built {
 }
 
 #[test]
-fn c_consumer_round_trip_and_panic_boundary() {
-    let Some(clang) = codegen::find_clang() else {
-        eprintln!("skipping: clang not available");
-        return;
-    };
-    let dir = temp_dir("consumer");
-    let built = build_lib("math", &dir);
-    let lib_dir = built.lib.parent().expect("lib dir");
-    let consumer = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("cdylib_consumer.c");
-    let exe = lib_dir.join("consumer.exe");
-    let output = Command::new(&clang)
-        .arg("-I")
-        .arg(lib_dir)
-        .arg("-o")
-        .arg(&exe)
-        .arg(&consumer)
-        .arg(built.lib.with_extension("lib"))
-        .output()
-        .expect("run clang");
-    assert!(
-        output.status.success(),
-        "consumer compile failed:\n{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let run = Command::new(&exe)
-        .current_dir(lib_dir)
-        .output()
-        .expect("run consumer");
-    assert!(
-        run.status.success(),
-        "consumer failed with {:?}\n{}{}",
-        run.status.code(),
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let _ = fs::remove_dir_all(&built.dist);
-}
-
-#[test]
 fn exports_are_limited_to_manifest_and_abi_symbols() {
-    let Some(readobj) = find_llvm_tool("llvm-readobj") else {
-        eprintln!("skipping: llvm-readobj not available");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
-    };
+    }
     let dir = temp_dir("symbols");
     let built = build_lib("math", &dir);
-    let output = Command::new(&readobj)
-        .arg("--coff-exports")
-        .arg(&built.lib)
-        .output()
-        .expect("run llvm-readobj");
-    let text = String::from_utf8_lossy(&output.stdout);
-    let names: Vec<&str> = text
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("Name: "))
+    let bytes = fs::read(&built.lib).expect("read library");
+    #[cfg(windows)]
+    let names: Vec<String> = tessc::obj::pe::read_dynamic(&bytes)
+        .expect("read PE exports")
+        .exports()
+        .iter()
+        .map(|export| export.name.clone())
+        .collect();
+    #[cfg(not(windows))]
+    let names: Vec<String> = tessc::obj::elf::read_dynamic(&bytes)
+        .expect("read ELF exports")
+        .exports
+        .iter()
+        .map(|export| export.name.clone())
         .collect();
     let allowed = [
         "tess_abi_array_release",
@@ -182,61 +155,51 @@ fn exports_are_limited_to_manifest_and_abi_symbols() {
     ];
     for name in &names {
         assert!(
-            allowed.contains(name),
+            allowed.contains(&name.as_str()),
             "unexpected exported symbol `{name}`; all: {names:?}"
         );
     }
-    assert!(names.contains(&"tess_math_add"));
+    assert!(names.iter().any(|name| name == "tess_math_add"));
     let _ = fs::remove_dir_all(&built.dist);
 }
 
 #[test]
-fn struct_and_slice_consumer() {
-    let Some(clang) = codegen::find_clang() else {
-        eprintln!("skipping: clang not available");
+fn python_struct_and_slice_consumer() {
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
+        return;
+    }
+    let Some(python) = find_python() else {
+        eprintln!("skipping: python not available");
         return;
     };
     let dir = temp_dir("struct");
     let built = build_lib("point", &dir);
-    let lib_dir = built.lib.parent().expect("lib dir");
     let consumer = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
-        .join("cdylib_consumer_struct.c");
-    let exe = lib_dir.join("consumer_struct.exe");
-    let output = Command::new(&clang)
-        .arg("-I")
-        .arg(lib_dir)
-        .arg("-o")
-        .arg(&exe)
+        .join("cdylib_consumer_struct.py");
+    let run = Command::new(&python)
         .arg(&consumer)
-        .arg(built.lib.with_extension("lib"))
+        .arg(&built.lib)
         .output()
-        .expect("run clang");
-    assert!(
-        output.status.success(),
-        "struct consumer compile failed:
-{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let run = Command::new(&exe)
-        .current_dir(lib_dir)
-        .output()
-        .expect("run consumer");
+        .expect("run python struct consumer");
     assert!(
         run.status.success(),
-        "struct consumer failed with {:?}",
-        run.status.code()
+        "python struct consumer failed with {:?}:
+{}{}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
     );
     let _ = fs::remove_dir_all(&built.dist);
 }
 
 #[test]
 fn python_ctypes_consumer_round_trip() {
-    let Some(_clang) = codegen::find_clang() else {
-        eprintln!("skipping: clang not available");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
-    };
+    }
     let Some(python) = find_python() else {
         eprintln!("skipping: python not available");
         return;
@@ -272,20 +235,3 @@ fn find_python() -> Option<String> {
     None
 }
 
-fn find_llvm_tool(name: &str) -> Option<PathBuf> {
-    for var in ["TESS_LLVM_PREFIX", "LLVM_SYS_231_PREFIX"] {
-        if let Some(prefix) = std::env::var_os(var) {
-            let candidate = PathBuf::from(prefix)
-                .join("bin")
-                .join(format!("{name}.exe"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    let default = PathBuf::from(r"C:\Program Files\LLVM\bin").join(format!("{name}.exe"));
-    if default.is_file() {
-        return Some(default);
-    }
-    None
-}

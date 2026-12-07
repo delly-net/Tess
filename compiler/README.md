@@ -57,7 +57,7 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
 - **M22X Windows 结构化异常表静态校验（0.5.40）**：`obj/pe.rs` 在读取 PE32+ 映像时解析异常目录与 `.pdata`/`.xdata`，校验 `RUNTIME_FUNCTION` 范围（可执行节、`begin<end`、按 `begin` 递增）、`UNWIND_INFO`（版本 1/2、标志低 3 位、`CountOfCodes`≤15、帧寄存器/偏移、`UWOP_SET_FPREG` 需帧寄存器）与 `UNWIND_CODE`（操作 0–10、槽数含 `UWOP_ALLOC_LARGE`/`UWOP_SAVE_*` 额外槽、偏移降序且不超过序言、`UNW_FLAG_CHAININFO` 链记录递归校验且禁止自链）；结构不合法的 DLL/EXE 由 `read_dynamic`/`read_image` 返回稳定错误，`abi verify --library` 退出 2。同时修正 Rust 与 `compiler-tess/src/150_obj.tess` 的 `encode_unwind_info`：展开码按降序、`CodeOffset` 取指令结束偏移（1/4/prologue_size）、`UWOP_ALLOC_LARGE` 额外槽计入 `CountOfCodes`、帧寄存器字节 `0x05`（rbp/offset 0）；`tests/m22x.rs` 覆盖编译器产物、大栈帧、篡改拒绝与两遍确定性。
 - **M21A runtime 先行切片（0.5.2）**：新增 `unsafe` 内存内建（`ptr_from_int`/`ptr_to_int`/`ptr_add`/`load_u8`/`store_u8`/`load_i64`/`store_i64`/`memcpy`/`memmove`/`memset`，块外使用报 `E4008`）、MIR `MemCopy`/`MemMove`/`MemSet` 与宽窄 `load`/`store`、`obj::archive`（确定性 GNU `ar` 写入器，含符号索引）、`tessc build-runtime`、`runtime/core/mem.tess`（固定 64 KiB 竞技场 + 首次适配空闲链表）与 `runtime/platform/linux/shim.s`。
   - `tessc build-runtime --target <triple> [-o <archive>]`：Linux x86-64 宿主产出 `runtime/prebuilt/x86_64-unknown-linux-gnu/libtessrt.a`（M21A 起），Windows x86-64 宿主产出 `runtime/prebuilt/x86_64-pc-windows-msvc/tessrt.lib`（M22M 起，COFF archive，成员为 mem/string/format/array/panic/io/path/cli/ffi + shim/start；M22O 起增加 `fs`、M22P 起增加 `process`、M22Q 起增加 `ffi_guard`、M22R 起增加 `plugin`/`plugin_os`）；交叉目标报 `E4020`。
-  - 默认 `build`/`run` 仍编译并链接 `runtime.c`。
+  - 默认 `build`/`run` 不再编译或链接 `runtime.c`（v0.5 M24 删除）。
 - **M21B runtime 第二切片（0.5.4）**：`runtime/core/mem.tess` 改为 mmap 按需增长的首次适配分配器（16 字节对齐、块切分、相邻空闲块合并、>64 KiB 独立 mmap 并在释放时 munmap）；`runtime/platform/linux/shim.s` 新增 `tess_rt_mmap`/`tess_rt_munmap` 系统调用；新增 `runtime/core/string.tess`（`tess_str_new/retain/release/len/concat/eq/cmp/contains/starts_with/ends_with/trim/to_upper/to_lower`，`TessStr {rc,len,data}` 与 `runtime.c` 一致）与 `runtime/core/format.tess`（`tess_i64_to_str`/`tess_bool_to_str`/`tess_char_to_str`，char 走 UTF-8 与 U+FFFD）。`build-runtime` 按模块独立编译并归档 `mem.o`/`string.o`/`format.o`/`shim.o`/`start.o`，跨模块调用经注入 extern 解析；归档两遍逐字节一致，C 探针覆盖分配/合并/大块/多块、字符串与标量格式化。
   - 后续切片：array 与浮点格式化已由 M21C 交付，panic/io/path 已由 M21D 交付，fs/cli 已由 M21E 交付，process 与 `--rebuild-runtime` 已由 M21F 交付，ffi 已由 M21G 交付，FFI 守卫已由 M21H 交付，plugin 模块已由 M21I 交付；Linux 默认链接由 M22D 交付，Windows 内存/IO/退出/命令行垫片与默认链接由 M22M 交付，Windows `fs` 由 M22O、Windows `process` 由 M22P 交付、Windows cdylib 由 M22Q 交付、Windows `plugin` 由 M22R 交付。
 - **M21C runtime 第三切片（0.5.5）**：新增 `runtime/core/array.tess`——Tess 实现的数组 COW 缓冲区（`tess_array_buf_new`/`tess_array_buf_reserve`/`tess_array_release`/`tess_array_release_temp`/`tess_array_clone`/`tess_array_ensure_unique`/`tess_array_slice`/`tess_array_contains_int|str|ptr`/`tess_array_sort`，以及 MIR 辅助 `tess_mir_alloc`/`tess_mir_array_new`/`tess_mir_array_push`），`TessArray {len,data}` 与 `TessArrayBuf {rc,elem_size,cap,is_string,reserved}` 与 `runtime.c` 逐字节一致；`runtime/core/format.tess` 补齐 `tess_f64_to_str`/`tess_f32_to_str`：纯浮点算术的固定精度十进制转换（15/7 位有效数字、四舍六入五成双、`%g` 风格指数规则），不调用 `printf`；`build-runtime` 归档新增 `array.o`。C 探针覆盖数组创建/push/克隆共享/写时复制/切片/contains/排序/`[String]` 载荷释放与浮点格式化对拍 glibc `%.15g`/`%.7g`。
@@ -96,13 +96,13 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
   - **`tess fmt`**：token 级规范格式化（保留注释与空行、幂等），`--check` 仅检查；词法/语法有错时拒绝改写。
   - **`tess doc`**：读取 `///` 文档注释生成 Markdown/HTML API 文档。
   - **标准库补全（CLI 子集）**：`std::cli::env`、`std::io::{read_line,stdin,stdout,stderr,write,flush}`、`std::fs::{remove,list_dir}`、`std::process::run + Output`、`String::{split,parse_int}`、`[T]::{slice,contains,sort}`、`std::path::{join,basename,dirname,extension}`。
-  - **自举工具链原语**：为 `compiler-tess` 的目录递归与 DAP 代理补充 `std::fs::is_dir`、`std::string::{byte_slice,byte_find}`、`std::process::{spawn,poll,read,write,wait,close_stdin,stdin_read,stdout_write}`，对应 `runtime.c` 的字节级字符串操作与进程管道原语。
+  - **自举工具链原语**：为 `compiler-tess` 的目录递归与 DAP 代理补充 `std::fs::is_dir`、`std::string::{byte_slice,byte_find}`、`std::process::{spawn,poll,read,write,wait,close_stdin,stdin_read,stdout_write}`，对应 `runtime/core/*.tess` 的字节级字符串操作与进程管道原语。
 - Rust 编译器无第三方依赖；外部工具链仅需 GNU binutils（`as`）与系统 C 编译器（`cc`/`gcc`）。
 
 ## 环境要求
 
 - Rust 工具链（edition 2021）。
-- **GNU binutils**（`as`）与系统 C 编译器（`cc`/`gcc`）：`tessc build/run` 用 `as --64` 汇编生成的代码，用 `cc` 编译 `runtime.c` 并链接。可通过 `TESS_AS` / `TESS_CC` 指定路径。
+- **无外部汇编器/链接器依赖**：`tessc build/run/test` 默认使用自研汇编器、`tess-link` 与 `runtime/prebuilt/<triple>` 归档，不再调用 `as`/`cc` 或编译 `runtime.c`（v0.5 M24）。仅部分测试把 GNU `as` 当作指令编码对照。
 - 不再需要 LLVM、`clang` 或 `LLVM-C`；Windows 图标/VERSIONINFO 资源由自研 `tessc res`（M22L）编译为 COFF `.rsrc` 并由 PE 链接器合并，不再调用 `llvm-rc`。
 
 ## 构建与运行
@@ -194,7 +194,6 @@ compiler/
 │   ├── link/           # M22A/M22B：ELF64 自研链接器（符号解析/重定位/ET_EXEC；libc 动态导入、PT_INTERP/DYNAMIC、PLT/GOT）
 │   ├── bin/tess-objdump.rs # M20：只读对象查看器
 │   ├── bin/tess-link.rs # M22A/M22B：自研链接器入口
-│   ├── runtime.c       # M2–M4 运行时：ARC String、panic 位置/栈、数组/标准库/测试辅助
 │   ├── diagnostic.rs   # 诊断结构与人类/JSON 渲染
 │   └── json.rs         # 手写 JSON 转义
 └── tests/

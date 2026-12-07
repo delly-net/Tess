@@ -150,9 +150,11 @@ fn emit_asm_is_deterministic() {
 fn unsupported_features_are_explicit_errors() {
     let dir = temp_dir("unsupported");
     let source = dir.join("main.tess");
+    // v0.5 M23C supports generic functions; capturing lambdas still fail with
+    // E4008 (non-capturing lambdas are supported).
     fs::write(
         &source,
-        "fn id<T>(value: T) -> T {\n    return value;\n}\n\nfn main() -> Unit {\n    return;\n}\n",
+        "fn main() -> Unit {\n    let x = 1;\n    let f = fn(y: Int) -> Int { return x + y; };\n    print(format(\"{}\\n\", f(1).to_string()));\n    return;\n}\n",
     )
     .expect("write source");
     let output = tessc().arg("build").arg(&source).output().expect("build");

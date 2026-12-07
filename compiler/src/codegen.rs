@@ -7,9 +7,9 @@
 //! ```
 //!
 //! No LLVM component is used: the assembly emitter lives in [`crate::backend`].
-//! The default Linux x86-64 path encodes with [`crate::asm`] and links with
-//! [`crate::link`] against `libtessrt.a`; the transitional `as`+`cc` path only
-//! remains for API callers that opt out of `runtime_archive`.
+//! Executables are encoded with [`crate::asm`] and linked with [`crate::link`]
+//! against the Tess runtime archive (`libtessrt.a` / `tessrt.lib`); the old
+//! `as`+`cc` transition path and `runtime.c` were removed in v0.5 M24.
 //!
 //! `--emit-obj` (M20) bypasses the external assembler: [`crate::asm`] encodes
 //! the emitted assembly directly and [`crate::obj`] writes an ELF64 or COFF x64
@@ -28,7 +28,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ast::Program;
@@ -87,12 +86,11 @@ pub struct CodegenOptions {
     pub plugin: Option<crate::bridge::PluginBuild>,
     /// Runtime archive for the self-hosted link path (v0.5 M22D).
     ///
-    /// When `Some`, [`build_executable_typed_with`] and
-    /// [`build_test_executable_with`] assemble the program with the
-    /// self-hosted encoder and link it with [`crate::link`] against this
-    /// archive plus the Linux entry shim, without invoking `as`, `cc` or
-    /// compiling `runtime.c`. When `None`, the transitional `as`+`cc` path is
-    /// used (API callers that need the old path, e.g. DAP debug builds).
+    /// [`build_executable_typed_with`] and [`build_test_executable_with`]
+    /// assemble the program with the self-hosted encoder and link it with
+    /// [`crate::link`] against this archive plus the platform entry shim.
+    /// Since v0.5 M24 the transitional `as`+`cc` path and `runtime.c` no
+    /// longer exist; a missing archive fails closed with `E4020`.
     pub runtime_archive: Option<PathBuf>,
 }
 
@@ -326,10 +324,10 @@ pub fn build_executable_typed_with(
                 .to_string(),
         ));
     }
-    if options.plugin.is_some() && options.runtime_archive.is_none() {
+    if options.runtime_archive.is_none() {
         return Err(BuildError::Message(
-            "E4020: plugin host builds require the self-hosted runtime archive (`libtessrt.a`); \
-             the `as`/`cc` fallback is no longer supported (M22H)"
+            "E4020: executable builds require the self-hosted runtime archive (`libtessrt.a` / `tessrt.lib`); \
+             the `as`/`cc` and `runtime.c` fallback was removed in v0.5 M24"
                 .to_string(),
         ));
     }
@@ -471,83 +469,14 @@ fn build_assembly(
         })?;
     }
 
-    if let Some(archive) = &options.runtime_archive {
-        return self_hosted_link(assembly, output, archive, options);
-    }
-
-    let assembler = find_tool("as", "TESS_AS").ok_or_else(|| {
-        BuildError::Message(
-            "assembler `as` not found; install GNU binutils or set TESS_AS".to_string(),
-        )
-    })?;
-    let compiler = find_cc().ok_or_else(|| {
-        BuildError::Message(
-            "C compiler `cc` not found; install a system C compiler or set TESS_CC".to_string(),
-        )
-    })?;
-
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let temp_dir = std::env::temp_dir().join(format!("tess-mir-{}-{stamp}", std::process::id()));
-    fs::create_dir_all(&temp_dir).map_err(|err| {
-        BuildError::Message(format!("cannot create {}: {err}", temp_dir.display()))
-    })?;
-    let asm_path = temp_dir.join("program.s");
-    let obj_path = temp_dir.join("program.o");
-    let runtime_path = temp_dir.join("runtime.c");
-    let runtime_obj = temp_dir.join("runtime.o");
-    fs::write(&asm_path, assembly).map_err(|err| {
-        BuildError::Message(format!("cannot write {}: {err}", asm_path.display()))
-    })?;
-    fs::write(&runtime_path, include_str!("runtime.c")).map_err(|err| {
-        BuildError::Message(format!("cannot write {}: {err}", runtime_path.display()))
-    })?;
-
-    let output_abs = if output.is_absolute() {
-        output.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|dir| dir.join(output))
-            .unwrap_or_else(|_| output.to_path_buf())
+    let Some(archive) = &options.runtime_archive else {
+        return Err(BuildError::Message(
+            "E4020: executable builds require the self-hosted runtime archive (`libtessrt.a` / `tessrt.lib`); \
+             the `as`/`cc` and `runtime.c` fallback was removed in v0.5 M24"
+                .to_string(),
+        ));
     };
-
-    let result = (|| -> Result<(), BuildError> {
-        run_tool(&assembler, ["--64", "-o"], &obj_path, &asm_path)?;
-        let runtime_flags: &[&str] = if options.debug {
-            &["-O0", "-g"]
-        } else {
-            &["-O2"]
-        };
-        let mut runtime_command = Command::new(&compiler);
-        runtime_command.arg("-c");
-        for flag in runtime_flags {
-            runtime_command.arg(flag);
-        }
-        runtime_command
-            .arg(&runtime_path)
-            .arg("-o")
-            .arg(&runtime_obj);
-        run_command(runtime_command, "runtime compilation")?;
-
-        let mut link = Command::new(&compiler);
-        link.arg("-no-pie").arg("-o").arg(&output_abs);
-        link.arg(&obj_path).arg(&runtime_obj);
-        for arg in &options.link_args {
-            link.arg(arg);
-        }
-        run_command(link, "link")?;
-        Ok(())
-    })();
-
-    match result {
-        Ok(()) => {
-            let _ = fs::remove_dir_all(&temp_dir);
-            Ok(output_abs)
-        }
-        Err(error) => Err(error),
-    }
+    self_hosted_link(assembly, output, archive, options)
 }
 
 /// Self-hosted link path (v0.5 M22D).
@@ -615,77 +544,3 @@ fn self_hosted_link(
     Ok(output_abs)
 }
 
-fn run_tool<const N: usize>(
-    tool: &Path,
-    leading: [&str; N],
-    output: &Path,
-    input: &Path,
-) -> Result<(), BuildError> {
-    let mut command = Command::new(tool);
-    for arg in leading {
-        command.arg(arg);
-    }
-    command.arg(output).arg(input);
-    run_command(command, "assembly")
-}
-
-fn run_command(mut command: Command, stage: &str) -> Result<(), BuildError> {
-    let rendered = format!("{command:?}");
-    let output = command.output().map_err(|err| {
-        BuildError::Message(format!("failed to run {stage} command {rendered}: {err}"))
-    })?;
-    if output.status.success() {
-        return Ok(());
-    }
-    Err(BuildError::Message(format!(
-        "{stage} failed ({}):\n{}{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )))
-}
-
-/// Locate `cc` (or `gcc`) for runtime compilation and linking.
-pub fn find_cc() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("TESS_CC") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    find_tool("cc", "TESS_CC").or_else(|| find_tool("gcc", "TESS_CC"))
-}
-
-/// LLVM/clang is no longer part of the toolchain. This compatibility shim
-/// exists so the legacy test guards (written for the LLVM backend) compile;
-/// it always reports that clang is unavailable.
-#[deprecated(note = "LLVM/clang support was removed in v0.5; use find_cc()")]
-pub fn find_clang() -> Option<PathBuf> {
-    None
-}
-
-fn find_tool(name: &str, env_var: &str) -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os(env_var) {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    let path = std::env::var_os("PATH")?;
-    let suffix = std::env::consts::EXE_SUFFIX;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(format!("{name}{suffix}"));
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        // Some systems only install versioned assemblers (avoid guessing for
-        // `cc`, where `cc` is virtually always present).
-        if name == "as" {
-            let candidate = dir.join(format!("as{suffix}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}

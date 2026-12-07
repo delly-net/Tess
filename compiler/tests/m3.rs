@@ -1,6 +1,6 @@
 //! Integration tests for M3: aggregates, generics, standard runtime and the
-//! test runner. Tests that need `clang` are skipped (not failed) when it is
-//! unavailable.
+//! test runner. Native-execution tests require an x86-64 Linux/Windows host;
+//! other hosts skip them explicitly (v0.5 M24).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,8 +17,12 @@ fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
 
-fn clang_available() -> bool {
-    tessc::codegen::find_clang().is_some()
+/// v0.5 M24: the self-hosted MIR backend supports x86-64 Linux and Windows.
+fn native_backend_available() -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))
 }
 
 fn run_fixture(relative: &str, args: &[&str]) -> (i32, String, String) {
@@ -50,8 +54,8 @@ fn run_test_command(relative: &str, extra: &[&str]) -> (i32, String, String) {
 
 #[test]
 fn struct_methods_run() {
-    if !clang_available() {
-        eprintln!("skipping: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
     }
     let (code, stdout, stderr) = run_fixture("run/m3/struct_impl.tess", &[]);
@@ -61,8 +65,8 @@ fn struct_methods_run() {
 
 #[test]
 fn enums_and_nested_patterns_run() {
-    if !clang_available() {
-        eprintln!("skipping: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
     }
     let (code, stdout, stderr) = run_fixture("run/m3/enum_match.tess", &[]);
@@ -72,8 +76,8 @@ fn enums_and_nested_patterns_run() {
 
 #[test]
 fn result_propagation_runs() {
-    if !clang_available() {
-        eprintln!("skipping: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
     }
     let (code, stdout, stderr) = run_fixture("run/m3/option_result.tess", &[]);
@@ -83,8 +87,8 @@ fn result_propagation_runs() {
 
 #[test]
 fn arrays_for_and_patterns_run() {
-    if !clang_available() {
-        eprintln!("skipping: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
     }
     let (code, stdout, stderr) = run_fixture("run/m3/arrays_for.tess", &[]);
@@ -97,8 +101,8 @@ fn arrays_for_and_patterns_run() {
 
 #[test]
 fn array_copies_have_value_semantics() {
-    if !clang_available() {
-        eprintln!("skipping: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
     }
     let (code, stdout, stderr) = run_fixture("run/m3/array_value_semantics.tess", &[]);
@@ -108,8 +112,8 @@ fn array_copies_have_value_semantics() {
 
 #[test]
 fn recursive_enums_run() {
-    if !clang_available() {
-        eprintln!("skipping: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
     }
     let (code, stdout, stderr) = run_fixture("run/m3/recursive_enum.tess", &[]);
@@ -119,8 +123,8 @@ fn recursive_enums_run() {
 
 #[test]
 fn generic_monomorphisation_and_trait_dispatch_run() {
-    if !clang_available() {
-        eprintln!("skipping: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
     }
     let (code, stdout, stderr) = run_fixture("run/m3/generic_trait.tess", &[]);
@@ -130,8 +134,8 @@ fn generic_monomorphisation_and_trait_dispatch_run() {
 
 #[test]
 fn cli_args_and_result_main_run() {
-    if !clang_available() {
-        eprintln!("skipping: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
     }
     let (code, stdout, stderr) = run_fixture("run/m3/std_args.tess", &["Alice"]);
@@ -148,8 +152,8 @@ fn cli_args_and_result_main_run() {
 
 #[test]
 fn std_fs_roundtrip_runs() {
-    if !clang_available() {
-        eprintln!("skipping: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
     }
     let path = std::env::temp_dir().join(format!("tess-m3-fs-{}.txt", std::process::id()));
@@ -163,8 +167,8 @@ fn std_fs_roundtrip_runs() {
 
 #[test]
 fn spec_command_help_runs() {
-    if !clang_available() {
-        eprintln!("skipping: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
     }
     let (code, stdout, stderr) = run_fixture("run/m3/spec_command.tess", &[]);
@@ -178,8 +182,8 @@ fn spec_command_help_runs() {
 
 #[test]
 fn spec_command_read_runs() {
-    if !clang_available() {
-        eprintln!("skipping: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
     }
     let path = std::env::temp_dir().join(format!("tess-m3-read-{}.txt", std::process::id()));
@@ -195,8 +199,8 @@ fn spec_command_read_runs() {
 
 #[test]
 fn tess_test_reports_tap() {
-    if !clang_available() {
-        eprintln!("skipping: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
     }
     let (code, stdout, stderr) = run_test_command("test/ok.tess", &[]);
@@ -208,8 +212,8 @@ fn tess_test_reports_tap() {
 
 #[test]
 fn tess_test_isolates_failures() {
-    if !clang_available() {
-        eprintln!("skipping: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
     }
     let (code, stdout, stderr) = run_test_command("test/fail.tess", &[]);
@@ -221,8 +225,8 @@ fn tess_test_isolates_failures() {
 
 #[test]
 fn tess_test_reports_json() {
-    if !clang_available() {
-        eprintln!("skipping: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return;
     }
     let (code, stdout, stderr) = run_test_command("test/fail.tess", &["--format=json"]);

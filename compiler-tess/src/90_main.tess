@@ -1047,14 +1047,14 @@ pub fn runtime_specs() -> [RuntimeSpec] {
     specs.push(runtime_spec("plugin.tess", plugin_s, plugin_t));
 
     var dynlib_s: [String] = ["__tess_alloc", "__tess_free", "__tess_str_new",
-        "__tess_str_data", "__tess_str_len", "__rt_str_data",
-        "__tess_rt_error_buffer", "__tess_rt_plugin_os_open",
+        "__tess_str_data", "__tess_str_len", "__tess_str_release",
+        "__rt_str_data", "__tess_rt_error_buffer", "__tess_rt_plugin_os_open",
         "__tess_rt_plugin_os_symbol", "__tess_rt_plugin_os_error",
         "__tess_rt_plugin_call_version", "__tess_rt_plugin_call_info",
         "__tess_rt_plugin_call_last_error"];
     var dynlib_t: [String] = ["tess_alloc", "tess_free", "tess_str_new",
-        "tess_str_data", "tess_str_len", "tess_str_data",
-        "tess_rt_error_buffer", "tess_rt_plugin_os_open",
+        "tess_str_data", "tess_str_len", "tess_str_release",
+        "tess_str_data", "tess_rt_error_buffer", "tess_rt_plugin_os_open",
         "tess_rt_plugin_os_symbol", "tess_rt_plugin_os_error",
         "tess_rt_plugin_call_version", "tess_rt_plugin_call_info",
         "tess_rt_plugin_call_last_error"];

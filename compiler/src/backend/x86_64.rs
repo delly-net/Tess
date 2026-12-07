@@ -14,8 +14,8 @@
 //! * `String` is a pointer to the runtime `TessStr { rc, len, data }`;
 //! * every array element occupies 8 bytes.
 //!
-//! The emitted program is assembled with GNU `as` and linked with `cc`; the
-//! Tess runtime is still compiled from `runtime.c` by the system C compiler.
+//! The emitted program is encoded by the self-hosted assembler and linked with
+//! `tess-link` against the Tess runtime archive; no external `as`/`cc` is used.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -1234,11 +1234,51 @@ impl<'a> FnEmitter<'a> {
                 }
             }
         }
+        if checked && narrow {
+            self.emit_narrow_overflow_check(out, ty);
+        }
         if narrow {
             self.normalize(out, ty);
         }
         self.store(out, dst, "%rax");
         Ok(())
+    }
+
+    /// Narrow integers are computed in 64-bit and then truncated; the CPU
+    /// overflow flag only describes the 64-bit result, so range-check the
+    /// value against the declared type before `normalize` (R1001).
+    fn emit_narrow_overflow_check(&mut self, out: &mut String, ty: &MirTy) {
+        let (signed, bits) = match ty {
+            MirTy::I8 => (true, 8),
+            MirTy::I16 => (true, 16),
+            MirTy::I32 => (true, 32),
+            MirTy::U8 => (false, 8),
+            MirTy::U16 => (false, 16),
+            MirTy::U32 | MirTy::Char => (false, 32),
+            _ => return,
+        };
+        let ok = self.fresh("narrow_ok");
+        if signed {
+            let max = (1i64 << (bits - 1)) - 1;
+            let min = -(1i64 << (bits - 1));
+            writeln!(out, "\tmovabsq ${max}, %rdx").ok();
+            out.push_str("\tcmpq %rdx, %rax\n");
+            writeln!(out, "\tjle {ok}_upper").ok();
+            out.push_str("\tcall tess_panic_overflow\n");
+            writeln!(out, "{ok}_upper:").ok();
+            writeln!(out, "\tmovabsq ${min}, %rdx").ok();
+            out.push_str("\tcmpq %rdx, %rax\n");
+            writeln!(out, "\tjge {ok}").ok();
+            out.push_str("\tcall tess_panic_overflow\n");
+            writeln!(out, "{ok}:").ok();
+        } else {
+            let max = (1i64 << bits) - 1;
+            writeln!(out, "\tmovabsq ${max}, %rdx").ok();
+            out.push_str("\tcmpq %rdx, %rax\n");
+            writeln!(out, "\tjbe {ok}").ok();
+            out.push_str("\tcall tess_panic_overflow\n");
+            writeln!(out, "{ok}:").ok();
+        }
     }
 
     fn emit_overflow_check(&mut self, out: &mut String, signed: bool, multiply: bool) {
@@ -1380,6 +1420,11 @@ impl<'a> FnEmitter<'a> {
                 self.normalize(out, to);
             }
             CastKind::Trunc | CastKind::SExt | CastKind::ZExt => {
+                // Narrowing `as` is checked (R1001) in v0.5; widening casts
+                // (SExt/ZExt) need no range check.
+                if matches!(kind, CastKind::Trunc) {
+                    self.emit_narrow_overflow_check(out, to);
+                }
                 if let Some(width) = int_width(to) {
                     if width < 64 {
                         match width {

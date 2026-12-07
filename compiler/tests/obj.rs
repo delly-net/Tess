@@ -1,7 +1,8 @@
 //! v0.5 M20 tests: self-hosted assembler, ELF64/COFF writers, `tess-objdump`.
 //!
-//! The system assembler/linker are used only as test oracles, never on the
-//! compiler product path.
+//! The GNU assembler/objcopy are used only as instruction-encoding oracles
+//! for one test; linking and running use the self-hosted `tess-link` and
+//! runtime archive (v0.5 M24 removed the `cc` path).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -89,9 +90,9 @@ fn elf_object_roundtrip_and_determinism() {
 }
 
 #[test]
-fn elf_object_links_with_system_linker_and_runs() {
+fn object_links_with_self_hosted_linker_and_runs() {
     let dir = temp_dir("elf-link");
-    let object_path = dir.join("program.o");
+    let object_path = dir.join(format!("program.{}", ObjectFormat::host().extension()));
     let status = tessc()
         .arg("build")
         .arg("--emit-obj")
@@ -113,27 +114,39 @@ fn elf_object_links_with_system_linker_and_runs() {
     );
     assert!(object_path.is_file(), "missing object file");
 
-    let runtime = dir.join("runtime.o");
-    let cc = Command::new("cc")
-        .arg("-c")
-        .arg("-O2")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runtime.c"))
+    let runtime = dir.join("libtessrt.a");
+    let built = tessc()
+        .env(
+            "TESS_RUNTIME_DIR",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("runtime"),
+        )
+        .arg("build-runtime")
         .arg("-o")
         .arg(&runtime)
-        .status()
-        .expect("compile runtime");
-    assert!(cc.success(), "runtime compilation failed");
+        .output()
+        .expect("build runtime");
+    assert!(
+        built.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
 
-    let binary = dir.join("program");
-    let linked = Command::new("cc")
-        .arg("-no-pie")
+    let binary = dir.join(if cfg!(windows) { "program.exe" } else { "program" });
+    let linked = tessc()
+        .arg("link")
         .arg("-o")
         .arg(&binary)
         .arg(&object_path)
         .arg(&runtime)
-        .status()
+        .output()
         .expect("link");
-    assert!(linked.success(), "link failed");
+    assert!(
+        linked.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&linked.stdout),
+        String::from_utf8_lossy(&linked.stderr)
+    );
 
     let run = Command::new(&binary).output().expect("run program");
     assert_eq!(run.status.code(), Some(0));
@@ -178,7 +191,7 @@ fn coff_object_has_x64_header_unwind_tables_and_roundtrips() {
 #[test]
 fn objdump_reads_elf_and_reports_symbols_and_relocations() {
     let dir = temp_dir("objdump");
-    let object_path = dir.join("program.o");
+    let object_path = dir.join(format!("program.{}", ObjectFormat::host().extension()));
     let status = tessc()
         .arg("build")
         .arg("--emit-obj")
@@ -196,10 +209,17 @@ fn objdump_reads_elf_and_reports_symbols_and_relocations() {
         .expect("run tess-objdump");
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
-    assert!(text.contains("format elf64-x86-64"), "{text}");
+    assert!(
+        text.contains(&format!("format {}", ObjectFormat::host().name())),
+        "{text}"
+    );
     assert!(text.contains(".text size="), "{text}");
     assert!(text.contains("global func"), "{text}");
-    assert!(text.contains("R_X86_64_PLT32 tess_print -4"), "{text}");
+    if ObjectFormat::host() == ObjectFormat::Elf64 {
+        assert!(text.contains("R_X86_64_PLT32 tess_print -4"), "{text}");
+    } else {
+        assert!(text.contains("REL32 tess_print"), "{text}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -225,7 +245,10 @@ fn object_output_is_deterministic_across_builds() {
             .output()
             .expect("run tessc");
         assert!(status.status.success());
-        outputs.push(fs::read(stem.with_extension("o")).expect("read object"));
+        outputs.push(
+            fs::read(stem.with_extension(ObjectFormat::host().extension()))
+                .expect("read object"),
+        );
     }
     assert_eq!(outputs[0], outputs[1]);
     let _ = fs::remove_dir_all(&dir);
@@ -280,6 +303,10 @@ corpus:\n\
     let asm_path = dir.join("corpus.s");
     fs::write(&asm_path, assembly).expect("write asm");
 
+    if Command::new("as").arg("--version").output().is_err() {
+        eprintln!("skipping: GNU as not available");
+        return;
+    }
     let gas = dir.join("gas.o");
     let status = Command::new("as")
         .arg("--64")

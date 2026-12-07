@@ -292,6 +292,11 @@ struct DeclInfo {
     /// Rewritten `Type::method` call path -> lowered function symbol (M23A
     /// bootstrap static methods such as `Lexer::new`).
     methods: BTreeMap<String, String>,
+    /// Declared constants (module-qualified after v0.4 rewriting). The value
+    /// expression is lowered at each reference site (M24).
+    consts: BTreeMap<String, (TypeExpr, Expr)>,
+    /// Type aliases (module-qualified); expanded by `resolve_type_expr`.
+    aliases: BTreeMap<String, TypeExpr>,
 }
 
 impl DeclInfo {
@@ -328,6 +333,14 @@ impl DeclInfo {
                                 .collect(),
                         },
                     );
+                }
+                Decl::Const(item) => {
+                    info.consts
+                        .insert(item.name.name.clone(), (item.ty.clone(), item.value.clone()));
+                }
+                Decl::TypeAlias(item) => {
+                    info.aliases
+                        .insert(item.name.name.clone(), item.ty.clone());
                 }
                 Decl::Fn(item) => {
                     info.functions
@@ -1325,6 +1338,11 @@ impl<'a> Lowerer<'a> {
                 if path.segments.len() == 1 && args.is_empty() {
                     if let Some(concrete) = self.generic_subst.get(name) {
                         return Ok(concrete.clone());
+                    }
+                    // v0.4 type aliases (module-qualified) expand to their
+                    // target type (M24 cross-module constant support).
+                    if let Some(alias) = self.decls.aliases.get(name) {
+                        return self.resolve_type_expr(alias);
                     }
                 }
                 let arg_tys = args
@@ -2836,6 +2854,16 @@ impl<'a> Lowerer<'a> {
                         });
                         return Ok(dst);
                     }
+                }
+                if let Some((ty_expr, value)) = self.decls.consts.get(&last.name).cloned() {
+                    let ty = self.resolve_type_expr(&ty_expr).map_err(|message| {
+                        Diagnostic::error(
+                            "E4008",
+                            format!("constant `{}`: {message}", last.name),
+                            expr.span,
+                        )
+                    })?;
+                    return self.lower_expr(&value, Some(&ty));
                 }
                 Err(Diagnostic::error(
                     "E4008",
@@ -5365,7 +5393,7 @@ impl<'a> Lowerer<'a> {
         // Prelude/runtime records are opaque to the source-level struct table:
         // `Error` is `{i64 code, TessStr *message}` (M22H) and `Output` is
         // `{i64 code, TessStr *stdout, TessStr *stderr}` (M22P), matching
-        // `TessProcessResult` in runtime.c.
+        // `TessProcessResult` in `runtime/core/process.tess`.
         let (offset, opaque_ty) = match (type_name.as_str(), field_name) {
             ("Error", "code") => (0, Some(MirTy::I64)),
             ("Error", "message") => (8, Some(MirTy::String)),
@@ -6150,13 +6178,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_generic_function() {
+    fn unused_generic_function_emits_nothing() {
         let (outcome, table) =
             check_source_typed("fn id<T>(value: T) -> T {\n    return value;\n}\n");
         assert!(outcome.diagnostics.is_empty());
-        let error = lower_program(&outcome.program, &table, "x86_64-unknown-linux-gnu")
-            .expect_err("generic functions are rejected");
-        assert!(error.iter().any(|diagnostic| diagnostic.code == "E4008"));
+        let program = lower_program(&outcome.program, &table, "x86_64-unknown-linux-gnu")
+            .expect("unused generic functions are accepted (M23C 27th slice)");
+        assert!(
+            program.functions.iter().all(|f| !f.symbol.contains("id")),
+            "an uncalled generic must not be instantiated"
+        );
     }
 }
 

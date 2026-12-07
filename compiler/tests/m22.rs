@@ -21,8 +21,12 @@ fn fixture(relative: &str) -> PathBuf {
         .join(relative)
 }
 
-fn cc_available() -> bool {
-    codegen::find_cc().is_some()
+/// v0.5 M24: the self-hosted backend supports x86-64 Linux and Windows.
+fn native_backend_available() -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -155,7 +159,7 @@ fn ordinary_build_does_not_include_tests() {
 
 #[test]
 fn test_runner_is_deterministic_and_rejects_unknown_case() {
-    if !cc_available() {
+    if !native_backend_available() {
         eprintln!("skipping: no C compiler (cc/gcc) available");
         return;
     }
@@ -173,13 +177,37 @@ fn test_runner_is_deterministic_and_rejects_unknown_case() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let dir = temp_dir("selector");
     let executable = dir.join("suite");
+    let archive = dir.join(if cfg!(windows) {
+        "tessrt.lib"
+    } else {
+        "libtessrt.a"
+    });
+    let built = tessc()
+        .env(
+            "TESS_RUNTIME_DIR",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("runtime"),
+        )
+        .arg("build-runtime")
+        .arg("-o")
+        .arg(&archive)
+        .output()
+        .expect("build runtime archive");
+    assert!(
+        built.status.success(),
+        "build-runtime failed:\n{}{}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
     codegen::build_test_executable_with(
         &loaded.graph.lowered,
         &table,
         &fixture("test/ok.tess"),
         &executable,
         false,
-        &codegen::CodegenOptions::default(),
+        &codegen::CodegenOptions {
+            runtime_archive: Some(archive),
+            ..codegen::CodegenOptions::default()
+        },
     )
     .expect("build test executable");
 

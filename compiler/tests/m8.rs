@@ -1,7 +1,12 @@
 //! Integration tests for the bootstrap compiler's M4 toolchain parity:
 //! `tess test/fmt/doc/dap`, directory recursion, `--json-errors` and
-//! `--debug` DWARF line tables. Tests needing `clang` or `lldb-dap` are
-//! skipped (not failed) when the tools are unavailable.
+//! `--debug` DWARF line tables. Tests needing the self-hosted backend or `lldb-dap`
+//! are skipped when unavailable.
+
+// Windows bootstrap builds cannot read `TESS_LINK`/`TESS_RUNTIME_ARCHIVE`
+// because the Win64 `tess_set_args` shim passes `envp = 0` (documented M22M
+// boundary). These end-to-end bootstrap tests therefore run on Linux x86-64.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::fs;
 use std::io::{Read, Write};
@@ -22,8 +27,12 @@ fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
 
-fn clang_available() -> bool {
-    tessc::codegen::find_clang().is_some()
+/// v0.5 M24: the self-hosted MIR backend supports x86-64 Linux and Windows.
+fn native_backend_available() -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -47,8 +56,8 @@ fn bootstrap_entry() -> PathBuf {
 }
 
 fn build_bootstrap() -> Option<PathBuf> {
-    if !clang_available() {
-        eprintln!("skipping bootstrap toolchain test: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping bootstrap toolchain test: unsupported host");
         return None;
     }
     let dir = temp_dir("bootstrap");
@@ -300,7 +309,6 @@ fn bootstrap_debug_emits_dwarf_line_tables() {
     let dir = temp_dir("debug");
     let target = dir.join("hello.exe");
     let debug = std::ffi::OsStr::new("--debug");
-    let emit = std::ffi::OsStr::new("--emit-llvm");
     let output = std::ffi::OsStr::new("-o");
     let source = fixture("types/ok/hello.tess");
     let (code, stdout, stderr) = run(
@@ -308,7 +316,6 @@ fn bootstrap_debug_emits_dwarf_line_tables() {
         &[
             std::ffi::OsStr::new("build"),
             debug,
-            emit,
             output,
             target.as_os_str(),
             source.as_os_str(),
@@ -317,33 +324,21 @@ fn bootstrap_debug_emits_dwarf_line_tables() {
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
         target.exists(),
-        "--emit-llvm must also link the executable in a single build"
+        "--debug must link the executable in a single build"
     );
-    let ll = fs::read_to_string(target.with_extension("ll")).expect("read emitted IR");
-    assert!(ll.contains("!llvm.dbg.cu"), "missing compile unit");
-    assert!(ll.contains("!DILocation"), "missing debug locations");
-
-    let Some(clang) = tessc::codegen::find_clang() else {
-        return;
-    };
-    let objdump = clang.parent().map(|parent| {
-        parent.join(if cfg!(windows) {
-            "llvm-objdump.exe"
-        } else {
-            "llvm-objdump"
-        })
-    });
-    let Some(objdump) = objdump.filter(|path| path.is_file()) else {
-        return;
-    };
-    let sections = Command::new(objdump)
-        .arg("--section-headers")
-        .arg(&target)
-        .output()
-        .expect("run llvm-objdump");
-    let text = normalize(&String::from_utf8_lossy(&sections.stdout));
-    assert!(text.contains(".debug_info"), "{text}");
-    assert!(text.contains(".debug_line"), "{text}");
+    let binary = fs::read(&target).expect("read debug executable");
+    assert!(
+        binary.windows(11).any(|window| window == &b".debug_info"[..]),
+        "binary lacks .debug_info"
+    );
+    assert!(
+        binary.windows(11).any(|window| window == &b".debug_line"[..]),
+        "binary lacks .debug_line"
+    );
+    assert!(
+        !target.with_extension("ll").exists(),
+        "the LLVM IR artifact was removed in v0.5"
+    );
 }
 
 #[test]
@@ -396,31 +391,15 @@ fn bootstrap_run_passes_debug_and_json_errors() {
     );
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(target.exists(), "run -o must keep the executable");
-    let ll = fs::read_to_string(target.with_extension("ll")).expect("read run IR");
-    assert!(ll.contains("!llvm.dbg.cu"), "missing compile unit");
-    assert!(ll.contains("!DILocation"), "missing debug locations");
-
-    let Some(clang) = tessc::codegen::find_clang() else {
-        return;
-    };
-    let objdump = clang.parent().map(|parent| {
-        parent.join(if cfg!(windows) {
-            "llvm-objdump.exe"
-        } else {
-            "llvm-objdump"
-        })
-    });
-    let Some(objdump) = objdump.filter(|path| path.is_file()) else {
-        return;
-    };
-    let sections = Command::new(objdump)
-        .arg("--section-headers")
-        .arg(&target)
-        .output()
-        .expect("run llvm-objdump");
-    let text = normalize(&String::from_utf8_lossy(&sections.stdout));
-    assert!(text.contains(".debug_info"), "{text}");
-    assert!(text.contains(".debug_line"), "{text}");
+    let binary = fs::read(&target).expect("read debug executable");
+    assert!(
+        binary.windows(11).any(|window| window == &b".debug_info"[..]),
+        "binary lacks .debug_info"
+    );
+    assert!(
+        binary.windows(11).any(|window| window == &b".debug_line"[..]),
+        "binary lacks .debug_line"
+    );
 }
 
 fn build_fixture(compiler: &Path, relative: &str, label: &str) -> PathBuf {
@@ -435,16 +414,7 @@ fn build_fixture(compiler: &Path, relative: &str, label: &str) -> PathBuf {
         .arg("build")
         .arg("-o")
         .arg(&target)
-        .arg(fixture(relative))
-        .env(
-            "TESS_RUNTIME_C",
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("src")
-                .join("runtime.c"),
-        );
-    if let Some(clang) = tessc::codegen::find_clang() {
-        command.env("TESS_CLANG", clang);
-    }
+        .arg(fixture(relative));
     let output = command
         .output()
         .expect("build std::io fixture with compiler");

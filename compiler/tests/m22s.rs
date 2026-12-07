@@ -1,7 +1,10 @@
 //! v0.5 M22S tests: lazy PLT binding for Linux ELF dynamic images.
 //!
-//! The system `cc` is used only to build and run the `dlopen(RTLD_LAZY)` probe
-//! (a test oracle); the product link path is the self-hosted linker alone.
+//! The `dlopen(RTLD_LAZY)` probe is a Python ctypes program (v0.5 M24 removed
+//! the C consumer and its `cc` dependency); the product link path is the
+//! self-hosted linker alone.
+
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -296,49 +299,29 @@ fn shared_object_uses_lazy_binding_and_loads_with_rtld_lazy() {
         fs::read(&second).expect("read second")
     );
 
-    let probe_source = r#"
-#include <dlfcn.h>
-#include <stdio.h>
-int main(int argc, char **argv) {
-    void *handle = dlopen(argv[1], RTLD_LAZY);
-    if (handle == 0) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
-    int (*fn)(void) = (int (*)(void))dlsym(handle, "lazy_add");
-    if (fn == 0) { fprintf(stderr, "dlsym: %s\n", dlerror()); return 3; }
-    return fn() == 42 ? 0 : 4;
-}
-"#;
-    let Some(probe) = build_probe(&dir, probe_source) else {
+    let Some(python) = find_python() else {
+        eprintln!("skipping lazy shared-object probe: python not available");
         return;
     };
-    let status = Command::new(&probe)
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("shared_probe.py");
+    let status = Command::new(&python)
+        .arg(&script)
+        .arg("lazy")
         .arg(&library)
         .status()
         .expect("run lazy probe");
     assert_eq!(status.code(), Some(0), "RTLD_LAZY dlopen/call failed");
 }
 
-fn build_probe(dir: &Path, source: &str) -> Option<PathBuf> {
-    let source_path = dir.join("probe.c");
-    fs::write(&source_path, source).expect("write probe");
-    let probe = dir.join("probe");
-    let compile = Command::new("cc")
-        .arg("-o")
-        .arg(&probe)
-        .arg(&source_path)
-        .arg("-ldl")
-        .output();
-    match compile {
-        Ok(output) if output.status.success() => Some(probe),
-        Ok(output) => {
-            eprintln!(
-                "skipping lazy shared-object probe: cc failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            None
-        }
-        Err(error) => {
-            eprintln!("skipping lazy shared-object probe: cc not available ({error})");
-            None
+fn find_python() -> Option<String> {
+    for name in ["python", "python3"] {
+        if let Ok(output) = Command::new(name).arg("--version").output() {
+            if output.status.success() {
+                return Some(name.to_string());
+            }
         }
     }
+    None
 }

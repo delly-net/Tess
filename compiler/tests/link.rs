@@ -1,4 +1,9 @@
 //! v0.5 M22A end-to-end tests for the self-hosted ELF64 linker.
+//!
+//! These tests target `x86_64-unknown-linux-gnu` explicitly and run ELF
+//! binaries, so they are compiled on Linux x86-64 hosts only.
+
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -310,27 +315,34 @@ fn dynamic_link_output_is_deterministic() {
 
 #[test]
 fn links_runtime_plugin_os_dynamically() {
-    let Some(cc) = tessc::codegen::find_cc() else {
-        eprintln!("skipping runtime plugin dynamic link: no C compiler (`cc`) found");
-        return;
-    };
     let dir = temp_dir("dynamic-plugin");
-    let plugin_source = dir.join("plug.c");
+    // v0.5 M24: build the plugin shared object with the self-hosted path
+    // instead of compiling C with the system compiler.
+    let plugin_source = dir.join("plug.tess");
     fs::write(
         &plugin_source,
-        "int plugin_add(int a, int b) { return a + b; }\n",
+        "pub fn plugin_add(a: Int, b: Int) -> Int {\n    return a + b;\n}\n\nfn main() -> Unit {\n    return;\n}\n",
     )
     .expect("write plugin source");
+    let plugin_object = dir.join("plug.o");
+    run_ok(
+        tessc()
+            .arg("build")
+            .arg("--emit-obj")
+            .arg("--no-link")
+            .arg("-o")
+            .arg(&plugin_object)
+            .arg(&plugin_source),
+    );
     let plugin = dir.join("libplug.so");
-    let build = Command::new(&cc)
-        .arg("-shared")
-        .arg("-fPIC")
-        .arg("-o")
-        .arg(&plugin)
-        .arg(&plugin_source)
-        .status()
-        .expect("build plugin");
-    assert!(build.success(), "building plugin failed");
+    run_ok(
+        tessc()
+            .arg("link")
+            .arg("--shared")
+            .arg("-o")
+            .arg(&plugin)
+            .arg(&plugin_object),
+    );
 
     let archive = dir.join("libtessrt.a");
     run_ok(

@@ -74,13 +74,17 @@ fn text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n")
 }
 
-fn no_clang() -> bool {
-    tessc::codegen::find_clang().is_none()
+/// v0.5 M24: the self-hosted MIR backend supports x86-64 Linux and Windows.
+fn native_backend_available() -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))
 }
 
 #[test]
 fn dual_modes_produce_the_same_output() {
-    if no_clang() {
+    if !native_backend_available() {
         return;
     }
     let dynamic = temp_project("dual-dyn");
@@ -112,7 +116,7 @@ fn dual_modes_produce_the_same_output() {
 
 #[test]
 fn static_has_no_plugin_library_dependency() {
-    if no_clang() {
+    if !native_backend_available() {
         return;
     }
     let dir = temp_project("static-no-lib");
@@ -129,7 +133,7 @@ fn static_has_no_plugin_library_dependency() {
 
 #[test]
 fn static_panic_reports_r1104() {
-    if no_clang() {
+    if !native_backend_available() {
         return;
     }
     let dir = temp_project("static-panic");
@@ -145,7 +149,7 @@ fn static_panic_reports_r1104() {
 
 #[test]
 fn dynamic_missing_library_after_build_reports_r1101() {
-    if no_clang() {
+    if !native_backend_available() {
         return;
     }
     let dir = temp_project("delete-dll");
@@ -183,11 +187,11 @@ fn static_requires_source_e9007() {
 }
 
 #[test]
-fn static_emit_llvm_writes_one_file() {
-    if no_clang() {
+fn static_emit_asm_writes_one_file() {
+    if !native_backend_available() {
         return;
     }
-    let dir = temp_project("static-llvm");
+    let dir = temp_project("static-asm");
     set_mode(&dir, "static");
     let build = tessc(
         &dir,
@@ -195,12 +199,12 @@ fn static_emit_llvm_writes_one_file() {
             "build",
             "--manifest",
             "tess.toml",
-            "--emit-llvm",
+            "--emit-asm",
             "host/src/main.tess",
         ],
     );
     assert!(build.status.success(), "static build failed");
-    assert!(dir.join("host/src/main.ll").exists(), "host IR missing");
+    assert!(dir.join("host/src/main.s").exists(), "host assembly missing");
     let run = run_exe(&exe(&dir, "main"), &dir);
     assert_eq!(text(&run), "3\nHello, 4!\n7\n");
 }

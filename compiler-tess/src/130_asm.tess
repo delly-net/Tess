@@ -1444,11 +1444,56 @@ pub fn emit_binary(
             }
         }
     }
+    if (checked && narrow) {
+        out = out + self.emit_narrow_overflow_check(ty);
+    }
     if (narrow) {
         out = out + self.normalize(ty);
     }
     out = out + self.store(dst, "%rax");
     return asm_text(out);
+}
+
+/// Narrow integers are computed in 64-bit and truncated afterwards; range-check
+/// the value against the declared type before `normalize` (R1001). Mirrors the
+/// Rust reference backend (M24).
+pub fn emit_narrow_overflow_check(self: &var Self, ty: mir::MirTy) -> String {
+    var signed = false;
+    var bits = 0;
+    match (ty) {
+        case MI8 => { signed = true; bits = 8; }
+        case MI16 => { signed = true; bits = 16; }
+        case MI32 => { signed = true; bits = 32; }
+        case MU8 => { bits = 8; }
+        case MU16 => { bits = 16; }
+        case MU32 => { bits = 32; }
+        case MChar => { bits = 32; }
+        default => { return ""; }
+    }
+    let ok_label = self.fresh("narrow_ok");
+    var out = "";
+    if (signed) {
+        let max: Int = (1 << (bits - 1)) - 1;
+        let min: Int = 0 - (1 << (bits - 1));
+        out = out + "\tmovabsq $" + max.to_string() + ", %rdx\n";
+        out = out + "\tcmpq %rdx, %rax\n";
+        out = out + "\tjle " + ok_label + "_upper\n";
+        out = out + "\tcall tess_panic_overflow\n";
+        out = out + ok_label + "_upper:\n";
+        out = out + "\tmovabsq $" + min.to_string() + ", %rdx\n";
+        out = out + "\tcmpq %rdx, %rax\n";
+        out = out + "\tjge " + ok_label + "\n";
+        out = out + "\tcall tess_panic_overflow\n";
+        out = out + ok_label + ":\n";
+    } else {
+        let max: Int = (1 << bits) - 1;
+        out = out + "\tmovabsq $" + max.to_string() + ", %rdx\n";
+        out = out + "\tcmpq %rdx, %rax\n";
+        out = out + "\tjbe " + ok_label + "\n";
+        out = out + "\tcall tess_panic_overflow\n";
+        out = out + ok_label + ":\n";
+    }
+    return out;
 }
 
 pub fn emit_div_check(self: &var Self, signed: Bool) -> String {
@@ -1608,7 +1653,10 @@ pub fn emit_cast(
             }
             out = out + self.normalize(to);
         }
-        case KTrunc => { out = out + self.emit_narrow_cast(to); }
+        case KTrunc => {
+            out = out + self.emit_narrow_overflow_check(to);
+            out = out + self.emit_narrow_cast(to);
+        }
         case KSExt => { out = out + self.emit_narrow_cast(to); }
         case KZExt => { out = out + self.emit_narrow_cast(to); }
     }

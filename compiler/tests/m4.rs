@@ -1,6 +1,6 @@
 //! Integration tests for M4: formatter, documentation, DWARF, structured
 //! panics, DAP proxy and the CLI-oriented standard library subset. Tests that
-//! need `clang` / `lldb-dap` are skipped (not failed) when unavailable.
+//! need the self-hosted backend or `lldb-dap` are skipped when unavailable.
 
 use std::fs;
 use std::io::Write;
@@ -23,8 +23,12 @@ fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
 
-fn clang_available() -> bool {
-    tessc::codegen::find_clang().is_some()
+/// v0.5 M24: the self-hosted MIR backend supports x86-64 Linux and Windows.
+fn native_backend_available() -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -65,9 +69,9 @@ fn run_fixture(relative: &str, args: &[&str]) -> (i32, String, String) {
     )
 }
 
-fn skip_without_clang() -> bool {
-    if !clang_available() {
-        eprintln!("skipping: clang not found");
+fn skip_without_native_backend() -> bool {
+    if !native_backend_available() {
+        eprintln!("skipping: self-hosted backend unavailable");
         return true;
     }
     false
@@ -133,7 +137,7 @@ fn doc_html_escapes_markup() {
 
 #[test]
 fn panic_reports_location_and_tess_stack() {
-    if skip_without_clang() {
+    if skip_without_native_backend() {
         return;
     }
     let (code, _, stderr) = run_fixture("run/err/nested_panic.tess", &[]);
@@ -149,7 +153,7 @@ fn panic_reports_location_and_tess_stack() {
 
 #[test]
 fn bounds_panic_reports_index_and_length() {
-    if skip_without_clang() {
+    if skip_without_native_backend() {
         return;
     }
     let (code, _, stderr) = run_fixture("run/err/bounds.tess", &[]);
@@ -164,7 +168,7 @@ fn bounds_panic_reports_index_and_length() {
 
 #[test]
 fn json_errors_emit_structured_panic() {
-    if skip_without_clang() {
+    if skip_without_native_backend() {
         return;
     }
     let dir = temp_dir("json-errors");
@@ -191,7 +195,7 @@ fn json_errors_emit_structured_panic() {
 
 #[test]
 fn debug_build_emits_dwarf() {
-    if skip_without_clang() {
+    if skip_without_native_backend() {
         return;
     }
     let dir = temp_dir("dwarf");
@@ -201,15 +205,11 @@ fn debug_build_emits_dwarf() {
     let (code, _, stderr) = tessc(&[
         "build",
         "--debug",
-        "--emit-llvm",
         "-o",
         &executable_arg,
         &source_arg,
     ]);
     assert_eq!(code, 0, "debug build failed: {stderr}");
-    let ir = fs::read_to_string(dir.join("hello.ll")).expect("read IR");
-    assert!(ir.contains("!llvm.dbg.cu"), "IR lacks compile unit");
-    assert!(ir.contains("!DILocation"), "IR lacks line locations");
     let binary = fs::read(&executable).expect("read binary");
     assert!(
         binary
@@ -217,12 +217,22 @@ fn debug_build_emits_dwarf() {
             .any(|window| window == &b".debug_info"[..]),
         "binary lacks .debug_info section"
     );
+    assert!(
+        binary
+            .windows(11)
+            .any(|window| window == &b".debug_line"[..]),
+        "binary lacks .debug_line section"
+    );
+    assert!(
+        !dir.join("hello.ll").exists(),
+        "the LLVM IR artifact was removed in v0.5"
+    );
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn stdlib_string_and_vec_run() {
-    if skip_without_clang() {
+    if skip_without_native_backend() {
         return;
     }
     let (code, stdout, stderr) = run_fixture("run/m4/std_string_vec.tess", &[]);
@@ -232,7 +242,7 @@ fn stdlib_string_and_vec_run() {
 
 #[test]
 fn stdlib_path_and_env_run() {
-    if skip_without_clang() {
+    if skip_without_native_backend() {
         return;
     }
     let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
@@ -243,12 +253,18 @@ fn stdlib_path_and_env_run() {
         .expect("run path fixture");
     assert_eq!(output.status.code(), Some(0));
     let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
-    assert_eq!(stdout, "src/main.tess\nmain.tess\nsrc\ntess\nhello-env\n");
+    // Windows `tess_cli_env` is documented as unset (M22M: Win64 start shim
+    // passes `envp = 0`); the fixture prints `env-missing` there.
+    if cfg!(windows) {
+        assert_eq!(stdout, "src/main.tess\nmain.tess\nsrc\ntess\nenv-missing\n");
+    } else {
+        assert_eq!(stdout, "src/main.tess\nmain.tess\nsrc\ntess\nhello-env\n");
+    }
 }
 
 #[test]
 fn stdlib_fs_list_and_remove_run() {
-    if skip_without_clang() {
+    if skip_without_native_backend() {
         return;
     }
     let dir = temp_dir("fs");
@@ -261,19 +277,18 @@ fn stdlib_fs_list_and_remove_run() {
 
 #[test]
 fn stdlib_io_and_process_run() {
-    if skip_without_clang() {
+    if skip_without_native_backend() {
         return;
     }
-    let clang = tessc::codegen::find_clang().expect("clang");
-    let clang = clang.to_string_lossy().to_string();
-    let (code, stdout, stderr) = run_fixture("run/m4/std_io_process.tess", &[&clang]);
+    let child = env!("CARGO_BIN_EXE_tessc");
+    let (code, stdout, stderr) = run_fixture("run/m4/std_io_process.tess", &[child]);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout, "io-ok process-ok");
 }
 
 #[test]
 fn stdlib_read_line_uses_stdin() {
-    if skip_without_clang() {
+    if skip_without_native_backend() {
         return;
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_tessc"))

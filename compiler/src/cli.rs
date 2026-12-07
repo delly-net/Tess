@@ -145,7 +145,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M23D)");
+                println!("tessc {VERSION} (M0-M24)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -795,7 +795,7 @@ fn prepare_plugins(
 }
 
 /// `--rebuild-runtime`: refresh the prebuilt archive before a compile. The
-/// default link path still uses `runtime.c`; M22 switches it to `tess-link`.
+/// default link path uses `tess-link` and the self-hosted runtime archive.
 fn rebuild_runtime_if_requested(options: &Options) -> Result<Option<u8>, String> {
     if !options.rebuild_runtime {
         return Ok(None);
@@ -1244,6 +1244,7 @@ fn build_runtime_archive(
                 ("__tess_str_new", "tess_str_new"),
                 ("__tess_str_data", "tess_str_data"),
                 ("__tess_str_len", "tess_str_len"),
+                ("__tess_str_release", "tess_str_release"),
                 ("__rt_str_data", "tess_str_data"),
                 ("__tess_rt_error_buffer", "tess_rt_error_buffer"),
                 ("__tess_rt_plugin_os_open", "tess_rt_plugin_os_open"),
@@ -2591,7 +2592,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M23D, MIR backend)
+        "tessc {VERSION} — Tess compiler (M0-M24, MIR backend)
 
          Usage:
            tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...

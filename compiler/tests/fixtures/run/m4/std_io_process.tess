@@ -17,7 +17,7 @@ fn main() -> Result<Unit, Error> {
     if (output.code != 0) {
         return err(Error::new("child program failed"));
     }
-    assert(output.stdout.contains("clang"), "captured stdout");
+    assert(output.stdout.contains("tess"), "captured stdout");
     print("process-ok");
     return ok(());
 }

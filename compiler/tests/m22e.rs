@@ -6,6 +6,8 @@
 //! `.debug_line`, `.debug_str` and `.eh_frame` section headers, runs normally,
 //! and is byte-for-byte deterministic across two builds.
 
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

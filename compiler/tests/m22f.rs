@@ -1,7 +1,10 @@
 //! v0.5 M22F tests: self-hosted Linux shared objects (`ET_DYN`).
 //!
-//! The system `cc` is used only to build and run the `dlopen`/`dlsym` probe
-//! (a test oracle); the product link path is `tessc link --shared` alone.
+//! The `dlopen`/`dlsym` probe is a Python ctypes program (v0.5 M24 removed
+//! the C consumer and its `cc` dependency); the product link path is
+//! `tessc link --shared` alone.
+
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -159,34 +162,44 @@ fn find_section<'a>(sections: &'a [Section], name: &str) -> Option<&'a Section> 
     sections.iter().find(|section| section.name == name)
 }
 
-fn build_probe(dir: &Path, source: &str) -> Option<PathBuf> {
-    let source_path = dir.join("probe.c");
-    fs::write(&source_path, source).expect("write probe");
-    let probe = dir.join("probe");
-    let compile = Command::new("cc")
-        .arg("-o")
-        .arg(&probe)
-        .arg(&source_path)
-        .arg("-ldl")
-        .output();
-    match compile {
-        Ok(output) if output.status.success() => Some(probe),
-        Ok(output) => {
-            eprintln!(
-                "skipping shared-object probe: cc failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            None
-        }
-        Err(error) => {
-            eprintln!("skipping shared-object probe: cc not available ({error})");
-            None
+fn find_python() -> Option<String> {
+    for name in ["python", "python3"] {
+        if let Ok(output) = Command::new(name).arg("--version").output() {
+            if output.status.success() {
+                return Some(name.to_string());
+            }
         }
     }
+    None
+}
+
+/// Run the Python ctypes probe; returns false when Python is unavailable.
+fn run_probe(mode: &str, library: &Path) -> Option<String> {
+    let Some(python) = find_python() else {
+        eprintln!("skipping shared-object probe: python not available");
+        return None;
+    };
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("shared_probe.py");
+    let output = Command::new(&python)
+        .arg(&script)
+        .arg(mode)
+        .arg(library)
+        .output()
+        .expect("run python shared-object probe");
+    assert!(
+        output.status.success(),
+        "probe failed: {}
+{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 #[test]
-fn shared_object_exports_pub_functions_and_runs_from_c_probe() {
+fn shared_object_exports_pub_functions_and_runs_from_python_probe() {
     let dir = temp_dir("exports");
     let source = dir.join("libdemo.tess");
     fs::write(
@@ -271,34 +284,7 @@ fn shared_object_exports_pub_functions_and_runs_from_c_probe() {
         "shared-object output must be deterministic"
     );
 
-    let Some(probe) = build_probe(
-        &dir,
-        r#"#include <dlfcn.h>
-#include <stdio.h>
-int main(int argc, char **argv) {
-    void *handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    if (!handle) { printf("LOAD_ERROR %s\n", dlerror()); return 3; }
-    long (*add)(long, long) = (long (*)(long, long)) dlsym(handle, "tess_fn_add");
-    if (!add) { printf("SYMBOL_ERROR %s\n", dlerror()); return 4; }
-    printf("RESULT %ld\n", add(20, 22));
-    printf("HIDDEN %s\n", dlsym(handle, "tess_fn_secret") ? "visible" : "missing");
-    dlclose(handle);
-    return 0;
-}
-"#,
-    ) else {
-        return;
-    };
-    let output = Command::new(&probe)
-        .arg(&library)
-        .output()
-        .expect("run probe");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "probe failed: {stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let Some(stdout) = run_probe("exports", &library) else { return; };
     assert!(stdout.contains("RESULT 42"), "{stdout}");
     assert!(stdout.contains("HIDDEN missing"), "{stdout}");
 }
@@ -329,34 +315,7 @@ fn shared_object_relative_relocations_are_applied_by_the_loader() {
     assert_eq!(read_u64(&bytes, rela_dyn.offset as usize + 8), 8); // R_X86_64_RELATIVE
     assert!(find_section(&sections, ".rela.plt").is_none());
 
-    let Some(probe) = build_probe(
-        &dir,
-        r#"#include <dlfcn.h>
-#include <stdio.h>
-int main(int argc, char **argv) {
-    void *handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    if (!handle) { printf("LOAD_ERROR %s\n", dlerror()); return 3; }
-    void **slot = (void **) dlsym(handle, "marker_slot");
-    void *function = dlsym(handle, "tess_fn_marker");
-    if (!slot || !function) { printf("SYMBOL_ERROR %s\n", dlerror()); return 4; }
-    printf("MATCH %s\n", *slot == function ? "yes" : "no");
-    dlclose(handle);
-    return 0;
-}
-"#,
-    ) else {
-        return;
-    };
-    let output = Command::new(&probe)
-        .arg(&library)
-        .output()
-        .expect("run probe");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "probe failed: {stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let Some(stdout) = run_probe("marker", &library) else { return; };
     assert!(stdout.contains("MATCH yes"), "{stdout}");
 }
 
@@ -402,33 +361,7 @@ fn shared_object_with_libc_import_links_and_loads() {
         .iter()
         .any(|name| name == "dlerror"));
 
-    let Some(probe) = build_probe(
-        &dir,
-        r#"#include <dlfcn.h>
-#include <stdio.h>
-int main(int argc, char **argv) {
-    void *handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    if (!handle) { printf("LOAD_ERROR %s\n", dlerror()); return 3; }
-    long (*probe)(void) = (long (*)(void)) dlsym(handle, "tess_fn_dynprobe");
-    if (!probe) { printf("SYMBOL_ERROR %s\n", dlerror()); return 4; }
-    printf("RESULT %ld\n", probe());
-    dlclose(handle);
-    return 0;
-}
-"#,
-    ) else {
-        return;
-    };
-    let output = Command::new(&probe)
-        .arg(&library)
-        .output()
-        .expect("run probe");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "probe failed: {stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let Some(stdout) = run_probe("dynprobe", &library) else { return; };
     assert!(stdout.contains("RESULT 0"), "{stdout}");
 }
 

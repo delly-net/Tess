@@ -21,8 +21,12 @@ fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
 
-fn clang_available() -> bool {
-    tessc::codegen::find_clang().is_some()
+/// v0.5 M24: the self-hosted MIR backend supports x86-64 Linux and Windows.
+fn native_backend_available() -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -46,8 +50,8 @@ fn bootstrap_entry() -> PathBuf {
 }
 
 fn build_bootstrap() -> Option<(PathBuf, PathBuf)> {
-    if !clang_available() {
-        eprintln!("skipping bootstrap test: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping bootstrap test: unsupported host");
         return None;
     }
     let dir = temp_dir("bootstrap");

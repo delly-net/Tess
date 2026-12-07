@@ -1,9 +1,9 @@
 //! M22G integration tests: self-hosted Linux cdylib code generation.
 //!
 //! Builds the `math` / `point` cdylib fixtures through the MIR backend and
-//! `tess-link --shared`, then loads the resulting `.so` from a small C probe.
-//! The probe is compiled with the system C compiler; when `cc` is unavailable
-//! the load/run checks are skipped (printed, not silently passed).
+//! `tess-link --shared`, then loads the resulting `.so` from a Python ctypes
+//! probe (v0.5 M24 removed the C consumer). The no-C-compiler baseline is
+//! therefore gone; Python is skipped explicitly when unavailable.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -86,142 +86,54 @@ fn build_cdylib(name: &str, dist_dir: &Path) -> PathBuf {
     lib
 }
 
-fn compile_probe(dir: &Path, source: &str) -> Option<PathBuf> {
-    let Some(cc) = codegen::find_cc() else {
-        eprintln!("skipping: C compiler `cc` not available");
-        return None;
+fn find_python() -> Option<String> {
+    for name in ["python", "python3"] {
+        if let Ok(output) = Command::new(name).arg("--version").output() {
+            if output.status.success() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Run the Python ctypes probe; returns false when Python is unavailable.
+fn run_probe(mode: &str, lib: &Path) -> bool {
+    let Some(python) = find_python() else {
+        eprintln!("skipping: python not available");
+        return false;
     };
-    let source_path = dir.join("probe.c");
-    let exe = dir.join("probe");
-    fs::write(&source_path, source).expect("write probe");
-    let output = Command::new(cc)
-        .arg("-o")
-        .arg(&exe)
-        .arg(&source_path)
-        .arg("-ldl")
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("cdylib_probe.py");
+    let run = Command::new(&python)
+        .arg(&script)
+        .arg(mode)
+        .arg(lib)
         .output()
-        .expect("run cc");
+        .expect("run python cdylib probe");
     assert!(
-        output.status.success(),
-        "probe compile failed:\n{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Some(exe)
-}
-
-const MATH_PROBE: &str = r#"
-#include <dlfcn.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-
-typedef struct { const unsigned char *data; int64_t len; } TessStrView;
-typedef int32_t TessStatus;
-
-int main(int argc, char **argv) {
-    if (argc < 2) { return 1; }
-    void *h = dlopen(argv[1], RTLD_NOW);
-    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
-    TessStatus (*add)(int64_t,int64_t,int64_t*) = dlsym(h, "tess_math_add");
-    TessStatus (*greet)(TessStrView, void**) = dlsym(h, "tess_math_greet");
-    TessStatus (*ok)(int64_t,int64_t*) = dlsym(h, "tess_math_always_ok");
-    TessStatus (*err)(int64_t*) = dlsym(h, "tess_math_always_err");
-    TessStatus (*boom)(int64_t*) = dlsym(h, "tess_math_boom");
-    uint32_t (*ver)(void) = dlsym(h, "tess_abi_version");
-    TessStrView (*info)(void) = dlsym(h, "tess_abi_info");
-    TessStrView (*last_error)(void) = dlsym(h, "tess_abi_last_error");
-    TessStrView (*view)(void*) = dlsym(h, "tess_abi_string_view");
-    void (*release)(void*) = dlsym(h, "tess_abi_string_release");
-    if (!add || !greet || !ok || !err || !boom || !ver || !info || !last_error || !view || !release) {
-        fprintf(stderr, "missing export\n");
-        return 3;
-    }
-    /* Internal Tess functions and runtime members must stay hidden. */
-    if (dlsym(h, "tess_fn_add") != 0 || dlsym(h, "tess_str_new") != 0) {
-        fprintf(stderr, "internal symbol exported\n");
-        return 4;
-    }
-    int64_t result = 0;
-    if (add(2, 3, &result) != 0 || result != 5) { return 10; }
-    TessStrView name = { (const unsigned char *)"abc", 3 };
-    void *text = 0;
-    if (greet(name, &text) != 0) { return 11; }
-    TessStrView view_text = view(text);
-    int greet_ok = view_text.len == 9 && memcmp(view_text.data, "Hello, 3!", 9) == 0;
-    release(text);
-    if (!greet_ok) { return 12; }
-    if (ok(42, &result) != 0 || result != 42) { return 13; }
-    if (err(&result) != 3) { return 14; }
-    if (last_error().len == 0) { return 15; }
-    if (boom(&result) != 1) { return 16; }
-    if (ver() != 1) { return 17; }
-    TessStrView abi = info();
-    if (abi.len == 0 || memchr(abi.data, 't', abi.len) == 0) { return 18; }
-    return 0;
-}
-"#;
-
-const POINT_PROBE: &str = r#"
-#include <dlfcn.h>
-#include <stdint.h>
-#include <stdio.h>
-
-typedef struct { long long x, y; } Point;
-typedef struct { const void *data; int64_t len; } TessSliceView;
-
-int main(int argc, char **argv) {
-    if (argc < 2) { return 1; }
-    void *h = dlopen(argv[1], RTLD_NOW);
-    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
-    int32_t (*sum)(const Point*, int64_t*) = dlsym(h, "tess_point_sum");
-    int32_t (*sum_slice)(TessSliceView, int64_t*) = dlsym(h, "tess_point_sum_slice");
-    if (!sum || !sum_slice) { return 3; }
-    Point p = { 20, 22 };
-    int64_t result = 0;
-    if (sum(&p, &result) != 0 || result != 42) { return 4; }
-    int64_t items[4] = { 1, 2, 3, 4 };
-    TessSliceView xs = { items, 4 };
-    if (sum_slice(xs, &result) != 0 || result != 10) { return 5; }
-    return 0;
-}
-"#;
-
-#[test]
-fn exports_run_through_a_c_consumer_and_hide_internals() {
-    let dir = temp_dir("math");
-    let lib = build_cdylib("math", &dir);
-    let Some(probe) = compile_probe(&dir, MATH_PROBE) else {
-        let _ = fs::remove_dir_all(&dir);
-        return;
-    };
-    let run = Command::new(&probe).arg(&lib).output().expect("run probe");
-    assert_eq!(
-        run.status.code(),
-        Some(0),
+        run.status.success(),
         "probe failed: {}{}",
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
+    true
+}
+
+#[test]
+fn exports_run_through_a_python_consumer_and_hide_internals() {
+    let dir = temp_dir("math");
+    let lib = build_cdylib("math", &dir);
+    let _ = run_probe("math", &lib);
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn struct_and_slice_exports_run_through_a_c_consumer() {
+fn struct_and_slice_exports_run_through_a_python_consumer() {
     let dir = temp_dir("point");
     let lib = build_cdylib("point", &dir);
-    let Some(probe) = compile_probe(&dir, POINT_PROBE) else {
-        let _ = fs::remove_dir_all(&dir);
-        return;
-    };
-    let run = Command::new(&probe).arg(&lib).output().expect("run probe");
-    assert_eq!(
-        run.status.code(),
-        Some(0),
-        "probe failed: {}{}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
-    );
+    let _ = run_probe("point", &lib);
     let _ = fs::remove_dir_all(&dir);
 }
 

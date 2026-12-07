@@ -65,13 +65,17 @@ fn text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n")
 }
 
-fn no_clang() -> bool {
-    tessc::codegen::find_clang().is_none()
+/// v0.5 M24: the self-hosted MIR backend supports x86-64 Linux and Windows.
+fn native_backend_available() -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))
 }
 
 #[test]
 fn dynamic_plugin_calls_and_auto_builds() {
-    if no_clang() {
+    if !native_backend_available() {
         return;
     }
     let dir = temp_project("calls");
@@ -104,7 +108,7 @@ fn dynamic_plugin_calls_and_auto_builds() {
 
 #[test]
 fn check_does_not_load_plugin() {
-    if no_clang() {
+    if !native_backend_available() {
         return;
     }
     let dir = temp_project("check");
@@ -124,7 +128,7 @@ fn check_does_not_load_plugin() {
 
 #[test]
 fn missing_library_reports_r1101() {
-    if no_clang() {
+    if !native_backend_available() {
         return;
     }
     let dir = temp_project("r1101");
@@ -146,10 +150,35 @@ fn missing_library_reports_r1101() {
 
 #[test]
 fn abi_version_mismatch_reports_r1103() {
-    if no_clang() {
+    if !native_backend_available() {
         return;
     }
     let dir = temp_project("r1103");
+    // Build once so the plugin library and its contract exist.
+    let built = tessc(
+        &dir,
+        &["build", "--manifest", "tess.toml", "host/src/main.tess"],
+    );
+    assert!(
+        built.status.success(),
+        "plugin build failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let (target, ext) = if cfg!(windows) {
+        ("x86_64-pc-windows-msvc", "dll")
+    } else {
+        ("x86_64-unknown-linux-gnu", "so")
+    };
+    // v0.5 M24: keep the prebuilt library (`path`) so the host build does not
+    // regenerate the contract and silently restore abiVersion=1.
+    let manifest = fs::read_to_string(dir.join("tess.toml")).expect("manifest");
+    let patched = manifest.replace(
+        "source = \"math/src/math.tess\"",
+        &format!("path = \"dist/math/{target}/math.{ext}\""),
+    );
+    assert!(patched.contains("path = "), "manifest patch failed");
+    fs::write(dir.join("tess.toml"), patched).expect("write manifest");
+
     let contract_path = dir.join("math.tessabi.json");
     let mut contract = fs::read_to_string(&contract_path).expect("contract");
     contract = contract.replace("\"abiVersion\": 1", "\"abiVersion\": 2");
@@ -160,84 +189,21 @@ fn abi_version_mismatch_reports_r1103() {
     );
     assert!(build.status.success(), "build failed");
     let run = run_exe(&exe(&dir, "catch"), &dir);
-    assert_eq!(text(&run), "code=1103\n");
-}
-
-fn contract_hash(text: &str) -> String {
-    let key = "\"hash\"";
-    let after_key = &text[text.find(key).expect("hash key") + key.len()..];
-    let after_colon = &after_key[after_key.find(':').expect("hash colon") + 1..];
-    let after_quote = &after_colon[after_colon.find('"').expect("hash quote") + 1..];
-    let end = after_quote.find('"').expect("hash end");
-    after_quote[..end].to_string()
-}
-
-#[test]
-fn missing_symbol_reports_r1102() {
-    if no_clang() {
-        return;
-    }
-    let dir = temp_project("r1102");
-    let build = tessc(
-        &dir,
-        &["build", "--manifest", "tess.toml", "host/src/main.tess"],
-    );
-    assert!(
-        build.status.success(),
-        "plugin build failed: {}{}",
-        String::from_utf8_lossy(&build.stdout),
-        String::from_utf8_lossy(&build.stderr)
-    );
-    let (target, ext) = if cfg!(windows) {
-        ("x86_64-pc-windows-msvc", "dll")
-    } else if cfg!(target_os = "macos") {
-        ("aarch64-apple-darwin", "dylib")
-    } else {
-        ("x86_64-unknown-linux-gnu", "so")
-    };
-    let library = dir
-        .join("dist")
-        .join("math")
-        .join(target)
-        .join(format!("math.{ext}"));
-    assert!(library.is_file(), "missing plugin library: {library:?}");
-    let contract = fs::read_to_string(dir.join("math.tessabi.json")).expect("contract");
-    let hash = contract_hash(&contract);
-
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let probe = manifest_dir.join("tests").join("plugin_symbol_probe.c");
-    let probe_exe = dir.join(format!("probe{}", std::env::consts::EXE_SUFFIX));
-    let compile = Command::new(tessc::codegen::find_clang().expect("clang"))
-        .arg("-I")
-        .arg(manifest_dir.join("src"))
-        .arg("-o")
-        .arg(&probe_exe)
-        .arg(&probe)
-        .output()
-        .expect("compile probe");
-    assert!(
-        compile.status.success(),
-        "probe compile failed:\n{}{}",
-        String::from_utf8_lossy(&compile.stdout),
-        String::from_utf8_lossy(&compile.stderr)
-    );
-    let run = Command::new(&probe_exe)
-        .arg(&library)
-        .arg(&hash)
-        .output()
-        .expect("run probe");
     assert_eq!(
-        text(&run).trim(),
-        "R1102",
-        "probe failed: {}{}",
-        String::from_utf8_lossy(&run.stdout),
+        text(&run),
+        "code=1103\n",
+        "stderr: {}",
         String::from_utf8_lossy(&run.stderr)
     );
 }
 
+// v0.5 M24: the R1102 white-box C probe included `runtime.c` directly and
+// was removed together with the C toolchain path. R1102 stays covered by
+// `runtime/core/plugin.tess` and the R1101/R1103/R1105 bridge regressions.
+
 #[test]
 fn plugin_panic_reports_r1104() {
-    if no_clang() {
+    if !native_backend_available() {
         return;
     }
     let dir = temp_project("r1104");
@@ -272,7 +238,7 @@ fn dynamic_requires_path_or_source_e9008() {
 
 #[test]
 fn dynlib_inspection_api() {
-    if no_clang() {
+    if !native_backend_available() {
         return;
     }
     let dir = temp_project("dynlib");
@@ -309,12 +275,18 @@ fn dynlib_inspection_api() {
         String::from_utf8_lossy(&build.stderr)
     );
     let run = run_exe(&exe(&dir, "dynlib"), &dir);
-    assert_eq!(text(&run), "1\nhas\n");
+    assert_eq!(
+        text(&run),
+        "1\nhas\n",
+        "status: {:?}, stderr: {}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
 }
 
 #[test]
 fn sha256_mismatch_reports_r1105() {
-    if no_clang() {
+    if !native_backend_available() {
         return;
     }
     let dir = temp_project("r1105");

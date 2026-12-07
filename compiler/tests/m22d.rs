@@ -201,10 +201,15 @@ fn runtime_archive_is_built_on_demand() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "build failed: {stderr}");
 
+    let (triple, archive_name) = if cfg!(windows) {
+        ("x86_64-pc-windows-msvc", "tessrt.lib")
+    } else {
+        ("x86_64-unknown-linux-gnu", "libtessrt.a")
+    };
     let archive = runtime
         .join("prebuilt")
-        .join("x86_64-unknown-linux-gnu")
-        .join("libtessrt.a");
+        .join(triple)
+        .join(archive_name);
     assert!(archive.is_file(), "runtime archive was not built on demand");
 
     let (code, stdout, _) = run_program(&executable);

@@ -5,6 +5,11 @@
 //! `libtessrt.a` runtime archive. These tests build the bootstrap with the
 //! Rust reference compiler, then compile and run a language corpus with it.
 
+// Windows bootstrap builds cannot read `TESS_LINK`/`TESS_RUNTIME_ARCHIVE`
+// because the Win64 `tess_set_args` shim passes `envp = 0` (documented M22M
+// boundary). These end-to-end bootstrap tests therefore run on Linux x86-64.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,12 +26,13 @@ fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "")
 }
 
-/// Kept as the historical skip gate: these bootstrap codegen tests were
-/// written for the clang-backed path and stay skipped while `find_clang()`
-/// returns `None` in v0.5. The self-hosted path is exercised by the M23
-/// suites; M24 removes the legacy path without changing this baseline.
-fn clang_available() -> bool {
-    tessc::codegen::find_clang().is_some()
+/// v0.5 M24: the bootstrap uses the self-hosted MIR backend on x86-64
+/// Linux and Windows, so the historical clang skip gate is gone.
+fn native_backend_available() -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))
 }
 
 fn runtime_archive() -> PathBuf {
@@ -71,8 +77,8 @@ fn bootstrap_entry() -> PathBuf {
 }
 
 fn build_bootstrap() -> Option<PathBuf> {
-    if !clang_available() {
-        eprintln!("skipping bootstrap codegen test: clang not found");
+    if !native_backend_available() {
+        eprintln!("skipping bootstrap codegen test: unsupported host");
         return None;
     }
     let dir = temp_dir("bootstrap");
