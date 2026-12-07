@@ -210,7 +210,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, stage2_version, "stage1/stage2 version mismatch");
     assert_eq!(stage2_version, stage3_version, "stage2/stage3 version mismatch");
     assert!(
-        stage1_version.contains("0.5.74.0"),
+        stage1_version.contains("0.5.75.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 

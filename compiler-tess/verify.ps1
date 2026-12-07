@@ -1,7 +1,8 @@
 # Build the bootstrap compiler and run the M5-M11 consistency / self-hosting
-# tests, the v0.3 M10/M11 ABI artifact parity and consumer checks, and the
-# v0.4 M13-M17 module-graph tests on both the Rust reference compiler and the
-# bootstrap compiler (diagnostics, run output and standard-library resolution).
+# tests, the v0.3 M10/M11 ABI artifact parity and Python ctypes consumer checks,
+# and the v0.4 M13-M17 module-graph tests on both the Rust reference compiler
+# and the bootstrap compiler (diagnostics, run output and standard-library
+# resolution). No LLVM or clang installation is required (v0.5 M24).
 #
 # Windows PowerShell counterpart of verify.sh.
 [CmdletBinding()]
@@ -100,7 +101,7 @@ else {
 
 # M10/M11: the Rust reference compiler and the bootstrap compiler must emit
 # byte-identical headers and manifests for the same input. Artifacts are
-# written before linking, so this runs even when clang is unavailable.
+# written before linking; the self-hosted path needs no C toolchain.
 $tessc = Join-Path $root 'compiler/target/debug/tessc.exe'
 if (-not (Test-Path -LiteralPath $tessc -PathType Leaf)) {
     $tessc = Join-Path $root 'compiler/target/debug/tessc'
@@ -113,6 +114,18 @@ if (-not (Test-Path -LiteralPath $tess -PathType Leaf)) {
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ('tess-verify-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 try {
+    # The bootstrap `build --lib` path links with the self-hosted tess-link and
+    # runtime archive; point it at the reference build outputs and pre-create
+    # the output roots (the bootstrap writer does not create the top directory).
+    $env:TESS_LINK = Join-Path $root 'compiler/target/debug/tess-link.exe'
+    if (-not (Test-Path -LiteralPath $env:TESS_LINK -PathType Leaf)) {
+        $env:TESS_LINK = Join-Path $root 'compiler/target/debug/tess-link'
+    }
+    $env:TESS_RUNTIME_ARCHIVE = Join-Path $root 'runtime/prebuilt/x86_64-pc-windows-msvc/tessrt.lib'
+    foreach ($sub in @('rust', 'tess', 'point-rust', 'point-tess')) {
+        New-Item -ItemType Directory -Path (Join-Path $work $sub) -Force | Out-Null
+    }
+
     $manifest = Join-Path $root 'compiler/tests/fixtures/cdylib/math/tess.toml'
 
     & $tessc build --lib --manifest $manifest -o (Join-Path $work 'rust') | Out-Null
@@ -141,155 +154,29 @@ try {
     }
     Write-Host 'abi diagnostics: rust and bootstrap agree'
 
-    # C consumer (skipped when clang is unavailable).
-    $clang = $env:TESS_CLANG
-    if (-not $clang -and (Test-Path -LiteralPath 'C:\Program Files\LLVM\bin\clang.exe')) {
-        $clang = 'C:\Program Files\LLVM\bin\clang.exe'
-    }
-    if (-not $clang) {
-        $command = Get-Command -Name clang -ErrorAction SilentlyContinue
-        if ($command) { $clang = $command.Source }
-    }
+    # cdylib consumer: Python ctypes against the bootstrap-built libraries. The
+    # C probes were removed together with the v0.5 M24 C toolchain path.
     $mathDll = Join-Path $work 'tess/math/math.dll'
-    if ($clang -and (Test-Path -LiteralPath $mathDll)) {
-        & $clang -I (Join-Path $work 'tess/math') -o (Join-Path $work 'tess/math/consumer.exe') `
-            (Join-Path $root 'compiler/tests/cdylib_consumer.c') (Join-Path $work 'tess/math/math.lib')
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Push-Location (Join-Path $work 'tess/math')
-        try {
-            & './consumer.exe'
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        }
-        finally {
-            Pop-Location
-        }
-
-        & $clang -I (Join-Path $work 'point-tess/point') -o (Join-Path $work 'point-tess/point/consumer.exe') `
-            (Join-Path $root 'compiler/tests/cdylib_consumer_struct.c') (Join-Path $work 'point-tess/point/point.lib')
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Push-Location (Join-Path $work 'point-tess/point')
-        try {
-            & './consumer.exe'
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        }
-        finally {
-            Pop-Location
-        }
-        Write-Host 'cdylib consumer: bootstrap library round-trip ok'
-
-        # Python ctypes consumer against the bootstrap-built library.
+    $pointDll = Join-Path $work 'point-tess/point/point.dll'
+    if (Test-Path -LiteralPath $mathDll) {
         & $python (Join-Path $root 'compiler/tests/cdylib_consumer.py') $mathDll
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-        # R1102: a loaded plugin that lacks the requested symbol reports 1102.
-        $contract = Get-Content -LiteralPath (Join-Path $work 'tess/math/math.tessabi.json') -Raw
-        $mathHash = $null
-        if ($contract -match '"hash"\s*:\s*"([^"]+)"') { $mathHash = $Matches[1] }
-        if (-not $mathHash) { Stop-With 1 'cannot read math contract hash' }
-        & $clang -I (Join-Path $root 'compiler/src') -o (Join-Path $work 'tess/math/plugin_symbol_probe.exe') `
-            (Join-Path $root 'compiler/tests/plugin_symbol_probe.c')
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        $probeOutput = & (Join-Path $work 'tess/math/plugin_symbol_probe.exe') $mathDll $mathHash
-        if ($LASTEXITCODE -ne 0 -or ($probeOutput | Out-String).Trim() -ne 'R1102') {
-            Stop-With 1 ("R1102 probe failed: {0}" -f $probeOutput)
-        }
-        Write-Host 'cdylib python/R1102: bootstrap library checks ok'
-
-        # M12A/M12B (v0.3 L2 plugins): dynamic/static parity, R1101 and
-        # E9007/E9008 (skipped without clang).
-        $pluginDir = Join-Path $work 'plugins'
-        $pluginRustDir = Join-Path $work 'plugins-rust'
-        Copy-Item -LiteralPath (Join-Path $root 'compiler/tests/fixtures/plugins/dyn') -Destination $pluginDir -Recurse
-        Copy-Item -LiteralPath (Join-Path $root 'compiler/tests/fixtures/plugins/dyn') -Destination $pluginRustDir -Recurse
-        $env:TESS_CLANG = $clang
-        $previousPreference = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        Push-Location $pluginDir
-        try {
-            $dynLog = (& $tess build --manifest tess.toml --plugin-mode=dynamic host/src/main.tess 2>&1 | Out-String -Width 4096)
-            if ($LASTEXITCODE -ne 0) { Stop-With 1 "bootstrap dynamic plugin build failed`n$dynLog" }
-            $dynBoot = (& ./host/src/main.exe 2>&1 | Out-String)
-            $dynCode = $LASTEXITCODE
-            Pop-Location
-            Push-Location $pluginRustDir
-            $rustLog = (& $tessc build --manifest tess.toml --plugin-mode=dynamic host/src/main.tess 2>&1 | Out-String -Width 4096)
-            if ($LASTEXITCODE -ne 0) { Stop-With 1 "tessc dynamic plugin build failed`n$rustLog" }
-            $dynRust = (& ./host/src/main.exe 2>&1 | Out-String)
-            Pop-Location
-            Push-Location $pluginDir
-            if ($dynBoot -ne $dynRust) { Stop-With 1 "dynamic plugin output mismatch`nbootstrap: $dynBoot`ntessc: $dynRust" }
-
-            $staticLog = (& $tess build --manifest tess.toml --plugin-mode=static host/src/main.tess -o host_static.exe 2>&1 | Out-String -Width 4096)
-            if ($LASTEXITCODE -ne 0) { Stop-With 1 "bootstrap static plugin build failed`n$staticLog" }
-            if ($staticLog -notmatch 'bundled math ') { Stop-With 1 'static build did not report `bundled math`' }
-            Move-Item -LiteralPath (Join-Path $pluginDir 'dist') -Destination (Join-Path $pluginDir 'dist.hidden')
-            try {
-                $staticBoot = (& ./host_static.exe 2>&1 | Out-String)
-            }
-            finally {
-                Move-Item -LiteralPath (Join-Path $pluginDir 'dist.hidden') -Destination (Join-Path $pluginDir 'dist')
-            }
-            if ($staticBoot -ne $dynBoot) { Stop-With 1 "static plugin output mismatch`ndynamic: $dynBoot`nstatic: $staticBoot" }
-
-            Set-Content -LiteralPath (Join-Path $pluginDir 'host/src/missing.tess') -Encoding ASCII -Value @(
-                'import plugin::math;',
-                '',
-                'fn main() -> Result<Unit, Error> {',
-                '    let result = math::add(1, 2);',
-                '    match (result) {',
-                '        case ok(_) => { print("no error\n"); }',
-                '        case err(error) => { print(format("code={}\n", error.code)); }',
-                '    }',
-                '    return ok(());',
-                '}')
-            $missingBuild = (& $tess build --manifest tess.toml --plugin-mode=dynamic host/src/missing.tess -o missing.exe 2>&1 | Out-String -Width 4096)
-            if ($LASTEXITCODE -ne 0) { Stop-With 1 "missing-library fixture build failed`n$missingBuild" }
-            Move-Item -LiteralPath (Join-Path $pluginDir 'dist/math') -Destination (Join-Path $pluginDir 'dist/math.hidden')
-            try {
-                $missing = (& ./missing.exe 2>&1 | Out-String)
-            }
-            finally {
-                Move-Item -LiteralPath (Join-Path $pluginDir 'dist/math.hidden') -Destination (Join-Path $pluginDir 'dist/math')
-            }
-            if ($missing -notmatch 'code=1101') {
-                Stop-With 1 "missing plugin library did not report R1101`n$missing"
-            }
-
-            $errDir = Join-Path $work 'plugin-err'
-            New-Item -ItemType Directory -Path $errDir -Force | Out-Null
-            Copy-Item -LiteralPath (Join-Path $pluginDir 'math.tessabi.json') -Destination $errDir
-            Set-Content -LiteralPath (Join-Path $errDir 'host.tess') -Encoding ASCII -Value @(
-                'import plugin::math;',
-                '',
-                'fn main() -> Result<Unit, Error> {',
-                '    return ok(());',
-                '}')
-            Set-Content -LiteralPath (Join-Path $errDir 'dynamic.toml') -Encoding ASCII -Value @(
-                '[plugins.math]',
-                'abi = "math.tessabi.json"')
-            Set-Content -LiteralPath (Join-Path $errDir 'static.toml') -Encoding ASCII -Value @(
-                '[build]',
-                'plugin-mode = "static"',
-                '',
-                '[plugins.math]',
-                'abi = "math.tessabi.json"')
-            Push-Location $errDir
-            try {
-                $dynErr = (& $tess build --manifest dynamic.toml --plugin-mode=dynamic host.tess -o dyn.exe 2>&1 | Out-String -Width 4096)
-                $staticErr = (& $tess build --manifest static.toml host.tess -o static.exe 2>&1 | Out-String -Width 4096)
-            }
-            finally {
-                Pop-Location
-            }
-            if ($dynErr -notmatch 'E9008') { Stop-With 1 "dynamic plugin without path/source did not report E9008`n$dynErr" }
-            if ($staticErr -notmatch 'E9007') { Stop-With 1 "static plugin without source did not report E9007`n$staticErr" }
-            Write-Host 'L2 plugins: dynamic/static parity, R1101, E9007/E9008 ok'
-        }
-        finally {
-            Pop-Location
-            $ErrorActionPreference = $previousPreference
-        }
     }
+    if (Test-Path -LiteralPath $pointDll) {
+        & $python (Join-Path $root 'compiler/tests/cdylib_consumer_struct.py') $pointDll
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    Write-Host 'cdylib python ctypes: bootstrap libraries round-trip ok'
+
+    # R1102 (a loaded plugin that lacks the requested symbol) stays covered by
+    # the plugin runtime and the R1101/R1103/R1105 bridge regressions; the
+    # white-box C probe included runtime.c and was removed with M24.
+
+    # The bootstrap plugin bridge supports Linux x86-64 only and fails closed
+    # with E4020 on Windows (M23D). Plugin parity on Windows is covered by the
+    # Rust reference tests (m12a/m12b) above; the bootstrap side runs on Linux
+    # in verify.sh.
+    Write-Host 'bootstrap plugin bridge: skipped on Windows (Linux x86-64 only, E4020)'
 }
 finally {
     # Best-effort cleanup: a still-locked probe executable must not turn a

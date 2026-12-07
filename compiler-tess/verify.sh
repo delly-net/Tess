@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Build the bootstrap compiler on Linux and run the M5-M11 consistency /
-# self-hosting tests, the v0.3 M10/M11 ABI artifact parity and consumer checks,
+# Build the bootstrap compiler and run the M5-M11 consistency / self-hosting
+# tests, the v0.3 M10/M11 ABI artifact parity and Python ctypes consumer checks,
 # and the v0.4 M13-M17 module-graph tests on both the Rust reference compiler
 # and the bootstrap compiler (diagnostics, run output and standard-library
-# resolution).
+# resolution). No LLVM or clang installation is required (v0.5 M24).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,6 +12,10 @@ root="$(dirname "$here")"
 "$here/build.sh"
 
 cd "$root/compiler"
+# Build the driver binaries first: the bootstrap `build --lib` and plugin paths
+# link with the self-hosted `tess-link` and runtime archive.
+cargo build --bins
+
 # Run one test at a time: each test may spawn a bootstrap compile that peaks
 # around 0.7 GiB, and the reference development machine has only 8 GiB.
 cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m11 --test m12a --test m12b --test m13 --test m14 --test m15 --test m17 -- --test-threads=1
@@ -22,12 +26,15 @@ cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m
 
 # M10/M11: the Rust reference compiler and the bootstrap compiler must emit
 # byte-identical headers and manifests for the same input. Artifacts are
-# written before linking, so this runs even when clang is unavailable.
+# written before linking; the self-hosted path needs no C toolchain.
 tessc="$root/compiler/target/debug/tessc"
 tess="$here/build/tess"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/tess" "$work/rust" "$work/point-tess" "$work/point-rust"
+export TESS_LINK="$root/compiler/target/debug/tess-link"
+export TESS_RUNTIME_ARCHIVE="$root/runtime/prebuilt/x86_64-unknown-linux-gnu/libtessrt.a"
 manifest="$root/compiler/tests/fixtures/cdylib/math/tess.toml"
 
 "$tessc" build --lib --manifest "$manifest" -o "$work/rust" >/dev/null || true
@@ -58,56 +65,42 @@ for case in not_pub string_by_value result_option duplicate_symbol bad_manifest 
 done
 echo "abi diagnostics: rust and bootstrap agree"
 
-# C consumer (skipped when clang is unavailable).
-clang="${TESS_CLANG:-}"
-if [[ -z "$clang" ]] && command -v clang >/dev/null 2>&1; then
-    clang="$(command -v clang)"
-fi
-if [[ -n "$clang" && -f "$work/tess/math/math.so" ]]; then
-    "$clang" -I "$work/tess/math" -Wl,-rpath,'$ORIGIN' -o "$work/tess/math/consumer" \
-        "$root/compiler/tests/cdylib_consumer.c" "$work/tess/math/math.so"
-    ( cd "$work/tess/math" && ./consumer )
-    "$clang" -I "$work/point-tess/point" -Wl,-rpath,'$ORIGIN' \
-        -o "$work/point-tess/point/consumer" \
-        "$root/compiler/tests/cdylib_consumer_struct.c" "$work/point-tess/point/point.so"
-    ( cd "$work/point-tess/point" && ./consumer )
-    echo "cdylib consumer: bootstrap library round-trip ok"
-
-    # Python ctypes consumer against the bootstrap-built library.
-    python=""
-    for candidate in python3 python; do
-        if command -v "$candidate" >/dev/null 2>&1; then
-            python="$candidate"
-            break
-        fi
-    done
-    if [[ -z "$python" ]]; then
-        echo "python not found; needed to run the ctypes consumer" >&2
-        exit 2
+# cdylib consumer: Python ctypes against the bootstrap-built libraries. The C
+# probes were removed together with the v0.5 M24 C toolchain path.
+python=""
+for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        python="$candidate"
+        break
     fi
+done
+if [[ -z "$python" ]]; then
+    echo "python not found; needed to run the ctypes consumer" >&2
+    exit 2
+fi
+if [[ -f "$work/tess/math/math.so" ]]; then
     "$python" "$root/compiler/tests/cdylib_consumer.py" "$work/tess/math/math.so"
-
-    # R1102: a loaded plugin that lacks the requested symbol must report 1102.
-    math_hash="$(sed -n 's/.*"hash": *"\([^"]*\)".*/\1/p' "$work/tess/math/math.tessabi.json" | head -n1)"
-    if [[ -z "$math_hash" ]]; then
-        echo "cannot read math contract hash" >&2
-        exit 1
-    fi
-    "$clang" -I "$root/compiler/src" -o "$work/tess/math/plugin_symbol_probe" \
-        "$root/compiler/tests/plugin_symbol_probe.c"
-    "$work/tess/math/plugin_symbol_probe" "$work/tess/math/math.so" "$math_hash" \
-        | grep -qx 'R1102'
-    echo "cdylib python/R1102: bootstrap library checks ok"
 fi
+if [[ -f "$work/point-tess/point/point.so" ]]; then
+    "$python" "$root/compiler/tests/cdylib_consumer_struct.py" "$work/point-tess/point/point.so"
+fi
+echo "cdylib python ctypes: bootstrap libraries round-trip ok"
+
+# R1102 (a loaded plugin that lacks the requested symbol) stays covered by the
+# plugin runtime and the R1101/R1103/R1105 bridge regressions; the white-box C
+# probe included runtime.c and was removed with the v0.5 M24 path.
 
 # M12A/M12B (v0.3 L2 plugins): both compilers must build and run the same
-# host/plugin source in dynamic and static modes (skipped without clang).
-if [[ -n "$clang" ]]; then
+# host/plugin source in dynamic and static modes. The self-hosted path never
+# invokes an external assembler or compiler, so poison those variables to prove
+# there is no silent fallback (v0.5 M24).
+if [[ -x "$tess" ]]; then
     cp -r "$root/compiler/tests/fixtures/plugins/dyn" "$work/plugins"
     cp -r "$root/compiler/tests/fixtures/plugins/dyn" "$work/plugins-rust"
     plugin_dir="$work/plugins"
     plugin_rust_dir="$work/plugins-rust"
-    export TESS_CLANG="$clang"
+    export TESS_AS="$work/missing-as"
+    export TESS_CC="$work/missing-cc"
 
     ( cd "$plugin_dir" && "$tess" build --manifest tess.toml --plugin-mode=dynamic \
         host/src/main.tess ) >"$work/plugin-dyn.out" 2>&1 || {

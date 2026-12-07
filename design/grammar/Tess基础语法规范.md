@@ -722,12 +722,13 @@ pub fn append_all(target: &var [String], items: [String]) -> Unit {
   → 名称解析（Name Resolution）
   → 类型推导与检查（Type Checker，HM + 单态化）
   → 降级（HIR → MIR）
-  → 代码生成（LLVM IR，默认后端；Cranelift 作为快速后端）
-  → 目标文件
-  → 链接（默认静态链接 libc 的 CLI 运行时）
+  → 优化（MIR）
+  → 代码生成（自研 x86-64 汇编后端）
+  → 目标文件（COFF x64 / ELF64）
+  → 链接（自研 `tess-link` + Tess runtime 归档）
 ```
 
-- 默认输出**单个静态可执行文件**；`tess build --target x86_64-linux` 交叉编译。
+- 默认输出**单个可执行文件**（Linux x86-64 ELF64、Windows x86-64 PE32+）；当前仅支持宿主目标，跨目标构建报 `E4020`。
 - 优化级别：`-O0`（调试）、`-O2`（默认发布）。调试信息用 DWARF。
 - 目标：中型 CLI 项目前端编译 < 1.5s；二进制启动 < 5ms；运行时性能目标为同功能 Rust 的 1.0–1.2 倍以内。
 
@@ -748,7 +749,7 @@ pub fn append_all(target: &var [String], items: [String]) -> Unit {
 - **所有权**：输入在包装内复制为 Tess 值；输出句柄由创建它的库持有，并由同库的 `tess_abi_*_release` 释放；ARC 对象不跨库传递。
 - **状态码**：`0` 成功、`1` panic、`2` 边界参数非法、`3` 导出函数返回 `err(e)`、`4` 内部错误；`tess_abi_last_error()` 返回错误 JSON，每次调用开始时清空。
 - **panic 边界**：每个导出包装安装运行期守卫，panic 转为状态 1；守卫之间的 ARC 清理可能被跳过（泄漏而非悬挂）。
-- **运行时隔离**：dynamic cdylib 各自内嵌一份 `runtime.c`，`runtime.isolation = "per-library"`；static 编入宿主后整程序只链接一份 `runtime.c`，插件与宿主共享分配器与 ARC。
+- **运行时隔离**：runtime 由 Tess 实现（`runtime/core/*.tess` + 平台垫片）；dynamic cdylib 各自链接一份 runtime 归档，`runtime.isolation = "per-library"`；static 编入宿主后整程序只链接一份 runtime，插件与宿主共享分配器与 ARC。
 - **L2 插件**：宿主在 `tess.toml` 的 `[plugins.<别名>]` 声明 `abi`（必需）、`source`（static 必需）与 `path`（dynamic）；`import plugin::<别名>;` 后按普通模块调用，失败经 `Result` 的 `R11xx` 传播。`--plugin-mode=dynamic|static` 选择运行期加载或构建期编入，同一构建不得混用。
 
 ## 7. 调试与诊断
@@ -760,7 +761,7 @@ pub fn append_all(target: &var [String], items: [String]) -> Unit {
 | E1xxx | 词法错误 | E1001 非法字符、E1002 未闭合字符串 |
 | E2xxx | 语法错误 | E2001 缺少 `;`、E2002 缺少 `{` |
 | E3xxx | 名称解析 | E3001 未定义标识符、E3002 私有符号不可见 |
-| E4xxx | 类型错误 | E4001 类型不匹配、E4003 推导不唯一 |
+| E4xxx | 类型/后端边界 | E4001 类型不匹配、E4003 推导不唯一、E4020 目标/链接器能力不支持 |
 | E5xxx | 借用/可变性 | E5001 可变借用冲突、E5002 对不可变值赋值 |
 | E6xxx | 穷尽性 | E6001 match 未穷尽 |
 | E7xxx | 常量求值 | E7001 常量表达式不可求值 |
@@ -770,6 +771,7 @@ pub fn append_all(target: &var [String], items: [String]) -> Unit {
 | R11xx | 动态库运行期 | R1101 库加载失败、R1102 符号缺失、R1103 ABI 不符、R1104 插件 panic、R1105 安全策略拒绝 |
 
 - 错误码稳定且唯一，文档与诊断信息共用同一编号。
+- 链接/工具链错误以退出码 2 结束；`E4020` 表示目标/ABI/链接器能力边界（不支持的目标、缺 runtime 归档、`--link-arg` 等）。`E4021` 为 ABI 导出签名边界的保留码，当前版本尚未发射。
 - R11xx 不自动 panic，经 `Result<_, Error>` 的 `Error.code` 传播；未处理时由 `main` 按既有结构化错误格式输出。
 - v0.4 名称解析扩展：`E3002`（私有符号）、`E3005`（文件/标准库导入无法解析、重导出）、`E3007`（循环导入）、`E3008`（别名冲突）、`E3009`（标准库模块多根歧义）、`E3010`（公开声明暴露私有类型）、`E3011`（为其他模块类型实现）。
 
@@ -1096,9 +1098,10 @@ fn main() -> Unit {
 
 ### 11.1 参考实现技术选型
 
-- 编译器：Rust 编写（参考实现），后端默认 LLVM，Cranelift 用于 `tess check`/快速调试构建。
-- 产物：`tessc`（编译器驱动）、`tess`（统一 CLI：check/build/run/test/fmt/doc/dap）。
-- 目标平台：x86_64 与 aarch64；Linux、macOS、Windows。
+- 编译器：Rust 编写（参考实现）+ Tess 自举实现（`compiler-tess/`）。
+- 后端：自研 MIR + x86-64 代码生成、自研汇编器与 `tess-link` 链接器；不依赖 LLVM/Cranelift。
+- 产物：`tessc`（编译器驱动）、`tess`（统一 CLI：check/build/run/test/fmt/doc/dap），以及 `tess-link`/`tess-objdump`/`tess-res`。
+- 目标平台：x86_64（Windows x64 与 Linux x86_64）；v0.5 不承诺 aarch64/macOS。
 - 测试：语法一致性测试（golden files）、类型检查单测、端到端 CLI 用例、模糊测试（parser 与 type checker）。
 
 ### 11.2 里程碑
@@ -1117,6 +1120,13 @@ fn main() -> Unit {
 | **M16（v0.4）** | 规范、README、版本同步至 0.4.1 / 0.4.1.0 | 文档与实现一致；无生成物入库 |
 | **M13–M15（v0.4）** | 文件引入语法、模块图、跨模块名称解析/可见性/类型身份、图感知代码生成与工具链 | 相对路径导入双端可检查/构建/运行；E3002/E3005/E3007/E3008/E3010/E3011 一致 |
 | **M17（v0.4）** | 标准库目录查找：`--stdlib-dir`/`TESS_STDLIB`、`E3009`、`tess stdlib` | 内置优先；未配置根行为不变；多根歧义报错；逻辑路径确定性 |
+| **M18（v0.5）** | 目标无关 MIR、SSA 校验器、AST→MIR 降级与 `--emit-mir`/`--no-link` | MIR 文本确定性；校验器负例失败闭合；Rust 参考端落地 |
+| **M19（v0.5）** | 自研 x86-64 指令选择、寄存器分配与 AT&T 汇编后端 | Hello/算术/控制流可运行；未支持指令 `E4008` |
+| **M20（v0.5）** | 自研汇编器与 ELF64/COFF x64 目标文件写入、`tess-objdump` | `--emit-obj` 两遍逐字节一致；对象可回读 |
+| **M21（v0.5）** | Tess runtime 自举（unsafe 内建、分配器、string/array/panic/io/path/fs/cli/process/ffi/plugin 模块） | `build-runtime` 产出 `libtessrt.a`/`tessrt.lib`；双平台运行 |
+| **M22（v0.5）** | 自研 `tess-link`（ELF64/PE32+、动态导入、共享库、资源与 ABI 校验）与默认链路切换 | `build`/`run`/`test` 默认走自研后端 + `tess-link`；两遍逐字节一致 |
+| **M23（v0.5）** | 自举端镜像：MIR/汇编/目标文件/链接器/cdylib/插件桥接与 stage2 固定点 | stage1→stage2→stage3 逐字节一致；双端产物对拍一致 |
+| **M24（v0.5）** | 删除 LLVM 依赖与 `--emit-llvm`/`--llvm-only`，双平台收口与文档/验收脚本清理（进行中） | 无 LLVM/clang 有效引用；干净环境可构建；`--emit-llvm` 退出 2 |
 
 ### 11.3 度量指标
 

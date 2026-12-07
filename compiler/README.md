@@ -43,6 +43,8 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
 
 - **M24 第五切片 裁剪自举端 LLVM IR 死代码（0.5.74）**：`compiler-tess/src/80_codegen.tess` 由 6158 行裁剪为仅保留 `CgExtern`/`CgOptions`/`cg_pick_str` 三个仍被 `90_main.tess` 引用的符号；删除全部 M7 文本 LLVM IR 发射、`Cg` 结构与相关 import。模块图、MIR/汇编/目标文件/链接器与自举固定点行为不变；`compiler-tess/README.md` 同步修正“文本 LLVM IR 代码生成”的过期描述。
 
+- **M24 第六切片 文档与验收脚本去 LLVM/clang 收口（0.5.75）**：根中英 README 删除 GNU binutils/`cc`/`clang` 前置与 `runtime.c` 项目结构，环境变量仅保留实际读取者；语法规范 §6.4/§7.1/§10/§11 同步自研管线、`E4020` 与 M18–M24 里程碑；`compiler-tess/verify.sh`/`verify.ps1` 删除已失效的 clang/C 探针（`cdylib_consumer.c`、`cdylib_consumer_struct.c`、`plugin_symbol_probe.c` 已删除），Python `ctypes` 消费与插件 dynamic/static 测试不再受 clang 门控，并以失效 `TESS_AS`/`TESS_CC`/`TESS_CLANG` 固化不回退基线。无运行时代码与产物行为变化；M24 仍进行中。
+
 - **M22N PE 导出表读取与 `abi verify` Windows 路径（0.5.24）**：新增 `obj/pe.rs` 的 PE32+ 只读解析器，校验 DOS/`PE\0\0`/`Machine=0x8664`/PE32+ 可选头与 `IMAGE_FILE_DLL`，解析节区表、RVA→文件偏移、`.edata` 导出目录（DLL 名、EAT、名称 RVA 表、序号表、`Base + 索引` 序号），以 `IMAGE_SCN_MEM_EXECUTE` 判定函数导出并按名称排序；`abi.rs` 抽取格式中立的 `LibraryImage`，ELF 与 PE 共用 `verify_contract_in_library`（保留 `verify_contract_in_image`，新增 `verify_contract_in_pe_image`），内嵌清单优先搜索 `.rodata`/`.rdata`/`.data`；`abi verify --library` 按 `MZ` 魔数分派，非 PE/截断/非 DLL 退出 2，清单/导出不匹配退出 1。验收：`tests/m22n.rs` 覆盖导出排序/序号/函数判定、`.rdata` 清单、成功校验、哈希/版本/导出篡改、非 PE/截断/EXE 失败闭合。
 - **M22O Windows x64 文件系统运行时（0.5.25）**：`runtime/platform/windows/shim.s` 新增 `tess_rt_open/close/lseek/unlink/rmdir/getdents64/error_buffer/error_default` 与路径转换、错误映射助手，用 kernel32 W API（`CreateFileW`/`ReadFile`/`WriteFile`/`SetFilePointerEx`/`DeleteFileW`/`RemoveDirectoryW`/`GetFileAttributesW`/`FindFirstFileW`/`FindNextFileW`/`MultiByteToWideChar`/`WideCharToMultiByte`）实现 `fs.tess` 所需的 POSIX 形状原语，UTF-8 ↔ UTF-16 转换；`tessrt.lib` 纳入 `fs.obj`，`std::fs` 的读写/复制/存在/目录判定/删除/列目录在 Windows x64 走自研 runtime。MIR 降级新增 `std::fs` 内建调用（字符串 `(data,len)` 编组、`Result` 以显式控制流与栈槽合并构造、`tess_cstr_len` 生成 `Error` 消息），并修复 `[T].len` 的 MIR 结果类型。目录枚举使用单线程单上下文（`std::fs` 不暴露目录句柄），列出记录由垫片合成 `dirent64`，`fs.tess` 继续负责过滤点号项与排序；`DeleteFileW` 对目录返回 `ACCESS_DENIED` 时映射为 `EISDIR` 以触发 `rmdir` 回退。已知边界：路径按 UTF-8 解释，非 ASCII 命令行参数仍需 `chcp 65001`；不支持符号链接语义。验收：`tests/m22o.rs` 在空 `PATH` 与失效 `TESS_AS`/`TESS_CC` 下覆盖往返、复制、存在/目录判定、排序与点号项过滤、空目录删除、错误文本、两遍构建逐字节一致。
 
@@ -204,7 +206,7 @@ compiler/
 │   └── json.rs         # 手写 JSON 转义
 └── tests/
     ├── frontend.rs     # M0/M1 集成测试 + CLI 测试
-    ├── codegen.rs      # 旧 LLVM 时代端到端测试（无 clang 时跳过）
+    ├── codegen.rs      # M2 端到端测试（无 LLVM；原生后端不可用时跳过）
     ├── backend.rs      # M19 MIR 后端端到端测试（hello/算术/控制流/结构体/枚举/数组）
     ├── obj.rs          # M20 汇编器/目标文件测试（as 字节对拍、链接运行、COFF .pdata、确定性）
     ├── m21.rs          # M21A–M21I：unsafe 内建、build-runtime 归档、分配器/字符串/数组/panic/io/path/fs/cli/process/ffi/FFI 守卫/plugin 链接运行
@@ -286,7 +288,7 @@ cargo test
 - `err/` 下负例断言稳定的词法/语法错误码。
 - `types/ok/` 下全部 fixture 必须零诊断通过 `check_source_full`（含 §9.1–9.6）。
 - `types/err/` 下负例断言稳定的语义错误码。
-- `run/ok/` 的核心用例由 `tests/backend.rs` 走 MIR 后端端到端覆盖；旧 LLVM 时代的 `run/m3/`–`run/m5/` 断言在检测到 `clang` 时执行，未安装时显式跳过。
+- `run/ok/` 的核心用例由 `tests/backend.rs` 走 MIR 后端端到端覆盖；`run/m3/`–`run/m5/` 断言由原生 MIR 后端门控（x86-64 Linux/Windows），不以 `clang` 为门控。
 - `test/` 用例校验 `tess test` 的 TAP/JSON 输出、失败隔离与退出码。
 - `fmt/` 校验 golden 输出、注释保留、`--check` 退出码与幂等性。
 - `doc/` 校验 Markdown 内容与 HTML 转义。
@@ -297,7 +299,7 @@ cargo test
 - M5 用例覆盖 COW 值语义/重赋值/迭代安全/字符串缓冲回收，以及 `compiler-tess` 的构建、全语料诊断一致性、JSONL 形状与自举自检。
 - CLI 集成测试校验退出码、JSON Lines 输出与 `--syntax-only`。
 - `m13.rs`–`m15.rs` 覆盖文件导入解析、路径/环/别名诊断、跨模块类型与运行输出、符号改写与 IR 确定性；`m17.rs` 覆盖标准库根解析、歧义、内置优先、CLI 覆盖环境变量与逻辑路径。
-- `m10.rs` 校验头文件/清单黄金文件、确定性、`abi verify/diff` 与 E9001–E9006 负例；`m11.rs` 在检测到旧 LLVM 工具链时构建 cdylib、编译并运行 C 消费夹具（panic 边界 + 10⁵ 次字符串/切片往返 + RSS 增长断言），在检测到 `python` 时运行 `ctypes` 消费者夹具，并用 `llvm-readobj` 检查导出符号集合。`m12a.rs` 用白盒运行时探针覆盖 `R1102` 缺失符号映射。
+- `m10.rs` 校验头文件/清单黄金文件、确定性、`abi verify/diff` 与 E9001–E9006 负例；`m11.rs` 构建 cdylib 并用 Python `ctypes` 消费者覆盖 panic 边界与 10⁵ 次字符串/切片往返，导出符号集合由自研对象读取器检查（不再编译 C 夹具、不再使用 `llvm-readobj`）。`m12a.rs` 的 `R1102` 由插件运行时与 R1101/R1103/R1105 桥接回归覆盖（v0.5 M24 删除了白盒 C 探针）。
 
 ## v0.3 M10–M11：动态库（C ABI）
 
