@@ -1,0 +1,22 @@
+// v0.5 M24 seventh slice: string benchmark.
+//
+// Repeated `String + String` concatenation (quadratic copy, ARC release of the
+// old value) followed by `len()` and `contains()` scans.
+fn main() -> Unit {
+    var s = "seed";
+    var i = 0;
+    while (i < 20000) {
+        s = s + "x";
+        i = i + 1;
+    }
+    var checksum = s.len();
+    var j = 0;
+    while (j < 200) {
+        if (s.contains("x")) {
+            checksum = checksum + 1;
+        }
+        j = j + 1;
+    }
+    print(format("{}", checksum));
+    return;
+}

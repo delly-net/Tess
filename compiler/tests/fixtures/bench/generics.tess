@@ -1,0 +1,22 @@
+// v0.5 M24 seventh slice: generic monomorphisation benchmark.
+//
+// Both generic free functions are instantiated from their `Int` call sites, so
+// the hot loop measures specialised calls without runtime dispatch.
+fn ident<T>(x: T) -> T {
+    return x;
+}
+
+fn first<T>(a: T, b: T) -> T {
+    return a;
+}
+
+fn main() -> Unit {
+    var checksum = 0;
+    var i = 0;
+    while (i < 2000000) {
+        checksum = checksum + ident(i % 1000) + first(i % 7, 3);
+        i = i + 1;
+    }
+    print(format("{}", checksum));
+    return;
+}

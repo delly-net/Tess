@@ -1,0 +1,8 @@
+// v0.5 M24 seventh slice: process startup benchmark.
+//
+// `compiler/tests/bench.rs` builds this program and measures the median wall
+// time of an empty run. The workload is intentionally empty so the measurement
+// covers only process creation, PE/ELF loading and runtime entry.
+fn main() -> Unit {
+    return;
+}

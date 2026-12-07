@@ -1,0 +1,41 @@
+// v0.5 M24 seventh slice: struct/enum benchmark.
+//
+// Struct literals with field reads, payload-carrying enum construction and
+// `match` variant dispatch in a hot loop.
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+enum Shape {
+    Dot,
+    Line(Int),
+    Rect(Point),
+}
+
+fn area(s: Shape) -> Int {
+    match (s) {
+        case Dot => {
+            return 0;
+        }
+        case Line(len) => {
+            return len;
+        }
+        case Rect(p) => {
+            return p.x * p.y;
+        }
+    }
+}
+
+fn main() -> Unit {
+    var checksum = 0;
+    var i = 0;
+    while (i < 200000) {
+        let p = Point { x: i % 97, y: i % 89 };
+        let s = Shape::Rect(p);
+        checksum = checksum + area(s) + p.x - p.y;
+        i = i + 1;
+    }
+    print(format("{}", checksum));
+    return;
+}

@@ -1,0 +1,37 @@
+// v0.5 M24 seventh slice: array benchmark.
+//
+// Mirrors `fixtures/run/m5/bench_arrays.tess` (array push, COW copy on `set`,
+// indexed sum) scaled so the workload dominates Windows process creation.
+fn build(n: Int) -> [Int] {
+    var out: [Int] = [];
+    var i = 0;
+    while (i < n) {
+        out.push(i * 2);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sum(xs: [Int]) -> Int {
+    var total = 0;
+    var i = 0;
+    while (i < xs.len()) {
+        total = total + xs[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+fn main() -> Unit {
+    let base = build(200);
+    var checksum = 0;
+    var round = 0;
+    while (round < 20000) {
+        var copy = base;
+        copy.set(0, round);
+        checksum = checksum + sum(copy);
+        round = round + 1;
+    }
+    print(format("{}", checksum));
+    return;
+}
