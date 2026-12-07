@@ -112,7 +112,8 @@ fn reference_asm_for_target(source: &Path, target: &str) -> String {
     );
     let program = tessc::lower::lower_program(&outcome.program, &table, target)
         .expect("reference lowering succeeds");
-    tessc::backend::x86_64::emit_program(&program, false).expect("reference emission succeeds")
+    tessc::backend::x86_64::emit_program_with_source(&program, false, "fixture.tess")
+        .expect("reference emission succeeds")
 }
 
 /// Reference COFF x64 bytes for an arbitrary target through the library API
@@ -129,7 +130,8 @@ fn reference_coff_for_target(source: &Path, target: &str) -> Vec<u8> {
     let program =
         tessc::lower::lower_program(&outcome.program, &table, target).expect("lowering succeeds");
     let assembly =
-        tessc::backend::x86_64::emit_program(&program, false).expect("reference emission succeeds");
+        tessc::backend::x86_64::emit_program_with_source(&program, false, "fixture.tess")
+            .expect("reference emission succeeds");
     let object = tessc::asm::assemble(&assembly, tessc::obj::ObjectFormat::CoffX64)
         .expect("reference COFF assembly succeeds");
     object.write().expect("reference COFF write succeeds")

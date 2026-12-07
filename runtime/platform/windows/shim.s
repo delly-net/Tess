@@ -43,6 +43,7 @@ tess_rt_state_area:
 	.quad 0
 
 # Panic state: source file, line, column, JSON flag, frame count.
+	.globl tess_panic_state_area
 tess_panic_state_area:
 	.quad 0
 	.quad 0
@@ -51,8 +52,10 @@ tess_panic_state_area:
 	.quad 0
 
 # Up to 64 Tess-level frames: name pointer and line, stored separately.
+	.globl tess_panic_frame_names
 tess_panic_frame_names:
 	.zero 512
+	.globl tess_panic_frame_lines
 tess_panic_frame_lines:
 	.zero 512
 

@@ -6718,6 +6718,7 @@ pub fn lower_block(self: &var Self, block: ast::Block, new_scope: Bool) -> Unit 
         if (self.is_terminated()) {
             break;
         }
+        self.emit(mir::MirInstr::ISourceLoc(block.stmts[i].span));
         self.lower_stmt(block.stmts[i]);
         i = i + 1;
     }
@@ -7842,6 +7843,9 @@ pub fn lower_function_mir(
             val_ty: val_ty, slot: slot });
         p = p + 1;
     }
+    // `source_loc` markers are always emitted (v0.5 M24 fourth slice) so panic
+    // reports carry a statement location without `--debug`.
+    self.emit(mir::MirInstr::ISourceLoc(function.span));
     self.lower_block(function.body, true);
     if (!self.is_terminated() && mir::mir_ty_is_unit(ret)) {
         self.terminate(mir::MirTerm::TReturn(none));
@@ -8015,6 +8019,7 @@ pub fn lower_lambda(
         });
         p = p + 1;
     }
+    child.emit(mir::MirInstr::ISourceLoc(span));
     child.lower_block(body, true);
     // Propagate child diagnostics (including nested lambda failures) so an
     // unsupported body never leaves a partial program behind.
@@ -8065,6 +8070,7 @@ pub fn lower_test(
     program: &var mir::MirProgram,
 ) -> Unit {
     self.ret = mir::MirTy::MUnit;
+    self.emit(mir::MirInstr::ISourceLoc(test_decl.span));
     self.lower_block(test_decl.body, true);
     if (!self.is_terminated()) {
         self.terminate(mir::MirTerm::TReturn(none));

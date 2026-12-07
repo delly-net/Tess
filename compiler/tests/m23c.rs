@@ -299,7 +299,7 @@ fn reference_test_asm(source: &str, target: &str) -> String {
         .iter()
         .filter(|decl| matches!(decl, tessc::ast::Decl::Test(_)))
         .count();
-    tessc::backend::x86_64::emit_test_program(&program, false, test_count)
+    tessc::backend::x86_64::emit_test_program_with_source(&program, false, test_count, "ok.tess")
         .expect("reference test emission succeeds")
 }
 
@@ -787,7 +787,8 @@ fn reference_asm_for_target(source: &Path, target: &str) -> String {
     );
     let program = tessc::lower::lower_program(&outcome.program, &table, target)
         .expect("reference lowering succeeds");
-    tessc::backend::x86_64::emit_program(&program, false).expect("reference emission succeeds")
+    tessc::backend::x86_64::emit_program_with_source(&program, false, "fixture.tess")
+        .expect("reference emission succeeds")
 }
 
 fn build_and_run_bootstrap(compiler: &Path, source: &Path, app: &Path) -> String {

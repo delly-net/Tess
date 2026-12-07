@@ -203,7 +203,20 @@ pub fn resolve_symbol(symbol: String) -> String? {
 // ---------------------------------------------------------------------------
 
 pub fn emit_program(program: mir::MirProgram, debug: Bool, json_errors: Bool) -> AsmOutput {
-    return emit_program_mode(program, debug, json_errors, false, 0);
+    return emit_program_mode(program, debug, json_errors, false, 0, "");
+}
+
+/// Emit a program unit with panic instrumentation (v0.5 M24 fourth slice): the
+/// base name of `source_file` is embedded as a C string and every function
+/// pushes/pops a Tess stack frame. `source_file == ""` disables instrumentation
+/// and mirrors [`emit_program`].
+pub fn emit_program_with_source(
+    program: mir::MirProgram,
+    debug: Bool,
+    json_errors: Bool,
+    source_file: String,
+) -> AsmOutput {
+    return emit_program_mode(program, debug, json_errors, false, 0, source_file);
 }
 
 /// Emit a bootstrap `tess test` executable (v0.5 M23C second slice): the
@@ -215,7 +228,17 @@ pub fn emit_test_program(
     json_errors: Bool,
     test_count: Int,
 ) -> AsmOutput {
-    return emit_program_mode(program, false, json_errors, true, test_count);
+    return emit_program_mode(program, false, json_errors, true, test_count, "");
+}
+
+/// Emit a test executable with panic instrumentation.
+pub fn emit_test_program_with_source(
+    program: mir::MirProgram,
+    json_errors: Bool,
+    test_count: Int,
+    source_file: String,
+) -> AsmOutput {
+    return emit_program_mode(program, false, json_errors, true, test_count, source_file);
 }
 
 pub fn emit_program_mode(
@@ -224,6 +247,7 @@ pub fn emit_program_mode(
     json_errors: Bool,
     test_mode: Bool,
     test_count: Int,
+    source_file: String,
 ) -> AsmOutput {
     var errors: [String] = [];
     if (debug) {
@@ -293,6 +317,12 @@ pub fn emit_program_mode(
     }
 
     let strings = collect_asm_strings(program);
+    let functions = mir::sorted_functions(program.functions);
+    let instrumented = source_file != "";
+    var display_file = "";
+    if (instrumented) {
+        display_file = file_base_name(source_file);
+    }
     // Collect fragments and join once: appending every function to one
     // growing string is O(n²) and exhausts memory when self-hosting
     // (v0.5 M23C twenty-first slice; see `mir::join_strings`).
@@ -310,12 +340,24 @@ pub fn emit_program_mode(
         return AsmOutput { text: "", errors: errors };
     }
     parts.push(global_output.text);
+    if (instrumented) {
+        // Panic reports need NUL-terminated C strings for the logical file
+        // name and each function's display name (v0.5 M24 fourth slice).
+        parts.push("\t.section .rodata\n");
+        parts.push(emit_c_string(".Ltess_srcfile", display_file));
+        var n = 0;
+        while (n < functions.len()) {
+            parts.push(emit_c_string(".Ltess_frame" + n.to_string(),
+                frame_display_name(functions[n].symbol)));
+            n = n + 1;
+        }
+    }
     parts.push("\t.text\n");
 
-    let functions = mir::sorted_functions(program.functions);
     f = 0;
     while (f < functions.len()) {
-        let emitted = emit_function(functions[f], strings, abi);
+        let emitted = emit_function(functions[f], strings, abi, instrumented,
+            ".Ltess_frame" + f.to_string());
         if (emitted.error != "") {
             errors.push(emitted.error);
             return AsmOutput { text: "", errors: errors };
@@ -373,7 +415,7 @@ pub fn emit_module(program: mir::MirProgram, json_errors: Bool) -> AsmOutput {
     let functions = mir::sorted_functions(program.functions);
     var f = 0;
     while (f < functions.len()) {
-        let emitted = emit_function(functions[f], strings, abi);
+        let emitted = emit_function(functions[f], strings, abi, false, "");
         if (emitted.error != "") {
             errors.push(emitted.error);
             return AsmOutput { text: "", errors: errors };
@@ -430,6 +472,76 @@ pub fn collect_asm_strings(program: mir::MirProgram) -> [String] {
     }
     out.sort();
     return out;
+}
+
+/// Last path component, matching the reference `debug::display_file`
+/// (v0.5 M24 fourth slice).
+pub fn file_base_name(path: String) -> String {
+    var start = 0;
+    var i = 0;
+    while (i < path.len()) {
+        let ch: Int = string::byte_at(path, i);
+        if (ch == 47 || ch == 92) {
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return string::byte_slice(path, start, path.len());
+}
+
+/// Tess stack-frame display name derived from the MIR symbol, mirroring the
+/// reference `frame_display_name`.
+pub fn frame_display_name(symbol: String) -> String {
+    if (symbol.starts_with("tess_fn_")) {
+        let rest: String = string::byte_slice(symbol, 8, symbol.len());
+        var cut = rest.len();
+        var i = 0;
+        while (i + 1 < rest.len()) {
+            if (string::byte_at(rest, i) == 95 && string::byte_at(rest, i + 1) == 95) {
+                cut = i;
+                break;
+            }
+            i = i + 1;
+        }
+        return string::byte_slice(rest, 0, cut);
+    }
+    if (symbol.starts_with("tess_m_")) {
+        let rest: String = string::byte_slice(symbol, 7, symbol.len());
+        var last = -1;
+        var i = 0;
+        while (i < rest.len()) {
+            if (string::byte_at(rest, i) == 95) {
+                last = i;
+            }
+            i = i + 1;
+        }
+        if (last > 0) {
+            return string::byte_slice(rest, 0, last) + "."
+                + string::byte_slice(rest, last + 1, rest.len());
+        }
+        return rest;
+    }
+    return symbol;
+}
+
+/// Emit a NUL-terminated C string in the current `.rodata` section.
+pub fn emit_c_string(label: String, text: String) -> String {
+    var parts: [String] = [];
+    parts.push(label + ":\n");
+    parts.push("\t.byte ");
+    var i = 0;
+    while (i < text.len()) {
+        if (i > 0) {
+            parts.push(", ");
+        }
+        parts.push(string::byte_at(text, i).to_string());
+        i = i + 1;
+    }
+    if (text.len() > 0) {
+        parts.push(", ");
+    }
+    parts.push("0\n");
+    return mir::join_strings(parts);
 }
 
 pub fn emit_strings(out: String, strings: [String]) -> AsmText {
@@ -725,6 +837,16 @@ pub struct FnEmitter {
     pub var unique: Int,
     pub var epilogue: String,
     pub var abi: target::TargetAbi,
+    /// Emit `tess_set_loc`/`tess_frame_*` calls (v0.5 M24 fourth slice).
+    pub var instrumented: Bool,
+    /// `.rodata` label with this function's C-string display name.
+    pub var frame_label: String,
+    /// Declared line pushed with the Tess frame.
+    pub var frame_line: Int,
+    /// Most recent `source_loc`, used for panic reports.
+    pub var has_loc: Bool,
+    pub var loc_line: Int,
+    pub var loc_col: Int,
 }
 
 pub fn fn_emitter_new(
@@ -732,6 +854,8 @@ pub fn fn_emitter_new(
     strings: [String],
     abi: target::TargetAbi,
     symbol: String,
+    instrumented: Bool,
+    frame_label: String,
 ) -> FnEmitter {
     var emitter = FnEmitter {
         function: function,
@@ -744,6 +868,12 @@ pub fn fn_emitter_new(
         unique: 0,
         epilogue: "",
         abi: abi,
+        instrumented: instrumented,
+        frame_label: frame_label,
+        frame_line: function.span.line,
+        has_loc: false,
+        loc_line: 0,
+        loc_col: 0,
     };
     var p = 0;
     while (p < function.params.len()) {
@@ -971,6 +1101,14 @@ pub fn emit_array_get(self: &var Self, dst: Int, array: Int, index: Int) -> AsmT
     let bounds_ok = self.fresh("bounds");
     out = out + "\tcmpq %rdx, %rcx\n";
     out = out + "\tjb " + bounds_ok + "\n";
+    // `tess_set_loc` clobbers caller-saved registers, so reload the
+    // array/index after recording the location.
+    if (self.instrumented) {
+        out = self.emit_set_loc(out);
+        out = out + self.load(array, "%rax");
+        out = out + "\tmovq (%rax), %rdx\n";
+        out = out + self.load(index, "%rcx");
+    }
     out = out + "\tmovq %rcx, " + target::gp_reg(self.abi, 0) + "\n";
     out = out + "\tmovq %rdx, " + target::gp_reg(self.abi, 1) + "\n";
     out = out + "\tcall tess_panic_bounds\n";
@@ -991,6 +1129,12 @@ pub fn emit_array_set(self: &var Self, array: Int, index: Int, value: Int) -> As
     let bounds_ok = self.fresh("bounds");
     out = out + "\tcmpq %rdx, %rcx\n";
     out = out + "\tjb " + bounds_ok + "\n";
+    if (self.instrumented) {
+        out = self.emit_set_loc(out);
+        out = out + self.load(array, "%rax");
+        out = out + "\tmovq (%rax), %rdx\n";
+        out = out + self.load(index, "%rcx");
+    }
     out = out + "\tmovq %rcx, " + target::gp_reg(self.abi, 0) + "\n";
     out = out + "\tmovq %rdx, " + target::gp_reg(self.abi, 1) + "\n";
     out = out + "\tcall tess_panic_bounds\n";
@@ -1020,6 +1164,65 @@ pub fn normalize(self: &Self, ty: mir::MirTy) -> String {
         case MBool => { return "\tandl $1, %eax\n"; }
         default => { return ""; }
     }
+}
+
+/// Record the current source location inline (v0.5 M24 fourth slice). Mirrors
+/// the reference `FnEmitter::emit_set_loc`: the panic state lives in the
+/// platform shim's exported `.data` block, and writing it inline avoids calls
+/// in function prologues.
+pub fn emit_set_loc(self: &Self, out: String) -> String {
+    if (!self.instrumented || !self.has_loc) {
+        return out;
+    }
+    var code = out;
+    code = code + "\tleaq tess_panic_state_area(%rip), %rax\n";
+    code = code + "\tleaq .Ltess_srcfile(%rip), %rcx\n";
+    code = code + "\tmovq %rcx, (%rax)\n";
+    code = code + "\tmovl $" + self.loc_line.to_string() + ", %ecx\n";
+    code = code + "\tmovq %rcx, 8(%rax)\n";
+    code = code + "\tmovl $" + self.loc_col.to_string() + ", %ecx\n";
+    code = code + "\tmovq %rcx, 16(%rax)\n";
+    return code;
+}
+
+/// Push this function's Tess stack frame at entry, inline.
+pub fn emit_frame_push(self: &var Self) -> String {
+    if (!self.instrumented) {
+        return "";
+    }
+    let skip = self.fresh("frame_push");
+    var out = "";
+    out = out + "\tleaq tess_panic_state_area(%rip), %rax\n";
+    out = out + "\tmovq 32(%rax), %rcx\n";
+    out = out + "\tcmpq $64, %rcx\n";
+    out = out + "\tjae " + skip + "\n";
+    out = out + "\tleaq tess_panic_frame_names(%rip), %rdx\n";
+    out = out + "\tleaq " + self.frame_label + "(%rip), %r8\n";
+    out = out + "\tmovq %r8, (%rdx, %rcx, 8)\n";
+    out = out + "\tleaq tess_panic_frame_lines(%rip), %rdx\n";
+    out = out + "\tmovl $" + self.frame_line.to_string() + ", %r8d\n";
+    out = out + "\tmovq %r8, (%rdx, %rcx, 8)\n";
+    out = out + "\taddq $1, %rcx\n";
+    out = out + "\tmovq %rcx, 32(%rax)\n";
+    out = out + skip + ":\n";
+    return out;
+}
+
+/// Pop the frame on a normal return, inline (panics exit the process).
+pub fn emit_frame_pop(self: &var Self) -> String {
+    if (!self.instrumented) {
+        return "";
+    }
+    let skip = self.fresh("frame_pop");
+    var out = "";
+    out = out + "\tleaq tess_panic_state_area(%rip), %rax\n";
+    out = out + "\tmovq 32(%rax), %rcx\n";
+    out = out + "\ttestq %rcx, %rcx\n";
+    out = out + "\tje " + skip + "\n";
+    out = out + "\tsubq $1, %rcx\n";
+    out = out + "\tmovq %rcx, 32(%rax)\n";
+    out = out + skip + ":\n";
+    return out;
 }
 
 pub fn emit(self: &var Self) -> AsmText {
@@ -1052,6 +1255,7 @@ pub fn emit(self: &var Self) -> AsmText {
         return params;
     }
     fixups.push(params.text);
+    fixups.push(self.emit_frame_push());
 
     var b = 0;
     while (b < self.function.blocks.len()) {
@@ -1266,7 +1470,10 @@ pub fn emit_instr(self: &var Self, instr: mir::MirInstr) -> AsmText {
             out = out + done + ":\n";
             return asm_text(out);
         }
-        case ISourceLoc(_) => {
+        case ISourceLoc(span) => {
+            self.has_loc = true;
+            self.loc_line = span.line;
+            self.loc_col = span.col;
             return asm_text("");
         }
         default => {
@@ -1342,6 +1549,7 @@ pub fn emit_overflow_check(self: &var Self, signed: Bool, multiply: Bool) -> Str
     } else {
         out = out + "\tjnc " + ok_label + "\n";
     }
+    out = self.emit_set_loc(out);
     out = out + "\tcall tess_panic_overflow\n";
     out = out + ok_label + ":\n";
     return out;
@@ -1410,6 +1618,7 @@ pub fn emit_binary(
                     let ok_label = self.fresh("mul_ok");
                     out = out + "\ttestq %rdx, %rdx\n";
                     out = out + "\tje " + ok_label + "\n";
+                    out = self.emit_set_loc(out);
                     out = out + "\tcall tess_panic_overflow\n";
                     out = out + ok_label + ":\n";
                 }
@@ -1478,11 +1687,13 @@ pub fn emit_narrow_overflow_check(self: &var Self, ty: mir::MirTy) -> String {
         out = out + "\tmovabsq $" + max.to_string() + ", %rdx\n";
         out = out + "\tcmpq %rdx, %rax\n";
         out = out + "\tjle " + ok_label + "_upper\n";
+        out = self.emit_set_loc(out);
         out = out + "\tcall tess_panic_overflow\n";
         out = out + ok_label + "_upper:\n";
         out = out + "\tmovabsq $" + min.to_string() + ", %rdx\n";
         out = out + "\tcmpq %rdx, %rax\n";
         out = out + "\tjge " + ok_label + "\n";
+        out = self.emit_set_loc(out);
         out = out + "\tcall tess_panic_overflow\n";
         out = out + ok_label + ":\n";
     } else {
@@ -1490,6 +1701,7 @@ pub fn emit_narrow_overflow_check(self: &var Self, ty: mir::MirTy) -> String {
         out = out + "\tmovabsq $" + max.to_string() + ", %rdx\n";
         out = out + "\tcmpq %rdx, %rax\n";
         out = out + "\tjbe " + ok_label + "\n";
+        out = self.emit_set_loc(out);
         out = out + "\tcall tess_panic_overflow\n";
         out = out + ok_label + ":\n";
     }
@@ -1501,6 +1713,7 @@ pub fn emit_div_check(self: &var Self, signed: Bool) -> String {
     let zero_ok = self.fresh("div_ok");
     out = out + "\ttestq %rcx, %rcx\n";
     out = out + "\tjne " + zero_ok + "\n";
+    out = self.emit_set_loc(out);
     out = out + "\tcall tess_panic_div_zero\n";
     out = out + zero_ok + ":\n";
     if (signed) {
@@ -1510,6 +1723,7 @@ pub fn emit_div_check(self: &var Self, signed: Bool) -> String {
         out = out + "\tjne " + min_ok + "\n";
         out = out + "\tcmpq $-1, %rcx\n";
         out = out + "\tjne " + min_ok + "\n";
+        out = self.emit_set_loc(out);
         out = out + "\tcall tess_panic_overflow\n";
         out = out + min_ok + ":\n";
     }
@@ -1748,6 +1962,11 @@ pub fn emit_call(
     let stack_bytes: Int = target::align16(8 * stack_args.len());
     let call_frame: Int = shadow + stack_bytes;
     var out = "";
+    if (symbol == "tess_panic") {
+        // Record the statement location before `tess_panic` clobbers the
+        // argument registers (v0.5 M24 fourth slice).
+        out = self.emit_set_loc(out);
+    }
     if (call_frame > 0) {
         out = out + "\tsubq $" + call_frame.to_string() + ", %rsp\n";
         var p = 0;
@@ -1885,6 +2104,9 @@ pub fn emit_terminator(self: &var Self, term: mir::MirTerm) -> AsmText {
             out = out + "\tjmp .L" + self.symbol + "_bb" + fallback.to_string() + "\n";
         }
         case TReturn(value) => {
+            // Pop before loading the return value: the runtime call clobbers
+            // caller-saved registers, including `%rax`.
+            out = out + self.emit_frame_pop();
             match (value) {
                 case some(reg) => {
                     if (!mir::mir_ty_is_unit(self.function.ret)) {
@@ -1913,11 +2135,14 @@ pub fn emit_function(
     function: mir::MirFunction,
     strings: [String],
     abi: target::TargetAbi,
+    instrumented: Bool,
+    frame_label: String,
 ) -> AsmText {
     match (sanitize_symbol(function.symbol)) {
         case none => { return asm_error("E4008: empty symbol in MIR"); }
         case some(symbol) => {
-            var emitter = fn_emitter_new(function, strings, abi, symbol);
+            var emitter = fn_emitter_new(function, strings, abi, symbol,
+                instrumented, frame_label);
             return emitter.emit();
         }
     }

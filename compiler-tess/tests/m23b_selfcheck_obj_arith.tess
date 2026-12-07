@@ -53,7 +53,7 @@ pub fn main() -> Unit {
         }
         return;
     }
-    let emitted = asm::emit_program(lowered.program, false, false);
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "arith.tess");
     if (emitted.errors.len() > 0) {
         var e = 0;
         while (e < emitted.errors.len()) {

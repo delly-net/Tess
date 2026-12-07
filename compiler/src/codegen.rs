@@ -165,8 +165,13 @@ pub fn generate_test_runner_with(
         .iter()
         .filter(|decl| matches!(decl, crate::ast::Decl::Test(_)))
         .count();
-    backend::x86_64::emit_test_program(&module, options.json_errors, test_count)
-        .map_err(|message| vec![Diagnostic::error("E4008", message, program.span)])
+    backend::x86_64::emit_test_program_with_source(
+        &module,
+        options.json_errors,
+        test_count,
+        &options.source_file,
+    )
+    .map_err(|message| vec![Diagnostic::error("E4008", message, program.span)])
 }
 
 /// Generate x86-64 assembly for a typed program.
@@ -229,10 +234,14 @@ pub fn generate_assembly(
         backend::x86_64::emit_program_debug(
             &module,
             options.json_errors,
-            &crate::debug::display_file(&options.source_file),
+            &options.source_file,
         )
     } else {
-        backend::x86_64::emit_program(&module, options.json_errors)
+        backend::x86_64::emit_program_with_source(
+            &module,
+            options.json_errors,
+            &options.source_file,
+        )
     }
     .map_err(|message| vec![Diagnostic::error("E4008", message, program.span)])?;
     assembly.push_str(&extra);
@@ -441,10 +450,15 @@ pub fn build_test_executable_with(
             &module,
             options.json_errors,
             test_count,
-            &crate::debug::display_file(&options.source_file),
+            &options.source_file,
         )
     } else {
-        backend::x86_64::emit_test_program(&module, options.json_errors, test_count)
+        backend::x86_64::emit_test_program_with_source(
+            &module,
+            options.json_errors,
+            test_count,
+            &options.source_file,
+        )
     }
     .map_err(|message| {
         BuildError::Diagnostics(vec![Diagnostic::error("E4008", message, program.span)])

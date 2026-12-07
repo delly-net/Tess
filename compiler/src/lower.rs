@@ -62,29 +62,19 @@ pub fn lower_program_with_externs(
         extern_names,
         extern_symbols,
         false,
-        false,
     )
 }
 
-/// Lower a typed program with MIR `source_loc` markers (v0.5 M22E).
-///
-/// The markers are consumed by the self-hosted DWARF line-table writer and are
-/// not emitted for ordinary builds, so `--emit-mir` output is unchanged unless
-/// `--debug` is requested.
+/// Lower a typed program. `source_loc` markers are always emitted (v0.5 M24
+/// fourth slice) so panic reports work without `--debug`; this entry point is
+/// retained for call-site compatibility and produces the same MIR as
+/// [`lower_program`].
 pub fn lower_program_debug(
     program: &Program,
     table: &TypeTable,
     target: &str,
 ) -> Result<MirProgram, Vec<Diagnostic>> {
-    lower_program_impl(
-        program,
-        table,
-        target,
-        &HashSet::new(),
-        &HashMap::new(),
-        false,
-        true,
-    )
+    lower_program(program, table, target)
 }
 
 /// Lower a typed program for `tessc test` (v0.5 M22C).
@@ -105,25 +95,17 @@ pub fn lower_test_program(
         &HashSet::new(),
         &HashMap::new(),
         true,
-        false,
     )
 }
 
-/// Lower root-module test blocks with MIR `source_loc` markers (v0.5 M22E).
+/// Lower root-module test blocks. Produces the same MIR as
+/// [`lower_test_program`] (v0.5 M24 fourth slice).
 pub fn lower_test_program_debug(
     program: &Program,
     table: &TypeTable,
     target: &str,
 ) -> Result<MirProgram, Vec<Diagnostic>> {
-    lower_program_impl(
-        program,
-        table,
-        target,
-        &HashSet::new(),
-        &HashMap::new(),
-        true,
-        true,
-    )
+    lower_test_program(program, table, target)
 }
 
 fn lower_program_impl(
@@ -133,7 +115,6 @@ fn lower_program_impl(
     extern_names: &HashSet<String>,
     extern_symbols: &HashMap<String, String>,
     include_tests: bool,
-    debug_locs: bool,
 ) -> Result<MirProgram, Vec<Diagnostic>> {
     let decls = DeclInfo::collect(program);
     let mut module = MirProgram::new(target);
@@ -166,7 +147,6 @@ fn lower_program_impl(
                     extern_symbols,
                     &mut module,
                     &mut diagnostics,
-                    debug_locs,
                     &lambda_seq,
                     &mono,
                     HashMap::new(),
@@ -196,7 +176,6 @@ fn lower_program_impl(
                         extern_symbols,
                         &mut module,
                         &mut diagnostics,
-                        debug_locs,
                         &lambda_seq,
                         &mono,
                         HashMap::new(),
@@ -214,7 +193,6 @@ fn lower_program_impl(
                     extern_symbols,
                     &mut module,
                     &mut diagnostics,
-                    debug_locs,
                     &lambda_seq,
                     &mono,
                 );
@@ -499,8 +477,6 @@ struct Lowerer<'a> {
     unsafe_depth: usize,
     /// Compiler-injected extern name -> platform symbol (build-runtime only).
     extern_symbols: &'a HashMap<String, String>,
-    /// Emit `MirInstr::SourceLoc` markers for the DWARF line table (M22E).
-    debug_locs: bool,
     /// Program-wide ordinal for non-capturing lambdas (M23C 26th slice).
     lambda_seq: &'a Cell<usize>,
     /// Raised lambda and monomorphised functions, appended after the enclosing
@@ -523,7 +499,6 @@ fn lower_function(
     extern_symbols: &HashMap<String, String>,
     module: &mut MirProgram,
     diagnostics: &mut Vec<Diagnostic>,
-    debug_locs: bool,
     lambda_seq: &Cell<usize>,
     mono: &MonoState,
     generic_subst: HashMap<String, MirTy>,
@@ -561,7 +536,6 @@ fn lower_function(
         },
         unsafe_depth: 0,
         extern_symbols,
-        debug_locs,
         lambda_seq,
         pending: Vec::new(),
         generic_subst: generic_subst.clone(),
@@ -582,11 +556,9 @@ fn lower_function(
         diagnostics.push(diagnostic);
         return;
     }
-    if debug_locs {
-        lowerer.emit(MirInstr::SourceLoc {
-            span: function.span,
-        });
-    }
+    lowerer.emit(MirInstr::SourceLoc {
+        span: function.span,
+    });
 
     if let Err(diagnostic) = lowerer.lower_block(&function.body, true) {
         diagnostics.push(diagnostic);
@@ -624,7 +596,6 @@ fn lower_test(
     extern_symbols: &HashMap<String, String>,
     module: &mut MirProgram,
     diagnostics: &mut Vec<Diagnostic>,
-    debug_locs: bool,
     lambda_seq: &Cell<usize>,
     mono: &MonoState,
 ) {
@@ -654,15 +625,12 @@ fn lower_test(
         },
         unsafe_depth: 0,
         extern_symbols,
-        debug_locs,
         lambda_seq,
         pending: Vec::new(),
         generic_subst: HashMap::new(),
         mono,
     };
-    if debug_locs {
-        lowerer.emit(MirInstr::SourceLoc { span: test.span });
-    }
+    lowerer.emit(MirInstr::SourceLoc { span: test.span });
 
     if let Err(diagnostic) = lowerer.lower_block(&test.body, true) {
         diagnostics.push(diagnostic);
@@ -960,7 +928,6 @@ impl<'a> Lowerer<'a> {
             },
             unsafe_depth: 0,
             extern_symbols: self.extern_symbols,
-            debug_locs: self.debug_locs,
             lambda_seq: self.lambda_seq,
             pending: Vec::new(),
             generic_subst: subst,
@@ -1027,11 +994,9 @@ impl<'a> Lowerer<'a> {
             .map_err(|message| Diagnostic::error("E4008", message, function.ret.span))?;
         child.function.ret = ret;
         child.install_params(&function.params, None)?;
-        if self.debug_locs {
-            child.emit(MirInstr::SourceLoc {
-                span: function.span,
-            });
-        }
+        child.emit(MirInstr::SourceLoc {
+            span: function.span,
+        });
         child.lower_block(&function.body, true)?;
         if !child.is_terminated() && child.function.ret == MirTy::Unit {
             child.terminate(Terminator::Return(None));
@@ -1284,16 +1249,13 @@ impl<'a> Lowerer<'a> {
             },
             unsafe_depth: 0,
             extern_symbols: self.extern_symbols,
-            debug_locs: self.debug_locs,
             lambda_seq: self.lambda_seq,
             pending: Vec::new(),
             generic_subst: self.generic_subst.clone(),
             mono: self.mono,
         };
         let param_types = child.install_params(params, self.self_type.as_deref())?;
-        if self.debug_locs {
-            child.emit(MirInstr::SourceLoc { span: expr.span });
-        }
+        child.emit(MirInstr::SourceLoc { span: expr.span });
         child.lower_block(body, true)?;
         if !child.is_terminated() && child.function.ret == MirTy::Unit {
             child.terminate(Terminator::Return(None));
@@ -1630,11 +1592,9 @@ impl<'a> Lowerer<'a> {
             if self.is_terminated() {
                 break;
             }
-            if self.debug_locs {
-                self.emit(MirInstr::SourceLoc {
-                    span: stmt_span(stmt),
-                });
-            }
+            self.emit(MirInstr::SourceLoc {
+                span: stmt_span(stmt),
+            });
             self.lower_stmt(stmt)?;
         }
         if new_scope {

@@ -469,7 +469,8 @@ pub fn analyze_asm_root(
         eprintln("tess: " + lowered.error);
         return false;
     }
-    let emitted = asm::emit_program(lowered.program, options.debug, options.json_errors);
+    let emitted = asm::emit_program_with_source(lowered.program, options.debug,
+        options.json_errors, path);
     if (emitted.errors.len() > 0) {
         var i = 0;
         while (i < emitted.errors.len()) {
@@ -584,8 +585,8 @@ pub fn analyze_obj_root(
             eprintln("tess: " + plugin_lowered.error);
             return false;
         }
-        emitted = asm::emit_program(plugin_lowered.program, options.debug,
-            options.json_errors);
+        emitted = asm::emit_program_with_source(plugin_lowered.program, options.debug,
+            options.json_errors, path);
         emitted.text = emitted.text + plugin_lowered.extra;
     } else {
         var lowered = lower::lower_program(loaded.graph.lowered, host_target);
@@ -602,10 +603,11 @@ pub fn analyze_obj_root(
             }
             return false;
         }
-        emitted = asm::emit_program(lowered.program, options.debug, options.json_errors);
+        emitted = asm::emit_program_with_source(lowered.program, options.debug,
+            options.json_errors, path);
         if (options.test_mode) {
-            emitted = asm::emit_test_program(lowered.program, options.json_errors,
-                lowered.test_count);
+            emitted = asm::emit_test_program_with_source(lowered.program,
+                options.json_errors, lowered.test_count, path);
         }
     }
     if (emitted.errors.len() > 0) {

@@ -108,9 +108,31 @@ enum Wrapper {
     Tests(usize),
 }
 
-/// Emit a complete assembly unit for `program`.
+/// Emit a complete assembly unit for `program` without panic instrumentation.
+///
+/// Synthetic/lowered fixtures that have no real file on disk use this entry
+/// point; the CLI always uses [`emit_program_with_source`] so panic reports
+/// carry a file/line and a Tess stack.
 pub fn emit_program(program: &MirProgram, json_errors: bool) -> Result<String, String> {
-    emit_program_impl(program, json_errors, Wrapper::Main, None)
+    emit_program_impl(program, json_errors, false, false, Wrapper::Main, None)
+}
+
+/// Emit a complete assembly unit with panic instrumentation (v0.5 M24 fourth
+/// slice): the source file's base name is embedded as a C string and every
+/// function pushes/pops a Tess stack frame.
+pub fn emit_program_with_source(
+    program: &MirProgram,
+    json_errors: bool,
+    source_file: &str,
+) -> Result<String, String> {
+    emit_program_impl(
+        program,
+        json_errors,
+        false,
+        true,
+        Wrapper::Main,
+        Some(source_file),
+    )
 }
 
 /// Emit a program unit with `.file`/`.loc` directives for DWARF (v0.5 M22E).
@@ -119,13 +141,21 @@ pub fn emit_program_debug(
     json_errors: bool,
     source_file: &str,
 ) -> Result<String, String> {
-    emit_program_impl(program, json_errors, Wrapper::Main, Some(source_file))
+    emit_program_impl(
+        program,
+        json_errors,
+        true,
+        true,
+        Wrapper::Main,
+        Some(source_file),
+    )
 }
 
 /// Emit a library/module assembly unit (no `main` entry point or wrapper).
-/// Used by `tessc build-runtime` (M21A).
+/// Used by `tessc build-runtime` (M21A). Panic instrumentation is disabled so
+/// runtime helpers such as `tess_frame_push` never recurse into themselves.
 pub fn emit_module(program: &MirProgram, json_errors: bool) -> Result<String, String> {
-    emit_program_impl(program, json_errors, Wrapper::None, None)
+    emit_program_impl(program, json_errors, false, false, Wrapper::None, None)
 }
 
 /// Emit a `tess test` executable (v0.5 M22C): the `test_count`
@@ -136,7 +166,31 @@ pub fn emit_test_program(
     json_errors: bool,
     test_count: usize,
 ) -> Result<String, String> {
-    emit_program_impl(program, json_errors, Wrapper::Tests(test_count), None)
+    emit_program_impl(
+        program,
+        json_errors,
+        false,
+        false,
+        Wrapper::Tests(test_count),
+        None,
+    )
+}
+
+/// Emit a `tess test` executable with panic instrumentation.
+pub fn emit_test_program_with_source(
+    program: &MirProgram,
+    json_errors: bool,
+    test_count: usize,
+    source_file: &str,
+) -> Result<String, String> {
+    emit_program_impl(
+        program,
+        json_errors,
+        false,
+        true,
+        Wrapper::Tests(test_count),
+        Some(source_file),
+    )
 }
 
 /// Emit a test executable with `.file`/`.loc` directives (v0.5 M22E).
@@ -149,6 +203,8 @@ pub fn emit_test_program_debug(
     emit_program_impl(
         program,
         json_errors,
+        true,
+        true,
         Wrapper::Tests(test_count),
         Some(source_file),
     )
@@ -157,6 +213,8 @@ pub fn emit_test_program_debug(
 fn emit_program_impl(
     program: &MirProgram,
     json_errors: bool,
+    debug: bool,
+    instrumented: bool,
     wrapper: Wrapper,
     source_file: Option<&str>,
 ) -> Result<String, String> {
@@ -192,20 +250,49 @@ fn emit_program_impl(
         }
     }
 
+    let display_file = if instrumented {
+        source_file.map(crate::debug::display_file)
+    } else {
+        None
+    };
+    let instrumented = display_file.is_some();
+    let mut functions: Vec<&MirFunction> = program.functions.iter().collect();
+    functions.sort_by(|left, right| left.symbol.cmp(&right.symbol));
     let strings = collect_strings(program);
     let mut out = String::new();
-    if let Some(file) = source_file {
-        writeln!(out, "\t.file 1 \"{}\"", escape_debug_path(file)).ok();
+    if debug {
+        if let Some(file) = &display_file {
+            writeln!(out, "\t.file 1 \"{}\"", escape_debug_path(file)).ok();
+        }
     }
     out.push_str("\t.text\n");
     emit_strings(&mut out, &strings);
     emit_globals(&mut out, program, &strings)?;
+    if let Some(file) = &display_file {
+        // Panic reports need C strings (NUL-terminated) for the logical file
+        // name and each function's display name (v0.5 M24 fourth slice).
+        out.push_str("\t.section .rodata\n");
+        emit_c_string(&mut out, ".Ltess_srcfile", file);
+        for (index, function) in functions.iter().enumerate() {
+            emit_c_string(
+                &mut out,
+                &format!(".Ltess_frame{index}"),
+                &frame_display_name(&function.symbol),
+            );
+        }
+    }
     out.push_str("\t.text\n");
 
-    let mut functions: Vec<&MirFunction> = program.functions.iter().collect();
-    functions.sort_by(|left, right| left.symbol.cmp(&right.symbol));
-    for function in functions {
-        FnEmitter::new(function, &strings, source_file.is_some(), abi)?.emit(&mut out)?;
+    for (index, function) in functions.iter().enumerate() {
+        FnEmitter::new(
+            function,
+            &strings,
+            debug,
+            instrumented,
+            format!(".Ltess_frame{index}"),
+            abi,
+        )?
+        .emit(&mut out)?;
     }
 
     match wrapper {
@@ -323,6 +410,41 @@ fn emit_globals(
         };
     }
     Ok(())
+}
+
+/// Emit a NUL-terminated C string in the current `.rodata` section.
+fn emit_c_string(out: &mut String, label: &str, text: &str) {
+    writeln!(out, "{label}:").ok();
+    let bytes = text.as_bytes();
+    out.push_str("\t.byte ");
+    for (position, byte) in bytes.iter().enumerate() {
+        if position > 0 {
+            out.push_str(", ");
+        }
+        write!(out, "{byte}").ok();
+    }
+    if !bytes.is_empty() {
+        out.push_str(", ");
+    }
+    out.push_str("0\n");
+}
+
+/// Tess stack-frame display name derived from the MIR symbol.
+///
+/// Mirrors the bootstrap `130_asm.tess` helper so both backends emit the same
+/// `.rodata` bytes: `tess_fn_outer__I64` -> `outer`,
+/// `tess_m_Counter_inc` -> `Counter.inc`, other symbols unchanged.
+fn frame_display_name(symbol: &str) -> String {
+    if let Some(rest) = symbol.strip_prefix("tess_fn_") {
+        return rest.split("__").next().unwrap_or(rest).to_string();
+    }
+    if let Some(rest) = symbol.strip_prefix("tess_m_") {
+        if let Some((ty, method)) = rest.rsplit_once('_') {
+            return format!("{ty}.{method}");
+        }
+        return rest.to_string();
+    }
+    symbol.to_string()
 }
 
 fn emit_main_wrapper(out: &mut String, json_errors: bool, result_main: bool, abi: TargetAbi) {
@@ -502,6 +624,14 @@ struct FnEmitter<'a> {
     epilogue: String,
     /// Emit `.loc` directives from `MirInstr::SourceLoc` (v0.5 M22E).
     debug: bool,
+    /// Maintain the panic location/frame state inline (v0.5 M24 fourth slice).
+    instrumented: bool,
+    /// `.rodata` label with this function's C-string display name.
+    frame_label: String,
+    /// Declared line pushed with the Tess frame.
+    frame_line: u32,
+    /// Most recent `SourceLoc`, used for panic reports.
+    current_loc: Option<(u32, u32)>,
     /// Target calling convention (v0.5 M22M adds Win64).
     abi: TargetAbi,
     /// `(block, instruction) -> [(slot, is_start)]` for `.tessdbgscope`
@@ -514,6 +644,8 @@ impl<'a> FnEmitter<'a> {
         function: &'a MirFunction,
         strings: &'a BTreeMap<String, usize>,
         debug: bool,
+        instrumented: bool,
+        frame_label: String,
         abi: TargetAbi,
     ) -> Result<Self, String> {
         let symbol = sanitize_symbol(&function.symbol)?;
@@ -574,6 +706,10 @@ impl<'a> FnEmitter<'a> {
             unique: 0,
             epilogue: String::new(),
             debug,
+            instrumented,
+            frame_label,
+            frame_line: function.span.start.line,
+            current_loc: None,
             abi,
             scope_marks,
         })
@@ -605,6 +741,64 @@ impl<'a> FnEmitter<'a> {
         format!(".L{}_{}_{}", self.symbol, label, self.unique)
     }
 
+    /// `tess_set_loc(<file>, line, column)` for the current statement (v0.5
+    /// M24 fourth slice). No-op for uninstrumented modules.
+    fn emit_set_loc(&self, out: &mut String) {
+        if !self.instrumented {
+            return;
+        }
+        let Some((line, column)) = self.current_loc else {
+            return;
+        };
+        // The panic state lives in the platform shim's exported `.data`
+        // block. Writing it inline avoids calls in function prologues, which
+        // are not safe in the Win64 self-hosted backend (v0.5 M24 fourth
+        // slice).
+        out.push_str("\tleaq tess_panic_state_area(%rip), %rax\n");
+        out.push_str("\tleaq .Ltess_srcfile(%rip), %rcx\n");
+        out.push_str("\tmovq %rcx, (%rax)\n");
+        writeln!(out, "\tmovl ${line}, %ecx").ok();
+        out.push_str("\tmovq %rcx, 8(%rax)\n");
+        writeln!(out, "\tmovl ${column}, %ecx").ok();
+        out.push_str("\tmovq %rcx, 16(%rax)\n");
+    }
+
+    /// Push this function's Tess stack frame at entry, inline.
+    fn emit_frame_push(&mut self, out: &mut String) {
+        if !self.instrumented {
+            return;
+        }
+        let skip = self.fresh("frame_push");
+        out.push_str("\tleaq tess_panic_state_area(%rip), %rax\n");
+        out.push_str("\tmovq 32(%rax), %rcx\n");
+        out.push_str("\tcmpq $64, %rcx\n");
+        writeln!(out, "\tjae {skip}").ok();
+        out.push_str("\tleaq tess_panic_frame_names(%rip), %rdx\n");
+        writeln!(out, "\tleaq {}(%rip), %r8", self.frame_label).ok();
+        out.push_str("\tmovq %r8, (%rdx, %rcx, 8)\n");
+        out.push_str("\tleaq tess_panic_frame_lines(%rip), %rdx\n");
+        writeln!(out, "\tmovl ${}, %r8d", self.frame_line).ok();
+        out.push_str("\tmovq %r8, (%rdx, %rcx, 8)\n");
+        out.push_str("\taddq $1, %rcx\n");
+        out.push_str("\tmovq %rcx, 32(%rax)\n");
+        writeln!(out, "{skip}:").ok();
+    }
+
+    /// Pop the frame on a normal return, inline (panics exit the process).
+    fn emit_frame_pop(&mut self, out: &mut String) {
+        if !self.instrumented {
+            return;
+        }
+        let skip = self.fresh("frame_pop");
+        out.push_str("\tleaq tess_panic_state_area(%rip), %rax\n");
+        out.push_str("\tmovq 32(%rax), %rcx\n");
+        out.push_str("\ttestq %rcx, %rcx\n");
+        writeln!(out, "\tje {skip}").ok();
+        out.push_str("\tsubq $1, %rcx\n");
+        out.push_str("\tmovq %rcx, 32(%rax)\n");
+        writeln!(out, "{skip}:").ok();
+    }
+
     fn emit(&mut self, out: &mut String) -> Result<(), String> {
         let frame = align16(self.saved_bytes() + 8 * (self.reg_count as usize + self.local_count));
         self.epilogue = format!(".L{}_ret", self.symbol);
@@ -625,6 +819,7 @@ impl<'a> FnEmitter<'a> {
             out.push_str("\tmovq %rdi, -8(%rbp)\n\tmovq %rsi, -16(%rbp)\n");
         }
         self.emit_param_stores(out)?;
+        self.emit_frame_push(out);
         if self.debug {
             self.emit_debug_vars(out);
         }
@@ -983,6 +1178,14 @@ impl<'a> FnEmitter<'a> {
                 let ok = self.fresh("bounds");
                 out.push_str("\tcmpq %rdx, %rcx\n");
                 writeln!(out, "\tjb {ok}").ok();
+                // `tess_set_loc` clobbers caller-saved registers, so reload
+                // the array/index after recording the location.
+                if self.instrumented {
+                    self.emit_set_loc(out);
+                    self.load(out, *array, "%rax");
+                    out.push_str("\tmovq (%rax), %rdx\n");
+                    self.load(out, *index, "%rcx");
+                }
                 writeln!(
                     out,
                     "\tmovq %rcx, {}\n\tmovq %rdx, {}\n\tcall tess_panic_bounds",
@@ -1007,6 +1210,12 @@ impl<'a> FnEmitter<'a> {
                 let ok = self.fresh("bounds");
                 out.push_str("\tcmpq %rdx, %rcx\n");
                 writeln!(out, "\tjb {ok}").ok();
+                if self.instrumented {
+                    self.emit_set_loc(out);
+                    self.load(out, *array, "%rax");
+                    out.push_str("\tmovq (%rax), %rdx\n");
+                    self.load(out, *index, "%rcx");
+                }
                 writeln!(
                     out,
                     "\tmovq %rcx, {}\n\tmovq %rdx, {}\n\tcall tess_panic_bounds",
@@ -1064,6 +1273,8 @@ impl<'a> FnEmitter<'a> {
                 ret,
             } => self.emit_call(out, symbol, args, *dst, ret, None),
             MirInstr::SourceLoc { span } => {
+                self.current_loc =
+                    Some((span.start.line.max(1), span.start.column.max(1)));
                 if self.debug {
                     writeln!(
                         out,
@@ -1194,6 +1405,7 @@ impl<'a> FnEmitter<'a> {
                         let ok = self.fresh("mul_ok");
                         out.push_str("\ttestq %rdx, %rdx\n");
                         writeln!(out, "\tje {ok}").ok();
+                        self.emit_set_loc(out);
                         out.push_str("\tcall tess_panic_overflow\n");
                         writeln!(out, "{ok}:").ok();
                     }
@@ -1203,6 +1415,7 @@ impl<'a> FnEmitter<'a> {
                 let zero_ok = self.fresh("div_ok");
                 out.push_str("\ttestq %rcx, %rcx\n");
                 writeln!(out, "\tjne {zero_ok}").ok();
+                self.emit_set_loc(out);
                 out.push_str("\tcall tess_panic_div_zero\n");
                 writeln!(out, "{zero_ok}:").ok();
                 if signed {
@@ -1212,6 +1425,7 @@ impl<'a> FnEmitter<'a> {
                     writeln!(out, "\tjne {min_ok}").ok();
                     out.push_str("\tcmpq $-1, %rcx\n");
                     writeln!(out, "\tjne {min_ok}").ok();
+                    self.emit_set_loc(out);
                     out.push_str("\tcall tess_panic_overflow\n");
                     writeln!(out, "{min_ok}:").ok();
                     out.push_str("\tcqto\n\tidivq %rcx\n");
@@ -1264,11 +1478,13 @@ impl<'a> FnEmitter<'a> {
             writeln!(out, "\tmovabsq ${max}, %rdx").ok();
             out.push_str("\tcmpq %rdx, %rax\n");
             writeln!(out, "\tjle {ok}_upper").ok();
+            self.emit_set_loc(out);
             out.push_str("\tcall tess_panic_overflow\n");
             writeln!(out, "{ok}_upper:").ok();
             writeln!(out, "\tmovabsq ${min}, %rdx").ok();
             out.push_str("\tcmpq %rdx, %rax\n");
             writeln!(out, "\tjge {ok}").ok();
+            self.emit_set_loc(out);
             out.push_str("\tcall tess_panic_overflow\n");
             writeln!(out, "{ok}:").ok();
         } else {
@@ -1276,6 +1492,7 @@ impl<'a> FnEmitter<'a> {
             writeln!(out, "\tmovabsq ${max}, %rdx").ok();
             out.push_str("\tcmpq %rdx, %rax\n");
             writeln!(out, "\tjbe {ok}").ok();
+            self.emit_set_loc(out);
             out.push_str("\tcall tess_panic_overflow\n");
             writeln!(out, "{ok}:").ok();
         }
@@ -1288,6 +1505,7 @@ impl<'a> FnEmitter<'a> {
         } else {
             writeln!(out, "\tjnc {ok}").ok();
         }
+        self.emit_set_loc(out);
         out.push_str("\tcall tess_panic_overflow\n");
         writeln!(out, "{ok}:").ok();
     }
@@ -1473,6 +1691,12 @@ impl<'a> FnEmitter<'a> {
             Some(symbol) => Some(resolve_symbol(symbol)?),
             None => None,
         };
+        let panic_call = symbol.as_deref() == Some("tess_panic");
+        if panic_call {
+            // Record the statement location before `tess_panic` clobbers the
+            // argument registers (v0.5 M24 fourth slice).
+            self.emit_set_loc(out);
+        }
         let symbol = match symbol {
             Some(symbol) => Some(sanitize_symbol(&symbol)?),
             None => None,
@@ -1583,6 +1807,9 @@ impl<'a> FnEmitter<'a> {
                 writeln!(out, "\tjmp .L{}_bb{default}", self.symbol).ok();
             }
             Terminator::Return(value) => {
+                // Pop before loading the return value: the runtime call
+                // clobbers caller-saved registers, including `%rax`.
+                self.emit_frame_pop(out);
                 if let Some(value) = value {
                     if !matches!(self.function.ret, MirTy::Unit) {
                         self.load(out, *value, "%rax");
