@@ -1295,8 +1295,56 @@ impl Checker {
                 vec_sort_params, ty::Ty::TUnit),
         });
         self.modules.push(ModuleInfo { name: "std::vec", functions: vec_fns });
-        let empty_map: [ModuleFn] = [];
-        self.modules.push(ModuleInfo { name: "std::map", functions: empty_map });
+        // `std::map` (v0.5 M23C twenty-ninth slice): module-qualified calls on
+        // the opaque `Map<K, V>` heap value. Mirrors the reference checker;
+        // MIR lowering validates the supported key/value subset and fails
+        // closed with `E4008` for everything else.
+        var map_fns: [ModuleFn] = [];
+        let map_key = ty::Ty::TGeneric("K");
+        let map_val = ty::Ty::TGeneric("V");
+        let map_ty = ty::Ty::TStruct("Map", [map_key, map_val]);
+        let map_new_generics: [String] = ["K", "V"];
+        var map_new_params: [ty::Ty] = [];
+        map_fns.push(ModuleFn {
+            name: "new",
+            info: generic_fn("new", map_new_generics, map_new_params, map_ty),
+        });
+        let map_insert_generics: [String] = ["K", "V"];
+        let map_insert_params: [ty::Ty] = [map_ty, map_key, map_val];
+        map_fns.push(ModuleFn {
+            name: "insert",
+            info: generic_fn("insert", map_insert_generics,
+                map_insert_params, ty::Ty::TUnit),
+        });
+        let map_get_generics: [String] = ["K", "V"];
+        let map_get_params: [ty::Ty] = [map_ty, map_key];
+        map_fns.push(ModuleFn {
+            name: "get",
+            info: generic_fn("get", map_get_generics,
+                map_get_params, ty::Ty::TOption(map_val)),
+        });
+        let map_remove_generics: [String] = ["K", "V"];
+        let map_remove_params: [ty::Ty] = [map_ty, map_key];
+        map_fns.push(ModuleFn {
+            name: "remove",
+            info: generic_fn("remove", map_remove_generics,
+                map_remove_params, ty::Ty::TUnit),
+        });
+        let map_len_generics: [String] = ["K", "V"];
+        let map_len_params: [ty::Ty] = [map_ty];
+        map_fns.push(ModuleFn {
+            name: "len",
+            info: generic_fn("len", map_len_generics,
+                map_len_params, ty::Ty::TInt("Int64")),
+        });
+        let map_keys_generics: [String] = ["K", "V"];
+        let map_keys_params: [ty::Ty] = [map_ty];
+        map_fns.push(ModuleFn {
+            name: "keys",
+            info: generic_fn("keys", map_keys_generics,
+                map_keys_params, ty::Ty::TArray(map_key)),
+        });
+        self.modules.push(ModuleInfo { name: "std::map", functions: map_fns });
         return;
     }
 
@@ -1927,6 +1975,16 @@ impl Checker {
                 return some(ty::Ty::TErr);
             }
             return some(ty::Ty::TResult(args[0], args[1]));
+        }
+        // `Map<K, V>` is an opaque built-in heap value modelled as an
+        // undeclared struct, mirroring the reference `builtin_type`
+        // (v0.5 M23C twenty-ninth slice).
+        if (name == "Map") {
+            if (args.len() != 2) {
+                self.error("E4002", "`Map` expects exactly 2 type arguments", span);
+                return some(ty::Ty::TErr);
+            }
+            return some(ty::Ty::TStruct("Map", [args[0], args[1]]));
         }
         return none;
     }

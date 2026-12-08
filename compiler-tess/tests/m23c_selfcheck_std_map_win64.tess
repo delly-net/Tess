@@ -1,0 +1,45 @@
+/// M23C twenty-ninth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/std_map.tess` (the source
+/// is embedded verbatim), runs the bootstrap lowering and assembly emitter for
+/// `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust integration
+/// test compares it with the reference backend's emission for the same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "import std::map;\n\nfn main() -> Unit {\n    var ints: Map<String, Int> = map::new();\n    map::insert(ints, \"a\", 1);\n    map::insert(ints, \"b\", 2);\n    map::insert(ints, \"a\", 3);\n    print(format(\"len {}\\n\", map::len(ints)));\n    print(format(\"get {}\\n\", map::get(ints, \"b\").unwrap()));\n    print(format(\"missing {}\\n\", map::get(ints, \"z\").is_none()));\n    let keys: [String] = map::keys(ints);\n    print(format(\"keys {} {}\\n\", keys[0], keys[1]));\n    map::remove(ints, \"a\");\n    print(format(\"after {}\\n\", map::len(ints)));\n    print(format(\"gone {}\", map::get(ints, \"a\").is_none()));\n\n    let names: Map<Int, String> = map::new();\n    map::insert(names, 10, \"ten\");\n    print(format(\"\\nname {}\\n\", map::get(names, 10).unwrap()));\n\n    let flags: Map<String, Bool> = map::new();\n    map::insert(flags, \"on\", true);\n    print(format(\"flag {}\\n\", map::get(flags, \"on\").unwrap()));\n\n    let ratios: Map<String, Float64> = map::new();\n    map::insert(ratios, \"half\", 0.5);\n    print(format(\"ratio {}\\n\", map::get(ratios, \"half\").unwrap()));\n\n    let marks: Map<String, Char> = map::new();\n    map::insert(marks, \"x\", 'x');\n    print(format(\"mark {}\\n\", map::get(marks, \"x\").unwrap()));\n\n    let bytes: Map<String, UInt8> = map::new();\n    let byte: UInt8 = 200;\n    map::insert(bytes, \"b\", byte);\n    print(format(\"byte {}\\n\", map::get(bytes, \"b\").unwrap()));\n\n    let empty: Map<String, Int> = map::new();\n    print(format(\"empty {} \", map::len(empty)));\n    print(format(\"{}\\n\", map::get(empty, \"x\").is_none()));\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

@@ -883,7 +883,58 @@ impl Checker {
             generic_fn(vec!["T"], vec![array_ty], unit.clone()),
         );
         self.modules.insert("std::vec".to_string(), vec_mod);
-        self.modules.insert("std::map".to_string(), HashMap::new());
+
+        // `std::map` (v0.5 M23C twenty-ninth slice): module-qualified calls on
+        // the opaque `Map<K, V>` heap value. Signatures are generic over the
+        // key/value types; MIR lowering validates the supported subset
+        // (`Int`/`String` keys and scalar/`String` values) and fails closed
+        // with `E4008` for everything else.
+        let key = Ty::Generic("K".to_string());
+        let val = Ty::Generic("V".to_string());
+        let map_ty = Ty::Struct("Map".to_string(), vec![key.clone(), val.clone()]);
+        let map_generics = vec!["K", "V"];
+        let mut map_mod = HashMap::new();
+        map_mod.insert(
+            "new".to_string(),
+            generic_fn(map_generics.clone(), Vec::new(), map_ty.clone()),
+        );
+        map_mod.insert(
+            "insert".to_string(),
+            generic_fn(
+                map_generics.clone(),
+                vec![map_ty.clone(), key.clone(), val.clone()],
+                unit.clone(),
+            ),
+        );
+        map_mod.insert(
+            "get".to_string(),
+            generic_fn(
+                map_generics.clone(),
+                vec![map_ty.clone(), key.clone()],
+                Ty::Option(Box::new(val.clone())),
+            ),
+        );
+        map_mod.insert(
+            "remove".to_string(),
+            generic_fn(
+                map_generics.clone(),
+                vec![map_ty.clone(), key.clone()],
+                unit.clone(),
+            ),
+        );
+        map_mod.insert(
+            "len".to_string(),
+            generic_fn(map_generics.clone(), vec![map_ty.clone()], int.clone()),
+        );
+        map_mod.insert(
+            "keys".to_string(),
+            generic_fn(
+                map_generics,
+                vec![map_ty],
+                Ty::Array(Box::new(key)),
+            ),
+        );
+        self.modules.insert("std::map".to_string(), map_mod);
     }
 
     // -----------------------------------------------------------------------
@@ -1277,6 +1328,20 @@ impl Checker {
                 Some(Ty::Result(
                     Box::new(args[0].clone()),
                     Box::new(args[1].clone()),
+                ))
+            }
+            // `Map<K, V>` is an opaque built-in heap value (v0.5 M23C
+            // twenty-ninth slice). It is modelled as an undeclared `Ty::Struct`
+            // like `Error`/`Output`/`Module`, so MIR lowering represents it as
+            // a pointer without adding a dedicated type variant.
+            "Map" => {
+                if args.len() != 2 {
+                    self.error("E4002", "`Map` expects exactly 2 type arguments", span);
+                    return Some(Ty::Error);
+                }
+                Some(Ty::Struct(
+                    "Map".to_string(),
+                    vec![args[0].clone(), args[1].clone()],
                 ))
             }
             _ => None,

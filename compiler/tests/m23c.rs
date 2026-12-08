@@ -2883,6 +2883,172 @@ fn bootstrap_std_vec_emit_is_deterministic() {
     assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
 }
 
+// ---------------------------------------------------------------------------
+// M23C twenty-ninth slice: `std::map` module-qualified calls
+// (new/insert/get/remove/len/keys; Int/String keys, scalar/String values)
+// ---------------------------------------------------------------------------
+
+fn std_map_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("std_map.tess")
+}
+
+const STD_MAP_OUTPUT: &str = "len 2\nget 2\nmissing true\nkeys a b\nafter 1\ngone true\n\
+name ten\nflag true\nratio 0.5\nmark x\nbyte 200\nempty 0 true\n";
+
+#[test]
+fn bootstrap_std_map_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-map-mir");
+    let source = std_map_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(actual, expected, "bootstrap MIR differs for std::map fixture");
+}
+
+#[test]
+fn bootstrap_std_map_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-map-asm");
+    let source = std_map_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for std::map fixture"
+    );
+}
+
+#[test]
+fn bootstrap_std_map_win64_asm_matches_reference() {
+    let dir = temp_dir("std-map-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_std_map_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&std_map_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for std::map fixture"
+    );
+}
+
+#[test]
+fn bootstrap_std_map_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-map-run");
+    let source = std_map_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, STD_MAP_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app).output().expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), STD_MAP_OUTPUT);
+}
+
+#[test]
+fn bootstrap_std_map_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-map-deterministic");
+    let source = std_map_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(first_asm, second_asm, "bootstrap assembly is not deterministic");
+}
+
+#[test]
+fn bootstrap_std_map_unsupported_key_fails_closed() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-map-bad-key");
+    let source = dir.join("std_map_bad_key.tess");
+    fs::write(
+        &source,
+        "import std::map;\n\nfn main() -> Unit {\n\
+         \x20   let values: Map<Bool, Int> = map::new();\n\
+         \x20   map::insert(values, true, 1);\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write unsupported key fixture");
+    let output_path = dir.join("neg");
+    let result = Command::new(compiler)
+        .arg("build")
+        .arg("--emit-mir")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output_path)
+        .arg(&source)
+        .env("PATH", "")
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        !result.status.success(),
+        "`Map<Bool, Int>` must fail closed"
+    );
+    assert_eq!(result.status.code(), Some(1), "compile errors exit 1");
+    assert!(
+        !output_path.with_extension("mir").exists(),
+        "failed compilation must not leave a partial MIR file"
+    );
+}
+
+#[test]
+fn bootstrap_std_map_unsupported_value_fails_closed() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-map-bad-value");
+    let source = dir.join("std_map_bad_value.tess");
+    fs::write(
+        &source,
+        "import std::map;\n\nfn main() -> Unit {\n\
+         \x20   let values: Map<String, Int32> = map::new();\n\
+         \x20   map::insert(values, \"a\", 1);\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write unsupported value fixture");
+    let output_path = dir.join("neg");
+    let result = Command::new(compiler)
+        .arg("build")
+        .arg("--emit-mir")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output_path)
+        .arg(&source)
+        .env("PATH", "")
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        !result.status.success(),
+        "`Map<String, Int32>` must fail closed"
+    );
+    assert_eq!(result.status.code(), Some(1), "compile errors exit 1");
+    assert!(
+        !output_path.with_extension("mir").exists(),
+        "failed compilation must not leave a partial MIR file"
+    );
+}
+
 #[test]
 fn bootstrap_std_map_call_fails_closed() {
     let compiler = bootstrap_compiler();
@@ -2891,8 +3057,8 @@ fn bootstrap_std_map_call_fails_closed() {
     fs::write(
         &source,
         "import std::map;\n\nfn main() -> Unit {\n\
-         \x20   let values: [Int] = [];\n\
-         \x20   map::insert(values, 1, 2);\n\
+         \x20   let values: Map<String, Int> = map::new();\n\
+         \x20   map::sort(values);\n\
          \x20   print(\"done\\n\");\n\
          \x20   return;\n\
          }\n",
@@ -2911,7 +3077,7 @@ fn bootstrap_std_map_call_fails_closed() {
         .expect("run bootstrap build");
     assert!(
         !result.status.success(),
-        "`std::map::insert` must fail closed"
+        "`std::map::sort` must fail closed"
     );
     assert_eq!(result.status.code(), Some(1), "compile errors exit 1");
     assert!(

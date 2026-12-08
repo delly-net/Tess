@@ -1,0 +1,42 @@
+import std::map;
+
+fn main() -> Unit {
+    var ints: Map<String, Int> = map::new();
+    map::insert(ints, "a", 1);
+    map::insert(ints, "b", 2);
+    map::insert(ints, "a", 3);
+    print(format("len {}\n", map::len(ints)));
+    print(format("get {}\n", map::get(ints, "b").unwrap()));
+    print(format("missing {}\n", map::get(ints, "z").is_none()));
+    let keys: [String] = map::keys(ints);
+    print(format("keys {} {}\n", keys[0], keys[1]));
+    map::remove(ints, "a");
+    print(format("after {}\n", map::len(ints)));
+    print(format("gone {}", map::get(ints, "a").is_none()));
+
+    let names: Map<Int, String> = map::new();
+    map::insert(names, 10, "ten");
+    print(format("\nname {}\n", map::get(names, 10).unwrap()));
+
+    let flags: Map<String, Bool> = map::new();
+    map::insert(flags, "on", true);
+    print(format("flag {}\n", map::get(flags, "on").unwrap()));
+
+    let ratios: Map<String, Float64> = map::new();
+    map::insert(ratios, "half", 0.5);
+    print(format("ratio {}\n", map::get(ratios, "half").unwrap()));
+
+    let marks: Map<String, Char> = map::new();
+    map::insert(marks, "x", 'x');
+    print(format("mark {}\n", map::get(marks, "x").unwrap()));
+
+    let bytes: Map<String, UInt8> = map::new();
+    let byte: UInt8 = 200;
+    map::insert(bytes, "b", byte);
+    print(format("byte {}\n", map::get(bytes, "b").unwrap()));
+
+    let empty: Map<String, Int> = map::new();
+    print(format("empty {} ", map::len(empty)));
+    print(format("{}\n", map::get(empty, "x").is_none()));
+    return;
+}

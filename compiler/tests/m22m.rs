@@ -130,6 +130,7 @@ fn build_runtime_produces_a_deterministic_coff_archive() {
         "format.obj",
         "fs.obj",
         "io.obj",
+        "map.obj",
         "mem.obj",
         "panic.obj",
         "path.obj",

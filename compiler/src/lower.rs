@@ -3003,6 +3003,7 @@ impl<'a> Lowerer<'a> {
                         "io" => self.lower_std_io(expr, function, args)?,
                         "dynlib" => self.lower_std_dynlib(expr, function, args)?,
                         "vec" => self.lower_std_vec(expr, function, args)?,
+                        "map" => self.lower_std_map(expr, function, args)?,
                         _ => None,
                     };
                     if let Some(lowered) = lowered {
@@ -4224,6 +4225,177 @@ impl<'a> Lowerer<'a> {
             &ret,
             expr.span,
         )?))
+    }
+
+    /// `std::map` module-qualified calls (v0.5 M23C twenty-ninth slice).
+    ///
+    /// The map value is an opaque heap pointer (`ptr<struct<Map<K,V>>>`); the
+    /// six operations lower to runtime calls. Supported keys are `Int` and
+    /// `String`; supported values are `Int`, `UInt8`, `Bool`, `Float64`,
+    /// `Char` and `String`. Any other combination fails closed with `E4008`
+    /// before emitting MIR, so the output never carries a partial function.
+    fn lower_std_map(
+        &mut self,
+        expr: &Expr,
+        function: &str,
+        args: &[Expr],
+    ) -> Result<Option<VReg>, Diagnostic> {
+        if !matches!(function, "new" | "insert" | "get" | "remove" | "len" | "keys") {
+            return Ok(None);
+        }
+        let map_ty = if function == "new" {
+            self.table.get(expr)
+        } else {
+            args.first().and_then(|arg| self.table.get(arg))
+        }
+        .ok_or_else(|| {
+            Diagnostic::error(
+                "E4008",
+                format!("cannot determine the `Map` type of `std::map::{function}`"),
+                expr.span,
+            )
+        })?;
+        let Some((key_ty, value_ty)) = map_key_value(&map_ty) else {
+            return Err(Diagnostic::error(
+                "E4008",
+                format!("`std::map::{function}` expects a `Map<K, V>` argument"),
+                expr.span,
+            ));
+        };
+        let key_mir = self.mir_ty_from_ty(key_ty).ok_or_else(|| {
+            Diagnostic::error(
+                "E4008",
+                "cannot lower the `Map` key type to MIR",
+                expr.span,
+            )
+        })?;
+        let value_mir = self.mir_ty_from_ty(value_ty).ok_or_else(|| {
+            Diagnostic::error(
+                "E4008",
+                "cannot lower the `Map` value type to MIR",
+                expr.span,
+            )
+        })?;
+        if !map_supported_key(&key_mir) {
+            return Err(Diagnostic::error(
+                "E4008",
+                format!("`Map` key type `{key_mir}` is not supported by the MIR backend yet"),
+                expr.span,
+            ));
+        }
+        if !map_supported_value(&value_mir) {
+            return Err(Diagnostic::error(
+                "E4008",
+                format!("`Map` value type `{value_mir}` is not supported by the MIR backend yet"),
+                expr.span,
+            ));
+        }
+        let map_mir = self.mir_ty_from_ty(&map_ty).ok_or_else(|| {
+            Diagnostic::error(
+                "E4008",
+                "cannot lower the `Map` type to MIR",
+                expr.span,
+            )
+        })?;
+        match function {
+            "new" => {
+                if !args.is_empty() {
+                    return Err(Diagnostic::error(
+                        "E4002",
+                        "`std::map::new` expects no arguments",
+                        expr.span,
+                    ));
+                }
+                let flag_value = if key_mir == MirTy::String { 1 } else { 0 };
+                let flag = self.temp();
+                self.emit(MirInstr::Const {
+                    dst: flag,
+                    ty: MirTy::I64,
+                    value: Const::Int(flag_value),
+                });
+                Ok(Some(self.call_value("tess_map_new", vec![flag], map_mir)))
+            }
+            "insert" => {
+                if args.len() != 3 {
+                    return Err(Diagnostic::error(
+                        "E4002",
+                        "`std::map::insert` expects 3 arguments",
+                        expr.span,
+                    ));
+                }
+                let map = self.lower_expr(&args[0], Some(&map_mir))?;
+                let key = self.lower_expr(&args[1], Some(&key_mir))?;
+                let value = self.lower_expr(&args[2], Some(&value_mir))?;
+                // `Float64` travels in an integer register because the runtime
+                // slot is an `i64`; the payload bytes survive the bitcast.
+                let value = if value_mir == MirTy::F64 {
+                    self.bitcast(value, MirTy::F64, MirTy::I64)
+                } else {
+                    value
+                };
+                Ok(Some(self.call_void(
+                    "tess_map_insert",
+                    vec![map, key, value],
+                )))
+            }
+            "get" => {
+                if args.len() != 2 {
+                    return Err(Diagnostic::error(
+                        "E4002",
+                        "`std::map::get` expects 2 arguments",
+                        expr.span,
+                    ));
+                }
+                let map = self.lower_expr(&args[0], Some(&map_mir))?;
+                let key = self.lower_expr(&args[1], Some(&key_mir))?;
+                let ret = self.expr_ty(expr, None).ok_or_else(|| {
+                    Diagnostic::error("E4008", "unknown call result type", expr.span)
+                })?;
+                Ok(Some(self.call_value("tess_map_get", vec![map, key], ret)))
+            }
+            "remove" => {
+                if args.len() != 2 {
+                    return Err(Diagnostic::error(
+                        "E4002",
+                        "`std::map::remove` expects 2 arguments",
+                        expr.span,
+                    ));
+                }
+                let map = self.lower_expr(&args[0], Some(&map_mir))?;
+                let key = self.lower_expr(&args[1], Some(&key_mir))?;
+                Ok(Some(self.call_void("tess_map_remove", vec![map, key])))
+            }
+            "len" => {
+                if args.len() != 1 {
+                    return Err(Diagnostic::error(
+                        "E4002",
+                        "`std::map::len` expects 1 argument",
+                        expr.span,
+                    ));
+                }
+                let map = self.lower_expr(&args[0], Some(&map_mir))?;
+                Ok(Some(self.call_value(
+                    "tess_map_len",
+                    vec![map],
+                    MirTy::I64,
+                )))
+            }
+            "keys" => {
+                if args.len() != 1 {
+                    return Err(Diagnostic::error(
+                        "E4002",
+                        "`std::map::keys` expects 1 argument",
+                        expr.span,
+                    ));
+                }
+                let map = self.lower_expr(&args[0], Some(&map_mir))?;
+                let ret = self.expr_ty(expr, None).ok_or_else(|| {
+                    Diagnostic::error("E4008", "unknown call result type", expr.span)
+                })?;
+                Ok(Some(self.call_value("tess_map_keys", vec![map], ret)))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn lower_std_string(
@@ -6008,6 +6180,31 @@ fn array_element_ty(ty: &MirTy) -> Option<MirTy> {
         },
         _ => None,
     }
+}
+
+/// Split a builtin `Map<K, V>` checker type into its key and value types
+/// (v0.5 M23C twenty-ninth slice).
+fn map_key_value(ty: &Ty) -> Option<(&Ty, &Ty)> {
+    match ty {
+        Ty::Struct(name, args) if name == "Map" && args.len() == 2 => {
+            Some((&args[0], &args[1]))
+        }
+        _ => None,
+    }
+}
+
+/// First-slice map key subset: `Int` and `String`.
+fn map_supported_key(ty: &MirTy) -> bool {
+    matches!(ty, MirTy::I64 | MirTy::String)
+}
+
+/// First-slice map value subset: `Int`, `UInt8`, `Bool`, `Float64`, `Char`
+/// and `String`.
+fn map_supported_value(ty: &MirTy) -> bool {
+    matches!(
+        ty,
+        MirTy::I64 | MirTy::U8 | MirTy::Bool | MirTy::F64 | MirTy::Char | MirTy::String
+    )
 }
 
 fn int_width(ty: &MirTy) -> u32 {

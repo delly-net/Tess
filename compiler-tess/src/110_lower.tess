@@ -15,6 +15,64 @@ import "15_ast.tess" as ast;
 import "70_sema.tess" as sema;
 import "100_mir.tess" as mir;
 
+/// Split `ptr<struct<Map<k,v>>>` into `[key, value]` (v0.5 M23C
+/// twenty-ninth slice).
+pub fn map_kv_ty(ty: mir::MirTy) -> [mir::MirTy]? {
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MStruct(name) => {
+                    if (!(name.starts_with("Map<") && name.ends_with(">"))) {
+                        return none;
+                    }
+                    let body = drop_last_char(drop_first_chars(name, 4));
+                    let parts = split_top_level(body, ",");
+                    if (parts.len() != 2) {
+                        return none;
+                    }
+                    var out: [mir::MirTy] = [];
+                    var i = 0;
+                    while (i < 2) {
+                        match (parse_mir_ty_text(parts[i])) {
+                            case some(value) => { out.push(value); }
+                            case none => { return none; }
+                        }
+                        i = i + 1;
+                    }
+                    return some(out);
+                }
+                default => {}
+            }
+        }
+        default => {}
+    }
+    return none;
+}
+
+/// First-slice map key subset: `Int` and `String`.
+pub fn map_key_supported(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MI64 => { return true; }
+        case MString => { return true; }
+        default => { return false; }
+    }
+}
+
+/// First-slice map value subset: `Int`, `UInt8`, `Bool`, `Float64`, `Char`
+/// and `String`.
+pub fn map_value_supported(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MI64 => { return true; }
+        case MU8 => { return true; }
+        case MBool => { return true; }
+        case MF64 => { return true; }
+        case MChar => { return true; }
+        case MString => { return true; }
+        default => { return false; }
+    }
+}
+
+
 pub struct MirFnSig {
     pub var name: String,
     pub var params: [mir::MirTy],
@@ -366,6 +424,27 @@ pub fn lower_type_expr_subst(
             // `ptr<struct<Error>>` in `Result` payloads.
             if (name == "Error") {
                 return some(mir::MirTy::MPtr(mir::MirTy::MStruct("Error")));
+            }
+            // `Map<K, V>` is an opaque heap value with a canonical struct
+            // name, mirroring the reference `resolve_type_expr` fallthrough
+            // (v0.5 M23C twenty-ninth slice).
+            if (name == "Map") {
+                if (args.len() != 2) {
+                    return none;
+                }
+                match (lower_type_expr_subst(args[0], structs, enums, self_type, subst)) {
+                    case some(key_ty) => {
+                        match (lower_type_expr_subst(args[1], structs, enums, self_type, subst)) {
+                            case some(value_ty) => {
+                                return some(mir::MirTy::MPtr(mir::MirTy::MStruct(
+                                    "Map<" + mir::mir_ty_text(key_ty) + ","
+                                    + mir::mir_ty_text(value_ty) + ">")));
+                            }
+                            case none => { return none; }
+                        }
+                    }
+                    case none => { return none; }
+                }
             }
             if (name == "Option") {
                 if (args.len() == 0) {
@@ -2370,6 +2449,11 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
                             case some(module) => {
                                 if (module == "vec") {
                                     match (self.vec_call_ty(path.segments[1].name, args)) {
+                                        case some(ty) => { return some(ty); }
+                                        case none => {}
+                                    }
+                                } else if (module == "map") {
+                                    match (self.map_call_ty(path.segments[1].name, args, hint)) {
                                         case some(ty) => { return some(ty); }
                                         case none => {}
                                     }
@@ -4690,6 +4774,18 @@ pub fn lower_call(
                 if (std_module == "vec") {
                     return self.lower_std_vec(expr, name, args);
                 }
+                if (std_module == "map") {
+                    match (self.map_call_ty(name, args, hint)) {
+                        case some(ret_ty) => {
+                            return self.lower_std_map(expr, name, args, ret_ty);
+                        }
+                        case none => {
+                            self.fail("`std::map::" + name
+                                + "` is not supported by the MIR backend yet", expr.span);
+                            return none;
+                        }
+                    }
+                }
                 match (self.std_call_ty(std_module, name, hint)) {
                     case some(ret_ty) => {
                         return self.lower_std_call(expr, std_module, name, args, ret_ty);
@@ -4934,7 +5030,7 @@ pub fn lower_call(
 /// `builtin_std_module`: root module names and non-root `<module>__m<id>`
 /// aliases both fold back to the canonical name.
 pub fn std_builtin_module(self: &Self, name: String) -> String? {
-    let modules: [String] = ["cli", "path", "string", "fs", "process", "io", "dynlib", "vec"];
+    let modules: [String] = ["cli", "path", "string", "fs", "process", "io", "dynlib", "vec", "map"];
     var i = 0;
     while (i < modules.len()) {
         let module = modules[i];
@@ -5182,6 +5278,212 @@ pub fn lower_std_vec(
     }
     let method = ast::ident_new(function, expr.span);
     return self.lower_array_method(expr, args[0], method, rest);
+}
+
+/// Static result type of `std::map` calls. `map::new` only has a type when a
+/// `Map<K, V>` contextual hint is available; the bootstrap lowering has no
+/// type table, so an unannotated nested `map::new()` fails closed.
+pub fn map_call_ty(
+    self: &Self,
+    function: String,
+    args: [ast::Expr],
+    hint: mir::MirTy?,
+) -> mir::MirTy? {
+    if (function == "new") {
+        match (hint) {
+            case some(value) => {
+                match (map_kv_ty(value)) {
+                    case some(_) => { return some(value); }
+                    case none => { return none; }
+                }
+            }
+            case none => { return none; }
+        }
+    }
+    if (function == "len") {
+        return some(mir::MirTy::MI64);
+    }
+    if (function == "insert" || function == "remove") {
+        return some(mir::MirTy::MUnit);
+    }
+    if (!(function == "get" || function == "keys")) {
+        return none;
+    }
+    if (args.len() == 0) {
+        return none;
+    }
+    var kv: [mir::MirTy] = [];
+    match (self.expr_ty(args[0], none)) {
+        case some(ty) => {
+            match (map_kv_ty(ty)) {
+                case some(values) => { kv = values; }
+                case none => { return none; }
+            }
+        }
+        case none => { return none; }
+    }
+    if (function == "get") {
+        return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+            "Option<" + mir::mir_ty_text(kv[1]) + ">")));
+    }
+    return some(mir::MirTy::MPtr(mir::MirTy::MArray(kv[0])));
+}
+
+/// `std::map::{new,insert,get,remove,len,keys}` (v0.5 M23C twenty-ninth
+/// slice). Mirrors `lower.rs::lower_std_map` instruction for instruction.
+pub fn lower_std_map(
+    self: &var Self,
+    expr: ast::Expr,
+    function: String,
+    args: [ast::Expr],
+    ret: mir::MirTy,
+) -> Int? {
+    if (!(function == "new" || function == "insert" || function == "get"
+        || function == "remove" || function == "len" || function == "keys")) {
+        self.fail("`std::map::" + function
+            + "` is not supported by the MIR backend yet", expr.span);
+        return none;
+    }
+    var map_ty = mir::MirTy::MUnit;
+    var map_known = false;
+    if (function == "new") {
+        map_ty = ret;
+        map_known = true;
+    } else {
+        if (args.len() == 0) {
+            self.fail("`std::map::" + function + "` expects a map argument", expr.span);
+            return none;
+        }
+        match (self.expr_ty(args[0], none)) {
+            case some(ty) => {
+                map_ty = ty;
+                map_known = true;
+            }
+            case none => {}
+        }
+    }
+    if (!map_known) {
+        self.fail("cannot determine the `Map` type of `std::map::"
+            + function + "`", expr.span);
+        return none;
+    }
+    var kv: [mir::MirTy] = [];
+    match (map_kv_ty(map_ty)) {
+        case some(values) => { kv = values; }
+        case none => {
+            self.fail("`std::map::" + function
+                + "` expects a `Map<K, V>` argument", expr.span);
+            return none;
+        }
+    }
+    let key_ty = kv[0];
+    let value_ty = kv[1];
+    if (!map_key_supported(key_ty)) {
+        self.fail("`Map` key type `" + mir::mir_ty_text(key_ty)
+            + "` is not supported by the MIR backend yet", expr.span);
+        return none;
+    }
+    if (!map_value_supported(value_ty)) {
+        self.fail("`Map` value type `" + mir::mir_ty_text(value_ty)
+            + "` is not supported by the MIR backend yet", expr.span);
+        return none;
+    }
+    if (function == "new") {
+        if (args.len() != 0) {
+            self.fail("`std::map::new` expects no arguments", expr.span);
+            return none;
+        }
+        var flag_value = 0;
+        if (mir::mir_ty_text(key_ty) == "string") {
+            flag_value = 1;
+        }
+        let flag = self.std_int_const(flag_value);
+        return some(self.std_call_value("tess_map_new", [flag], map_ty));
+    }
+    if (function == "insert") {
+        if (args.len() != 3) {
+            self.fail("`std::map::insert` expects 3 arguments", expr.span);
+            return none;
+        }
+        var map = 0;
+        match (self.lower_expr(args[0], some(map_ty))) {
+            case some(value) => { map = value; }
+            case none => { return none; }
+        }
+        var key = 0;
+        match (self.lower_expr(args[1], some(key_ty))) {
+            case some(value) => { key = value; }
+            case none => { return none; }
+        }
+        var value = 0;
+        match (self.lower_expr(args[2], some(value_ty))) {
+            case some(lowered) => { value = lowered; }
+            case none => { return none; }
+        }
+        if (mir::mir_ty_text(value_ty) == "f64") {
+            value = self.std_bitcast(value, mir::MirTy::MF64, mir::MirTy::MI64);
+        }
+        return some(self.std_call_void("tess_map_insert", [map, key, value]));
+    }
+    if (function == "get") {
+        if (args.len() != 2) {
+            self.fail("`std::map::get` expects 2 arguments", expr.span);
+            return none;
+        }
+        var map = 0;
+        match (self.lower_expr(args[0], some(map_ty))) {
+            case some(value) => { map = value; }
+            case none => { return none; }
+        }
+        var key = 0;
+        match (self.lower_expr(args[1], some(key_ty))) {
+            case some(value) => { key = value; }
+            case none => { return none; }
+        }
+        return some(self.std_call_value("tess_map_get", [map, key], ret));
+    }
+    if (function == "remove") {
+        if (args.len() != 2) {
+            self.fail("`std::map::remove` expects 2 arguments", expr.span);
+            return none;
+        }
+        var map = 0;
+        match (self.lower_expr(args[0], some(map_ty))) {
+            case some(value) => { map = value; }
+            case none => { return none; }
+        }
+        var key = 0;
+        match (self.lower_expr(args[1], some(key_ty))) {
+            case some(value) => { key = value; }
+            case none => { return none; }
+        }
+        return some(self.std_call_void("tess_map_remove", [map, key]));
+    }
+    if (function == "len") {
+        if (args.len() != 1) {
+            self.fail("`std::map::len` expects 1 argument", expr.span);
+            return none;
+        }
+        var map = 0;
+        match (self.lower_expr(args[0], some(map_ty))) {
+            case some(value) => { map = value; }
+            case none => { return none; }
+        }
+        return some(self.std_call_value("tess_map_len", [map], mir::MirTy::MI64));
+    }
+    if (function == "keys") {
+        if (args.len() != 1) {
+            self.fail("`std::map::keys` expects 1 argument", expr.span);
+            return none;
+        }
+        var map = 0;
+        match (self.lower_expr(args[0], some(map_ty))) {
+            case some(value) => { map = value; }
+            case none => { return none; }
+        }
+        return some(self.std_call_value("tess_map_keys", [map], ret));
+    }
+    return none;
 }
 
 /// Dispatch a supported std call to its module-specific lowering.

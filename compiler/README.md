@@ -53,7 +53,9 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
 
 - **M23D 第六切片 Windows x64 固定点（0.5.80）**：`compiler-tess/src/45_ast_parser.tess` 的 `if` 语句改用 `parse_if()` 返回的语句自身 span（此前包装时取 `cur_span()`，捕获到后续 token，使 `source_loc` 行号偏移）；`compiler-tess/src/90_main.tess` 的默认 `build`/`run`/`test` 对象路径与插件库路径也传入合并模块图行窗口，与 `--emit-*` 路径一致。Windows x86-64 上 stage1→stage2→stage3 逐字节一致，自建 `.mir`/`.s` 与参考端逐字节一致，run 语料 43/43；新增 `compiler/tests/m23d_windows.rs` 固定点、双端 emit 与语料基线用例。M24 仍进行中。
 
-- **M23C 第二十八切片 `std::vec` 模块限定调用（0.5.81）**：`std::vec` 从空模块变为 `[T]` 扩展方法的模块限定形式——参考端 `check.rs` 以 `Ty::Generic("T")` 注册 `len`/`push`/`set`/`pop`/`get`/`contains`/`slice`/`sort` 的泛型签名（经 `call_fn` 按实参实例化），`lower.rs` 新增 `lower_std_vec` 复用 `lower_array_method`，使 `vec::push(xs, v)` 与 `xs.push(v)` 的 MIR 逐指令一致（元素提示、COW 写屏障与临时编号顺序相同）；自举端 `70_sema.tess` 新增 `generic_fn` 并注册同一组泛型签名，`110_lower.tess` 新增 `std::vec` 分派、`vec_call_ty`（由首参静态数组类型推导 `Option<T>`/`[T]` 返回）与 `lower_std_vec`（合成方法名后委托 `lower_array_method`）。`compiler/tests/fixtures/m23c/std_vec.tess` 覆盖 Int/String 元素、空数组与全部八个函数，`tests/m23c.rs` 新增 MIR/SysV/Win64 汇编对拍、端到端运行与两遍确定性用例，原 `std::vec::push` 失败闭合负例迁移为 `std::map::insert`；`tests/m23d_windows.rs` 在 Windows x86-64 上对同一夹具断言自举与参考端 `.mir`/`.s` 逐字节一致并运行输出一致。`std::map` 模块限定调用仍未实现并以 `E3001` 拒绝。M24 仍进行中。
+- **M23C 第二十八切片 `std::vec` 模块限定调用（0.5.81）**：`std::vec` 从空模块变为 `[T]` 扩展方法的模块限定形式——参考端 `check.rs` 以 `Ty::Generic("T")` 注册 `len`/`push`/`set`/`pop`/`get`/`contains`/`slice`/`sort` 的泛型签名（经 `call_fn` 按实参实例化），`lower.rs` 新增 `lower_std_vec` 复用 `lower_array_method`，使 `vec::push(xs, v)` 与 `xs.push(v)` 的 MIR 逐指令一致（元素提示、COW 写屏障与临时编号顺序相同）；自举端 `70_sema.tess` 新增 `generic_fn` 并注册同一组泛型签名，`110_lower.tess` 新增 `std::vec` 分派、`vec_call_ty`（由首参静态数组类型推导 `Option<T>`/`[T]` 返回）与 `lower_std_vec`（合成方法名后委托 `lower_array_method`）。`compiler/tests/fixtures/m23c/std_vec.tess` 覆盖 Int/String 元素、空数组与全部八个函数，`tests/m23c.rs` 新增 MIR/SysV/Win64 汇编对拍、端到端运行与两遍确定性用例，原 `std::vec::push` 失败闭合负例迁移为 `std::map::insert`；`tests/m23d_windows.rs` 在 Windows x86-64 上对同一夹具断言自举与参考端 `.mir`/`.s` 逐字节一致并运行输出一致。`std::map` 模块限定调用由下一（第二十九）切片交付。M24 仍进行中。
+
+- **M23C 第二十九切片 `std::map` 模块限定调用（0.5.82）**：`Map<K, V>` 解析为不透明内建结构（`Ty::Struct("Map", [K, V])`，MIR 为 `ptr<struct<Map<k,v>>>`），不新增 `Ty` 变体；参考端 `check.rs` 注册 `new`/`insert`/`get`/`remove`/`len`/`keys` 的泛型签名，`lower.rs` 新增 `lower_std_map`：线性表运行时调用 `tess_map_*`，键限 `Int`/`String`、值限 `Int`/`UInt8`/`Bool`/`Float64`/`Char`/`String`，其余组合在发射 MIR 前 `E4008` 失败闭合；`Float64` 值先 bitcast 到 `I64` 再走整数寄存器 ABI。新增 `runtime/core/map.tess`（32 字节头 + 16 字节插入序条目、复用数组缓冲扩容、`get` 返回内联 `Option` 记录）并纳入两平台 `build-runtime` 归档。`compiler/tests/fixtures/m23c/std_map.tess` 覆盖两种键、六种值、六个 API 与替换/删除/缺失/空表；`tests/m23d_windows.rs` 在 Windows x86-64 上断言自举与参考端 `.mir`/`.s` 逐字节一致并运行输出一致。含 `std::map` 的既有失败闭合负例迁移为 `map::sort`（未知成员仍 `E3001`）。M24 仍进行中。
 
 - **M24 第八切片 收口：`--link-object` 与自举别名/常量（0.5.77）**：新增 `tessc build --link-object <path>`（可重复）把额外目标文件交给自研链接器；`compiler-tess/build.ps1` 用它合并 `tessc res` 的 COFF `.rsrc` 对象（原始 `--link-arg` 仍以 `E4020`/退出码 2 拒绝），修复 `verify.ps1` 首步失败。自举端 `compiler-tess/src/110_lower.tess` 补齐类型别名展开（`collect_structs` 的别名条目、`find_alias_target`）与模块级常量引用（`collect_consts`/`find_const`），`verify_v04.sh` 自行解析 `TESS_LINK`/`TESS_RUNTIME_ARCHIVE`；自举端 `dap_find_lldb` 删除 `TESS_LLVM_PREFIX`/`LLVM_SYS_231_PREFIX` 探测。验收：`tests/m22l.rs` 新增 CLI 级 PE 资源合并/运行/`--link-arg` 拒绝断言；Windows x86-64 全量 `cargo test` 与 `verify.ps1` 通过，v0.4 `types` 夹具恢复一致；Linux 专属套件仍需 Linux x86-64 复跑。M24 仍进行中。
 
@@ -285,7 +287,7 @@ JSON Lines 字段与规范 §7.3 一致：`code`、`severity`、`message`、`spa
 - 泛型单态化按调用点具体类型懒生成；`impl<T>` 的泛型参数由接收者类型实参绑定（泛型 impl 语法受 M1 支持范围限制）。
 - M1 的类型推导限制同样作用于 M3：无法从上下文推断类型实参的裸泛型变体（如 `Maybe::No` 无载荷且无注释）会报 E4003/E4001，需显式标注或构造带载荷的值。
 - `format` 目前要求字面量模板；`{}` 占位符数量必须与参数一致，参数支持 String/Int/Bool/Float/Char。
-- 标准库实现 §8 的 CLI 关键子集（见 M4 说明）；`std::map`、`std::json` 仍未实现并以 `E4008` 拒绝。
+- 标准库实现 §8 的 CLI 关键子集（见 M4 说明）；`std::map` 模块限定调用（`new`/`insert`/`get`/`remove`/`len`/`keys`）已实现，键限 `Int`/`String`、值限 `Int`/`UInt8`/`Bool`/`Float64`/`Char`/`String`，其余组合与 `Map::new()`/方法语法以 `E4008` 失败闭合；`std::json` 仍未实现。
 - 浮点数与字符字面量已支持代码生成：`Float32`/`Float64` 字面量、浮点算术与比较、`Char` 字面量与比较、`as` 数值转换（含浮点↔整数、整数↔字符的越界检查）、`format` 与 `to_string` 的浮点/字符格式化。`unsafe` 块与**非捕获 lambda** 已支持代码生成（函数类型值可作为参数、返回值与局部变量并间接调用）；引用外层变量的 lambda 仍以 `E4008` 拒绝。
 - 整数溢出、除零、`as` 收窄越界与数组越界通过运行时 `panic[R1001]/panic[R1003]` 报告，退出码 1。
 - Windows 下自研 runtime 在控制台句柄上经 `WriteConsoleW` 写 UTF-16（UTF-8 解码后），交互式显示非 ASCII 文本无需 `chcp 65001`；重定向到管道/文件时仍经 `WriteFile` 写原始 UTF-8 字节。`\n` 原样输出（不转 `\r\n`）。控制台输入的字节语义与 `GetCommandLineA` 的 ANSI 命令行限制不变。
@@ -377,4 +379,4 @@ cargo run -- stdlib std::math
 | M12A/M12B ✅（双端） | L2 插件：合成模块、MIR 桥接（M22H，旧版为 C 桥接）、加载器、R11xx、`std::dynlib`、源码插件与 dynamic/static |
 | M13–M15 ✅ | 文件引入语法、模块图加载、跨模块名称解析/可见性/类型身份、图感知代码生成与工具链 |
 | M17 ✅ | 标准库目录查找、`E3009`、`tess stdlib` |
-| 后续 | `std::map`/`std::json`；闭包捕获（非捕获 lambda 与 `unsafe` 已支持） |
+| 后续 | `std::json`；`Map::new()` 静态形式与方法语法；闭包捕获（非捕获 lambda 与 `unsafe` 已支持） |

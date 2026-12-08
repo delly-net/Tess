@@ -1,0 +1,193 @@
+// Tess runtime — core map (v0.5 M23C twenty-ninth slice).
+//
+// A `Map<K, V>` value is an opaque heap pointer. Entries live as 16-byte
+// records `{key: i64, value: i64}` in insertion order inside a growable
+// buffer shared with `array.tess`; lookups scan linearly. `Int` keys compare
+// directly, `String` keys go through `tess_str_eq`.
+//
+// The MIR backend carries no ARC yet, so the map neither retains nor releases
+// keys/values: strings inserted into a map must outlive the map entry (string
+// literals and caller-owned values do). The map object itself is never freed,
+// matching the array shells. `keys()` marks its buffer non-owning
+// (`is_string = 0`) so releasing that array never frees strings the map still
+// references.
+//
+// Map object layout (32 bytes):
+//
+//   {i64 len, i64 key_is_string, i64 data, i64 reserved}
+//
+// `data` points at a `tess_array_buf_*` payload; the entry size is 16 bytes.
+
+fn __tess_alloc(size: Int) -> Int {
+}
+
+fn __tess_str_eq(left: Int, right: Int) -> Int {
+}
+
+fn __tess_array_buf_reserve(
+    data: Int,
+    live_len: Int,
+    min_cap: Int,
+    elem_size: Int,
+    is_string: Int,
+) -> Int {
+}
+
+fn __tess_mir_array_new(length: Int, elem_size: Int, is_string: Int) -> Int {
+}
+
+fn rt_map_load(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_i64(address);
+    };
+    return value;
+}
+
+fn rt_map_store(address: Int, value: Int) -> Unit {
+    unsafe {
+        store_i64(address, value);
+    };
+    return;
+}
+
+fn rt_map_zero(address: Int, bytes: Int) -> Unit {
+    if (bytes <= 0) {
+        return;
+    }
+    unsafe {
+        memset(address, 0, bytes);
+    };
+    return;
+}
+
+/// Allocate an empty map. `key_is_string` selects `tess_str_eq` for lookups.
+pub fn tess_map_new(key_is_string: Int) -> Int {
+    let map: Int = __tess_alloc(32);
+    if (map == 0) {
+        return 0;
+    }
+    rt_map_zero(map, 32);
+    rt_map_store(map + 8, key_is_string);
+    return map;
+}
+
+/// Index of `key` in the entry order, or -1 when absent.
+fn rt_map_find(map: Int, key: Int) -> Int {
+    if (map == 0) {
+        return -1;
+    }
+    let length: Int = rt_map_load(map);
+    let data: Int = rt_map_load(map + 16);
+    if (data == 0) {
+        return -1;
+    }
+    let is_string: Int = rt_map_load(map + 8);
+    var index: Int = 0;
+    while (index < length) {
+        let entry_key: Int = rt_map_load(data + index * 16);
+        var equal: Int = 0;
+        if (is_string == 1) {
+            equal = __tess_str_eq(entry_key, key);
+        } else {
+            if (entry_key == key) {
+                equal = 1;
+            }
+        }
+        if (equal == 1) {
+            return index;
+        }
+        index = index + 1;
+    }
+    return -1;
+}
+
+/// Insert or replace `key`. Replacing keeps the original position.
+pub fn tess_map_insert(map: Int, key: Int, value: Int) -> Unit {
+    if (map == 0) {
+        return;
+    }
+    let found: Int = rt_map_find(map, key);
+    let length: Int = rt_map_load(map);
+    let data: Int = rt_map_load(map + 16);
+    if (found >= 0) {
+        rt_map_store(data + found * 16 + 8, value);
+        return;
+    }
+    let grown: Int = __tess_array_buf_reserve(data, length, length + 1, 16, 0);
+    if (grown == 0) {
+        return;
+    }
+    rt_map_store(map + 16, grown);
+    rt_map_store(grown + length * 16, key);
+    rt_map_store(grown + length * 16 + 8, value);
+    rt_map_store(map, length + 1);
+    return;
+}
+
+/// `Some(value)` (tag 0) or `None` (tag 1) as a 16-byte Option record.
+pub fn tess_map_get(map: Int, key: Int) -> Int {
+    let option: Int = __tess_alloc(16);
+    if (option == 0) {
+        return 0;
+    }
+    let found: Int = rt_map_find(map, key);
+    if (found < 0) {
+        rt_map_store(option, 1);
+        return option;
+    }
+    let data: Int = rt_map_load(map + 16);
+    rt_map_store(option, 0);
+    rt_map_store(option + 8, rt_map_load(data + found * 16 + 8));
+    return option;
+}
+
+/// Remove `key` and compact the following entries; absent keys are a no-op.
+pub fn tess_map_remove(map: Int, key: Int) -> Unit {
+    let found: Int = rt_map_find(map, key);
+    if (found < 0) {
+        return;
+    }
+    let length: Int = rt_map_load(map);
+    let data: Int = rt_map_load(map + 16);
+    var index: Int = found;
+    while (index + 1 < length) {
+        rt_map_store(data + index * 16, rt_map_load(data + (index + 1) * 16));
+        rt_map_store(data + index * 16 + 8, rt_map_load(data + (index + 1) * 16 + 8));
+        index = index + 1;
+    }
+    rt_map_store(map, length - 1);
+    return;
+}
+
+/// Number of entries.
+pub fn tess_map_len(map: Int) -> Int {
+    if (map == 0) {
+        return 0;
+    }
+    return rt_map_load(map);
+}
+
+/// Fresh `[K]` with the keys in insertion order. The returned buffer does not
+/// own string keys (`is_string = 0`); see the module header.
+pub fn tess_map_keys(map: Int) -> Int {
+    if (map == 0) {
+        return __tess_mir_array_new(0, 8, 0);
+    }
+    let length: Int = rt_map_load(map);
+    let array: Int = __tess_mir_array_new(length, 8, 0);
+    if (array == 0) {
+        return 0;
+    }
+    let out: Int = rt_map_load(array + 8);
+    if (out == 0) {
+        return array;
+    }
+    let data: Int = rt_map_load(map + 16);
+    var index: Int = 0;
+    while (index < length) {
+        rt_map_store(out + index * 8, rt_map_load(data + index * 16));
+        index = index + 1;
+    }
+    return array;
+}
