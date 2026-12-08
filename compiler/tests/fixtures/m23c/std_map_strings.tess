@@ -1,0 +1,33 @@
+import std::map;
+
+fn main() -> Unit {
+    var table: Map<String, String> = Map::new();
+    var key: String = "k" + "1";
+    var value: String = "v" + "1";
+    table.insert(key, value);
+    print(format("get {} {}\n", table.get(key).unwrap(), key));
+    let keys: [String] = table.keys();
+    print(format("keys {} {}\n", keys[0], key));
+    table.insert(key, "v" + "22");
+    print(format("replace {}\n", table.get(key).unwrap()));
+    table.remove(key);
+    print(format("after {} {}\n", key, value));
+    print(format("gone {}\n", table.get(key).is_none()));
+
+    var borrowed: Map<String, String> = Map::new();
+    borrowed.insert("b" + "1", "b" + "2");
+    let fetched: String = borrowed.get("b1").unwrap();
+    borrowed.remove("b1");
+    print(format("borrowed {}\n", fetched));
+
+    var numbers: Map<Int, String> = Map::new();
+    var name: String = "n" + "um";
+    numbers.insert(7, name);
+    numbers.remove(7);
+    print(format("num {} {}\n", name, numbers.len()));
+
+    let empty: Map<String, String> = Map::new();
+    let none_keys: [String] = empty.keys();
+    print(format("empty {} {}\n", empty.len(), none_keys.len()));
+    return;
+}

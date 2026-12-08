@@ -289,7 +289,7 @@ JSON Lines 字段与规范 §7.3 一致：`code`、`severity`、`message`、`spa
 - 泛型单态化按调用点具体类型懒生成；`impl<T>` 的泛型参数由接收者类型实参绑定（泛型 impl 语法受 M1 支持范围限制）。
 - M1 的类型推导限制同样作用于 M3：无法从上下文推断类型实参的裸泛型变体（如 `Maybe::No` 无载荷且无注释）会报 E4003/E4001，需显式标注或构造带载荷的值。
 - `format` 目前要求字面量模板；`{}` 占位符数量必须与参数一致，参数支持 String/Int/Bool/Float/Char。
-- 标准库实现 §8 的 CLI 关键子集（见 M4 说明）；`std::map` 模块限定调用（`new`/`insert`/`get`/`remove`/`len`/`keys`）已实现，键限 `Int`/`String`、值限 `Int`/`UInt8`/`Bool`/`Float64`/`Char`/`String`，其余组合与 `Map::new()`/方法语法以 `E4008` 失败闭合；`std::json` 仍未实现。
+- 标准库实现 §8 的 CLI 关键子集（见 M4 说明）；`std::map` 模块限定调用（`new`/`insert`/`get`/`remove`/`len`/`keys`）与 `Map::new()`/方法语法（`m.insert` 等）已实现，键限 `Int`/`String`、值限 `Int`/`UInt8`/`Bool`/`Float64`/`Char`/`String`，其余组合以 `E4008` 失败闭合；键/值字符串已随插入、替换与删除 retain/release，Map 对象自身仍不回收；`std::json` 仍未实现。
 - 浮点数与字符字面量已支持代码生成：`Float32`/`Float64` 字面量、浮点算术与比较、`Char` 字面量与比较、`as` 数值转换（含浮点↔整数、整数↔字符的越界检查）、`format` 与 `to_string` 的浮点/字符格式化。`unsafe` 块与**非捕获 lambda** 已支持代码生成（函数类型值可作为参数、返回值与局部变量并间接调用）；引用外层变量的 lambda 仍以 `E4008` 拒绝。
 - 整数溢出、除零、`as` 收窄越界与数组越界通过运行时 `panic[R1001]/panic[R1003]` 报告，退出码 1。
 - Windows 下自研 runtime 在控制台句柄上经 `WriteConsoleW` 写 UTF-16（UTF-8 解码后），交互式显示非 ASCII 文本无需 `chcp 65001`；重定向到管道/文件时仍经 `WriteFile` 写原始 UTF-8 字节。`\n` 原样输出（不转 `\r\n`）。控制台输入的字节语义与 `GetCommandLineA` 的 ANSI 命令行限制不变。

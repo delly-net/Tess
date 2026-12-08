@@ -5481,12 +5481,17 @@ pub fn lower_std_map(
             self.fail("`std::map::new` expects no arguments", expr.span);
             return none;
         }
-        var flag_value = 0;
+        var key_flag_value = 0;
         if (mir::mir_ty_text(key_ty) == "string") {
-            flag_value = 1;
+            key_flag_value = 1;
         }
-        let flag = self.std_int_const(flag_value);
-        return some(self.std_call_value("tess_map_new", [flag], map_ty));
+        let key_flag = self.std_int_const(key_flag_value);
+        var value_flag_value = 0;
+        if (mir::mir_ty_text(value_ty) == "string") {
+            value_flag_value = 1;
+        }
+        let value_flag = self.std_int_const(value_flag_value);
+        return some(self.std_call_value("tess_map_new", [key_flag, value_flag], map_ty));
     }
     if (function == "insert") {
         if (args.len() != 3) {

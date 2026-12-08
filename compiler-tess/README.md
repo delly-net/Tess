@@ -232,7 +232,7 @@ compiler-tess/verify.sh
 - MIR 后端**不插入 ARC**：String 作用域释放与数组 16 字节外壳不回收；M24 第三切片仅在按值复制与写入点调用 `tess_array_clone`/`tess_array_ensure_unique` 实现 COW 值语义，长循环可能保留字符串与数组缓冲。
 - 数组 `push` 与参考实现一致：调用共享运行时的 `tess_array_buf_reserve`，容量不足时按 `max(需要长度, cap×2)` 分配新缓冲并搬移存活元素（空数组初始容量 4），后续 `push` 复用该缓冲；生成程序与自举编译器自身均为摊还 O(1)、缓冲占用 O(n)，避免每次 `push` 精确扩容并整份拷贝导致的内存膨胀。
 - 整数运算按 MIR `checked` 标志发射溢出、除零与收窄/越界检查（`R1001`/`R1002`/`R1003`，经 `tess_panic_overflow`/`tess_panic_bounds`/`tess_panic_div_zero`）；不再存在 LLVM 原生算术路径。
-- 浮点/字符字面量已支持代码生成（浮点算术与比较、`Char` 比较、`as` 数值转换、`format`/`to_string` 浮点与字符格式化）；`unsafe` 块与**非捕获 lambda** 已支持代码生成（函数类型值可作为参数、返回值与局部变量并间接调用），引用外层变量的 lambda 仍以 `E4008` 拒绝；`std::map` 模块限定调用已实现（键限 `Int`/`String`、值限 `Int`/`UInt8`/`Bool`/`Float64`/`Char`/`String`），`Map::new()`/方法语法与 `std::json` 未实现。
+- 浮点/字符字面量已支持代码生成（浮点算术与比较、`Char` 比较、`as` 数值转换、`format`/`to_string` 浮点与字符格式化）；`unsafe` 块与**非捕获 lambda** 已支持代码生成（函数类型值可作为参数、返回值与局部变量并间接调用），引用外层变量的 lambda 仍以 `E4008` 拒绝；`std::map` 模块限定调用与 `Map::new()`/方法语法已实现（键限 `Int`/`String`、值限 `Int`/`UInt8`/`Bool`/`Float64`/`Char`/`String`）；键/值字符串已随插入、替换与删除 retain/release，Map 对象自身仍不回收，`std::json` 未实现。
 - 自研 DWARF 4 覆盖编译单元、函数 `DISubprogram`、参数与源码级局部变量（`DW_OP_fbreg` 帧位置）及嵌套作用域 `.debug_loc` 位置列表；ELF 与 PE 共用，不生成 PDB。
 - `tess dap` 依赖外部 `lldb-dap`（`TESS_LLDB_DAP` → `C:\Program Files\LLVM\bin`（Windows）→ `PATH`；不再读取 `TESS_LLVM_PREFIX`/`LLVM_SYS_231_PREFIX`）；Windows 下通过运行时管道原语（`tess_proc_*`/`tess_stdio_poll`）代理，管道不是可等待对象，因此使用 100ms 轮询转发。
 - `fmt` 与参考实现 golden 一致但只保证 token 级语义等价；`doc` 的可见性依据声明起始行的 `pub ` 前缀判定（AST 不保留 `pub`），与参考实现输出在常规写法下一致。

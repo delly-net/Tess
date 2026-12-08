@@ -4318,14 +4318,25 @@ impl<'a> Lowerer<'a> {
                         expr.span,
                     ));
                 }
-                let flag_value = if key_mir == MirTy::String { 1 } else { 0 };
-                let flag = self.temp();
+                let key_flag_value = if key_mir == MirTy::String { 1 } else { 0 };
+                let key_flag = self.temp();
                 self.emit(MirInstr::Const {
-                    dst: flag,
+                    dst: key_flag,
                     ty: MirTy::I64,
-                    value: Const::Int(flag_value),
+                    value: Const::Int(key_flag_value),
                 });
-                Ok(Some(self.call_value("tess_map_new", vec![flag], map_mir)))
+                let value_flag_value = if value_mir == MirTy::String { 1 } else { 0 };
+                let value_flag = self.temp();
+                self.emit(MirInstr::Const {
+                    dst: value_flag,
+                    ty: MirTy::I64,
+                    value: Const::Int(value_flag_value),
+                });
+                Ok(Some(self.call_value(
+                    "tess_map_new",
+                    vec![key_flag, value_flag],
+                    map_mir,
+                )))
             }
             "insert" => {
                 if args.len() != 3 {

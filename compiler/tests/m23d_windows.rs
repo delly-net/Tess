@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.83.0"),
+        stage1_version.contains("0.5.84.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -988,6 +988,72 @@ fn bootstrap_std_map_methods_matches_reference_and_runs() {
         stderr(&run)
     );
     assert_eq!(text(&run), STD_MAP_OUTPUT);
+}
+
+fn std_map_strings_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("std_map_strings.tess")
+}
+
+const STD_MAP_STRINGS_OUTPUT: &str = "get v1 k1\nkeys k1 k1\nreplace v22\nafter k1 v1\n\
+gone true\nborrowed b2\nnum num 0\nempty 0 0\n";
+
+#[test]
+fn bootstrap_std_map_strings_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("std-map-strings");
+    let source = std_map_strings_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the Map string fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap Map string build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap Map string app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), STD_MAP_STRINGS_OUTPUT);
 }
 
 #[test]

@@ -1115,6 +1115,8 @@ fn build_runtime_archive(
             "map.tess",
             vec![
                 ("__tess_alloc", "tess_alloc"),
+                ("__tess_str_retain", "tess_str_retain"),
+                ("__tess_str_release", "tess_str_release"),
                 ("__tess_str_eq", "tess_str_eq"),
                 ("__tess_array_buf_reserve", "tess_array_buf_reserve"),
                 ("__tess_mir_array_new", "tess_mir_array_new"),
