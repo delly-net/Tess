@@ -63,6 +63,13 @@ pub fn mir_ty_is_f64(ty: mir::MirTy) -> Bool {
     }
 }
 
+pub fn mir_ty_is_u64(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MU64 => { return true; }
+        default => { return false; }
+    }
+}
+
 pub fn mir_ty_is_64(ty: mir::MirTy) -> Bool {
     match (ty) {
         case MI64 => { return true; }
@@ -1708,6 +1715,84 @@ pub fn emit_narrow_overflow_check(self: &var Self, ty: mir::MirTy) -> String {
     return out;
 }
 
+/// Checked float-to-integer casts: NaN and values outside the target
+/// integer's range panic with R1001 before the hardware conversion. Mirrors
+/// the Rust reference backend (`cvttsd2siq` alone yields INT64_MIN).
+pub fn emit_float_to_int(self: &var Self, from: mir::MirTy, to: mir::MirTy) -> String {
+    var out = "";
+    if (mir_ty_is_f32(from)) {
+        out = out + "\tmovq %rax, %xmm0\n\tcvtss2sd %xmm0, %xmm0\n";
+    } else {
+        out = out + "\tmovq %rax, %xmm0\n";
+    }
+    let finite = self.fresh("float_cast_finite");
+    let upper_ok = self.fresh("float_cast_upper");
+    let lower_ok = self.fresh("float_cast_lower");
+    out = out + "\tucomisd %xmm0, %xmm0\n";
+    out = out + "\tjnp " + finite + "\n";
+    out = self.emit_set_loc(out);
+    out = out + "\tcall tess_panic_overflow\n";
+    out = out + finite + ":\n";
+    var upper = "0x43e0000000000000";
+    match (to) {
+        case MI8 => { upper = "0x4060000000000000"; }
+        case MI16 => { upper = "0x40e0000000000000"; }
+        case MI32 => { upper = "0x41e0000000000000"; }
+        case MI64 => { upper = "0x43e0000000000000"; }
+        case MU8 => { upper = "0x4070000000000000"; }
+        case MU16 => { upper = "0x40f0000000000000"; }
+        case MU32 => { upper = "0x41f0000000000000"; }
+        case MU64 => { upper = "0x43f0000000000000"; }
+        default => { upper = "0x43e0000000000000"; }
+    }
+    out = out + "\tmovabsq $" + upper + ", %rax\n";
+    out = out + "\tmovq %rax, %xmm1\n";
+    out = out + "\tucomisd %xmm1, %xmm0\n";
+    out = out + "\tjb " + upper_ok + "\n";
+    out = self.emit_set_loc(out);
+    out = out + "\tcall tess_panic_overflow\n";
+    out = out + upper_ok + ":\n";
+    var lower = "0xc3e0000000000000";
+    match (to) {
+        case MI8 => { lower = "0xc060000000000000"; }
+        case MI16 => { lower = "0xc0e0000000000000"; }
+        case MI32 => { lower = "0xc1e0000000000000"; }
+        case MI64 => { lower = "0xc3e0000000000000"; }
+        case MU8 => { lower = "0x0"; }
+        case MU16 => { lower = "0x0"; }
+        case MU32 => { lower = "0x0"; }
+        case MU64 => { lower = "0x0"; }
+        default => { lower = "0xc3e0000000000000"; }
+    }
+    out = out + "\tmovabsq $" + lower + ", %rax\n";
+    out = out + "\tmovq %rax, %xmm1\n";
+    out = out + "\tucomisd %xmm1, %xmm0\n";
+    out = out + "\tjae " + lower_ok + "\n";
+    out = self.emit_set_loc(out);
+    out = out + "\tcall tess_panic_overflow\n";
+    out = out + lower_ok + ":\n";
+    if (mir_ty_is_u64(to)) {
+        let low_half = self.fresh("float_cast_u64_low");
+        let done = self.fresh("float_cast_u64_done");
+        out = out + "\tmovabsq $0x43e0000000000000, %rax\n";
+        out = out + "\tmovq %rax, %xmm1\n";
+        out = out + "\tucomisd %xmm1, %xmm0\n";
+        out = out + "\tjb " + low_half + "\n";
+        out = out + "\tsubsd %xmm1, %xmm0\n";
+        out = out + "\tcvttsd2siq %xmm0, %rax\n";
+        out = out + "\tmovabsq $0x8000000000000000, %rdx\n";
+        out = out + "\txorq %rdx, %rax\n";
+        out = out + "\tjmp " + done + "\n";
+        out = out + low_half + ":\n";
+        out = out + "\tcvttsd2siq %xmm0, %rax\n";
+        out = out + done + ":\n";
+    } else {
+        out = out + "\tcvttsd2siq %xmm0, %rax\n";
+        out = out + self.normalize(to);
+    }
+    return out;
+}
+
 pub fn emit_div_check(self: &var Self, signed: Bool) -> String {
     var out = "";
     let zero_ok = self.fresh("div_ok");
@@ -1860,12 +1945,7 @@ pub fn emit_cast(
             }
         }
         case KFloatToInt => {
-            if (mir_ty_is_f32(from)) {
-                out = out + "\tmovq %rax, %xmm0\n\tcvttss2siq %xmm0, %rax\n";
-            } else {
-                out = out + "\tmovq %rax, %xmm0\n\tcvttsd2siq %xmm0, %rax\n";
-            }
-            out = out + self.normalize(to);
+            out = out + self.emit_float_to_int(from, to);
         }
         case KTrunc => {
             out = out + self.emit_narrow_overflow_check(to);

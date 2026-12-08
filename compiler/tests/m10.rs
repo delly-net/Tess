@@ -19,6 +19,10 @@ fn normalize(text: &str) -> String {
 }
 
 /// Replace the target triple and hash so goldens can be shared across hosts.
+///
+/// The contract hash covers `library.target`, so it differs between the
+/// Windows and Linux hosts. Both the manifest's `"hash"` field and the header
+/// comment carry that value; mask them together so the goldens stay portable.
 fn normalize_target(text: &str) -> String {
     let mut out = String::new();
     for line in normalize(text).lines() {
@@ -28,11 +32,31 @@ fn normalize_target(text: &str) -> String {
         } else if line.trim_start().starts_with("\"hash\":") {
             out.push_str(&" ".repeat(6));
             out.push_str("\"hash\": \"<hash>\"\n");
+        } else if line.contains("/* abi-version:") && line.contains("hash: fnv1a64:") {
+            out.push_str(&mask_header_hash(line));
+            out.push('\n');
         } else {
             out.push_str(line);
             out.push('\n');
         }
     }
+    out
+}
+
+/// Mask the `fnv1a64` value inside the generated header's ABI comment.
+fn mask_header_hash(line: &str) -> String {
+    const MARKER: &str = "hash: fnv1a64:";
+    let Some(start) = line.find(MARKER) else {
+        return line.to_string();
+    };
+    let value_start = start + MARKER.len();
+    let Some(end) = line[value_start..].find(' ').map(|offset| value_start + offset) else {
+        return line.to_string();
+    };
+    let mut out = String::new();
+    out.push_str(&line[..value_start]);
+    out.push_str("<hash>");
+    out.push_str(&line[end..]);
     out
 }
 

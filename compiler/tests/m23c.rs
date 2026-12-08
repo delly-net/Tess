@@ -523,6 +523,7 @@ fn bootstrap_build_runtime_is_deterministic_and_complete() {
         "format.o",
         "fs.o",
         "io.o",
+        "map.o",
         "mem.o",
         "panic.o",
         "path.o",
@@ -755,7 +756,14 @@ fn reference_asm(source: &Path) -> String {
     );
     let program = tessc::lower::lower_program(&outcome.program, &table, "x86_64-unknown-linux-gnu")
         .expect("reference lowering succeeds");
-    tessc::backend::x86_64::emit_program(&program, false).expect("reference emission succeeds")
+    // v0.5 M24 fourth slice: CLI builds carry panic instrumentation, so the
+    // expectation must use the same instrumented emitter and source name.
+    let source_file = source
+        .file_name()
+        .expect("fixture file name")
+        .to_string_lossy();
+    tessc::backend::x86_64::emit_program_with_source(&program, false, &source_file)
+        .expect("reference emission succeeds")
 }
 
 fn basics_fixture() -> PathBuf {

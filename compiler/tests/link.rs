@@ -334,6 +334,18 @@ fn links_runtime_plugin_os_dynamically() {
             .arg(&plugin_object)
             .arg(&plugin_source),
     );
+    let archive = dir.join("libtessrt.a");
+    run_ok(
+        tessc()
+            .env("TESS_RUNTIME_DIR", runtime_dir())
+            .arg("build-runtime")
+            .arg("-o")
+            .arg(&archive),
+    );
+
+    // v0.5 M24 fourth slice: every Tess object references the panic state
+    // area maintained by the platform shim, so the shared plugin must link
+    // the runtime archive just like a normal executable does.
     let plugin = dir.join("libplug.so");
     run_ok(
         tessc()
@@ -341,15 +353,7 @@ fn links_runtime_plugin_os_dynamically() {
             .arg("--shared")
             .arg("-o")
             .arg(&plugin)
-            .arg(&plugin_object),
-    );
-
-    let archive = dir.join("libtessrt.a");
-    run_ok(
-        tessc()
-            .env("TESS_RUNTIME_DIR", runtime_dir())
-            .arg("build-runtime")
-            .arg("-o")
+            .arg(&plugin_object)
             .arg(&archive),
     );
 

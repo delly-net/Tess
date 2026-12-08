@@ -1474,11 +1474,16 @@ pub fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int,
         // line comes first, then the failing case's stderr as `#` comments.
         if (!passed && !test_format_is_json(format)) {
             let lines = stderr_text.split("\n");
+            // Mirror Rust's `str::lines()`: drop exactly the final empty
+            // element produced by the trailing newline, but keep interior
+            // blank lines (the reference emits a trailing `  # ` comment).
+            var count = lines.len();
+            if (count > 0 && lines[count - 1] == "") {
+                count = count - 1;
+            }
             var k = 0;
-            while (k < lines.len()) {
-                if (lines[k] != "") {
-                    print("  # " + lines[k] + "\n");
-                }
+            while (k < count) {
+                print("  # " + lines[k] + "\n");
                 k = k + 1;
             }
         }

@@ -87,9 +87,28 @@ fn bootstrap() -> Option<&'static Path> {
         .map(PathBuf::as_path)
 }
 
+/// Runtime archive consumed by the bootstrap's self-hosted link step.
+fn runtime_archive() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root")
+        .join("runtime")
+        .join("prebuilt")
+        .join(if cfg!(windows) {
+            "x86_64-pc-windows-msvc"
+        } else {
+            "x86_64-unknown-linux-gnu"
+        })
+        .join(if cfg!(windows) { "tessrt.lib" } else { "libtessrt.a" })
+}
+
 fn run(exe: &Path, args: &[&std::ffi::OsStr]) -> (i32, String, String) {
+    // `tess test` links through the self-hosted path; point it at the tools
+    // built for this test binary (v0.5 M24).
     let output = Command::new(exe)
         .args(args)
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
         .output()
         .expect("run bootstrap frontend");
     (
@@ -139,6 +158,8 @@ fn bootstrap_test_concurrent_suites_do_not_collide() {
         Command::new(exe)
             .arg("test")
             .arg(source)
+            .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+            .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -303,8 +324,11 @@ fn bootstrap_json_errors_report_structured_panics() {
     assert!(stderr.contains("\"line\":2"), "{stderr}");
 }
 
+/// The bootstrap self-hosted backend does not emit DWARF yet (M23B/M23C
+/// documented gap), so `--debug` must fail closed with `E4020` instead of
+/// silently producing a debug-less binary.
 #[test]
-fn bootstrap_debug_emits_dwarf_line_tables() {
+fn bootstrap_debug_reports_e4020() {
     let Some(exe) = bootstrap() else { return };
     let dir = temp_dir("debug");
     let target = dir.join("hello.exe");
@@ -321,20 +345,9 @@ fn bootstrap_debug_emits_dwarf_line_tables() {
             source.as_os_str(),
         ],
     );
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(
-        target.exists(),
-        "--debug must link the executable in a single build"
-    );
-    let binary = fs::read(&target).expect("read debug executable");
-    assert!(
-        binary.windows(11).any(|window| window == &b".debug_info"[..]),
-        "binary lacks .debug_info"
-    );
-    assert!(
-        binary.windows(11).any(|window| window == &b".debug_line"[..]),
-        "binary lacks .debug_line"
-    );
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stderr.contains("E4020"), "{stderr}");
+    assert!(!target.exists(), "failed --debug build must not leave an artifact");
     assert!(
         !target.with_extension("ll").exists(),
         "the LLVM IR artifact was removed in v0.5"
@@ -342,7 +355,7 @@ fn bootstrap_debug_emits_dwarf_line_tables() {
 }
 
 #[test]
-fn bootstrap_run_passes_debug_and_json_errors() {
+fn bootstrap_run_passes_json_errors_and_rejects_debug() {
     let Some(exe) = bootstrap() else { return };
 
     // `--json-errors` must reach the generated program, and the isolated build
@@ -376,7 +389,7 @@ fn bootstrap_run_passes_debug_and_json_errors() {
     assert!(!fixture("types/ok/hello.ll").exists());
     assert!(!fixture("types/ok/hello").exists());
 
-    // `--debug` must reach codegen; `-o` keeps the artifacts for inspection.
+    // The bootstrap backend has no DWARF yet; `--debug` must fail closed.
     let dir = temp_dir("run-debug");
     let target = dir.join("debug.exe");
     let (code, stdout, stderr) = run(
@@ -389,17 +402,9 @@ fn bootstrap_run_passes_debug_and_json_errors() {
             hello_source.as_os_str(),
         ],
     );
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(target.exists(), "run -o must keep the executable");
-    let binary = fs::read(&target).expect("read debug executable");
-    assert!(
-        binary.windows(11).any(|window| window == &b".debug_info"[..]),
-        "binary lacks .debug_info"
-    );
-    assert!(
-        binary.windows(11).any(|window| window == &b".debug_line"[..]),
-        "binary lacks .debug_line"
-    );
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stderr.contains("E4020"), "{stderr}");
+    assert!(!target.exists(), "failed run --debug must not leave an artifact");
 }
 
 fn build_fixture(compiler: &Path, relative: &str, label: &str) -> PathBuf {
@@ -414,7 +419,9 @@ fn build_fixture(compiler: &Path, relative: &str, label: &str) -> PathBuf {
         .arg("build")
         .arg("-o")
         .arg(&target)
-        .arg(fixture(relative));
+        .arg(fixture(relative))
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive());
     let output = command
         .output()
         .expect("build std::io fixture with compiler");

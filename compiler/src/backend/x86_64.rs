@@ -1458,6 +1458,64 @@ impl<'a> FnEmitter<'a> {
         Ok(())
     }
 
+    /// `FloatToInt` casts are checked: NaN and values outside the target
+    /// integer's range panic with R1001 before the hardware conversion. The
+    /// raw `cvttsd2siq` silently yields `INT64_MIN` for those inputs.
+    fn emit_float_to_int(&mut self, out: &mut String, from: &MirTy, to: &MirTy) {
+        if matches!(from, MirTy::F32) {
+            out.push_str("\tmovq %rax, %xmm0\n\tcvtss2sd %xmm0, %xmm0\n");
+        } else {
+            out.push_str("\tmovq %rax, %xmm0\n");
+        }
+        let finite = self.fresh("float_cast_finite");
+        let upper_ok = self.fresh("float_cast_upper");
+        let lower_ok = self.fresh("float_cast_lower");
+        // NaN compares unordered with itself; every integer type excludes it.
+        out.push_str("\tucomisd %xmm0, %xmm0\n");
+        writeln!(out, "\tjnp {finite}").ok();
+        self.emit_set_loc(out);
+        out.push_str("\tcall tess_panic_overflow\n");
+        writeln!(out, "{finite}:").ok();
+        let (upper, lower) = float_cast_bounds(to);
+        // value < upper
+        writeln!(out, "\tmovabsq ${upper:#x}, %rax").ok();
+        out.push_str("\tmovq %rax, %xmm1\n");
+        out.push_str("\tucomisd %xmm1, %xmm0\n");
+        writeln!(out, "\tjb {upper_ok}").ok();
+        self.emit_set_loc(out);
+        out.push_str("\tcall tess_panic_overflow\n");
+        writeln!(out, "{upper_ok}:").ok();
+        // value >= lower
+        writeln!(out, "\tmovabsq ${lower:#x}, %rax").ok();
+        out.push_str("\tmovq %rax, %xmm1\n");
+        out.push_str("\tucomisd %xmm1, %xmm0\n");
+        writeln!(out, "\tjae {lower_ok}").ok();
+        self.emit_set_loc(out);
+        out.push_str("\tcall tess_panic_overflow\n");
+        writeln!(out, "{lower_ok}:").ok();
+        if matches!(to, MirTy::U64) {
+            // `cvttsd2siq` is signed-only; convert the upper half relative to
+            // 2^63 and set the sign bit back.
+            let low_half = self.fresh("float_cast_u64_low");
+            let done = self.fresh("float_cast_u64_done");
+            out.push_str("\tmovabsq $0x43e0000000000000, %rax\n");
+            out.push_str("\tmovq %rax, %xmm1\n");
+            out.push_str("\tucomisd %xmm1, %xmm0\n");
+            writeln!(out, "\tjb {low_half}").ok();
+            out.push_str("\tsubsd %xmm1, %xmm0\n");
+            out.push_str("\tcvttsd2siq %xmm0, %rax\n");
+            out.push_str("\tmovabsq $0x8000000000000000, %rdx\n");
+            out.push_str("\txorq %rdx, %rax\n");
+            writeln!(out, "\tjmp {done}").ok();
+            writeln!(out, "{low_half}:").ok();
+            out.push_str("\tcvttsd2siq %xmm0, %rax\n");
+            writeln!(out, "{done}:").ok();
+        } else {
+            out.push_str("\tcvttsd2siq %xmm0, %rax\n");
+            self.normalize(out, to);
+        }
+    }
+
     /// Narrow integers are computed in 64-bit and then truncated; the CPU
     /// overflow flag only describes the 64-bit result, so range-check the
     /// value against the declared type before `normalize` (R1001).
@@ -1630,12 +1688,7 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             CastKind::FloatToInt => {
-                if matches!(from, MirTy::F32) {
-                    out.push_str("\tmovq %rax, %xmm0\n\tcvttss2siq %xmm0, %rax\n");
-                } else {
-                    out.push_str("\tmovq %rax, %xmm0\n\tcvttsd2siq %xmm0, %rax\n");
-                }
-                self.normalize(out, to);
+                self.emit_float_to_int(out, from, to);
             }
             CastKind::Trunc | CastKind::SExt | CastKind::ZExt => {
                 // Narrowing `as` is checked (R1001) in v0.5; widening casts
@@ -1825,6 +1878,22 @@ impl<'a> FnEmitter<'a> {
             Terminator::Unreachable => out.push_str("\tud2\n"),
         }
         Ok(())
+    }
+}
+
+/// Exclusive upper and inclusive lower bound of a checked float-to-integer
+/// cast, encoded as `f64` bit patterns (`movabsq` immediates).
+fn float_cast_bounds(ty: &MirTy) -> (u64, u64) {
+    match ty {
+        MirTy::I8 => (0x4060_0000_0000_0000, 0xc060_0000_0000_0000),
+        MirTy::I16 => (0x40e0_0000_0000_0000, 0xc0e0_0000_0000_0000),
+        MirTy::I32 => (0x41e0_0000_0000_0000, 0xc1e0_0000_0000_0000),
+        MirTy::I64 => (0x43e0_0000_0000_0000, 0xc3e0_0000_0000_0000),
+        MirTy::U8 => (0x4070_0000_0000_0000, 0x0000_0000_0000_0000),
+        MirTy::U16 => (0x40f0_0000_0000_0000, 0x0000_0000_0000_0000),
+        MirTy::U32 => (0x41f0_0000_0000_0000, 0x0000_0000_0000_0000),
+        MirTy::U64 => (0x43f0_0000_0000_0000, 0x0000_0000_0000_0000),
+        _ => (0x43e0_0000_0000_0000, 0xc3e0_0000_0000_0000),
     }
 }
 

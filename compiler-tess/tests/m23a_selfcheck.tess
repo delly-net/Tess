@@ -18,6 +18,15 @@ pub fn span_at(line: Int, col: Int) -> ast::Span {
     };
 }
 
+pub fn span_range(line: Int, col: Int, end_line: Int, end_col: Int) -> ast::Span {
+    return ast::Span {
+        line: line,
+        col: col,
+        end_line: end_line,
+        end_col: end_col,
+    };
+}
+
 pub fn ident_at(name: String, span: ast::Span) -> ast::Ident {
     return ast::Ident { name: name, span: span };
 }
@@ -36,20 +45,26 @@ pub fn stmt_at(kind: ast::StmtKind, span: ast::Span) -> ast::Stmt {
 
 pub fn main() -> Unit {
     let span = span_at(1, 1);
+    // Spans mirror `compiler/tests/fixtures/ok/hello.tess`; since v0.5 M24
+    // every function/statement emits `source_loc`, so the synthetic AST must
+    // carry the same ranges as the parser would.
+    let fn_span = span_range(1, 1, 4, 2);
+    let print_span = span_range(2, 5, 2, 27);
+    let return_span = span_range(3, 5, 3, 12);
 
     // print("Hello, Tess!");
     var print_segments: [ast::Ident] = [];
     print_segments.push(ident_at("print", span));
-    let print_path = ast::Path { segments: print_segments, span: span };
-    let callee = expr_at(ast::ExprKind::EPath(print_path), span);
+    let print_path = ast::Path { segments: print_segments, span: print_span };
+    let callee = expr_at(ast::ExprKind::EPath(print_path), print_span);
     var args: [ast::Expr] = [];
     args.push(expr_at(ast::ExprKind::EStr("Hello, Tess!"), span));
-    let call = expr_at(ast::ExprKind::ECall(callee, args), span);
+    let call = expr_at(ast::ExprKind::ECall(callee, args), print_span);
 
     var statements: [ast::Stmt] = [];
-    statements.push(stmt_at(ast::StmtKind::SExpr(call), span));
-    statements.push(stmt_at(ast::StmtKind::SReturn(none), span));
-    let body = ast::Block { stmts: statements, span: span };
+    statements.push(stmt_at(ast::StmtKind::SExpr(call), print_span));
+    statements.push(stmt_at(ast::StmtKind::SReturn(none), return_span));
+    let body = ast::Block { stmts: statements, span: fn_span };
 
     var generics: [ast::GenericParam] = [];
     var params: [ast::Param] = [];
@@ -62,13 +77,13 @@ pub fn main() -> Unit {
         ret: unit_type(span),
         where_preds: where_preds,
         body: body,
-        span: span,
+        span: fn_span,
     };
     var decls: [ast::Decl] = [];
     decls.push(ast::Decl {
         kind: ast::DeclKind::DFn(function),
         is_pub: false,
-        span: span,
+        span: fn_span,
     });
     let program = ast::Program { decls: decls };
 
