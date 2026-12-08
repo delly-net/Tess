@@ -49,6 +49,52 @@ pub fn map_kv_ty(ty: mir::MirTy) -> [mir::MirTy]? {
     return none;
 }
 
+/// Static type of `Map<K, V>::new()` (v0.5 M23C thirtieth slice): valid only
+/// when the `Map<K, V>` contextual hint is present.
+pub fn map_new_expr_ty(hint: mir::MirTy?) -> mir::MirTy? {
+    match (hint) {
+        case some(value) => {
+            match (map_kv_ty(value)) {
+                case some(_) => { return some(value); }
+                case none => {}
+            }
+        }
+        case none => {}
+    }
+    return none;
+}
+
+/// `true` when `receiver_ty` is the opaque `Map<K, V>` heap pointer.
+pub fn is_map_method_receiver(receiver_ty: mir::MirTy) -> Bool {
+    match (map_kv_ty(receiver_ty)) {
+        case some(_) => { return true; }
+        case none => {}
+    }
+    return false;
+}
+
+/// Static result type of a built-in `Map<K, V>` method (v0.5 M23C thirtieth
+/// slice). Mirrors `check.rs::map_method`; `len` is handled by the generic
+/// scalar branch before this helper is consulted.
+pub fn map_method_ty(receiver_ty: mir::MirTy, method: String) -> mir::MirTy? {
+    var kv: [mir::MirTy] = [];
+    match (map_kv_ty(receiver_ty)) {
+        case some(values) => { kv = values; }
+        case none => { return none; }
+    }
+    if (method == "insert" || method == "remove") {
+        return some(mir::MirTy::MUnit);
+    }
+    if (method == "get") {
+        return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+            "Option<" + mir::mir_ty_text(kv[1]) + ">")));
+    }
+    if (method == "keys") {
+        return some(mir::MirTy::MPtr(mir::MirTy::MArray(kv[0])));
+    }
+    return none;
+}
+
 /// First-slice map key subset: `Int` and `String`.
 pub fn map_key_supported(ty: mir::MirTy) -> Bool {
     match (ty) {
@@ -2441,6 +2487,13 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
                             }
                         }
                     }
+                    // `Map<K, V>::new()` is the static form of the built-in
+                    // opaque map (v0.5 M23C thirtieth slice); K/V come from the
+                    // `Map<K, V>` contextual hint, like `map::new`.
+                    if (path.segments.len() == 2 && path.segments[0].name == "Map"
+                        && path.segments[1].name == "new") {
+                        return map_new_expr_ty(hint);
+                    }
                     // Built-in standard library calls (v0.5 M23C fourteenth
                     // slice): resolve the static result type without a type
                     // table, mirroring the reference `lower_std_*` surface.
@@ -2695,6 +2748,15 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
             if (args.len() == 0 && method.name == "to_string"
                 && self.is_to_string_receiver(receiver_scalar)) {
                 return some(mir::MirTy::MString);
+            }
+            // Built-in `Map<K, V>` methods (v0.5 M23C thirtieth slice):
+            // delegate the result-type probe to a helper so `expr_ty`'s own
+            // frame/slot layout stays untouched (win64 self-hosted builds are
+            // sensitive to added locals here).
+            if (known_receiver) {
+                if (is_map_method_receiver(receiver_ty)) {
+                    return map_method_ty(receiver_ty, method.name);
+                }
             }
             // Array methods (v0.5 M23C ninth slice): mirror the reference
             // checker's `array_method` result types so unannotated `let`
@@ -4010,6 +4072,24 @@ pub fn lower_array_method(
             return none;
         }
     }
+    // Built-in `Map<K, V>` methods (v0.5 M23C thirtieth slice) reach the
+    // generic built-in fallback after `String`/`Option`/user methods; the
+    // receiver is the opaque heap pointer `ptr<struct<Map<k,v>>>`.
+    match (map_kv_ty(info.dispatch_ty)) {
+        case some(_) => {
+            var ret_ty = mir::MirTy::MUnit;
+            match (self.expr_ty(expr, none)) {
+                case some(value) => { ret_ty = value; }
+                case none => {
+                    self.fail("unknown `Map` method result type", expr.span);
+                    return none;
+                }
+            }
+            return self.lower_map_method(expr, receiver, info.dispatch_ty,
+                method, args, ret_ty);
+        }
+        case none => {}
+    }
     var elem = mir::MirTy::MI64;
     match (array_element_ty(info.dispatch_ty)) {
         case some(value) => { elem = value; }
@@ -4758,6 +4838,14 @@ pub fn lower_call(
             if (name == "format") {
                 return self.lower_format(expr, args);
             }
+            // `Map<K, V>::new()` is the static form of the built-in opaque map
+            // (v0.5 M23C thirtieth slice). Keep the branch small: the helper
+            // owns the locals so `lower_call`'s frame does not grow with every
+            // call site it dispatches.
+            if (path.segments.len() == 2 && path.segments[0].name == "Map"
+                && name == "new") {
+                return self.lower_map_new(expr, args, hint);
+            }
             // Built-in standard library calls (v0.5 M23C fourteenth slice):
             // `std::cli`/`std::path`/`std::string` lower to the same runtime
             // symbols as the reference backend, instruction for instruction.
@@ -5483,6 +5571,130 @@ pub fn lower_std_map(
         }
         return some(self.std_call_value("tess_map_keys", [map], ret));
     }
+    return none;
+}
+
+/// Lower the static `Map::new()` form (v0.5 M23C thirtieth slice). The map
+/// type comes from the `Map<K, V>` contextual hint; without one the call
+/// fails closed, matching `map::new` in the bootstrap lowering.
+pub fn lower_map_new(
+    self: &var Self,
+    expr: ast::Expr,
+    args: [ast::Expr],
+    hint: mir::MirTy?,
+) -> Int? {
+    match (hint) {
+        case some(value) => {
+            match (map_kv_ty(value)) {
+                case some(_) => { return self.lower_std_map(expr, "new", args, value); }
+                case none => {}
+            }
+        }
+        case none => {}
+    }
+    self.fail("cannot determine the `Map` type of `Map::new`", expr.span);
+    return none;
+}
+
+/// Lower a built-in `Map<K, V>` method (v0.5 M23C thirtieth slice):
+/// `insert`/`get`/`remove`/`len`/`keys`. The receiver is lowered first, then
+/// the key/value arguments, matching `lower.rs::lower_map_method` and the
+/// module-qualified `lower_std_map` symbol/order rules.
+pub fn lower_map_method(
+    self: &var Self,
+    expr: ast::Expr,
+    receiver: ast::Expr,
+    receiver_ty: mir::MirTy,
+    method: ast::Ident,
+    args: [ast::Expr],
+    ret: mir::MirTy,
+) -> Int? {
+    var kv: [mir::MirTy] = [];
+    match (map_kv_ty(receiver_ty)) {
+        case some(values) => { kv = values; }
+        case none => {
+            self.fail("`Map::" + method.name
+                + "` expects a `Map<K, V>` receiver", expr.span);
+            return none;
+        }
+    }
+    let key_ty = kv[0];
+    let value_ty = kv[1];
+    if (!map_key_supported(key_ty)) {
+        self.fail("`Map` key type `" + mir::mir_ty_text(key_ty)
+            + "` is not supported by the MIR backend yet", expr.span);
+        return none;
+    }
+    if (!map_value_supported(value_ty)) {
+        self.fail("`Map` value type `" + mir::mir_ty_text(value_ty)
+            + "` is not supported by the MIR backend yet", expr.span);
+        return none;
+    }
+    var map = 0;
+    match (self.lower_expr(receiver, none)) {
+        case some(value) => { map = value; }
+        case none => { return none; }
+    }
+    if (method.name == "insert") {
+        if (args.len() != 2) {
+            self.fail("`Map::insert` expects 2 arguments", expr.span);
+            return none;
+        }
+        var key = 0;
+        match (self.lower_expr(args[0], some(key_ty))) {
+            case some(value) => { key = value; }
+            case none => { return none; }
+        }
+        var value = 0;
+        match (self.lower_expr(args[1], some(value_ty))) {
+            case some(lowered) => { value = lowered; }
+            case none => { return none; }
+        }
+        if (mir::mir_ty_text(value_ty) == "f64") {
+            value = self.std_bitcast(value, mir::MirTy::MF64, mir::MirTy::MI64);
+        }
+        return some(self.std_call_void("tess_map_insert", [map, key, value]));
+    }
+    if (method.name == "get") {
+        if (args.len() != 1) {
+            self.fail("`Map::get` expects 1 argument", expr.span);
+            return none;
+        }
+        var key = 0;
+        match (self.lower_expr(args[0], some(key_ty))) {
+            case some(value) => { key = value; }
+            case none => { return none; }
+        }
+        return some(self.std_call_value("tess_map_get", [map, key], ret));
+    }
+    if (method.name == "remove") {
+        if (args.len() != 1) {
+            self.fail("`Map::remove` expects 1 argument", expr.span);
+            return none;
+        }
+        var key = 0;
+        match (self.lower_expr(args[0], some(key_ty))) {
+            case some(value) => { key = value; }
+            case none => { return none; }
+        }
+        return some(self.std_call_void("tess_map_remove", [map, key]));
+    }
+    if (method.name == "len") {
+        if (args.len() != 0) {
+            self.fail("`Map::len` expects no arguments", expr.span);
+            return none;
+        }
+        return some(self.std_call_value("tess_map_len", [map], mir::MirTy::MI64));
+    }
+    if (method.name == "keys") {
+        if (args.len() != 0) {
+            self.fail("`Map::keys` expects no arguments", expr.span);
+            return none;
+        }
+        return some(self.std_call_value("tess_map_keys", [map], ret));
+    }
+    self.fail("`Map::" + method.name
+        + "` is not supported by the MIR backend yet", expr.span);
     return none;
 }
 

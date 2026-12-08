@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.82.0"),
+        stage1_version.contains("0.5.83.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -913,6 +913,114 @@ fn bootstrap_std_map_unsupported_key_and_value_fail_closed() {
             result.status.code(),
             Some(1),
             "`std::map` unsupported {label} must exit 1:\n{}{}",
+            text(&result),
+            stderr(&result)
+        );
+        assert!(
+            !output.with_extension("mir").exists(),
+            "failed compilation must not leave a partial MIR file"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M23C thirtieth slice: `Map` method syntax and `Map::new()`
+// ---------------------------------------------------------------------------
+
+fn std_map_methods_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("std_map_methods.tess")
+}
+
+#[test]
+fn bootstrap_std_map_methods_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("std-map-methods");
+    let source = std_map_methods_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the Map method fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap Map method build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap Map method app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), STD_MAP_OUTPUT);
+}
+
+#[test]
+fn bootstrap_std_map_methods_unsupported_types_fail_closed() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("std-map-methods-bad");
+    for (label, source_text) in [
+        (
+            "key",
+            "import std::map;\n\nfn main() -> Unit {\n\
+             \x20   let values: Map<Bool, Int> = Map::new();\n\
+             \x20   values.insert(true, 1);\n\
+             \x20   return;\n\
+             }\n",
+        ),
+        (
+            "value",
+            "import std::map;\n\nfn main() -> Unit {\n\
+             \x20   let values: Map<String, Int32> = Map::new();\n\
+             \x20   values.insert(\"a\", 1);\n\
+             \x20   return;\n\
+             }\n",
+        ),
+    ] {
+        let source = dir.join(format!("std_map_methods_bad_{label}.tess"));
+        fs::write(&source, source_text).expect("write unsupported map method fixture");
+        let output = dir.join(format!("neg-{label}"));
+        let result = emit_via(compiler, &["--emit-mir"], &source, &output);
+        assert_eq!(
+            result.status.code(),
+            Some(1),
+            "`Map` method unsupported {label} must exit 1:\n{}{}",
             text(&result),
             stderr(&result)
         );

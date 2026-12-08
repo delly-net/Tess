@@ -1,0 +1,42 @@
+import std::map;
+
+fn main() -> Unit {
+    var ints: Map<String, Int> = Map::new();
+    ints.insert("a", 1);
+    ints.insert("b", 2);
+    ints.insert("a", 3);
+    print(format("len {}\n", ints.len()));
+    print(format("get {}\n", ints.get("b").unwrap()));
+    print(format("missing {}\n", ints.get("z").is_none()));
+    let keys: [String] = ints.keys();
+    print(format("keys {} {}\n", keys[0], keys[1]));
+    ints.remove("a");
+    print(format("after {}\n", ints.len()));
+    print(format("gone {}\n", ints.get("a").is_none()));
+
+    var names: Map<Int, String> = Map::new();
+    names.insert(10, "ten");
+    print(format("name {}\n", names.get(10).unwrap()));
+
+    var flags: Map<String, Bool> = Map::new();
+    flags.insert("on", true);
+    print(format("flag {}\n", flags.get("on").unwrap()));
+
+    var ratios: Map<String, Float64> = Map::new();
+    ratios.insert("half", 0.5);
+    print(format("ratio {}\n", ratios.get("half").unwrap()));
+
+    var marks: Map<String, Char> = Map::new();
+    marks.insert("x", 'x');
+    print(format("mark {}\n", marks.get("x").unwrap()));
+
+    var bytes: Map<String, UInt8> = Map::new();
+    let byte: UInt8 = 200;
+    bytes.insert("b", byte);
+    print(format("byte {}\n", bytes.get("b").unwrap()));
+
+    let empty: Map<String, Int> = Map::new();
+    print(format("empty {} ", empty.len()));
+    print(format("{}\n", empty.get("x").is_none()));
+    return;
+}

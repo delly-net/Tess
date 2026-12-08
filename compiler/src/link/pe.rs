@@ -52,10 +52,15 @@ const OPTIONAL_HEADER_SIZE: usize = 240;
 /// Windows defaults to 1 MiB; the self-hosted compiler's recursive parser and
 /// MIR lowering overflow that for its own module graph and die with a silent
 /// exit 127. Eight MiB matches the Linux default stack and lets stage1 build
-/// stage2/stage3 on Windows. The commit stays at one page so the reserve is
-/// virtual address space, not resident memory.
+/// stage2/stage3 on Windows.
+///
+/// The whole reserve is committed up front (v0.5 M23C thirtieth slice): the
+/// backend does not emit stack probes, so a function with a large frame can
+/// touch a page beyond the single guard page and fault under ASLR. Committing
+/// the reserve keeps those first touches inside committed memory; Windows
+/// still faults pages in on demand, so the physical footprint is unchanged.
 const STACK_RESERVE: u64 = 0x80_0000;
-const STACK_COMMIT: u64 = 0x1000;
+const STACK_COMMIT: u64 = 0x80_0000;
 const NUMBER_OF_DIRECTORIES: usize = 16;
 const IMPORT_DLL: &str = "kernel32.dll";
 

@@ -2559,6 +2559,16 @@ impl Checker {
             self.check_assoc_visible(&first, &info, path.span);
             return self.call_fn(&info, args, span);
         }
+        // `Map<K, V>::new()` is the static form of the built-in opaque map
+        // (v0.5 M23C thirtieth slice). The key/value types are inferred from
+        // the surrounding annotation or call context; an unconstrained use is
+        // rejected like an unannotated `map::new()`.
+        if first == "Map" && segments.len() == 2 && segments[1].name == "new" {
+            self.check_arg_count(0, args.len(), span);
+            let key = self.fresh(VarKind::Plain, span, true);
+            let value = self.fresh(VarKind::Plain, span, true);
+            return Ty::Struct("Map".to_string(), vec![key, value]);
+        }
         self.error(
             "E3001",
             format!("undefined function `{}`", path_text(path)),
@@ -2680,8 +2690,15 @@ impl Checker {
             Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char => {
                 self.primitive_method(&base, &method.name, args, method.span)
             }
-            Ty::Struct(name, _) => {
-                self.method_on_named(&name, &recv_ty, receiver, method, args, span)
+            Ty::Struct(name, targs) => {
+                // `Map<K, V>` is an opaque built-in heap value; its methods are
+                // checked directly against the key/value type arguments instead
+                // of the user `impl` table (v0.5 M23C thirtieth slice).
+                if name == "Map" && targs.len() == 2 {
+                    self.map_method(&targs[0], &targs[1], &method.name, args, method.span)
+                } else {
+                    self.method_on_named(&name, &recv_ty, receiver, method, args, span)
+                }
             }
             Ty::Enum(name, _) => {
                 self.method_on_named(&name, &recv_ty, receiver, method, args, span)
@@ -2706,6 +2723,58 @@ impl Checker {
                     "E4006",
                     format!("type `{other}` has no method `{}`", method.name),
                     method.span,
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    /// Type-check the built-in `Map<K, V>` methods (v0.5 M23C thirtieth
+    /// slice). Keys/values follow the same subset rules as the module-qualified
+    /// form; the MIR lowering performs the final supported-type check.
+    fn map_method(&mut self, key: &Ty, value: &Ty, method: &str, args: &[Expr], span: Span) -> Ty {
+        match method {
+            "insert" => {
+                self.check_arg_count(2, args.len(), span);
+                if let Some(arg) = args.first() {
+                    let ty = self.infer_expr(arg);
+                    self.expect(key, &ty, arg.span);
+                }
+                if let Some(arg) = args.get(1) {
+                    let ty = self.infer_expr(arg);
+                    self.expect(value, &ty, arg.span);
+                }
+                Ty::Unit
+            }
+            "get" => {
+                self.check_arg_count(1, args.len(), span);
+                if let Some(arg) = args.first() {
+                    let ty = self.infer_expr(arg);
+                    self.expect(key, &ty, arg.span);
+                }
+                Ty::Option(Box::new(value.clone()))
+            }
+            "remove" => {
+                self.check_arg_count(1, args.len(), span);
+                if let Some(arg) = args.first() {
+                    let ty = self.infer_expr(arg);
+                    self.expect(key, &ty, arg.span);
+                }
+                Ty::Unit
+            }
+            "len" => {
+                self.check_arg_count(0, args.len(), span);
+                Ty::Int(IntTy::I64)
+            }
+            "keys" => {
+                self.check_arg_count(0, args.len(), span);
+                Ty::Array(Box::new(key.clone()))
+            }
+            other => {
+                self.error(
+                    "E4006",
+                    format!("type `Map<K, V>` has no method `{other}`"),
+                    span,
                 );
                 Ty::Error
             }

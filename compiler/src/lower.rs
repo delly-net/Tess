@@ -2985,6 +2985,18 @@ impl<'a> Lowerer<'a> {
                 });
                 return Ok(dst);
             }
+            // `Map<K, V>::new()` is the static form of the built-in opaque map
+            // (v0.5 M23C thirtieth slice). The checker records the resolved map
+            // type for `expr`, so lowering delegates to the module-qualified
+            // path and stays instruction-identical to `map::new()`.
+            if path.segments.len() == 2
+                && path.segments[0].name == "Map"
+                && path.segments[1].name == "new"
+            {
+                if let Some(lowered) = self.lower_std_map(expr, "new", args)? {
+                    return Ok(lowered);
+                }
+            }
             // Built-in standard library functions. A user file module named
             // like a builtin collapses to a single canonical segment during
             // module rewriting, so a two-segment `<module>::<fn>` path is
@@ -4398,6 +4410,109 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Lower the built-in `Map<K, V>` methods `insert`/`get`/`remove`/`len`/
+    /// `keys` (v0.5 M23C thirtieth slice). The receiver is already lowered by
+    /// `lower_method_call`; the argument order and runtime symbols mirror
+    /// `lower_std_map` so `m.insert(k, v)` and `map::insert(m, k, v)` differ
+    /// only by the receiver position.
+    fn lower_map_method(
+        &mut self,
+        receiver: VReg,
+        receiver_ty: &MirTy,
+        method: &str,
+        args: &[Expr],
+        ret: &MirTy,
+        span: Span,
+    ) -> Result<VReg, Diagnostic> {
+        let Some((key_mir, value_mir)) = map_kv_mir(receiver_ty) else {
+            return Err(Diagnostic::error(
+                "E4008",
+                format!("`Map::{method}` expects a `Map<K, V>` receiver"),
+                span,
+            ));
+        };
+        if !map_supported_key(&key_mir) {
+            return Err(Diagnostic::error(
+                "E4008",
+                format!("`Map` key type `{key_mir}` is not supported by the MIR backend yet"),
+                span,
+            ));
+        }
+        if !map_supported_value(&value_mir) {
+            return Err(Diagnostic::error(
+                "E4008",
+                format!("`Map` value type `{value_mir}` is not supported by the MIR backend yet"),
+                span,
+            ));
+        }
+        match method {
+            "insert" => {
+                if args.len() != 2 {
+                    return Err(Diagnostic::error(
+                        "E4002",
+                        "`Map::insert` expects 2 arguments",
+                        span,
+                    ));
+                }
+                let key = self.lower_expr(&args[0], Some(&key_mir))?;
+                let value = self.lower_expr(&args[1], Some(&value_mir))?;
+                let value = if value_mir == MirTy::F64 {
+                    self.bitcast(value, MirTy::F64, MirTy::I64)
+                } else {
+                    value
+                };
+                Ok(self.call_void("tess_map_insert", vec![receiver, key, value]))
+            }
+            "get" => {
+                if args.len() != 1 {
+                    return Err(Diagnostic::error(
+                        "E4002",
+                        "`Map::get` expects 1 argument",
+                        span,
+                    ));
+                }
+                let key = self.lower_expr(&args[0], Some(&key_mir))?;
+                Ok(self.call_value("tess_map_get", vec![receiver, key], ret.clone()))
+            }
+            "remove" => {
+                if args.len() != 1 {
+                    return Err(Diagnostic::error(
+                        "E4002",
+                        "`Map::remove` expects 1 argument",
+                        span,
+                    ));
+                }
+                let key = self.lower_expr(&args[0], Some(&key_mir))?;
+                Ok(self.call_void("tess_map_remove", vec![receiver, key]))
+            }
+            "len" => {
+                if !args.is_empty() {
+                    return Err(Diagnostic::error(
+                        "E4002",
+                        "`Map::len` expects no arguments",
+                        span,
+                    ));
+                }
+                Ok(self.call_value("tess_map_len", vec![receiver], MirTy::I64))
+            }
+            "keys" => {
+                if !args.is_empty() {
+                    return Err(Diagnostic::error(
+                        "E4002",
+                        "`Map::keys` expects no arguments",
+                        span,
+                    ));
+                }
+                Ok(self.call_value("tess_map_keys", vec![receiver], ret.clone()))
+            }
+            other => Err(Diagnostic::error(
+                "E4008",
+                format!("`Map::{other}` is not supported by the MIR backend yet"),
+                span,
+            )),
+        }
+    }
+
     fn lower_std_string(
         &mut self,
         expr: &Expr,
@@ -4937,6 +5052,13 @@ impl<'a> Lowerer<'a> {
         if matches!(receiver_ty, MirTy::String) {
             return self
                 .lower_string_method(receiver, method, args, ret, span)
+                .map(Some);
+        }
+        // Built-in `Map<K, V>` methods (v0.5 M23C thirtieth slice): the
+        // receiver is the opaque heap pointer `ptr<struct<Map<k,v>>>`.
+        if map_kv_mir(receiver_ty).is_some() {
+            return self
+                .lower_map_method(receiver, receiver_ty, method, args, ret, span)
                 .map(Some);
         }
         if let MirTy::Ptr(inner) = receiver_ty {
@@ -6191,6 +6313,23 @@ fn map_key_value(ty: &Ty) -> Option<(&Ty, &Ty)> {
         }
         _ => None,
     }
+}
+
+/// Split a lowered `ptr<struct<Map<k,v>>>` MIR type into its key and value
+/// types (v0.5 M23C thirtieth slice). Mirrors the bootstrap `map_kv_ty`.
+fn map_kv_mir(ty: &MirTy) -> Option<(MirTy, MirTy)> {
+    let MirTy::Ptr(inner) = ty else {
+        return None;
+    };
+    let MirTy::Struct(name) = inner.as_ref() else {
+        return None;
+    };
+    let body = name.strip_prefix("Map<")?.strip_suffix('>')?;
+    let parts = split_mir_args(body)?;
+    if parts.len() != 2 {
+        return None;
+    }
+    Some((parse_mir_ty_text(parts[0])?, parse_mir_ty_text(parts[1])?))
 }
 
 /// First-slice map key subset: `Int` and `String`.

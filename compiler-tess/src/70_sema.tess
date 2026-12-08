@@ -3394,6 +3394,14 @@ impl Checker {
             }
             case none => {}
         }
+        // `Map<K, V>::new()` is the static form of the built-in opaque map
+        // (v0.5 M23C thirtieth slice); K/V come from the surrounding context.
+        if (first == "Map" && path.segments.len() == 2 && last == "new") {
+            self.check_arg_count(0, args.len(), span);
+            let key_ty = self.fresh("plain", span, true);
+            let val_ty = self.fresh("plain", span, true);
+            return ty::Ty::TStruct("Map", [key_ty, val_ty]);
+        }
         self.error(
             "E3001",
             "undefined function `" + ast::path_text(path) + "`",
@@ -3504,7 +3512,13 @@ impl Checker {
             case TChar => {
                 return self.primitive_method(base, method.name, args, method.span);
             }
-            case TStruct(name, _) => {
+            case TStruct(name, targs) => {
+                // `Map<K, V>` is an opaque built-in heap value; its methods are
+                // checked against the key/value type arguments (v0.5 M23C
+                // thirtieth slice), not the user `impl` table.
+                if (name == "Map" && targs.len() == 2) {
+                    return self.map_method(targs[0], targs[1], method, args, span);
+                }
                 return self.method_on_named(name, recv_ty, receiver, method, args, span);
             }
             case TEnum(name, _) => {
@@ -3533,6 +3547,60 @@ impl Checker {
                 return ty::Ty::TErr;
             }
         }
+    }
+
+    /// Type-check the built-in `Map<K, V>` methods (v0.5 M23C thirtieth
+    /// slice). Mirrors `check.rs::map_method`.
+    pub fn map_method(
+        self: &var Self,
+        key_ty: ty::Ty,
+        val_ty: ty::Ty,
+        method: ast::Ident,
+        args: [ast::Expr],
+        span: ast::Span,
+    ) -> ty::Ty {
+        if (method.name == "insert") {
+            self.check_arg_count(2, args.len(), span);
+            if (args.len() > 0) {
+                let ty = self.infer_expr(args[0]);
+                self.expect(key_ty, ty, args[0].span);
+            }
+            if (args.len() > 1) {
+                let ty = self.infer_expr(args[1]);
+                self.expect(val_ty, ty, args[1].span);
+            }
+            return ty::Ty::TUnit;
+        }
+        if (method.name == "get") {
+            self.check_arg_count(1, args.len(), span);
+            if (args.len() > 0) {
+                let ty = self.infer_expr(args[0]);
+                self.expect(key_ty, ty, args[0].span);
+            }
+            return ty::Ty::TOption(val_ty);
+        }
+        if (method.name == "remove") {
+            self.check_arg_count(1, args.len(), span);
+            if (args.len() > 0) {
+                let ty = self.infer_expr(args[0]);
+                self.expect(key_ty, ty, args[0].span);
+            }
+            return ty::Ty::TUnit;
+        }
+        if (method.name == "len") {
+            self.check_arg_count(0, args.len(), span);
+            return ty::Ty::TInt("Int64");
+        }
+        if (method.name == "keys") {
+            self.check_arg_count(0, args.len(), span);
+            return ty::Ty::TArray(key_ty);
+        }
+        self.error(
+            "E4006",
+            "type `Map<K, V>` has no method `" + method.name + "`",
+            method.span,
+        );
+        return ty::Ty::TErr;
     }
 
     pub fn method_on_named(
