@@ -1,0 +1,138 @@
+import std::map;
+
+struct Holder {
+    pub var m: Map<Int, Int>,
+}
+
+enum Wrap {
+    A(Map<Int, Int>),
+    B(Int),
+}
+
+fn make() -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(1, 10);
+    m.insert(2, 20);
+    return m;
+}
+
+fn hold() -> Holder {
+    let h = Holder { m: make() };
+    return h;
+}
+
+fn result_map(m: Map<Int, Int>) -> Result<Map<Int, Int>, Error> {
+    return ok(m);
+}
+
+fn result_err(m: Map<Int, Int>) -> Result<Int, Map<Int, Int>> {
+    return err(m);
+}
+
+fn passthrough(m: Map<Int, Int>) -> Result<Map<Int, Int>, Error> {
+    let payload = result_map(m)?;
+    return ok(payload);
+}
+
+fn main() -> Unit {
+    let a = make();
+
+    // Struct field: released when the local Holder leaves its scope.
+    {
+        let h = Holder { m: a };
+        print(format("field {} {}\n", h.m.len(), h.m.get(1).unwrap()));
+    }
+
+    // Aliased struct with a rewritten field: each binding owns a snapshot.
+    var h2 = Holder { m: a };
+    let h3 = h2;
+    h2.m = Map::new();
+    h2.m.insert(3, 30);
+    print(format("rewrite {} {} {}\n", h2.m.get(3).unwrap(),
+        h3.m.get(3).unwrap(), a.get(1).unwrap()));
+
+    // Array literal, binding copy and push growth.
+    let xs: [Map<Int, Int>] = [a];
+    let ys = xs;
+    xs[0].insert(4, 40);
+    ys.push(make());
+    ys.push(make());
+    print(format("array {} {} {}\n", xs.len(), xs[0].get(4).unwrap(),
+        ys.len()));
+
+    // Option copy and match payload binding.
+    let o: Option<Map<Int, Int>> = some(a);
+    let o2 = o;
+    match (o2) {
+        case some(m) => {
+            print(format("option {}\n", m.get(2).unwrap()));
+        }
+        case none => {
+            print("option none\n");
+        }
+    }
+
+    // User enum copy and payload binding.
+    let w = Wrap::A(a);
+    let w2 = w;
+    match (w2) {
+        case A(m) => {
+            print(format("enum {}\n", m.len()));
+        }
+        case B(n) => {
+            print(format("enum-b {}\n", n));
+        }
+    }
+
+    // Result payloads (ok carries the map, err carries the map).
+    let r = result_map(a);
+    let r2 = r;
+    match (r2) {
+        case ok(m) => {
+            print(format("ok {}\n", m.get(1).unwrap()));
+        }
+        case err(e) => {
+            print("ok failed\n");
+        }
+    }
+    let e = result_err(a);
+    match (e) {
+        case ok(n) => {
+            print(format("err-ok {}\n", n));
+        }
+        case err(m) => {
+            print(format("err {}\n", m.get(2).unwrap()));
+        }
+    }
+
+    // `?` propagates a Result whose payload is a map.
+    let thru = passthrough(a);
+    match (thru) {
+        case ok(m) => {
+            print(format("try {}\n", m.get(1).unwrap()));
+        }
+        case err(e) => {
+            print("try failed\n");
+        }
+    }
+
+    // Returning a struct that carries a map transfers ownership.
+    let held = hold();
+    print(format("return {}\n", held.m.len()));
+
+    // break/continue release aggregates declared inside the loop body.
+    var i = 0;
+    while (i < 3) {
+        let h = Holder { m: Map::new() };
+        h.m.insert(i, i * i);
+        if (i == 1) {
+            i += 1;
+            continue;
+        }
+        print(format("loop {}\n", h.m.get(i).unwrap()));
+        i += 1;
+    }
+
+    print("done\n");
+    return;
+}

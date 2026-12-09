@@ -1067,11 +1067,21 @@ pub fn emit_enum_payload(self: &var Self, dst: Int, value: Int, index: Int) -> A
 
 /// `array_new` sequence, mirroring the reference backend byte-for-byte.
 pub fn emit_array_new(self: &var Self, dst: Int, ty: mir::MirTy, elems: [Int]) -> AsmText {
-    var is_string: Int = 0;
+    var elem_kind: Int = 0;
     match (array_elem_ty(ty)) {
         case some(elem) => {
             match (elem) {
-                case MString => { is_string = 1; }
+                case MString => { elem_kind = 1; }
+                case MPtr(inner) => {
+                    match (inner) {
+                        case MStruct(name) => {
+                            if (name.starts_with("Map<")) {
+                                elem_kind = 2;
+                            }
+                        }
+                        default => {}
+                    }
+                }
                 default => {}
             }
         }
@@ -1080,7 +1090,7 @@ pub fn emit_array_new(self: &var Self, dst: Int, ty: mir::MirTy, elems: [Int]) -
     var out = self.shadow_open();
     out = out + "\tmovq $" + elems.len().to_string() + ", " + target::gp_reg(self.abi, 0) + "\n";
     out = out + "\tmovq $8, " + target::gp_reg(self.abi, 1) + "\n";
-    out = out + "\tmovl $" + is_string.to_string() + ", " + target::gp_reg32(self.abi, 2) + "\n";
+    out = out + "\tmovl $" + elem_kind.to_string() + ", " + target::gp_reg32(self.abi, 2) + "\n";
     out = out + "\tcall tess_mir_array_new\n";
     out = out + self.shadow_close();
     out = out + self.store(dst, "%rax");

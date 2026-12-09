@@ -987,9 +987,11 @@ pub fn runtime_specs() -> [RuntimeSpec] {
     specs.push(runtime_spec("format.tess", format_s, format_t));
 
     var array_s: [String] = ["__tess_alloc", "__tess_free", "__tess_str_retain",
-        "__tess_str_release", "__tess_str_eq", "__tess_str_cmp"];
+        "__tess_str_release", "__tess_str_eq", "__tess_str_cmp",
+        "__tess_map_retain", "__tess_map_release"];
     var array_t: [String] = ["tess_alloc", "tess_free", "tess_str_retain",
-        "tess_str_release", "tess_str_eq", "tess_str_cmp"];
+        "tess_str_release", "tess_str_eq", "tess_str_cmp",
+        "tess_map_retain", "tess_map_release"];
     specs.push(runtime_spec("array.tess", array_s, array_t));
 
     var map_s: [String] = ["__tess_alloc", "__tess_free", "__tess_str_retain",

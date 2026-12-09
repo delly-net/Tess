@@ -1171,7 +1171,7 @@ impl<'a> FnEmitter<'a> {
                 Ok(())
             }
             MirInstr::ArrayNew { dst, ty, elems } => {
-                let is_string = matches!(elem_ty(ty), Some(MirTy::String));
+                let kind = elem_kind(ty);
                 let gp = self.abi.gp_regs();
                 self.shadow_open(out);
                 writeln!(
@@ -1180,7 +1180,7 @@ impl<'a> FnEmitter<'a> {
                     elems.len(),
                     gp[0],
                     gp[1],
-                    u8::from(is_string),
+                    kind,
                     self.abi.gp_reg32(2)
                 )
                 .ok();
@@ -1942,6 +1942,24 @@ fn elem_ty(ty: &MirTy) -> Option<&MirTy> {
         MirTy::Ptr(inner) => elem_ty(inner),
         MirTy::Array(inner) | MirTy::ArrayN(inner, _) => Some(inner),
         _ => None,
+    }
+}
+
+/// `Map<K, V>` is the opaque `ptr<struct<Map<k,v>>>` memory type.
+fn is_map_mir_ty(ty: &MirTy) -> bool {
+    matches!(
+        ty,
+        MirTy::Ptr(inner)
+            if matches!(inner.as_ref(), MirTy::Struct(name) if name.starts_with("Map<"))
+    )
+}
+
+/// Buffer element kind: 0 plain, 1 `String`, 2 `Map` (v0.5 M23C 38th slice).
+fn elem_kind(ty: &MirTy) -> u8 {
+    match elem_ty(ty) {
+        Some(MirTy::String) => 1,
+        Some(inner) if is_map_mir_ty(inner) => 2,
+        _ => 0,
     }
 }
 

@@ -15,9 +15,16 @@
 // header carries `rc` (slot 5), `tess_map_retain`/`tess_map_release` adjust it,
 // and the MIR lowering releases direct local maps at scope exit. Releasing the
 // last reference drops the entry strings, the entry buffer and the map object.
-// Maps escaped into structs/arrays/enums/Option/Result are retained at the
-// construction site and live as long as the composite (composites are not
-// reclaimed yet).
+//
+// Since the thirty-eighth slice maps carried directly by a struct field, a
+// `[Map]` element, or a user enum/Option/Result payload are released when the
+// owning local binding leaves its scope: struct fields are snapshotted per
+// binding, enum payloads are released by tag, and `[Map]` buffers release their
+// elements when the last buffer reference dies. Only one direct nesting level
+// is reclaimed; maps reached through two or more composite layers (for example
+// a struct field whose type is another struct, or `option(option(map))`) stay
+// alive for the process lifetime. Composite objects and array shells are not
+// freed, matching the existing memory model.
 //
 // Map object layout (40 bytes):
 //

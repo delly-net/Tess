@@ -1,0 +1,40 @@
+import std::map;
+
+struct Holder {
+    pub m: Map<Int, Int>,
+}
+
+enum Wrap {
+    A(Map<Int, Int>),
+    B(Int),
+}
+
+fn main() -> Unit {
+    var i = 0;
+    while (i < 400000) {
+        let h = Holder { m: Map::new() };
+        h.m.insert(1, i);
+        h.m.insert(2, i);
+
+        let x: Map<Int, Int> = Map::new();
+        let xs: [Map<Int, Int>] = [x];
+        xs[0].insert(3, i);
+
+        let y: Map<Int, Int> = Map::new();
+        let o: Option<Map<Int, Int>> = some(y);
+        let m = o.unwrap();
+        m.insert(4, i);
+
+        let z: Map<Int, Int> = Map::new();
+        let w = Wrap::A(z);
+        match (w) {
+            case A(wm) => {
+                wm.insert(5, i);
+            }
+            case B(n) => {}
+        }
+        i += 1;
+    }
+    print("reclaimed\n");
+    return;
+}

@@ -309,6 +309,9 @@ struct StructDef {
 
 #[derive(Debug, Clone)]
 struct EnumDef {
+    /// Declared type parameters, in declaration order (v0.5 M23C 38th slice);
+    /// used to resolve direct `Map` payloads of generic enums.
+    generics: Vec<String>,
     variants: Vec<(String, Vec<TypeExpr>)>,
 }
 
@@ -437,6 +440,17 @@ impl DeclInfo {
                     info.enums.insert(
                         item.name.name.clone(),
                         EnumDef {
+                            generics: item
+                                .generics
+                                .as_ref()
+                                .map(|generics| {
+                                    generics
+                                        .params
+                                        .iter()
+                                        .map(|param| param.name.name.clone())
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
                             variants: item
                                 .variants
                                 .iter()
@@ -784,6 +798,20 @@ fn base_type_name(name: &str) -> &str {
     name.split('<').next().unwrap_or(name).trim()
 }
 
+/// Root local name of a place expression (`s`, `s.inner`, `xs[i]`), used to
+/// mark escaped mutable struct bindings (v0.5 M23C thirty-eighth slice).
+fn root_path_name(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Path(path) if path.segments.len() == 1 => {
+            Some(path.segments[0].name.clone())
+        }
+        ExprKind::Field { receiver, .. } => root_path_name(receiver),
+        ExprKind::Index { target, .. } => root_path_name(target),
+        ExprKind::Paren(inner) => root_path_name(inner),
+        _ => None,
+    }
+}
+
 /// Start span of a statement, used for MIR `source_loc` markers (M22E).
 fn stmt_span(stmt: &Stmt) -> Span {
     match stmt {
@@ -811,6 +839,37 @@ struct VarInfo {
     /// when its scope ends (v0.5 M23C thirty-seventh slice). Function
     /// parameters and pattern bindings are borrowed and keep this false.
     owned_map: bool,
+    /// How this binding owns `Map` references carried by a composite value
+    /// (v0.5 M23C thirty-eighth slice).
+    agg: AggKind,
+    /// A mutable struct value escaped into a container or a user call; its
+    /// snapshot is intentionally not released (leak-safe boundary).
+    escaped: bool,
+}
+
+/// Aggregate-carried `Map` ownership for one binding (M23C 38th slice).
+#[derive(Clone, Default)]
+enum AggKind {
+    /// The binding does not own aggregate-carried maps.
+    #[default]
+    None,
+    /// A struct with direct `Map` fields; each field's value is snapshotted in
+    /// a hidden slot at binding time and released from that snapshot.
+    Struct(Vec<(String, SlotId, MirTy)>),
+    /// An enum/`Option`/`Result` with direct `Map` payloads; released by tag.
+    Enum,
+    /// An array whose element type is directly `Map`; released through the
+    /// shared buffer reference count.
+    Array,
+}
+
+/// One aggregate binding recorded in a scope frame for release at exit.
+#[derive(Clone)]
+struct AggBinding {
+    slot: SlotId,
+    ty: MirTy,
+    snapshots: Vec<(String, SlotId, MirTy)>,
+    escaped: bool,
 }
 
 struct LoopContext {
@@ -830,6 +889,9 @@ struct ScopeFrame {
     /// Owned `Map` locals declared in this scope, in declaration order; the
     /// scope exit releases them in reverse (v0.5 M23C thirty-seventh slice).
     maps: Vec<(SlotId, MirTy)>,
+    /// Owned aggregate locals whose composite carries direct Maps (v0.5 M23C
+    /// thirty-eighth slice), released in reverse after the direct maps.
+    aggs: Vec<AggBinding>,
 }
 
 /// Program-wide monomorphisation state (M23C 27th slice). The symbol set is
@@ -1870,6 +1932,7 @@ impl<'a> Lowerer<'a> {
             start: self.pos(),
             locals: Vec::new(),
             maps: Vec::new(),
+            aggs: Vec::new(),
         });
     }
 
@@ -1885,6 +1948,8 @@ impl<'a> Lowerer<'a> {
         // jumping (v0.5 M23C thirty-seventh slice).
         if let Some(frame) = &frame {
             if !self.is_terminated() {
+                let aggs = frame.aggs.clone();
+                self.release_frame_aggs(&aggs);
                 self.release_frame_maps(&frame.maps);
             }
         }
@@ -1919,6 +1984,64 @@ impl<'a> Lowerer<'a> {
 
     fn lookup_var(&self, name: &str) -> Option<&VarInfo> {
         self.scopes.iter().rev().find_map(|scope| scope.get(name))
+    }
+
+    fn lookup_var_mut(&mut self, name: &str) -> Option<&mut VarInfo> {
+        self.scopes
+            .iter_mut()
+            .rev()
+            .find_map(|scope| scope.get_mut(name))
+    }
+
+    /// `(slot, type, aggregate ownership)` of a local binding, used when a
+    /// reassignment must release the previous aggregate owners.
+    fn lookup_agg_var(&self, name: &str) -> Option<(SlotId, MirTy, AggKind, bool)> {
+        self.lookup_var(name).map(|info| {
+            (
+                info.slot,
+                info.ty.clone(),
+                info.agg.clone(),
+                info.escaped,
+            )
+        })
+    }
+
+    /// Refresh the direct `Map` snapshot of a tracked struct binding after a
+    /// field assignment `s.m = x` (v0.5 M23C thirty-eighth slice).
+    fn update_struct_map_snapshot(
+        &mut self,
+        receiver: &Expr,
+        field: &str,
+        value: VReg,
+        map_ty: &MirTy,
+    ) {
+        let ExprKind::Path(path) = &receiver.kind else {
+            return;
+        };
+        if path.segments.len() != 1 {
+            return;
+        }
+        let name = &path.segments[0].name;
+        let Some(info) = self.lookup_var(name) else {
+            return;
+        };
+        let AggKind::Struct(snapshots) = &info.agg else {
+            return;
+        };
+        let Some((_, slot, slot_ty)) = snapshots
+            .iter()
+            .find(|(snapshot_field, _, _)| snapshot_field == field)
+            .map(|(f, s, t)| (f.clone(), *s, t.clone()))
+        else {
+            return;
+        };
+        self.emit_map_release_slot(slot, &slot_ty);
+        let addr = self.emit_stack_addr(slot, map_ty.clone(), Span::default());
+        self.emit(MirInstr::Store {
+            ty: map_ty.clone(),
+            ptr: addr,
+            value,
+        });
     }
 
     fn load_var(&mut self, name: &str, span: Span) -> Result<VReg, Diagnostic> {
@@ -1990,7 +2113,16 @@ impl<'a> Lowerer<'a> {
             self.scopes
                 .last_mut()
                 .expect("root scope")
-                .insert(name, VarInfo { slot, ty, owned_map: false });
+                .insert(
+                    name,
+                    VarInfo {
+                        slot,
+                        ty,
+                        owned_map: false,
+                        agg: AggKind::None,
+                        escaped: false,
+                    },
+                );
         }
         Ok(types)
     }
@@ -2473,17 +2605,33 @@ impl<'a> Lowerer<'a> {
                     })?;
                 let slot = self.alloc_user_slot(ty.clone(), item.name.name.clone());
                 let owned_map = self.is_map_value(&ty);
+                // Aggregate bindings track direct maps carried by a struct,
+                // enum/Option/Result or `[Map]` (v0.5 M23C thirty-eighth slice).
+                let mut value = value;
+                let mut agg = AggKind::None;
+                let composite = self.struct_direct_map_fields(&ty).is_some()
+                    || !self.enum_direct_map_payloads(&ty).is_empty()
+                    || self.is_map_array(&ty);
+                if composite {
+                    let owned = self.agg_expr_owned(&item.value);
+                    let (stored, kind) = self.setup_agg_binding(&ty, value, owned, item.span);
+                    value = stored;
+                    agg = kind;
+                } else {
+                    // `let b = a` copies the array value: a fresh shell shares
+                    // the buffer, and the first write copies it (M24 third slice).
+                    value = self.clone_array_value(value, &ty);
+                }
                 self.scopes.last_mut().expect("scope").insert(
                     item.name.name.clone(),
                     VarInfo {
                         slot,
                         ty: ty.clone(),
                         owned_map,
+                        agg: agg.clone(),
+                        escaped: false,
                     },
                 );
-                // `let b = a` copies the array value: a fresh shell shares the
-                // buffer, and the first write copies it (M24 third slice).
-                let value = self.clone_array_value(value, &ty);
                 // Copying a borrowed `Map` adds one owner; a call result is
                 // transferred as is (v0.5 M23C thirty-seventh slice).
                 if owned_map {
@@ -2493,6 +2641,9 @@ impl<'a> Lowerer<'a> {
                     if let Some(frame) = self.scope_frames.last_mut() {
                         frame.maps.push((slot, ty.clone()));
                     }
+                }
+                if !matches!(agg, AggKind::None) {
+                    self.record_agg_binding(slot, ty.clone(), &agg);
                 }
                 let addr = self.emit_stack_addr(slot, ty.clone(), item.span);
                 self.emit(MirInstr::Store {
@@ -2519,7 +2670,7 @@ impl<'a> Lowerer<'a> {
                 match &item.value {
                     Some(expr) => {
                         let hint = self.function.ret.clone();
-                        let value = self.lower_expr(expr, Some(&hint))?;
+                        let mut value = self.lower_expr(expr, Some(&hint))?;
                         let mut skip_slot = None;
                         if self.is_map_value(&hint) {
                             // Returning a borrowed map value adds one owner;
@@ -2538,11 +2689,35 @@ impl<'a> Lowerer<'a> {
                                     None => self.emit_map_retain(value),
                                 }
                             }
+                        } else if self.struct_direct_map_fields(&hint).is_some()
+                            || !self.enum_direct_map_payloads(&hint).is_empty()
+                            || self.is_map_array(&hint)
+                        {
+                            // An owned local transfers its aggregate reference;
+                            // a borrowed value retains/clones the carried maps
+                            // (v0.5 M23C thirty-eighth slice).
+                            if self.agg_expr_owned(expr) {
+                                if let ExprKind::Path(path) = &expr.kind {
+                                    if path.segments.len() == 1 {
+                                        if let Some(info) =
+                                            self.lookup_var(&path.segments[0].name)
+                                        {
+                                            if !matches!(info.agg, AggKind::None) {
+                                                skip_slot = Some(info.slot);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                value = self.borrow_carried_value(value, &hint);
+                            }
                         }
+                        self.release_aggs_for_return(skip_slot);
                         self.release_maps_for_return(skip_slot);
                         self.terminate(Terminator::Return(Some(value)));
                     }
                     None => {
+                        self.release_aggs_for_return(None);
                         self.release_maps_for_return(None);
                         self.terminate(Terminator::Return(None));
                     }
@@ -2555,6 +2730,7 @@ impl<'a> Lowerer<'a> {
                 };
                 let target = context.break_block;
                 let depth = context.scope_depth;
+                self.release_aggs_above(depth);
                 self.release_maps_above(depth);
                 self.terminate(Terminator::Goto(target));
                 Ok(())
@@ -2569,6 +2745,7 @@ impl<'a> Lowerer<'a> {
                 };
                 let target = context.continue_block;
                 let depth = context.scope_depth;
+                self.release_aggs_above(depth);
                 self.release_maps_above(depth);
                 self.terminate(Terminator::Goto(target));
                 Ok(())
@@ -2630,11 +2807,14 @@ impl<'a> Lowerer<'a> {
                 dst
             };
             // Arrays keep their element references for the lifetime of the
-            // buffer; a stored map gets one owner so releasing the source
-            // local cannot dangle. Overwritten elements are intentionally
-            // leaked (v0.5 M23C thirty-seventh slice).
-            if self.is_map_value(&elem) && item.op == AssignOp::Assign {
-                self.emit_map_retain(value);
+            // buffer; a stored value retains its carried maps so releasing the
+            // source local cannot dangle. Overwritten elements are
+            // intentionally leaked (v0.5 M23C 37th/38th slices).
+            let mut value = value;
+            if item.op == AssignOp::Assign {
+                self.mark_struct_escape(&item.value);
+                let owned = self.value_expr_owned(&item.value, &elem);
+                value = self.store_carried_value(value, &elem, owned);
             }
             self.ensure_unique_array(array, &elem);
             self.emit(MirInstr::ArraySet {
@@ -2647,7 +2827,7 @@ impl<'a> Lowerer<'a> {
         }
         let (addr, ty) = self.lower_place(&item.target)?;
         let rhs = self.lower_expr(&item.value, Some(&ty))?;
-        let value = if item.op == AssignOp::Assign {
+        let mut value = if item.op == AssignOp::Assign {
             rhs
         } else {
             let op = match item.op {
@@ -2676,24 +2856,73 @@ impl<'a> Lowerer<'a> {
             dst
         };
         // Assignment is a value copy as well: `xs = ys` must not alias the
-        // target's shell with `ys` (M24 third slice).
-        let value = self.clone_array_value(value, &ty);
+        // target's shell with `ys` (M24 third slice). Map arrays clone only a
+        // borrowed source so the constructor's buffer reference transfers.
+        if !self.is_map_array(&ty) {
+            value = self.clone_array_value(value, &ty);
+        }
+        let target_field = match &item.target.kind {
+            ExprKind::Field { receiver, field } => Some((receiver.as_ref(), field.name.clone())),
+            _ => None,
+        };
+        let target_name = match &item.target.kind {
+            ExprKind::Path(path) if path.segments.len() == 1 => {
+                Some(path.segments[0].name.clone())
+            }
+            _ => None,
+        };
         if self.is_map_value(&ty) && item.op == AssignOp::Assign {
-            let target_is_field = matches!(&item.target.kind, ExprKind::Field { .. });
-            // A borrowed source adds one owner. Struct fields/array elements
-            // keep that reference for the composite's lifetime; a `var` local
-            // replaces (and releases) its previous owner.
-            if target_is_field || !self.map_expr_owned(&item.value) {
+            // A borrowed source adds one owner. A struct field keeps the
+            // reference in the owning binding's snapshot; a `var` local
+            // replaces (and releases) its previous owner. An owned source
+            // (for example `Map::new()`) transfers its reference.
+            if !self.map_expr_owned(&item.value) {
                 self.emit_map_retain(value);
             }
-            if !target_is_field {
-                let old = self.temp();
-                self.emit(MirInstr::Load {
-                    dst: old,
-                    ty: ty.clone(),
-                    ptr: addr,
-                });
-                self.emit_map_release_value(old);
+            match &target_field {
+                Some((receiver, field_name)) => {
+                    self.update_struct_map_snapshot(receiver, field_name, value, &ty);
+                }
+                None => {
+                    let old = self.temp();
+                    self.emit(MirInstr::Load {
+                        dst: old,
+                        ty: ty.clone(),
+                        ptr: addr,
+                    });
+                    self.emit_map_release_value(old);
+                }
+            }
+        } else if item.op == AssignOp::Assign
+            && (self.struct_direct_map_fields(&ty).is_some()
+                || !self.enum_direct_map_payloads(&ty).is_empty()
+                || self.is_map_array(&ty))
+        {
+            if let Some((_, _)) = &target_field {
+                // The container owns a leaked-safe reference; mutable struct
+                // sources escape so their snapshots are never released while
+                // the container may still alias them.
+                self.mark_struct_escape(&item.value);
+                let owned = self.value_expr_owned(&item.value, &ty);
+                value = self.store_carried_value(value, &ty, owned);
+            } else if let Some(name) = &target_name {
+                if let Some((slot, old_ty, old_agg, old_escaped)) = self.lookup_agg_var(name) {
+                    let owned = self.agg_expr_owned(&item.value);
+                    let (stored, kind) = self.setup_agg_binding(&ty, value, owned, item.span);
+                    value = stored;
+                    let old_snapshots = match old_agg {
+                        AggKind::Struct(snapshots) => snapshots,
+                        _ => Vec::new(),
+                    };
+                    if !old_escaped {
+                        self.release_agg_slot(slot, &old_ty, &old_snapshots);
+                    }
+                    if let Some(info) = self.lookup_var_mut(name) {
+                        info.agg = kind.clone();
+                        info.escaped = false;
+                    }
+                    self.update_agg_binding(slot, ty.clone(), &kind);
+                }
             }
         }
         self.emit(MirInstr::Store {
@@ -2901,6 +3130,8 @@ impl<'a> Lowerer<'a> {
                 slot,
                 ty: MirTy::I64,
                 owned_map: false,
+                agg: AggKind::None,
+                escaped: false,
             },
         );
         let var_addr = self.emit_stack_addr(slot, MirTy::I64, item.span);
@@ -3029,6 +3260,8 @@ impl<'a> Lowerer<'a> {
                 slot: var_slot,
                 ty: elem_ty.clone(),
                 owned_map: false,
+                agg: AggKind::None,
+                escaped: false,
             },
         );
         let zero = self.temp();
@@ -3389,10 +3622,48 @@ impl<'a> Lowerer<'a> {
                         slot
                     }
                 };
-                self.scopes
-                    .last_mut()
-                    .expect("scope")
-                    .insert(binding, VarInfo { slot, ty, owned_map: false });
+                // A payload binding is borrowed from the scrutinee: a direct
+                // `Map` adds one owner, aggregates retain/clone their carried
+                // maps (v0.5 M23C 38th slice).
+                let value = self.load_slot_value(slot, &ty);
+                let owned_map = self.is_map_value(&ty);
+                if owned_map {
+                    self.emit_map_retain(value);
+                }
+                let composite = self.struct_direct_map_fields(&ty).is_some()
+                    || !self.enum_direct_map_payloads(&ty).is_empty()
+                    || self.is_map_array(&ty);
+                let mut agg = AggKind::None;
+                if composite {
+                    let (stored, kind) = self.setup_agg_binding(&ty, value, false, arm.span);
+                    agg = kind;
+                    if stored != value {
+                        let address = self.emit_stack_addr(slot, ty.clone(), arm.span);
+                        self.emit(MirInstr::Store {
+                            ty: ty.clone(),
+                            ptr: address,
+                            value: stored,
+                        });
+                    }
+                }
+                self.scopes.last_mut().expect("scope").insert(
+                    binding,
+                    VarInfo {
+                        slot,
+                        ty: ty.clone(),
+                        owned_map,
+                        agg: agg.clone(),
+                        escaped: false,
+                    },
+                );
+                if owned_map {
+                    if let Some(frame) = self.scope_frames.last_mut() {
+                        frame.maps.push((slot, ty.clone()));
+                    }
+                }
+                if !matches!(agg, AggKind::None) {
+                    self.record_agg_binding(slot, ty.clone(), &agg);
+                }
             }
             self.lower_block(&arm.body, true)?;
             self.pop_scope();
@@ -4212,6 +4483,11 @@ impl<'a> Lowerer<'a> {
         for arg in args {
             lowered_args.push(self.lower_expr(arg, None)?);
         }
+        // User calls borrow their arguments; a mutable struct source may be
+        // stored by the callee, so its snapshot must not be released.
+        for arg in args {
+            self.mark_struct_escape(arg);
+        }
 
         match &callee.kind {
             ExprKind::Path(path) => {
@@ -4221,7 +4497,7 @@ impl<'a> Lowerer<'a> {
                     let enum_name = path.segments[path.segments.len() - 2].name.clone();
                     if let Some(variant) = variant {
                         if let Some(tag) = self.decls.enum_tag(&enum_name, &variant) {
-                            self.retain_map_args(args, &lowered_args);
+                            self.retain_carried_args(args, &mut lowered_args);
                             let dst = self.temp();
                             self.emit(MirInstr::EnumNew {
                                 dst,
@@ -4248,7 +4524,7 @@ impl<'a> Lowerer<'a> {
                                 expr.span,
                             ));
                         }
-                        self.retain_map_args(args, &lowered_args);
+                        self.retain_carried_args(args, &mut lowered_args);
                         let dst = self.temp();
                         self.emit(MirInstr::EnumNew {
                             dst,
@@ -4530,6 +4806,11 @@ impl<'a> Lowerer<'a> {
         method: &str,
         args: &[Expr],
     ) -> Result<VReg, Diagnostic> {
+        // A mutable struct argument may be stored by the method receiver;
+        // never release its snapshot while the callee could alias it.
+        for arg in args {
+            self.mark_struct_escape(arg);
+        }
         let mut receiver_reg = self.lower_expr(receiver, None)?;
         let receiver_ty = self
             .expr_ty(receiver, None)
@@ -4889,18 +5170,443 @@ impl<'a> Lowerer<'a> {
         self.call_void("tess_map_retain", vec![value]);
     }
 
-    /// Retain `Map` payloads before they are stored in an enum/Option/Result
-    /// value; the enum object itself is not reclaimed yet.
-    fn retain_map_args(&mut self, args: &[Expr], lowered: &[VReg]) {
-        let values: Vec<VReg> = args
-            .iter()
-            .zip(lowered.iter())
-            .filter(|(arg, _)| self.expr_is_map(arg))
-            .map(|(_, value)| *value)
-            .collect();
-        for value in values {
-            self.emit_map_retain(value);
+    /// Retain composite-carried `Map` references before they are stored in an
+    /// enum/Option/Result value (M23C 38th slice). Direct `Map` arguments keep
+    /// the thirty-seventh-slice behaviour; struct/enum/array arguments retain
+    /// their directly carried maps or clone their array shell so the container
+    /// never dangles after the source binding is released.
+    fn retain_carried_args(&mut self, args: &[Expr], lowered: &mut [VReg]) {
+        for (arg, value) in args.iter().zip(lowered.iter_mut()) {
+            self.mark_struct_escape(arg);
+            if let Some(ty) = self.expr_ty(arg, None) {
+                let owned = self.value_expr_owned(arg, &ty);
+                *value = self.store_carried_value(*value, &ty, owned);
+            }
         }
+    }
+
+    /// Retain the direct `Map` leaves carried by a composite value, cloning an
+    /// array shell so the container owns its own buffer reference. Returns the
+    /// value to store (arrays may be cloned).
+    fn borrow_carried_value(&mut self, value: VReg, ty: &MirTy) -> VReg {
+        if self.is_map_value(ty) {
+            self.emit_map_retain(value);
+            return value;
+        }
+        if self.is_map_array(ty) {
+            return self.clone_array_value(value, ty);
+        }
+        if let Some(fields) = self.struct_direct_map_fields(ty) {
+            for (_, offset, map_ty) in fields {
+                let dst = self.temp();
+                self.emit(MirInstr::FieldGet {
+                    dst,
+                    ty: map_ty,
+                    base: value,
+                    offset,
+                });
+                self.emit_map_retain(dst);
+            }
+            return value;
+        }
+        if !self.enum_direct_map_payloads(ty).is_empty() {
+            self.emit_enum_map_dispatch(value, ty, true);
+        }
+        value
+    }
+
+    /// Whether the source expression transfers (owns) the value being stored,
+    /// so the container can take over its carried references.
+    fn value_expr_owned(&self, expr: &Expr, ty: &MirTy) -> bool {
+        if self.is_map_value(ty) {
+            self.map_expr_owned(expr)
+        } else {
+            self.agg_expr_owned(expr)
+        }
+    }
+
+    /// Store a composite value into a container: an owned source transfers
+    /// its references; a borrowed source retains/clones them.
+    fn store_carried_value(&mut self, value: VReg, ty: &MirTy, owned: bool) -> VReg {
+        if owned {
+            value
+        } else {
+            self.borrow_carried_value(value, ty)
+        }
+    }
+
+    /// Mark a mutable struct local that escapes into a container or a user call
+    /// so its snapshot is not released (leak-safe, never dangling).
+    fn mark_struct_escape(&mut self, expr: &Expr) {
+        let Some(name) = root_path_name(expr) else {
+            return;
+        };
+        let mut escaped_slot = None;
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(info) = scope.get_mut(&name) {
+                if matches!(info.agg, AggKind::Struct(_)) && !info.escaped {
+                    info.escaped = true;
+                    escaped_slot = Some(info.slot);
+                }
+                break;
+            }
+        }
+        if let Some(slot) = escaped_slot {
+            for frame in self.scope_frames.iter_mut().rev() {
+                if let Some(binding) = frame.aggs.iter_mut().find(|b| b.slot == slot) {
+                    binding.escaped = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Direct `Map` fields of a struct type with their byte offsets (M23C 38th
+    /// slice). Returns `None` when `ty` is not a struct or has no direct maps.
+    fn struct_direct_map_fields(&self, ty: &MirTy) -> Option<Vec<(String, i64, MirTy)>> {
+        let MirTy::Ptr(inner) = ty else {
+            return None;
+        };
+        let MirTy::Struct(name) = inner.as_ref() else {
+            return None;
+        };
+        let definition = self.decls.struct_def(name)?;
+        let subst = self.field_subst_name(name);
+        let mut fields = Vec::new();
+        for (field_name, field_ty, _) in &definition.fields {
+            let Ok(map_ty) = self.resolve_type_expr_subst(field_ty, &subst) else {
+                continue;
+            };
+            if self.is_map_value(&map_ty) {
+                if let Some(offset) = self.decls.field_offset(name, field_name) {
+                    fields.push((field_name.clone(), offset, map_ty));
+                }
+            }
+        }
+        if fields.is_empty() {
+            None
+        } else {
+            Some(fields)
+        }
+    }
+
+    /// Enum/`Option`/`Result` variants whose direct payload is a `Map`, in
+    /// declaration order as `(tag, [(payload index, map type)])`.
+    fn enum_direct_map_payloads(&self, ty: &MirTy) -> Vec<(u32, Vec<(u32, MirTy)>)> {
+        let MirTy::Ptr(inner) = ty else {
+            return Vec::new();
+        };
+        let MirTy::Enum(name) = inner.as_ref() else {
+            return Vec::new();
+        };
+        let base = base_type_name(name);
+        if base == "Option" {
+            let args = canonical_type_args(name).unwrap_or_default();
+            return match args.first() {
+                Some(payload) if self.is_map_value(payload) => {
+                    vec![(0, vec![(0, payload.clone())])]
+                }
+                _ => Vec::new(),
+            };
+        }
+        if base == "Result" {
+            let args = canonical_type_args(name).unwrap_or_default();
+            let mut variants = Vec::new();
+            if let Some(payload) = args.first() {
+                if self.is_map_value(payload) {
+                    variants.push((0, vec![(0, payload.clone())]));
+                }
+            }
+            if let Some(payload) = args.get(1) {
+                if self.is_map_value(payload) {
+                    variants.push((1, vec![(0, payload.clone())]));
+                }
+            }
+            return variants;
+        }
+        let Some(definition) = self.decls.enums.get(base) else {
+            return Vec::new();
+        };
+        let mut subst = self.generic_subst.clone();
+        if let Some(args) = canonical_type_args(name) {
+            for (generic, arg) in definition.generics.iter().zip(args) {
+                subst.insert(generic.clone(), arg);
+            }
+        }
+        let mut variants = Vec::new();
+        for (tag, (_, payload)) in definition.variants.iter().enumerate() {
+            let mut maps = Vec::new();
+            for (index, payload_ty) in payload.iter().enumerate() {
+                let Ok(map_ty) = self.resolve_type_expr_subst(payload_ty, &subst) else {
+                    continue;
+                };
+                if self.is_map_value(&map_ty) {
+                    maps.push((index as u32, map_ty));
+                }
+            }
+            if !maps.is_empty() {
+                variants.push((tag as u32, maps));
+            }
+        }
+        variants
+    }
+
+    /// True for `ptr<[Map]>` / `ptr<[Map; N]>` values (M23C 38th slice).
+    fn is_map_array(&self, ty: &MirTy) -> bool {
+        array_element_ty(ty)
+            .map(|elem| self.is_map_value(&elem))
+            .unwrap_or(false)
+    }
+
+    /// Emit a tag dispatch that retains or releases the direct `Map` payloads
+    /// of an enum/`Option`/`Result` value.
+    fn emit_enum_map_dispatch(&mut self, value: VReg, ty: &MirTy, retain: bool) {
+        let variants = self.enum_direct_map_payloads(ty);
+        if variants.is_empty() {
+            return;
+        }
+        let tag = self.temp();
+        self.emit(MirInstr::EnumTag {
+            dst: tag,
+            ty: MirTy::I64,
+            value,
+        });
+        let done = self.new_block();
+        for (index, (variant_tag, payloads)) in variants.iter().enumerate() {
+            let case = self.new_block();
+            let next = if index + 1 == variants.len() {
+                done
+            } else {
+                self.new_block()
+            };
+            let tag_value = self.temp();
+            self.emit(MirInstr::Const {
+                dst: tag_value,
+                ty: MirTy::I64,
+                value: Const::Int(*variant_tag as i64),
+            });
+            let cond = self.temp();
+            self.emit(MirInstr::Compare {
+                dst: cond,
+                ty: MirTy::I64,
+                pred: CmpPred::Eq,
+                lhs: tag,
+                rhs: tag_value,
+            });
+            self.terminate(Terminator::CondBr {
+                cond,
+                then_block: case,
+                else_block: next,
+            });
+            self.switch_to(case);
+            for (payload_index, map_ty) in payloads {
+                let payload = self.temp();
+                self.emit(MirInstr::EnumPayload {
+                    dst: payload,
+                    ty: map_ty.clone(),
+                    value,
+                    index: *payload_index,
+                });
+                if retain {
+                    self.emit_map_retain(payload);
+                } else {
+                    self.emit_map_release_value(payload);
+                }
+            }
+            self.terminate(Terminator::Goto(done));
+            self.switch_to(next);
+        }
+        self.switch_to(done);
+    }
+
+    /// Classify an aggregate value binding (M23C 38th slice). Returns the value
+    /// to store (borrowed map arrays are cloned) and the ownership kind.
+    fn setup_agg_binding(
+        &mut self,
+        ty: &MirTy,
+        value: VReg,
+        owned: bool,
+        span: Span,
+    ) -> (VReg, AggKind) {
+        if let Some(fields) = self.struct_direct_map_fields(ty) {
+            let mut snapshots = Vec::with_capacity(fields.len());
+            for (field_name, offset, map_ty) in fields {
+                let field = self.temp();
+                self.emit(MirInstr::FieldGet {
+                    dst: field,
+                    ty: map_ty.clone(),
+                    base: value,
+                    offset,
+                });
+                if !owned {
+                    self.emit_map_retain(field);
+                }
+                let slot = self.alloc_slot(map_ty.clone(), format!("snap_{field_name}"));
+                let addr = self.emit_stack_addr(slot, map_ty.clone(), span);
+                self.emit(MirInstr::Store {
+                    ty: map_ty.clone(),
+                    ptr: addr,
+                    value: field,
+                });
+                snapshots.push((field_name, slot, map_ty));
+            }
+            return (value, AggKind::Struct(snapshots));
+        }
+        if !self.enum_direct_map_payloads(ty).is_empty() {
+            if !owned {
+                self.emit_enum_map_dispatch(value, ty, true);
+            }
+            return (value, AggKind::Enum);
+        }
+        if self.is_map_array(ty) {
+            let stored = if owned {
+                value
+            } else {
+                self.clone_array_value(value, ty)
+            };
+            return (stored, AggKind::Array);
+        }
+        (value, AggKind::None)
+    }
+
+    /// A composite value produced by a constructor, literal or `?` owns its
+    /// carried map references; a path/field/index read is borrowed.
+    fn agg_expr_owned(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Call { .. }
+            | ExprKind::StructLiteral { .. }
+            | ExprKind::Array(_)
+            | ExprKind::ArrayRepeat { .. }
+            | ExprKind::Try(_) => true,
+            ExprKind::Paren(inner) => self.agg_expr_owned(inner),
+            _ => false,
+        }
+    }
+
+    fn load_slot_value(&mut self, slot: SlotId, ty: &MirTy) -> VReg {
+        let addr = self.emit_stack_addr(slot, ty.clone(), Span::default());
+        let value = self.temp();
+        self.emit(MirInstr::Load {
+            dst: value,
+            ty: ty.clone(),
+            ptr: addr,
+        });
+        value
+    }
+
+    fn release_agg_binding(&mut self, binding: &AggBinding) {
+        if binding.escaped {
+            return;
+        }
+        if !binding.snapshots.is_empty() {
+            for (_, slot, map_ty) in binding.snapshots.iter().rev() {
+                self.emit_map_release_slot(*slot, map_ty);
+            }
+            return;
+        }
+        match &binding.ty {
+            MirTy::Ptr(inner) if matches!(inner.as_ref(), MirTy::Enum(_)) => {
+                let value = self.load_slot_value(binding.slot, &binding.ty);
+                self.emit_enum_map_dispatch(value, &binding.ty, false);
+            }
+            _ if self.is_map_array(&binding.ty) => {
+                let value = self.load_slot_value(binding.slot, &binding.ty);
+                self.call_void("tess_array_release", vec![value]);
+            }
+            _ => {}
+        }
+    }
+
+    fn release_frame_aggs(&mut self, aggs: &[AggBinding]) {
+        for binding in aggs.iter().rev() {
+            self.release_agg_binding(binding);
+        }
+    }
+
+    fn release_aggs_above(&mut self, depth: usize) {
+        if self.is_terminated() || self.scope_frames.len() <= depth {
+            return;
+        }
+        let aggs: Vec<AggBinding> = self
+            .scope_frames
+            .iter()
+            .skip(depth)
+            .rev()
+            .flat_map(|frame| frame.aggs.iter().rev())
+            .map(|binding| AggBinding {
+                slot: binding.slot,
+                ty: binding.ty.clone(),
+                snapshots: binding.snapshots.clone(),
+                escaped: binding.escaped,
+            })
+            .collect();
+        for binding in &aggs {
+            self.release_agg_binding(binding);
+        }
+    }
+
+    fn release_aggs_for_return(&mut self, skip_slot: Option<SlotId>) {
+        let aggs: Vec<AggBinding> = self
+            .scope_frames
+            .iter()
+            .rev()
+            .flat_map(|frame| frame.aggs.iter().rev())
+            .filter(|binding| Some(binding.slot) != skip_slot)
+            .map(|binding| AggBinding {
+                slot: binding.slot,
+                ty: binding.ty.clone(),
+                snapshots: binding.snapshots.clone(),
+                escaped: binding.escaped,
+            })
+            .collect();
+        for binding in &aggs {
+            self.release_agg_binding(binding);
+        }
+    }
+
+    fn record_agg_binding(&mut self, slot: SlotId, ty: MirTy, agg: &AggKind) {
+        if matches!(agg, AggKind::None) {
+            return;
+        }
+        let snapshots = match agg {
+            AggKind::Struct(snapshots) => snapshots.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(frame) = self.scope_frames.last_mut() {
+            frame.aggs.push(AggBinding {
+                slot,
+                ty,
+                snapshots,
+                escaped: false,
+            });
+        }
+    }
+
+    /// Replace the frame entry for a reassigned aggregate local.
+    fn update_agg_binding(&mut self, slot: SlotId, ty: MirTy, agg: &AggKind) {
+        let snapshots = match agg {
+            AggKind::Struct(snapshots) => snapshots.clone(),
+            _ => Vec::new(),
+        };
+        for frame in self.scope_frames.iter_mut().rev() {
+            if let Some(binding) = frame.aggs.iter_mut().find(|b| b.slot == slot) {
+                binding.ty = ty;
+                binding.snapshots = snapshots;
+                binding.escaped = false;
+                return;
+            }
+        }
+    }
+
+    /// Release the aggregate currently bound to `slot` before reassignment.
+    fn release_agg_slot(&mut self, slot: SlotId, ty: &MirTy, snapshots: &[(String, SlotId, MirTy)]) {
+        let binding = AggBinding {
+            slot,
+            ty: ty.clone(),
+            snapshots: snapshots.to_vec(),
+            escaped: false,
+        };
+        self.release_agg_binding(&binding);
     }
 
     fn emit_map_release_value(&mut self, value: VReg) {
@@ -4986,6 +5692,25 @@ impl<'a> Lowerer<'a> {
 
     /// Write barrier for COW arrays: give the shell an exclusive buffer before
     /// mutating its elements. Callers mirror this in the bootstrap lowering.
+    /// Element kind passed to `tess_mir_array_push`: 1 for `String`, 2 for a
+    /// direct `Map`, 0 otherwise. Growth retains copied elements by kind.
+    fn elem_kind_reg(&mut self, elem: &MirTy) -> VReg {
+        let kind = if matches!(elem, MirTy::String) {
+            1
+        } else if self.is_map_value(elem) {
+            2
+        } else {
+            0
+        };
+        let dst = self.temp();
+        self.emit(MirInstr::Const {
+            dst,
+            ty: MirTy::I64,
+            value: Const::Int(kind),
+        });
+        dst
+    }
+
     fn ensure_unique_array(&mut self, array: VReg, elem: &MirTy) {
         let eight = self.temp();
         self.emit(MirInstr::Const {
@@ -4993,16 +5718,20 @@ impl<'a> Lowerer<'a> {
             ty: MirTy::I64,
             value: Const::Int(8),
         });
-        let is_string = self.temp();
+        let kind = self.temp();
+        let elem_kind = if matches!(elem, MirTy::String) {
+            1
+        } else if self.is_map_value(elem) {
+            2
+        } else {
+            0
+        };
         self.emit(MirInstr::Const {
-            dst: is_string,
+            dst: kind,
             ty: MirTy::I64,
-            value: Const::Int(if matches!(elem, MirTy::String) { 1 } else { 0 }),
+            value: Const::Int(elem_kind),
         });
-        self.call_void(
-            "tess_array_ensure_unique",
-            vec![array, eight, is_string],
-        );
+        self.call_void("tess_array_ensure_unique", vec![array, eight, kind]);
     }
 
     fn string_const(&mut self, text: &str) -> VReg {
@@ -6764,18 +7493,22 @@ impl<'a> Lowerer<'a> {
             }
             "push" if args.len() == 1 => {
                 let value = self.lower_expr(&args[0], Some(&elem))?;
-                if self.is_map_value(&elem) {
-                    self.emit_map_retain(value);
-                }
+                self.mark_struct_escape(&args[0]);
+                let owned = self.value_expr_owned(&args[0], &elem);
+                let value = self.store_carried_value(value, &elem, owned);
                 self.ensure_unique_array(receiver, &elem);
-                Ok(self.call_void("tess_mir_array_push", vec![receiver, value]))
+                let kind = self.elem_kind_reg(&elem);
+                Ok(self.call_void(
+                    "tess_mir_array_push",
+                    vec![receiver, value, kind],
+                ))
             }
             "set" if args.len() == 2 => {
                 let index = self.lower_expr(&args[0], Some(&MirTy::I64))?;
                 let value = self.lower_expr(&args[1], Some(&elem))?;
-                if self.is_map_value(&elem) {
-                    self.emit_map_retain(value);
-                }
+                self.mark_struct_escape(&args[1]);
+                let owned = self.value_expr_owned(&args[1], &elem);
+                let value = self.store_carried_value(value, &elem, owned);
                 self.ensure_unique_array(receiver, &elem);
                 self.emit(MirInstr::ArraySet {
                     ty: elem.clone(),
@@ -7006,15 +7739,22 @@ impl<'a> Lowerer<'a> {
                     ty: MirTy::I64,
                     value: Const::Int(8),
                 });
-                let retain = self.temp();
+                let kind = self.temp();
+                let elem_kind = if matches!(elem, MirTy::String) {
+                    1
+                } else if self.is_map_value(&elem) {
+                    2
+                } else {
+                    0
+                };
                 self.emit(MirInstr::Const {
-                    dst: retain,
+                    dst: kind,
                     ty: MirTy::I64,
-                    value: Const::Int(if matches!(elem, MirTy::String) { 1 } else { 0 }),
+                    value: Const::Int(elem_kind),
                 });
                 Ok(self.call_value(
                     "tess_array_slice",
-                    vec![receiver, start, end, eight, retain],
+                    vec![receiver, start, end, eight, kind],
                     ret.clone(),
                 ))
             }
@@ -7635,11 +8375,12 @@ impl<'a> Lowerer<'a> {
         let mut lowered = Vec::with_capacity(elements.len());
         for element in elements {
             let value = self.lower_expr(element, Some(&elem_ty))?;
-            // A `Map` element is retained for the array's lifetime; arrays are
-            // not reclaimed yet (v0.5 M23C thirty-seventh slice).
-            if self.is_map_value(&elem_ty) {
-                self.emit_map_retain(value);
-            }
+            // The array buffer owns one reference per direct map element
+            // (v0.5 M23C 37th/38th slices); aggregate elements retain their
+            // directly carried maps and mutable struct sources escape.
+            self.mark_struct_escape(element);
+            let owned = self.value_expr_owned(element, &elem_ty);
+            let value = self.store_carried_value(value, &elem_ty, owned);
             lowered.push(value);
         }
         let dst = self.temp();
@@ -7663,9 +8404,6 @@ impl<'a> Lowerer<'a> {
         let elem_ty = array_element_ty(&ty)
             .ok_or_else(|| Diagnostic::error("E4008", "invalid array type", expr.span))?;
         let value = self.lower_expr(elem, Some(&elem_ty))?;
-        if self.is_map_value(&elem_ty) {
-            self.emit_map_retain(value);
-        }
         let ExprKind::Int(raw) = &len.kind else {
             return Err(Diagnostic::error(
                 "E4008",
@@ -7683,6 +8421,22 @@ impl<'a> Lowerer<'a> {
                 len.span,
             ));
         }
+        self.mark_struct_escape(elem);
+        let owned = self.value_expr_owned(elem, &elem_ty);
+        let value = if self.is_map_value(&elem_ty) {
+            // Each repeated slot owns one direct map reference; the shared
+            // buffer releases every slot at zero (v0.5 M23C 38th slice). An
+            // owned source already contributes one reference.
+            let extra = if owned { count.saturating_sub(1) } else { count };
+            for _ in 0..extra {
+                self.emit_map_retain(value);
+            }
+            value
+        } else if owned {
+            value
+        } else {
+            self.borrow_carried_value(value, &elem_ty)
+        };
         let dst = self.temp();
         self.emit(MirInstr::ArrayNew {
             dst,
@@ -7749,10 +8503,10 @@ impl<'a> Lowerer<'a> {
         let mut lowered = Vec::with_capacity(field_types.len());
         for (field_name, field_ty, default) in &field_types {
             let init = fields.iter().find(|init| &init.name.name == field_name);
-            let value = match init {
-                Some(init) => self.lower_expr(&init.value, Some(field_ty))?,
+            let source = match init {
+                Some(init) => &init.value,
                 None => match default {
-                    Some(default) => self.lower_expr(default, Some(field_ty))?,
+                    Some(default) => default,
                     None => {
                         return Err(Diagnostic::error(
                             "E2001",
@@ -7762,9 +8516,10 @@ impl<'a> Lowerer<'a> {
                     }
                 },
             };
-            if self.is_map_value(field_ty) {
-                self.emit_map_retain(value);
-            }
+            let value = self.lower_expr(source, Some(field_ty))?;
+            self.mark_struct_escape(source);
+            let owned = self.value_expr_owned(source, field_ty);
+            let value = self.store_carried_value(value, field_ty, owned);
             lowered.push(value);
         }
         let dst = self.temp();

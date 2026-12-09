@@ -9,7 +9,8 @@
 //
 //   TessArray    { int64_t len; void *data; }                      (16 bytes)
 //   TessArrayBuf { int64_t rc; int64_t elem_size; int64_t cap;
-//                  int32_t is_string; int32_t reserved; }         (32 bytes)
+//                  int32_t elem_kind; int32_t reserved; }         (32 bytes)
+//   elem_kind: 0 plain, 1 String, 2 Map (v0.5 M23C 38th slice).
 //
 // `data` points just past the buffer header. Copies share the buffer (rc++);
 // writers call `tess_array_ensure_unique` first. Growing a buffer allocates a
@@ -35,6 +36,12 @@ fn __tess_str_eq(left: Int, right: Int) -> Int {
 }
 
 fn __tess_str_cmp(left: Int, right: Int) -> Int {
+}
+
+fn __tess_map_retain(value: Int) -> Unit {
+}
+
+fn __tess_map_release(value: Int) -> Unit {
 }
 
 fn rt_load(address: Int) -> Int {
@@ -63,13 +70,18 @@ fn rt_zero(address: Int, bytes: Int) -> Unit {
 }
 
 /// Header fields, addressed from the payload pointer `data`.
-/// rc @ data-32, elem_size @ data-24, cap @ data-16, is_string @ data-8.
+/// rc @ data-32, elem_size @ data-24, cap @ data-16, elem_kind @ data-8.
 fn rt_buf_rc(data: Int) -> Int {
     return rt_load(data - 32);
 }
 
 fn rt_buf_cap(data: Int) -> Int {
     return rt_load(data - 16);
+}
+
+/// Element kind: 0 plain, 1 `String`, 2 `Map` (v0.5 M23C 38th slice).
+fn rt_buf_kind(data: Int) -> Int {
+    return rt_load(data - 8);
 }
 
 fn rt_buf_is_string(data: Int) -> Int {
@@ -110,10 +122,17 @@ fn rt_buf_release(data: Int, live_len: Int) -> Unit {
     if (remaining > 0) {
         return;
     }
-    if (rt_buf_is_string(data) != 0) {
+    let kind: Int = rt_buf_kind(data);
+    if (kind == 1) {
         var index: Int = 0;
         while (index < live_len) {
             __tess_str_release(rt_load(data + index * 8));
+            index = index + 1;
+        }
+    } else if (kind == 2) {
+        var index: Int = 0;
+        while (index < live_len) {
+            __tess_map_release(rt_load(data + index * 8));
             index = index + 1;
         }
     }
@@ -173,6 +192,19 @@ pub fn tess_array_buf_reserve(
             memcpy(grown, data, live_len * elem_size);
         };
     }
+    if (is_string == 1) {
+        var index: Int = 0;
+        while (index < live_len) {
+            __tess_str_retain(rt_load(grown + index * 8));
+            index = index + 1;
+        }
+    } else if (is_string == 2) {
+        var index: Int = 0;
+        while (index < live_len) {
+            __tess_map_retain(rt_load(grown + index * 8));
+            index = index + 1;
+        }
+    }
     return grown;
 }
 
@@ -194,7 +226,7 @@ pub fn tess_array_release(array: Int) -> Unit {
 
 /// Drop one reference to a raw `tess_array_buf_*` payload (v0.5 M23C
 /// thirty-seventh slice). The map runtime owns its entry buffer directly and
-/// releases it here; the buffer keeps `is_string = 0`, so entry strings are
+/// releases it here; the buffer keeps `elem_kind = 0`, so entry strings are
 /// handled by the map before this call.
 pub fn tess_array_buf_release(data: Int, live_len: Int) -> Unit {
     rt_buf_release(data, live_len);
@@ -253,10 +285,16 @@ pub fn tess_array_ensure_unique(array: Int, elem_size: Int, is_string: Int) -> U
             memcpy(copy, data, length * elem_size);
         };
     }
-    if (is_string != 0) {
+    if (is_string == 1) {
         var index: Int = 0;
         while (index < length) {
             __tess_str_retain(rt_load(copy + index * 8));
+            index = index + 1;
+        }
+    } else if (is_string == 2) {
+        var index: Int = 0;
+        while (index < length) {
+            __tess_map_retain(rt_load(copy + index * 8));
             index = index + 1;
         }
     }
@@ -292,15 +330,30 @@ pub fn tess_mir_array_new(length: Int, elem_size: Int, is_string: Int) -> Int {
     return array;
 }
 
-/// Append one 8-byte element, growing the shared buffer as needed.
-pub fn tess_mir_array_push(array: Int, value: Int) -> Unit {
+/// Append one 8-byte element, growing the shared buffer as needed. The element
+/// kind (0 plain, 1 `String`, 2 `Map`) keeps copied map elements retained on a
+/// grow; the replaced buffer reference is released (v0.5 M23C 38th slice).
+pub fn tess_mir_array_push(array: Int, value: Int, elem_kind: Int) -> Unit {
     if (array == 0) {
         return;
     }
     let length: Int = rt_load(array);
-    let data: Int = tess_array_buf_reserve(rt_load(array + 8), length, length + 1, 8, 0);
+    let old: Int = rt_load(array + 8);
+    // `[String]` growth keeps the legacy behaviour: the buffer does not take a
+    // new string reference and the old buffer is left alive (matching the
+    // existing string-array ownership model). Plain and `Map` buffers are
+    // released after a grow so their carried references stay balanced.
+    var reserve_kind: Int = elem_kind;
+    if (elem_kind == 1) {
+        reserve_kind = 0;
+    }
+    let data: Int = tess_array_buf_reserve(old, length, length + 1, 8,
+        reserve_kind);
     if (data == 0) {
         return;
+    }
+    if (elem_kind != 1 && old != 0 && old != data) {
+        rt_buf_release(old, length);
     }
     rt_store(array + 8, data);
     unsafe {
@@ -373,10 +426,16 @@ pub fn tess_array_slice(
     unsafe {
         memcpy(sliced, data + from * elem_size, count * elem_size);
     };
-    if (retain_strings != 0) {
+    if (retain_strings == 1) {
         var index: Int = 0;
         while (index < count) {
             __tess_str_retain(rt_load(sliced + index * 8));
+            index = index + 1;
+        }
+    } else if (retain_strings == 2) {
+        var index: Int = 0;
+        while (index < count) {
+            __tess_map_retain(rt_load(sliced + index * 8));
             index = index + 1;
         }
     }

@@ -1109,6 +1109,8 @@ fn build_runtime_archive(
                 ("__tess_str_release", "tess_str_release"),
                 ("__tess_str_eq", "tess_str_eq"),
                 ("__tess_str_cmp", "tess_str_cmp"),
+                ("__tess_map_retain", "tess_map_retain"),
+                ("__tess_map_release", "tess_map_release"),
             ],
         ),
         (

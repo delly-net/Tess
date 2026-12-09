@@ -1,0 +1,46 @@
+/// M23C thirty-eighth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/agg_map_reclaim.tess` (the
+/// source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "import std::map;\n\nstruct Holder {\n    pub var m: Map<Int, Int>,\n}\n\nenum Wrap {\n    A(Map<Int, Int>),\n    B(Int),\n}\n\nfn make() -> Map<Int, Int> {\n    let m: Map<Int, Int> = Map::new();\n    m.insert(1, 10);\n    m.insert(2, 20);\n    return m;\n}\n\nfn hold() -> Holder {\n    let h = Holder { m: make() };\n    return h;\n}\n\nfn result_map(m: Map<Int, Int>) -> Result<Map<Int, Int>, Error> {\n    return ok(m);\n}\n\nfn result_err(m: Map<Int, Int>) -> Result<Int, Map<Int, Int>> {\n    return err(m);\n}\n\nfn passthrough(m: Map<Int, Int>) -> Result<Map<Int, Int>, Error> {\n    let payload = result_map(m)?;\n    return ok(payload);\n}\n\nfn main() -> Unit {\n    let a = make();\n\n    // Struct field: released when the local Holder leaves its scope.\n    {\n        let h = Holder { m: a };\n        print(format(\"field {} {}\\n\", h.m.len(), h.m.get(1).unwrap()));\n    }\n\n    // Aliased struct with a rewritten field: each binding owns a snapshot.\n    var h2 = Holder { m: a };\n    let h3 = h2;\n    h2.m = Map::new();\n    h2.m.insert(3, 30);\n    print(format(\"rewrite {} {} {}\\n\", h2.m.get(3).unwrap(),\n        h3.m.get(3).unwrap(), a.get(1).unwrap()));\n\n    // Array literal, binding copy and push growth.\n    let xs: [Map<Int, Int>] = [a];\n    let ys = xs;\n    xs[0].insert(4, 40);\n    ys.push(make());\n    ys.push(make());\n    print(format(\"array {} {} {}\\n\", xs.len(), xs[0].get(4).unwrap(),\n        ys.len()));\n\n    // Option copy and match payload binding.\n    let o: Option<Map<Int, Int>> = some(a);\n    let o2 = o;\n    match (o2) {\n        case some(m) => {\n            print(format(\"option {}\\n\", m.get(2).unwrap()));\n        }\n        case none => {\n            print(\"option none\\n\");\n        }\n    }\n\n    // User enum copy and payload binding.\n    let w = Wrap::A(a);\n    let w2 = w;\n    match (w2) {\n        case A(m) => {\n            print(format(\"enum {}\\n\", m.len()));\n        }\n        case B(n) => {\n            print(format(\"enum-b {}\\n\", n));\n        }\n    }\n\n    // Result payloads (ok carries the map, err carries the map).\n    let r = result_map(a);\n    let r2 = r;\n    match (r2) {\n        case ok(m) => {\n            print(format(\"ok {}\\n\", m.get(1).unwrap()));\n        }\n        case err(e) => {\n            print(\"ok failed\\n\");\n        }\n    }\n    let e = result_err(a);\n    match (e) {\n        case ok(n) => {\n            print(format(\"err-ok {}\\n\", n));\n        }\n        case err(m) => {\n            print(format(\"err {}\\n\", m.get(2).unwrap()));\n        }\n    }\n\n    // `?` propagates a Result whose payload is a map.\n    let thru = passthrough(a);\n    match (thru) {\n        case ok(m) => {\n            print(format(\"try {}\\n\", m.get(1).unwrap()));\n        }\n        case err(e) => {\n            print(\"try failed\\n\");\n        }\n    }\n\n    // Returning a struct that carries a map transfers ownership.\n    let held = hold();\n    print(format(\"return {}\\n\", held.m.len()));\n\n    // break/continue release aggregates declared inside the loop body.\n    var i = 0;\n    while (i < 3) {\n        let h = Holder { m: Map::new() };\n        h.m.insert(i, i * i);\n        if (i == 1) {\n            i += 1;\n            continue;\n        }\n        print(format(\"loop {}\\n\", h.m.get(i).unwrap()));\n        i += 1;\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
