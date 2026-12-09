@@ -416,6 +416,12 @@ impl Parser {
 
     fn parse_impl(&mut self, visibility: Visibility) -> Option<ImplDecl> {
         let start = self.bump().span; // impl
+        // Impl-level type parameters (`impl<T> Box<T>`, v0.5 M23C 34th slice).
+        let generics = if self.check(TokenKind::Lt) {
+            Some(self.parse_generics())
+        } else {
+            None
+        };
         let first = self.parse_type();
         let (trait_ty, self_ty) = if self.eat(TokenKind::KwFor).is_some() {
             (Some(first), self.parse_type())
@@ -461,6 +467,7 @@ impl Parser {
 
         Some(ImplDecl {
             visibility,
+            generics,
             trait_ty,
             self_ty,
             methods,

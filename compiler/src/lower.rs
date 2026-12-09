@@ -154,6 +154,16 @@ fn lower_program_impl(
                 );
             }
             Decl::Impl(implementation) => {
+                // Impl-level generic blocks are lowered per concrete self type
+                // at their call sites (v0.5 M23C 34th slice).
+                if implementation
+                    .generics
+                    .as_ref()
+                    .map(|generics| !generics.params.is_empty())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
                 let self_name = type_expr_name(&implementation.self_ty);
                 for method in &implementation.methods {
                     // Generic impl methods are lowered on demand at their call
@@ -245,12 +255,23 @@ pub fn rename_symbols(program: &mut MirProgram, map: &HashMap<String, String>) {
 
 #[derive(Debug, Clone)]
 struct StructDef {
+    /// Declared type parameters, in declaration order (v0.5 M23C 34th slice).
+    generics: Vec<String>,
     fields: Vec<(String, TypeExpr, Option<Expr>)>,
 }
 
 #[derive(Debug, Clone)]
 struct EnumDef {
     variants: Vec<(String, Vec<TypeExpr>)>,
+}
+
+#[derive(Debug, Clone)]
+struct ImplGenericMethod {
+    /// Declared self-type pattern (`Box<T>`) used to bind impl parameters.
+    self_ty: TypeExpr,
+    /// Impl-level type parameters, in declaration order.
+    impl_generics: Vec<String>,
+    method: FnDecl,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -269,6 +290,10 @@ struct DeclInfo {
     /// stores the owner type name (for `tess_m_*` symbols and `Self`) plus the
     /// declaration.
     generic_methods: BTreeMap<String, (String, FnDecl)>,
+    /// Methods of impl-level generic blocks (`impl<T> Box<T>`), keyed by the
+    /// base type name, lowered on demand per concrete self type (v0.5 M23C
+    /// 34th slice).
+    impl_generic_methods: BTreeMap<String, Vec<ImplGenericMethod>>,
     /// Declared constants (module-qualified after v0.4 rewriting). The value
     /// expression is lowered at each reference site (M24).
     consts: BTreeMap<String, (TypeExpr, Expr)>,
@@ -285,6 +310,17 @@ impl DeclInfo {
                     info.structs.insert(
                         item.name.name.clone(),
                         StructDef {
+                            generics: item
+                                .generics
+                                .as_ref()
+                                .map(|generics| {
+                                    generics
+                                        .params
+                                        .iter()
+                                        .map(|param| param.name.name.clone())
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
                             fields: item
                                 .fields
                                 .iter()
@@ -328,7 +364,35 @@ impl DeclInfo {
                     }
                 }
                 Decl::Impl(implementation) => {
+                    let impl_generics: Vec<String> = implementation
+                        .generics
+                        .as_ref()
+                        .map(|generics| {
+                            generics
+                                .params
+                                .iter()
+                                .map(|param| param.name.name.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     if let Some(self_name) = type_expr_name(&implementation.self_ty) {
+                        if !impl_generics.is_empty() {
+                            // Impl-level generics are monomorphised per
+                            // concrete self type (v0.5 M23C 34th slice).
+                            let base = base_type_name(&self_name).to_string();
+                            let entry = info
+                                .impl_generic_methods
+                                .entry(base)
+                                .or_default();
+                            for method in &implementation.methods {
+                                entry.push(ImplGenericMethod {
+                                    self_ty: implementation.self_ty.clone(),
+                                    impl_generics: impl_generics.clone(),
+                                    method: method.clone(),
+                                });
+                            }
+                            continue;
+                        }
                         for method in &implementation.methods {
                             let key = format!("{self_name}::{}", method.name.name);
                             if method.generics.is_some() {
@@ -355,10 +419,21 @@ impl DeclInfo {
         info
     }
 
+    /// Look up a struct declaration by canonical type name, stripping both
+    /// module qualification and instantiated type arguments (`Box<i64>` ->
+    /// `Box`) (v0.5 M23C 34th slice).
+    fn struct_def(&self, type_name: &str) -> Option<&StructDef> {
+        let base = base_type_name(type_name);
+        let base = base.rsplit("::").next().unwrap_or(base);
+        self.structs
+            .get(base)
+            .or_else(|| self.structs.get(type_name))
+    }
+
     /// Stable slot offset for a struct field (uniform 8-byte slots in M18; the
     /// ABI table in M19 replaces this with the target layout).
     fn field_offset(&self, type_name: &str, field: &str) -> Option<i64> {
-        let definition = self.structs.get(type_name)?;
+        let definition = self.struct_def(type_name)?;
         let index = definition
             .fields
             .iter()
@@ -367,8 +442,7 @@ impl DeclInfo {
     }
 
     fn field_type(&self, type_name: &str, field: &str) -> Option<&TypeExpr> {
-        self.structs
-            .get(type_name)?
+        self.struct_def(type_name)?
             .fields
             .iter()
             .find(|(name, _, _)| name == field)
@@ -404,16 +478,46 @@ fn type_expr_name(ty: &TypeExpr) -> Option<String> {
             if args.is_empty() {
                 Some(name)
             } else {
+                // Spell type arguments the way MIR prints them so the symbol
+                // of `impl Box<Int>` matches call sites that derive the type
+                // from MIR (`Box<i64>`) (v0.5 M23C 34th slice).
                 Some(format!(
                     "{name}<{}>",
                     args.iter()
                         .filter_map(type_expr_name)
+                        .map(|arg| mir_type_spelling(&arg))
                         .collect::<Vec<_>>()
                         .join(",")
                 ))
             }
         }
         _ => None,
+    }
+}
+
+/// Map a surface type name (or nested spelling) to the MIR text used in
+/// canonical struct/enum names. User-named types pass through unchanged.
+fn mir_type_spelling(name: &str) -> String {
+    match name {
+        "Unit" | "Void" => "unit".to_string(),
+        "Bool" => "bool".to_string(),
+        "Char" => "char".to_string(),
+        "String" => "string".to_string(),
+        "Int" => "i64".to_string(),
+        "Float" | "Float64" => "f64".to_string(),
+        "Float32" => "f32".to_string(),
+        other if IntTy::from_name(other).is_some() => {
+            int_ty(IntTy::from_name(other).unwrap()).to_string()
+        }
+        other => {
+            // Nested spellings (`Box<Int>`) already recurse; rewrite only the
+            // base name before any `<`.
+            if let Some((base, rest)) = other.split_once('<') {
+                format!("{}<{}", mir_type_spelling(base), rest)
+            } else {
+                other.to_string()
+            }
+        }
     }
 }
 
@@ -1144,6 +1248,214 @@ impl<'a> Lowerer<'a> {
         Ok(symbol)
     }
 
+    /// Bind impl-level parameters (`T` in `impl<T> Box<T>`) by structurally
+    /// matching the declared self-type pattern against the receiver's
+    /// resolved AST type (v0.5 M23C 34th slice).
+    fn bind_impl_type(
+        &self,
+        pattern: &TypeExpr,
+        actual: &Ty,
+        generics: &[String],
+        subst: &mut HashMap<String, MirTy>,
+    ) -> bool {
+        match &pattern.kind {
+            TypeExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+                let name = path.segments[0].name.as_str();
+                if generics.iter().any(|generic| generic == name) {
+                    let Some(concrete) = self.mir_ty_from_ty(actual) else {
+                        return false;
+                    };
+                    return match subst.get(name) {
+                        Some(bound) => bound == &concrete,
+                        None => {
+                            subst.insert(name.to_string(), concrete);
+                            true
+                        }
+                    };
+                }
+                match (
+                    self.resolve_type_expr_subst(pattern, subst),
+                    self.mir_ty_from_ty(actual),
+                ) {
+                    (Ok(pattern_ty), Some(actual_ty)) => pattern_ty == actual_ty,
+                    _ => false,
+                }
+            }
+            TypeExprKind::Path { path, args } => {
+                let (Ty::Struct(actual_name, actual_args) | Ty::Enum(actual_name, actual_args)) =
+                    actual
+                else {
+                    return false;
+                };
+                let Some(name) = path.last() else {
+                    return false;
+                };
+                name.name == base_type_name(actual_name)
+                    && args.len() == actual_args.len()
+                    && args
+                        .iter()
+                        .zip(actual_args)
+                        .all(|(pattern, actual)| {
+                            self.bind_impl_type(pattern, actual, generics, subst)
+                        })
+            }
+            TypeExprKind::Array { elem, .. } => match actual {
+                Ty::Array(inner) | Ty::ArrayN(inner, _) => {
+                    self.bind_impl_type(elem, inner, generics, subst)
+                }
+                _ => false,
+            },
+            TypeExprKind::Option(inner) => match actual {
+                Ty::Option(actual) => self.bind_impl_type(inner, actual, generics, subst),
+                _ => false,
+            },
+            TypeExprKind::Ref { ty, .. } => match actual {
+                Ty::Ref { inner, .. } => self.bind_impl_type(ty, inner, generics, subst),
+                _ => false,
+            },
+            TypeExprKind::Fn { params, ret } => match actual {
+                Ty::Fn(actual_params, actual_ret) => {
+                    params.len() == actual_params.len()
+                        && params
+                            .iter()
+                            .zip(actual_params)
+                            .all(|(p, a)| self.bind_impl_type(p, a, generics, subst))
+                        && self.bind_impl_type(ret, actual_ret, generics, subst)
+                }
+                _ => false,
+            },
+            TypeExprKind::Unit => matches!(actual, Ty::Unit),
+            TypeExprKind::Error => true,
+        }
+    }
+
+    /// Infer impl-level *and* method-level type arguments from the concrete
+    /// argument types (static form) or method-level arguments only
+    /// (`impl_generics` empty, instance form), falling back to the call's
+    /// static result type.
+    fn infer_impl_method_subst(
+        function: &FnDecl,
+        impl_generics: &[String],
+        arg_tys: &[Option<MirTy>],
+        ret_ty: Option<&MirTy>,
+    ) -> Option<HashMap<String, MirTy>> {
+        let mut names: HashSet<String> = impl_generics.iter().cloned().collect();
+        if let Some(generics) = &function.generics {
+            for param in &generics.params {
+                names.insert(param.name.name.clone());
+            }
+        }
+        let start = usize::from(
+            function
+                .params
+                .first()
+                .map(|param| param.name.name == "self")
+                .unwrap_or(false),
+        );
+        let rest = &function.params[start..];
+        if rest.len() != arg_tys.len() {
+            return None;
+        }
+        let mut subst = HashMap::new();
+        for (param, actual) in rest.iter().zip(arg_tys.iter()) {
+            let Some(actual) = actual else {
+                continue;
+            };
+            let Some(declared) = &param.ty else {
+                continue;
+            };
+            let _ = unify_type_expr(declared, actual, &names, &mut subst);
+        }
+        if names.iter().any(|name| !subst.contains_key(name)) {
+            if let Some(ret) = ret_ty {
+                let _ = unify_type_expr(&function.ret, ret, &names, &mut subst);
+            }
+        }
+        if names.iter().any(|name| !subst.contains_key(name)) {
+            return None;
+        }
+        Some(subst)
+    }
+
+    /// Lower one specialization of an impl-level generic method. The symbol is
+    /// `tess_m_<base>_<method>__<impl args>_<method args>` (declaration order).
+    fn instantiate_impl_generic_method(
+        &mut self,
+        base: &str,
+        self_name: &str,
+        function: &FnDecl,
+        impl_generics: &[String],
+        subst: HashMap<String, MirTy>,
+        span: Span,
+    ) -> Result<String, Diagnostic> {
+        let mut parts = Vec::new();
+        for name in impl_generics {
+            let Some(concrete) = subst.get(name) else {
+                return Err(Diagnostic::error(
+                    "E4008",
+                    format!(
+                        "cannot infer impl type argument `{name}` for generic method `{}`",
+                        function.name.name
+                    ),
+                    span,
+                ));
+            };
+            parts.push(sanitize(&concrete.to_string()));
+        }
+        if let Some(generics) = &function.generics {
+            for param in &generics.params {
+                let name = &param.name.name;
+                let Some(concrete) = subst.get(name) else {
+                    return Err(Diagnostic::error(
+                        "E4008",
+                        format!(
+                            "cannot infer type argument `{name}` for generic method `{}`",
+                            function.name.name
+                        ),
+                        span,
+                    ));
+                };
+                parts.push(sanitize(&concrete.to_string()));
+            }
+        }
+        let symbol = if parts.is_empty() {
+            format!("tess_m_{}_{}", sanitize(base), function.name.name)
+        } else {
+            format!(
+                "tess_m_{}_{}__{}",
+                sanitize(base),
+                function.name.name,
+                parts.join("_")
+            )
+        };
+        {
+            let mut registry = self.mono.symbols.borrow_mut();
+            if registry.contains_key(&symbol) {
+                return Ok(symbol);
+            }
+            registry.insert(symbol.clone(), symbol.clone());
+        }
+
+        let mut child = self.child_lowerer(symbol.clone(), function.span, subst);
+        child.self_type = Some(self_name.to_string());
+        let ret = child
+            .resolve_type_expr(&function.ret)
+            .map_err(|message| Diagnostic::error("E4008", message, function.ret.span))?;
+        child.function.ret = ret;
+        child.install_params(&function.params, Some(self_name))?;
+        child.emit(MirInstr::SourceLoc {
+            span: function.span,
+        });
+        child.lower_block(&function.body, true)?;
+        if !child.is_terminated() && child.function.ret == MirTy::Unit {
+            child.terminate(Terminator::Return(None));
+        }
+        let nested = std::mem::take(&mut child.pending);
+        self.pending.push(child.function);
+        self.pending.extend(nested);
+        Ok(symbol)
+    }
+
     // -- blocks ------------------------------------------------------------
 
     fn new_block(&mut self) -> BlockId {
@@ -1411,23 +1723,78 @@ impl<'a> Lowerer<'a> {
 
     // -- types -------------------------------------------------------------
 
+    /// Build the declaration-order `T -> concrete MirTy` map for a generic
+    /// struct instance from the checker's AST type (v0.5 M23C 34th slice).
+    fn struct_subst_for(&self, ast_ty: Option<Ty>) -> HashMap<String, MirTy> {
+        let Some(Ty::Struct(name, args)) = ast_ty else {
+            return HashMap::new();
+        };
+        let Some(definition) = self.decls.struct_def(&name) else {
+            return HashMap::new();
+        };
+        let mut subst = HashMap::new();
+        for (generic, arg) in definition.generics.iter().zip(args.iter()) {
+            if let Some(concrete) = self.mir_ty_from_ty(arg) {
+                subst.insert(generic.clone(), concrete);
+            }
+        }
+        subst
+    }
+
+    /// Rigid substitutions for a field access/literal: the enclosing
+    /// function's generic substitution plus the struct's declaration-order
+    /// arguments (the latter win) (v0.5 M23C 34th slice).
+    fn field_subst(&self, ast_ty: Option<Ty>) -> HashMap<String, MirTy> {
+        let mut subst = self.generic_subst.clone();
+        subst.extend(self.struct_subst_for(ast_ty));
+        subst
+    }
+
+    /// Like [`Self::field_subst`] but derives the struct arguments from a
+    /// canonical MIR struct name (`Box<i64>`) instead of the AST type.
+    fn field_subst_name(&self, canonical: &str) -> HashMap<String, MirTy> {
+        let mut subst = self.generic_subst.clone();
+        if let Some(definition) = self.decls.struct_def(canonical) {
+            if let Some(args) = canonical_type_args(canonical) {
+                for (generic, arg) in definition.generics.iter().zip(args) {
+                    subst.insert(generic.clone(), arg);
+                }
+            }
+        }
+        subst
+    }
+
     fn resolve_type_expr(&self, ty: &TypeExpr) -> Result<MirTy, String> {
+        self.resolve_type_expr_subst(ty, &self.generic_subst)
+    }
+
+    /// Resolve a type expression with an explicit rigid-parameter substitution
+    /// table. Used for generic struct fields where the declaration's `T` must
+    /// be replaced by the instantiated argument (v0.5 M23C 34th slice).
+    fn resolve_type_expr_subst(
+        &self,
+        ty: &TypeExpr,
+        subst: &HashMap<String, MirTy>,
+    ) -> Result<MirTy, String> {
         match &ty.kind {
             TypeExprKind::Unit => Ok(MirTy::Unit),
             TypeExprKind::Array { elem, .. } => Ok(MirTy::ptr(MirTy::Array(Box::new(
-                self.resolve_type_expr(elem)?,
+                self.resolve_type_expr_subst(elem, subst)?,
             )))),
-            TypeExprKind::Ref { ty, .. } => Ok(MirTy::ptr(self.resolve_type_expr(ty)?)),
+            TypeExprKind::Ref { ty, .. } => Ok(MirTy::ptr(self.resolve_type_expr_subst(ty, subst)?)),
             TypeExprKind::Fn { params, ret } => {
                 let params = params
                     .iter()
-                    .map(|param| self.resolve_type_expr(param))
+                    .map(|param| self.resolve_type_expr_subst(param, subst))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(MirTy::FnPtr(params, Box::new(self.resolve_type_expr(ret)?)))
+                Ok(MirTy::FnPtr(
+                    params,
+                    Box::new(self.resolve_type_expr_subst(ret, subst)?),
+                ))
             }
             TypeExprKind::Option(inner) => Ok(MirTy::ptr(MirTy::Enum(format!(
                 "Option<{}>",
-                self.resolve_type_expr(inner)?
+                self.resolve_type_expr_subst(inner, subst)?
             )))),
             TypeExprKind::Error => Ok(MirTy::Unit),
             TypeExprKind::Path { path, args } => {
@@ -1438,18 +1805,18 @@ impl<'a> Lowerer<'a> {
                 // A rigid generic parameter is replaced by its monomorphised
                 // concrete type (M23C 27th slice).
                 if path.segments.len() == 1 && args.is_empty() {
-                    if let Some(concrete) = self.generic_subst.get(name) {
+                    if let Some(concrete) = subst.get(name) {
                         return Ok(concrete.clone());
                     }
                     // v0.4 type aliases (module-qualified) expand to their
                     // target type (M24 cross-module constant support).
                     if let Some(alias) = self.decls.aliases.get(name) {
-                        return self.resolve_type_expr(alias);
+                        return self.resolve_type_expr_subst(alias, subst);
                     }
                 }
                 let arg_tys = args
                     .iter()
-                    .map(|arg| self.resolve_type_expr(arg))
+                    .map(|arg| self.resolve_type_expr_subst(arg, subst))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(match name {
                     "Unit" | "Void" => MirTy::Unit,
@@ -1995,10 +2362,11 @@ impl<'a> Lowerer<'a> {
                             expr.span,
                         )
                     })?;
+                let subst = self.field_subst_name(type_name);
                 let field_ty = self
                     .decls
                     .field_type(type_name, &field.name)
-                    .map(|ty| self.resolve_type_expr(ty))
+                    .map(|ty| self.resolve_type_expr_subst(ty, &subst))
                     .transpose()
                     .map_err(|message| Diagnostic::error("E4008", message, expr.span))?
                     .unwrap_or(MirTy::I64);
@@ -2999,7 +3367,9 @@ impl<'a> Lowerer<'a> {
             ExprKind::Try(inner) => self.lower_try(expr, inner),
             ExprKind::Array(elements) => self.lower_array(expr, elements),
             ExprKind::ArrayRepeat { elem, len } => self.lower_array_repeat(expr, elem, len),
-            ExprKind::StructLiteral { ty, fields } => self.lower_struct_literal(expr, ty, fields),
+            ExprKind::StructLiteral { ty, fields } => {
+                self.lower_struct_literal(expr, ty, fields, hint)
+            }
             ExprKind::Lambda { params, ret, body } => self.lower_lambda(expr, params, ret, body),
             ExprKind::Paren(inner) => self.lower_expr(inner, hint),
             ExprKind::UnsafeBlock(block) => {
@@ -3312,6 +3682,112 @@ impl<'a> Lowerer<'a> {
                             dst
                         }
                     });
+                }
+                // Impl-level generic associated call (`Box::make` for
+                // `impl<T> Box<T>`): infer impl and method parameters from the
+                // concrete arguments (v0.5 M23C 34th slice).
+                let type_base = path.segments[path.segments.len() - 2].name.clone();
+                let method_name = path.segments.last().map(|segment| segment.name.clone());
+                if let Some(method_name) = method_name {
+                    if let Some(definition) = self
+                        .decls
+                        .impl_generic_methods
+                        .get(&type_base)
+                        .and_then(|methods| {
+                            methods
+                                .iter()
+                                .find(|def| def.method.name.name == method_name)
+                                .cloned()
+                        })
+                    {
+                        let mut arg_tys = Vec::with_capacity(args.len());
+                        for arg in args {
+                            arg_tys.push(self.expr_ty(arg, None));
+                        }
+                        let Some(subst) = Self::infer_impl_method_subst(
+                            &definition.method,
+                            &definition.impl_generics,
+                            &arg_tys,
+                            Some(&ret),
+                        ) else {
+                            return Err(Diagnostic::error(
+                                "E4008",
+                                format!(
+                                    "cannot infer type arguments for generic method `{method_name}`"
+                                ),
+                                expr.span,
+                            ));
+                        };
+                        let self_name = match self
+                            .resolve_type_expr_subst(&definition.self_ty, &subst)
+                        {
+                            Ok(MirTy::Ptr(inner)) => match *inner {
+                                MirTy::Struct(name) | MirTy::Enum(name) => name,
+                                _ => String::new(),
+                            },
+                            _ => String::new(),
+                        };
+                        if self_name.is_empty() {
+                            return Err(Diagnostic::error(
+                                "E4008",
+                                format!(
+                                    "cannot determine the self type for method `{method_name}`"
+                                ),
+                                expr.span,
+                            ));
+                        }
+                        let hints = {
+                            let saved = std::mem::replace(&mut self.generic_subst, subst.clone());
+                            let hints = definition
+                                .method
+                                .params
+                                .iter()
+                                .map(|param| {
+                                    param
+                                        .ty
+                                        .as_ref()
+                                        .and_then(|ty| self.resolve_type_expr(ty).ok())
+                                })
+                                .collect::<Vec<_>>();
+                            self.generic_subst = saved;
+                            hints
+                        };
+                        let symbol = self.instantiate_impl_generic_method(
+                            &type_base,
+                            &self_name,
+                            &definition.method,
+                            &definition.impl_generics,
+                            subst,
+                            expr.span,
+                        )?;
+                        let mut lowered_args = Vec::with_capacity(args.len());
+                        for (arg, hint) in args.iter().zip(hints.iter()) {
+                            lowered_args.push(self.lower_expr(arg, hint.as_ref())?);
+                        }
+                        let dst = if matches!(ret, MirTy::Unit) {
+                            None
+                        } else {
+                            Some(self.temp())
+                        };
+                        self.emit(MirInstr::Call {
+                            dst,
+                            symbol,
+                            args: lowered_args,
+                            ret: ret.clone(),
+                        });
+                        return Ok(match dst {
+                            Some(dst) => dst,
+                            None => {
+                                let dst = self.temp();
+                                self.emit(MirInstr::Const {
+                                    dst,
+                                    ty: MirTy::Unit,
+                                    value: Const::Unit,
+                                });
+                                dst
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -3775,6 +4251,126 @@ impl<'a> Lowerer<'a> {
                 Some(dst) => dst,
                 None => self.unit_temp(),
             });
+        }
+        // Impl-level generic method (`impl<T> Box<T>`): bind the impl
+        // parameters from the receiver, infer method parameters from the
+        // arguments, then monomorphise (v0.5 M23C 34th slice). A concrete impl
+        // (`impl Box<Int>`) for the same receiver type wins.
+        let impl_base = base_type_name(&symbol_ty).to_string();
+        let has_concrete = self
+            .decls
+            .methods
+            .contains_key(&format!("{symbol_ty}::{method}"));
+        if let Some(definition) = (!has_concrete)
+            .then(|| {
+                self.decls
+                    .impl_generic_methods
+                    .get(&impl_base)
+                    .and_then(|methods| {
+                        methods
+                            .iter()
+                            .find(|def| def.method.name.name == method)
+                            .cloned()
+                    })
+            })
+            .flatten()
+        {
+            let Some(ast_ty) = self.table.get(receiver) else {
+                return Err(Diagnostic::error(
+                    "E4008",
+                    format!("cannot infer impl type arguments for method `{method}`"),
+                    expr.span,
+                ));
+            };
+            let mut subst = HashMap::new();
+            if !self.bind_impl_type(
+                &definition.self_ty,
+                &ast_ty,
+                &definition.impl_generics,
+                &mut subst,
+            ) {
+                return Err(Diagnostic::error(
+                    "E4008",
+                    format!("cannot infer impl type arguments for method `{method}`"),
+                    expr.span,
+                ));
+            }
+            let mut arg_tys = Vec::with_capacity(args.len());
+            for arg in args {
+                arg_tys.push(self.expr_ty(arg, None));
+            }
+            let Some(method_subst) =
+                Self::infer_impl_method_subst(&definition.method, &[], &arg_tys, Some(&ret))
+            else {
+                return Err(Diagnostic::error(
+                    "E4008",
+                    format!("cannot infer type arguments for generic method `{method}`"),
+                    expr.span,
+                ));
+            };
+            subst.extend(method_subst);
+            let Some(self_name) = self
+                .mir_ty_from_ty(&ast_ty)
+                .and_then(|ty| match ty {
+                    MirTy::Ptr(inner) => match *inner {
+                        MirTy::Struct(name) | MirTy::Enum(name) => Some(name),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+            else {
+                return Err(Diagnostic::error(
+                    "E4008",
+                    format!("cannot determine the self type for method `{method}`"),
+                    expr.span,
+                ));
+            };
+            let start = usize::from(
+                definition
+                    .method
+                    .params
+                    .first()
+                    .map(|param| param.name.name == "self")
+                    .unwrap_or(false),
+            );
+            let hints = {
+                let saved = std::mem::replace(&mut self.generic_subst, subst.clone());
+                let hints = definition.method.params[start..]
+                    .iter()
+                    .map(|param| {
+                        param
+                            .ty
+                            .as_ref()
+                            .and_then(|ty| self.resolve_type_expr(ty).ok())
+                    })
+                    .collect::<Vec<_>>();
+                self.generic_subst = saved;
+                hints
+            };
+            let symbol = self.instantiate_impl_generic_method(
+                &impl_base,
+                &self_name,
+                &definition.method,
+                &definition.impl_generics,
+                subst,
+                expr.span,
+            )?;
+            let mut lowered_args = vec![self_arg];
+            for (arg, hint) in args.iter().zip(hints.iter()) {
+                lowered_args.push(self.lower_expr(arg, hint.as_ref())?);
+            }
+            let dst = if matches!(ret, MirTy::Unit) {
+                None
+            } else {
+                Some(self.temp())
+            };
+            self.emit(MirInstr::Call {
+                dst,
+                symbol,
+                args: lowered_args,
+                ret: ret.clone(),
+            });
+            return Ok(dst.unwrap_or_else(|| self.unit_temp()));
         }
         let mut lowered_args = vec![self_arg];
         for arg in args {
@@ -6136,10 +6732,11 @@ impl<'a> Lowerer<'a> {
                     expr.span,
                 )
             })?;
+        let subst = self.field_subst_name(type_name);
         let field_ty = self
             .decls
             .field_type(type_name, field_name)
-            .map(|ty| self.resolve_type_expr(ty))
+            .map(|ty| self.resolve_type_expr_subst(ty, &subst))
             .transpose()
             .map_err(|message| Diagnostic::error("E4008", message, expr.span))?
             .unwrap_or_else(|| self.expr_ty(expr, None).unwrap_or(MirTy::I64));
@@ -6553,6 +7150,7 @@ impl<'a> Lowerer<'a> {
         expr: &Expr,
         path: &Path,
         fields: &[FieldInit],
+        hint: Option<&MirTy>,
     ) -> Result<VReg, Diagnostic> {
         let Some(name) = path.segments.last().map(|ident| ident.name.as_str()) else {
             return Err(Diagnostic::error(
@@ -6561,15 +7159,29 @@ impl<'a> Lowerer<'a> {
                 expr.span,
             ));
         };
+        let ast_ty = self.table.get(expr);
         let ty = self
             .expr_ty(expr, None)
+            .or_else(|| ast_ty.as_ref().and_then(|ty| self.mir_ty_from_ty(ty)))
+            .or_else(|| hint.cloned())
             .ok_or_else(|| Diagnostic::error("E4008", "unknown struct literal type", expr.span))?;
-        let Some(definition) = self.decls.structs.get(name) else {
+        let Some(definition) = self.decls.struct_def(name) else {
             return Err(Diagnostic::error(
                 "E4008",
                 format!("unknown struct `{name}` in MIR lowering"),
                 expr.span,
             ));
+        };
+        let canonical_struct = match &ty {
+            MirTy::Ptr(inner) => match inner.as_ref() {
+                MirTy::Struct(name) | MirTy::Enum(name) => Some(name.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let subst = match canonical_struct {
+            Some(name) => self.field_subst_name(&name),
+            None => self.field_subst(ast_ty),
         };
         // Clone the declaration data so the immutable borrow of `self.decls`
         // ends before lowering the initialisers (which needs `&mut self`).
@@ -6583,7 +7195,7 @@ impl<'a> Lowerer<'a> {
         let mut field_types = Vec::with_capacity(field_specs.len());
         for (field_name, field_ty, default) in field_specs {
             let ty = self
-                .resolve_type_expr(&field_ty)
+                .resolve_type_expr_subst(&field_ty, &subst)
                 .map_err(|message| Diagnostic::error("E4008", message, expr.span))?;
             field_types.push((field_name, ty, default));
         }

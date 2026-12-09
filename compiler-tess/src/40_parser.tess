@@ -345,6 +345,10 @@ impl Parser {
 
     pub fn parse_impl(self: &var Self) -> Unit {
         self.bump();
+        // Impl-level type parameters (`impl<T> Box<T>`, v0.5 M23C 34th slice).
+        if (self.check("<")) {
+            self.parse_generics();
+        }
         self.parse_type();
         if (self.eat("for")) {
             self.parse_type();

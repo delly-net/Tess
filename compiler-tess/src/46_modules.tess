@@ -1894,7 +1894,7 @@ impl ModRewriter {
                     span: decl.span,
                 });
             }
-            case DImpl(trait_ty, self_ty, methods) => {
+            case DImpl(generics, trait_ty, self_ty, methods) => {
                 var rewritten_trait: ast::TypeExpr? = none;
                 match (trait_ty) {
                     case some(ty) => {
@@ -1919,7 +1919,7 @@ impl ModRewriter {
                     i = i + 1;
                 }
                 return some(ast::Decl {
-                    kind: ast::DeclKind::DImpl(rewritten_trait, rewritten_self, rewritten_methods),
+                    kind: ast::DeclKind::DImpl(generics, rewritten_trait, rewritten_self, rewritten_methods),
                     is_pub: false,
                     span: decl.span,
                 });

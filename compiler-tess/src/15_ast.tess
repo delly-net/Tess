@@ -278,7 +278,7 @@ pub enum DeclKind {
     DStruct(Ident, [GenericParam], [FieldDecl]),
     DEnum(Ident, [GenericParam], [EnumVariant]),
     DTrait(Ident, [GenericParam], [FnSig]),
-    DImpl(TypeExpr?, TypeExpr, [FnDecl]),
+    DImpl([GenericParam], TypeExpr?, TypeExpr, [FnDecl]),
     DFn(FnDecl),
     DTest(TestDecl),
 }

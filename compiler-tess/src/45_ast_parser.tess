@@ -447,6 +447,11 @@ impl AstParser {
     pub fn parse_impl(self: &var Self) -> ast::Decl? {
         let start = self.cur_span();
         self.bump();
+        // Impl-level type parameters (`impl<T> Box<T>`, v0.5 M23C 34th slice).
+        var generics: [ast::GenericParam] = [];
+        if (self.check("<")) {
+            generics = self.parse_generics();
+        }
         let first = self.parse_type();
         var trait_ty: ast::TypeExpr? = none;
         var self_ty = first;
@@ -482,7 +487,7 @@ impl AstParser {
         self.expect("}");
         let span = ast::span_merge(start, self.prev_span());
         return some(ast::Decl {
-            kind: ast::DeclKind::DImpl(trait_ty, self_ty, methods),
+            kind: ast::DeclKind::DImpl(generics, trait_ty, self_ty, methods),
             is_pub: false,
             span: span,
         });

@@ -1,0 +1,90 @@
+struct Box<T> {
+    pub var value: T,
+    pub tag: Int,
+}
+
+struct Pair<K, V> {
+    pub first: K,
+    pub second: V,
+}
+
+struct Bag<T> {
+    pub items: [T],
+    pub maybe: Option<T>,
+    pub name: String,
+}
+
+impl<T> Box<T> {
+    fn get(self: &Self) -> T {
+        return self.value;
+    }
+
+    fn set(self: &var Self, value: T) -> Unit {
+        self.value = value;
+        return;
+    }
+
+    fn make(value: T) -> Box<T> {
+        return Box { value: value, tag: 1 };
+    }
+
+    fn count<T2>(self: &Self, item: T2, n: Int) -> Int {
+        if (n <= 0) {
+            return 0;
+        }
+        return self.count(item, n - 1) + 1;
+    }
+
+    fn echo_twice<U>(self: &Self, item: U) -> U {
+        return item;
+    }
+}
+
+impl<K, V> Pair<K, V> {
+    fn make(first: K, second: V) -> Pair<K, V> {
+        return Pair { first: first, second: second };
+    }
+
+    fn swap(self: &Self) -> Pair<V, K> {
+        return Pair { first: self.second, second: self.first };
+    }
+}
+
+impl Box<Int> {
+    fn concrete(self: &Self) -> Int {
+        return self.value + 100;
+    }
+}
+
+fn main() -> Unit {
+    var b = Box { value: 41, tag: 2 };
+    print(b.get().to_string());
+    print(" ");
+    b.set(5);
+    print(b.get().to_string());
+    print(" ");
+    print(Box::make(7).get().to_string());
+    print(" ");
+    print(b.count("x", 3).to_string());
+    print(" ");
+    print(b.echo_twice("hi"));
+    print(" ");
+    let p = Pair::make("k", 9);
+    print(p.first);
+    print(" ");
+    let swapped = p.swap();
+    print(swapped.first.to_string());
+    print(" ");
+    print(swapped.second);
+    print(" ");
+    print(b.concrete().to_string());
+    print(" ");
+    let bag = Bag { items: [1, 2, 3], maybe: some(4), name: "g" };
+    print(bag.items.len().to_string());
+    print(" ");
+    print(bag.maybe.unwrap().to_string());
+    print(" ");
+    print(bag.name);
+    print("\n");
+    return;
+}

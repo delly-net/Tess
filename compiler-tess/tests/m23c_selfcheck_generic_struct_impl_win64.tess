@@ -1,0 +1,46 @@
+/// M23C thirty-fourth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/generic_struct_impl.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "struct Box<T> {\n    pub var value: T,\n    pub tag: Int,\n}\n\nstruct Pair<K, V> {\n    pub first: K,\n    pub second: V,\n}\n\nstruct Bag<T> {\n    pub items: [T],\n    pub maybe: Option<T>,\n    pub name: String,\n}\n\nimpl<T> Box<T> {\n    fn get(self: &Self) -> T {\n        return self.value;\n    }\n\n    fn set(self: &var Self, value: T) -> Unit {\n        self.value = value;\n        return;\n    }\n\n    fn make(value: T) -> Box<T> {\n        return Box { value: value, tag: 1 };\n    }\n\n    fn count<T2>(self: &Self, item: T2, n: Int) -> Int {\n        if (n <= 0) {\n            return 0;\n        }\n        return self.count(item, n - 1) + 1;\n    }\n\n    fn echo_twice<U>(self: &Self, item: U) -> U {\n        return item;\n    }\n}\n\nimpl<K, V> Pair<K, V> {\n    fn make(first: K, second: V) -> Pair<K, V> {\n        return Pair { first: first, second: second };\n    }\n\n    fn swap(self: &Self) -> Pair<V, K> {\n        return Pair { first: self.second, second: self.first };\n    }\n}\n\nimpl Box<Int> {\n    fn concrete(self: &Self) -> Int {\n        return self.value + 100;\n    }\n}\n\nfn main() -> Unit {\n    var b = Box { value: 41, tag: 2 };\n    print(b.get().to_string());\n    print(\" \");\n    b.set(5);\n    print(b.get().to_string());\n    print(\" \");\n    print(Box::make(7).get().to_string());\n    print(\" \");\n    print(b.count(\"x\", 3).to_string());\n    print(\" \");\n    print(b.echo_twice(\"hi\"));\n    print(\" \");\n    let p = Pair::make(\"k\", 9);\n    print(p.first);\n    print(\" \");\n    let swapped = p.swap();\n    print(swapped.first.to_string());\n    print(\" \");\n    print(swapped.second);\n    print(\" \");\n    print(b.concrete().to_string());\n    print(\" \");\n    let bag = Bag { items: [1, 2, 3], maybe: some(4), name: \"g\" };\n    print(bag.items.len().to_string());\n    print(\" \");\n    print(bag.maybe.unwrap().to_string());\n    print(\" \");\n    print(bag.name);\n    print(\"\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

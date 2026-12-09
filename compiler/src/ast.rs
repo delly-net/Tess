@@ -231,6 +231,8 @@ pub struct FnSig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplDecl {
     pub visibility: Visibility,
+    /// Impl-level type parameters (`impl<T> Box<T>`) v0.5 M23C 34th slice.
+    pub generics: Option<Generics>,
     pub trait_ty: Option<TypeExpr>,
     pub self_ty: TypeExpr,
     pub methods: Vec<FnDecl>,

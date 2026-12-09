@@ -504,7 +504,7 @@ pub fn doc_collect_items(decls: [ast::Decl], lines: [String]) -> [DocItem] {
                     methods: [],
                 });
             }
-            case DImpl(trait_ty, self_ty, methods) => {
+            case DImpl(_, trait_ty, self_ty, methods) => {
                 var rendered_methods: [DocMethod] = [];
                 var j = 0;
                 while (j < methods.len()) {

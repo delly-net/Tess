@@ -3598,6 +3598,94 @@ fn bootstrap_generic_impl_methods_emit_is_deterministic() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// M23C 34th slice: generic structs and impl-level generics
+// ---------------------------------------------------------------------------
+
+fn generic_struct_impl_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("generic_struct_impl.tess")
+}
+
+const GENERIC_STRUCT_IMPL_OUTPUT: &str = "41 5 7 3 hi k 9 k 105 3 4 g\n";
+
+#[test]
+fn bootstrap_generic_struct_impl_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-struct-impl-mir");
+    let source = generic_struct_impl_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the generic struct/impl fixture"
+    );
+}
+
+#[test]
+fn bootstrap_generic_struct_impl_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-struct-impl-asm");
+    let source = generic_struct_impl_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the generic struct/impl fixture"
+    );
+}
+
+#[test]
+fn bootstrap_generic_struct_impl_win64_asm_matches_reference() {
+    let dir = temp_dir("generic-struct-impl-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_generic_struct_impl_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected =
+        reference_asm_for_target(&generic_struct_impl_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the generic struct/impl fixture"
+    );
+}
+
+#[test]
+fn bootstrap_generic_struct_impl_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-struct-impl-run");
+    let source = generic_struct_impl_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, GENERIC_STRUCT_IMPL_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        GENERIC_STRUCT_IMPL_OUTPUT
+    );
+}
+
 #[test]
 fn bootstrap_generic_impl_methods_uninferable_call_fails_closed() {
     let compiler = bootstrap_compiler();

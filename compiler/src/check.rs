@@ -159,6 +159,11 @@ struct MethodDef {
 #[derive(Debug, Clone)]
 struct ImplInfo {
     self_name: String,
+    /// Resolved self-type pattern (`Box<T>` for `impl<T> Box<T>`) v0.5 M23C
+    /// 34th slice. Used to bind impl-level type parameters from a receiver.
+    self_ty: Ty,
+    /// Impl-level type parameters, in declaration order.
+    generics: Vec<String>,
     trait_name: Option<String>,
     methods: Vec<MethodDef>,
 }
@@ -166,6 +171,18 @@ struct ImplInfo {
 #[derive(Debug, Clone)]
 struct TraitInfo {
     methods: Vec<MethodDef>,
+}
+
+/// Result of resolving an instance method with impl-level generics (v0.5
+/// M23C 34th slice).
+enum MethodLookup {
+    Found {
+        def: MethodDef,
+        subst: HashMap<String, Ty>,
+        impl_generic_count: usize,
+    },
+    Ambiguous,
+    Missing,
 }
 
 #[derive(Debug, Clone)]
@@ -562,6 +579,8 @@ impl Checker {
 
         self.impls.push(ImplInfo {
             self_name: "Error".to_string(),
+            self_ty: error_ty.clone(),
+            generics: vec![],
             trait_name: None,
             methods: vec![MethodDef {
                 name: "new".to_string(),
@@ -1130,13 +1149,28 @@ impl Checker {
                     if let Some(name) = type_path_name(&item.self_ty) {
                         self.current_module = module_owner(&name);
                     }
-                    let self_ty = self.resolve_type(&item.self_ty, &[], None);
-                    let self_name = self.type_name_of(&self_ty);
+                    let impl_generics = generics_of(&item.generics);
                     let trait_name = item.trait_ty.as_ref().and_then(type_path_name);
+                    if trait_name.is_some() && !impl_generics.is_empty() {
+                        self.error(
+                            "E4008",
+                            "generic trait impls (`impl<T> Trait for Type<T>`) are not supported in v0.5",
+                            item.span,
+                        );
+                        continue;
+                    }
+                    let self_ty = self.resolve_type(&item.self_ty, &impl_generics, None);
+                    let self_name = self.type_name_of(&self_ty);
+                    let impl_bounds = bounds_of(&item.generics, None);
                     let mut methods = Vec::new();
                     let trait_impl = trait_name.is_some();
                     for method in &item.methods {
-                        let info = self.build_fn_info(method, Some(&self_ty));
+                        let info = self.build_fn_info_scoped(
+                            method,
+                            &impl_generics,
+                            &impl_bounds,
+                            Some(&self_ty),
+                        );
                         methods.push(MethodDef {
                             name: method.name.name.clone(),
                             info,
@@ -1147,6 +1181,8 @@ impl Checker {
                     }
                     self.impls.push(ImplInfo {
                         self_name,
+                        self_ty,
+                        generics: impl_generics,
                         trait_name,
                         methods,
                     });
@@ -1421,6 +1457,52 @@ impl Checker {
         }
     }
 
+    /// Resolve a method signature under an enclosing `impl` generic scope
+    /// (v0.5 M23C 34th slice). The returned `FnInfo.generics` lists impl
+    /// parameters first, then method parameters, matching the lowering-side
+    /// substitution order.
+    fn build_fn_info_scoped(
+        &mut self,
+        decl: &FnDecl,
+        impl_generics: &[String],
+        impl_bounds: &HashMap<String, Vec<String>>,
+        self_ty: Option<&Ty>,
+    ) -> FnInfo {
+        let mut generics = impl_generics.to_vec();
+        generics.extend(generics_of(&decl.generics));
+        let mut bounds = impl_bounds.clone();
+        for (name, list) in bounds_of(&decl.generics, decl.where_clause.as_ref()) {
+            bounds.entry(name).or_default().extend(list);
+        }
+        let mut params = Vec::new();
+        for param in &decl.params {
+            let ty = match &param.ty {
+                Some(ty) => self.resolve_type(ty, &generics, self_ty),
+                None => self_ty.cloned().unwrap_or(Ty::Unit),
+            };
+            params.push(ParamInfo {
+                name: param.name.name.clone(),
+                ty,
+            });
+        }
+        let ret = self.resolve_type(&decl.ret, &generics, self_ty);
+        if ret.contains_ref() {
+            self.error(
+                "E5003",
+                "reference types are only allowed as function parameters",
+                decl.ret.span,
+            );
+        }
+        FnInfo {
+            generics,
+            bounds,
+            params,
+            ret,
+            span: decl.span,
+            visibility: decl.visibility,
+        }
+    }
+
     fn build_sig_info(&mut self, sig: &FnSig, scope: &[String], self_ty: Option<&Ty>) -> FnInfo {
         let mut params = Vec::new();
         for param in &sig.params {
@@ -1493,14 +1575,20 @@ impl Checker {
                     if let Some(name) = type_path_name(&item.self_ty) {
                         self.current_module = module_owner(&name);
                     }
-                    let self_ty = self.resolve_type(&item.self_ty, &[], None);
-                    let self_name = self.type_name_of(&self_ty);
+                    let impl_generics = generics_of(&item.generics);
                     let trait_name = item.trait_ty.as_ref().and_then(type_path_name);
+                    if trait_name.is_some() && !impl_generics.is_empty() {
+                        // Reported during registration; skip body checking.
+                        continue;
+                    }
+                    let self_ty = self.resolve_type(&item.self_ty, &impl_generics, None);
+                    let self_name = self.type_name_of(&self_ty);
                     let impl_info = self
                         .impls
                         .iter()
                         .find(|info| {
                             info.self_name == self_name
+                                && info.self_ty == self_ty
                                 && info.trait_name == trait_name
                                 && item.methods.iter().all(|method| {
                                     info.methods.iter().any(|def| def.name == method.name.name)
@@ -2651,6 +2739,11 @@ impl Checker {
     }
 
     fn find_assoc_fn(&self, type_name: &str, method: &str) -> Option<FnInfo> {
+        // Prefer concrete impls (`impl Box<Int>`) over impl-level generic ones
+        // when both expose the same associated function (v0.5 M23C 34th
+        // slice); generic impl signatures carry their impl parameters in
+        // `FnInfo.generics`, so `call_fn` instantiates them from the call.
+        let mut generic: Option<FnInfo> = None;
         for info in &self.impls {
             if info.self_name != type_name {
                 continue;
@@ -2663,11 +2756,16 @@ impl Checker {
                     .map(|param| param.name == "self")
                     .unwrap_or(false);
                 if def.name == method && !has_self {
-                    return Some(def.info.clone());
+                    if info.generics.is_empty() {
+                        return Some(def.info.clone());
+                    }
+                    if generic.is_none() {
+                        generic = Some(def.info.clone());
+                    }
                 }
             }
         }
-        None
+        generic
     }
 
     fn check_assoc_visible(&mut self, type_name: &str, info: &FnInfo, span: Span) {
@@ -2682,16 +2780,60 @@ impl Checker {
         }
     }
 
-    fn find_method(&self, type_name: &str, method: &str) -> Option<MethodDef> {
+    /// Resolve a method on `type_name<actual_targs>`, binding impl-level type
+    /// parameters from the receiver type (v0.5 M23C 34th slice). Concrete
+    /// impls win over impl-level generic ones; two matching generic impls are
+    /// reported as ambiguous.
+    fn find_method_subst(
+        &self,
+        type_name: &str,
+        actual_targs: &[Ty],
+        method: &str,
+    ) -> MethodLookup {
+        let mut generic: Option<(MethodDef, HashMap<String, Ty>, usize)> = None;
         for info in &self.impls {
             if info.self_name != type_name {
                 continue;
             }
-            if let Some(def) = info.methods.iter().find(|def| def.name == method) {
-                return Some(def.clone());
+            let Some(def) = info.methods.iter().find(|def| def.name == method).cloned() else {
+                continue;
+            };
+            let mut subst: HashMap<String, Ty> = HashMap::new();
+            if info.generics.is_empty() {
+                let matches = matches!(
+                    &info.self_ty,
+                    Ty::Struct(_, args) | Ty::Enum(_, args)
+                        if args.len() == actual_targs.len()
+                            && args.iter().zip(actual_targs).all(|(a, b)| a == b)
+                );
+                if matches {
+                    return MethodLookup::Found {
+                        def,
+                        subst,
+                        impl_generic_count: 0,
+                    };
+                }
+            } else if match_impl_pattern(
+                &info.self_ty,
+                type_name,
+                actual_targs,
+                &info.generics,
+                &mut subst,
+            ) {
+                if generic.is_some() {
+                    return MethodLookup::Ambiguous;
+                }
+                generic = Some((def, subst, info.generics.len()));
             }
         }
-        None
+        match generic {
+            Some((def, subst, impl_generic_count)) => MethodLookup::Found {
+                def,
+                subst,
+                impl_generic_count,
+            },
+            None => MethodLookup::Missing,
+        }
     }
 
     fn infer_method_call(
@@ -2813,14 +2955,37 @@ impl Checker {
         args: &[Expr],
         span: Span,
     ) -> Ty {
-        let Some(def) = self.find_method(name, &method.name) else {
-            self.error(
-                "E4006",
-                format!("type `{name}` has no method `{}`", method.name),
-                method.span,
-            );
-            return Ty::Error;
+        let base = self.auto_deref(recv_ty);
+        let actual_targs: Vec<Ty> = match &base {
+            Ty::Struct(_, args) | Ty::Enum(_, args) => {
+                args.iter().map(|arg| self.resolve_default(arg)).collect()
+            }
+            _ => Vec::new(),
         };
+        let (def, impl_subst, impl_generic_count) =
+            match self.find_method_subst(name, &actual_targs, &method.name) {
+                MethodLookup::Found {
+                    def,
+                    subst,
+                    impl_generic_count,
+                } => (def, subst, impl_generic_count),
+                MethodLookup::Ambiguous => {
+                    self.error(
+                        "E4008",
+                        format!("ambiguous generic impl for method `{}` on `{name}`", method.name),
+                        method.span,
+                    );
+                    return Ty::Error;
+                }
+                MethodLookup::Missing => {
+                    self.error(
+                        "E4006",
+                        format!("type `{name}` has no method `{}`", method.name),
+                        method.span,
+                    );
+                    return Ty::Error;
+                }
+            };
         if !def.trait_impl
             && matches!(def.visibility, Visibility::Private)
             && module_owner(name) != self.current_module
@@ -2831,7 +2996,15 @@ impl Checker {
                 method.span,
             );
         }
-        let (params, ret, _map) = self.instantiate_fn(&def.info);
+        // Bind impl-level type parameters from the receiver before
+        // instantiating method-level parameters (v0.5 M23C 34th slice).
+        let mut info = def.info.clone();
+        for param in &mut info.params {
+            param.ty = subst_named(&param.ty, &impl_subst);
+        }
+        info.ret = subst_named(&info.ret, &impl_subst);
+        info.generics = info.generics.split_off(impl_generic_count.min(info.generics.len()));
+        let (params, ret, _map) = self.instantiate_fn(&info);
         if params.is_empty() {
             self.error(
                 "E4002",
@@ -2840,7 +3013,6 @@ impl Checker {
             );
             return ret;
         }
-        let base = self.auto_deref(recv_ty);
         self.bind_receiver(&params[0].clone(), recv_ty, &base, receiver);
         let rest = &params[1..];
         self.check_arg_count(rest.len(), args.len(), span);
@@ -3122,7 +3294,13 @@ impl Checker {
                         field.span,
                     );
                 }
-                subst_generics(&field_info.ty, &info.generics, &targs)
+                // Generic struct field types must use the *resolved* type
+                // arguments; an unannotated literal leaves inference variables
+                // that `subst_generics` would otherwise expose (v0.5 M23C 34th
+                // slice).
+                let resolved_targs: Vec<Ty> =
+                    targs.iter().map(|arg| self.resolve_default(arg)).collect();
+                subst_generics(&field_info.ty, &info.generics, &resolved_targs)
             }
             Ty::Enum(name, _) => {
                 self.error("E4005", format!("enum `{name}` has no fields"), field.span);
@@ -3498,6 +3676,22 @@ impl Checker {
 
     fn resolve(&self, ty: &Ty) -> Ty {
         self.infer.resolve(ty)
+    }
+
+    /// Resolve a type, defaulting still-unconstrained literal variables to
+    /// `Int`/`Float64`. Used when a generic struct/method type argument escapes
+    /// into a monomorphic position before end-of-function finalisation (v0.5
+    /// M23C 34th slice).
+    fn resolve_default(&self, ty: &Ty) -> Ty {
+        let resolved = self.resolve(ty);
+        match &resolved {
+            Ty::Var(id) => match self.infer.unresolved_kind(*id) {
+                Some(VarKind::IntLit) => Ty::int_default(),
+                Some(VarKind::FloatLit) => Ty::float_default(),
+                _ => resolved,
+            },
+            _ => resolved,
+        }
     }
 
     fn auto_deref(&self, ty: &Ty) -> Ty {
@@ -4039,6 +4233,81 @@ fn subst_named(ty: &Ty, map: &HashMap<String, Ty>) -> Ty {
             args.iter().map(|a| subst_named(a, map)).collect(),
         ),
         other => other.clone(),
+    }
+}
+
+/// Match an impl self-type pattern (`Box<T>`) against the resolved receiver
+/// base name and type arguments, binding impl-level parameters into `out`.
+fn match_impl_pattern(
+    pattern: &Ty,
+    type_name: &str,
+    actual_targs: &[Ty],
+    generics: &[String],
+    out: &mut HashMap<String, Ty>,
+) -> bool {
+    match pattern {
+        Ty::Struct(name, args) | Ty::Enum(name, args) => {
+            name == type_name
+                && args.len() == actual_targs.len()
+                && args
+                    .iter()
+                    .zip(actual_targs)
+                    .all(|(p, a)| match_type_pattern(p, a, generics, out))
+        }
+        _ => false,
+    }
+}
+
+fn match_type_pattern(
+    pattern: &Ty,
+    actual: &Ty,
+    generics: &[String],
+    out: &mut HashMap<String, Ty>,
+) -> bool {
+    match pattern {
+        Ty::Generic(name) if generics.iter().any(|g| g == name) => {
+            if let Some(existing) = out.get(name) {
+                existing == actual
+            } else {
+                out.insert(name.clone(), actual.clone());
+                true
+            }
+        }
+        Ty::Struct(n1, a1) => matches!(actual, Ty::Struct(n2, a2) if n1 == n2
+            && a1.len() == a2.len()
+            && a1.iter().zip(a2).all(|(p, a)| match_type_pattern(p, a, generics, out))),
+        Ty::Enum(n1, a1) => matches!(actual, Ty::Enum(n2, a2) if n1 == n2
+            && a1.len() == a2.len()
+            && a1.iter().zip(a2).all(|(p, a)| match_type_pattern(p, a, generics, out))),
+        Ty::Array(inner) => match actual {
+            Ty::Array(actual) => match_type_pattern(inner, actual, generics, out),
+            _ => false,
+        },
+        Ty::ArrayN(inner, n) => match actual {
+            Ty::ArrayN(actual, m) => {
+                n == m && match_type_pattern(inner, actual, generics, out)
+            }
+            _ => false,
+        },
+        Ty::Option(inner) => matches!(actual, Ty::Option(actual)
+            if match_type_pattern(inner, actual, generics, out)),
+        Ty::Result(ok, err) => matches!(actual, Ty::Result(a, b)
+            if match_type_pattern(ok, a, generics, out)
+                && match_type_pattern(err, b, generics, out)),
+        Ty::Ref { mutable, inner } => matches!(actual, Ty::Ref { mutable: m, inner: a }
+            if mutable == m && match_type_pattern(inner, a, generics, out)),
+        Ty::Fn(params, ret) => match actual {
+            Ty::Fn(actual_params, actual_ret) => {
+                params.len() == actual_params.len()
+                    && params
+                        .iter()
+                        .zip(actual_params)
+                        .all(|(p, a)| match_type_pattern(p, a, generics, out))
+                    && match_type_pattern(ret, actual_ret, generics, out)
+            }
+            _ => false,
+        },
+        other => other == actual,
     }
 }
 

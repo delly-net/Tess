@@ -63,6 +63,11 @@ pub struct MethodDef {
 
 pub struct ImplInfo {
     pub var self_name: String,
+    /// Resolved self-type pattern (`Box<T>` for `impl<T> Box<T>`), v0.5 M23C
+    /// 34th slice.
+    pub var self_ty: ty::Ty,
+    /// Impl-level type parameters, in declaration order.
+    pub var generics: [String],
     pub var trait_name: String?,
     pub var methods: [MethodDef],
 }
@@ -70,6 +75,361 @@ pub struct ImplInfo {
 pub struct TraitInfo {
     pub var name: String,
     pub var methods: [MethodDef],
+}
+
+/// Result of resolving an instance method with impl-level generics (v0.5 M23C
+/// 34th slice).
+pub struct MethodLookup {
+    pub var impl_index: Int,
+    pub var method_index: Int,
+    pub var subst: [SubstEntry],
+    pub var impl_generic_count: Int,
+    pub var ambiguous: Bool,
+}
+
+pub fn name_in(names: [String], name: String) -> Bool {
+    var i = 0;
+    while (i < names.len()) {
+        if (names[i] == name) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Structural equality for resolved types (Tess has no derived `PartialEq`).
+pub fn ty_structural_eq(a: ty::Ty, b: ty::Ty) -> Bool {
+    match (a) {
+        case TUnit => {
+            match (b) {
+                case TUnit => { return true; }
+                default => { return false; }
+            }
+        }
+        case TBool => {
+            match (b) {
+                case TBool => { return true; }
+                default => { return false; }
+            }
+        }
+        case TChar => {
+            match (b) {
+                case TChar => { return true; }
+                default => { return false; }
+            }
+        }
+        case TString => {
+            match (b) {
+                case TString => { return true; }
+                default => { return false; }
+            }
+        }
+        case TInt(n1) => {
+            match (b) {
+                case TInt(n2) => { return n1 == n2; }
+                default => { return false; }
+            }
+        }
+        case TFloat(n1) => {
+            match (b) {
+                case TFloat(n2) => { return n1 == n2; }
+                default => { return false; }
+            }
+        }
+        case TGeneric(n1) => {
+            match (b) {
+                case TGeneric(n2) => { return n1 == n2; }
+                default => { return false; }
+            }
+        }
+        case TVar(i1) => {
+            match (b) {
+                case TVar(i2) => { return i1 == i2; }
+                default => { return false; }
+            }
+        }
+        case TErr => {
+            match (b) {
+                case TErr => { return true; }
+                default => { return false; }
+            }
+        }
+        case TArray(x) => {
+            match (b) {
+                case TArray(y) => { return ty_structural_eq(x, y); }
+                default => { return false; }
+            }
+        }
+        case TArrayN(x, n1) => {
+            match (b) {
+                case TArrayN(y, n2) => { return n1 == n2 && ty_structural_eq(x, y); }
+                default => { return false; }
+            }
+        }
+        case TOption(x) => {
+            match (b) {
+                case TOption(y) => { return ty_structural_eq(x, y); }
+                default => { return false; }
+            }
+        }
+        case TResult(x1, x2) => {
+            match (b) {
+                case TResult(y1, y2) => {
+                    return ty_structural_eq(x1, y1) && ty_structural_eq(x2, y2);
+                }
+                default => { return false; }
+            }
+        }
+        case TRef(m1, x) => {
+            match (b) {
+                case TRef(m2, y) => { return m1 == m2 && ty_structural_eq(x, y); }
+                default => { return false; }
+            }
+        }
+        case TFn(p1, r1) => {
+            match (b) {
+                case TFn(p2, r2) => {
+                    if (p1.len() != p2.len()) {
+                        return false;
+                    }
+                    var i = 0;
+                    while (i < p1.len()) {
+                        if (!ty_structural_eq(p1[i], p2[i])) {
+                            return false;
+                        }
+                        i = i + 1;
+                    }
+                    return ty_structural_eq(r1, r2);
+                }
+                default => { return false; }
+            }
+        }
+        case TStruct(n1, a1) => {
+            match (b) {
+                case TStruct(n2, a2) => {
+                    return ty_args_eq(n1, a1, n2, a2);
+                }
+                default => { return false; }
+            }
+        }
+        case TEnum(n1, a1) => {
+            match (b) {
+                case TEnum(n2, a2) => {
+                    return ty_args_eq(n1, a1, n2, a2);
+                }
+                default => { return false; }
+            }
+        }
+        default => { return false; }
+    }
+}
+
+pub fn ty_args_eq(n1: String, a1: [ty::Ty], n2: String, a2: [ty::Ty]) -> Bool {
+    if (n1 != n2 || a1.len() != a2.len()) {
+        return false;
+    }
+    var i = 0;
+    while (i < a1.len()) {
+        if (!ty_structural_eq(a1[i], a2[i])) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// True when a concrete impl self-type's arguments equal the receiver's.
+pub fn impl_self_args_match(pattern: ty::Ty, actual_args: [ty::Ty]) -> Bool {
+    match (pattern) {
+        case TStruct(_, args) => {
+            if (args.len() != actual_args.len()) {
+                return false;
+            }
+            var i = 0;
+            while (i < args.len()) {
+                if (!ty_structural_eq(args[i], actual_args[i])) {
+                    return false;
+                }
+                i = i + 1;
+            }
+            return true;
+        }
+        case TEnum(_, args) => {
+            if (args.len() != actual_args.len()) {
+                return false;
+            }
+            var i = 0;
+            while (i < args.len()) {
+                if (!ty_structural_eq(args[i], actual_args[i])) {
+                    return false;
+                }
+                i = i + 1;
+            }
+            return true;
+        }
+        default => { return false; }
+    }
+}
+
+pub fn subst_find(subst: [SubstEntry], name: String) -> ty::Ty? {
+    var i = 0;
+    while (i < subst.len()) {
+        if (subst[i].name == name) {
+            return some(subst[i].ty);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+pub fn match_impl_pattern(
+    pattern: ty::Ty,
+    actual_name: String,
+    actual_args: [ty::Ty],
+    generics: [String],
+) -> [SubstEntry]? {
+    match (pattern) {
+        case TStruct(name, args) => {
+            if (name != actual_name || args.len() != actual_args.len()) {
+                return none;
+            }
+            var subst: [SubstEntry] = [];
+            var i = 0;
+            while (i < args.len()) {
+                match (match_ty_pattern(args[i], actual_args[i], generics, subst)) {
+                    case some(next) => { subst = next; }
+                    case none => { return none; }
+                }
+                i = i + 1;
+            }
+            return some(subst);
+        }
+        case TEnum(name, args) => {
+            if (name != actual_name || args.len() != actual_args.len()) {
+                return none;
+            }
+            var subst: [SubstEntry] = [];
+            var i = 0;
+            while (i < args.len()) {
+                match (match_ty_pattern(args[i], actual_args[i], generics, subst)) {
+                    case some(next) => { subst = next; }
+                    case none => { return none; }
+                }
+                i = i + 1;
+            }
+            return some(subst);
+        }
+        default => { return none; }
+    }
+}
+
+pub fn match_ty_pattern(
+    pattern: ty::Ty,
+    actual: ty::Ty,
+    generics: [String],
+    subst: [SubstEntry],
+) -> [SubstEntry]? {
+    match (pattern) {
+        case TGeneric(name) => {
+            if (name_in(generics, name)) {
+                match (subst_find(subst, name)) {
+                    case some(bound) => {
+                        if (ty_structural_eq(bound, actual)) {
+                            return some(subst);
+                        }
+                        return none;
+                    }
+                    case none => {
+                        var next: [SubstEntry] = [];
+                        var i = 0;
+                        while (i < subst.len()) {
+                            next.push(subst[i]);
+                            i = i + 1;
+                        }
+                        next.push(SubstEntry { name: name, ty: actual });
+                        return some(next);
+                    }
+                }
+            }
+            if (ty_structural_eq(pattern, actual)) {
+                return some(subst);
+            }
+            return none;
+        }
+        case TStruct(n1, a1) => {
+            match (actual) {
+                case TStruct(n2, a2) => {
+                    return match_ty_args_pattern(n1, a1, n2, a2, generics, subst);
+                }
+                default => { return none; }
+            }
+        }
+        case TEnum(n1, a1) => {
+            match (actual) {
+                case TEnum(n2, a2) => {
+                    return match_ty_args_pattern(n1, a1, n2, a2, generics, subst);
+                }
+                default => { return none; }
+            }
+        }
+        case TArray(inner) => {
+            match (actual) {
+                case TArray(actual_inner) => {
+                    return match_ty_pattern(inner, actual_inner, generics, subst);
+                }
+                default => { return none; }
+            }
+        }
+        case TOption(inner) => {
+            match (actual) {
+                case TOption(actual_inner) => {
+                    return match_ty_pattern(inner, actual_inner, generics, subst);
+                }
+                default => { return none; }
+            }
+        }
+        case TRef(mutable, inner) => {
+            match (actual) {
+                case TRef(actual_mutable, actual_inner) => {
+                    if (mutable != actual_mutable) {
+                        return none;
+                    }
+                    return match_ty_pattern(inner, actual_inner, generics, subst);
+                }
+                default => { return none; }
+            }
+        }
+        default => {
+            if (ty_structural_eq(pattern, actual)) {
+                return some(subst);
+            }
+            return none;
+        }
+    }
+}
+
+pub fn match_ty_args_pattern(
+    n1: String,
+    a1: [ty::Ty],
+    n2: String,
+    a2: [ty::Ty],
+    generics: [String],
+    subst: [SubstEntry],
+) -> [SubstEntry]? {
+    if (n1 != n2 || a1.len() != a2.len()) {
+        return none;
+    }
+    var current = subst;
+    var i = 0;
+    while (i < a1.len()) {
+        match (match_ty_pattern(a1[i], a2[i], generics, current)) {
+            case some(next) => { current = next; }
+            case none => { return none; }
+        }
+        i = i + 1;
+    }
+    return some(current);
 }
 
 pub struct TypeKindEntry {
@@ -958,6 +1318,8 @@ impl Checker {
         }];
         self.impls.push(ImplInfo {
             self_name: "Error",
+            self_ty: error_ty,
+            generics: error_generics,
             trait_name: none,
             methods: new_methods,
         });
@@ -1476,6 +1838,122 @@ impl Checker {
         }
     }
 
+    pub fn find_method_for_impl(self: &Self, type_name: String, self_ty: ty::Ty, method: String) -> MethodDef? {
+        var i = 0;
+        while (i < self.impls.len()) {
+            let info = self.impls[i];
+            if (info.self_name == type_name && ty_structural_eq(info.self_ty, self_ty)) {
+                var j = 0;
+                while (j < info.methods.len()) {
+                    if (info.methods[j].name == method) {
+                        return some(info.methods[j]);
+                    }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        return none;
+    }
+
+    /// Resolve a method on `type_name<targ...>`, binding impl-level type
+    /// parameters from the receiver (v0.5 M23C 34th slice). Concrete impls win
+    /// over generic ones; two matching generic impls are ambiguous.
+    pub fn find_method_subst(self: &Self, type_name: String, targs: [ty::Ty], method: String) -> MethodLookup? {
+        var concrete_impl = -1;
+        var concrete_method = -1;
+        var generic_impl = -1;
+        var generic_method = -1;
+        var generic_subst: [SubstEntry] = [];
+        var generic_count = 0;
+        var ambiguous = false;
+        var i = 0;
+        while (i < self.impls.len()) {
+            let info = self.impls[i];
+            if (info.self_name == type_name) {
+                var j = 0;
+                while (j < info.methods.len()) {
+                    if (info.methods[j].name == method) {
+                        if (info.generics.len() == 0) {
+                            if (concrete_impl < 0 && impl_self_args_match(info.self_ty, targs)) {
+                                concrete_impl = i;
+                                concrete_method = j;
+                            }
+                        } else {
+                            match (match_impl_pattern(info.self_ty, type_name, targs, info.generics)) {
+                                case some(subst) => {
+                                    if (generic_impl >= 0) {
+                                        ambiguous = true;
+                                    }
+                                    if (generic_impl < 0) {
+                                        generic_impl = i;
+                                        generic_method = j;
+                                        generic_subst = subst;
+                                        generic_count = info.generics.len();
+                                    }
+                                }
+                                case none => {}
+                            }
+                        }
+                    }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        if (concrete_impl >= 0) {
+            return some(MethodLookup {
+                impl_index: concrete_impl,
+                method_index: concrete_method,
+                subst: [],
+                impl_generic_count: 0,
+                ambiguous: false,
+            });
+        }
+        if (ambiguous) {
+            return some(MethodLookup {
+                impl_index: -1,
+                method_index: -1,
+                subst: [],
+                impl_generic_count: 0,
+                ambiguous: true,
+            });
+        }
+        if (generic_impl >= 0) {
+            return some(MethodLookup {
+                impl_index: generic_impl,
+                method_index: generic_method,
+                subst: generic_subst,
+                impl_generic_count: generic_count,
+                ambiguous: false,
+            });
+        }
+        return none;
+    }
+
+    /// Resolve a type, defaulting still-unconstrained literal variables to
+    /// `Int`/`Float64` (v0.5 M23C 34th slice, mirrors `resolve_default`).
+    pub fn resolve_default(self: &Self, ty: ty::Ty) -> ty::Ty {
+        let resolved = self.resolve(ty);
+        match (resolved) {
+            case TVar(id) => {
+                match (self.infer.unresolved_kind(id)) {
+                    case some(kind) => {
+                        if (kind == "int") {
+                            return ty::Ty::TInt("Int64");
+                        }
+                        if (kind == "float") {
+                            return ty::Ty::TFloat("Float64");
+                        }
+                    }
+                    case none => {}
+                }
+            }
+            default => {}
+        }
+        return resolved;
+    }
+
     pub fn find_assoc_fn(self: &Self, type_name: String, method: String) -> FnInfo? {
         var i = 0;
         while (i < self.impls.len()) {
@@ -1797,11 +2275,8 @@ impl Checker {
                     }
                     self.consts.push(ConstInfo { name: key, ty: ty });
                 }
-                case DImpl(trait_ty, self_ty_expr, methods) => {
-                    let scope: [String] = [];
-                    let self_ty = self.resolve_type(self_ty_expr, scope, ty::Ty::TErr, false, 0);
-                    let self_name = Checker::type_name_of(self_ty);
-                    self.cur_module = Checker::module_prefix(self_name);
+                case DImpl(impl_params, trait_ty, self_ty_expr, methods) => {
+                    let impl_generics = generics_of(impl_params);
                     var trait_name: String? = none;
                     match (trait_ty) {
                         case some(expr) => {
@@ -1809,10 +2284,28 @@ impl Checker {
                         }
                         case none => {}
                     }
+                    match (trait_name) {
+                        case some(_) => {
+                            if (impl_generics.len() > 0) {
+                                self.error(
+                                    "E4008",
+                                    "generic trait impls (`impl<T> Trait for Type<T>`) are not supported in v0.5",
+                                    program.decls[i].span,
+                                );
+                                i = i + 1;
+                                continue;
+                            }
+                        }
+                        case none => {}
+                    }
+                    let self_ty = self.resolve_type(self_ty_expr, impl_generics, ty::Ty::TErr, false, 0);
+                    let self_name = Checker::type_name_of(self_ty);
+                    self.cur_module = Checker::module_prefix(self_name);
+                    let impl_bounds = bounds_of(impl_params, []);
                     var defs: [MethodDef] = [];
                     var j = 0;
                     while (j < methods.len()) {
-                        let info = self.build_fn_info(methods[j], self_ty, true);
+                        let info = self.build_fn_info_scoped(methods[j], impl_generics, impl_bounds, self_ty);
                         defs.push(MethodDef {
                             name: methods[j].name.name,
                             info: info,
@@ -1823,6 +2316,8 @@ impl Checker {
                     }
                     self.impls.push(ImplInfo {
                         self_name: self_name,
+                        self_ty: self_ty,
+                        generics: impl_generics,
                         trait_name: trait_name,
                         methods: defs,
                     });
@@ -2076,6 +2571,74 @@ impl Checker {
         };
     }
 
+    /// Resolve a method signature under an enclosing `impl` generic scope
+    /// (v0.5 M23C 34th slice). `FnInfo.generics` lists impl parameters first,
+    /// then method parameters, matching the lowering substitution order.
+    pub fn build_fn_info_scoped(
+        self: &var Self,
+        decl: ast::FnDecl,
+        impl_generics: [String],
+        impl_bounds: [BoundInfo],
+        self_ty: ty::Ty,
+    ) -> FnInfo {
+        var generics: [String] = [];
+        var i = 0;
+        while (i < impl_generics.len()) {
+            generics.push(impl_generics[i]);
+            i = i + 1;
+        }
+        let method_generics = generics_of(decl.generics);
+        i = 0;
+        while (i < method_generics.len()) {
+            generics.push(method_generics[i]);
+            i = i + 1;
+        }
+        var bounds: [BoundInfo] = [];
+        i = 0;
+        while (i < impl_bounds.len()) {
+            bounds.push(impl_bounds[i]);
+            i = i + 1;
+        }
+        let method_bounds = bounds_of(decl.generics, decl.where_preds);
+        i = 0;
+        while (i < method_bounds.len()) {
+            bounds.push(method_bounds[i]);
+            i = i + 1;
+        }
+        var params: [ParamInfo] = [];
+        i = 0;
+        while (i < decl.params.len()) {
+            let param = decl.params[i];
+            var ty = ty::Ty::TUnit;
+            match (param.ty) {
+                case some(annotation) => {
+                    ty = self.resolve_type(annotation, generics, self_ty, true, 0);
+                }
+                case none => {
+                    ty = self_ty;
+                }
+            }
+            params.push(ParamInfo { name: param.name.name, ty: ty });
+            i = i + 1;
+        }
+        let ret = self.resolve_type(decl.ret, generics, self_ty, true, 0);
+        if (ty_contains_ref(ret)) {
+            self.error(
+                "E5003",
+                "reference types are only allowed as function parameters",
+                decl.ret.span,
+            );
+        }
+        return FnInfo {
+            name: decl.name.name,
+            generics: generics,
+            bounds: bounds,
+            params: params,
+            ret: ret,
+            span: decl.span,
+        };
+    }
+
     pub fn build_sig_info(self: &var Self, sig: ast::FnSig, scope: [String], self_ty: ty::Ty) -> FnInfo {
         var params: [ParamInfo] = [];
         var i = 0;
@@ -2157,16 +2720,25 @@ impl Checker {
                         }
                     }
                 }
-                case DImpl(_, self_ty_expr, methods) => {
-                    let scope: [String] = [];
-                    let self_ty = self.resolve_type(self_ty_expr, scope, ty::Ty::TErr, false, 0);
+                case DImpl(impl_params, trait_ty, self_ty_expr, methods) => {
+                    let impl_generics = generics_of(impl_params);
+                    var has_trait = false;
+                    match (trait_ty) {
+                        case some(_) => { has_trait = true; }
+                        case none => {}
+                    }
+                    if (has_trait && impl_generics.len() > 0) {
+                        i = i + 1;
+                        continue;
+                    }
+                    let self_ty = self.resolve_type(self_ty_expr, impl_generics, ty::Ty::TErr, false, 0);
                     let self_name = Checker::type_name_of(self_ty);
                     self.cur_module = Checker::module_prefix(self_name);
                     var j = 0;
                     while (j < methods.len()) {
                         let method = methods[j];
                         var def_name = method.name.name;
-                        match (self.find_method(self_name, def_name)) {
+                        match (self.find_method_for_impl(self_name, self_ty, def_name)) {
                             case some(def) => {
                                 self.check_fn(def.info, method.body, self_ty, true);
                             }
@@ -3555,7 +4127,22 @@ impl Checker {
             case TGeneric(generic) => {
                 return self.method_on_generic(generic, recv_ty, receiver, method, args, span);
             }
-            case TVar(_) => {
+            case TVar(id) => {
+                // An unannotated integer/float literal keeps its literal
+                // variable until finalisation; default it so built-in methods
+                // on a generic struct field (`b.value.to_string()`) resolve
+                // (v0.5 M23C 34th slice).
+                match (self.infer.unresolved_kind(id)) {
+                    case some(kind) => {
+                        if (kind == "int") {
+                            return self.primitive_method(ty::Ty::TInt("Int64"), method.name, args, method.span);
+                        }
+                        if (kind == "float") {
+                            return self.primitive_method(ty::Ty::TFloat("Float64"), method.name, args, method.span);
+                        }
+                    }
+                    case none => {}
+                }
                 self.error(
                     "E4006",
                     "cannot infer the receiver type for method `" + method.name + "`",
@@ -3640,8 +4227,36 @@ impl Checker {
         args: [ast::Expr],
         span: ast::Span,
     ) -> ty::Ty {
-        match (self.find_method(name, method.name)) {
-            case some(def) => {
+        let base_ty = self.auto_deref(recv_ty);
+        var targs: [ty::Ty] = [];
+        match (base_ty) {
+            case TStruct(_, args) => {
+                var i = 0;
+                while (i < args.len()) {
+                    targs.push(self.resolve_default(args[i]));
+                    i = i + 1;
+                }
+            }
+            case TEnum(_, args) => {
+                var i = 0;
+                while (i < args.len()) {
+                    targs.push(self.resolve_default(args[i]));
+                    i = i + 1;
+                }
+            }
+            default => {}
+        }
+        match (self.find_method_subst(name, targs, method.name)) {
+            case some(lookup) => {
+                if (lookup.ambiguous) {
+                    self.error(
+                        "E4008",
+                        "ambiguous generic impl for method `" + method.name + "` on `" + name + "`",
+                        method.span,
+                    );
+                    return ty::Ty::TErr;
+                }
+                let def = self.impls[lookup.impl_index].methods[lookup.method_index];
                 let module_key = Checker::module_prefix(name);
                 if (module_key != "" && module_key != self.cur_module && !def.is_pub) {
                     self.error(
@@ -3650,7 +4265,33 @@ impl Checker {
                         method.span,
                     );
                 }
-                let inst = self.instantiate_fn(def.info);
+                // Substitute impl-level parameters, then instantiate method
+                // parameters (v0.5 M23C 34th slice).
+                var params: [ParamInfo] = [];
+                var i = 0;
+                while (i < def.info.params.len()) {
+                    params.push(ParamInfo {
+                        name: def.info.params[i].name,
+                        ty: subst_named(def.info.params[i].ty, lookup.subst),
+                    });
+                    i = i + 1;
+                }
+                let substituted_ret = subst_named(def.info.ret, lookup.subst);
+                var method_generics: [String] = [];
+                i = lookup.impl_generic_count;
+                while (i < def.info.generics.len()) {
+                    method_generics.push(def.info.generics[i]);
+                    i = i + 1;
+                }
+                let scoped = FnInfo {
+                    name: def.info.name,
+                    generics: method_generics,
+                    bounds: def.info.bounds,
+                    params: params,
+                    ret: substituted_ret,
+                    span: def.info.span,
+                };
+                let inst = self.instantiate_fn(scoped);
                 if (inst.params.len() == 0) {
                     self.error(
                         "E4002",
@@ -3663,11 +4304,11 @@ impl Checker {
                 self.bind_receiver(inst.params[0], recv_ty, base, receiver);
                 let rest_count = inst.params.len() - 1;
                 self.check_arg_count(rest_count, args.len(), span);
-                var i = 0;
-                while (i < rest_count && i < args.len()) {
-                    let ty = self.infer_expr(args[i]);
-                    self.expect(inst.params[i + 1], ty, args[i].span);
-                    i = i + 1;
+                var a = 0;
+                while (a < rest_count && a < args.len()) {
+                    let ty = self.infer_expr(args[a]);
+                    self.expect(inst.params[a + 1], ty, args[a].span);
+                    a = a + 1;
                 }
                 return inst.ret;
             }
@@ -3950,7 +4591,13 @@ impl Checker {
                                     field.span,
                                 );
                             }
-                            return subst_generics(info.fields[index].ty, info.generics, targs);
+                            var resolved_targs: [ty::Ty] = [];
+                            var t = 0;
+                            while (t < targs.len()) {
+                                resolved_targs.push(self.resolve_default(targs[t]));
+                                t = t + 1;
+                            }
+                            return subst_generics(info.fields[index].ty, info.generics, resolved_targs);
                         }
                         self.error(
                             "E4005",
