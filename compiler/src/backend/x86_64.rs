@@ -96,6 +96,33 @@ impl TargetAbi {
     fn saves_nonvolatile(self) -> bool {
         matches!(self, TargetAbi::Win64)
     }
+
+    /// Win64 needs `__chkstk`-style stack probes for frames larger than one
+    /// page (v0.5 M23D seventh slice). System V relies on the kernel growing
+    /// the stack and keeps its existing bytes unchanged.
+    fn probes_stack(self) -> bool {
+        matches!(self, TargetAbi::Win64)
+    }
+}
+
+/// Page size used by the Win64 stack-probe loop.
+const STACK_PROBE_PAGE: usize = 4096;
+
+/// Emit a `__chkstk`-style probe loop for a Win64 frame larger than one page.
+///
+/// The loop touches one page at a time from just below `rsp` downwards, so the
+/// OS commits each stack guard page in turn before the function's first write.
+/// It only clobbers `%r11` (caller-saved, not a parameter register) and leaves
+/// `rsp` unchanged until the single `subq $frame, %rsp`, keeping the `.pdata`
+/// unwind shape intact. The bootstrap mirror lives in
+/// `compiler-tess/src/130_asm.tess` and must stay byte-identical.
+fn emit_stack_probe(out: &mut String, frame: usize, symbol: &str) {
+    writeln!(out, "\tmovq $-{}, %r11", STACK_PROBE_PAGE).ok();
+    writeln!(out, ".L{}_probe:", symbol).ok();
+    out.push_str("\ttestq (%rsp, %r11), %r11\n");
+    writeln!(out, "\tsubq ${}, %r11", STACK_PROBE_PAGE).ok();
+    writeln!(out, "\tcmpq $-{}, %r11", frame).ok();
+    writeln!(out, "\tjg .L{}_probe", symbol).ok();
 }
 
 /// Which entry wrapper to emit after lowering the MIR functions.
@@ -809,6 +836,9 @@ impl<'a> FnEmitter<'a> {
         writeln!(out, "{}:", self.symbol).ok();
         out.push_str("\tpushq %rbp\n\tmovq %rsp, %rbp\n");
         if frame > 0 {
+            if self.abi.probes_stack() && frame > STACK_PROBE_PAGE {
+                emit_stack_probe(out, frame, &self.symbol);
+            }
             writeln!(out, "\tsubq ${frame}, %rsp").ok();
         }
         if self.abi.saves_nonvolatile() {

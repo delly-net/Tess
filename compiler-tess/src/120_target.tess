@@ -168,6 +168,15 @@ pub fn saves_nonvolatile(abi: TargetAbi) -> Bool {
     }
 }
 
+/// Win64 needs `__chkstk`-style stack probes for frames larger than one page
+/// (v0.5 M23D seventh slice). SysV keeps its existing bytes unchanged.
+pub fn probes_stack(abi: TargetAbi) -> Bool {
+    match (abi) {
+        case AbiSysV => { return false; }
+        case AbiWin64 => { return true; }
+    }
+}
+
 /// Frame size of the `main` entry wrapper: systems calls need 16 bytes of
 /// locals; Win64 adds the 32-byte shadow area every call requires.
 pub fn main_frame_bytes(abi: TargetAbi) -> Int {

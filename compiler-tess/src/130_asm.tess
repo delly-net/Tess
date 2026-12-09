@@ -1249,6 +1249,19 @@ pub fn emit(self: &var Self) -> AsmText {
     fixups.push(self.symbol + ":\n");
     fixups.push("\tpushq %rbp\n\tmovq %rsp, %rbp\n");
     if (frame > 0) {
+        if (frame > 4096 && target::probes_stack(self.abi)) {
+            // `__chkstk`-style page probing (v0.5 M23D seventh slice): touch
+            // one page at a time below `rsp` so Win64 commits each guard page
+            // before the first write. Only `%r11` is clobbered and `rsp` stays
+            // unchanged until the single `subq`, preserving the `.pdata`
+            // unwind shape. Must stay byte-identical to the Rust reference.
+            fixups.push("\tmovq $-4096, %r11\n");
+            fixups.push(".L" + self.symbol + "_probe:\n");
+            fixups.push("\ttestq (%rsp, %r11), %r11\n");
+            fixups.push("\tsubq $4096, %r11\n");
+            fixups.push("\tcmpq $-" + frame.to_string() + ", %r11\n");
+            fixups.push("\tjg .L" + self.symbol + "_probe\n");
+        }
         fixups.push("\tsubq $" + frame.to_string() + ", %rsp\n");
     }
     if (target::saves_nonvolatile(self.abi)) {

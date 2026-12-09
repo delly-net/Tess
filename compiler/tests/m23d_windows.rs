@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.84.0"),
+        stage1_version.contains("0.5.85.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -1095,4 +1095,147 @@ fn bootstrap_std_map_methods_unsupported_types_fail_closed() {
             "failed compilation must not leave a partial MIR file"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// M23D seventh slice: Win64 `__chkstk`-style stack probing
+// ---------------------------------------------------------------------------
+
+/// Source whose `work` frame exceeds one 4 KiB page, forcing the probe loop.
+fn large_frame_source() -> String {
+    let mut body = String::from("fn work(seed: Int) -> Int {\n");
+    for index in 0..120 {
+        body.push_str(&format!("    var v{index}: Int = seed + {index};\n"));
+    }
+    body.push_str("    return v0 + v119;\n}\n\nfn main() -> Unit {\n");
+    body.push_str("    print(format(\"{}\\n\", work(1).to_string()));\n    return;\n}\n");
+    body
+}
+
+/// `(SizeOfStackReserve, SizeOfStackCommit)` from a PE32+ optional header.
+fn pe_stack_fields(bytes: &[u8]) -> (u64, u64) {
+    let e_lfanew = u32::from_le_bytes(bytes[0x3c..0x40].try_into().expect("e_lfanew")) as usize;
+    assert_eq!(&bytes[e_lfanew..e_lfanew + 4], b"PE\0\0", "PE signature");
+    let optional = e_lfanew + 24;
+    let magic = u16::from_le_bytes(bytes[optional..optional + 2].try_into().expect("magic"));
+    assert_eq!(magic, 0x20b, "expected PE32+");
+    let reserve = u64::from_le_bytes(
+        bytes[optional + 72..optional + 80]
+            .try_into()
+            .expect("SizeOfStackReserve"),
+    );
+    let commit = u64::from_le_bytes(
+        bytes[optional + 80..optional + 88]
+            .try_into()
+            .expect("SizeOfStackCommit"),
+    );
+    (reserve, commit)
+}
+
+#[test]
+fn win64_large_frames_emit_stack_probes_and_run_with_default_commit() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("stack-probe");
+    let source = dir.join("large_frame.tess");
+    fs::write(&source, large_frame_source()).expect("write large-frame source");
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the large-frame fixture"
+        );
+    }
+
+    let asm = String::from_utf8(read(&dir.join("ref-s.s"), "reference assembly"))
+        .expect("assembly is utf-8");
+    assert!(
+        asm.contains(".Ltess_fn_work_probe:"),
+        "large frame must emit the Win64 probe label"
+    );
+    assert!(
+        asm.contains("\ttestq (%rsp, %r11), %r11\n"),
+        "large frame must touch each page"
+    );
+    assert!(
+        asm.contains("\tsubq $4096, %r11\n"),
+        "probe must advance one page at a time"
+    );
+    assert!(
+        asm.contains("\tjg .Ltess_fn_work_probe\n"),
+        "probe must loop until the frame is covered"
+    );
+    assert!(
+        !asm.contains(".Ltess_fn_main_probe:"),
+        "small frames must not probe"
+    );
+
+    let reference_exe = dir.join("reference.exe");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    command
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_exe)
+        .arg(&source)
+        .env("PATH", "");
+    let reference_build =
+        memguard::output_limited(&mut command, memory_cap_mb()).expect("run reference build");
+    assert!(
+        reference_build.status.success(),
+        "reference large-frame build failed:\n{}{}",
+        text(&reference_build),
+        stderr(&reference_build)
+    );
+    let reference_run = run_exe(&reference_exe, &dir);
+    assert!(
+        reference_run.status.success(),
+        "reference large-frame app failed: {}",
+        stderr(&reference_run)
+    );
+    assert_eq!(text(&reference_run), "121\n");
+    let (reserve, commit) = pe_stack_fields(&read(&reference_exe, "reference EXE"));
+    assert_eq!(commit, 0x1000, "stack commit must return to one page");
+    assert_eq!(reserve, 0x80_0000, "stack reserve stays 8 MiB");
+
+    let bootstrap_exe = dir.join("bootstrap.exe");
+    let bootstrap_build = build_with(compiler, &source, &bootstrap_exe);
+    assert!(
+        bootstrap_build.status.success(),
+        "bootstrap large-frame build failed:\n{}{}",
+        text(&bootstrap_build),
+        stderr(&bootstrap_build)
+    );
+    let bootstrap_run = run_exe(&bootstrap_exe, &dir);
+    assert!(
+        bootstrap_run.status.success(),
+        "bootstrap large-frame app failed: {}",
+        stderr(&bootstrap_run)
+    );
+    assert_eq!(text(&bootstrap_run), "121\n");
+    let (reserve, commit) = pe_stack_fields(&read(&bootstrap_exe, "bootstrap EXE"));
+    assert_eq!(commit, 0x1000, "bootstrap stack commit must be one page");
+    assert_eq!(reserve, 0x80_0000, "bootstrap stack reserve stays 8 MiB");
 }

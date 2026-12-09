@@ -54,13 +54,13 @@ const OPTIONAL_HEADER_SIZE: usize = 240;
 /// exit 127. Eight MiB matches the Linux default stack and lets stage1 build
 /// stage2/stage3 on Windows.
 ///
-/// The whole reserve is committed up front (v0.5 M23C thirtieth slice): the
-/// backend does not emit stack probes, so a function with a large frame can
-/// touch a page beyond the single guard page and fault under ASLR. Committing
-/// the reserve keeps those first touches inside committed memory; Windows
-/// still faults pages in on demand, so the physical footprint is unchanged.
+/// The commit stays at the Windows default one page (v0.5 M23D seventh slice):
+/// the Win64 backend now emits a `__chkstk`-style probe loop in every function
+/// prologue whose frame exceeds one page, so the first touch of a large frame
+/// commits each guard page in turn. The eighth-megabyte commit introduced by
+/// M23C thirtieth slice as a workaround is retired.
 const STACK_RESERVE: u64 = 0x80_0000;
-const STACK_COMMIT: u64 = 0x80_0000;
+const STACK_COMMIT: u64 = 0x1000;
 const NUMBER_OF_DIRECTORIES: usize = 16;
 const IMPORT_DLL: &str = "kernel32.dll";
 
