@@ -9,18 +9,29 @@
 // replacement releases the old value, and `tess_map_remove` releases both the
 // removed key and value. `tess_map_get` retains string values before storing
 // them in the returned Option, and `tess_map_keys` retains string keys and
-// returns an owning `[String]` buffer (`is_string = 1`). The map object itself
-// is still never freed, matching the array shells; the MIR backend does not
-// insert ARC release points yet, so retained references survive the process
-// unless the caller's array/Option is released.
+// returns an owning `[String]` buffer (`is_string = 1`).
 //
-// Map object layout (32 bytes):
+// Since the thirty-seventh slice the map object is reference counted: the map
+// header carries `rc` (slot 5), `tess_map_retain`/`tess_map_release` adjust it,
+// and the MIR lowering releases direct local maps at scope exit. Releasing the
+// last reference drops the entry strings, the entry buffer and the map object.
+// Maps escaped into structs/arrays/enums/Option/Result are retained at the
+// construction site and live as long as the composite (composites are not
+// reclaimed yet).
 //
-//   {i64 len, i64 key_is_string, i64 data, i64 value_is_string}
+// Map object layout (40 bytes):
+//
+//   {i64 len, i64 key_is_string, i64 data, i64 value_is_string, i64 rc}
 //
 // `data` points at a `tess_array_buf_*` payload; the entry size is 16 bytes.
 
 fn __tess_alloc(size: Int) -> Int {
+}
+
+fn __tess_free(pointer: Int) -> Unit {
+}
+
+fn __tess_array_buf_release(data: Int, live_len: Int) -> Unit {
 }
 
 fn __tess_str_eq(left: Int, right: Int) -> Int {
@@ -72,14 +83,56 @@ fn rt_map_zero(address: Int, bytes: Int) -> Unit {
 /// Allocate an empty map. `key_is_string` selects `tess_str_eq` for lookups;
 /// `value_is_string` enables value retain/release.
 pub fn tess_map_new(key_is_string: Int, value_is_string: Int) -> Int {
-    let map: Int = __tess_alloc(32);
+    let map: Int = __tess_alloc(40);
     if (map == 0) {
         return 0;
     }
-    rt_map_zero(map, 32);
+    rt_map_zero(map, 40);
     rt_map_store(map + 8, key_is_string);
     rt_map_store(map + 24, value_is_string);
+    rt_map_store(map + 32, 1);
     return map;
+}
+
+/// Add one owner to a map value (v0.5 M23C thirty-seventh slice).
+pub fn tess_map_retain(map: Int) -> Unit {
+    if (map == 0) {
+        return;
+    }
+    rt_map_store(map + 32, rt_map_load(map + 32) + 1);
+    return;
+}
+
+/// Drop one owner; the last one releases entry strings and the entry buffer,
+/// then frees the map object (v0.5 M23C thirty-seventh slice).
+pub fn tess_map_release(map: Int) -> Unit {
+    if (map == 0) {
+        return;
+    }
+    let remaining: Int = rt_map_load(map + 32) - 1;
+    rt_map_store(map + 32, remaining);
+    if (remaining > 0) {
+        return;
+    }
+    let length: Int = rt_map_load(map);
+    let data: Int = rt_map_load(map + 16);
+    let key_is_string: Int = rt_map_load(map + 8);
+    let value_is_string: Int = rt_map_load(map + 24);
+    if (data != 0) {
+        var index: Int = 0;
+        while (index < length) {
+            if (key_is_string == 1) {
+                __tess_str_release(rt_map_load(data + index * 16));
+            }
+            if (value_is_string == 1) {
+                __tess_str_release(rt_map_load(data + index * 16 + 8));
+            }
+            index = index + 1;
+        }
+        __tess_array_buf_release(data, length);
+    }
+    __tess_free(map);
+    return;
 }
 
 /// Index of `key` in the entry order, or -1 when absent.

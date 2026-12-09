@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.90.0"),
+        stage1_version.contains("0.5.91.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -1798,4 +1798,111 @@ fn win64_large_frames_emit_stack_probes_and_run_with_default_commit() {
     let (reserve, commit) = pe_stack_fields(&read(&bootstrap_exe, "bootstrap EXE"));
     assert_eq!(commit, 0x1000, "bootstrap stack commit must be one page");
     assert_eq!(reserve, 0x80_0000, "bootstrap stack reserve stays 8 MiB");
+}
+
+// ---------------------------------------------------------------------------
+// M23C 37th slice: Map object reclamation
+// ---------------------------------------------------------------------------
+
+fn map_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("map_reclaim.tess")
+}
+
+fn map_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("map_reclaim_memory.tess")
+}
+
+const MAP_RECLAIM_OUTPUT: &str = "made 2 10\nalias 3 30\ninner 4\nouter 4\nfirst 1\n\
+second 1 2\npass 4 4\nearly-yes 90\nearly-no 80\nloop 1 0\nloop 1 4\n\
+field 10\narray 10\noption 10\ndone\n";
+
+#[test]
+fn bootstrap_map_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("map-reclaim");
+    let source = map_reclaim_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the map reclamation fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap map reclamation build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap map reclamation app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), MAP_RECLAIM_OUTPUT);
+}
+
+#[test]
+fn bootstrap_map_reclaim_releases_objects_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("map-reclaim-memory");
+    let source = map_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap map reclamation memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    let mut command = Command::new(&app);
+    command.current_dir(&dir);
+    let output =
+        memguard::output_limited(&mut command, 64).expect("run memory-capped app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        stderr(&output)
+    );
+    assert_eq!(text(&output), "reclaimed\n");
 }

@@ -1,0 +1,46 @@
+/// M23C thirty-seventh-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/map_reclaim.tess` (the
+/// source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "import std::map;\n\nstruct Holder {\n    pub m: Map<Int, Int>,\n}\n\nfn make() -> Map<Int, Int> {\n    let m: Map<Int, Int> = Map::new();\n    m.insert(1, 10);\n    m.insert(2, 20);\n    return m;\n}\n\nfn pass(m: Map<Int, Int>) -> Map<Int, Int> {\n    return m;\n}\n\nfn use_param(m: Map<Int, Int>) -> Int {\n    return m.len();\n}\n\nfn early(flag: Bool) -> Map<Int, Int> {\n    let keep: Map<Int, Int> = Map::new();\n    keep.insert(9, 90);\n    if (flag) {\n        return keep;\n    }\n    let other: Map<Int, Int> = Map::new();\n    other.insert(8, 80);\n    return other;\n}\n\nfn main() -> Unit {\n    let a = make();\n    print(format(\"made {} {}\\n\", a.len(), a.get(1).unwrap()));\n\n    let b = a;\n    b.insert(3, 30);\n    print(format(\"alias {} {}\\n\", a.len(), a.get(3).unwrap()));\n\n    {\n        let inner = b;\n        inner.insert(4, 40);\n        print(format(\"inner {}\\n\", inner.len()));\n    }\n    print(format(\"outer {}\\n\", b.len()));\n\n    var m: Map<Int, Int> = Map::new();\n    m.insert(1, 1);\n    print(format(\"first {}\\n\", m.get(1).unwrap()));\n    m = Map::new();\n    m.insert(2, 2);\n    print(format(\"second {} {}\\n\", m.len(), m.get(2).unwrap()));\n\n    let p = pass(b);\n    print(format(\"pass {} {}\\n\", p.len(), use_param(p)));\n\n    let yes = early(true);\n    print(format(\"early-yes {}\\n\", yes.get(9).unwrap()));\n    let no = early(false);\n    print(format(\"early-no {}\\n\", no.get(8).unwrap()));\n\n    var i = 0;\n    while (i < 3) {\n        let t: Map<Int, Int> = Map::new();\n        t.insert(i, i * i);\n        if (i == 1) {\n            i += 1;\n            continue;\n        }\n        print(format(\"loop {} {}\\n\", t.len(), t.get(i).unwrap()));\n        i += 1;\n    }\n\n    make();\n\n    let h = Holder { m: a };\n    print(format(\"field {}\\n\", h.m.get(1).unwrap()));\n    let xs: [Map<Int, Int>] = [a];\n    print(format(\"array {}\\n\", xs[0].get(1).unwrap()));\n    let o: Option<Map<Int, Int>> = some(a);\n    print(format(\"option {}\\n\", o.unwrap().get(1).unwrap()));\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

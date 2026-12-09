@@ -1,0 +1,15 @@
+import std::map;
+
+fn main() -> Unit {
+    var i = 0;
+    while (i < 1000000) {
+        let m: Map<Int, Int> = Map::new();
+        m.insert(1, i);
+        m.insert(2, i);
+        m.insert(3, i);
+        m.insert(4, i);
+        i += 1;
+    }
+    print("reclaimed\n");
+    return;
+}

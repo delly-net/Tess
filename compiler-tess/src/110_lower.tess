@@ -74,6 +74,24 @@ pub fn is_map_method_receiver(receiver_ty: mir::MirTy) -> Bool {
     return false;
 }
 
+/// `true` when `ty` is the opaque `Map<K, V>` heap pointer (M23C
+/// thirty-seventh slice).
+pub fn is_map_ty(ty: mir::MirTy) -> Bool {
+    return is_map_method_receiver(ty);
+}
+
+/// A `Map` value produced by a call owns a fresh reference; a path read or an
+/// instance-method result (for example `unwrap`) is borrowed. Mirrors
+/// `lower.rs::map_expr_owned`.
+pub fn map_expr_owned(expr: ast::Expr) -> Bool {
+    match (expr.kind) {
+        case ECall(_, _) => { return true; }
+        case EParen(inner) => { return map_expr_owned(inner); }
+        default => {}
+    }
+    return false;
+}
+
 /// Static result type of a built-in `Map<K, V>` method (v0.5 M23C thirtieth
 /// slice). Mirrors `check.rs::map_method`; `len` is handled by the generic
 /// scalar branch before this helper is consulted.
@@ -181,11 +199,18 @@ pub struct MirVar {
     /// slice).
     pub var val_ty: mir::MirTy,
     pub var slot: Int,
+    /// True when the binding owns one `Map` reference released at scope exit
+    /// (v0.5 M23C thirty-seventh slice). Parameters and pattern bindings are
+    /// borrowed and keep this false.
+    pub var owned_map: Bool,
 }
 
 pub struct MirLoop {
     pub var break_block: Int,
     pub var continue_block: Int,
+    /// `vars.len()` when the loop was entered; `break`/`continue` release the
+    /// map locals declared above that mark (inside the loop body).
+    pub var depth: Int,
 }
 
 /// Resolved receiver of a method call (v0.5 M23C twenty-first slice).
@@ -2954,12 +2979,81 @@ pub fn push_scope(self: &var Self) -> Unit {
     return;
 }
 
+/// Emit one `tess_map_retain` call (M23C thirty-seventh slice).
+fn emit_map_retain(self: &var Self, value: Int) -> Unit {
+    var args: [Int] = [];
+    args.push(value);
+    self.emit(mir::MirInstr::ICall(none, "tess_map_retain", args,
+        mir::MirTy::MUnit));
+    let unit = self.temp();
+    self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
+    return;
+}
+
+/// Emit one `tess_map_release` call (M23C thirty-seventh slice).
+fn emit_map_release(self: &var Self, value: Int) -> Unit {
+    var args: [Int] = [];
+    args.push(value);
+    self.emit(mir::MirInstr::ICall(none, "tess_map_release", args,
+        mir::MirTy::MUnit));
+    let unit = self.temp();
+    self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
+    return;
+}
+
+fn expr_is_map(self: &var Self, expr: ast::Expr) -> Bool {
+    match (self.expr_ty(expr, none)) {
+        case some(ty) => { return is_map_ty(ty); }
+        case none => { return false; }
+    }
+    return false;
+}
+
+/// Load an owned map local and release it (M23C thirty-seventh slice).
+fn emit_map_release_slot(self: &var Self, slot: Int, ty: mir::MirTy) -> Unit {
+    let address = self.emit_stack_addr(slot, ty);
+    let value = self.temp();
+    self.emit(mir::MirInstr::ILoad(value, ty, address));
+    self.emit_map_release(value);
+    return;
+}
+
+/// Release owned map locals above `mark` in reverse declaration order. Used by
+/// scope exit, `break` and `continue`; terminated blocks are skipped.
+fn release_vars_above(self: &var Self, mark: Int) -> Unit {
+    if (self.is_terminated()) {
+        return;
+    }
+    var i = self.vars.len();
+    while (i > mark) {
+        i = i - 1;
+        if (self.vars[i].owned_map) {
+            self.emit_map_release_slot(self.vars[i].slot, self.vars[i].ty);
+        }
+    }
+    return;
+}
+
+/// Release every owned map local before a `return`, skipping the slot whose
+/// ownership is transferred to the caller (`-1` means none).
+fn release_maps_for_return(self: &var Self, skip_slot: Int) -> Unit {
+    var i = self.vars.len();
+    while (i > 0) {
+        i = i - 1;
+        if (self.vars[i].owned_map && self.vars[i].slot != skip_slot) {
+            self.emit_map_release_slot(self.vars[i].slot, self.vars[i].ty);
+        }
+    }
+    return;
+}
+
 pub fn pop_scope(self: &var Self) -> Unit {
     if (self.scope_marks.len() == 0) {
         return;
     }
     let mark = self.scope_marks[self.scope_marks.len() - 1];
     self.scope_marks.pop();
+    self.release_vars_above(mark);
     while (self.vars.len() > mark) {
         self.vars.pop();
     }
@@ -4500,7 +4594,19 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
             var i = 0;
             while (i < elements.len()) {
                 match (self.lower_expr(elements[i], elem_hint)) {
-                    case some(value) => { lowered.push(value); }
+                    case some(value) => {
+                        // A `Map` element is retained for the array's lifetime
+                        // (M23C thirty-seventh slice).
+                        match (elem_hint) {
+                            case some(elem_ty) => {
+                                if (is_map_ty(elem_ty)) {
+                                    self.emit_map_retain(value);
+                                }
+                            }
+                            case none => {}
+                        }
+                        lowered.push(value);
+                    }
                     case none => { return none; }
                 }
                 i = i + 1;
@@ -4532,6 +4638,9 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                     match (self.lower_expr(elem, some(elem_ty))) {
                         case some(reg) => { value = reg; }
                         case none => { return none; }
+                    }
+                    if (is_map_ty(elem_ty)) {
+                        self.emit_map_retain(value);
                     }
                     var lowered: [Int] = [];
                     var i = 0;
@@ -4603,6 +4712,9 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                                     }
                                 }
                             }
+                        }
+                        if (is_map_ty(field_ty)) {
+                            self.emit_map_retain(value);
                         }
                         lowered.push(value);
                         i = i + 1;
@@ -5195,6 +5307,9 @@ pub fn lower_array_method(
             case some(reg) => { pushed = reg; }
             case none => { return none; }
         }
+        if (is_map_ty(elem)) {
+            self.emit_map_retain(pushed);
+        }
         self.ensure_unique_array(value, elem);
         var call_args: [Int] = [];
         call_args.push(value);
@@ -5217,6 +5332,9 @@ pub fn lower_array_method(
         match (self.lower_expr(args[1], some(elem))) {
             case some(reg) => { stored = reg; }
             case none => { return none; }
+        }
+        if (is_map_ty(elem)) {
+            self.emit_map_retain(stored);
         }
         self.ensure_unique_array(value, elem);
         self.emit(mir::MirInstr::IArraySet(elem, value, index, stored));
@@ -6066,6 +6184,15 @@ pub fn lower_call(
                                         }
                                         a = a + 1;
                                     }
+                                    // Retain map payloads for the enum's
+                                    // lifetime (M23C thirty-seventh slice).
+                                    a = 0;
+                                    while (a < args.len()) {
+                                        if (self.expr_is_map(args[a])) {
+                                            self.emit_map_retain(payload[a]);
+                                        }
+                                        a = a + 1;
+                                    }
                                     let dst = self.temp();
                                     self.emit(mir::MirInstr::IEnumNew(dst, ty,
                                         index, payload));
@@ -6116,6 +6243,9 @@ pub fn lower_call(
                 match (self.lower_expr(args[0], none)) {
                     case some(value) => { payload.push(value); }
                     case none => { return none; }
+                }
+                if (self.expr_is_map(args[0])) {
+                    self.emit_map_retain(payload[0]);
                 }
                 var ctor_ty = mir::MirTy::MUnit;
                 match (self.builtin_ctor_ty(name, args, hint)) {
@@ -9080,7 +9210,13 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
         }
         case SExpr(item) => {
             match (self.lower_expr(item, none)) {
-                case some(_) => {}
+                case some(reg) => {
+                    // A discarded owned `Map` temporary is released at once
+                    // (M23C thirty-seventh slice).
+                    if (self.expr_is_map(item) && map_expr_owned(item)) {
+                        self.emit_map_release(reg);
+                    }
+                }
                 case none => {}
             }
         }
@@ -9112,6 +9248,8 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
                 return;
             }
             let target = self.loops[self.loops.len() - 1].break_block;
+            let depth = self.loops[self.loops.len() - 1].depth;
+            self.release_vars_above(depth);
             self.terminate(mir::MirTerm::TGoto(target));
         }
         case SContinue => {
@@ -9120,6 +9258,8 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
                 return;
             }
             let target = self.loops[self.loops.len() - 1].continue_block;
+            let depth = self.loops[self.loops.len() - 1].depth;
+            self.release_vars_above(depth);
             self.terminate(mir::MirTerm::TGoto(target));
         }
         case SBlock(block) => {
@@ -9178,10 +9318,16 @@ pub fn lower_let(
                 }
                 case some(actual) => {
                     let slot = self.alloc_slot(actual, name.name);
+                    let owned_map = is_map_ty(actual);
                     self.vars.push(MirVar { name: name.name, ty: actual,
-                        val_ty: actual, slot: slot });
+                        val_ty: actual, slot: slot, owned_map: owned_map });
                     // `let b = a` copies the array value (M24 third slice).
-                    let stored = self.clone_array_value(value_reg, actual);
+                    var stored = self.clone_array_value(value_reg, actual);
+                    // Copying a borrowed map adds one owner; a call result is
+                    // transferred as is (M23C thirty-seventh slice).
+                    if (owned_map && !map_expr_owned(value)) {
+                        self.emit_map_retain(stored);
+                    }
                     let address = self.emit_stack_addr(slot, actual);
                     self.emit(mir::MirInstr::IStore(actual, address, stored));
                 }
@@ -9254,6 +9400,11 @@ pub fn lower_assign(
                 self.emit(mir::MirInstr::IBinary(dst, elem_ty, bin, current, rhs, checked));
                 stored = dst;
             }
+            // Arrays keep element references; retain a stored map so releasing
+            // the source local cannot dangle (M23C thirty-seventh slice).
+            if (is_map_ty(elem_ty) && op == "=") {
+                self.emit_map_retain(stored);
+            }
             self.ensure_unique_array(array, elem_ty);
             self.emit(mir::MirInstr::IArraySet(elem_ty, array, index, stored));
             return;
@@ -9287,6 +9438,22 @@ pub fn lower_assign(
                     }
                     // Assignment is a value copy as well (M24 third slice).
                     stored = self.clone_array_value(stored, place.ty);
+                    if (is_map_ty(place.ty) && op == "=") {
+                        var target_is_field = false;
+                        match (target.kind) {
+                            case EField(_, _) => { target_is_field = true; }
+                            default => {}
+                        }
+                        if (target_is_field || !map_expr_owned(value)) {
+                            self.emit_map_retain(stored);
+                        }
+                        if (!target_is_field) {
+                            let old = self.temp();
+                            self.emit(mir::MirInstr::ILoad(old, place.ty,
+                                place.address));
+                            self.emit_map_release(old);
+                        }
+                    }
                     self.emit(mir::MirInstr::IStore(place.ty, place.address, stored));
                 }
             }
@@ -9358,7 +9525,7 @@ pub fn lower_while(self: &var Self, stmt: ast::Stmt, cond: ast::Expr, body: ast:
     }
     self.terminate(mir::MirTerm::TCondBr(value, body_block, exit_block));
     self.switch_to(body_block);
-    self.loops.push(MirLoop { break_block: exit_block, continue_block: cond_block });
+    self.loops.push(MirLoop { break_block: exit_block, continue_block: cond_block, depth: self.vars.len() });
     self.lower_block(body, true);
     self.loops.pop();
     if (!self.is_terminated()) {
@@ -9394,7 +9561,7 @@ pub fn lower_for_range(
     self.push_scope();
     let slot = self.alloc_slot(mir::MirTy::MI64, loop_var.name);
     self.vars.push(MirVar { name: loop_var.name, ty: mir::MirTy::MI64,
-        val_ty: mir::MirTy::MI64, slot: slot });
+        val_ty: mir::MirTy::MI64, slot: slot, owned_map: false });
     let var_addr = self.emit_stack_addr(slot, mir::MirTy::MI64);
     self.emit(mir::MirInstr::IStore(mir::MirTy::MI64, var_addr, start_value));
 
@@ -9414,7 +9581,7 @@ pub fn lower_for_range(
     self.terminate(mir::MirTerm::TCondBr(cond, body_block, exit_block));
 
     self.switch_to(body_block);
-    self.loops.push(MirLoop { break_block: exit_block, continue_block: increment_block });
+    self.loops.push(MirLoop { break_block: exit_block, continue_block: increment_block, depth: self.vars.len() });
     self.lower_block(body, true);
     self.loops.pop();
     if (!self.is_terminated()) {
@@ -9489,7 +9656,7 @@ pub fn lower_for_array(
     let index_slot = self.alloc_slot(mir::MirTy::MI64, loop_var.name + "_index");
     let var_slot = self.alloc_slot(elem_ty, loop_var.name);
     self.vars.push(MirVar { name: loop_var.name, ty: elem_ty,
-        val_ty: elem_ty, slot: var_slot });
+        val_ty: elem_ty, slot: var_slot, owned_map: false });
     let zero = self.temp();
     self.emit(mir::MirInstr::IConst(zero, mir::MirTy::MI64, mir::Const::CInt(0)));
     let index_addr = self.emit_stack_addr(index_slot, mir::MirTy::MI64);
@@ -9518,7 +9685,7 @@ pub fn lower_for_array(
     self.emit(mir::MirInstr::IArrayGet(value, elem_ty, array, body_index));
     let var_addr = self.emit_stack_addr(var_slot, elem_ty);
     self.emit(mir::MirInstr::IStore(elem_ty, var_addr, value));
-    self.loops.push(MirLoop { break_block: exit_block, continue_block: increment_block });
+    self.loops.push(MirLoop { break_block: exit_block, continue_block: increment_block, depth: self.vars.len() });
     self.lower_block(body, true);
     self.loops.pop();
     if (!self.is_terminated()) {
@@ -9816,6 +9983,7 @@ pub fn lower_match(
                 ty: ty,
                 val_ty: binding.val_ty,
                 slot: slot,
+                owned_map: false,
             });
             bi = bi + 1;
         }
@@ -10093,12 +10261,44 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
             let ret = self.ret;
             match (self.lower_expr(item, some(ret))) {
                 case some(reg) => {
+                    var skip_slot = -1;
+                    if (is_map_ty(ret)) {
+                        // Returning a borrowed map value adds one owner; an
+                        // owned local transfers its reference (M23C
+                        // thirty-seventh slice).
+                        if (!map_expr_owned(item)) {
+                            var local_slot = -1;
+                            match (item.kind) {
+                                case EPath(path) => {
+                                    if (path.segments.len() > 0) {
+                                        let name = path.segments[path.segments.len() - 1].name;
+                                        match (self.lookup_var(name)) {
+                                            case some(variable) => {
+                                                if (variable.owned_map) {
+                                                    local_slot = variable.slot;
+                                                }
+                                            }
+                                            case none => {}
+                                        }
+                                    }
+                                }
+                                default => {}
+                            }
+                            if (local_slot >= 0) {
+                                skip_slot = local_slot;
+                            } else {
+                                self.emit_map_retain(reg);
+                            }
+                        }
+                    }
+                    self.release_maps_for_return(skip_slot);
                     self.terminate(mir::MirTerm::TReturn(some(reg)));
                 }
                 case none => {}
             }
         }
         case none => {
+            self.release_maps_for_return(-1);
             self.terminate(mir::MirTerm::TReturn(none));
         }
     }
@@ -10194,7 +10394,7 @@ pub fn lower_function_mir(
             val_ty = mir::MirTy::MPtr(mir::MirTy::MStruct(self_type));
         }
         self.vars.push(MirVar { name: params[p].name, ty: params[p].ty,
-            val_ty: val_ty, slot: slot });
+            val_ty: val_ty, slot: slot, owned_map: false });
         p = p + 1;
     }
     // `source_loc` markers are always emitted (v0.5 M24 fourth slice) so panic
@@ -10680,6 +10880,7 @@ pub fn lower_lambda(
             ty: mir_params[p].ty,
             val_ty: mir_params[p].ty,
             slot: slot,
+            owned_map: false,
         });
         p = p + 1;
     }

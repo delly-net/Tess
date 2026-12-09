@@ -192,6 +192,15 @@ pub fn tess_array_release(array: Int) -> Unit {
     return;
 }
 
+/// Drop one reference to a raw `tess_array_buf_*` payload (v0.5 M23C
+/// thirty-seventh slice). The map runtime owns its entry buffer directly and
+/// releases it here; the buffer keeps `is_string = 0`, so entry strings are
+/// handled by the map before this call.
+pub fn tess_array_buf_release(data: Int, live_len: Int) -> Unit {
+    rt_buf_release(data, live_len);
+    return;
+}
+
 /// Release and free an array shell owned by a `for ... in` loop snapshot.
 pub fn tess_array_release_temp(array: Int) -> Unit {
     if (array == 0) {

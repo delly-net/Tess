@@ -1,0 +1,86 @@
+import std::map;
+
+struct Holder {
+    pub m: Map<Int, Int>,
+}
+
+fn make() -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(1, 10);
+    m.insert(2, 20);
+    return m;
+}
+
+fn pass(m: Map<Int, Int>) -> Map<Int, Int> {
+    return m;
+}
+
+fn use_param(m: Map<Int, Int>) -> Int {
+    return m.len();
+}
+
+fn early(flag: Bool) -> Map<Int, Int> {
+    let keep: Map<Int, Int> = Map::new();
+    keep.insert(9, 90);
+    if (flag) {
+        return keep;
+    }
+    let other: Map<Int, Int> = Map::new();
+    other.insert(8, 80);
+    return other;
+}
+
+fn main() -> Unit {
+    let a = make();
+    print(format("made {} {}\n", a.len(), a.get(1).unwrap()));
+
+    let b = a;
+    b.insert(3, 30);
+    print(format("alias {} {}\n", a.len(), a.get(3).unwrap()));
+
+    {
+        let inner = b;
+        inner.insert(4, 40);
+        print(format("inner {}\n", inner.len()));
+    }
+    print(format("outer {}\n", b.len()));
+
+    var m: Map<Int, Int> = Map::new();
+    m.insert(1, 1);
+    print(format("first {}\n", m.get(1).unwrap()));
+    m = Map::new();
+    m.insert(2, 2);
+    print(format("second {} {}\n", m.len(), m.get(2).unwrap()));
+
+    let p = pass(b);
+    print(format("pass {} {}\n", p.len(), use_param(p)));
+
+    let yes = early(true);
+    print(format("early-yes {}\n", yes.get(9).unwrap()));
+    let no = early(false);
+    print(format("early-no {}\n", no.get(8).unwrap()));
+
+    var i = 0;
+    while (i < 3) {
+        let t: Map<Int, Int> = Map::new();
+        t.insert(i, i * i);
+        if (i == 1) {
+            i += 1;
+            continue;
+        }
+        print(format("loop {} {}\n", t.len(), t.get(i).unwrap()));
+        i += 1;
+    }
+
+    make();
+
+    let h = Holder { m: a };
+    print(format("field {}\n", h.m.get(1).unwrap()));
+    let xs: [Map<Int, Int>] = [a];
+    print(format("array {}\n", xs[0].get(1).unwrap()));
+    let o: Option<Map<Int, Int>> = some(a);
+    print(format("option {}\n", o.unwrap().get(1).unwrap()));
+
+    print("done\n");
+    return;
+}

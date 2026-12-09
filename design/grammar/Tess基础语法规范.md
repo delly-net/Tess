@@ -897,7 +897,7 @@ test "option unwrap" {
 
 - v0.4 标准库文件模块：`import std::<name>;` 在 `<name>` 非内置模块时从显式标准库根加载 `<根>/<name>.tess`。根只来自 `--stdlib-dir <dir>`（可重复、绝对路径，出现即替代 `TESS_STDLIB`）或 `TESS_STDLIB`（`;` 分隔）；0 个命中报 `E3005`，多个根命中报 `E3009`；内置模块（`cli/fs/io/process/path/string/vec/map/json`）永远优先。标准库模块的显示路径固定为 `std/<name>.tess`。
 - 标准库 API 全部使用显式类型、`Result`/`Option` 错误模型，无隐式转换。
-- `std::map` 的 v0.5 实现范围：支持模块限定调用 `map::new`/`insert`/`get`/`remove`/`len`/`keys`、`Map::new()` 与 `m.insert`/`m.get`/`m.remove`/`m.len`/`m.keys` 方法语法，键限 `Int`/`String`、值限 `Int`/`UInt8`/`Bool`/`Float64`/`Char`/`String`；其余组合以 `E4008` 失败闭合。Map 对其字符串键/值持有引用（插入 retain、替换/删除 release），`get` 返回的字符串值拥有引用，`keys()` 返回拥有字符串键的 `[String]`；Map 对象自身不回收。
+- `std::map` 的 v0.5 实现范围：支持模块限定调用 `map::new`/`insert`/`get`/`remove`/`len`/`keys`、`Map::new()` 与 `m.insert`/`m.get`/`m.remove`/`m.len`/`m.keys` 方法语法，键限 `Int`/`String`、值限 `Int`/`UInt8`/`Bool`/`Float64`/`Char`/`String`；其余组合以 `E4008` 失败闭合。Map 对其字符串键/值持有引用（插入 retain、替换/删除 release），`get` 返回的字符串值拥有引用，`keys()` 返回拥有字符串键的 `[String]`；Map 对象按引用计数回收：直接局部 Map 在复制时 retain，在作用域退出、重新赋值、函数返回、`break`/`continue` 与丢弃 owned 临时值时 release；存入结构体、数组、枚举、`Option`/`Result` 负载的 Map 在构造点 retain，并随（仍不回收的）聚合体永久存活。
 - `std::json` 的 v0.5 实现范围：内置模块，提供 `parse(text: String) -> Result<Json, Error>` 与 `stringify(value: Json) -> String`；`Json` 为不透明类型，不可构造、不可读字段。`parse` 严格校验整份文档，`stringify` 输出紧凑形式：去掉源空白、字符串按最小 JSON 转义重编码（UTF-8 原样、`/` 不转义）、数字保留源 token 文本（`1e2`/`-0`/`1.0` 不变）、对象成员保持源顺序且重复键保留。解析失败为 `Err(Error)`，消息为 `json: <reason> at byte <n>`（0 基字节偏移）；嵌套深度上限 128；Json 节点与解码字符串不回收。
 - L2 插件的类型安全调用由编译器生成的 `plugin::<别名>` 合成模块完成；`std::dynlib` 只用于检查/诊断，双端编译器均已实现。
 - 所有字符串处理以 UTF-8 字节语义为基础；`len()` 返回字节数，字符数用 `chars().len()`。

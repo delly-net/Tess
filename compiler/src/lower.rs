@@ -807,11 +807,18 @@ fn stmt_span(stmt: &Stmt) -> Span {
 struct VarInfo {
     slot: SlotId,
     ty: MirTy,
+    /// True when the binding owns one `Map` reference that must be released
+    /// when its scope ends (v0.5 M23C thirty-seventh slice). Function
+    /// parameters and pattern bindings are borrowed and keep this false.
+    owned_map: bool,
 }
 
 struct LoopContext {
     break_block: BlockId,
     continue_block: BlockId,
+    /// Number of active scope frames when the loop was entered; `break` and
+    /// `continue` release map locals in the frames above it.
+    scope_depth: usize,
 }
 
 /// One lexical scope frame (v0.5 M22W). `start` is the `(block, instruction)`
@@ -820,6 +827,9 @@ struct LoopContext {
 struct ScopeFrame {
     start: (BlockId, u32),
     locals: Vec<usize>,
+    /// Owned `Map` locals declared in this scope, in declaration order; the
+    /// scope exit releases them in reverse (v0.5 M23C thirty-seventh slice).
+    maps: Vec<(SlotId, MirTy)>,
 }
 
 /// Program-wide monomorphisation state (M23C 27th slice). The symbol set is
@@ -1859,6 +1869,7 @@ impl<'a> Lowerer<'a> {
         self.scope_frames.push(ScopeFrame {
             start: self.pos(),
             locals: Vec::new(),
+            maps: Vec::new(),
         });
     }
 
@@ -1869,6 +1880,14 @@ impl<'a> Lowerer<'a> {
     fn pop_scope(&mut self) {
         let frame = self.scope_frames.pop();
         self.scopes.pop();
+        // A terminated block (early return/break/continue) must not receive
+        // trailing instructions; those paths release their map locals before
+        // jumping (v0.5 M23C thirty-seventh slice).
+        if let Some(frame) = &frame {
+            if !self.is_terminated() {
+                self.release_frame_maps(&frame.maps);
+            }
+        }
         if self.scope_frames.is_empty() {
             return;
         }
@@ -1971,7 +1990,7 @@ impl<'a> Lowerer<'a> {
             self.scopes
                 .last_mut()
                 .expect("root scope")
-                .insert(name, VarInfo { slot, ty });
+                .insert(name, VarInfo { slot, ty, owned_map: false });
         }
         Ok(types)
     }
@@ -2453,16 +2472,28 @@ impl<'a> Lowerer<'a> {
                         )
                     })?;
                 let slot = self.alloc_user_slot(ty.clone(), item.name.name.clone());
+                let owned_map = self.is_map_value(&ty);
                 self.scopes.last_mut().expect("scope").insert(
                     item.name.name.clone(),
                     VarInfo {
                         slot,
                         ty: ty.clone(),
+                        owned_map,
                     },
                 );
                 // `let b = a` copies the array value: a fresh shell shares the
                 // buffer, and the first write copies it (M24 third slice).
                 let value = self.clone_array_value(value, &ty);
+                // Copying a borrowed `Map` adds one owner; a call result is
+                // transferred as is (v0.5 M23C thirty-seventh slice).
+                if owned_map {
+                    if !self.map_expr_owned(&item.value) {
+                        self.emit_map_retain(value);
+                    }
+                    if let Some(frame) = self.scope_frames.last_mut() {
+                        frame.maps.push((slot, ty.clone()));
+                    }
+                }
                 let addr = self.emit_stack_addr(slot, ty.clone(), item.span);
                 self.emit(MirInstr::Store {
                     ty,
@@ -2472,7 +2503,11 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             Stmt::Expr(item) => {
-                self.lower_expr(&item.expr, None)?;
+                let value = self.lower_expr(&item.expr, None)?;
+                // A discarded owned `Map` temporary is released immediately.
+                if self.expr_is_map(&item.expr) && self.map_expr_owned(&item.expr) {
+                    self.emit_map_release_value(value);
+                }
                 Ok(())
             }
             Stmt::Assign(item) => self.lower_assign(item),
@@ -2482,12 +2517,35 @@ impl<'a> Lowerer<'a> {
             Stmt::Match(item) => self.lower_match(item),
             Stmt::Return(item) => {
                 match &item.value {
-                    Some(value) => {
+                    Some(expr) => {
                         let hint = self.function.ret.clone();
-                        let value = self.lower_expr(value, Some(&hint))?;
+                        let value = self.lower_expr(expr, Some(&hint))?;
+                        let mut skip_slot = None;
+                        if self.is_map_value(&hint) {
+                            // Returning a borrowed map value adds one owner;
+                            // an owned local transfers its reference.
+                            if !self.map_expr_owned(expr) {
+                                let local_slot = match &expr.kind {
+                                    ExprKind::Path(path) => path
+                                        .last()
+                                        .and_then(|ident| self.lookup_var(&ident.name))
+                                        .filter(|info| info.owned_map)
+                                        .map(|info| info.slot),
+                                    _ => None,
+                                };
+                                match local_slot {
+                                    Some(slot) => skip_slot = Some(slot),
+                                    None => self.emit_map_retain(value),
+                                }
+                            }
+                        }
+                        self.release_maps_for_return(skip_slot);
                         self.terminate(Terminator::Return(Some(value)));
                     }
-                    None => self.terminate(Terminator::Return(None)),
+                    None => {
+                        self.release_maps_for_return(None);
+                        self.terminate(Terminator::Return(None));
+                    }
                 }
                 Ok(())
             }
@@ -2496,6 +2554,8 @@ impl<'a> Lowerer<'a> {
                     return Err(Diagnostic::error("E2001", "`break` outside a loop", *span));
                 };
                 let target = context.break_block;
+                let depth = context.scope_depth;
+                self.release_maps_above(depth);
                 self.terminate(Terminator::Goto(target));
                 Ok(())
             }
@@ -2508,6 +2568,8 @@ impl<'a> Lowerer<'a> {
                     ));
                 };
                 let target = context.continue_block;
+                let depth = context.scope_depth;
+                self.release_maps_above(depth);
                 self.terminate(Terminator::Goto(target));
                 Ok(())
             }
@@ -2567,6 +2629,13 @@ impl<'a> Lowerer<'a> {
                 });
                 dst
             };
+            // Arrays keep their element references for the lifetime of the
+            // buffer; a stored map gets one owner so releasing the source
+            // local cannot dangle. Overwritten elements are intentionally
+            // leaked (v0.5 M23C thirty-seventh slice).
+            if self.is_map_value(&elem) && item.op == AssignOp::Assign {
+                self.emit_map_retain(value);
+            }
             self.ensure_unique_array(array, &elem);
             self.emit(MirInstr::ArraySet {
                 ty: elem,
@@ -2609,6 +2678,24 @@ impl<'a> Lowerer<'a> {
         // Assignment is a value copy as well: `xs = ys` must not alias the
         // target's shell with `ys` (M24 third slice).
         let value = self.clone_array_value(value, &ty);
+        if self.is_map_value(&ty) && item.op == AssignOp::Assign {
+            let target_is_field = matches!(&item.target.kind, ExprKind::Field { .. });
+            // A borrowed source adds one owner. Struct fields/array elements
+            // keep that reference for the composite's lifetime; a `var` local
+            // replaces (and releases) its previous owner.
+            if target_is_field || !self.map_expr_owned(&item.value) {
+                self.emit_map_retain(value);
+            }
+            if !target_is_field {
+                let old = self.temp();
+                self.emit(MirInstr::Load {
+                    dst: old,
+                    ty: ty.clone(),
+                    ptr: addr,
+                });
+                self.emit_map_release_value(old);
+            }
+        }
         self.emit(MirInstr::Store {
             ty,
             ptr: addr,
@@ -2789,6 +2876,7 @@ impl<'a> Lowerer<'a> {
         self.loops.push(LoopContext {
             break_block: exit_block,
             continue_block: cond_block,
+            scope_depth: self.scope_frames.len(),
         });
         self.lower_block(&item.body, true)?;
         self.loops.pop();
@@ -2812,6 +2900,7 @@ impl<'a> Lowerer<'a> {
             VarInfo {
                 slot,
                 ty: MirTy::I64,
+                owned_map: false,
             },
         );
         let var_addr = self.emit_stack_addr(slot, MirTy::I64, item.span);
@@ -2853,6 +2942,7 @@ impl<'a> Lowerer<'a> {
         self.loops.push(LoopContext {
             break_block: exit_block,
             continue_block: increment_block,
+            scope_depth: self.scope_frames.len(),
         });
         self.lower_block(&item.body, true)?;
         self.loops.pop();
@@ -2938,6 +3028,7 @@ impl<'a> Lowerer<'a> {
             VarInfo {
                 slot: var_slot,
                 ty: elem_ty.clone(),
+                owned_map: false,
             },
         );
         let zero = self.temp();
@@ -3005,6 +3096,7 @@ impl<'a> Lowerer<'a> {
         self.loops.push(LoopContext {
             break_block: exit_block,
             continue_block: increment_block,
+            scope_depth: self.scope_frames.len(),
         });
         self.lower_block(&item.body, true)?;
         self.loops.pop();
@@ -3300,7 +3392,7 @@ impl<'a> Lowerer<'a> {
                 self.scopes
                     .last_mut()
                     .expect("scope")
-                    .insert(binding, VarInfo { slot, ty });
+                    .insert(binding, VarInfo { slot, ty, owned_map: false });
             }
             self.lower_block(&arm.body, true)?;
             self.pop_scope();
@@ -4129,6 +4221,7 @@ impl<'a> Lowerer<'a> {
                     let enum_name = path.segments[path.segments.len() - 2].name.clone();
                     if let Some(variant) = variant {
                         if let Some(tag) = self.decls.enum_tag(&enum_name, &variant) {
+                            self.retain_map_args(args, &lowered_args);
                             let dst = self.temp();
                             self.emit(MirInstr::EnumNew {
                                 dst,
@@ -4155,6 +4248,7 @@ impl<'a> Lowerer<'a> {
                                 expr.span,
                             ));
                         }
+                        self.retain_map_args(args, &lowered_args);
                         let dst = self.temp();
                         self.emit(MirInstr::EnumNew {
                             dst,
@@ -4755,6 +4849,115 @@ impl<'a> Lowerer<'a> {
             value: Const::Unit,
         });
         dst
+    }
+
+    // -----------------------------------------------------------------------
+    // Map reference counting (v0.5 M23C thirty-seventh slice)
+    // -----------------------------------------------------------------------
+
+    /// True when `ty` is the opaque `Map<K, V>` heap pointer.
+    fn is_map_value(&self, ty: &MirTy) -> bool {
+        map_kv_mir(ty).is_some()
+    }
+
+    /// A `Map` value produced by a call owns a fresh reference (`Map::new`,
+    /// user functions/static methods returning `Map`). A path read or an
+    /// instance-method result (for example `unwrap`) is borrowed.
+    fn map_expr_owned(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Call { .. } => true,
+            ExprKind::Paren(inner) => self.map_expr_owned(inner),
+            _ => false,
+        }
+    }
+
+    /// Whether the expression is statically a `Map` value.
+    fn expr_is_map(&self, expr: &Expr) -> bool {
+        if let Some(ty) = self.expr_ty(expr, None) {
+            if self.is_map_value(&ty) {
+                return true;
+            }
+        }
+        self.table
+            .get(expr)
+            .and_then(|ty| self.mir_ty_from_ty(&ty))
+            .map(|ty| self.is_map_value(&ty))
+            .unwrap_or(false)
+    }
+
+    fn emit_map_retain(&mut self, value: VReg) {
+        self.call_void("tess_map_retain", vec![value]);
+    }
+
+    /// Retain `Map` payloads before they are stored in an enum/Option/Result
+    /// value; the enum object itself is not reclaimed yet.
+    fn retain_map_args(&mut self, args: &[Expr], lowered: &[VReg]) {
+        let values: Vec<VReg> = args
+            .iter()
+            .zip(lowered.iter())
+            .filter(|(arg, _)| self.expr_is_map(arg))
+            .map(|(_, value)| *value)
+            .collect();
+        for value in values {
+            self.emit_map_retain(value);
+        }
+    }
+
+    fn emit_map_release_value(&mut self, value: VReg) {
+        self.call_void("tess_map_release", vec![value]);
+    }
+
+    fn emit_map_release_slot(&mut self, slot: SlotId, ty: &MirTy) {
+        let addr = self.emit_stack_addr(slot, ty.clone(), Span::default());
+        let value = self.temp();
+        self.emit(MirInstr::Load {
+            dst: value,
+            ty: ty.clone(),
+            ptr: addr,
+        });
+        self.emit_map_release_value(value);
+    }
+
+    fn release_frame_maps(&mut self, maps: &[(SlotId, MirTy)]) {
+        for (slot, ty) in maps.iter().rev() {
+            self.emit_map_release_slot(*slot, ty);
+        }
+    }
+
+    /// Release map locals in the frames above `depth` before a `break` or
+    /// `continue` jumps out of them (the terminated block itself is not
+    /// popped again).
+    fn release_maps_above(&mut self, depth: usize) {
+        if self.is_terminated() || self.scope_frames.len() <= depth {
+            return;
+        }
+        let maps: Vec<(SlotId, MirTy)> = self
+            .scope_frames
+            .iter()
+            .skip(depth)
+            .rev()
+            .flat_map(|frame| frame.maps.iter().rev().cloned())
+            .collect();
+        for (slot, ty) in maps {
+            self.emit_map_release_slot(slot, &ty);
+        }
+    }
+
+    /// Release every owned map local before a `return`, skipping the slot
+    /// whose ownership is transferred to the caller (an owned local returned
+    /// by value).
+    fn release_maps_for_return(&mut self, skip_slot: Option<SlotId>) {
+        let maps: Vec<(SlotId, MirTy)> = self
+            .scope_frames
+            .iter()
+            .rev()
+            .flat_map(|frame| frame.maps.iter().rev())
+            .filter(|(slot, _)| Some(*slot) != skip_slot)
+            .map(|(slot, ty)| (*slot, ty.clone()))
+            .collect();
+        for (slot, ty) in maps {
+            self.emit_map_release_slot(slot, &ty);
+        }
     }
 
     /// Copy-on-write value semantics (v0.5 M24 third slice): clone the 16-byte
@@ -6561,12 +6764,18 @@ impl<'a> Lowerer<'a> {
             }
             "push" if args.len() == 1 => {
                 let value = self.lower_expr(&args[0], Some(&elem))?;
+                if self.is_map_value(&elem) {
+                    self.emit_map_retain(value);
+                }
                 self.ensure_unique_array(receiver, &elem);
                 Ok(self.call_void("tess_mir_array_push", vec![receiver, value]))
             }
             "set" if args.len() == 2 => {
                 let index = self.lower_expr(&args[0], Some(&MirTy::I64))?;
                 let value = self.lower_expr(&args[1], Some(&elem))?;
+                if self.is_map_value(&elem) {
+                    self.emit_map_retain(value);
+                }
                 self.ensure_unique_array(receiver, &elem);
                 self.emit(MirInstr::ArraySet {
                     ty: elem.clone(),
@@ -7425,7 +7634,13 @@ impl<'a> Lowerer<'a> {
             .ok_or_else(|| Diagnostic::error("E4008", "invalid array type", expr.span))?;
         let mut lowered = Vec::with_capacity(elements.len());
         for element in elements {
-            lowered.push(self.lower_expr(element, Some(&elem_ty))?);
+            let value = self.lower_expr(element, Some(&elem_ty))?;
+            // A `Map` element is retained for the array's lifetime; arrays are
+            // not reclaimed yet (v0.5 M23C thirty-seventh slice).
+            if self.is_map_value(&elem_ty) {
+                self.emit_map_retain(value);
+            }
+            lowered.push(value);
         }
         let dst = self.temp();
         self.emit(MirInstr::ArrayNew {
@@ -7448,6 +7663,9 @@ impl<'a> Lowerer<'a> {
         let elem_ty = array_element_ty(&ty)
             .ok_or_else(|| Diagnostic::error("E4008", "invalid array type", expr.span))?;
         let value = self.lower_expr(elem, Some(&elem_ty))?;
+        if self.is_map_value(&elem_ty) {
+            self.emit_map_retain(value);
+        }
         let ExprKind::Int(raw) = &len.kind else {
             return Err(Diagnostic::error(
                 "E4008",
@@ -7544,6 +7762,9 @@ impl<'a> Lowerer<'a> {
                     }
                 },
             };
+            if self.is_map_value(field_ty) {
+                self.emit_map_retain(value);
+            }
             lowered.push(value);
         }
         let dst = self.temp();
