@@ -1,0 +1,85 @@
+trait Greeter {
+    fn label(self: &Self) -> String;
+
+    fn greet(self: &Self) -> String {
+        return format("hello {}", self.label());
+    }
+
+    fn twice(self: &Self) -> String {
+        return self.greet() + "+" + self.greet();
+    }
+}
+
+struct Person {
+    pub name: String,
+}
+
+impl Greeter for Person {
+    fn label(self: &Self) -> String {
+        return self.name;
+    }
+}
+
+struct Robot {
+    pub id: Int,
+}
+
+impl Greeter for Robot {
+    fn label(self: &Self) -> String {
+        return "robot";
+    }
+
+    fn greet(self: &Self) -> String {
+        return format("unit {}", self.id);
+    }
+}
+
+trait Wrap<T> {
+    fn raw(self: &Self) -> T;
+
+    fn twice_items(self: &Self) -> [T] {
+        let copy: T = self.raw();
+        return [copy, copy];
+    }
+}
+
+struct IntBox {
+    pub value: Int,
+}
+
+impl Wrap<Int> for IntBox {
+    fn raw(self: &Self) -> Int {
+        return self.value;
+    }
+}
+
+fn greet_all<T: Greeter>(items: [T]) -> Unit {
+    for (item in items) {
+        print(item.greet());
+        print(" ");
+    }
+    return;
+}
+
+fn main() -> Unit {
+    let p = Person { name: "tess" };
+    let r = Robot { id: 7 };
+    print(p.greet());
+    print(" ");
+    print(p.twice());
+    print(" ");
+    print(r.greet());
+    print(" ");
+    print(r.twice());
+    print(" ");
+    let box = IntBox { value: 9 };
+    let items = box.twice_items();
+    print(items.len().to_string());
+    print(" ");
+    print(items[1].to_string());
+    print(" ");
+    greet_all([p]);
+    greet_all([r]);
+    print("\n");
+    return;
+}

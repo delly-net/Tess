@@ -216,8 +216,16 @@ pub struct TraitDecl {
     pub visibility: Visibility,
     pub name: Ident,
     pub generics: Option<Generics>,
-    pub methods: Vec<FnSig>,
+    pub methods: Vec<TraitMethod>,
     pub span: Span,
+}
+
+/// One trait method declaration (v0.5 M23C 35th slice): `fn sig;` or a
+/// default implementation `fn sig { ... }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitMethod {
+    pub sig: FnSig,
+    pub default: Option<Block>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

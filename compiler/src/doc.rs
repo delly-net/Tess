@@ -310,7 +310,7 @@ fn render_enum(decl: &EnumDecl) -> String {
 }
 
 fn render_trait(decl: &TraitDecl) -> String {
-    let methods: Vec<String> = decl.methods.iter().map(render_fn_sig).collect();
+    let methods: Vec<String> = decl.methods.iter().map(|method| render_fn_sig(&method.sig)).collect();
     format!(
         "trait {}{} {}",
         decl.name.name,

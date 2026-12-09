@@ -1877,10 +1877,10 @@ impl ModRewriter {
             }
             case DTrait(name, params, methods) => {
                 self.bind_generics(params);
-                var rewritten: [ast::FnSig] = [];
+                var rewritten: [ast::TraitMethod] = [];
                 var i = 0;
                 while (i < methods.len()) {
-                    rewritten.push(self.rewrite_fn_sig(methods[i]));
+                    rewritten.push(self.rewrite_trait_method(methods[i]));
                     i = i + 1;
                 }
                 self.unbind_generics(params);
@@ -1969,6 +1969,28 @@ impl ModRewriter {
             params: params,
             ret: self.rewrite_type(sig.ret),
             span: sig.span,
+        };
+    }
+
+    pub fn rewrite_trait_method(self: &var Self, method: ast::TraitMethod) -> ast::TraitMethod {
+        let sig = self.rewrite_fn_sig(method.sig);
+        var body: ast::Block? = none;
+        match (method.default_body) {
+            case some(block) => {
+                // Bind the receiver/parameters so the body rewrite does not
+                // qualify them as module items (v0.5 M23C thirty-fifth slice).
+                var i = 0;
+                while (i < method.sig.params.len()) {
+                    self.bind(method.sig.params[i].name.name);
+                    i = i + 1;
+                }
+                body = some(self.rewrite_block(block));
+            }
+            case none => {}
+        }
+        return ast::TraitMethod {
+            sig: sig,
+            default_body: body,
         };
     }
 

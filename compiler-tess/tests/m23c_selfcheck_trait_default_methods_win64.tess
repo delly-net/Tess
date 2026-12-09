@@ -1,0 +1,46 @@
+/// M23C thirty-fifth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/trait_default_methods.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "trait Greeter {\n    fn label(self: &Self) -> String;\n\n    fn greet(self: &Self) -> String {\n        return format(\"hello {}\", self.label());\n    }\n\n    fn twice(self: &Self) -> String {\n        return self.greet() + \"+\" + self.greet();\n    }\n}\n\nstruct Person {\n    pub name: String,\n}\n\nimpl Greeter for Person {\n    fn label(self: &Self) -> String {\n        return self.name;\n    }\n}\n\nstruct Robot {\n    pub id: Int,\n}\n\nimpl Greeter for Robot {\n    fn label(self: &Self) -> String {\n        return \"robot\";\n    }\n\n    fn greet(self: &Self) -> String {\n        return format(\"unit {}\", self.id);\n    }\n}\n\ntrait Wrap<T> {\n    fn raw(self: &Self) -> T;\n\n    fn twice_items(self: &Self) -> [T] {\n        let copy: T = self.raw();\n        return [copy, copy];\n    }\n}\n\nstruct IntBox {\n    pub value: Int,\n}\n\nimpl Wrap<Int> for IntBox {\n    fn raw(self: &Self) -> Int {\n        return self.value;\n    }\n}\n\nfn greet_all<T: Greeter>(items: [T]) -> Unit {\n    for (item in items) {\n        print(item.greet());\n        print(\" \");\n    }\n    return;\n}\n\nfn main() -> Unit {\n    let p = Person { name: \"tess\" };\n    let r = Robot { id: 7 };\n    print(p.greet());\n    print(\" \");\n    print(p.twice());\n    print(\" \");\n    print(r.greet());\n    print(\" \");\n    print(r.twice());\n    print(\" \");\n    let box = IntBox { value: 9 };\n    let items = box.twice_items();\n    print(items.len().to_string());\n    print(\" \");\n    print(items[1].to_string());\n    print(\" \");\n    greet_all([p]);\n    greet_all([r]);\n    print(\"\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

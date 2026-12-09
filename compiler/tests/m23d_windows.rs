@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.88.0"),
+        stage1_version.contains("0.5.89.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -1330,6 +1330,76 @@ fn bootstrap_generic_impl_methods_uninferable_call_fails_closed() {
 // ---------------------------------------------------------------------------
 // M23C 34th slice: generic structs and impl-level generics
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// M23C 35th slice: trait default methods
+// ---------------------------------------------------------------------------
+
+fn trait_default_methods_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("trait_default_methods.tess")
+}
+
+const TRAIT_DEFAULT_METHODS_OUTPUT: &str =
+    "hello tess hello tess+hello tess unit 7 unit 7+unit 7 2 9 hello tess unit 7 \n";
+
+#[test]
+fn bootstrap_trait_default_methods_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("trait-default-methods");
+    let source = trait_default_methods_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the trait default methods fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap trait default methods build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap trait default methods app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), TRAIT_DEFAULT_METHODS_OUTPUT);
+}
 
 fn generic_struct_impl_fixture() -> PathBuf {
     repo_root()

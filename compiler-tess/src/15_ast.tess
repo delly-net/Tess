@@ -263,6 +263,13 @@ pub struct TestDecl {
     pub var span: Span,
 }
 
+/// One trait method declaration (v0.5 M23C thirty-fifth slice): a plain
+/// signature (`fn f(...);`) or a default implementation (`fn f(...) { ... }`).
+pub struct TraitMethod {
+    pub var sig: FnSig,
+    pub var default_body: Block?,
+}
+
 /// v0.4 file import: `import "relative/path.tess" as alias;`.
 pub struct FileImport {
     pub var path: String,
@@ -277,7 +284,7 @@ pub enum DeclKind {
     DAlias(Ident, TypeExpr),
     DStruct(Ident, [GenericParam], [FieldDecl]),
     DEnum(Ident, [GenericParam], [EnumVariant]),
-    DTrait(Ident, [GenericParam], [FnSig]),
+    DTrait(Ident, [GenericParam], [TraitMethod]),
     DImpl([GenericParam], TypeExpr?, TypeExpr, [FnDecl]),
     DFn(FnDecl),
     DTest(TestDecl),

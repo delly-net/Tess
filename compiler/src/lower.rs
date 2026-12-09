@@ -150,6 +150,7 @@ fn lower_program_impl(
                     &lambda_seq,
                     &mono,
                     HashMap::new(),
+                    &[],
                     None,
                 );
             }
@@ -183,8 +184,54 @@ fn lower_program_impl(
                         &lambda_seq,
                         &mono,
                         HashMap::new(),
+                        &[],
                         None,
                     );
+                }
+                // Lower omitted trait default methods after the provided
+                // ones, in trait declaration order (v0.5 M23C 35th slice).
+                if let Some(self_name) = self_name.as_deref() {
+                    if let Some(trait_name) =
+                        implementation.trait_ty.as_ref().and_then(type_expr_path_name)
+                    {
+                        if let Some(trait_def) = decls.traits.get(&trait_name) {
+                            let empty: &[TypeExpr] = &[];
+                            let trait_args = implementation
+                                .trait_ty
+                                .as_ref()
+                                .map(|ty| type_expr_args(ty))
+                                .unwrap_or(empty);
+                            let trait_subst: Vec<(String, TypeExpr)> = trait_def
+                                .generics
+                                .iter()
+                                .cloned()
+                                .zip(trait_args.iter().cloned())
+                                .collect();
+                            for default in &trait_def.defaults {
+                                if implementation.methods.iter().any(|method| {
+                                    method.name.name == default.sig.name.name
+                                }) {
+                                    continue;
+                                }
+                                let decl = default_method_decl(&default.sig, &default.body);
+                                lower_function(
+                                    program,
+                                    table,
+                                    &decls,
+                                    Some(self_name),
+                                    &decl,
+                                    extern_symbols,
+                                    &mut module,
+                                    &mut diagnostics,
+                                    &lambda_seq,
+                                    &mono,
+                                    HashMap::new(),
+                                    &trait_subst,
+                                    None,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             Decl::Test(test) if include_tests => {
@@ -299,11 +346,57 @@ struct DeclInfo {
     consts: BTreeMap<String, (TypeExpr, Expr)>,
     /// Type aliases (module-qualified); expanded by `resolve_type_expr`.
     aliases: BTreeMap<String, TypeExpr>,
+    /// Trait declarations with default method bodies (v0.5 M23C 35th slice).
+    traits: BTreeMap<String, TraitDef>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TraitDef {
+    generics: Vec<String>,
+    defaults: Vec<TraitDefaultMethod>,
+}
+
+#[derive(Debug, Clone)]
+struct TraitDefaultMethod {
+    sig: FnSig,
+    body: Block,
 }
 
 impl DeclInfo {
     fn collect(program: &Program) -> Self {
         let mut info = DeclInfo::default();
+        // Traits may be declared after their impls; collect defaults first so
+        // impl method tables can register omitted methods (v0.5 M23C 35th
+        // slice).
+        for decl in &program.decls {
+            if let Decl::Trait(item) = decl {
+                let generics = item
+                    .generics
+                    .as_ref()
+                    .map(|generics| {
+                        generics
+                            .params
+                            .iter()
+                            .map(|param| param.name.name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let defaults = item
+                    .methods
+                    .iter()
+                    .filter_map(|method| {
+                        method.default.as_ref().map(|body| TraitDefaultMethod {
+                            sig: method.sig.clone(),
+                            body: body.clone(),
+                        })
+                    })
+                    .collect();
+                info.traits.insert(
+                    item.name.name.clone(),
+                    TraitDef { generics, defaults },
+                );
+            }
+        }
         for decl in &program.decls {
             match decl {
                 Decl::Struct(item) => {
@@ -411,6 +504,32 @@ impl DeclInfo {
                                 );
                             }
                         }
+                        // Omitted trait default methods resolve to the same
+                        // `tess_m_<Type>_<method>` symbol as provided methods
+                        // (v0.5 M23C 35th slice).
+                        if let Some(trait_name) =
+                            implementation.trait_ty.as_ref().and_then(type_expr_path_name)
+                        {
+                            if let Some(trait_def) = info.traits.get(&trait_name).cloned() {
+                                for default in &trait_def.defaults {
+                                    if implementation
+                                        .methods
+                                        .iter()
+                                        .any(|method| method.name.name == default.sig.name.name)
+                                    {
+                                        continue;
+                                    }
+                                    info.methods.insert(
+                                        format!("{self_name}::{}", default.sig.name.name),
+                                        format!(
+                                            "tess_m_{}_{}",
+                                            sanitize(&self_name),
+                                            default.sig.name.name
+                                        ),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -468,6 +587,37 @@ impl DeclInfo {
             ("Result", "Err" | "err") => Some(1),
             _ => None,
         }
+    }
+}
+
+/// Last path segment of a type expression, ignoring type arguments. Used to
+/// look up trait declarations from impl headers (v0.5 M23C 35th slice).
+fn type_expr_path_name(ty: &TypeExpr) -> Option<String> {
+    match &ty.kind {
+        TypeExprKind::Path { path, .. } => path.segments.last().map(|ident| ident.name.clone()),
+        _ => None,
+    }
+}
+
+fn type_expr_args(ty: &TypeExpr) -> &[TypeExpr] {
+    match &ty.kind {
+        TypeExprKind::Path { args, .. } => args,
+        _ => &[],
+    }
+}
+
+/// Wrap a trait method signature and default body into a `FnDecl` so the
+/// ordinary impl-method lowering path can emit it (v0.5 M23C 35th slice).
+fn default_method_decl(sig: &FnSig, body: &Block) -> FnDecl {
+    FnDecl {
+        visibility: Visibility::Public,
+        name: sig.name.clone(),
+        generics: None,
+        params: sig.params.clone(),
+        ret: sig.ret.clone(),
+        where_clause: None,
+        body: body.clone(),
+        span: sig.span,
     }
 }
 
@@ -613,6 +763,9 @@ fn lower_function(
     lambda_seq: &Cell<usize>,
     mono: &MonoState,
     generic_subst: HashMap<String, MirTy>,
+    // Trait type arguments applied to a default method body (v0.5 M23C 35th
+    // slice), resolved after the lowerer exists.
+    trait_subst: &[(String, TypeExpr)],
     symbol_override: Option<String>,
 ) {
     let _ = program;
@@ -652,6 +805,32 @@ fn lower_function(
         generic_subst: generic_subst.clone(),
         mono,
     };
+
+    // Default method bodies are checked once with `Self` as a rigid type;
+    // substitute it with the concrete heap pointer per impl (v0.5 M23C 35th
+    // slice). Harmless for ordinary methods, whose table types are already
+    // concrete.
+    if let Some(type_name) = self_type {
+        lowerer
+            .generic_subst
+            .entry("Self".to_string())
+            .or_insert_with(|| MirTy::ptr(MirTy::Struct(type_name.to_string())));
+    }
+
+    // Resolve trait type arguments before any signature/body type expression
+    // (v0.5 M23C 35th slice). Arguments are sequential so `Wrap<T, [T]>`
+    // resolves left to right.
+    for (name, arg) in trait_subst {
+        match lowerer.resolve_type_expr(arg) {
+            Ok(ty) => {
+                lowerer.generic_subst.insert(name.clone(), ty);
+            }
+            Err(message) => {
+                diagnostics.push(Diagnostic::error("E4008", message, arg.span));
+                return;
+            }
+        }
+    }
 
     // Resolve the return type first.
     let ret = match lowerer.resolve_type_expr(&function.ret) {

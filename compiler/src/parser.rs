@@ -374,7 +374,7 @@ impl Parser {
             let before = self.pos;
             if self.check(TokenKind::KwFn) {
                 let fn_start = self.bump().span;
-                let Some(method) = self.parse_fn_sig(fn_start) else {
+                let Some(method) = self.parse_trait_method(fn_start) else {
                     if self.pos == before {
                         self.bump();
                     }
@@ -401,17 +401,25 @@ impl Parser {
         })
     }
 
-    fn parse_fn_sig(&mut self, start: Span) -> Option<FnSig> {
+    fn parse_trait_method(&mut self, start: Span) -> Option<TraitMethod> {
         let name = self.expect_ident("expected method name")?;
         let params = self.parse_param_list();
         let ret = self.parse_optional_return_type();
-        self.expect_semi();
-        Some(FnSig {
+        // A method body turns the signature into a default implementation
+        // (v0.5 M23C 35th slice); `;` keeps the abstract form.
+        let default = if self.check(TokenKind::LBrace) {
+            Some(self.parse_block())
+        } else {
+            self.expect_semi();
+            None
+        };
+        let sig = FnSig {
             name,
             params,
             ret,
             span: start.merge(self.prev_span()),
-        })
+        };
+        Some(TraitMethod { sig, default })
     }
 
     fn parse_impl(&mut self, visibility: Visibility) -> Option<ImplDecl> {

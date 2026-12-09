@@ -1294,12 +1294,21 @@ impl<'a> Rewriter<'a> {
                 }
                 self.push_generics(&item.generics);
                 for method in &mut item.methods {
-                    for param in &mut method.params {
+                    self.push_scope();
+                    for param in &mut method.sig.params {
                         if let Some(ty) = &mut param.ty {
                             self.rewrite_type_expr(ty);
                         }
+                        self.scopes
+                            .last_mut()
+                            .unwrap()
+                            .insert(param.name.name.clone());
                     }
-                    self.rewrite_type_expr(&mut method.ret);
+                    self.rewrite_type_expr(&mut method.sig.ret);
+                    if let Some(body) = &mut method.default {
+                        self.rewrite_block(body);
+                    }
+                    self.pop_scope();
                 }
                 self.pop_generics();
             }

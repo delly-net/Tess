@@ -339,7 +339,12 @@ impl Parser {
         }
         self.parse_param_list();
         self.parse_optional_return_type();
-        self.expect_semi();
+        // Trait methods may carry a default body (v0.5 M23C thirty-fifth slice).
+        if (self.check("{")) {
+            self.parse_block();
+        } else {
+            self.expect_semi();
+        }
         return;
     }
 

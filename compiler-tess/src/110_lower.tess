@@ -824,6 +824,20 @@ pub fn type_expr_canonical_name(ty: ast::TypeExpr) -> String {
     }
 }
 
+/// Last path segment of a type expression, ignoring type arguments. Used to
+/// look up trait declarations from impl headers (v0.5 M23C 35th slice).
+pub fn type_expr_path_name(ty: ast::TypeExpr) -> String {
+    match (ty.kind) {
+        case TPath(path, _) => {
+            if (path.segments.len() == 0) {
+                return "";
+            }
+            return path.segments[path.segments.len() - 1].name;
+        }
+        default => { return ""; }
+    }
+}
+
 /// True for ASCII letters and digits; every other character becomes `_` in
 /// method symbols (mirrors `compiler/src/lower.rs::sanitize`).
 pub fn ascii_alnum(ch: String) -> Bool {
@@ -905,10 +919,11 @@ pub fn collect_methods(
     enums: [MirEnumInfo],
 ) -> [MirMethodSig] {
     var methods: [MirMethodSig] = [];
+    let trait_defaults = collect_trait_defaults(program);
     var i = 0;
     while (i < program.decls.len()) {
         match (program.decls[i].kind) {
-            case DImpl(impl_params, _, self_ty, decls) => {
+            case DImpl(impl_params, trait_ty, self_ty, decls) => {
                 let type_name = type_expr_canonical_name(self_ty);
                 let impl_generics = generic_param_names(impl_params);
                 if (type_name != "") {
@@ -968,6 +983,69 @@ pub fn collect_methods(
                         }
                         m = m + 1;
                     }
+                    // Omitted trait default methods resolve to the same
+                    // `tess_m_<Type>_<method>` symbols (v0.5 M23C 35th slice).
+                    match (trait_ty) {
+                        case some(ty) => {
+                            let trait_name = type_expr_path_name(ty);
+                            if (trait_name != "") {
+                                let defaults = find_trait_defaults(trait_defaults, trait_name);
+                                if (defaults.len() > 0) {
+                                    let subst = trait_default_subst(defaults[0].generics, ty, structs, enums);
+                                    var d = 0;
+                                    while (d < defaults.len()) {
+                                        let default_method = defaults[d];
+                                        var provided = false;
+                                        var q = 0;
+                                        while (q < decls.len()) {
+                                            if (decls[q].name.name == default_method.sig.name.name) {
+                                                provided = true;
+                                            }
+                                            q = q + 1;
+                                        }
+                                        if (!provided) {
+                                            match (lower_type_expr_subst(default_method.sig.ret, structs,
+                                                enums, some(type_name), subst)) {
+                                                case some(ret) => {
+                                                    var param_tys: [mir::MirTy] = [];
+                                                    var p = 0;
+                                                    while (p < default_method.sig.params.len()) {
+                                                        let param = default_method.sig.params[p];
+                                                        if (param.name.name != "self") {
+                                                            var param_ty = mir::MirTy::MUnit;
+                                                            match (param.ty) {
+                                                                case some(t) => {
+                                                                    match (lower_type_expr_subst(t, structs,
+                                                                        enums, some(type_name), subst)) {
+                                                                        case some(value) => { param_ty = value; }
+                                                                        case none => {}
+                                                                    }
+                                                                }
+                                                                case none => {}
+                                                            }
+                                                            param_tys.push(param_ty);
+                                                        }
+                                                        p = p + 1;
+                                                    }
+                                                    methods.push(MirMethodSig {
+                                                        type_name: type_name,
+                                                        name: default_method.sig.name.name,
+                                                        symbol: "tess_m_" + sanitize_name(type_name)
+                                                            + "_" + default_method.sig.name.name,
+                                                        params: param_tys,
+                                                        ret: ret,
+                                                    });
+                                                }
+                                                case none => {}
+                                            }
+                                        }
+                                        d = d + 1;
+                                    }
+                                }
+                            }
+                        }
+                        case none => {}
+                    }
                 }
             }
             default => {}
@@ -1012,6 +1090,95 @@ pub fn collect_generic_methods(program: ast::Program) -> [MirGenericMethod] {
         i = i + 1;
     }
     return methods;
+}
+
+/// One trait default method (v0.5 M23C thirty-fifth slice). The body is
+/// instantiated per concrete impl at `tess_m_<Type>_<method>`.
+pub struct MirTraitDefault {
+    pub var trait_name: String,
+    pub var generics: [String],
+    pub var sig: ast::FnSig,
+    pub var body: ast::Block,
+}
+
+/// Collect trait default methods from the merged module graph.
+pub fn collect_trait_defaults(program: ast::Program) -> [MirTraitDefault] {
+    var defaults: [MirTraitDefault] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DTrait(name, generics, methods) => {
+                let names = generic_param_names(generics);
+                var m = 0;
+                while (m < methods.len()) {
+                    match (methods[m].default_body) {
+                        case some(body) => {
+                            defaults.push(MirTraitDefault {
+                                trait_name: name.name,
+                                generics: names,
+                                sig: methods[m].sig,
+                                body: body,
+                            });
+                        }
+                        case none => {}
+                    }
+                    m = m + 1;
+                }
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return defaults;
+}
+
+/// Defaults of one trait, in declaration order.
+pub fn find_trait_defaults(defaults: [MirTraitDefault], trait_name: String) -> [MirTraitDefault] {
+    var out: [MirTraitDefault] = [];
+    var i = 0;
+    while (i < defaults.len()) {
+        if (defaults[i].trait_name == trait_name) {
+            out.push(defaults[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Type arguments of a path type expression (`Wrap<Int>` -> `[Int]`).
+pub fn type_expr_path_args(ty: ast::TypeExpr) -> [ast::TypeExpr] {
+    match (ty.kind) {
+        case TPath(_, args) => {
+            return args;
+        }
+        default => {
+            let empty: [ast::TypeExpr] = [];
+            return empty;
+        }
+    }
+}
+
+/// Trait type-parameter substitution from an impl header's trait type
+/// (`impl Wrap<Int> for X` with generics `[T]` -> `T -> i64`).
+pub fn trait_default_subst(
+    generics: [String],
+    trait_ty: ast::TypeExpr,
+    structs: [MirStructInfo],
+    enums: [MirEnumInfo],
+) -> [MirTypeSubst] {
+    let args = type_expr_path_args(trait_ty);
+    var subst: [MirTypeSubst] = [];
+    var i = 0;
+    while (i < generics.len() && i < args.len()) {
+        match (lower_type_expr_subst(args[i], structs, enums, none, [])) {
+            case some(ty) => {
+                subst.push(MirTypeSubst { name: generics[i], ty: ty });
+            }
+            case none => {}
+        }
+        i = i + 1;
+    }
+    return subst;
 }
 
 /// Generic parameter names of a declaration, in source order (v0.5 M23C
@@ -8826,7 +8993,15 @@ pub fn lower_let(
     var hint: mir::MirTy? = none;
     match (ty_expr) {
         case some(item) => {
-            match (lower_type_expr(item, self.structs, self.enums)) {
+            // Resolve `Self` and trait/function generic parameters so default
+            // method bodies and generic functions may annotate locals with
+            // them (v0.5 M23C 35th slice).
+            var self_hint: String? = none;
+            if (self.self_type != "") {
+                self_hint = some(self.self_type);
+            }
+            match (lower_type_expr_subst(item, self.structs, self.enums,
+                self_hint, self.generic_subst)) {
                 case some(value_ty) => { hint = some(value_ty); }
                 case none => {
                     self.fail("unsupported `let` annotation", item.span);
@@ -11214,6 +11389,7 @@ pub fn lower_program_impl_ex(
     let methods = collect_methods(program, structs, enums);
     let generic_fns = collect_generic_fns(program);
     let generic_methods = collect_generic_methods(program);
+    let trait_defaults = collect_trait_defaults(program);
     var module = mir::mir_program_new(target);
     var errors: [String] = [];
     var test_count = 0;
@@ -11277,7 +11453,7 @@ pub fn lower_program_impl_ex(
                     test_count = test_count + 1;
                 }
             }
-            case DImpl(impl_params, _, self_ty, decls) => {
+            case DImpl(impl_params, trait_ty, self_ty, decls) => {
                 // Lower each impl method as `tess_m_<Type>_<method>` in
                 // declaration order (v0.5 M23C twentieth slice).
                 let impl_generics = generic_param_names(impl_params);
@@ -11315,6 +11491,65 @@ pub fn lower_program_impl_ex(
                             e = e + 1;
                         }
                         m = m + 1;
+                    }
+                    // Lower omitted trait default methods after the provided
+                    // ones, in trait declaration order (v0.5 M23C 35th slice).
+                    match (trait_ty) {
+                        case some(ty) => {
+                            let trait_name = type_expr_path_name(ty);
+                            if (trait_name != "") {
+                                let tdefs = find_trait_defaults(trait_defaults, trait_name);
+                                if (tdefs.len() > 0) {
+                                    let subst = trait_default_subst(
+                                        tdefs[0].generics, ty, structs, enums);
+                                    var d = 0;
+                                    while (d < tdefs.len()) {
+                                        let default_method = tdefs[d];
+                                        var provided = false;
+                                        var q = 0;
+                                        while (q < decls.len()) {
+                                            if (decls[q].name.name == default_method.sig.name.name) {
+                                                provided = true;
+                                            }
+                                            q = q + 1;
+                                        }
+                                        if (!provided) {
+                                            let no_generics: [ast::GenericParam] = [];
+                                            let no_where: [ast::WherePred] = [];
+                                            let decl = ast::FnDecl {
+                                                name: default_method.sig.name,
+                                                is_pub: true,
+                                                generics: no_generics,
+                                                params: default_method.sig.params,
+                                                ret: default_method.sig.ret,
+                                                where_preds: no_where,
+                                                body: default_method.body,
+                                                span: default_method.sig.span,
+                                            };
+                                            var lower = lower_new(sigs, mir::MirTy::MUnit,
+                                                structs, enums, consts, methods, self_name);
+                                            lower.lambda_seq = lambda_seq;
+                                            lower.generic_fns = generic_fns;
+                                            lower.generic_methods = generic_methods;
+                                            lower.impl_generic_methods = generic_methods;
+                                            lower.mono_symbols = mono_symbols;
+                                            lower.line_units = line_units;
+                                            lower.generic_subst = subst;
+                                            lower.lower_function(decl, self_name, &var module);
+                                            lambda_seq = lower.lambda_seq;
+                                            mono_symbols = lower.mono_symbols;
+                                            var e2 = 0;
+                                            while (e2 < lower.errors.len()) {
+                                                errors.push(lower.errors[e2]);
+                                                e2 = e2 + 1;
+                                            }
+                                        }
+                                        d = d + 1;
+                                    }
+                                }
+                            }
+                        }
+                        case none => {}
                     }
                 }
             }

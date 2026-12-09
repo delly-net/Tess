@@ -324,7 +324,8 @@ pub enum Token {
 ### 4.5 Trait 与实现
 
 ```ebnf
-trait_decl     = "trait" IDENT [ generics ] "{" { fn_sig } "}" ;
+trait_decl     = "trait" IDENT [ generics ] "{" { trait_method } "}" ;
+trait_method   = fn_sig | fn_decl ;
 test_decl      = "test" STRING block ;
 fn_sig         = "fn" IDENT "(" [ self_param { "," param } ] ")" [ "->" type ] ";" ;
 impl_decl      = "impl" type_path [ "for" type_path ] "{" { fn_decl } "}" ;
@@ -333,6 +334,11 @@ impl_decl      = "impl" type_path [ "for" type_path ] "{" { fn_decl } "}" ;
 ```tess
 pub trait Show {
     fn show(self: &Self) -> String;
+
+    // 默认方法：impl 可省略，按实现类型静态实例化。
+    fn shout(self: &Self) -> String {
+        return self.show() + "!";
+    }
 }
 
 impl Show for Point {
@@ -345,7 +351,8 @@ impl Show for Point {
 - `impl Type { ... }` 为类型添加固有方法；`impl Trait for Type { ... }` 实现 trait。
 - Trait 方法接收者一律显式写为 `self: &Self` 或 `self: Self`。
 - 方法调用 `value.method(args)` 依据方法签名自动选择 `self: Self`（按值）、`self: &Self`（只读借用）或 `self: &var Self`（可变借用）；自动借用只发生在方法调用点，生命周期不逃逸（§6.2）。
-- 无继承、无默认方法、无关联类型、无动态分派（v1 仅静态约束，见 §10）。
+- `trait` 内带方法体的 `fn` 为默认方法（0.5.89 起）：impl 未提供同名方法时按该 impl 的具体 `Self`（以及 trait 类型实参）实例化默认方法体；impl 显式提供时覆盖默认方法。默认方法体内的局部标注可使用 `Self` 与 trait 类型参数，降级时按实现类型的实参替换。
+- 无继承、无关联类型、无动态分派（v1 仅静态约束，见 §10）；`impl<T> Trait for Type<T>` 仍不支持（`E4008`）。
 
 ### 4.6 函数
 
@@ -1005,6 +1012,11 @@ fn main() -> Result<Unit, Error> {
 ```tess
 trait Summary {
     fn summary(self: &Self) -> String;
+
+    // 默认方法：impl 省略时按具体 Self 实例化（0.5.89 起）。
+    fn banner(self: &Self) -> String {
+        return format("== {} ==", self.summary());
+    }
 }
 
 struct Report {

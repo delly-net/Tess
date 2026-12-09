@@ -165,12 +165,20 @@ struct ImplInfo {
     /// Impl-level type parameters, in declaration order.
     generics: Vec<String>,
     trait_name: Option<String>,
+    /// Trait type arguments as written in the impl header (`Wrap<Int>` ->
+    /// `[Int]`), used to instantiate trait default methods (v0.5 M23C 35th
+    /// slice).
+    trait_args: Vec<TypeExpr>,
     methods: Vec<MethodDef>,
 }
 
 #[derive(Debug, Clone)]
 struct TraitInfo {
+    generics: Vec<String>,
+    bounds: HashMap<String, Vec<String>>,
     methods: Vec<MethodDef>,
+    /// Default method bodies in declaration order (v0.5 M23C 35th slice).
+    defaults: Vec<(String, Block)>,
 }
 
 /// Result of resolving an instance method with impl-level generics (v0.5
@@ -582,6 +590,7 @@ impl Checker {
             self_ty: error_ty.clone(),
             generics: vec![],
             trait_name: None,
+            trait_args: vec![],
             methods: vec![MethodDef {
                 name: "new".to_string(),
                 visibility: Visibility::Public,
@@ -1094,17 +1103,30 @@ impl Checker {
                     scope.push("Self".to_string());
                     let self_ty = Ty::Generic("Self".to_string());
                     let mut methods = Vec::new();
-                    for sig in &item.methods {
-                        let info = self.build_sig_info(sig, &scope, Some(&self_ty));
+                    let mut defaults = Vec::new();
+                    for method in &item.methods {
+                        let info = self.build_sig_info(&method.sig, &scope, Some(&self_ty));
                         methods.push(MethodDef {
-                            name: sig.name.name.clone(),
+                            name: method.sig.name.name.clone(),
                             info,
                             self_ty: self_ty.clone(),
                             visibility: Visibility::Public,
                             trait_impl: true,
                         });
+                        if let Some(body) = &method.default {
+                            defaults.push((method.sig.name.name.clone(), body.clone()));
+                        }
                     }
-                    self.traits.insert(name, TraitInfo { methods });
+                    let bounds = bounds_of(&item.generics, None);
+                    self.traits.insert(
+                        name,
+                        TraitInfo {
+                            generics,
+                            bounds,
+                            methods,
+                            defaults,
+                        },
+                    );
                 }
                 _ => {}
             }
@@ -1151,6 +1173,11 @@ impl Checker {
                     }
                     let impl_generics = generics_of(&item.generics);
                     let trait_name = item.trait_ty.as_ref().and_then(type_path_name);
+                    let trait_args = item
+                        .trait_ty
+                        .as_ref()
+                        .map(type_path_args)
+                        .unwrap_or_default();
                     if trait_name.is_some() && !impl_generics.is_empty() {
                         self.error(
                             "E4008",
@@ -1184,10 +1211,65 @@ impl Checker {
                         self_ty,
                         generics: impl_generics,
                         trait_name,
+                        trait_args,
                         methods,
                     });
                 }
                 _ => {}
+            }
+        }
+
+        self.synthesize_trait_defaults();
+    }
+
+    /// Instantiate omitted trait default methods (v0.5 M23C 35th slice).
+    ///
+    /// Each concrete impl gets ordinary `MethodDef` entries for trait methods
+    /// it did not provide, with `Self` and the trait type arguments substituted
+    /// by the impl header. Provided methods keep higher priority because they
+    /// are registered first and the omission check skips them.
+    fn synthesize_trait_defaults(&mut self) {
+        let impls: Vec<ImplInfo> = self.impls.clone();
+        for (index, info) in impls.iter().enumerate() {
+            let Some(trait_name) = info.trait_name.clone() else {
+                continue;
+            };
+            let Some(trait_info) = self.traits.get(&trait_name).cloned() else {
+                continue;
+            };
+            if trait_info.defaults.is_empty() {
+                continue;
+            }
+            if trait_info.generics.len() != info.trait_args.len() {
+                continue;
+            }
+            let mut subst: HashMap<String, Ty> = HashMap::new();
+            for (name, arg) in trait_info.generics.iter().zip(info.trait_args.iter()) {
+                let ty = self.resolve_type(arg, &info.generics, Some(&info.self_ty));
+                subst.insert(name.clone(), ty);
+            }
+            subst.insert("Self".to_string(), info.self_ty.clone());
+            for (name, _) in &trait_info.defaults {
+                if info.methods.iter().any(|method| method.name == *name) {
+                    continue;
+                }
+                let Some(def) = trait_info.methods.iter().find(|method| method.name == *name)
+                else {
+                    continue;
+                };
+                let mut fn_info = def.info.clone();
+                fn_info.generics = info.generics.clone();
+                for param in &mut fn_info.params {
+                    param.ty = subst_named(&param.ty, &subst);
+                }
+                fn_info.ret = subst_named(&fn_info.ret, &subst);
+                self.impls[index].methods.push(MethodDef {
+                    name: name.clone(),
+                    info: fn_info,
+                    self_ty: info.self_ty.clone(),
+                    visibility: Visibility::Public,
+                    trait_impl: true,
+                });
             }
         }
     }
@@ -1608,6 +1690,46 @@ impl Checker {
                             continue;
                         };
                         self.check_fn(&def.info, &method.body, Some(def.self_ty.clone()));
+                    }
+                }
+                // Trait default bodies are checked exactly once in trait
+                // context (`Self` is a rigid type bounded by this trait), so
+                // the span-keyed type table is not overwritten per impl
+                // (v0.5 M23C 35th slice). Lowering substitutes `Self` and the
+                // trait arguments per concrete impl.
+                Decl::Trait(item) => {
+                    let name = item.name.name.clone();
+                    let Some(trait_info) = self.traits.get(&name).cloned() else {
+                        continue;
+                    };
+                    for method in &item.methods {
+                        let Some(body) = &method.default else {
+                            continue;
+                        };
+                        let Some(def) = trait_info
+                            .methods
+                            .iter()
+                            .find(|def| def.name == method.sig.name.name)
+                        else {
+                            continue;
+                        };
+                        let mut info = def.info.clone();
+                        info.generics = trait_info.generics.clone();
+                        for (generic, list) in &trait_info.bounds {
+                            info.bounds
+                                .entry(generic.clone())
+                                .or_default()
+                                .extend(list.iter().cloned());
+                        }
+                        info.bounds
+                            .entry("Self".to_string())
+                            .or_default()
+                            .push(name.clone());
+                        self.check_fn(
+                            &info,
+                            body,
+                            Some(Ty::Generic("Self".to_string())),
+                        );
                     }
                 }
                 Decl::Test(item) => {
@@ -4136,6 +4258,13 @@ fn unsafe_builtin_signatures(int: &Ty, unit: &Ty) -> Vec<(String, Vec<Ty>, Ty)> 
         ("memmove".to_string(), vec![i(), i(), i()], u()),
         ("memset".to_string(), vec![i(), i(), i()], u()),
     ]
+}
+
+fn type_path_args(ty: &TypeExpr) -> Vec<TypeExpr> {
+    match &ty.kind {
+        TypeExprKind::Path { args, .. } => args.clone(),
+        _ => Vec::new(),
+    }
 }
 
 fn type_path_name(ty: &TypeExpr) -> Option<String> {

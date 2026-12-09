@@ -69,12 +69,26 @@ pub struct ImplInfo {
     /// Impl-level type parameters, in declaration order.
     pub var generics: [String],
     pub var trait_name: String?,
+    /// Resolved trait type arguments (`impl Wrap<Int> for X` -> `[Int]`),
+    /// used to instantiate default methods (v0.5 M23C thirty-fifth slice).
+    pub var trait_args: [ty::Ty],
     pub var methods: [MethodDef],
+}
+
+/// One default method body in a trait declaration (v0.5 M23C thirty-fifth
+/// slice).
+pub struct TraitDefault {
+    pub var name: String,
+    pub var body: ast::Block,
 }
 
 pub struct TraitInfo {
     pub var name: String,
+    pub var generics: [String],
+    pub var bounds: [BoundInfo],
     pub var methods: [MethodDef],
+    /// Default method bodies in declaration order.
+    pub var defaults: [TraitDefault],
 }
 
 /// Result of resolving an instance method with impl-level generics (v0.5 M23C
@@ -610,6 +624,20 @@ pub fn type_path_name(ty: ast::TypeExpr) -> String? {
         }
         default => {
             return none;
+        }
+    }
+}
+
+/// Type arguments of a path type expression (`Wrap<Int>` -> `[Int]`),
+/// v0.5 M23C thirty-fifth slice.
+pub fn type_expr_args(ty: ast::TypeExpr) -> [ast::TypeExpr] {
+    match (ty.kind) {
+        case TPath(_, args) => {
+            return args;
+        }
+        default => {
+            let empty: [ast::TypeExpr] = [];
+            return empty;
         }
     }
 }
@@ -1316,11 +1344,13 @@ impl Checker {
             self_ty: error_ty,
             is_pub: true,
         }];
+        let no_trait_args: [ty::Ty] = [];
         self.impls.push(ImplInfo {
             self_name: "Error",
             self_ty: error_ty,
             generics: error_generics,
             trait_name: none,
+            trait_args: no_trait_args,
             methods: new_methods,
         });
 
@@ -2203,22 +2233,39 @@ impl Checker {
                         i = i + 1;
                         continue;
                     }
-                    var scope = generics_of(generics);
+                    let trait_generics = generics_of(generics);
+                    var scope = trait_generics;
                     scope.push("Self");
                     let self_ty = ty::Ty::TGeneric("Self");
                     var methods: [MethodDef] = [];
+                    var defaults: [TraitDefault] = [];
                     var j = 0;
                     while (j < sigs.len()) {
-                        let info = self.build_sig_info(sigs[j], scope, self_ty);
+                        let info = self.build_sig_info(sigs[j].sig, scope, self_ty);
                         methods.push(MethodDef {
-                            name: sigs[j].name.name,
+                            name: sigs[j].sig.name.name,
                             info: info,
                             self_ty: self_ty,
                             is_pub: true,
                         });
+                        match (sigs[j].default_body) {
+                            case some(body) => {
+                                defaults.push(TraitDefault {
+                                    name: sigs[j].sig.name.name,
+                                    body: body,
+                                });
+                            }
+                            case none => {}
+                        }
                         j = j + 1;
                     }
-                    self.traits.push(TraitInfo { name: name.name, methods: methods });
+                    self.traits.push(TraitInfo {
+                        name: name.name,
+                        generics: trait_generics,
+                        bounds: bounds_of(generics, []),
+                        methods: methods,
+                        defaults: defaults,
+                    });
                 }
                 default => {}
             }
@@ -2278,9 +2325,11 @@ impl Checker {
                 case DImpl(impl_params, trait_ty, self_ty_expr, methods) => {
                     let impl_generics = generics_of(impl_params);
                     var trait_name: String? = none;
+                    var trait_arg_exprs: [ast::TypeExpr] = [];
                     match (trait_ty) {
                         case some(expr) => {
                             trait_name = type_path_name(expr);
+                            trait_arg_exprs = type_expr_args(expr);
                         }
                         case none => {}
                     }
@@ -2314,11 +2363,89 @@ impl Checker {
                         });
                         j = j + 1;
                     }
+                    // Resolve trait type arguments for default method
+                    // instantiation (v0.5 M23C thirty-fifth slice).
+                    var trait_args: [ty::Ty] = [];
+                    var a = 0;
+                    while (a < trait_arg_exprs.len()) {
+                        trait_args.push(self.resolve_type(trait_arg_exprs[a], impl_generics, ty::Ty::TErr, false, 0));
+                        a = a + 1;
+                    }
+                    // Add omitted trait default methods to this impl's method
+                    // table so concrete calls resolve to `tess_m_<Type>_<m>`.
+                    match (trait_name) {
+                        case some(tname) => {
+                            match (self.find_trait(tname)) {
+                                case some(tinfo) => {
+                                    if (tinfo.generics.len() == trait_args.len()) {
+                                        var subst: [SubstEntry] = [];
+                                        var s = 0;
+                                        while (s < tinfo.generics.len()) {
+                                            subst.push(SubstEntry { name: tinfo.generics[s], ty: trait_args[s] });
+                                            s = s + 1;
+                                        }
+                                        subst.push(SubstEntry { name: "Self", ty: self_ty });
+                                        var d = 0;
+                                        while (d < tinfo.defaults.len()) {
+                                            let default_method = tinfo.defaults[d];
+                                            var provided = false;
+                                            var m2 = 0;
+                                            while (m2 < methods.len()) {
+                                                if (methods[m2].name.name == default_method.name) {
+                                                    provided = true;
+                                                }
+                                                m2 = m2 + 1;
+                                            }
+                                            if (!provided) {
+                                                var def_index = -1;
+                                                var t = 0;
+                                                while (t < tinfo.methods.len()) {
+                                                    if (tinfo.methods[t].name == default_method.name) {
+                                                        def_index = t;
+                                                    }
+                                                    t = t + 1;
+                                                }
+                                                if (def_index >= 0) {
+                                                    let base = tinfo.methods[def_index];
+                                                    var params: [ParamInfo] = [];
+                                                    var p = 0;
+                                                    while (p < base.info.params.len()) {
+                                                        params.push(ParamInfo {
+                                                            name: base.info.params[p].name,
+                                                            ty: subst_named(base.info.params[p].ty, subst),
+                                                        });
+                                                        p = p + 1;
+                                                    }
+                                                    defs.push(MethodDef {
+                                                        name: default_method.name,
+                                                        info: FnInfo {
+                                                            name: base.info.name,
+                                                            generics: impl_generics,
+                                                            bounds: base.info.bounds,
+                                                            params: params,
+                                                            ret: subst_named(base.info.ret, subst),
+                                                            span: base.info.span,
+                                                        },
+                                                        self_ty: self_ty,
+                                                        is_pub: true,
+                                                    });
+                                                }
+                                            }
+                                            d = d + 1;
+                                        }
+                                    }
+                                }
+                                case none => {}
+                            }
+                        }
+                        case none => {}
+                    }
                     self.impls.push(ImplInfo {
                         self_name: self_name,
                         self_ty: self_ty,
                         generics: impl_generics,
                         trait_name: trait_name,
+                        trait_args: trait_args,
                         methods: defs,
                     });
                 }
@@ -2745,6 +2872,55 @@ impl Checker {
                             case none => {}
                         }
                         j = j + 1;
+                    }
+                }
+                case DTrait(name, _, sigs) => {
+                    // Check each default body once with `Self` as a rigid type
+                    // bounded by this trait; lowering substitutes the concrete
+                    // impl type (v0.5 M23C thirty-fifth slice).
+                    match (self.find_trait(name.name)) {
+                        case some(tinfo) => {
+                            var j = 0;
+                            while (j < sigs.len()) {
+                                match (sigs[j].default_body) {
+                                    case some(body) => {
+                                        var def_index = -1;
+                                        var t = 0;
+                                        while (t < tinfo.methods.len()) {
+                                            if (tinfo.methods[t].name == sigs[j].sig.name.name) {
+                                                def_index = t;
+                                            }
+                                            t = t + 1;
+                                        }
+                                        if (def_index >= 0) {
+                                            let base = tinfo.methods[def_index];
+                                            var bounds: [BoundInfo] = [];
+                                            var b = 0;
+                                            while (b < tinfo.bounds.len()) {
+                                                bounds.push(tinfo.bounds[b]);
+                                                b = b + 1;
+                                            }
+                                            bounds.push(BoundInfo {
+                                                generic: "Self",
+                                                bound: name.name,
+                                            });
+                                            let info = FnInfo {
+                                                name: base.info.name,
+                                                generics: tinfo.generics,
+                                                bounds: bounds,
+                                                params: base.info.params,
+                                                ret: base.info.ret,
+                                                span: base.info.span,
+                                            };
+                                            self.check_fn(info, body, ty::Ty::TGeneric("Self"), true);
+                                        }
+                                    }
+                                    case none => {}
+                                }
+                                j = j + 1;
+                            }
+                        }
+                        case none => {}
                     }
                 }
                 case DTest(test_decl) => {

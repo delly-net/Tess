@@ -401,13 +401,13 @@ impl AstParser {
             generics = self.parse_generics();
         }
         self.expect("{");
-        var methods: [ast::FnSig] = [];
+        var methods: [ast::TraitMethod] = [];
         while (!self.check("}") && !self.at_eof()) {
             let before = self.pos;
             if (self.check("fn")) {
-                match (self.parse_fn_sig()) {
-                    case some(sig) => {
-                        methods.push(sig);
+                match (self.parse_trait_method()) {
+                    case some(method) => {
+                        methods.push(method);
                     }
                     case none => {}
                 }
@@ -428,19 +428,29 @@ impl AstParser {
         });
     }
 
-    pub fn parse_fn_sig(self: &var Self) -> ast::FnSig? {
+    pub fn parse_trait_method(self: &var Self) -> ast::TraitMethod? {
         let start = self.cur_span();
         self.bump();
         let name = self.expect_ident()?;
         let params = self.parse_param_list();
         let ret = self.parse_optional_return_type();
-        self.expect(";");
+        // A body turns the signature into a default implementation
+        // (v0.5 M23C thirty-fifth slice); `;` keeps the abstract form.
+        var default_body: ast::Block? = none;
+        if (self.check("{")) {
+            default_body = some(self.parse_block());
+        } else {
+            self.expect(";");
+        }
         let span = ast::span_merge(start, self.prev_span());
-        return some(ast::FnSig {
-            name: name,
-            params: params,
-            ret: ret,
-            span: span,
+        return some(ast::TraitMethod {
+            sig: ast::FnSig {
+                name: name,
+                params: params,
+                ret: ret,
+                span: span,
+            },
+            default_body: default_body,
         });
     }
 

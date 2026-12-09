@@ -396,11 +396,11 @@ pub fn doc_render_enum(name: String, generics: [ast::GenericParam], variants: [a
     return "enum " + name + doc_render_generics(generics) + " " + doc_brace_comma(rendered);
 }
 
-pub fn doc_render_trait(name: String, generics: [ast::GenericParam], methods: [ast::FnSig]) -> String {
+pub fn doc_render_trait(name: String, generics: [ast::GenericParam], methods: [ast::TraitMethod]) -> String {
     var rendered: [String] = [];
     var i = 0;
     while (i < methods.len()) {
-        rendered.push(doc_render_fn_sig(methods[i]));
+        rendered.push(doc_render_fn_sig(methods[i].sig));
         i = i + 1;
     }
     return "trait " + name + doc_render_generics(generics) + " " + doc_brace_semi(rendered);

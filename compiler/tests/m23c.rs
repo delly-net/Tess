@@ -3599,6 +3599,95 @@ fn bootstrap_generic_impl_methods_emit_is_deterministic() {
 }
 
 // ---------------------------------------------------------------------------
+// M23C 35th slice: trait default methods
+// ---------------------------------------------------------------------------
+
+fn trait_default_methods_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("trait_default_methods.tess")
+}
+
+const TRAIT_DEFAULT_METHODS_OUTPUT: &str =
+    "hello tess hello tess+hello tess unit 7 unit 7+unit 7 2 9 hello tess unit 7 \n";
+
+#[test]
+fn bootstrap_trait_default_methods_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("trait-default-methods-mir");
+    let source = trait_default_methods_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the trait default methods fixture"
+    );
+}
+
+#[test]
+fn bootstrap_trait_default_methods_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("trait-default-methods-asm");
+    let source = trait_default_methods_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the trait default methods fixture"
+    );
+}
+
+#[test]
+fn bootstrap_trait_default_methods_win64_asm_matches_reference() {
+    let dir = temp_dir("trait-default-methods-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_trait_default_methods_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected =
+        reference_asm_for_target(&trait_default_methods_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the trait default methods fixture"
+    );
+}
+
+#[test]
+fn bootstrap_trait_default_methods_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("trait-default-methods-run");
+    let source = trait_default_methods_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, TRAIT_DEFAULT_METHODS_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        TRAIT_DEFAULT_METHODS_OUTPUT
+    );
+}
+
+// ---------------------------------------------------------------------------
 // M23C 34th slice: generic structs and impl-level generics
 // ---------------------------------------------------------------------------
 

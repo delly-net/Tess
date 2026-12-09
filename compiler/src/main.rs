@@ -2,6 +2,18 @@
 
 use std::process::ExitCode;
 
+/// The checker/parser recurse over the full expression tree. The bootstrap
+/// module graph (`compiler-tess/src/90_main.tess`) is large enough that the
+/// default 8 MiB main-thread stack sits at the edge; run the driver on a
+/// dedicated thread with generous headroom.
+const DRIVER_STACK_BYTES: usize = 64 * 1024 * 1024;
+
 fn main() -> ExitCode {
-    tessc::cli::main()
+    std::thread::Builder::new()
+        .name("tessc".to_string())
+        .stack_size(DRIVER_STACK_BYTES)
+        .spawn(tessc::cli::main)
+        .expect("spawn tessc driver thread")
+        .join()
+        .unwrap_or_else(|_| ExitCode::from(2))
 }
