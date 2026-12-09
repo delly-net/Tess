@@ -150,6 +150,16 @@ pub struct MirMethodSig {
     pub var ret: mir::MirTy,
 }
 
+/// One generic `impl` method declaration (v0.5 M23C thirty-third slice).
+/// Kept as the AST declaration so call sites can infer the method's type
+/// arguments and monomorphise it on demand, mirroring the reference
+/// `DeclInfo::generic_methods` table.
+pub struct MirGenericMethod {
+    /// Receiver type name (impl header's last path segment).
+    pub var type_name: String,
+    pub var decl: ast::FnDecl,
+}
+
 pub struct MirVar {
     pub var name: String,
     /// Slot/load type (declaration type for generic-enum payload bindings).
@@ -298,6 +308,10 @@ pub struct MirLower {
     /// call sites can instantiate them on demand (v0.5 M23C twenty-seventh
     /// slice).
     pub var generic_fns: [ast::FnDecl],
+    /// Generic `impl` methods visible to lowering, kept as declarations so
+    /// call sites can monomorphise them on demand (v0.5 M23C thirty-third
+    /// slice).
+    pub var generic_methods: [MirGenericMethod],
     /// Rigid generic parameter substitutions for the function being lowered
     /// (v0.5 M23C twenty-seventh slice).
     pub var generic_subst: [MirTypeSubst],
@@ -783,6 +797,14 @@ pub fn collect_methods(
                     var m = 0;
                     while (m < decls.len()) {
                         let method = decls[m];
+                        // Generic methods are lowered on demand (v0.5 M23C
+                        // thirty-third slice); keep them out of the plain
+                        // signature table so `Type::method` lookups do not
+                        // resolve to a non-generic symbol.
+                        if (method.generics.len() > 0) {
+                            m = m + 1;
+                            continue;
+                        }
                         match (lower_type_expr_ex(method.ret, structs, enums,
                             some(type_name))) {
                             case some(ret) => {
@@ -825,6 +847,35 @@ pub fn collect_methods(
                                 });
                             }
                             case none => {}
+                        }
+                        m = m + 1;
+                    }
+                }
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return methods;
+}
+
+/// Collect generic `impl` methods from the merged module graph (v0.5 M23C
+/// thirty-third slice). Non-generic methods remain in `collect_methods`.
+pub fn collect_generic_methods(program: ast::Program) -> [MirGenericMethod] {
+    var methods: [MirGenericMethod] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DImpl(_, self_ty, decls) => {
+                let type_name = type_expr_last_name(self_ty);
+                if (type_name != "") {
+                    var m = 0;
+                    while (m < decls.len()) {
+                        if (decls[m].generics.len() > 0) {
+                            methods.push(MirGenericMethod {
+                                type_name: type_name,
+                                decl: decls[m],
+                            });
                         }
                         m = m + 1;
                     }
@@ -1969,6 +2020,7 @@ pub fn lower_new(
         lambda_seq: 0,
         lambdas: [],
         generic_fns: [],
+        generic_methods: [],
         generic_subst: [],
         mono_symbols: [],
         line_units: [],
@@ -2033,6 +2085,133 @@ pub fn infer_generic_subst(
         i = i + 1;
     }
     var g = 0;
+    while (g < generics.len()) {
+        var found = false;
+        var k = 0;
+        while (k < subst.len()) {
+            if (subst[k].name == generics[g]) {
+                found = true;
+            }
+            k = k + 1;
+        }
+        if (!found) {
+            return none;
+        }
+        g = g + 1;
+    }
+    return some(subst);
+}
+
+/// Find a generic `impl` method by `Type::method` (v0.5 M23C thirty-third
+/// slice).
+pub fn find_generic_method(self: &Self, joined: String) -> MirGenericMethod? {
+    let methods = self.generic_methods;
+    var i = 0;
+    while (i < methods.len()) {
+        let method = methods[i];
+        if (method.type_name + "::" + method.decl.name.name == joined) {
+            return some(method);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+/// Find a generic `impl` method by owner type and method name (v0.5 M23C
+/// thirty-third slice).
+pub fn find_generic_method_by_type(
+    self: &Self,
+    type_name: String,
+    name: String,
+) -> MirGenericMethod? {
+    let methods = self.generic_methods;
+    var i = 0;
+    while (i < methods.len()) {
+        let method = methods[i];
+        if (method.type_name == type_name && method.decl.name.name == name) {
+            return some(method);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+/// Infer a generic `impl` method's type arguments (v0.5 M23C thirty-third
+/// slice). The receiver is passed separately, so the leading `self` parameter
+/// is skipped. When an argument leaves a type argument unresolved, the call's
+/// static result type is used as one final unification hint, mirroring the
+/// checker's contextual inference. Returns `none` when a type argument remains
+/// unknown so lowering fails closed.
+pub fn infer_generic_method_subst(
+    self: &Self,
+    function: ast::FnDecl,
+    args: [ast::Expr],
+    ret_hint: mir::MirTy?,
+) -> [MirTypeSubst]? {
+    let generics = generic_param_names(function.generics);
+    var start = 0;
+    if (function.params.len() > 0) {
+        if (function.params[0].name.name == "self") {
+            start = 1;
+        }
+    }
+    if (function.params.len() - start != args.len()) {
+        return none;
+    }
+    var subst: [MirTypeSubst] = [];
+    var i = 0;
+    while (i < args.len()) {
+        match (function.params[start + i].ty) {
+            case some(declared) => {
+                var actual = mir::MirTy::MUnit;
+                var has = false;
+                match (self.expr_ty(args[i], none)) {
+                    case some(ty) => {
+                        actual = ty;
+                        has = true;
+                    }
+                    case none => {}
+                }
+                if (!has) {
+                    return none;
+                }
+                match (unify_type_expr(declared, actual, generics, subst)) {
+                    case some(next) => { subst = next; }
+                    case none => { return none; }
+                }
+            }
+            case none => {}
+        }
+        i = i + 1;
+    }
+    var unresolved = false;
+    var g = 0;
+    while (g < generics.len()) {
+        var found = false;
+        var k = 0;
+        while (k < subst.len()) {
+            if (subst[k].name == generics[g]) {
+                found = true;
+            }
+            k = k + 1;
+        }
+        if (!found) {
+            unresolved = true;
+        }
+        g = g + 1;
+    }
+    if (unresolved) {
+        match (ret_hint) {
+            case some(ty) => {
+                match (unify_type_expr(function.ret, ty, generics, subst)) {
+                    case some(next) => { subst = next; }
+                    case none => {}
+                }
+            }
+            case none => {}
+        }
+    }
+    g = 0;
     while (g < generics.len()) {
         var found = false;
         var k = 0;
@@ -2444,6 +2623,45 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
                 }
                 default => {}
             }
+            // Generic associated (`Type::method`) calls resolve their result
+            // type through the inferred substitution (v0.5 M23C thirty-third
+            // slice).
+            match (callee.kind) {
+                case EPath(callee_path) => {
+                    if (callee_path.segments.len() >= 2) {
+                        var callee_joined = "";
+                        var cj = 0;
+                        while (cj < callee_path.segments.len()) {
+                            if (cj > 0) { callee_joined = callee_joined + "::"; }
+                            callee_joined = callee_joined + callee_path.segments[cj].name;
+                            cj = cj + 1;
+                        }
+                        match (self.find_generic_method(callee_joined)) {
+                            case some(generic_method) => {
+                                match (self.infer_generic_method_subst(
+                                    generic_method.decl, args, hint)) {
+                                    case some(subst) => {
+                                        var gen_self_hint: String? = none;
+                                        if (self.self_type != "") {
+                                            gen_self_hint = some(self.self_type);
+                                        }
+                                        match (lower_type_expr_subst(
+                                            generic_method.decl.ret,
+                                            self.structs, self.enums,
+                                            gen_self_hint, subst)) {
+                                            case some(ty) => { return some(ty); }
+                                            case none => {}
+                                        }
+                                    }
+                                    case none => {}
+                                }
+                            }
+                            case none => {}
+                        }
+                    }
+                }
+                default => {}
+            }
             let called = self.call_ty(callee);
             match (called) {
                 case some(value) => { return some(value); }
@@ -2802,6 +3020,30 @@ pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
                 match (find_method_sig(self.methods,
                     render_mir_ty_name(info.expr_ty), method.name)) {
                     case some(sig) => { return some(sig.ret); }
+                    case none => {}
+                }
+                // Generic `impl` methods resolve their result type through the
+                // inferred substitution (v0.5 M23C thirty-third slice).
+                match (self.find_generic_method_by_type(
+                    render_mir_ty_name(info.expr_ty), method.name)) {
+                    case some(generic_method) => {
+                        match (self.infer_generic_method_subst(
+                            generic_method.decl, args, hint)) {
+                            case some(subst) => {
+                                var gen_self_hint: String? = none;
+                                if (self.self_type != "") {
+                                    gen_self_hint = some(self.self_type);
+                                }
+                                match (lower_type_expr_subst(
+                                    generic_method.decl.ret, self.structs,
+                                    self.enums, gen_self_hint, subst)) {
+                                    case some(ty) => { return some(ty); }
+                                    case none => {}
+                                }
+                            }
+                            case none => {}
+                        }
+                    }
                     case none => {}
                 }
             }
@@ -3773,12 +4015,24 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
             // type) because `&Struct` receivers follow the twentieth-slice
             // reference path unchanged.
             if (known_receiver) {
+                var user_found = false;
                 match (find_method_sig(self.methods,
                     render_mir_ty_name(info.expr_ty), method.name)) {
-                    case some(_) => {
-                        return self.lower_user_method(expr, receiver, method, args);
-                    }
+                    case some(_) => { user_found = true; }
                     case none => {}
+                }
+                // Generic `impl` methods are not in the plain signature table
+                // (v0.5 M23C thirty-third slice); route them to the user
+                // method lowerer, which monomorphises on demand.
+                if (!user_found) {
+                    match (self.find_generic_method_by_type(
+                        render_mir_ty_name(info.expr_ty), method.name)) {
+                        case some(_) => { user_found = true; }
+                        case none => {}
+                    }
+                }
+                if (user_found) {
+                    return self.lower_user_method(expr, receiver, method, args);
                 }
             }
             return self.lower_array_method(expr, receiver, method, args);
@@ -4534,26 +4788,6 @@ pub fn lower_user_method(
         case some(value) => { receiver_actual = value; }
         case none => {}
     }
-    var sig = MirMethodSig {
-        type_name: "",
-        name: "",
-        symbol: "",
-        params: [],
-        ret: mir::MirTy::MUnit,
-    };
-    var found = false;
-    match (find_method_sig(self.methods, render_mir_ty_name(receiver_ty),
-        method.name)) {
-        case some(value) => {
-            sig = value;
-            found = true;
-        }
-        case none => {}
-    }
-    if (!found) {
-        self.fail("unknown method `" + method.name + "`", expr.span);
-        return none;
-    }
     var self_arg = receiver_reg;
     var already_ref = false;
     match (receiver_actual) {
@@ -4594,6 +4828,124 @@ pub fn lower_user_method(
             }
             default => {}
         }
+    }
+    // Generic impl method: infer type arguments, monomorphise on demand and
+    // emit a direct call (v0.5 M23C thirty-third slice). The receiver is
+    // passed separately, so inference looks at the remaining parameters.
+    match (self.find_generic_method_by_type(render_mir_ty_name(receiver_ty),
+        method.name)) {
+        case some(generic_method) => {
+            var call_ret = mir::MirTy::MUnit;
+            var has_ret = false;
+            match (self.expr_ty(expr, none)) {
+                case some(value) => {
+                    call_ret = value;
+                    has_ret = true;
+                }
+                case none => {}
+            }
+            if (!has_ret) {
+                self.fail("unknown method result type", expr.span);
+                return none;
+            }
+            var ret_hint: mir::MirTy? = some(call_ret);
+            var subst: [MirTypeSubst] = [];
+            var inferred = false;
+            match (self.infer_generic_method_subst(generic_method.decl,
+                args, ret_hint)) {
+                case some(value) => {
+                    subst = value;
+                    inferred = true;
+                }
+                case none => {}
+            }
+            if (!inferred) {
+                self.fail("cannot infer type arguments for generic method `"
+                    + method.name + "`", expr.span);
+                return none;
+            }
+            var symbol = "";
+            var instantiated = false;
+            match (self.instantiate_generic_method(generic_method.type_name,
+                generic_method.decl, subst)) {
+                case some(value) => {
+                    symbol = value;
+                    instantiated = true;
+                }
+                case none => {}
+            }
+            if (!instantiated) {
+                self.fail("cannot instantiate generic method `" + method.name
+                    + "`", expr.span);
+                return none;
+            }
+            var self_hint: String? = none;
+            if (self.self_type != "") {
+                self_hint = some(self.self_type);
+            }
+            var generic_start = 0;
+            if (generic_method.decl.params.len() > 0) {
+                if (generic_method.decl.params[0].name.name == "self") {
+                    generic_start = 1;
+                }
+            }
+            var generic_args: [Int] = [];
+            generic_args.push(self_arg);
+            var gi = 0;
+            while (gi < args.len()) {
+                var hint: mir::MirTy? = none;
+                if (generic_start + gi < generic_method.decl.params.len()) {
+                    match (generic_method.decl.params[generic_start + gi].ty) {
+                        case some(declared) => {
+                            match (lower_type_expr_subst(declared,
+                                self.structs, self.enums, self_hint, subst)) {
+                                case some(ty) => { hint = some(ty); }
+                                case none => {}
+                            }
+                        }
+                        case none => {}
+                    }
+                }
+                match (self.lower_expr(args[gi], hint)) {
+                    case some(value) => { generic_args.push(value); }
+                    case none => { return none; }
+                }
+                gi = gi + 1;
+            }
+            if (mir::mir_ty_is_unit(call_ret)) {
+                self.emit(mir::MirInstr::ICall(none, symbol, generic_args,
+                    call_ret));
+                let unit = self.temp();
+                self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
+                    mir::Const::CUnit));
+                return some(unit);
+            }
+            let dst = self.temp();
+            self.emit(mir::MirInstr::ICall(some(dst), symbol, generic_args,
+                call_ret));
+            return some(dst);
+        }
+        case none => {}
+    }
+    var sig = MirMethodSig {
+        type_name: "",
+        name: "",
+        symbol: "",
+        params: [],
+        ret: mir::MirTy::MUnit,
+    };
+    var found = false;
+    match (find_method_sig(self.methods, render_mir_ty_name(receiver_ty),
+        method.name)) {
+        case some(value) => {
+            sig = value;
+            found = true;
+        }
+        case none => {}
+    }
+    if (!found) {
+        self.fail("unknown method `" + method.name + "`", expr.span);
+        return none;
     }
     var lowered: [Int] = [];
     lowered.push(self_arg);
@@ -5045,6 +5397,108 @@ pub fn lower_call(
                     if (j > 0) { joined = joined + "::"; }
                     joined = joined + path.segments[j].name;
                     j = j + 1;
+                }
+                // Generic associated (`Type::method`) call: infer type
+                // arguments, monomorphise on demand and emit a direct call
+                // (v0.5 M23C thirty-third slice). Handled before the argument
+                // list is lowered so substituted parameter types can hint the
+                // arguments.
+                match (self.find_generic_method(joined)) {
+                    case some(generic_method) => {
+                        var gen_ret = mir::MirTy::MUnit;
+                        var gen_has_ret = false;
+                        match (self.expr_ty(expr, hint)) {
+                            case some(value) => {
+                                gen_ret = value;
+                                gen_has_ret = true;
+                            }
+                            case none => {}
+                        }
+                        if (!gen_has_ret) {
+                            self.fail("unknown call result type for `" + name
+                                + "`", expr.span);
+                            return none;
+                        }
+                        var gen_subst: [MirTypeSubst] = [];
+                        var gen_inferred = false;
+                        match (self.infer_generic_method_subst(
+                            generic_method.decl, args, some(gen_ret))) {
+                            case some(value) => {
+                                gen_subst = value;
+                                gen_inferred = true;
+                            }
+                            case none => {}
+                        }
+                        if (!gen_inferred) {
+                            self.fail("cannot infer type arguments for generic method `"
+                                + generic_method.decl.name.name + "`", expr.span);
+                            return none;
+                        }
+                        var gen_symbol = "";
+                        var gen_instantiated = false;
+                        match (self.instantiate_generic_method(
+                            generic_method.type_name, generic_method.decl,
+                            gen_subst)) {
+                            case some(value) => {
+                                gen_symbol = value;
+                                gen_instantiated = true;
+                            }
+                            case none => {}
+                        }
+                        if (!gen_instantiated) {
+                            self.fail("cannot instantiate generic method `"
+                                + generic_method.decl.name.name + "`", expr.span);
+                            return none;
+                        }
+                        var gen_self_hint: String? = none;
+                        if (self.self_type != "") {
+                            gen_self_hint = some(self.self_type);
+                        }
+                        var gen_start = 0;
+                        if (generic_method.decl.params.len() > 0) {
+                            if (generic_method.decl.params[0].name.name == "self") {
+                                gen_start = 1;
+                            }
+                        }
+                        var gen_args: [Int] = [];
+                        var ga = 0;
+                        while (ga < args.len()) {
+                            var gen_hint: mir::MirTy? = none;
+                            if (gen_start + ga < generic_method.decl.params.len()) {
+                                match (generic_method.decl.params[gen_start + ga].ty) {
+                                    case some(declared) => {
+                                        match (lower_type_expr_subst(declared,
+                                            self.structs, self.enums,
+                                            gen_self_hint, gen_subst)) {
+                                            case some(ty) => {
+                                                gen_hint = some(ty);
+                                            }
+                                            case none => {}
+                                        }
+                                    }
+                                    case none => {}
+                                }
+                            }
+                            match (self.lower_expr(args[ga], gen_hint)) {
+                                case some(value) => { gen_args.push(value); }
+                                case none => { return none; }
+                            }
+                            ga = ga + 1;
+                        }
+                        if (mir::mir_ty_is_unit(gen_ret)) {
+                            self.emit(mir::MirInstr::ICall(none, gen_symbol,
+                                gen_args, gen_ret));
+                            let unit = self.temp();
+                            self.emit(mir::MirInstr::IConst(unit,
+                                mir::MirTy::MUnit, mir::Const::CUnit));
+                            return some(unit);
+                        }
+                        let dst = self.temp();
+                        self.emit(mir::MirInstr::ICall(some(dst), gen_symbol,
+                            gen_args, gen_ret));
+                        return some(dst);
+                    }
+                    case none => {}
                 }
                 match (find_method_by_joined(self.methods, joined)) {
                     case some(sig) => {
@@ -8732,6 +9186,7 @@ pub fn instantiate_generic(
         self.enums, self.consts, self.methods, "");
     child.lambda_seq = self.lambda_seq;
     child.generic_fns = self.generic_fns;
+    child.generic_methods = self.generic_methods;
     child.generic_subst = subst;
     child.mono_symbols = self.mono_symbols;
     child.line_units = self.line_units;
@@ -8745,6 +9200,107 @@ pub fn instantiate_generic(
     }
     match (lowered) {
         case some(function_out) => {
+            self.lambdas.push(function_out);
+            var l = 0;
+            while (l < child.lambdas.len()) {
+                self.lambdas.push(child.lambdas[l]);
+                l = l + 1;
+            }
+        }
+        case none => {}
+    }
+    return some(symbol);
+}
+
+/// Specialisation symbol for a generic `impl` method (v0.5 M23C thirty-third
+/// slice). Mirrors the reference `instantiate_generic_method`: the prefix is
+/// the non-generic `tess_m_<Type>_<method>` form and concrete type arguments
+/// are appended in declaration order after `__`.
+pub fn method_mono_symbol(
+    self: &Self,
+    type_name: String,
+    function: ast::FnDecl,
+    subst: [MirTypeSubst],
+) -> String? {
+    var parts: [String] = [];
+    var g = 0;
+    while (g < function.generics.len()) {
+        let name = function.generics[g].name.name;
+        var found = false;
+        var ty = mir::MirTy::MUnit;
+        var k = 0;
+        while (k < subst.len()) {
+            if (subst[k].name == name) {
+                ty = subst[k].ty;
+                found = true;
+            }
+            k = k + 1;
+        }
+        if (!found) {
+            return none;
+        }
+        parts.push(sanitize_name(mir::mir_ty_text(ty)));
+        g = g + 1;
+    }
+    var prefix = "tess_m_" + sanitize_name(type_name) + "_" + function.name.name;
+    if (parts.len() == 0) {
+        return some(prefix);
+    }
+    var symbol = prefix + "__";
+    var i = 0;
+    while (i < parts.len()) {
+        if (i > 0) {
+            symbol = symbol + "_";
+        }
+        symbol = symbol + parts[i];
+        i = i + 1;
+    }
+    return some(symbol);
+}
+
+/// Lower one specialisation of a generic `impl` method and queue it after the
+/// caller in depth-first order (v0.5 M23C thirty-third slice). Mirrors the
+/// reference `instantiate_generic_method`: registration happens before the
+/// body is lowered so recursive calls terminate.
+pub fn instantiate_generic_method(
+    self: &var Self,
+    type_name: String,
+    function: ast::FnDecl,
+    subst: [MirTypeSubst],
+) -> String? {
+    var symbol = "";
+    match (self.method_mono_symbol(type_name, function, subst)) {
+        case some(value) => { symbol = value; }
+        case none => { return none; }
+    }
+    if (find_symbol_index(self.mono_symbols, symbol) >= 0) {
+        return some(symbol);
+    }
+    // Register before lowering the body so recursive specialisations
+    // terminate.
+    self.mono_symbols.push(symbol);
+    var child = lower_new(self.sigs, mir::MirTy::MUnit, self.structs,
+        self.enums, self.consts, self.methods, "");
+    child.lambda_seq = self.lambda_seq;
+    child.generic_fns = self.generic_fns;
+    child.generic_methods = self.generic_methods;
+    child.generic_subst = subst;
+    child.mono_symbols = self.mono_symbols;
+    child.line_units = self.line_units;
+    var lowered = child.lower_function_mir(function, type_name, symbol);
+    self.mono_symbols = child.mono_symbols;
+    self.lambda_seq = child.lambda_seq;
+    var e = 0;
+    while (e < child.errors.len()) {
+        self.errors.push(child.errors[e]);
+        e = e + 1;
+    }
+    match (lowered) {
+        case some(value) => {
+            var function_out = value;
+            // Specialisations are internal symbols, never exported, matching
+            // the reference `child_lowerer` (v0.5 M23C thirty-third slice).
+            function_out.export = false;
             self.lambdas.push(function_out);
             var l = 0;
             while (l < child.lambdas.len()) {
@@ -8789,6 +9345,7 @@ pub fn lower_lambda(
         self.consts, self.methods, self.self_type);
     child.lambda_seq = self.lambda_seq;
     child.generic_fns = self.generic_fns;
+    child.generic_methods = self.generic_methods;
     child.generic_subst = self.generic_subst;
     child.mono_symbols = self.mono_symbols;
     child.line_units = self.line_units;
@@ -9723,6 +10280,7 @@ pub fn lower_program_impl_ex(
     let sigs = collect_sigs(program);
     let methods = collect_methods(program, structs, enums);
     let generic_fns = collect_generic_fns(program);
+    let generic_methods = collect_generic_methods(program);
     var module = mir::mir_program_new(target);
     var errors: [String] = [];
     var test_count = 0;
@@ -9752,6 +10310,7 @@ pub fn lower_program_impl_ex(
                     consts, methods, "");
                 lower.lambda_seq = lambda_seq;
                 lower.generic_fns = generic_fns;
+                lower.generic_methods = generic_methods;
                 lower.mono_symbols = mono_symbols;
                 lower.line_units = line_units;
                 lower.lower_function(function, "", &var module);
@@ -9769,6 +10328,7 @@ pub fn lower_program_impl_ex(
                         consts, methods, "");
                     lower.lambda_seq = lambda_seq;
                     lower.generic_fns = generic_fns;
+                    lower.generic_methods = generic_methods;
                     lower.mono_symbols = mono_symbols;
                     lower.line_units = line_units;
                     lower.lower_test(test_decl, test_count, &var module);
@@ -9789,12 +10349,10 @@ pub fn lower_program_impl_ex(
                 if (self_name != "") {
                     var m = 0;
                     while (m < decls.len()) {
-                        // Generic impl methods are outside this slice and must
-                        // fail closed instead of lowering with unresolved
-                        // parameters (v0.5 M23C twenty-seventh slice).
+                        // Generic impl methods are lowered on demand at their
+                        // call sites instead of eagerly (v0.5 M23C
+                        // thirty-third slice).
                         if (decls[m].generics.len() > 0) {
-                            errors.push("E4008: MIR lowering does not support generic impl method `"
-                                + decls[m].name.name + "`");
                             m = m + 1;
                             continue;
                         }
@@ -9802,6 +10360,7 @@ pub fn lower_program_impl_ex(
                             enums, consts, methods, self_name);
                         lower.lambda_seq = lambda_seq;
                         lower.generic_fns = generic_fns;
+                        lower.generic_methods = generic_methods;
                         lower.mono_symbols = mono_symbols;
                         lower.line_units = line_units;
                         lower.lower_function(decls[m], self_name, &var module);

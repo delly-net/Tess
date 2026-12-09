@@ -1,0 +1,46 @@
+/// M23C thirty-third-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/generic_impl_methods.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "struct Holder {\n    var value: Int,\n}\n\nimpl Holder {\n    pub fn make(value: Int) -> Holder {\n        return Holder { value: value };\n    }\n\n    pub fn echo<T>(self: &Self, item: T) -> T {\n        return item;\n    }\n\n    pub fn echo_twice<T>(self: &Self, item: T) -> T {\n        return self.echo(item);\n    }\n\n    pub fn count<T>(self: &Self, item: T, n: Int) -> Int {\n        if (n <= 0) {\n            return 0;\n        }\n        return self.count(item, n - 1) + 1;\n    }\n\n    pub fn drop_first<T, U>(self: &Self, first: T, second: U) -> U {\n        return second;\n    }\n\n    pub fn roundtrip<T>(self: &Self, item: T) -> T {\n        return identity(item);\n    }\n\n    pub fn wrap<T>(item: T) -> T {\n        return item;\n    }\n}\n\nfn identity<T>(value: T) -> T {\n    return value;\n}\n\nfn via_method<T>(holder: Holder, value: T) -> T {\n    return holder.echo(value);\n}\n\nfn main() -> Unit {\n    let holder = Holder::make(7);\n    print(format(\"{} {} {}\\n\", holder.echo(11), holder.echo(\"hi\"), holder.echo(true)));\n    print(format(\"{} {} {}\\n\", holder.echo_twice(5), holder.echo_twice(\"yo\"), holder.echo_twice(false)));\n    print(format(\"{}\\n\", holder.count(0, 4)));\n    print(format(\"{} {}\\n\", holder.drop_first(\"x\", 42), holder.drop_first(true, \"y\")));\n    print(format(\"{} {} {}\\n\", holder.roundtrip(8), holder.roundtrip(\"r\"), holder.roundtrip(false)));\n    print(format(\"{} {} {}\\n\", Holder::wrap(3), Holder::wrap(\"w\"), Holder::wrap(false)));\n    print(format(\"{} {} {}\\n\", identity(9), via_method(holder, \"m\"), holder.value));\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

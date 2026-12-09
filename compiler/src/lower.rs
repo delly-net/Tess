@@ -156,15 +156,9 @@ fn lower_program_impl(
             Decl::Impl(implementation) => {
                 let self_name = type_expr_name(&implementation.self_ty);
                 for method in &implementation.methods {
+                    // Generic impl methods are lowered on demand at their call
+                    // sites instead of eagerly (M23C 33rd slice).
                     if method.generics.is_some() {
-                        diagnostics.push(Diagnostic::error(
-                            "E4008",
-                            format!(
-                                "MIR lowering does not support generic impl method `{}`",
-                                method.name.name
-                            ),
-                            method.span,
-                        ));
                         continue;
                     }
                     lower_function(
@@ -270,6 +264,11 @@ struct DeclInfo {
     /// Rewritten `Type::method` call path -> lowered function symbol (M23A
     /// bootstrap static methods such as `Lexer::new`).
     methods: BTreeMap<String, String>,
+    /// Generic `impl` methods keyed `Type::method`, kept as declarations so
+    /// call sites can monomorphise them on demand (M23C 33rd slice). The value
+    /// stores the owner type name (for `tess_m_*` symbols and `Self`) plus the
+    /// declaration.
+    generic_methods: BTreeMap<String, (String, FnDecl)>,
     /// Declared constants (module-qualified after v0.4 rewriting). The value
     /// expression is lowered at each reference site (M24).
     consts: BTreeMap<String, (TypeExpr, Expr)>,
@@ -331,14 +330,22 @@ impl DeclInfo {
                 Decl::Impl(implementation) => {
                     if let Some(self_name) = type_expr_name(&implementation.self_ty) {
                         for method in &implementation.methods {
-                            info.methods.insert(
-                                format!("{self_name}::{}", method.name.name),
-                                format!(
-                                    "tess_m_{}_{}",
-                                    sanitize(&self_name),
-                                    method.name.name
-                                ),
-                            );
+                            let key = format!("{self_name}::{}", method.name.name);
+                            if method.generics.is_some() {
+                                // Generic methods are lowered on demand at
+                                // their call sites (M23C 33rd slice).
+                                info.generic_methods
+                                    .insert(key, (self_name.clone(), method.clone()));
+                            } else {
+                                info.methods.insert(
+                                    key,
+                                    format!(
+                                        "tess_m_{}_{}",
+                                        sanitize(&self_name),
+                                        method.name.name
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
@@ -894,6 +901,58 @@ fn infer_generic_subst(
     Some(subst)
 }
 
+/// Infer a generic `impl` method's type arguments (M23C 33rd slice).
+///
+/// The receiver is passed separately, so the leading `self` parameter is
+/// skipped. When a type argument is left unresolved by the arguments, the
+/// call's static result type is used as one final unification hint, mirroring
+/// the checker's contextual inference. Returns `None` when an argument type is
+/// unknown or a type argument remains unresolved, so lowering fails closed.
+fn infer_generic_method_subst(
+    function: &FnDecl,
+    arg_tys: &[Option<MirTy>],
+    ret_ty: Option<&MirTy>,
+) -> Option<HashMap<String, MirTy>> {
+    let generics = function.generics.as_ref()?;
+    let names: HashSet<String> = generics
+        .params
+        .iter()
+        .map(|param| param.name.name.clone())
+        .collect();
+    let start = usize::from(
+        function
+            .params
+            .first()
+            .map(|param| param.name.name == "self")
+            .unwrap_or(false),
+    );
+    let rest = &function.params[start..];
+    if rest.len() != arg_tys.len() {
+        return None;
+    }
+    let mut subst = HashMap::new();
+    for (param, actual) in rest.iter().zip(arg_tys.iter()) {
+        let Some(actual) = actual else {
+            return None;
+        };
+        let Some(declared) = &param.ty else {
+            continue;
+        };
+        if !unify_type_expr(declared, actual, &names, &mut subst) {
+            return None;
+        }
+    }
+    if names.iter().any(|name| !subst.contains_key(name)) {
+        if let Some(ret) = ret_ty {
+            let _ = unify_type_expr(&function.ret, ret, &names, &mut subst);
+        }
+    }
+    if names.iter().any(|name| !subst.contains_key(name)) {
+        return None;
+    }
+    Some(subst)
+}
+
 impl<'a> Lowerer<'a> {
     /// Create a nested lowerer that shares this function's declaration and
     /// monomorphisation state (M23C 27th slice).
@@ -994,6 +1053,84 @@ impl<'a> Lowerer<'a> {
             .map_err(|message| Diagnostic::error("E4008", message, function.ret.span))?;
         child.function.ret = ret;
         child.install_params(&function.params, None)?;
+        child.emit(MirInstr::SourceLoc {
+            span: function.span,
+        });
+        child.lower_block(&function.body, true)?;
+        if !child.is_terminated() && child.function.ret == MirTy::Unit {
+            child.terminate(Terminator::Return(None));
+        }
+        let nested = std::mem::take(&mut child.pending);
+        self.pending.push(child.function);
+        self.pending.extend(nested);
+        Ok(symbol)
+    }
+
+    /// Lower one specialization of a generic `impl` method and queue it after
+    /// the caller in depth-first order (M23C 33rd slice). Symbols keep the
+    /// non-generic `tess_m_<Type>_<method>` prefix and append
+    /// `__<concrete types>` in declaration order, so non-generic methods and
+    /// every existing emission stay byte-identical.
+    fn instantiate_generic_method(
+        &mut self,
+        type_name: &str,
+        function: &FnDecl,
+        subst: HashMap<String, MirTy>,
+        span: Span,
+    ) -> Result<String, Diagnostic> {
+        let generics = function
+            .generics
+            .as_ref()
+            .map(|generics| {
+                generics
+                    .params
+                    .iter()
+                    .map(|param| param.name.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut parts = Vec::with_capacity(generics.len());
+        for name in &generics {
+            let Some(concrete) = subst.get(name) else {
+                return Err(Diagnostic::error(
+                    "E4008",
+                    format!(
+                        "cannot infer type argument `{name}` for generic method `{}`",
+                        function.name.name
+                    ),
+                    span,
+                ));
+            };
+            parts.push(sanitize(&concrete.to_string()));
+        }
+        let prefix = format!(
+            "tess_m_{}_{}",
+            sanitize(type_name),
+            function.name.name
+        );
+        let symbol = if parts.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}__{}", parts.join("_"))
+        };
+        {
+            let mut registry = self.mono.symbols.borrow_mut();
+            if registry.contains_key(&symbol) {
+                return Ok(symbol);
+            }
+            // Register before lowering the body so recursive specializations
+            // terminate.
+            registry.insert(symbol.clone(), symbol.clone());
+        }
+
+        let mut child = self.child_lowerer(symbol.clone(), function.span, subst);
+        // `Self` inside the method body resolves through this owner name.
+        child.self_type = Some(type_name.to_string());
+        let ret = child
+            .resolve_type_expr(&function.ret)
+            .map_err(|message| Diagnostic::error("E4008", message, function.ret.span))?;
+        child.function.ret = ret;
+        child.install_params(&function.params, Some(type_name))?;
         child.emit(MirInstr::SourceLoc {
             span: function.span,
         });
@@ -3102,6 +3239,81 @@ impl<'a> Lowerer<'a> {
                     });
                 }
             }
+            // Generic associated (`Type::method`) call: monomorphise on demand
+            // (M23C 33rd slice). Handled before the argument list is lowered so
+            // substituted parameter types can hint the arguments.
+            if path.segments.len() >= 2 {
+                let joined = path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                if let Some((type_name, function)) =
+                    self.decls.generic_methods.get(&joined).cloned()
+                {
+                    let mut arg_tys = Vec::with_capacity(args.len());
+                    for arg in args {
+                        arg_tys.push(self.expr_ty(arg, None));
+                    }
+                    let Some(subst) =
+                        infer_generic_method_subst(&function, &arg_tys, Some(&ret))
+                    else {
+                        return Err(Diagnostic::error(
+                            "E4008",
+                            format!(
+                                "cannot infer type arguments for generic method `{}`",
+                                function.name.name
+                            ),
+                            expr.span,
+                        ));
+                    };
+                    let hints = {
+                        let saved = std::mem::replace(&mut self.generic_subst, subst.clone());
+                        let hints = function
+                            .params
+                            .iter()
+                            .map(|param| {
+                                param
+                                    .ty
+                                    .as_ref()
+                                    .and_then(|ty| self.resolve_type_expr(ty).ok())
+                            })
+                            .collect::<Vec<_>>();
+                        self.generic_subst = saved;
+                        hints
+                    };
+                    let symbol =
+                        self.instantiate_generic_method(&type_name, &function, subst, expr.span)?;
+                    let mut lowered_args = Vec::with_capacity(args.len());
+                    for (arg, hint) in args.iter().zip(hints.iter()) {
+                        lowered_args.push(self.lower_expr(arg, hint.as_ref())?);
+                    }
+                    let dst = if matches!(ret, MirTy::Unit) {
+                        None
+                    } else {
+                        Some(self.temp())
+                    };
+                    self.emit(MirInstr::Call {
+                        dst,
+                        symbol,
+                        args: lowered_args,
+                        ret: ret.clone(),
+                    });
+                    return Ok(match dst {
+                        Some(dst) => dst,
+                        None => {
+                            let dst = self.temp();
+                            self.emit(MirInstr::Const {
+                                dst,
+                                ty: MirTy::Unit,
+                                value: Const::Unit,
+                            });
+                            dst
+                        }
+                    });
+                }
+            }
         }
         let mut lowered_args = Vec::with_capacity(args.len());
         for arg in args {
@@ -3500,6 +3712,69 @@ impl<'a> Lowerer<'a> {
                     self_arg = address;
                 }
             }
+        }
+        // Generic impl method: monomorphise on demand and emit a direct call
+        // (M23C 33rd slice). The receiver is passed separately, so inference
+        // looks at the remaining parameters.
+        if let Some((_, function)) = self
+            .decls
+            .generic_methods
+            .get(&format!("{symbol_ty}::{method}"))
+            .cloned()
+        {
+            let mut arg_tys = Vec::with_capacity(args.len());
+            for arg in args {
+                arg_tys.push(self.expr_ty(arg, None));
+            }
+            let Some(subst) = infer_generic_method_subst(&function, &arg_tys, Some(&ret)) else {
+                return Err(Diagnostic::error(
+                    "E4008",
+                    format!("cannot infer type arguments for generic method `{method}`"),
+                    expr.span,
+                ));
+            };
+            let start = usize::from(
+                function
+                    .params
+                    .first()
+                    .map(|param| param.name.name == "self")
+                    .unwrap_or(false),
+            );
+            let hints = {
+                let saved = std::mem::replace(&mut self.generic_subst, subst.clone());
+                let hints = function.params[start..]
+                    .iter()
+                    .map(|param| {
+                        param
+                            .ty
+                            .as_ref()
+                            .and_then(|ty| self.resolve_type_expr(ty).ok())
+                    })
+                    .collect::<Vec<_>>();
+                self.generic_subst = saved;
+                hints
+            };
+            let symbol =
+                self.instantiate_generic_method(&symbol_ty, &function, subst, expr.span)?;
+            let mut lowered_args = vec![self_arg];
+            for (arg, hint) in args.iter().zip(hints.iter()) {
+                lowered_args.push(self.lower_expr(arg, hint.as_ref())?);
+            }
+            let dst = if matches!(ret, MirTy::Unit) {
+                None
+            } else {
+                Some(self.temp())
+            };
+            self.emit(MirInstr::Call {
+                dst,
+                symbol,
+                args: lowered_args,
+                ret: ret.clone(),
+            });
+            return Ok(match dst {
+                Some(dst) => dst,
+                None => self.unit_temp(),
+            });
         }
         let mut lowered_args = vec![self_arg];
         for arg in args {

@@ -1,0 +1,56 @@
+struct Holder {
+    var value: Int,
+}
+
+impl Holder {
+    pub fn make(value: Int) -> Holder {
+        return Holder { value: value };
+    }
+
+    pub fn echo<T>(self: &Self, item: T) -> T {
+        return item;
+    }
+
+    pub fn echo_twice<T>(self: &Self, item: T) -> T {
+        return self.echo(item);
+    }
+
+    pub fn count<T>(self: &Self, item: T, n: Int) -> Int {
+        if (n <= 0) {
+            return 0;
+        }
+        return self.count(item, n - 1) + 1;
+    }
+
+    pub fn drop_first<T, U>(self: &Self, first: T, second: U) -> U {
+        return second;
+    }
+
+    pub fn roundtrip<T>(self: &Self, item: T) -> T {
+        return identity(item);
+    }
+
+    pub fn wrap<T>(item: T) -> T {
+        return item;
+    }
+}
+
+fn identity<T>(value: T) -> T {
+    return value;
+}
+
+fn via_method<T>(holder: Holder, value: T) -> T {
+    return holder.echo(value);
+}
+
+fn main() -> Unit {
+    let holder = Holder::make(7);
+    print(format("{} {} {}\n", holder.echo(11), holder.echo("hi"), holder.echo(true)));
+    print(format("{} {} {}\n", holder.echo_twice(5), holder.echo_twice("yo"), holder.echo_twice(false)));
+    print(format("{}\n", holder.count(0, 4)));
+    print(format("{} {}\n", holder.drop_first("x", 42), holder.drop_first(true, "y")));
+    print(format("{} {} {}\n", holder.roundtrip(8), holder.roundtrip("r"), holder.roundtrip(false)));
+    print(format("{} {} {}\n", Holder::wrap(3), Holder::wrap("w"), Holder::wrap(false)));
+    print(format("{} {} {}\n", identity(9), via_method(holder, "m"), holder.value));
+    return;
+}
