@@ -28,7 +28,7 @@ pub type ModuleId = u32;
 /// Built-in standard library modules registered by the checker. This is the
 /// single source of truth shared by the loader and the checker.
 pub const BUILTIN_STD_MODULES: &[&str] = &[
-    "cli", "fs", "io", "process", "path", "string", "vec", "map", "dynlib",
+    "cli", "fs", "io", "process", "path", "string", "vec", "map", "dynlib", "json",
 ];
 
 pub fn is_builtin_std(name: &str) -> bool {

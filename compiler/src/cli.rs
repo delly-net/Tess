@@ -1123,6 +1123,18 @@ fn build_runtime_archive(
             ],
         ),
         (
+            "json.tess",
+            vec![
+                ("__tess_alloc", "tess_alloc"),
+                ("__tess_free", "tess_free"),
+                ("__tess_str_new", "tess_str_new"),
+                ("__tess_str_data", "tess_str_data"),
+                ("__tess_str_len", "tess_str_len"),
+                ("__tess_array_buf_reserve", "tess_array_buf_reserve"),
+                ("__tess_rt_error_buffer", "tess_rt_error_buffer"),
+            ],
+        ),
+        (
             "panic.tess",
             vec![
                 ("__tess_alloc", "tess_alloc"),

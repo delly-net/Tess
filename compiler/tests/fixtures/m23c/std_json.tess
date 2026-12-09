@@ -1,0 +1,73 @@
+import std::json;
+
+fn main() -> Unit {
+    let document: String = "{ \"name\" : \"tess\", \"n\": 1e2, \"ok\": true, \"items\": [1, 2, \"x\"], \"nil\": null }";
+    match (json::parse(document)) {
+        case ok(value) => {
+            print(json::stringify(value) + "\n");
+        }
+        case err(error) => {
+            print("parse failed: " + error.message + "\n");
+        }
+    }
+
+    let escaped: String = "{\"q\": \"a\\\"b\", \"nl\": \"x\\ny\", \"slash\": \"a\\/b\", \"u\": \"\\u4F60\\u597D\"}";
+    match (json::parse(escaped)) {
+        case ok(value) => {
+            print(json::stringify(value) + "\n");
+        }
+        case err(error) => {
+            print("escaped failed: " + error.message + "\n");
+        }
+    }
+
+    let duplicate: String = "{\"k\": 1, \"k\": 2}";
+    match (json::parse(duplicate)) {
+        case ok(value) => {
+            print(json::stringify(value) + "\n");
+        }
+        case err(error) => {
+            print("duplicate failed: " + error.message + "\n");
+        }
+    }
+
+    let numbers: String = "[ -0, 1.0, 1e2, 2E-3 ]";
+    match (json::parse(numbers)) {
+        case ok(value) => {
+            print(json::stringify(value) + "\n");
+        }
+        case err(error) => {
+            print("numbers failed: " + error.message + "\n");
+        }
+    }
+
+    let scalar: String = " true ";
+    match (json::parse(scalar)) {
+        case ok(value) => {
+            print(json::stringify(value) + "\n");
+        }
+        case err(error) => {
+            print("scalar failed: " + error.message + "\n");
+        }
+    }
+
+    match (json::parse("{ \"a\": }")) {
+        case ok(value) => {
+            print("bad false\n");
+        }
+        case err(error) => {
+            print("bad " + error.message + "\n");
+        }
+    }
+
+    match (json::parse("null trailing")) {
+        case ok(value) => {
+            print("trail false\n");
+        }
+        case err(error) => {
+            print("trail " + error.message + "\n");
+        }
+    }
+
+    return;
+}

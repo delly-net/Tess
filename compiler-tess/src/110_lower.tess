@@ -5118,7 +5118,8 @@ pub fn lower_call(
 /// `builtin_std_module`: root module names and non-root `<module>__m<id>`
 /// aliases both fold back to the canonical name.
 pub fn std_builtin_module(self: &Self, name: String) -> String? {
-    let modules: [String] = ["cli", "path", "string", "fs", "process", "io", "dynlib", "vec", "map"];
+    let modules: [String] = ["cli", "path", "string", "fs", "process", "io",
+        "dynlib", "vec", "map", "json"];
     var i = 0;
     while (i < modules.len()) {
         let module = modules[i];
@@ -5282,6 +5283,19 @@ pub fn std_call_ty(self: &Self, module: String, function: String, hint: mir::Mir
         }
         if (function == "close") {
             return some(mir::MirTy::MUnit);
+        }
+        return none;
+    }
+    if (module == "json") {
+        if (function == "parse") {
+            if (enum_hint_base(hint) == "Result") {
+                return hint;
+            }
+            return some(mir::MirTy::MPtr(mir::MirTy::MEnum(
+                "Result<ptr<struct<Json>>,ptr<struct<Error>>>")));
+        }
+        if (function == "stringify") {
+            return some(mir::MirTy::MString);
         }
         return none;
     }
@@ -5703,6 +5717,63 @@ pub fn lower_map_method(
     return none;
 }
 
+/// `std::json::{parse,stringify}` (v0.5 M23C thirty-second slice; mirrors
+/// `lower.rs::lower_std_json`). `parse` calls `tess_json_parse`, compares the
+/// returned pointer against 0 and builds `Result<Json, Error>` with the
+/// shared `build_std_result("json")` helper; `stringify` calls
+/// `tess_json_stringify` and returns its `String`.
+pub fn lower_std_json(
+    self: &var Self,
+    expr: ast::Expr,
+    function: String,
+    args: [ast::Expr],
+    ret: mir::MirTy,
+) -> Int? {
+    if (function == "parse") {
+        if (args.len() != 1) {
+            self.fail("`std::json::parse` expects 1 argument", expr.span);
+            return none;
+        }
+        var text = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { text = value; }
+            case none => { return none; }
+        }
+        let parts = self.std_string_parts(text);
+        var call_args: [Int] = [];
+        call_args.push(parts[0]);
+        call_args.push(parts[1]);
+        let raw = self.std_call_value("tess_json_parse", call_args, mir::MirTy::MI64);
+        let zero = self.std_int_const(0);
+        let is_bad = self.temp();
+        // `tess_json_parse` returns the document pointer (non-zero on
+        // success) and 0 on failure, so the error flag is `raw == 0`.
+        self.emit(mir::MirInstr::ICompare(is_bad, mir::MirTy::MI64,
+            mir::CmpPred::CEq, raw, zero));
+        return some(self.build_std_result(ret, is_bad, expr.span,
+            "json", raw, 0, 0));
+    }
+    if (function == "stringify") {
+        if (args.len() != 1) {
+            self.fail("`std::json::stringify` expects 1 argument", expr.span);
+            return none;
+        }
+        let json_ty = mir::MirTy::MPtr(mir::MirTy::MStruct("Json"));
+        var value = 0;
+        match (self.lower_expr(args[0], some(json_ty))) {
+            case some(inner) => { value = inner; }
+            case none => { return none; }
+        }
+        var call_args: [Int] = [];
+        call_args.push(value);
+        return some(self.std_call_value("tess_json_stringify", call_args,
+            mir::MirTy::MString));
+    }
+    self.fail("`std::json::" + function
+        + "` is not supported by the MIR backend yet", expr.span);
+    return none;
+}
+
 /// Dispatch a supported std call to its module-specific lowering.
 pub fn lower_std_call(
     self: &var Self,
@@ -5732,6 +5803,9 @@ pub fn lower_std_call(
     }
     if (module == "dynlib") {
         return self.lower_std_dynlib(expr, function, args, ret);
+    }
+    if (module == "json") {
+        return self.lower_std_json(expr, function, args, ret);
     }
     self.fail("`std::" + module + "::" + function
         + "` is not supported by the MIR backend yet", expr.span);
@@ -6156,6 +6230,12 @@ pub fn build_std_result(
     if (kind == "module") {
         let module_ty = mir::MirTy::MPtr(mir::MirTy::MStruct("Module"));
         let cast = self.std_bitcast(buffer, mir::MirTy::MI64, module_ty);
+        ok_payload.push(cast);
+        ok_value = self.std_make_enum(result_ty, 0, ok_payload);
+    }
+    if (kind == "json") {
+        let json_ty = mir::MirTy::MPtr(mir::MirTy::MStruct("Json"));
+        let cast = self.std_bitcast(buffer, mir::MirTy::MI64, json_ty);
         ok_payload.push(cast);
         ok_value = self.std_make_enum(result_ty, 0, ok_payload);
     }

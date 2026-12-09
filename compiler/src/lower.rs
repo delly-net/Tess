@@ -3016,6 +3016,7 @@ impl<'a> Lowerer<'a> {
                         "dynlib" => self.lower_std_dynlib(expr, function, args)?,
                         "vec" => self.lower_std_vec(expr, function, args)?,
                         "map" => self.lower_std_map(expr, function, args)?,
+                        "json" => self.lower_std_json(expr, function, args)?,
                         _ => None,
                     };
                     if let Some(lowered) = lowered {
@@ -4416,6 +4417,72 @@ impl<'a> Lowerer<'a> {
                     Diagnostic::error("E4008", "unknown call result type", expr.span)
                 })?;
                 Ok(Some(self.call_value("tess_map_keys", vec![map], ret)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Lower `std::json::{parse, stringify}` (v0.5 M23C thirty-second slice).
+    ///
+    /// `parse` validates the whole document in the runtime and returns
+    /// `Result<Json, Error>`; the runtime returns 0 on failure and records
+    /// the message in the shared last-error buffer, so the `Err` arm is built
+    /// by the shared `build_result` helper. `stringify` returns the compact
+    /// re-encoded text. `Json` stays opaque (`ptr<struct<Json>>`).
+    fn lower_std_json(
+        &mut self,
+        expr: &Expr,
+        function: &str,
+        args: &[Expr],
+    ) -> Result<Option<VReg>, Diagnostic> {
+        match function {
+            "parse" => {
+                if args.len() != 1 {
+                    return Err(Diagnostic::error(
+                        "E4002",
+                        "`std::json::parse` expects 1 argument",
+                        expr.span,
+                    ));
+                }
+                let text = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let (data, len) = self.string_parts(text);
+                let raw = self.call_value("tess_json_parse", vec![data, len], MirTy::I64);
+                let zero = self.int_const(0);
+                let is_bad = self.temp();
+                // `tess_json_parse` returns the document pointer (non-zero on
+                // success) and 0 on failure, so the error flag is `raw == 0`.
+                self.emit(MirInstr::Compare {
+                    dst: is_bad,
+                    ty: MirTy::I64,
+                    pred: CmpPred::Eq,
+                    lhs: raw,
+                    rhs: zero,
+                });
+                let result_ty = self.expr_ty(expr, None).ok_or_else(|| {
+                    Diagnostic::error("E4008", "unknown call result type", expr.span)
+                })?;
+                let json_ty = MirTy::ptr(MirTy::Struct("Json".to_string()));
+                let ok_ty = result_ty.clone();
+                Ok(Some(self.build_result(&result_ty, is_bad, expr.span, move |this| {
+                    let json = this.bitcast(raw, MirTy::I64, json_ty);
+                    Ok(this.make_enum(&ok_ty, 0, vec![json]))
+                })?))
+            }
+            "stringify" => {
+                if args.len() != 1 {
+                    return Err(Diagnostic::error(
+                        "E4002",
+                        "`std::json::stringify` expects 1 argument",
+                        expr.span,
+                    ));
+                }
+                let json_ty = MirTy::ptr(MirTy::Struct("Json".to_string()));
+                let value = self.lower_expr(&args[0], Some(&json_ty))?;
+                Ok(Some(self.call_value(
+                    "tess_json_stringify",
+                    vec![value],
+                    MirTy::String,
+                )))
             }
             _ => Ok(None),
         }

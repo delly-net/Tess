@@ -523,6 +523,7 @@ fn bootstrap_build_runtime_is_deterministic_and_complete() {
         "format.o",
         "fs.o",
         "io.o",
+        "json.o",
         "map.o",
         "mem.o",
         "panic.o",
@@ -3331,6 +3332,165 @@ fn bootstrap_std_map_strings_emit_is_deterministic() {
         first_asm, second_asm,
         "bootstrap assembly is not deterministic"
     );
+}
+
+// ---------------------------------------------------------------------------
+// M23C thirty-second slice: std::json (parse/stringify, opaque Json)
+// ---------------------------------------------------------------------------
+
+fn std_json_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("std_json.tess")
+}
+
+const STD_JSON_OUTPUT: &str = "{\"name\":\"tess\",\"n\":1e2,\"ok\":true,\"items\":[1,2,\"x\"],\"nil\":null}\n\
+{\"q\":\"a\\\"b\",\"nl\":\"x\\ny\",\"slash\":\"a/b\",\"u\":\"你好\"}\n\
+{\"k\":1,\"k\":2}\n\
+[-0,1.0,1e2,2E-3]\n\
+true\n\
+bad json: unexpected character at byte 7\n\
+trail json: trailing characters at byte 5\n";
+
+#[test]
+fn bootstrap_std_json_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-json-mir");
+    let source = std_json_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the json fixture"
+    );
+}
+
+#[test]
+fn bootstrap_std_json_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-json-asm");
+    let source = std_json_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the json fixture"
+    );
+}
+
+#[test]
+fn bootstrap_std_json_win64_asm_matches_reference() {
+    let dir = temp_dir("std-json-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_std_json_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(&std_json_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the json fixture"
+    );
+}
+
+#[test]
+fn bootstrap_std_json_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-json-run");
+    let source = std_json_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, STD_JSON_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), STD_JSON_OUTPUT);
+}
+
+#[test]
+fn bootstrap_std_json_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-json-deterministic");
+    let source = std_json_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+#[test]
+fn bootstrap_std_json_rejects_non_json_arguments() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("std-json-bad");
+    for (label, source_text) in [
+        (
+            "parse",
+            "import std::json;\n\nfn main() -> Unit {\n\
+             \x20   let value = json::parse(1);\n\
+             \x20   return;\n\
+             }\n",
+        ),
+        (
+            "stringify",
+            "import std::json;\n\nfn main() -> Unit {\n\
+             \x20   let value = json::stringify(1);\n\
+             \x20   return;\n\
+             }\n",
+        ),
+        (
+            "unknown",
+            "import std::json;\n\nfn main() -> Unit {\n\
+             \x20   let value = json::lex(\"x\");\n\
+             \x20   return;\n\
+             }\n",
+        ),
+    ] {
+        let source = dir.join(format!("std_json_bad_{label}.tess"));
+        fs::write(&source, source_text).expect("write unsupported json fixture");
+        let output_path = dir.join(format!("neg-{label}"));
+        let result = Command::new(compiler)
+            .arg("build")
+            .arg("--emit-mir")
+            .arg("--no-link")
+            .arg("-o")
+            .arg(&output_path)
+            .arg(&source)
+            .env("PATH", "")
+            .output()
+            .expect("run bootstrap build");
+        assert_eq!(
+            result.status.code(),
+            Some(1),
+            "`std::json` unsupported {label} must exit 1:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            !output_path.with_extension("mir").exists(),
+            "failed compilation must not leave a partial MIR file"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

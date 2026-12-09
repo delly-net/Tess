@@ -935,6 +935,25 @@ impl Checker {
             ),
         );
         self.modules.insert("std::map".to_string(), map_mod);
+
+        // `std::json` (v0.5 M23C thirty-second slice): the opaque `Json`
+        // document value. The v0.5 surface is exactly `parse`/`stringify`;
+        // `Json` cannot be constructed or inspected, so it is modelled as an
+        // undeclared `Ty::Struct("Json", [])` like `Map`/`Module`.
+        let json_ty = Ty::Struct("Json".to_string(), vec![]);
+        let mut json_mod = HashMap::new();
+        json_mod.insert(
+            "parse".to_string(),
+            simple_fn(
+                vec![string.clone()],
+                Ty::Result(Box::new(json_ty.clone()), Box::new(error.clone())),
+            ),
+        );
+        json_mod.insert(
+            "stringify".to_string(),
+            simple_fn(vec![json_ty], string.clone()),
+        );
+        self.modules.insert("std::json".to_string(), json_mod);
     }
 
     // -----------------------------------------------------------------------
@@ -1344,6 +1363,10 @@ impl Checker {
                     vec![args[0].clone(), args[1].clone()],
                 ))
             }
+            // `Json` is the opaque `std::json` document value (v0.5 M23C
+            // thirty-second slice); it takes no type arguments and is
+            // modelled as an undeclared struct like `Map`.
+            "Json" => no_args!(Ty::Struct("Json".to_string(), vec![])),
             _ => None,
         }
     }

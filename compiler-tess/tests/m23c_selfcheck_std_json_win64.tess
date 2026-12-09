@@ -1,0 +1,45 @@
+/// M23C thirty-second-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/std_json.tess` (the source
+/// is embedded verbatim), runs the bootstrap lowering and assembly emitter for
+/// `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust integration
+/// test compares it with the reference backend's emission for the same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "import std::json;\n\nfn main() -> Unit {\n    let document: String = \"{ \\\"name\\\" : \\\"tess\\\", \\\"n\\\": 1e2, \\\"ok\\\": true, \\\"items\\\": [1, 2, \\\"x\\\"], \\\"nil\\\": null }\";\n    match (json::parse(document)) {\n        case ok(value) => {\n            print(json::stringify(value) + \"\\n\");\n        }\n        case err(error) => {\n            print(\"parse failed: \" + error.message + \"\\n\");\n        }\n    }\n\n    let escaped: String = \"{\\\"q\\\": \\\"a\\\\\\\"b\\\", \\\"nl\\\": \\\"x\\\\ny\\\", \\\"slash\\\": \\\"a\\\\/b\\\", \\\"u\\\": \\\"\\\\u4F60\\\\u597D\\\"}\";\n    match (json::parse(escaped)) {\n        case ok(value) => {\n            print(json::stringify(value) + \"\\n\");\n        }\n        case err(error) => {\n            print(\"escaped failed: \" + error.message + \"\\n\");\n        }\n    }\n\n    let duplicate: String = \"{\\\"k\\\": 1, \\\"k\\\": 2}\";\n    match (json::parse(duplicate)) {\n        case ok(value) => {\n            print(json::stringify(value) + \"\\n\");\n        }\n        case err(error) => {\n            print(\"duplicate failed: \" + error.message + \"\\n\");\n        }\n    }\n\n    let numbers: String = \"[ -0, 1.0, 1e2, 2E-3 ]\";\n    match (json::parse(numbers)) {\n        case ok(value) => {\n            print(json::stringify(value) + \"\\n\");\n        }\n        case err(error) => {\n            print(\"numbers failed: \" + error.message + \"\\n\");\n        }\n    }\n\n    let scalar: String = \" true \";\n    match (json::parse(scalar)) {\n        case ok(value) => {\n            print(json::stringify(value) + \"\\n\");\n        }\n        case err(error) => {\n            print(\"scalar failed: \" + error.message + \"\\n\");\n        }\n    }\n\n    match (json::parse(\"{ \\\"a\\\": }\")) {\n        case ok(value) => {\n            print(\"bad false\\n\");\n        }\n        case err(error) => {\n            print(\"bad \" + error.message + \"\\n\");\n        }\n    }\n\n    match (json::parse(\"null trailing\")) {\n        case ok(value) => {\n            print(\"trail false\\n\");\n        }\n        case err(error) => {\n            print(\"trail \" + error.message + \"\\n\");\n        }\n    }\n\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

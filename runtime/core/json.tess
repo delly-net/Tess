@@ -1,0 +1,977 @@
+// Tess runtime — core JSON (v0.5 M23C thirty-second slice).
+//
+// `std::json` exposes an opaque `Json` heap value:
+//
+//   * `parse(text)` validates a whole JSON document and builds a tree;
+//   * `stringify(value)` re-encodes it compactly.
+//
+// Strings are decoded from JSON escapes (including `\uXXXX` surrogate
+// pairs); numbers keep their source token text, so re-serialisation is
+// exactly reproducible (`1e2`, `-0`, `1.0` are unchanged). Objects preserve
+// member order and duplicate names. Original UTF-8 bytes inside strings are
+// passed through unchanged.
+//
+// Node layout (24 bytes):
+//
+//   {i64 kind, i64 payload, i64 reserved}
+//
+//   kind 0 null, 1 bool, 2 number, 3 string, 4 array, 5 object;
+//   payload: bool 0/1; number/string `TessStr *`; array/object container *.
+//
+// Container layout (16 bytes):
+//
+//   {i64 len, i64 data}
+//
+//   `data` is a `tess_array_buf_*` payload with 8-byte element slots for
+//   arrays and 16-byte `{key TessStr *, value node *}` slots for objects.
+//
+// Errors are reported through the shared 512-byte last-error buffer as
+// `json: <reason> at byte <n>` (0-based byte offset). `parse` returns 0 on
+// failure. Nodes, containers and decoded strings are never freed, matching
+// the Map/array-shell policy; the MIR backend inserts no release points.
+//
+// `tess_str_data`/`tess_str_len` are declared with `String` so string
+// literals (error reasons) can be copied. TesStr values held as `Int`
+// addresses are read through the layout helpers below, mirroring
+// `runtime/core/string.tess` (`{i64 rc, i64 len, char *data}`).
+
+fn __tess_alloc(size: Int) -> Int {
+}
+
+fn __tess_free(pointer: Int) -> Unit {
+}
+
+fn __tess_str_new(data: Int, length: Int) -> Int {
+}
+
+fn __tess_str_data(value: String) -> Int {
+}
+
+fn __tess_str_len(value: String) -> Int {
+}
+
+fn __tess_array_buf_reserve(
+    data: Int,
+    live_len: Int,
+    min_cap: Int,
+    elem_size: Int,
+    is_string: Int,
+) -> Int {
+}
+
+fn __tess_rt_error_buffer() -> Int {
+}
+
+fn rt_json_capacity() -> Int {
+    return 511;
+}
+
+fn rt_json_load(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_i64(address);
+    };
+    return value;
+}
+
+fn rt_json_store(address: Int, value: Int) -> Unit {
+    unsafe {
+        store_i64(address, value);
+    };
+    return;
+}
+
+fn rt_json_byte(address: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_u8(address);
+    };
+    return value;
+}
+
+fn rt_json_put_byte(address: Int, value: Int) -> Unit {
+    unsafe {
+        store_u8(address, value);
+    };
+    return;
+}
+
+fn rt_json_zero(address: Int, bytes: Int) -> Unit {
+    if (bytes <= 0) {
+        return;
+    }
+    unsafe {
+        memset(address, 0, bytes);
+    };
+    return;
+}
+
+fn rt_json_copy(target: Int, source: Int, bytes: Int) -> Unit {
+    if (bytes <= 0) {
+        return;
+    }
+    unsafe {
+        memcpy(target, source, bytes);
+    };
+    return;
+}
+
+/// Length of a `TessStr *` carried as an `Int` address.
+fn rt_json_str_len(value: Int) -> Int {
+    if (value == 0) {
+        return 0;
+    }
+    return rt_json_load(value + 8);
+}
+
+/// Data pointer of a `TessStr *` carried as an `Int` address.
+fn rt_json_str_data(value: Int) -> Int {
+    if (value == 0) {
+        return 0;
+    }
+    return rt_json_load(value + 16);
+}
+
+// ---------------------------------------------------------------------------
+// Shared last-error buffer
+// ---------------------------------------------------------------------------
+
+fn rt_json_error_put_bytes(buffer: Int, at: Int, source: Int, length: Int) -> Int {
+    var index: Int = 0;
+    var out: Int = at;
+    while (index < length) {
+        if (out >= rt_json_capacity()) {
+            return out;
+        }
+        rt_json_put_byte(buffer + out, rt_json_byte(source + index));
+        out = out + 1;
+        index = index + 1;
+    }
+    return out;
+}
+
+fn rt_json_error_put_text(buffer: Int, at: Int, text: String) -> Int {
+    return rt_json_error_put_bytes(buffer, at, __tess_str_data(text), __tess_str_len(text));
+}
+
+fn rt_json_error_put_int(buffer: Int, at: Int, value: Int) -> Int {
+    var number: Int = value;
+    if (number < 0) {
+        number = 0;
+    }
+    var divisor: Int = 1;
+    while (number / divisor >= 10) {
+        divisor = divisor * 10;
+    }
+    var out: Int = at;
+    while (divisor > 0) {
+        if (out >= rt_json_capacity()) {
+            return out;
+        }
+        let digit: Int = (number / divisor) % 10;
+        rt_json_put_byte(buffer + out, 48 + digit);
+        out = out + 1;
+        divisor = divisor / 10;
+    }
+    return out;
+}
+
+fn rt_json_terminate(buffer: Int, at: Int) -> Unit {
+    var out: Int = at;
+    if (out > rt_json_capacity()) {
+        out = rt_json_capacity();
+    }
+    rt_json_put_byte(buffer + out, 0);
+    return;
+}
+
+fn rt_json_fail(cursor: Int, reason: String) -> Int {
+    let buffer: Int = __tess_rt_error_buffer();
+    var at: Int = rt_json_error_put_text(buffer, 0, "json: ");
+    at = rt_json_error_put_text(buffer, at, reason);
+    at = rt_json_error_put_text(buffer, at, " at byte ");
+    at = rt_json_error_put_int(buffer, at, rt_json_load(cursor));
+    rt_json_terminate(buffer, at);
+    return 0;
+}
+
+fn rt_json_plain_error(reason: String) -> Unit {
+    let buffer: Int = __tess_rt_error_buffer();
+    var at: Int = rt_json_error_put_text(buffer, 0, "json: ");
+    at = rt_json_error_put_text(buffer, at, reason);
+    rt_json_terminate(buffer, at);
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Cursor
+// ---------------------------------------------------------------------------
+
+fn rt_json_peek(cursor: Int, data: Int, length: Int) -> Int {
+    let at: Int = rt_json_load(cursor);
+    if (at >= length) {
+        return -1;
+    }
+    return rt_json_byte(data + at);
+}
+
+fn rt_json_advance(cursor: Int) -> Unit {
+    rt_json_store(cursor, rt_json_load(cursor) + 1);
+    return;
+}
+
+fn rt_json_skip_ws(cursor: Int, data: Int, length: Int) -> Unit {
+    var byte: Int = rt_json_peek(cursor, data, length);
+    while (byte == 32 || byte == 9 || byte == 10 || byte == 13) {
+        rt_json_advance(cursor);
+        byte = rt_json_peek(cursor, data, length);
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Nodes and containers
+// ---------------------------------------------------------------------------
+
+fn rt_json_node(kind: Int) -> Int {
+    let node: Int = __tess_alloc(24);
+    if (node == 0) {
+        return 0;
+    }
+    rt_json_zero(node, 24);
+    rt_json_store(node, kind);
+    return node;
+}
+
+fn rt_json_container() -> Int {
+    let container: Int = __tess_alloc(16);
+    if (container == 0) {
+        return 0;
+    }
+    rt_json_zero(container, 16);
+    return container;
+}
+
+fn rt_json_push(container: Int, value: Int) -> Bool {
+    let length: Int = rt_json_load(container);
+    let data: Int = rt_json_load(container + 8);
+    let grown: Int = __tess_array_buf_reserve(data, length, length + 1, 8, 0);
+    if (grown == 0) {
+        return false;
+    }
+    rt_json_store(container + 8, grown);
+    rt_json_store(grown + length * 8, value);
+    rt_json_store(container, length + 1);
+    return true;
+}
+
+fn rt_json_push_entry(container: Int, key: Int, value: Int) -> Bool {
+    let length: Int = rt_json_load(container);
+    let data: Int = rt_json_load(container + 8);
+    let grown: Int = __tess_array_buf_reserve(data, length, length + 1, 16, 0);
+    if (grown == 0) {
+        return false;
+    }
+    rt_json_store(container + 8, grown);
+    rt_json_store(grown + length * 16, key);
+    rt_json_store(grown + length * 16 + 8, value);
+    rt_json_store(container, length + 1);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Unicode helpers
+// ---------------------------------------------------------------------------
+
+fn rt_json_put_utf8(out: Int, at: Int, code: Int) -> Int {
+    if (code < 128) {
+        rt_json_put_byte(out + at, code);
+        return at + 1;
+    }
+    if (code < 2048) {
+        rt_json_put_byte(out + at, 192 + code / 64);
+        rt_json_put_byte(out + at + 1, 128 + code % 64);
+        return at + 2;
+    }
+    if (code < 65536) {
+        rt_json_put_byte(out + at, 224 + code / 4096);
+        rt_json_put_byte(out + at + 1, 128 + (code / 64) % 64);
+        rt_json_put_byte(out + at + 2, 128 + code % 64);
+        return at + 3;
+    }
+    rt_json_put_byte(out + at, 240 + code / 262144);
+    rt_json_put_byte(out + at + 1, 128 + (code / 4096) % 64);
+    rt_json_put_byte(out + at + 2, 128 + (code / 64) % 64);
+    rt_json_put_byte(out + at + 3, 128 + code % 64);
+    return at + 4;
+}
+
+fn rt_json_hex_value(byte: Int) -> Int {
+    if (byte >= 48 && byte <= 57) {
+        return byte - 48;
+    }
+    if (byte >= 97 && byte <= 102) {
+        return byte - 87;
+    }
+    if (byte >= 65 && byte <= 70) {
+        return byte - 55;
+    }
+    return -1;
+}
+
+fn rt_json_read_hex4(cursor: Int, data: Int, length: Int) -> Int {
+    var value: Int = 0;
+    var index: Int = 0;
+    while (index < 4) {
+        let byte: Int = rt_json_peek(cursor, data, length);
+        if (byte < 0) {
+            return -1;
+        }
+        let digit: Int = rt_json_hex_value(byte);
+        if (digit < 0) {
+            return -1;
+        }
+        value = value * 16 + digit;
+        rt_json_advance(cursor);
+        index = index + 1;
+    }
+    return value;
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+fn rt_json_parse_string(cursor: Int, data: Int, length: Int) -> Int {
+    rt_json_advance(cursor);
+    let start: Int = rt_json_load(cursor);
+    var remaining: Int = length - start;
+    if (remaining < 0) {
+        remaining = 0;
+    }
+    let out: Int = __tess_alloc(remaining + 1);
+    if (out == 0) {
+        return rt_json_fail(cursor, "out of memory");
+    }
+    var written: Int = 0;
+    var byte: Int = rt_json_peek(cursor, data, length);
+    while (byte >= 0) {
+        if (byte == 34) {
+            rt_json_advance(cursor);
+            let text: Int = __tess_str_new(out, written);
+            __tess_free(out);
+            if (text == 0) {
+                return rt_json_fail(cursor, "out of memory");
+            }
+            return text;
+        }
+        if (byte < 32) {
+            __tess_free(out);
+            return rt_json_fail(cursor, "invalid control character");
+        }
+        if (byte == 92) {
+            rt_json_advance(cursor);
+            let escape: Int = rt_json_peek(cursor, data, length);
+            if (escape < 0) {
+                __tess_free(out);
+                return rt_json_fail(cursor, "unterminated string");
+            }
+            rt_json_advance(cursor);
+            if (escape == 34) {
+                rt_json_put_byte(out + written, 34);
+                written = written + 1;
+            } else if (escape == 92) {
+                rt_json_put_byte(out + written, 92);
+                written = written + 1;
+            } else if (escape == 47) {
+                rt_json_put_byte(out + written, 47);
+                written = written + 1;
+            } else if (escape == 98) {
+                rt_json_put_byte(out + written, 8);
+                written = written + 1;
+            } else if (escape == 102) {
+                rt_json_put_byte(out + written, 12);
+                written = written + 1;
+            } else if (escape == 110) {
+                rt_json_put_byte(out + written, 10);
+                written = written + 1;
+            } else if (escape == 114) {
+                rt_json_put_byte(out + written, 13);
+                written = written + 1;
+            } else if (escape == 116) {
+                rt_json_put_byte(out + written, 9);
+                written = written + 1;
+            } else if (escape == 117) {
+                let high: Int = rt_json_read_hex4(cursor, data, length);
+                if (high < 0) {
+                    __tess_free(out);
+                    return rt_json_fail(cursor, "invalid unicode escape");
+                }
+                var code: Int = high;
+                if (high >= 55296 && high <= 56319) {
+                    let slash: Int = rt_json_peek(cursor, data, length);
+                    if (slash != 92) {
+                        __tess_free(out);
+                        return rt_json_fail(cursor, "invalid unicode escape");
+                    }
+                    rt_json_advance(cursor);
+                    let marker: Int = rt_json_peek(cursor, data, length);
+                    if (marker != 117) {
+                        __tess_free(out);
+                        return rt_json_fail(cursor, "invalid unicode escape");
+                    }
+                    rt_json_advance(cursor);
+                    let low: Int = rt_json_read_hex4(cursor, data, length);
+                    if (low < 56320 || low > 57343) {
+                        __tess_free(out);
+                        return rt_json_fail(cursor, "invalid unicode escape");
+                    }
+                    code = 65536 + (high - 55296) * 1024 + (low - 56320);
+                } else if (high >= 56320 && high <= 57343) {
+                    __tess_free(out);
+                    return rt_json_fail(cursor, "invalid unicode escape");
+                }
+                written = rt_json_put_utf8(out, written, code);
+            } else {
+                __tess_free(out);
+                return rt_json_fail(cursor, "invalid escape");
+            }
+        } else {
+            rt_json_put_byte(out + written, byte);
+            written = written + 1;
+            rt_json_advance(cursor);
+        }
+        byte = rt_json_peek(cursor, data, length);
+    }
+    __tess_free(out);
+    return rt_json_fail(cursor, "unterminated string");
+}
+
+fn rt_json_parse_number(cursor: Int, data: Int, length: Int) -> Int {
+    let start: Int = rt_json_load(cursor);
+    var byte: Int = rt_json_peek(cursor, data, length);
+    if (byte == 45) {
+        rt_json_advance(cursor);
+        byte = rt_json_peek(cursor, data, length);
+    }
+    if (byte == 48) {
+        rt_json_advance(cursor);
+        let next: Int = rt_json_peek(cursor, data, length);
+        if (next >= 48 && next <= 57) {
+            return rt_json_fail(cursor, "invalid number");
+        }
+    } else if (byte >= 49 && byte <= 57) {
+        while (byte >= 48 && byte <= 57) {
+            rt_json_advance(cursor);
+            byte = rt_json_peek(cursor, data, length);
+        }
+    } else {
+        return rt_json_fail(cursor, "invalid number");
+    }
+    byte = rt_json_peek(cursor, data, length);
+    if (byte == 46) {
+        rt_json_advance(cursor);
+        byte = rt_json_peek(cursor, data, length);
+        if (byte < 48 || byte > 57) {
+            return rt_json_fail(cursor, "invalid number");
+        }
+        while (byte >= 48 && byte <= 57) {
+            rt_json_advance(cursor);
+            byte = rt_json_peek(cursor, data, length);
+        }
+    }
+    byte = rt_json_peek(cursor, data, length);
+    if (byte == 101 || byte == 69) {
+        rt_json_advance(cursor);
+        byte = rt_json_peek(cursor, data, length);
+        if (byte == 43 || byte == 45) {
+            rt_json_advance(cursor);
+            byte = rt_json_peek(cursor, data, length);
+        }
+        if (byte < 48 || byte > 57) {
+            return rt_json_fail(cursor, "invalid number");
+        }
+        while (byte >= 48 && byte <= 57) {
+            rt_json_advance(cursor);
+            byte = rt_json_peek(cursor, data, length);
+        }
+    }
+    let end: Int = rt_json_load(cursor);
+    let text: Int = __tess_str_new(data + start, end - start);
+    if (text == 0) {
+        return rt_json_fail(cursor, "out of memory");
+    }
+    let node: Int = rt_json_node(2);
+    if (node == 0) {
+        return rt_json_fail(cursor, "out of memory");
+    }
+    rt_json_store(node + 8, text);
+    return node;
+}
+
+fn rt_json_match_word(cursor: Int, data: Int, length: Int, word: String) -> Bool {
+    let at: Int = rt_json_load(cursor);
+    let count: Int = __tess_str_len(word);
+    if (at + count > length) {
+        return false;
+    }
+    let source: Int = __tess_str_data(word);
+    var index: Int = 0;
+    while (index < count) {
+        if (rt_json_byte(data + at + index) != rt_json_byte(source + index)) {
+            return false;
+        }
+        index = index + 1;
+    }
+    rt_json_store(cursor, at + count);
+    return true;
+}
+
+fn rt_json_parse_value(cursor: Int, data: Int, length: Int, depth: Int) -> Int {
+    if (depth > 128) {
+        return rt_json_fail(cursor, "nesting too deep");
+    }
+    rt_json_skip_ws(cursor, data, length);
+    let byte: Int = rt_json_peek(cursor, data, length);
+    if (byte < 0) {
+        return rt_json_fail(cursor, "unexpected end of input");
+    }
+    if (byte == 34) {
+        let text: Int = rt_json_parse_string(cursor, data, length);
+        if (text == 0) {
+            return 0;
+        }
+        let node: Int = rt_json_node(3);
+        if (node == 0) {
+            return rt_json_fail(cursor, "out of memory");
+        }
+        rt_json_store(node + 8, text);
+        return node;
+    }
+    if (byte == 123) {
+        return rt_json_parse_object(cursor, data, length, depth);
+    }
+    if (byte == 91) {
+        return rt_json_parse_array(cursor, data, length, depth);
+    }
+    if (byte == 116) {
+        if (!rt_json_match_word(cursor, data, length, "true")) {
+            return rt_json_fail(cursor, "invalid literal");
+        }
+        let node: Int = rt_json_node(1);
+        if (node == 0) {
+            return rt_json_fail(cursor, "out of memory");
+        }
+        rt_json_store(node + 8, 1);
+        return node;
+    }
+    if (byte == 102) {
+        if (!rt_json_match_word(cursor, data, length, "false")) {
+            return rt_json_fail(cursor, "invalid literal");
+        }
+        let node: Int = rt_json_node(1);
+        if (node == 0) {
+            return rt_json_fail(cursor, "out of memory");
+        }
+        rt_json_store(node + 8, 0);
+        return node;
+    }
+    if (byte == 110) {
+        if (!rt_json_match_word(cursor, data, length, "null")) {
+            return rt_json_fail(cursor, "invalid literal");
+        }
+        let node: Int = rt_json_node(0);
+        if (node == 0) {
+            return rt_json_fail(cursor, "out of memory");
+        }
+        return node;
+    }
+    if (byte == 45 || (byte >= 48 && byte <= 57)) {
+        return rt_json_parse_number(cursor, data, length);
+    }
+    return rt_json_fail(cursor, "unexpected character");
+}
+
+fn rt_json_parse_array(cursor: Int, data: Int, length: Int, depth: Int) -> Int {
+    rt_json_advance(cursor);
+    let node: Int = rt_json_node(4);
+    if (node == 0) {
+        return rt_json_fail(cursor, "out of memory");
+    }
+    let container: Int = rt_json_container();
+    if (container == 0) {
+        return rt_json_fail(cursor, "out of memory");
+    }
+    rt_json_store(node + 8, container);
+    rt_json_skip_ws(cursor, data, length);
+    var byte: Int = rt_json_peek(cursor, data, length);
+    if (byte == 93) {
+        rt_json_advance(cursor);
+        return node;
+    }
+    while (true) {
+        let element: Int = rt_json_parse_value(cursor, data, length, depth + 1);
+        if (element == 0) {
+            return 0;
+        }
+        if (!rt_json_push(container, element)) {
+            return rt_json_fail(cursor, "out of memory");
+        }
+        rt_json_skip_ws(cursor, data, length);
+        byte = rt_json_peek(cursor, data, length);
+        if (byte == 44) {
+            rt_json_advance(cursor);
+        } else if (byte == 93) {
+            rt_json_advance(cursor);
+            return node;
+        } else {
+            return rt_json_fail(cursor, "expected `,` or `]`");
+        }
+    }
+    return 0;
+}
+
+fn rt_json_parse_object(cursor: Int, data: Int, length: Int, depth: Int) -> Int {
+    rt_json_advance(cursor);
+    let node: Int = rt_json_node(5);
+    if (node == 0) {
+        return rt_json_fail(cursor, "out of memory");
+    }
+    let container: Int = rt_json_container();
+    if (container == 0) {
+        return rt_json_fail(cursor, "out of memory");
+    }
+    rt_json_store(node + 8, container);
+    rt_json_skip_ws(cursor, data, length);
+    var byte: Int = rt_json_peek(cursor, data, length);
+    if (byte == 125) {
+        rt_json_advance(cursor);
+        return node;
+    }
+    while (true) {
+        if (byte != 34) {
+            return rt_json_fail(cursor, "expected string key");
+        }
+        let key: Int = rt_json_parse_string(cursor, data, length);
+        if (key == 0) {
+            return 0;
+        }
+        rt_json_skip_ws(cursor, data, length);
+        byte = rt_json_peek(cursor, data, length);
+        if (byte != 58) {
+            return rt_json_fail(cursor, "expected `:`");
+        }
+        rt_json_advance(cursor);
+        let value: Int = rt_json_parse_value(cursor, data, length, depth + 1);
+        if (value == 0) {
+            return 0;
+        }
+        if (!rt_json_push_entry(container, key, value)) {
+            return rt_json_fail(cursor, "out of memory");
+        }
+        rt_json_skip_ws(cursor, data, length);
+        byte = rt_json_peek(cursor, data, length);
+        if (byte == 44) {
+            rt_json_advance(cursor);
+            rt_json_skip_ws(cursor, data, length);
+            byte = rt_json_peek(cursor, data, length);
+        } else if (byte == 125) {
+            rt_json_advance(cursor);
+            return node;
+        } else {
+            return rt_json_fail(cursor, "expected `,` or `}`");
+        }
+    }
+    return 0;
+}
+
+/// Validate a whole JSON document and build its tree. Returns 0 on failure
+/// and records `json: <reason> at byte <n>` in the shared error buffer.
+pub fn tess_json_parse(data: Int, length: Int) -> Int {
+    let cursor: Int = __tess_alloc(8);
+    if (cursor == 0) {
+        rt_json_plain_error("out of memory");
+        return 0;
+    }
+    rt_json_zero(cursor, 8);
+    let node: Int = rt_json_parse_value(cursor, data, length, 0);
+    if (node == 0) {
+        __tess_free(cursor);
+        return 0;
+    }
+    rt_json_skip_ws(cursor, data, length);
+    if (rt_json_load(cursor) < length) {
+        rt_json_fail(cursor, "trailing characters");
+        __tess_free(cursor);
+        return 0;
+    }
+    __tess_free(cursor);
+    return node;
+}
+
+// ---------------------------------------------------------------------------
+// Serialisation
+// ---------------------------------------------------------------------------
+
+fn rt_json_writer_new() -> Int {
+    let writer: Int = __tess_alloc(24);
+    if (writer == 0) {
+        return 0;
+    }
+    let data: Int = __tess_alloc(64);
+    if (data == 0) {
+        __tess_free(writer);
+        return 0;
+    }
+    rt_json_zero(writer, 24);
+    rt_json_store(writer, 64);
+    rt_json_store(writer + 16, data);
+    return writer;
+}
+
+fn rt_json_writer_reserve(writer: Int, extra: Int) -> Bool {
+    let capacity: Int = rt_json_load(writer);
+    let length: Int = rt_json_load(writer + 8);
+    let needed: Int = length + extra;
+    if (needed <= capacity) {
+        return true;
+    }
+    var grown_size: Int = capacity;
+    while (grown_size < needed) {
+        grown_size = grown_size * 2;
+    }
+    let grown: Int = __tess_alloc(grown_size);
+    if (grown == 0) {
+        return false;
+    }
+    rt_json_copy(grown, rt_json_load(writer + 16), length);
+    __tess_free(rt_json_load(writer + 16));
+    rt_json_store(writer, grown_size);
+    rt_json_store(writer + 16, grown);
+    return true;
+}
+
+fn rt_json_writer_put_byte(writer: Int, byte: Int) -> Bool {
+    if (!rt_json_writer_reserve(writer, 1)) {
+        return false;
+    }
+    let length: Int = rt_json_load(writer + 8);
+    rt_json_put_byte(rt_json_load(writer + 16) + length, byte);
+    rt_json_store(writer + 8, length + 1);
+    return true;
+}
+
+fn rt_json_writer_put_bytes(writer: Int, source: Int, count: Int) -> Bool {
+    if (count <= 0) {
+        return true;
+    }
+    if (!rt_json_writer_reserve(writer, count)) {
+        return false;
+    }
+    let length: Int = rt_json_load(writer + 8);
+    rt_json_copy(rt_json_load(writer + 16) + length, source, count);
+    rt_json_store(writer + 8, length + count);
+    return true;
+}
+
+fn rt_json_writer_put_text(writer: Int, text: String) -> Bool {
+    return rt_json_writer_put_bytes(writer, __tess_str_data(text), __tess_str_len(text));
+}
+
+fn rt_json_writer_finish(writer: Int) -> Int {
+    let text: Int = __tess_str_new(rt_json_load(writer + 16), rt_json_load(writer + 8));
+    __tess_free(rt_json_load(writer + 16));
+    __tess_free(writer);
+    return text;
+}
+
+fn rt_json_writer_discard(writer: Int) -> Unit {
+    __tess_free(rt_json_load(writer + 16));
+    __tess_free(writer);
+    return;
+}
+
+fn rt_json_hex_digit(value: Int) -> Int {
+    if (value < 10) {
+        return 48 + value;
+    }
+    return 87 + value;
+}
+
+fn rt_json_writer_put_json_string(writer: Int, value: Int) -> Bool {
+    if (!rt_json_writer_put_byte(writer, 34)) {
+        return false;
+    }
+    let data: Int = rt_json_str_data(value);
+    let count: Int = rt_json_str_len(value);
+    var index: Int = 0;
+    while (index < count) {
+        let byte: Int = rt_json_byte(data + index);
+        if (byte == 34) {
+            if (!rt_json_writer_put_byte(writer, 92)) {
+                return false;
+            }
+            if (!rt_json_writer_put_byte(writer, 34)) {
+                return false;
+            }
+        } else if (byte == 92) {
+            if (!rt_json_writer_put_byte(writer, 92)) {
+                return false;
+            }
+            if (!rt_json_writer_put_byte(writer, 92)) {
+                return false;
+            }
+        } else if (byte == 8) {
+            if (!rt_json_writer_put_byte(writer, 92)) {
+                return false;
+            }
+            if (!rt_json_writer_put_byte(writer, 98)) {
+                return false;
+            }
+        } else if (byte == 12) {
+            if (!rt_json_writer_put_byte(writer, 92)) {
+                return false;
+            }
+            if (!rt_json_writer_put_byte(writer, 102)) {
+                return false;
+            }
+        } else if (byte == 10) {
+            if (!rt_json_writer_put_byte(writer, 92)) {
+                return false;
+            }
+            if (!rt_json_writer_put_byte(writer, 110)) {
+                return false;
+            }
+        } else if (byte == 13) {
+            if (!rt_json_writer_put_byte(writer, 92)) {
+                return false;
+            }
+            if (!rt_json_writer_put_byte(writer, 114)) {
+                return false;
+            }
+        } else if (byte == 9) {
+            if (!rt_json_writer_put_byte(writer, 92)) {
+                return false;
+            }
+            if (!rt_json_writer_put_byte(writer, 116)) {
+                return false;
+            }
+        } else if (byte < 32) {
+            if (!rt_json_writer_put_byte(writer, 92)) {
+                return false;
+            }
+            if (!rt_json_writer_put_byte(writer, 117)) {
+                return false;
+            }
+            if (!rt_json_writer_put_byte(writer, 48)) {
+                return false;
+            }
+            if (!rt_json_writer_put_byte(writer, 48)) {
+                return false;
+            }
+            if (!rt_json_writer_put_byte(writer, rt_json_hex_digit(byte / 16))) {
+                return false;
+            }
+            if (!rt_json_writer_put_byte(writer, rt_json_hex_digit(byte % 16))) {
+                return false;
+            }
+        } else {
+            if (!rt_json_writer_put_byte(writer, byte)) {
+                return false;
+            }
+        }
+        index = index + 1;
+    }
+    return rt_json_writer_put_byte(writer, 34);
+}
+
+fn rt_json_emit(writer: Int, node: Int) -> Bool {
+    let kind: Int = rt_json_load(node);
+    if (kind == 0) {
+        return rt_json_writer_put_text(writer, "null");
+    }
+    if (kind == 1) {
+        if (rt_json_load(node + 8) == 1) {
+            return rt_json_writer_put_text(writer, "true");
+        }
+        return rt_json_writer_put_text(writer, "false");
+    }
+    if (kind == 2) {
+        let text: Int = rt_json_load(node + 8);
+        return rt_json_writer_put_bytes(writer, rt_json_str_data(text), rt_json_str_len(text));
+    }
+    if (kind == 3) {
+        return rt_json_writer_put_json_string(writer, rt_json_load(node + 8));
+    }
+    let container: Int = rt_json_load(node + 8);
+    let count: Int = rt_json_load(container);
+    let data: Int = rt_json_load(container + 8);
+    if (kind == 4) {
+        if (!rt_json_writer_put_byte(writer, 91)) {
+            return false;
+        }
+        var index: Int = 0;
+        while (index < count) {
+            if (index > 0) {
+                if (!rt_json_writer_put_byte(writer, 44)) {
+                    return false;
+                }
+            }
+            if (!rt_json_emit(writer, rt_json_load(data + index * 8))) {
+                return false;
+            }
+            index = index + 1;
+        }
+        return rt_json_writer_put_byte(writer, 93);
+    }
+    if (kind == 5) {
+        if (!rt_json_writer_put_byte(writer, 123)) {
+            return false;
+        }
+        var index: Int = 0;
+        while (index < count) {
+            if (index > 0) {
+                if (!rt_json_writer_put_byte(writer, 44)) {
+                    return false;
+                }
+            }
+            let key: Int = rt_json_load(data + index * 16);
+            if (!rt_json_writer_put_json_string(writer, key)) {
+                return false;
+            }
+            if (!rt_json_writer_put_byte(writer, 58)) {
+                return false;
+            }
+            if (!rt_json_emit(writer, rt_json_load(data + index * 16 + 8))) {
+                return false;
+            }
+            index = index + 1;
+        }
+        return rt_json_writer_put_byte(writer, 125);
+    }
+    return false;
+}
+
+/// Re-encode a parsed document compactly. Numbers keep their source token
+/// text; strings use minimal escaping; object members keep source order.
+pub fn tess_json_stringify(value: Int) -> Int {
+    if (value == 0) {
+        rt_json_plain_error("invalid value");
+        return 0;
+    }
+    let writer: Int = rt_json_writer_new();
+    if (writer == 0) {
+        rt_json_plain_error("out of memory");
+        return 0;
+    }
+    if (!rt_json_emit(writer, value)) {
+        rt_json_writer_discard(writer);
+        rt_json_plain_error("out of memory");
+        return 0;
+    }
+    let text: Int = rt_json_writer_finish(writer);
+    if (text == 0) {
+        rt_json_plain_error("out of memory");
+    }
+    return text;
+}

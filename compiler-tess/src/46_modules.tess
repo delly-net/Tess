@@ -30,7 +30,7 @@ import std::string;
 pub fn mod_is_builtin_std(name: String) -> Bool {
     return name == "cli" || name == "fs" || name == "io" || name == "process"
         || name == "path" || name == "string" || name == "vec" || name == "map"
-        || name == "dynlib";
+        || name == "dynlib" || name == "json";
 }
 
 pub fn mod_index_of(items: [String], value: String) -> Int {
