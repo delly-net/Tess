@@ -1,0 +1,126 @@
+import std::map;
+
+struct Inner {
+    pub var m: Map<Int, Int>,
+}
+
+struct Outer {
+    pub var inner: Inner,
+}
+
+struct Bags {
+    pub var xs: [Map<Int, Int>],
+}
+
+fn make_map(base: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(base, base * 10);
+    m.insert(base + 1, (base + 1) * 10);
+    return m;
+}
+
+fn return_nested(base: Int) -> Option<Option<Map<Int, Int>>> {
+    let m = make_map(base);
+    let inner: Option<Map<Int, Int>> = some(m);
+    return some(inner);
+}
+
+fn return_result(base: Int) -> Result<Option<Map<Int, Int>>, Map<Int, Int>> {
+    let m = make_map(base);
+    return ok(some(m));
+}
+
+fn main() -> Unit {
+    // struct-in-struct: owned literal released when the local leaves scope.
+    {
+        let o = Outer { inner: Inner { m: make_map(1) } };
+        print(format("outer {} {}\n", o.inner.m.get(1).unwrap(),
+            o.inner.m.len()));
+    }
+
+    // Aliased struct carrying a nested map: each binding owns a snapshot.
+    let inner = Inner { m: make_map(2) };
+    let o1 = Outer { inner: inner };
+    let o2 = o1;
+    print(format("alias {} {}\n", o1.inner.m.get(2).unwrap(),
+        o2.inner.m.get(2).unwrap()));
+
+    // Struct containing a `[Map]` field.
+    {
+        let m1 = make_map(3);
+        let bags = Bags { xs: [m1] };
+        print(format("bags {} {}\n", bags.xs.len(),
+            bags.xs[0].get(3).unwrap()));
+        let bags2 = bags;
+        print(format("bags2 {}\n", bags2.xs[0].get(4).unwrap()));
+    }
+
+    // Option<Option<Map>>: nested enum payloads retain/release by tag.
+    {
+        let nested = return_nested(5);
+        match (nested) {
+            case some(inner_opt) => {
+                match (inner_opt) {
+                    case some(m) => {
+                        print(format("nested {} {}\n", m.get(5).unwrap(),
+                            m.get(6).unwrap()));
+                    }
+                    case none => {
+                        print("nested none\n");
+                    }
+                }
+            }
+            case none => {
+                print("nested outer none\n");
+            }
+        }
+    }
+
+    // Result<Option<Map>, Map>: both branches carry maps.
+    {
+        let r = return_result(7);
+        match (r) {
+            case ok(payload) => {
+                match (payload) {
+                    case some(m) => {
+                        print(format("result {} {}\n", m.get(7).unwrap(),
+                            m.len()));
+                    }
+                    case none => {
+                        print("result none\n");
+                    }
+                }
+            }
+            case err(m) => {
+                print("result err\n");
+            }
+        }
+    }
+
+    // slice() returns a freshly owned `[Map]` buffer.
+    {
+        let xs: [Map<Int, Int>] = [make_map(9), make_map(11), make_map(13)];
+        let part = xs.slice(0, 2);
+        print(format("slice {} {}\n", part.len(),
+            part[1].get(12).unwrap()));
+    }
+
+    // Nested aggregates inside a loop release on every iteration.
+    var i = 0;
+    while (i < 3) {
+        let o = Outer { inner: Inner { m: make_map(i + 20) } };
+        print(format("loop {} {}\n", o.inner.m.get(i + 20).unwrap(),
+            o.inner.m.len()));
+        i += 1;
+    }
+
+    // Nested mutation is leak-safe; the observed values stay correct.
+    var mutable = Outer { inner: Inner { m: make_map(30) } };
+    mutable.inner.m = make_map(40);
+    mutable.inner.m.insert(41, 410);
+    print(format("mutate {} {}\n", mutable.inner.m.get(40).unwrap(),
+        mutable.inner.m.get(41).unwrap()));
+
+    print("done\n");
+    return;
+}

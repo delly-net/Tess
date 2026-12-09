@@ -1,0 +1,44 @@
+import std::map;
+
+struct Inner {
+    pub var m: Map<Int, Int>,
+}
+
+struct Outer {
+    pub var inner: Inner,
+}
+
+struct Bags {
+    pub var xs: [Map<Int, Int>],
+}
+
+fn main() -> Unit {
+    var i = 0;
+    while (i < 200000) {
+        let o = Outer { inner: Inner { m: Map::new() } };
+        o.inner.m.insert(1, i);
+
+        let m1: Map<Int, Int> = Map::new();
+        let xs: [Map<Int, Int>] = [m1];
+        let bags = Bags { xs: xs };
+        bags.xs[0].insert(2, i);
+
+        let m2: Map<Int, Int> = Map::new();
+        let inner: Option<Option<Map<Int, Int>>> = some(some(m2));
+        match (inner) {
+            case some(opt) => {
+                match (opt) {
+                    case some(m) => {
+                        m.insert(3, i);
+                    }
+                    case none => {}
+                }
+            }
+            case none => {}
+        }
+
+        i += 1;
+    }
+    print("reclaimed\n");
+    return;
+}

@@ -206,11 +206,13 @@ pub struct MirVar {
     /// Aggregate-carried map ownership kind (v0.5 M23C 38th slice):
     /// 0 none, 1 struct snapshots, 2 enum/Option/Result payloads, 3 `[Map]`.
     pub var agg: Int,
-    /// Direct `Map` field names and their hidden snapshot slots/types for a
-    /// struct binding (parallel arrays, kind 1 only).
+    /// Map leaf paths and their hidden snapshot slots/types for a struct
+    /// binding (parallel arrays, kind 1 only). `snap_kinds` mirrors the
+    /// reference `LeafKind`: 0 Map, 1 Array, 2 Enum (v0.5 M23C 39th slice).
     pub var snap_fields: [String],
     pub var snap_slots: [Int],
     pub var snap_tys: [mir::MirTy],
+    pub var snap_kinds: [Int],
     /// A mutable struct escaped into a container or user call; its snapshot is
     /// intentionally not released.
     pub var escaped: Bool,
@@ -224,21 +226,28 @@ pub struct MirLoop {
     pub var depth: Int,
 }
 
-/// One direct `Map` field of a struct (v0.5 M23C 38th slice).
+/// One `Map` leaf reachable through a struct's fields (v0.5 M23C 39th slice).
+/// Direct leaves have a single offset/step, matching the 38th slice.
 pub struct MirMapField {
+    /// Joined field path (`inner_m`), or the direct field name.
     pub var name: String,
-    pub var offset: Int,
+    pub var offsets: [Int],
+    pub var step_tys: [mir::MirTy],
+    /// 0 Map, 1 Array (`[Map]` shell), 2 Enum/`Option`/`Result` payload.
+    pub var kind: Int,
     pub var ty: mir::MirTy,
 }
 
-/// One enum variant whose direct payloads contain `Map` (M23C 38th slice).
+/// One enum variant whose payloads carry maps (M23C 38th/39th slices).
 pub struct MirEnumMapVariant {
     pub var tag: Int,
     pub var indices: [Int],
     pub var tys: [mir::MirTy],
+    /// Parallel to `indices`/`tys`: 0 Map, 1 nested enum payload.
+    pub var kinds: [Int],
 }
 
-/// Result of classifying an aggregate binding (M23C 38th slice).
+/// Result of classifying an aggregate binding (M23C 38th/39th slices).
 pub struct MirAggSetup {
     pub var value: Int,
     /// 0 none, 1 struct, 2 enum, 3 map array.
@@ -246,6 +255,7 @@ pub struct MirAggSetup {
     pub var fields: [String],
     pub var slots: [Int],
     pub var tys: [mir::MirTy],
+    pub var kinds: [Int],
 }
 
 /// Resolved receiver of a method call (v0.5 M23C twenty-first slice).
@@ -3056,13 +3066,71 @@ fn emit_map_release_slot(self: &var Self, slot: Int, ty: mir::MirTy) -> Unit {
     return;
 }
 
-/// Direct `Map` fields of a struct type with byte offsets (M23C 38th slice).
-pub fn struct_direct_map_fields(self: &Self, ty: mir::MirTy) -> [MirMapField] {
+/// Recursively collect `Map` leaves reachable through a struct's fields
+/// (M23C 39th slice). Recursive type cycles and nesting beyond depth 8 stop
+/// expanding (those deeper maps stay leaked).
+pub fn struct_map_leaves(self: &Self, ty: mir::MirTy) -> [MirMapField] {
     var out: [MirMapField] = [];
+    if (!is_struct_value_ty(ty)) {
+        return out;
+    }
+    var names: [String] = [];
+    var offsets: [Int] = [];
+    var step_tys: [mir::MirTy] = [];
+    var visiting: [String] = [];
+    return self.collect_struct_map_leaves(ty, names, offsets, step_tys,
+        visiting, 0);
+}
+
+/// True when an aggregate binding (not a bare `Map`) owns map leaves that must
+/// be snapshotted/released (M23C 39th slice).
+pub fn aggregate_carries_map_ty(self: &Self, ty: mir::MirTy) -> Bool {
+    if (is_map_ty(ty)) {
+        return false;
+    }
+    if (is_map_array_ty(ty)) {
+        return true;
+    }
+    if (is_struct_value_ty(ty)) {
+        return self.struct_map_leaves(ty).len() > 0;
+    }
+    return self.enum_carried_payloads(ty).len() > 0;
+}
+
+fn collect_struct_map_leaves(self: &Self, ty: mir::MirTy, names: [String],
+        offsets: [Int], step_tys: [mir::MirTy], visiting: [String],
+        depth: Int) -> [MirMapField] {
+    var out: [MirMapField] = [];
+    if (depth > 8) {
+        return out;
+    }
+    if (is_map_ty(ty)) {
+        out.push(MirMapField { name: join_names(names), offsets: offsets,
+            step_tys: step_tys, kind: 0, ty: ty });
+        return out;
+    }
+    if (is_map_array_ty(ty)) {
+        out.push(MirMapField { name: join_names(names), offsets: offsets,
+            step_tys: step_tys, kind: 1, ty: ty });
+        return out;
+    }
     match (ty) {
         case MPtr(inner) => {
             match (inner) {
+                case MEnum(_) => {
+                    if (self.enum_carried_payloads(ty).len() > 0) {
+                        out.push(MirMapField { name: join_names(names),
+                            offsets: offsets, step_tys: step_tys, kind: 2,
+                            ty: ty });
+                    }
+                    return out;
+                }
                 case MStruct(name) => {
+                    if (contains_str(visiting, name)) {
+                        return out;
+                    }
+                    var next_visiting = visiting;
+                    next_visiting.push(name);
                     match (find_struct(self.structs, name)) {
                         case some(info) => {
                             let subst = self.struct_field_subst(info, name);
@@ -3075,12 +3143,19 @@ pub fn struct_direct_map_fields(self: &Self, ty: mir::MirTy) -> [MirMapField] {
                                 match (lower_type_expr_subst(info.fields[i].ty,
                                         self.structs, self.enums, self_ty, subst)) {
                                     case some(field_ty) => {
-                                        if (is_map_ty(field_ty)) {
-                                            out.push(MirMapField {
-                                                name: info.fields[i].name,
-                                                offset: i * 8,
-                                                ty: field_ty,
-                                            });
+                                        var next_names = names;
+                                        next_names.push(info.fields[i].name);
+                                        var next_offsets = offsets;
+                                        next_offsets.push(i * 8);
+                                        var next_steps = step_tys;
+                                        next_steps.push(field_ty);
+                                        let nested = self.collect_struct_map_leaves(
+                                            field_ty, next_names, next_offsets,
+                                            next_steps, next_visiting, depth + 1);
+                                        var n = 0;
+                                        while (n < nested.len()) {
+                                            out.push(nested[n]);
+                                            n = n + 1;
                                         }
                                     }
                                     case none => {}
@@ -3099,42 +3174,77 @@ pub fn struct_direct_map_fields(self: &Self, ty: mir::MirTy) -> [MirMapField] {
     return out;
 }
 
-/// Enum/Option/Result variants whose direct payload is a `Map` (M23C 38th).
-pub fn enum_direct_map_payloads(self: &Self, ty: mir::MirTy) -> [MirEnumMapVariant] {
+/// Enum/`Option`/`Result` variants whose payloads carry maps, recursing into
+/// nested enum payloads (M23C 39th slice).
+pub fn enum_carried_payloads(self: &Self, ty: mir::MirTy) -> [MirEnumMapVariant] {
+    var visiting: [String] = [];
+    return self.enum_carried_payloads_inner(ty, visiting, 0);
+}
+
+/// 0 none, 1 Map, 2 nested enum payload.
+fn enum_payload_spec(self: &Self, ty: mir::MirTy, visiting: [String],
+        depth: Int) -> Int {
+    if (is_map_ty(ty)) {
+        return 1;
+    }
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MEnum(_) => {
+                    if (self.enum_carried_payloads_inner(ty, visiting, depth).len() > 0) {
+                        return 2;
+                    }
+                }
+                default => {}
+            }
+        }
+        default => {}
+    }
+    return 0;
+}
+
+fn enum_carried_payloads_inner(self: &Self, ty: mir::MirTy,
+        visiting: [String], depth: Int) -> [MirEnumMapVariant] {
     var out: [MirEnumMapVariant] = [];
+    if (depth > 8) {
+        return out;
+    }
     match (ty) {
         case MPtr(inner) => {
             match (inner) {
                 case MEnum(name) => {
-                    let base = base_type_name(name);
-                    if (base == "Option") {
-                        match (canonical_type_args(name)) {
-                            case some(args) => {
-                                if (args.len() > 0 && is_map_ty(args[0])) {
-                                    var indices: [Int] = [0];
-                                    var tys: [mir::MirTy] = [args[0]];
-                                    out.push(MirEnumMapVariant {
-                                        tag: 0, indices: indices, tys: tys });
-                                }
-                            }
-                            case none => {}
-                        }
+                    if (contains_str(visiting, name)) {
                         return out;
                     }
-                    if (base == "Result") {
+                    var next_visiting = visiting;
+                    next_visiting.push(name);
+                    let base = base_type_name(name);
+                    if (base == "Option" || base == "Result") {
                         match (canonical_type_args(name)) {
                             case some(args) => {
-                                if (args.len() > 0 && is_map_ty(args[0])) {
-                                    var indices: [Int] = [0];
-                                    var tys: [mir::MirTy] = [args[0]];
-                                    out.push(MirEnumMapVariant {
-                                        tag: 0, indices: indices, tys: tys });
+                                if (args.len() > 0) {
+                                    let spec = self.enum_payload_spec(args[0],
+                                        next_visiting, depth + 1);
+                                    if (spec > 0) {
+                                        var indices: [Int] = [0];
+                                        var tys: [mir::MirTy] = [args[0]];
+                                        var kinds: [Int] = [spec];
+                                        out.push(MirEnumMapVariant { tag: 0,
+                                            indices: indices, tys: tys,
+                                            kinds: kinds });
+                                    }
                                 }
-                                if (args.len() > 1 && is_map_ty(args[1])) {
-                                    var indices2: [Int] = [0];
-                                    var tys2: [mir::MirTy] = [args[1]];
-                                    out.push(MirEnumMapVariant {
-                                        tag: 1, indices: indices2, tys: tys2 });
+                                if (base == "Result" && args.len() > 1) {
+                                    let spec = self.enum_payload_spec(args[1],
+                                        next_visiting, depth + 1);
+                                    if (spec > 0) {
+                                        var indices2: [Int] = [0];
+                                        var tys2: [mir::MirTy] = [args[1]];
+                                        var kinds2: [Int] = [spec];
+                                        out.push(MirEnumMapVariant { tag: 1,
+                                            indices: indices2, tys: tys2,
+                                            kinds: kinds2 });
+                                    }
                                 }
                             }
                             case none => {}
@@ -3168,15 +3278,20 @@ pub fn enum_direct_map_payloads(self: &Self, ty: mir::MirTy) -> [MirEnumMapVaria
                             while (vi < info.variants.len()) {
                                 var indices: [Int] = [];
                                 var tys: [mir::MirTy] = [];
+                                var kinds: [Int] = [];
                                 var pi = 0;
                                 while (pi < info.variants[vi].payload.len()) {
                                     match (lower_type_expr_subst(
                                             info.variants[vi].payload[pi],
                                             self.structs, self.enums, self_ty, subst)) {
                                         case some(payload_ty) => {
-                                            if (is_map_ty(payload_ty)) {
+                                            let spec = self.enum_payload_spec(
+                                                payload_ty, next_visiting,
+                                                depth + 1);
+                                            if (spec > 0) {
                                                 indices.push(pi);
                                                 tys.push(payload_ty);
+                                                kinds.push(spec);
                                             }
                                         }
                                         case none => {}
@@ -3184,8 +3299,9 @@ pub fn enum_direct_map_payloads(self: &Self, ty: mir::MirTy) -> [MirEnumMapVaria
                                     pi = pi + 1;
                                 }
                                 if (indices.len() > 0) {
-                                    out.push(MirEnumMapVariant {
-                                        tag: vi, indices: indices, tys: tys });
+                                    out.push(MirEnumMapVariant { tag: vi,
+                                        indices: indices, tys: tys,
+                                        kinds: kinds });
                                 }
                                 vi = vi + 1;
                             }
@@ -3242,35 +3358,36 @@ fn find_var_index(self: &Self, name: String) -> Int {
 /// Refresh the direct `Map` snapshot of a tracked struct binding after a
 /// field assignment `s.m = x` (v0.5 M23C 38th slice).
 fn update_struct_map_snapshot(self: &var Self, receiver: ast::Expr, field: String,
-        value: Int, map_ty: mir::MirTy) -> Unit {
+        value: Int, map_ty: mir::MirTy) -> Bool {
     match (receiver.kind) {
         case EPath(path) => {
             if (path.segments.len() != 1) {
-                return;
+                return false;
             }
             let index = self.find_var_index(path.segments[0].name);
             if (index < 0) {
-                return;
+                return false;
             }
             if (self.vars[index].agg != 1) {
-                return;
+                return false;
             }
             var j = 0;
             while (j < self.vars[index].snap_fields.len()) {
-                if (self.vars[index].snap_fields[j] == field) {
+                if (self.vars[index].snap_fields[j] == field
+                        && self.vars[index].snap_kinds[j] == 0) {
                     self.emit_map_release_slot(self.vars[index].snap_slots[j],
                         self.vars[index].snap_tys[j]);
                     let address = self.emit_stack_addr(
                         self.vars[index].snap_slots[j], map_ty);
                     self.emit(mir::MirInstr::IStore(map_ty, address, value));
-                    return;
+                    return true;
                 }
                 j = j + 1;
             }
         }
         default => {}
     }
-    return;
+    return false;
 }
 
 fn load_slot_value(self: &var Self, slot: Int, ty: mir::MirTy) -> Int {
@@ -3281,9 +3398,9 @@ fn load_slot_value(self: &var Self, slot: Int, ty: mir::MirTy) -> Int {
 }
 
 /// Tag dispatch that retains or releases direct `Map` payloads (M23C 38th).
-fn emit_enum_map_dispatch(self: &var Self, value: Int, ty: mir::MirTy,
+fn emit_enum_carried_dispatch(self: &var Self, value: Int, ty: mir::MirTy,
         retain: Bool) -> Unit {
-    let variants = self.enum_direct_map_payloads(ty);
+    let variants = self.enum_carried_payloads(ty);
     if (variants.len() == 0) {
         return;
     }
@@ -3311,7 +3428,10 @@ fn emit_enum_map_dispatch(self: &var Self, value: Int, ty: mir::MirTy,
             let payload = self.temp();
             self.emit(mir::MirInstr::IEnumPayload(payload, variant.tys[pi],
                 value, variant.indices[pi]));
-            if (retain) {
+            if (variant.kinds[pi] == 2) {
+                self.emit_enum_carried_dispatch(payload, variant.tys[pi],
+                    retain);
+            } else if (retain) {
                 self.emit_map_retain(payload);
             } else {
                 self.emit_map_release(payload);
@@ -3338,8 +3458,8 @@ fn store_carried_value(self: &var Self, value: Int, ty: mir::MirTy,
     return self.retain_carried_value(value, ty);
 }
 
-/// Retain the direct `Map` leaves carried by a composite value, cloning an
-/// array shell so the container owns a buffer reference (M23C 38th slice).
+/// Retain the map leaves reachable from a composite value, cloning an array
+/// shell so the container owns a buffer reference (M23C 38th/39th slices).
 fn retain_carried_value(self: &var Self, value: Int, ty: mir::MirTy) -> Int {
     if (is_map_ty(ty)) {
         self.emit_map_retain(value);
@@ -3348,20 +3468,35 @@ fn retain_carried_value(self: &var Self, value: Int, ty: mir::MirTy) -> Int {
     if (is_map_array_ty(ty)) {
         return self.clone_array_value(value, ty);
     }
-    let fields = self.struct_direct_map_fields(ty);
-    if (fields.len() > 0) {
+    if (is_struct_value_ty(ty)) {
+        let leaves = self.struct_map_leaves(ty);
         var i = 0;
-        while (i < fields.len()) {
-            let field = self.temp();
-            self.emit(mir::MirInstr::IFieldGet(field, fields[i].ty, value,
-                fields[i].offset));
-            self.emit_map_retain(field);
+        while (i < leaves.len()) {
+            let leaf = leaves[i];
+            var field = value;
+            var s = 0;
+            while (s < leaf.offsets.len()) {
+                let dst = self.temp();
+                self.emit(mir::MirInstr::IFieldGet(dst, leaf.step_tys[s],
+                    field, leaf.offsets[s]));
+                field = dst;
+                s = s + 1;
+            }
+            if (leaf.kind == 0) {
+                self.emit_map_retain(field);
+            } else if (leaf.kind == 1) {
+                // Bump the shared buffer reference count; the cloned shell is
+                // intentionally discarded (shells are leaked by design).
+                self.clone_array_value(field, leaf.ty);
+            } else if (leaf.kind == 2) {
+                self.emit_enum_carried_dispatch(field, leaf.ty, true);
+            }
             i = i + 1;
         }
         return value;
     }
-    if (self.enum_direct_map_payloads(ty).len() > 0) {
-        self.emit_enum_map_dispatch(value, ty, true);
+    if (self.enum_carried_payloads(ty).len() > 0) {
+        self.emit_enum_carried_dispatch(value, ty, true);
     }
     return value;
 }
@@ -3369,59 +3504,76 @@ fn retain_carried_value(self: &var Self, value: Int, ty: mir::MirTy) -> Int {
 /// Classify an aggregate binding and take ownership of its carried maps.
 fn setup_agg_binding(self: &var Self, ty: mir::MirTy, value: Int,
         owned: Bool) -> MirAggSetup {
-    let fields = self.struct_direct_map_fields(ty);
-    if (fields.len() > 0) {
-        var names: [String] = [];
-        var slots: [Int] = [];
-        var tys: [mir::MirTy] = [];
-        var i = 0;
-        while (i < fields.len()) {
-            let field = self.temp();
-            self.emit(mir::MirInstr::IFieldGet(field, fields[i].ty, value,
-                fields[i].offset));
-            if (!owned) {
-                self.emit_map_retain(field);
+    var no_fields: [String] = [];
+    var no_slots: [Int] = [];
+    var no_tys: [mir::MirTy] = [];
+    var no_kinds: [Int] = [];
+    if (is_struct_value_ty(ty)) {
+        let leaves = self.struct_map_leaves(ty);
+        if (leaves.len() > 0) {
+            var names: [String] = [];
+            var slots: [Int] = [];
+            var tys: [mir::MirTy] = [];
+            var kinds: [Int] = [];
+            var i = 0;
+            while (i < leaves.len()) {
+                let leaf = leaves[i];
+                var field = value;
+                var s = 0;
+                while (s < leaf.offsets.len()) {
+                    let dst = self.temp();
+                    self.emit(mir::MirInstr::IFieldGet(dst, leaf.step_tys[s],
+                        field, leaf.offsets[s]));
+                    field = dst;
+                    s = s + 1;
+                }
+                var stored = field;
+                if (leaf.kind == 0) {
+                    if (!owned) {
+                        self.emit_map_retain(field);
+                    }
+                } else if (leaf.kind == 1) {
+                    if (!owned) {
+                        stored = self.clone_array_value(field, leaf.ty);
+                    }
+                } else if (leaf.kind == 2) {
+                    if (!owned) {
+                        self.emit_enum_carried_dispatch(field, leaf.ty, true);
+                    }
+                }
+                let slot = self.alloc_slot(leaf.ty, "snap_" + leaf.name);
+                let addr = self.emit_stack_addr(slot, leaf.ty);
+                self.emit(mir::MirInstr::IStore(leaf.ty, addr, stored));
+                names.push(leaf.name);
+                slots.push(slot);
+                tys.push(leaf.ty);
+                kinds.push(leaf.kind);
+                i = i + 1;
             }
-            let slot = self.alloc_slot(fields[i].ty, "snap_" + fields[i].name);
-            let addr = self.emit_stack_addr(slot, fields[i].ty);
-            self.emit(mir::MirInstr::IStore(fields[i].ty, addr, field));
-            names.push(fields[i].name);
-            slots.push(slot);
-            tys.push(fields[i].ty);
-            i = i + 1;
+            return MirAggSetup { value: value, kind: 1, fields: names,
+                slots: slots, tys: tys, kinds: kinds };
         }
-        return MirAggSetup { value: value, kind: 1, fields: names,
-            slots: slots, tys: tys };
     }
-    if (self.enum_direct_map_payloads(ty).len() > 0) {
+    if (self.enum_carried_payloads(ty).len() > 0) {
         if (!owned) {
-            self.emit_enum_map_dispatch(value, ty, true);
+            self.emit_enum_carried_dispatch(value, ty, true);
         }
-        var no_fields: [String] = [];
-        var no_slots: [Int] = [];
-        var no_tys: [mir::MirTy] = [];
         return MirAggSetup { value: value, kind: 2, fields: no_fields,
-            slots: no_slots, tys: no_tys };
+            slots: no_slots, tys: no_tys, kinds: no_kinds };
     }
     if (is_map_array_ty(ty)) {
         var stored = value;
         if (!owned) {
             stored = self.clone_array_value(value, ty);
         }
-        var no_fields: [String] = [];
-        var no_slots: [Int] = [];
-        var no_tys: [mir::MirTy] = [];
         return MirAggSetup { value: stored, kind: 3, fields: no_fields,
-            slots: no_slots, tys: no_tys };
+            slots: no_slots, tys: no_tys, kinds: no_kinds };
     }
-    var no_fields: [String] = [];
-    var no_slots: [Int] = [];
-    var no_tys: [mir::MirTy] = [];
     return MirAggSetup { value: value, kind: 0, fields: no_fields,
-        slots: no_slots, tys: no_tys };
+        slots: no_slots, tys: no_tys, kinds: no_kinds };
 }
 
-/// Release one aggregate binding's carried maps (M23C 38th slice).
+/// Release one aggregate binding's carried maps (M23C 38th/39th slices).
 fn release_agg_var(self: &var Self, binding: MirVar) -> Unit {
     if (binding.escaped) {
         return;
@@ -3430,13 +3582,32 @@ fn release_agg_var(self: &var Self, binding: MirVar) -> Unit {
         var i = binding.snap_slots.len();
         while (i > 0) {
             i = i - 1;
-            self.emit_map_release_slot(binding.snap_slots[i], binding.snap_tys[i]);
+            let kind = binding.snap_kinds[i];
+            if (kind == 0) {
+                self.emit_map_release_slot(binding.snap_slots[i],
+                    binding.snap_tys[i]);
+            } else if (kind == 1) {
+                let value = self.load_slot_value(binding.snap_slots[i],
+                    binding.snap_tys[i]);
+                var args: [Int] = [];
+                args.push(value);
+                self.emit(mir::MirInstr::ICall(none, "tess_array_release",
+                    args, mir::MirTy::MUnit));
+                let unit = self.temp();
+                self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
+                    mir::Const::CUnit));
+            } else if (kind == 2) {
+                let value = self.load_slot_value(binding.snap_slots[i],
+                    binding.snap_tys[i]);
+                self.emit_enum_carried_dispatch(value, binding.snap_tys[i],
+                    false);
+            }
         }
         return;
     }
     if (binding.agg == 2) {
         let value = self.load_slot_value(binding.slot, binding.ty);
-        self.emit_enum_map_dispatch(value, binding.ty, false);
+        self.emit_enum_carried_dispatch(value, binding.ty, false);
         return;
     }
     if (binding.agg == 3) {
@@ -3547,6 +3718,48 @@ pub fn fail(self: &var Self, message: String, span: ast::Span) -> Unit {
 
 }
 
+/// True for a struct value (not the opaque `Map` struct).
+pub fn is_struct_value_ty(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MStruct(_) => {}
+                default => { return false; }
+            }
+            if (is_map_ty(ty)) {
+                return false;
+            }
+            return true;
+        }
+        default => { return false; }
+    }
+    return false;
+}
+
+fn contains_str(items: [String], value: String) -> Bool {
+    var i = 0;
+    while (i < items.len()) {
+        if (items[i] == value) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn join_names(names: [String]) -> String {
+    var out = "";
+    var i = 0;
+    while (i < names.len()) {
+        if (i > 0) {
+            out = out + "_";
+        }
+        out = out + names[i];
+        i = i + 1;
+    }
+    return out;
+}
+
 /// True for `ptr<[Map]>` / `ptr<[Map; N]>` values (M23C 38th slice).
 pub fn is_map_array_ty(ty: mir::MirTy) -> Bool {
     match (array_element_ty(ty)) {
@@ -3585,10 +3798,28 @@ fn root_path_name(expr: ast::Expr) -> String? {
     return none;
 }
 
+/// A `[Map]` value produced by a call/method (`slice`) or literal owns a fresh
+/// shell/buffer reference; a path/field/index read is borrowed (M23C 39th).
+fn array_expr_owned(expr: ast::Expr) -> Bool {
+    match (expr.kind) {
+        case ECall(_, _) => { return true; }
+        case EMethod(_, _, _) => { return true; }
+        case EArray(_) => { return true; }
+        case EArrayRepeat(_, _) => { return true; }
+        case ETry(_) => { return true; }
+        case EParen(inner) => { return array_expr_owned(inner); }
+        default => {}
+    }
+    return false;
+}
+
 /// Whether the source expression transfers (owns) the value being stored.
 fn value_expr_owned(expr: ast::Expr, ty: mir::MirTy) -> Bool {
     if (is_map_ty(ty)) {
         return map_expr_owned(expr);
+    }
+    if (is_map_array_ty(ty)) {
+        return array_expr_owned(expr);
     }
     return agg_expr_owned(expr);
 }
@@ -9874,22 +10105,22 @@ pub fn lower_let(
                 case some(actual) => {
                     let slot = self.alloc_slot(actual, name.name);
                     let owned_map = is_map_ty(actual);
-                    let composite = self.struct_direct_map_fields(actual).len() > 0
-                        || self.enum_direct_map_payloads(actual).len() > 0
-                        || is_map_array_ty(actual);
+                    let composite = self.aggregate_carries_map_ty(actual);
                     var stored = value_reg;
                     var agg = 0;
                     var snap_fields: [String] = [];
                     var snap_slots: [Int] = [];
                     var snap_tys: [mir::MirTy] = [];
+                    var snap_kinds: [Int] = [];
                     if (composite) {
                         let setup = self.setup_agg_binding(actual, value_reg,
-                            agg_expr_owned(value));
+                            value_expr_owned(value, actual));
                         stored = setup.value;
                         agg = setup.kind;
                         snap_fields = setup.fields;
                         snap_slots = setup.slots;
                         snap_tys = setup.tys;
+                        snap_kinds = setup.kinds;
                     } else {
                         // `let b = a` copies the array value (M24 third slice).
                         stored = self.clone_array_value(value_reg, actual);
@@ -9898,7 +10129,7 @@ pub fn lower_let(
                         val_ty: actual, slot: slot, owned_map: owned_map,
                         agg: agg, snap_fields: snap_fields,
                         snap_slots: snap_slots, snap_tys: snap_tys,
-                        escaped: false });
+                        snap_kinds: snap_kinds, escaped: false });
                     // Copying a borrowed map adds one owner; a call result is
                     // transferred as is (M23C thirty-seventh slice).
                     if (owned_map && !map_expr_owned(value)) {
@@ -10048,8 +10279,12 @@ pub fn lower_assign(
                         if (target_field) {
                             match (target_receiver) {
                                 case some(receiver) => {
-                                    self.update_struct_map_snapshot(receiver,
-                                        target_field_name, stored, place.ty);
+                                    if (!self.update_struct_map_snapshot(receiver,
+                                            target_field_name, stored, place.ty)) {
+                                        // A nested field target cannot rewrite
+                                        // the root snapshot; it escapes.
+                                        self.mark_struct_escape(target);
+                                    }
                                 }
                                 case none => {}
                             }
@@ -10059,17 +10294,16 @@ pub fn lower_assign(
                                 place.address));
                             self.emit_map_release(old);
                         }
-                    } else if (op == "=" && (self.struct_direct_map_fields(place.ty).len() > 0
-                            || self.enum_direct_map_payloads(place.ty).len() > 0
-                            || is_map_array_ty(place.ty))) {
+                    } else if (op == "=" && self.aggregate_carries_map_ty(place.ty)) {
                         if (target_field) {
                             self.mark_struct_escape(value);
+                            self.mark_struct_escape(target);
                             let owned = value_expr_owned(value, place.ty);
                             stored = self.store_carried_value(stored, place.ty, owned);
                         } else if (target_name != "") {
                             let index = self.find_var_index(target_name);
                             if (index >= 0) {
-                                let owned = agg_expr_owned(value);
+                                let owned = value_expr_owned(value, place.ty);
                                 let setup = self.setup_agg_binding(place.ty,
                                     stored, owned);
                                 stored = setup.value;
@@ -10078,11 +10312,13 @@ pub fn lower_assign(
                                 let old_escaped = self.vars[index].escaped;
                                 var old_snap_slots: [Int] = [];
                                 var old_snap_tys: [mir::MirTy] = [];
+                                var old_snap_kinds: [Int] = [];
                                 if (self.vars[index].agg == 1) {
                                     var k = 0;
                                     while (k < self.vars[index].snap_slots.len()) {
                                         old_snap_slots.push(self.vars[index].snap_slots[k]);
                                         old_snap_tys.push(self.vars[index].snap_tys[k]);
+                                        old_snap_kinds.push(self.vars[index].snap_kinds[k]);
                                         k = k + 1;
                                     }
                                 }
@@ -10090,12 +10326,35 @@ pub fn lower_assign(
                                     var k = old_snap_slots.len();
                                     while (k > 0) {
                                         k = k - 1;
-                                        self.emit_map_release_slot(old_snap_slots[k],
-                                            old_snap_tys[k]);
+                                        let kind = old_snap_kinds[k];
+                                        if (kind == 0) {
+                                            self.emit_map_release_slot(
+                                                old_snap_slots[k],
+                                                old_snap_tys[k]);
+                                        } else if (kind == 1) {
+                                            let old = self.load_slot_value(
+                                                old_snap_slots[k],
+                                                old_snap_tys[k]);
+                                            var old_args: [Int] = [];
+                                            old_args.push(old);
+                                            self.emit(mir::MirInstr::ICall(none,
+                                                "tess_array_release", old_args,
+                                                mir::MirTy::MUnit));
+                                            let unit = self.temp();
+                                            self.emit(mir::MirInstr::IConst(unit,
+                                                mir::MirTy::MUnit,
+                                                mir::Const::CUnit));
+                                        } else if (kind == 2) {
+                                            let old = self.load_slot_value(
+                                                old_snap_slots[k],
+                                                old_snap_tys[k]);
+                                            self.emit_enum_carried_dispatch(
+                                                old, old_snap_tys[k], false);
+                                        }
                                     }
                                     if (self.vars[index].agg == 2) {
                                         let old = self.load_slot_value(slot, old_ty);
-                                        self.emit_enum_map_dispatch(old, old_ty, false);
+                                        self.emit_enum_carried_dispatch(old, old_ty, false);
                                     } else if (self.vars[index].agg == 3) {
                                         let old = self.load_slot_value(slot, old_ty);
                                         var old_args: [Int] = [];
@@ -10112,6 +10371,7 @@ pub fn lower_assign(
                                 self.vars[index].snap_fields = setup.fields;
                                 self.vars[index].snap_slots = setup.slots;
                                 self.vars[index].snap_tys = setup.tys;
+                                self.vars[index].snap_kinds = setup.kinds;
                                 self.vars[index].escaped = false;
                             }
                         }
@@ -10225,10 +10485,11 @@ pub fn lower_for_range(
     var no_fields: [String] = [];
     var no_slots: [Int] = [];
     var no_tys: [mir::MirTy] = [];
+    var no_kinds: [Int] = [];
     self.vars.push(MirVar { name: loop_var.name, ty: mir::MirTy::MI64,
         val_ty: mir::MirTy::MI64, slot: slot, owned_map: false,
         agg: 0, snap_fields: no_fields, snap_slots: no_slots,
-        snap_tys: no_tys, escaped: false });
+        snap_tys: no_tys, snap_kinds: no_kinds, escaped: false });
     let var_addr = self.emit_stack_addr(slot, mir::MirTy::MI64);
     self.emit(mir::MirInstr::IStore(mir::MirTy::MI64, var_addr, start_value));
 
@@ -10325,10 +10586,11 @@ pub fn lower_for_array(
     var no_fields: [String] = [];
     var no_slots: [Int] = [];
     var no_tys: [mir::MirTy] = [];
+    var no_kinds: [Int] = [];
     self.vars.push(MirVar { name: loop_var.name, ty: elem_ty,
         val_ty: elem_ty, slot: var_slot, owned_map: false,
         agg: 0, snap_fields: no_fields, snap_slots: no_slots,
-        snap_tys: no_tys, escaped: false });
+        snap_tys: no_tys, snap_kinds: no_kinds, escaped: false });
     let zero = self.temp();
     self.emit(mir::MirInstr::IConst(zero, mir::MirTy::MI64, mir::Const::CInt(0)));
     let index_addr = self.emit_stack_addr(index_slot, mir::MirTy::MI64);
@@ -10661,15 +10923,15 @@ pub fn lower_match(
             var snap_fields: [String] = [];
             var snap_slots: [Int] = [];
             var snap_tys: [mir::MirTy] = [];
-            let composite = self.struct_direct_map_fields(ty).len() > 0
-                || self.enum_direct_map_payloads(ty).len() > 0
-                || is_map_array_ty(ty);
+            var snap_kinds: [Int] = [];
+            let composite = self.aggregate_carries_map_ty(ty);
             if (composite) {
                 let setup = self.setup_agg_binding(ty, bound_value, false);
                 agg = setup.kind;
                 snap_fields = setup.fields;
                 snap_slots = setup.slots;
                 snap_tys = setup.tys;
+                snap_kinds = setup.kinds;
                 if (setup.value != bound_value) {
                     let address = self.emit_stack_addr(slot, ty);
                     self.emit(mir::MirInstr::IStore(ty, address, setup.value));
@@ -10685,6 +10947,7 @@ pub fn lower_match(
                 snap_fields: snap_fields,
                 snap_slots: snap_slots,
                 snap_tys: snap_tys,
+                snap_kinds: snap_kinds,
                 escaped: false,
             });
             bi = bi + 1;
@@ -10993,13 +11256,11 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                                 self.emit_map_retain(reg);
                             }
                         }
-                    } else if (self.struct_direct_map_fields(ret).len() > 0
-                            || self.enum_direct_map_payloads(ret).len() > 0
-                            || is_map_array_ty(ret)) {
+                    } else if (self.aggregate_carries_map_ty(ret)) {
                         // An owned local transfers its aggregate reference;
                         // a borrowed value retains/clones carried maps (M23C
-                        // thirty-eighth slice).
-                        if (agg_expr_owned(item)) {
+                        // 38th/39th slices).
+                        if (value_expr_owned(item, ret)) {
                             match (item.kind) {
                                 case EPath(path) => {
                                     if (path.segments.len() == 1) {
@@ -11121,10 +11382,11 @@ pub fn lower_function_mir(
         var no_fields: [String] = [];
         var no_slots: [Int] = [];
         var no_tys: [mir::MirTy] = [];
+        var no_kinds: [Int] = [];
         self.vars.push(MirVar { name: params[p].name, ty: params[p].ty,
             val_ty: val_ty, slot: slot, owned_map: false,
             agg: 0, snap_fields: no_fields, snap_slots: no_slots,
-            snap_tys: no_tys, escaped: false });
+            snap_tys: no_tys, snap_kinds: no_kinds, escaped: false });
         p = p + 1;
     }
     // `source_loc` markers are always emitted (v0.5 M24 fourth slice) so panic
@@ -11608,6 +11870,7 @@ pub fn lower_lambda(
         var no_fields: [String] = [];
         var no_slots: [Int] = [];
         var no_tys: [mir::MirTy] = [];
+        var no_kinds: [Int] = [];
         child.vars.push(MirVar {
             name: mir_params[p].name,
             ty: mir_params[p].ty,
@@ -11618,6 +11881,7 @@ pub fn lower_lambda(
             snap_fields: no_fields,
             snap_slots: no_slots,
             snap_tys: no_tys,
+            snap_kinds: no_kinds,
             escaped: false,
         });
         p = p + 1;

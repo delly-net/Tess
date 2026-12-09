@@ -847,20 +847,64 @@ struct VarInfo {
     escaped: bool,
 }
 
-/// Aggregate-carried `Map` ownership for one binding (M23C 38th slice).
+/// Aggregate-carried `Map` ownership for one binding (M23C 38th/39th slices).
 #[derive(Clone, Default)]
 enum AggKind {
     /// The binding does not own aggregate-carried maps.
     #[default]
     None,
-    /// A struct with direct `Map` fields; each field's value is snapshotted in
-    /// a hidden slot at binding time and released from that snapshot.
-    Struct(Vec<(String, SlotId, MirTy)>),
-    /// An enum/`Option`/`Result` with direct `Map` payloads; released by tag.
+    /// A struct with `Map` leaves reachable through its fields; each leaf's
+    /// value is snapshotted in a hidden slot at binding time and released from
+    /// that snapshot.
+    Struct(Vec<AggSnapshot>),
+    /// An enum/`Option`/`Result` with `Map` payloads (including nested enum
+    /// payloads); released by tag.
     Enum,
     /// An array whose element type is directly `Map`; released through the
     /// shared buffer reference count.
     Array,
+}
+
+/// The runtime leaf kind carried by a struct or enum aggregate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeafKind {
+    /// One `Map<K, V>` pointer.
+    Map,
+    /// A directly `[Map]` 16-byte array shell.
+    Array,
+    /// An enum/`Option`/`Result` carrying a map payload.
+    Enum,
+}
+
+/// One hidden snapshot of a `Map` leaf owned by a struct binding (M23C 39th
+/// slice). `names` records the field path from the binding root so a direct
+/// `s.m = x` update can find it again.
+#[derive(Clone)]
+struct AggSnapshot {
+    names: Vec<String>,
+    slot: SlotId,
+    kind: LeafKind,
+    ty: MirTy,
+}
+
+/// One `Map` leaf reachable through a struct's fields, with the field-access
+/// chain needed to extract it (M23C 39th slice).
+#[derive(Clone)]
+struct MapLeaf {
+    names: Vec<String>,
+    /// `(offset, field type)` for each step, outermost first; the last type is
+    /// the leaf type.
+    steps: Vec<(i64, MirTy)>,
+    kind: LeafKind,
+    ty: MirTy,
+}
+
+/// One payload of an enum variant that carries a map: either directly or via a
+/// nested enum/`Option`/`Result` (M23C 39th slice).
+#[derive(Clone)]
+enum EnumPayloadSpec {
+    Map(MirTy),
+    Enum(MirTy),
 }
 
 /// One aggregate binding recorded in a scope frame for release at exit.
@@ -868,7 +912,7 @@ enum AggKind {
 struct AggBinding {
     slot: SlotId,
     ty: MirTy,
-    snapshots: Vec<(String, SlotId, MirTy)>,
+    snapshots: Vec<AggSnapshot>,
     escaped: bool,
 }
 
@@ -2014,26 +2058,30 @@ impl<'a> Lowerer<'a> {
         field: &str,
         value: VReg,
         map_ty: &MirTy,
-    ) {
+    ) -> bool {
         let ExprKind::Path(path) = &receiver.kind else {
-            return;
+            return false;
         };
         if path.segments.len() != 1 {
-            return;
+            return false;
         }
         let name = &path.segments[0].name;
         let Some(info) = self.lookup_var(name) else {
-            return;
+            return false;
         };
         let AggKind::Struct(snapshots) = &info.agg else {
-            return;
+            return false;
         };
-        let Some((_, slot, slot_ty)) = snapshots
+        let Some((slot, slot_ty)) = snapshots
             .iter()
-            .find(|(snapshot_field, _, _)| snapshot_field == field)
-            .map(|(f, s, t)| (f.clone(), *s, t.clone()))
+            .find(|snapshot| {
+                snapshot.kind == LeafKind::Map
+                    && snapshot.names.len() == 1
+                    && snapshot.names[0] == field
+            })
+            .map(|snapshot| (snapshot.slot, snapshot.ty.clone()))
         else {
-            return;
+            return false;
         };
         self.emit_map_release_slot(slot, &slot_ty);
         let addr = self.emit_stack_addr(slot, map_ty.clone(), Span::default());
@@ -2042,6 +2090,7 @@ impl<'a> Lowerer<'a> {
             ptr: addr,
             value,
         });
+        true
     }
 
     fn load_var(&mut self, name: &str, span: Span) -> Result<VReg, Diagnostic> {
@@ -2609,11 +2658,9 @@ impl<'a> Lowerer<'a> {
                 // enum/Option/Result or `[Map]` (v0.5 M23C thirty-eighth slice).
                 let mut value = value;
                 let mut agg = AggKind::None;
-                let composite = self.struct_direct_map_fields(&ty).is_some()
-                    || !self.enum_direct_map_payloads(&ty).is_empty()
-                    || self.is_map_array(&ty);
+                let composite = self.aggregate_carries_map(&ty);
                 if composite {
-                    let owned = self.agg_expr_owned(&item.value);
+                    let owned = self.value_expr_owned(&item.value, &ty);
                     let (stored, kind) = self.setup_agg_binding(&ty, value, owned, item.span);
                     value = stored;
                     agg = kind;
@@ -2689,14 +2736,11 @@ impl<'a> Lowerer<'a> {
                                     None => self.emit_map_retain(value),
                                 }
                             }
-                        } else if self.struct_direct_map_fields(&hint).is_some()
-                            || !self.enum_direct_map_payloads(&hint).is_empty()
-                            || self.is_map_array(&hint)
-                        {
+                        } else if self.aggregate_carries_map(&hint) {
                             // An owned local transfers its aggregate reference;
                             // a borrowed value retains/clones the carried maps
-                            // (v0.5 M23C thirty-eighth slice).
-                            if self.agg_expr_owned(expr) {
+                            // (v0.5 M23C 38th/39th slices).
+                            if self.value_expr_owned(expr, &hint) {
                                 if let ExprKind::Path(path) = &expr.kind {
                                     if path.segments.len() == 1 {
                                         if let Some(info) =
@@ -2881,7 +2925,16 @@ impl<'a> Lowerer<'a> {
             }
             match &target_field {
                 Some((receiver, field_name)) => {
-                    self.update_struct_map_snapshot(receiver, field_name, value, &ty);
+                    if !self.update_struct_map_snapshot(
+                        receiver,
+                        field_name,
+                        value,
+                        &ty,
+                    ) {
+                        // A nested field target (`s.inner.m`) cannot rewrite the
+                        // root snapshot; the root escapes (leak-safe).
+                        self.mark_struct_escape(&item.target);
+                    }
                 }
                 None => {
                     let old = self.temp();
@@ -2893,21 +2946,18 @@ impl<'a> Lowerer<'a> {
                     self.emit_map_release_value(old);
                 }
             }
-        } else if item.op == AssignOp::Assign
-            && (self.struct_direct_map_fields(&ty).is_some()
-                || !self.enum_direct_map_payloads(&ty).is_empty()
-                || self.is_map_array(&ty))
-        {
+        } else if item.op == AssignOp::Assign && self.aggregate_carries_map(&ty) {
             if let Some((_, _)) = &target_field {
                 // The container owns a leaked-safe reference; mutable struct
-                // sources escape so their snapshots are never released while
-                // the container may still alias them.
+                // sources and the assigned-to root escape so their snapshots
+                // are never released while the container may still alias them.
                 self.mark_struct_escape(&item.value);
+                self.mark_struct_escape(&item.target);
                 let owned = self.value_expr_owned(&item.value, &ty);
                 value = self.store_carried_value(value, &ty, owned);
             } else if let Some(name) = &target_name {
                 if let Some((slot, old_ty, old_agg, old_escaped)) = self.lookup_agg_var(name) {
-                    let owned = self.agg_expr_owned(&item.value);
+                    let owned = self.value_expr_owned(&item.value, &ty);
                     let (stored, kind) = self.setup_agg_binding(&ty, value, owned, item.span);
                     value = stored;
                     let old_snapshots = match old_agg {
@@ -3630,9 +3680,7 @@ impl<'a> Lowerer<'a> {
                 if owned_map {
                     self.emit_map_retain(value);
                 }
-                let composite = self.struct_direct_map_fields(&ty).is_some()
-                    || !self.enum_direct_map_payloads(&ty).is_empty()
-                    || self.is_map_array(&ty);
+                let composite = self.aggregate_carries_map(&ty);
                 let mut agg = AggKind::None;
                 if composite {
                     let (stored, kind) = self.setup_agg_binding(&ty, value, false, arm.span);
@@ -5185,9 +5233,11 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Retain the direct `Map` leaves carried by a composite value, cloning an
-    /// array shell so the container owns its own buffer reference. Returns the
-    /// value to store (arrays may be cloned).
+    /// Retain the `Map` leaves reachable from a composite value, cloning an
+    /// array shell so the container owns its own buffer reference (M23C
+    /// 38th/39th slices). Struct leaves are followed recursively; nested
+    /// `Option`/`Result` payloads retain by tag. Returns the value to store
+    /// (direct map arrays may be cloned).
     fn borrow_carried_value(&mut self, value: VReg, ty: &MirTy) -> VReg {
         if self.is_map_value(ty) {
             self.emit_map_retain(value);
@@ -5196,32 +5246,56 @@ impl<'a> Lowerer<'a> {
         if self.is_map_array(ty) {
             return self.clone_array_value(value, ty);
         }
-        if let Some(fields) = self.struct_direct_map_fields(ty) {
-            for (_, offset, map_ty) in fields {
-                let dst = self.temp();
-                self.emit(MirInstr::FieldGet {
-                    dst,
-                    ty: map_ty,
-                    base: value,
-                    offset,
-                });
-                self.emit_map_retain(dst);
+        if self.is_struct_value(ty) {
+            let leaves = self.struct_map_leaves(ty);
+            for leaf in leaves {
+                let field = self.emit_leaf_value(value, &leaf);
+                match leaf.kind {
+                    LeafKind::Map => self.emit_map_retain(field),
+                    LeafKind::Array => {
+                        // Bump the shared buffer reference count; the cloned
+                        // shell itself is intentionally discarded (shells are
+                        // leaked by design, see README).
+                        self.clone_array_value(field, &leaf.ty);
+                    }
+                    LeafKind::Enum => {
+                        self.emit_enum_carried_dispatch(field, &leaf.ty, true);
+                    }
+                }
             }
             return value;
         }
-        if !self.enum_direct_map_payloads(ty).is_empty() {
-            self.emit_enum_map_dispatch(value, ty, true);
+        if !self.enum_carried_payloads(ty).is_empty() {
+            self.emit_enum_carried_dispatch(value, ty, true);
         }
         value
     }
 
     /// Whether the source expression transfers (owns) the value being stored,
-    /// so the container can take over its carried references.
+    /// so the container can take over its carried references. Arrays follow
+    /// call/method/literal ownership (M23C 39th slice).
     fn value_expr_owned(&self, expr: &Expr, ty: &MirTy) -> bool {
         if self.is_map_value(ty) {
             self.map_expr_owned(expr)
+        } else if self.is_map_array(ty) {
+            self.array_expr_owned(expr)
         } else {
             self.agg_expr_owned(expr)
+        }
+    }
+
+    /// A `[Map]` value produced by a call/method (for example `slice`) or a
+    /// literal owns a fresh shell/buffer reference; a path/field/index read is
+    /// borrowed (M23C 39th slice).
+    fn array_expr_owned(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Call { .. }
+            | ExprKind::MethodCall { .. }
+            | ExprKind::Array(_)
+            | ExprKind::ArrayRepeat { .. }
+            | ExprKind::Try(_) => true,
+            ExprKind::Paren(inner) => self.array_expr_owned(inner),
+            _ => false,
         }
     }
 
@@ -5261,70 +5335,173 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Direct `Map` fields of a struct type with their byte offsets (M23C 38th
-    /// slice). Returns `None` when `ty` is not a struct or has no direct maps.
-    fn struct_direct_map_fields(&self, ty: &MirTy) -> Option<Vec<(String, i64, MirTy)>> {
+    /// True when `ty` is a struct value (not the opaque `Map` struct).
+    fn is_struct_value(&self, ty: &MirTy) -> bool {
         let MirTy::Ptr(inner) = ty else {
-            return None;
+            return false;
         };
-        let MirTy::Struct(name) = inner.as_ref() else {
-            return None;
-        };
-        let definition = self.decls.struct_def(name)?;
-        let subst = self.field_subst_name(name);
-        let mut fields = Vec::new();
-        for (field_name, field_ty, _) in &definition.fields {
-            let Ok(map_ty) = self.resolve_type_expr_subst(field_ty, &subst) else {
-                continue;
-            };
-            if self.is_map_value(&map_ty) {
-                if let Some(offset) = self.decls.field_offset(name, field_name) {
-                    fields.push((field_name.clone(), offset, map_ty));
-                }
-            }
-        }
-        if fields.is_empty() {
-            None
-        } else {
-            Some(fields)
-        }
+        matches!(inner.as_ref(), MirTy::Struct(_)) && !self.is_map_value(ty)
     }
 
-    /// Enum/`Option`/`Result` variants whose direct payload is a `Map`, in
-    /// declaration order as `(tag, [(payload index, map type)])`.
-    fn enum_direct_map_payloads(&self, ty: &MirTy) -> Vec<(u32, Vec<(u32, MirTy)>)> {
+    /// Recursively collect `Map` leaves reachable through a struct's fields:
+    /// nested structs are followed, `[Map]` fields and enum/`Option`/`Result`
+    /// fields carrying maps become leaves (M23C 39th slice). Recursive type
+    /// cycles and nesting beyond [`Self::MAX_MAP_LEAF_DEPTH`] stop expanding so
+    /// the traversal always terminates; those deeper maps stay leaked.
+    fn struct_map_leaves(&self, ty: &MirTy) -> Vec<MapLeaf> {
+        if !self.is_struct_value(ty) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut names = Vec::new();
+        let mut steps = Vec::new();
+        let mut visiting = Vec::new();
+        self.collect_struct_map_leaves(ty, &mut names, &mut steps, &mut out, &mut visiting, 0);
+        out
+    }
+
+    const MAX_MAP_LEAF_DEPTH: usize = 8;
+
+    fn collect_struct_map_leaves(
+        &self,
+        ty: &MirTy,
+        names: &mut Vec<String>,
+        steps: &mut Vec<(i64, MirTy)>,
+        out: &mut Vec<MapLeaf>,
+        visiting: &mut Vec<String>,
+        depth: usize,
+    ) {
+        if depth > Self::MAX_MAP_LEAF_DEPTH {
+            return;
+        }
+        if self.is_map_value(ty) {
+            out.push(MapLeaf {
+                names: names.clone(),
+                steps: steps.clone(),
+                kind: LeafKind::Map,
+                ty: ty.clone(),
+            });
+            return;
+        }
+        if self.is_map_array(ty) {
+            out.push(MapLeaf {
+                names: names.clone(),
+                steps: steps.clone(),
+                kind: LeafKind::Array,
+                ty: ty.clone(),
+            });
+            return;
+        }
+        let MirTy::Ptr(inner) = ty else {
+            return;
+        };
+        if let MirTy::Enum(_) = inner.as_ref() {
+            if !self.enum_carried_payloads(ty).is_empty() {
+                out.push(MapLeaf {
+                    names: names.clone(),
+                    steps: steps.clone(),
+                    kind: LeafKind::Enum,
+                    ty: ty.clone(),
+                });
+            }
+            return;
+        }
+        let MirTy::Struct(name) = inner.as_ref() else {
+            return;
+        };
+        if visiting.iter().any(|seen| seen == name) {
+            return;
+        }
+        let Some(definition) = self.decls.struct_def(name) else {
+            return;
+        };
+        let subst = self.field_subst_name(name);
+        visiting.push(name.clone());
+        for (field_name, field_ty, _) in &definition.fields {
+            let Ok(field_ty) = self.resolve_type_expr_subst(field_ty, &subst) else {
+                continue;
+            };
+            let Some(offset) = self.decls.field_offset(name, field_name) else {
+                continue;
+            };
+            names.push(field_name.clone());
+            steps.push((offset, field_ty.clone()));
+            self.collect_struct_map_leaves(
+                &field_ty,
+                names,
+                steps,
+                out,
+                visiting,
+                depth + 1,
+            );
+            steps.pop();
+            names.pop();
+        }
+        visiting.pop();
+    }
+
+    /// Enum/`Option`/`Result` variants whose payloads carry a map, in
+    /// declaration order as `(tag, [(payload index, spec)])`. Nested
+    /// enum/`Option`/`Result` payloads are kept as [`EnumPayloadSpec::Enum`]
+    /// so retain/release recurse by tag; struct payloads are not traversed
+    /// (mutable aliasing would be unsafe) and stay leaked (M23C 39th slice).
+    fn enum_carried_payloads(
+        &self,
+        ty: &MirTy,
+    ) -> Vec<(u32, Vec<(u32, EnumPayloadSpec)>)> {
+        let mut visiting = Vec::new();
+        self.enum_carried_payloads_inner(ty, &mut visiting, 0)
+    }
+
+    fn enum_carried_payloads_inner(
+        &self,
+        ty: &MirTy,
+        visiting: &mut Vec<String>,
+        depth: usize,
+    ) -> Vec<(u32, Vec<(u32, EnumPayloadSpec)>)> {
+        if depth > Self::MAX_MAP_LEAF_DEPTH {
+            return Vec::new();
+        }
         let MirTy::Ptr(inner) = ty else {
             return Vec::new();
         };
         let MirTy::Enum(name) = inner.as_ref() else {
             return Vec::new();
         };
-        let base = base_type_name(name);
-        if base == "Option" {
-            let args = canonical_type_args(name).unwrap_or_default();
-            return match args.first() {
-                Some(payload) if self.is_map_value(payload) => {
-                    vec![(0, vec![(0, payload.clone())])]
-                }
-                _ => Vec::new(),
-            };
+        if visiting.iter().any(|seen| seen == name) {
+            return Vec::new();
         }
-        if base == "Result" {
+        visiting.push(name.clone());
+        let base = base_type_name(name);
+        if base == "Option" || base == "Result" {
             let args = canonical_type_args(name).unwrap_or_default();
+            let payloads: Vec<(u32, MirTy)> = if base == "Option" {
+                args.first()
+                    .map(|payload| vec![(0, payload.clone())])
+                    .unwrap_or_default()
+            } else {
+                let mut payloads = Vec::new();
+                if let Some(payload) = args.first() {
+                    payloads.push((0, payload.clone()));
+                }
+                if let Some(payload) = args.get(1) {
+                    payloads.push((1, payload.clone()));
+                }
+                payloads
+            };
             let mut variants = Vec::new();
-            if let Some(payload) = args.first() {
-                if self.is_map_value(payload) {
-                    variants.push((0, vec![(0, payload.clone())]));
+            for (tag, payload) in payloads {
+                if let Some(spec) =
+                    self.enum_payload_spec(&payload, visiting, depth + 1)
+                {
+                    variants.push((tag, vec![(0, spec)]));
                 }
             }
-            if let Some(payload) = args.get(1) {
-                if self.is_map_value(payload) {
-                    variants.push((1, vec![(0, payload.clone())]));
-                }
-            }
+            visiting.pop();
             return variants;
         }
         let Some(definition) = self.decls.enums.get(base) else {
+            visiting.pop();
             return Vec::new();
         };
         let mut subst = self.generic_subst.clone();
@@ -5335,20 +5512,46 @@ impl<'a> Lowerer<'a> {
         }
         let mut variants = Vec::new();
         for (tag, (_, payload)) in definition.variants.iter().enumerate() {
-            let mut maps = Vec::new();
+            let mut specs = Vec::new();
             for (index, payload_ty) in payload.iter().enumerate() {
-                let Ok(map_ty) = self.resolve_type_expr_subst(payload_ty, &subst) else {
+                let Ok(payload_ty) = self.resolve_type_expr_subst(payload_ty, &subst)
+                else {
                     continue;
                 };
-                if self.is_map_value(&map_ty) {
-                    maps.push((index as u32, map_ty));
+                if let Some(spec) =
+                    self.enum_payload_spec(&payload_ty, visiting, depth + 1)
+                {
+                    specs.push((index as u32, spec));
                 }
             }
-            if !maps.is_empty() {
-                variants.push((tag as u32, maps));
+            if !specs.is_empty() {
+                variants.push((tag as u32, specs));
             }
         }
+        visiting.pop();
         variants
+    }
+
+    fn enum_payload_spec(
+        &self,
+        ty: &MirTy,
+        visiting: &mut Vec<String>,
+        depth: usize,
+    ) -> Option<EnumPayloadSpec> {
+        if self.is_map_value(ty) {
+            return Some(EnumPayloadSpec::Map(ty.clone()));
+        }
+        let MirTy::Ptr(inner) = ty else {
+            return None;
+        };
+        if matches!(inner.as_ref(), MirTy::Enum(_))
+            && !self
+                .enum_carried_payloads_inner(ty, visiting, depth)
+                .is_empty()
+        {
+            return Some(EnumPayloadSpec::Enum(ty.clone()));
+        }
+        None
     }
 
     /// True for `ptr<[Map]>` / `ptr<[Map; N]>` values (M23C 38th slice).
@@ -5358,10 +5561,44 @@ impl<'a> Lowerer<'a> {
             .unwrap_or(false)
     }
 
-    /// Emit a tag dispatch that retains or releases the direct `Map` payloads
-    /// of an enum/`Option`/`Result` value.
-    fn emit_enum_map_dispatch(&mut self, value: VReg, ty: &MirTy, retain: bool) {
-        let variants = self.enum_direct_map_payloads(ty);
+    /// True when an aggregate binding (not a bare `Map`) owns map leaves that
+    /// must be snapshotted/released (M23C 39th slice).
+    fn aggregate_carries_map(&self, ty: &MirTy) -> bool {
+        if self.is_map_value(ty) {
+            return false;
+        }
+        if self.is_map_array(ty) {
+            return true;
+        }
+        if self.is_struct_value(ty) {
+            return !self.struct_map_leaves(ty).is_empty();
+        }
+        !self.enum_carried_payloads(ty).is_empty()
+    }
+
+    /// Emit the field-access chain that extracts one map leaf from a struct
+    /// value. A direct `Map` field is one `FieldGet`, matching M23C 38th
+    /// slice byte-for-byte.
+    fn emit_leaf_value(&mut self, value: VReg, leaf: &MapLeaf) -> VReg {
+        let mut current = value;
+        for (offset, field_ty) in &leaf.steps {
+            let dst = self.temp();
+            self.emit(MirInstr::FieldGet {
+                dst,
+                ty: field_ty.clone(),
+                base: current,
+                offset: *offset,
+            });
+            current = dst;
+        }
+        current
+    }
+
+    /// Emit a tag dispatch that retains or releases the map payloads of an
+    /// enum/`Option`/`Result` value, recursing into nested enum payloads
+    /// (M23C 39th slice).
+    fn emit_enum_carried_dispatch(&mut self, value: VReg, ty: &MirTy, retain: bool) {
+        let variants = self.enum_carried_payloads(ty);
         if variants.is_empty() {
             return;
         }
@@ -5372,9 +5609,10 @@ impl<'a> Lowerer<'a> {
             value,
         });
         let done = self.new_block();
-        for (index, (variant_tag, payloads)) in variants.iter().enumerate() {
+        let variant_count = variants.len();
+        for (index, (variant_tag, payloads)) in variants.into_iter().enumerate() {
             let case = self.new_block();
-            let next = if index + 1 == variants.len() {
+            let next = if index + 1 == variant_count {
                 done
             } else {
                 self.new_block()
@@ -5383,7 +5621,7 @@ impl<'a> Lowerer<'a> {
             self.emit(MirInstr::Const {
                 dst: tag_value,
                 ty: MirTy::I64,
-                value: Const::Int(*variant_tag as i64),
+                value: Const::Int(variant_tag as i64),
             });
             let cond = self.temp();
             self.emit(MirInstr::Compare {
@@ -5399,18 +5637,30 @@ impl<'a> Lowerer<'a> {
                 else_block: next,
             });
             self.switch_to(case);
-            for (payload_index, map_ty) in payloads {
+            for (payload_index, spec) in payloads {
+                let payload_ty = match &spec {
+                    EnumPayloadSpec::Map(ty) | EnumPayloadSpec::Enum(ty) => {
+                        ty.clone()
+                    }
+                };
                 let payload = self.temp();
                 self.emit(MirInstr::EnumPayload {
                     dst: payload,
-                    ty: map_ty.clone(),
+                    ty: payload_ty.clone(),
                     value,
-                    index: *payload_index,
+                    index: payload_index,
                 });
-                if retain {
-                    self.emit_map_retain(payload);
-                } else {
-                    self.emit_map_release_value(payload);
+                match spec {
+                    EnumPayloadSpec::Map(_) => {
+                        if retain {
+                            self.emit_map_retain(payload);
+                        } else {
+                            self.emit_map_release_value(payload);
+                        }
+                    }
+                    EnumPayloadSpec::Enum(_) => {
+                        self.emit_enum_carried_dispatch(payload, &payload_ty, retain);
+                    }
                 }
             }
             self.terminate(Terminator::Goto(done));
@@ -5419,8 +5669,8 @@ impl<'a> Lowerer<'a> {
         self.switch_to(done);
     }
 
-    /// Classify an aggregate value binding (M23C 38th slice). Returns the value
-    /// to store (borrowed map arrays are cloned) and the ownership kind.
+    /// Classify an aggregate value binding (M23C 38th/39th slices). Returns the
+    /// value to store (borrowed map arrays are cloned) and the ownership kind.
     fn setup_agg_binding(
         &mut self,
         ty: &MirTy,
@@ -5428,33 +5678,58 @@ impl<'a> Lowerer<'a> {
         owned: bool,
         span: Span,
     ) -> (VReg, AggKind) {
-        if let Some(fields) = self.struct_direct_map_fields(ty) {
-            let mut snapshots = Vec::with_capacity(fields.len());
-            for (field_name, offset, map_ty) in fields {
-                let field = self.temp();
-                self.emit(MirInstr::FieldGet {
-                    dst: field,
-                    ty: map_ty.clone(),
-                    base: value,
-                    offset,
-                });
-                if !owned {
-                    self.emit_map_retain(field);
+        if self.is_struct_value(ty) {
+            let leaves = self.struct_map_leaves(ty);
+            if !leaves.is_empty() {
+                let mut snapshots = Vec::with_capacity(leaves.len());
+                for leaf in leaves {
+                    let field = self.emit_leaf_value(value, &leaf);
+                    let stored = match leaf.kind {
+                        LeafKind::Map => {
+                            if !owned {
+                                self.emit_map_retain(field);
+                            }
+                            field
+                        }
+                        LeafKind::Array => {
+                            if owned {
+                                field
+                            } else {
+                                self.clone_array_value(field, &leaf.ty)
+                            }
+                        }
+                        LeafKind::Enum => {
+                            if !owned {
+                                self.emit_enum_carried_dispatch(
+                                    field,
+                                    &leaf.ty,
+                                    true,
+                                );
+                            }
+                            field
+                        }
+                    };
+                    let slot_name = format!("snap_{}", leaf.names.join("_"));
+                    let slot = self.alloc_slot(leaf.ty.clone(), slot_name);
+                    let addr = self.emit_stack_addr(slot, leaf.ty.clone(), span);
+                    self.emit(MirInstr::Store {
+                        ty: leaf.ty.clone(),
+                        ptr: addr,
+                        value: stored,
+                    });
+                    snapshots.push(AggSnapshot {
+                        names: leaf.names,
+                        slot,
+                        kind: leaf.kind,
+                        ty: leaf.ty,
+                    });
                 }
-                let slot = self.alloc_slot(map_ty.clone(), format!("snap_{field_name}"));
-                let addr = self.emit_stack_addr(slot, map_ty.clone(), span);
-                self.emit(MirInstr::Store {
-                    ty: map_ty.clone(),
-                    ptr: addr,
-                    value: field,
-                });
-                snapshots.push((field_name, slot, map_ty));
+                return (value, AggKind::Struct(snapshots));
             }
-            return (value, AggKind::Struct(snapshots));
         }
-        if !self.enum_direct_map_payloads(ty).is_empty() {
+        if !self.enum_carried_payloads(ty).is_empty() {
             if !owned {
-                self.emit_enum_map_dispatch(value, ty, true);
+                self.emit_enum_carried_dispatch(value, ty, true);
             }
             return (value, AggKind::Enum);
         }
@@ -5499,15 +5774,33 @@ impl<'a> Lowerer<'a> {
             return;
         }
         if !binding.snapshots.is_empty() {
-            for (_, slot, map_ty) in binding.snapshots.iter().rev() {
-                self.emit_map_release_slot(*slot, map_ty);
+            for snapshot in binding.snapshots.iter().rev() {
+                match snapshot.kind {
+                    LeafKind::Map => {
+                        self.emit_map_release_slot(snapshot.slot, &snapshot.ty)
+                    }
+                    LeafKind::Array => {
+                        let value =
+                            self.load_slot_value(snapshot.slot, &snapshot.ty);
+                        self.call_void("tess_array_release", vec![value]);
+                    }
+                    LeafKind::Enum => {
+                        let value =
+                            self.load_slot_value(snapshot.slot, &snapshot.ty);
+                        self.emit_enum_carried_dispatch(
+                            value,
+                            &snapshot.ty,
+                            false,
+                        );
+                    }
+                }
             }
             return;
         }
         match &binding.ty {
             MirTy::Ptr(inner) if matches!(inner.as_ref(), MirTy::Enum(_)) => {
                 let value = self.load_slot_value(binding.slot, &binding.ty);
-                self.emit_enum_map_dispatch(value, &binding.ty, false);
+                self.emit_enum_carried_dispatch(value, &binding.ty, false);
             }
             _ if self.is_map_array(&binding.ty) => {
                 let value = self.load_slot_value(binding.slot, &binding.ty);
@@ -5599,7 +5892,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Release the aggregate currently bound to `slot` before reassignment.
-    fn release_agg_slot(&mut self, slot: SlotId, ty: &MirTy, snapshots: &[(String, SlotId, MirTy)]) {
+    fn release_agg_slot(&mut self, slot: SlotId, ty: &MirTy, snapshots: &[AggSnapshot]) {
         let binding = AggBinding {
             slot,
             ty: ty.clone(),
