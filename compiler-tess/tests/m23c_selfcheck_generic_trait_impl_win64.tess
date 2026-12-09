@@ -1,0 +1,46 @@
+/// M23C thirty-sixth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/generic_trait_impl.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "trait Describe {\n    fn name(self: &Self) -> String;\n\n    fn describe(self: &Self) -> String {\n        return \"describe \" + self.name();\n    }\n\n    fn loud(self: &Self) -> String {\n        return self.describe() + \"!\";\n    }\n}\n\nstruct Box<T> {\n    pub value: T,\n}\n\nimpl<T> Describe for Box<T> {\n    fn name(self: &Self) -> String {\n        return \"box\";\n    }\n\n    fn describe(self: &Self) -> String {\n        return \"override \" + self.name();\n    }\n}\n\ntrait Convert<A> {\n    fn get(self: &Self) -> A;\n\n    fn twice(self: &Self) -> A {\n        return self.get();\n    }\n}\n\nstruct Holder<T> {\n    pub value: T,\n}\n\nimpl<T> Convert<T> for Holder<T> {\n    fn get(self: &Self) -> T {\n        return self.value;\n    }\n}\n\ntrait Apply<A> {\n    fn apply(self: &Self, x: A) -> A;\n\n    fn apply_twice(self: &Self, x: A) -> A {\n        return self.apply(self.apply(x));\n    }\n}\n\nstruct Tag<T> {\n    pub tag: T,\n}\n\nimpl<T, A> Apply<A> for Tag<T> {\n    fn apply(self: &Self, x: A) -> A {\n        return x;\n    }\n}\n\ntrait Maker<A> {\n    fn make(value: A) -> Box<A>;\n}\n\nimpl<T> Maker<T> for Box<T> {\n    fn make(value: T) -> Box<T> {\n        return Box { value: value };\n    }\n}\n\nfn describe_all<T: Describe>(items: [T]) -> Unit {\n    for (item in items) {\n        print(item.describe());\n        print(\" \");\n    }\n    return;\n}\n\nfn main() -> Unit {\n    let b = Box { value: 1 };\n    print(b.describe());\n    print(\" \");\n    print(b.loud());\n    print(\" \");\n    let h = Holder { value: 7 };\n    print(h.twice().to_string());\n    print(\" \");\n    let t = Tag { tag: \"t\" };\n    print(t.apply_twice(\"hi\"));\n    print(\" \");\n    let five: Int = t.apply(5);\n    print(five.to_string());\n    print(\" \");\n    let made = Box::make(9);\n    print(made.value.to_string());\n    print(\" \");\n    describe_all([b, made]);\n    print(\"\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

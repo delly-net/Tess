@@ -352,7 +352,8 @@ impl Show for Point {
 - Trait 方法接收者一律显式写为 `self: &Self` 或 `self: Self`。
 - 方法调用 `value.method(args)` 依据方法签名自动选择 `self: Self`（按值）、`self: &Self`（只读借用）或 `self: &var Self`（可变借用）；自动借用只发生在方法调用点，生命周期不逃逸（§6.2）。
 - `trait` 内带方法体的 `fn` 为默认方法（0.5.89 起）：impl 未提供同名方法时按该 impl 的具体 `Self`（以及 trait 类型实参）实例化默认方法体；impl 显式提供时覆盖默认方法。默认方法体内的局部标注可使用 `Self` 与 trait 类型参数，降级时按实现类型的实参替换。
-- 无继承、无关联类型、无动态分派（v1 仅静态约束，见 §10）；`impl<T> Trait for Type<T>` 仍不支持（`E4008`）。
+- 泛型 trait impl（0.5.90 起）：`impl<T> Trait for Type<T>` 与 `impl<T, A> Trait<A> for Type<T>` 均支持。出现在自类型中的 impl 类型参数由接收者绑定，其余（如 `A`）由调用实参/返回类型推断；无法唯一推断时检查期报 `E4003`，降级期报 `E4008` 并失败闭合，不落半成品 MIR。默认方法同样按具体 impl 单态化。
+- 无继承、无关联类型、无动态分派（v1 仅静态约束，见 §10）。
 
 ### 4.6 函数
 
@@ -648,7 +649,8 @@ pub fn sum_all<T: Add + Zero>(items: [T]) -> T {
 - 泛型参数在函数/类型名后以 `<...>` 声明。
 - 约束写在参数列表之后：`fn f<T>(...) -> R where T: Show + Eq { ... }`，或内联 `fn f<T: Show>(...)`；两种写法等价，格式化器统一保留内联写法（若两者都写则报错）。
 - 泛型通过**单态化**生成专用代码，运行期无类型擦除、无 vtable（静态分派）。
-- `impl` 内的方法可声明方法级类型参数（如 `pub fn echo<T>(self: &Self, item: T) -> T`），编译器按调用实参（必要时结合返回类型上下文）推断实参类型并单态化；`impl<T> Type<T>` 形式的 impl 级泛型自 0.5.88 起支持：impl 类型参数由自类型或实参类型推断，并按具体自类型单态化；`impl<T> Trait for Type<T>` 形式的泛型 trait impl 在 v0.5 不支持（`E4008`）。
+- `impl` 内的方法可声明方法级类型参数（如 `pub fn echo<T>(self: &Self, item: T) -> T`），编译器按调用实参（必要时结合返回类型上下文）推断实参类型并单态化；`impl<T> Type<T>` 形式的 impl 级泛型自 0.5.88 起支持：impl 类型参数由自类型或实参类型推断，并按具体自类型单态化。
+- 泛型 trait impl 自 0.5.90 起支持：`impl<T> Trait for Type<T>` 与 `impl<T, A> Trait<A> for Type<T>`（trait 实参可引用 impl 类型参数）。自类型中的参数由接收者绑定，其余参数由调用实参/返回类型推断；无法唯一推断时报 `E4003`（检查期）或 `E4008`（降级期）。实例方法与 `Type::method` 静态形式共用同一单态化符号规则，默认方法按具体 impl 实例化。
 
 ### 5.7 错误处理
 
@@ -1040,6 +1042,33 @@ fn print_all<T: Summary>(items: [T]) -> Unit {
 test "summary format" {
     let report = Report { title: "daily", lines: 12 };
     assert(report.summary() == "daily: 12 lines", "summary");
+}
+```
+
+```tess
+trait Label<T> {
+    fn label(self: &Self, value: T) -> String;
+
+    // 默认方法随具体 impl 单态化（0.5.90 起支持泛型 trait impl）。
+    fn twice(self: &Self, value: T) -> String {
+        return self.label(value) + "/" + self.label(value);
+    }
+}
+
+struct Wrapper<U> {
+    pub name: String,
+}
+
+impl<U, T> Label<T> for Wrapper<U> {
+    fn label(self: &Self, value: T) -> String {
+        return self.name;
+    }
+}
+
+fn example(wrapper: &Wrapper<Int>) -> Unit {
+    // U 由接收者绑定为 Int，T 由实参绑定为 String。
+    print(wrapper.twice("x"));
+    return;
 }
 ```
 

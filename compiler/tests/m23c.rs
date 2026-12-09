@@ -3688,6 +3688,159 @@ fn bootstrap_trait_default_methods_runs() {
 }
 
 // ---------------------------------------------------------------------------
+// M23C 36th slice: generic trait impls
+// ---------------------------------------------------------------------------
+
+fn generic_trait_impl_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("generic_trait_impl.tess")
+}
+
+const GENERIC_TRAIT_IMPL_OUTPUT: &str =
+    "override box override box! 7 hi 5 9 override box override box \n";
+
+#[test]
+fn bootstrap_generic_trait_impl_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-trait-impl-mir");
+    let source = generic_trait_impl_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the generic trait impl fixture"
+    );
+}
+
+#[test]
+fn bootstrap_generic_trait_impl_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-trait-impl-asm");
+    let source = generic_trait_impl_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the generic trait impl fixture"
+    );
+}
+
+#[test]
+fn bootstrap_generic_trait_impl_win64_asm_matches_reference() {
+    let dir = temp_dir("generic-trait-impl-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver("m23c_selfcheck_generic_trait_impl_win64.tess", &driver);
+    let actual = run_driver(&driver);
+    let expected =
+        reference_asm_for_target(&generic_trait_impl_fixture(), "x86_64-pc-windows-msvc");
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the generic trait impl fixture"
+    );
+}
+
+#[test]
+fn bootstrap_generic_trait_impl_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-trait-impl-run");
+    let source = generic_trait_impl_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, GENERIC_TRAIT_IMPL_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        GENERIC_TRAIT_IMPL_OUTPUT
+    );
+}
+
+#[test]
+fn bootstrap_generic_trait_impl_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-trait-impl-deterministic");
+    let source = generic_trait_impl_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+#[test]
+fn bootstrap_generic_trait_impl_uninferable_call_fails_closed() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("generic-trait-impl-bad");
+    let source = dir.join("generic_trait_impl_bad.tess");
+    fs::write(
+        &source,
+        "trait Empty<A> {\n\
+         \x20   fn make(self: &Self, x: Int) -> A;\n\
+         }\n\n\
+         struct W<T> {\n\
+         \x20   pub v: T,\n\
+         }\n\n\
+         impl<T, A> Empty<A> for W<T> {\n\
+         \x20   fn make(self: &Self, x: Int) -> A {\n\
+         \x20       panic(\"none\");\n\
+         \x20   }\n\
+         }\n\n\
+         fn main() -> Unit {\n\
+         \x20   let w = W { v: 1 };\n\
+         \x20   let value = w.make(1);\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write uninferable generic trait impl fixture");
+    let output_path = dir.join("neg");
+    let result = Command::new(compiler)
+        .arg("build")
+        .arg("--emit-mir")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output_path)
+        .arg(&source)
+        .env("PATH", "")
+        .output()
+        .expect("run bootstrap build");
+    assert_eq!(
+        result.status.code(),
+        Some(1),
+        "uninferable generic trait impl must exit 1:\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        !output_path.with_extension("mir").exists(),
+        "failed compilation must not leave a partial MIR file"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // M23C 34th slice: generic structs and impl-level generics
 // ---------------------------------------------------------------------------
 

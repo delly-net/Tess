@@ -1178,14 +1178,6 @@ impl Checker {
                         .as_ref()
                         .map(type_path_args)
                         .unwrap_or_default();
-                    if trait_name.is_some() && !impl_generics.is_empty() {
-                        self.error(
-                            "E4008",
-                            "generic trait impls (`impl<T> Trait for Type<T>`) are not supported in v0.5",
-                            item.span,
-                        );
-                        continue;
-                    }
                     let self_ty = self.resolve_type(&item.self_ty, &impl_generics, None);
                     let self_name = self.type_name_of(&self_ty);
                     let impl_bounds = bounds_of(&item.generics, None);
@@ -1659,10 +1651,6 @@ impl Checker {
                     }
                     let impl_generics = generics_of(&item.generics);
                     let trait_name = item.trait_ty.as_ref().and_then(type_path_name);
-                    if trait_name.is_some() && !impl_generics.is_empty() {
-                        // Reported during registration; skip body checking.
-                        continue;
-                    }
                     let self_ty = self.resolve_type(&item.self_ty, &impl_generics, None);
                     let self_name = self.type_name_of(&self_ty);
                     let impl_info = self
@@ -3125,7 +3113,19 @@ impl Checker {
             param.ty = subst_named(&param.ty, &impl_subst);
         }
         info.ret = subst_named(&info.ret, &impl_subst);
-        info.generics = info.generics.split_off(impl_generic_count.min(info.generics.len()));
+        // Impl parameters bound by the receiver pattern are removed from the
+        // call's fresh-variable list. Impl parameters that do not occur in the
+        // self type (`U` in `impl<T, U> Trait<U> for Type<T>`) stay generic so
+        // `instantiate_fn` can infer them from the call (v0.5 M23C 36th
+        // slice).
+        let split = impl_generic_count.min(info.generics.len());
+        let mut generics: Vec<String> = info.generics[..split]
+            .iter()
+            .filter(|name| !impl_subst.contains_key(*name))
+            .cloned()
+            .collect();
+        generics.extend(info.generics[split..].iter().cloned());
+        info.generics = generics;
         let (params, ret, _map) = self.instantiate_fn(&info);
         if params.is_empty() {
             self.error(

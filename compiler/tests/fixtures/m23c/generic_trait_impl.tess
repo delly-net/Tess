@@ -1,0 +1,102 @@
+trait Describe {
+    fn name(self: &Self) -> String;
+
+    fn describe(self: &Self) -> String {
+        return "describe " + self.name();
+    }
+
+    fn loud(self: &Self) -> String {
+        return self.describe() + "!";
+    }
+}
+
+struct Box<T> {
+    pub value: T,
+}
+
+impl<T> Describe for Box<T> {
+    fn name(self: &Self) -> String {
+        return "box";
+    }
+
+    fn describe(self: &Self) -> String {
+        return "override " + self.name();
+    }
+}
+
+trait Convert<A> {
+    fn get(self: &Self) -> A;
+
+    fn twice(self: &Self) -> A {
+        return self.get();
+    }
+}
+
+struct Holder<T> {
+    pub value: T,
+}
+
+impl<T> Convert<T> for Holder<T> {
+    fn get(self: &Self) -> T {
+        return self.value;
+    }
+}
+
+trait Apply<A> {
+    fn apply(self: &Self, x: A) -> A;
+
+    fn apply_twice(self: &Self, x: A) -> A {
+        return self.apply(self.apply(x));
+    }
+}
+
+struct Tag<T> {
+    pub tag: T,
+}
+
+impl<T, A> Apply<A> for Tag<T> {
+    fn apply(self: &Self, x: A) -> A {
+        return x;
+    }
+}
+
+trait Maker<A> {
+    fn make(value: A) -> Box<A>;
+}
+
+impl<T> Maker<T> for Box<T> {
+    fn make(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+}
+
+fn describe_all<T: Describe>(items: [T]) -> Unit {
+    for (item in items) {
+        print(item.describe());
+        print(" ");
+    }
+    return;
+}
+
+fn main() -> Unit {
+    let b = Box { value: 1 };
+    print(b.describe());
+    print(" ");
+    print(b.loud());
+    print(" ");
+    let h = Holder { value: 7 };
+    print(h.twice().to_string());
+    print(" ");
+    let t = Tag { tag: "t" };
+    print(t.apply_twice("hi"));
+    print(" ");
+    let five: Int = t.apply(5);
+    print(five.to_string());
+    print(" ");
+    let made = Box::make(9);
+    print(made.value.to_string());
+    print(" ");
+    describe_all([b, made]);
+    print("\n");
+    return;
+}

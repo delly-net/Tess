@@ -319,6 +319,11 @@ struct ImplGenericMethod {
     /// Impl-level type parameters, in declaration order.
     impl_generics: Vec<String>,
     method: FnDecl,
+    /// Trait type parameters and the corresponding impl-header arguments for
+    /// an omitted default method (v0.5 M23C 36th slice). Empty for explicit
+    /// methods; the default body's `T`/`Self` annotations are resolved
+    /// per impl at instantiation.
+    trait_subst: Vec<(String, TypeExpr)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -473,6 +478,46 @@ impl DeclInfo {
                             // Impl-level generics are monomorphised per
                             // concrete self type (v0.5 M23C 34th slice).
                             let base = base_type_name(&self_name).to_string();
+                            // Omitted trait defaults are monomorphised like
+                            // explicit methods; their signatures are rewritten
+                            // with the impl-header trait arguments so call
+                            // sites can infer independent impl parameters
+                            // (v0.5 M23C 36th slice).
+                            let mut defaults: Vec<(FnDecl, Vec<(String, TypeExpr)>)> = Vec::new();
+                            if let Some(trait_name) = implementation
+                                .trait_ty
+                                .as_ref()
+                                .and_then(type_expr_path_name)
+                            {
+                                if let Some(trait_def) = info.traits.get(&trait_name).cloned() {
+                                    let trait_args = implementation
+                                        .trait_ty
+                                        .as_ref()
+                                        .map(|ty| type_expr_args(ty).to_vec())
+                                        .unwrap_or_default();
+                                    let trait_subst: Vec<(String, TypeExpr)> = trait_def
+                                        .generics
+                                        .iter()
+                                        .cloned()
+                                        .zip(trait_args.into_iter())
+                                        .collect();
+                                    for default in &trait_def.defaults {
+                                        if implementation.methods.iter().any(|method| {
+                                            method.name.name == default.sig.name.name
+                                        }) {
+                                            continue;
+                                        }
+                                        let mut decl = default_method_decl(&default.sig, &default.body);
+                                        for param in &mut decl.params {
+                                            if let Some(ty) = &param.ty {
+                                                param.ty = Some(subst_type_expr(ty, &trait_subst));
+                                            }
+                                        }
+                                        decl.ret = subst_type_expr(&decl.ret, &trait_subst);
+                                        defaults.push((decl, trait_subst.clone()));
+                                    }
+                                }
+                            }
                             let entry = info
                                 .impl_generic_methods
                                 .entry(base)
@@ -482,6 +527,15 @@ impl DeclInfo {
                                     self_ty: implementation.self_ty.clone(),
                                     impl_generics: impl_generics.clone(),
                                     method: method.clone(),
+                                    trait_subst: Vec::new(),
+                                });
+                            }
+                            for (method, trait_subst) in defaults {
+                                entry.push(ImplGenericMethod {
+                                    self_ty: implementation.self_ty.clone(),
+                                    impl_generics: impl_generics.clone(),
+                                    method,
+                                    trait_subst,
                                 });
                             }
                             continue;
@@ -618,6 +672,61 @@ fn default_method_decl(sig: &FnSig, body: &Block) -> FnDecl {
         where_clause: None,
         body: body.clone(),
         span: sig.span,
+    }
+}
+
+/// Substitute trait type parameters by the impl-header arguments inside a
+/// default method signature (v0.5 M23C 36th slice). The default body is left
+/// untouched; its `T`/`Self` annotations are resolved at instantiation.
+fn subst_type_expr(ty: &TypeExpr, map: &[(String, TypeExpr)]) -> TypeExpr {
+    match &ty.kind {
+        TypeExprKind::Path { path, args } => {
+            if args.is_empty() && path.segments.len() == 1 {
+                let name = &path.segments[0].name;
+                if let Some((_, replacement)) = map.iter().find(|(param, _)| param == name) {
+                    return replacement.clone();
+                }
+            }
+            TypeExpr {
+                kind: TypeExprKind::Path {
+                    path: path.clone(),
+                    args: args
+                        .iter()
+                        .map(|arg| subst_type_expr(arg, map))
+                        .collect(),
+                },
+                span: ty.span,
+            }
+        }
+        TypeExprKind::Array { elem, len } => TypeExpr {
+            kind: TypeExprKind::Array {
+                elem: Box::new(subst_type_expr(elem, map)),
+                len: len.clone(),
+            },
+            span: ty.span,
+        },
+        TypeExprKind::Ref { mutable, ty: inner } => TypeExpr {
+            kind: TypeExprKind::Ref {
+                mutable: *mutable,
+                ty: Box::new(subst_type_expr(inner, map)),
+            },
+            span: ty.span,
+        },
+        TypeExprKind::Fn { params, ret } => TypeExpr {
+            kind: TypeExprKind::Fn {
+                params: params
+                    .iter()
+                    .map(|param| subst_type_expr(param, map))
+                    .collect(),
+                ret: Box::new(subst_type_expr(ret, map)),
+            },
+            span: ty.span,
+        },
+        TypeExprKind::Option(inner) => TypeExpr {
+            kind: TypeExprKind::Option(Box::new(subst_type_expr(inner, map))),
+            span: ty.span,
+        },
+        TypeExprKind::Unit | TypeExprKind::Error => ty.clone(),
     }
 }
 
@@ -1428,82 +1537,95 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Bind impl-level parameters (`T` in `impl<T> Box<T>`) by structurally
-    /// matching the declared self-type pattern against the receiver's
-    /// resolved AST type (v0.5 M23C 34th slice).
-    fn bind_impl_type(
+    /// matching the declared self-type pattern against the resolved MIR
+    /// receiver type. Used when the receiver's AST type is a rigid `Self`
+    /// (trait default method bodies) so the already-resolved MIR receiver
+    /// drives impl-argument binding (v0.5 M23C 36th slice).
+    fn bind_impl_type_mir(
         &self,
         pattern: &TypeExpr,
-        actual: &Ty,
+        actual: &MirTy,
         generics: &[String],
         subst: &mut HashMap<String, MirTy>,
     ) -> bool {
         match &pattern.kind {
             TypeExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
-                let name = path.segments[0].name.as_str();
+                let name = &path.segments[0].name;
                 if generics.iter().any(|generic| generic == name) {
-                    let Some(concrete) = self.mir_ty_from_ty(actual) else {
-                        return false;
-                    };
                     return match subst.get(name) {
-                        Some(bound) => bound == &concrete,
+                        Some(bound) => bound == actual,
                         None => {
-                            subst.insert(name.to_string(), concrete);
+                            subst.insert(name.clone(), actual.clone());
                             true
                         }
                     };
                 }
-                match (
-                    self.resolve_type_expr_subst(pattern, subst),
-                    self.mir_ty_from_ty(actual),
-                ) {
-                    (Ok(pattern_ty), Some(actual_ty)) => pattern_ty == actual_ty,
-                    _ => false,
+                match self.resolve_type_expr_subst(pattern, subst) {
+                    Ok(expected) => expected == *actual,
+                    Err(_) => false,
                 }
             }
             TypeExprKind::Path { path, args } => {
-                let (Ty::Struct(actual_name, actual_args) | Ty::Enum(actual_name, actual_args)) =
-                    actual
-                else {
+                let MirTy::Ptr(inner) = actual else {
                     return false;
                 };
-                let Some(name) = path.last() else {
+                let actual_name = match inner.as_ref() {
+                    MirTy::Struct(name) | MirTy::Enum(name) => name,
+                    _ => return false,
+                };
+                let Some(segment) = path.segments.last() else {
                     return false;
                 };
-                name.name == base_type_name(actual_name)
-                    && args.len() == actual_args.len()
+                if segment.name != base_type_name(actual_name) {
+                    return false;
+                }
+                let actual_args = canonical_type_args(actual_name).unwrap_or_default();
+                args.len() == actual_args.len()
                     && args
                         .iter()
-                        .zip(actual_args)
+                        .zip(actual_args.iter())
                         .all(|(pattern, actual)| {
-                            self.bind_impl_type(pattern, actual, generics, subst)
+                            self.bind_impl_type_mir(pattern, actual, generics, subst)
                         })
             }
             TypeExprKind::Array { elem, .. } => match actual {
-                Ty::Array(inner) | Ty::ArrayN(inner, _) => {
-                    self.bind_impl_type(elem, inner, generics, subst)
-                }
-                _ => false,
-            },
-            TypeExprKind::Option(inner) => match actual {
-                Ty::Option(actual) => self.bind_impl_type(inner, actual, generics, subst),
+                MirTy::Ptr(inner) => match inner.as_ref() {
+                    MirTy::Array(actual_elem) | MirTy::ArrayN(actual_elem, _) => {
+                        self.bind_impl_type_mir(elem, actual_elem, generics, subst)
+                    }
+                    _ => false,
+                },
                 _ => false,
             },
             TypeExprKind::Ref { ty, .. } => match actual {
-                Ty::Ref { inner, .. } => self.bind_impl_type(ty, inner, generics, subst),
+                MirTy::Ptr(inner) => self.bind_impl_type_mir(ty, inner, generics, subst),
+                _ => false,
+            },
+            TypeExprKind::Option(inner) => match actual {
+                MirTy::Ptr(inner_ty) => match inner_ty.as_ref() {
+                    MirTy::Enum(name) if name.starts_with("Option<") => {
+                        match canonical_type_args(name).and_then(|args| args.first().cloned()) {
+                            Some(actual_inner) => {
+                                self.bind_impl_type_mir(inner, &actual_inner, generics, subst)
+                            }
+                            None => false,
+                        }
+                    }
+                    _ => false,
+                },
                 _ => false,
             },
             TypeExprKind::Fn { params, ret } => match actual {
-                Ty::Fn(actual_params, actual_ret) => {
+                MirTy::FnPtr(actual_params, actual_ret) => {
                     params.len() == actual_params.len()
-                        && params
-                            .iter()
-                            .zip(actual_params)
-                            .all(|(p, a)| self.bind_impl_type(p, a, generics, subst))
-                        && self.bind_impl_type(ret, actual_ret, generics, subst)
+                        && params.iter().zip(actual_params.iter()).all(|(p, a)| {
+                            self.bind_impl_type_mir(p, a, generics, subst)
+                        })
+                        && self.bind_impl_type_mir(ret, actual_ret, generics, subst)
                 }
                 _ => false,
             },
-            TypeExprKind::Unit => matches!(actual, Ty::Unit),
+            TypeExprKind::Unit => matches!(actual, MirTy::Unit),
             TypeExprKind::Error => true,
         }
     }
@@ -1515,6 +1637,9 @@ impl<'a> Lowerer<'a> {
     fn infer_impl_method_subst(
         function: &FnDecl,
         impl_generics: &[String],
+        // Impl parameters already bound by the receiver (v0.5 M23C 36th
+        // slice); empty for static calls.
+        initial: &HashMap<String, MirTy>,
         arg_tys: &[Option<MirTy>],
         ret_ty: Option<&MirTy>,
     ) -> Option<HashMap<String, MirTy>> {
@@ -1535,7 +1660,7 @@ impl<'a> Lowerer<'a> {
         if rest.len() != arg_tys.len() {
             return None;
         }
-        let mut subst = HashMap::new();
+        let mut subst = initial.clone();
         for (param, actual) in rest.iter().zip(arg_tys.iter()) {
             let Some(actual) = actual else {
                 continue;
@@ -1565,6 +1690,7 @@ impl<'a> Lowerer<'a> {
         function: &FnDecl,
         impl_generics: &[String],
         subst: HashMap<String, MirTy>,
+        trait_subst: &[(String, TypeExpr)],
         span: Span,
     ) -> Result<String, Diagnostic> {
         let mut parts = Vec::new();
@@ -1615,6 +1741,24 @@ impl<'a> Lowerer<'a> {
             registry.insert(symbol.clone(), symbol.clone());
         }
 
+        // Bind trait type parameters used by an omitted default method's body
+        // to the concrete impl arguments (v0.5 M23C 36th slice). Arguments are
+        // resolved sequentially so `Wrap<T, [T]>`-style headers resolve left to
+        // right.
+        let mut subst = subst;
+        // Default method bodies are checked in trait context, so the
+        // checker's type table reports `Self` as a rigid parameter. Resolve it
+        // to the concrete self pointer for this specialization (v0.5 M23C 36th
+        // slice; mirrors the eager path in `lower_function`).
+        subst
+            .entry("Self".to_string())
+            .or_insert_with(|| MirTy::ptr(MirTy::Struct(self_name.to_string())));
+        for (name, arg) in trait_subst {
+            let ty = self
+                .resolve_type_expr_subst(arg, &subst)
+                .map_err(|message| Diagnostic::error("E4008", message, arg.span))?;
+            subst.insert(name.clone(), ty);
+        }
         let mut child = self.child_lowerer(symbol.clone(), function.span, subst);
         child.self_type = Some(self_name.to_string());
         let ret = child
@@ -3886,6 +4030,7 @@ impl<'a> Lowerer<'a> {
                         let Some(subst) = Self::infer_impl_method_subst(
                             &definition.method,
                             &definition.impl_generics,
+                            &HashMap::new(),
                             &arg_tys,
                             Some(&ret),
                         ) else {
@@ -3937,6 +4082,7 @@ impl<'a> Lowerer<'a> {
                             &definition.method,
                             &definition.impl_generics,
                             subst,
+                            &definition.trait_subst,
                             expr.span,
                         )?;
                         let mut lowered_args = Vec::with_capacity(args.len());
@@ -4454,17 +4600,14 @@ impl<'a> Lowerer<'a> {
             })
             .flatten()
         {
-            let Some(ast_ty) = self.table.get(receiver) else {
-                return Err(Diagnostic::error(
-                    "E4008",
-                    format!("cannot infer impl type arguments for method `{method}`"),
-                    expr.span,
-                ));
-            };
+            // Bind from the resolved MIR receiver type rather than the
+            // checker's AST type: a trait default body is checked in trait
+            // context, so its receiver is reported as `Generic("Self")`
+            // (v0.5 M23C 36th slice).
             let mut subst = HashMap::new();
-            if !self.bind_impl_type(
+            if !self.bind_impl_type_mir(
                 &definition.self_ty,
-                &ast_ty,
+                &receiver_ty,
                 &definition.impl_generics,
                 &mut subst,
             ) {
@@ -4478,32 +4621,38 @@ impl<'a> Lowerer<'a> {
             for arg in args {
                 arg_tys.push(self.expr_ty(arg, None));
             }
-            let Some(method_subst) =
-                Self::infer_impl_method_subst(&definition.method, &[], &arg_tys, Some(&ret))
-            else {
+            // Impl parameters bound by the receiver are passed in as the
+            // initial substitution; remaining impl parameters (`U` in
+            // `impl<T, U> Trait<U> for Type<T>`) and method parameters are
+            // inferred from the call (v0.5 M23C 36th slice).
+            let Some(method_subst) = Self::infer_impl_method_subst(
+                &definition.method,
+                &definition.impl_generics,
+                &subst,
+                &arg_tys,
+                Some(&ret),
+            ) else {
                 return Err(Diagnostic::error(
                     "E4008",
                     format!("cannot infer type arguments for generic method `{method}`"),
                     expr.span,
                 ));
             };
-            subst.extend(method_subst);
-            let Some(self_name) = self
-                .mir_ty_from_ty(&ast_ty)
-                .and_then(|ty| match ty {
-                    MirTy::Ptr(inner) => match *inner {
-                        MirTy::Struct(name) | MirTy::Enum(name) => Some(name),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-            else {
+            subst = method_subst;
+            let self_name = match &receiver_ty {
+                MirTy::Ptr(inner) => match inner.as_ref() {
+                    MirTy::Struct(name) | MirTy::Enum(name) => name.clone(),
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            };
+            if self_name.is_empty() {
                 return Err(Diagnostic::error(
                     "E4008",
                     format!("cannot determine the self type for method `{method}`"),
                     expr.span,
                 ));
-            };
+            }
             let start = usize::from(
                 definition
                     .method
@@ -4532,6 +4681,7 @@ impl<'a> Lowerer<'a> {
                 &definition.method,
                 &definition.impl_generics,
                 subst,
+                &definition.trait_subst,
                 expr.span,
             )?;
             let mut lowered_args = vec![self_arg];

@@ -2333,20 +2333,6 @@ impl Checker {
                         }
                         case none => {}
                     }
-                    match (trait_name) {
-                        case some(_) => {
-                            if (impl_generics.len() > 0) {
-                                self.error(
-                                    "E4008",
-                                    "generic trait impls (`impl<T> Trait for Type<T>`) are not supported in v0.5",
-                                    program.decls[i].span,
-                                );
-                                i = i + 1;
-                                continue;
-                            }
-                        }
-                        case none => {}
-                    }
                     let self_ty = self.resolve_type(self_ty_expr, impl_generics, ty::Ty::TErr, false, 0);
                     let self_name = Checker::type_name_of(self_ty);
                     self.cur_module = Checker::module_prefix(self_name);
@@ -2849,15 +2835,6 @@ impl Checker {
                 }
                 case DImpl(impl_params, trait_ty, self_ty_expr, methods) => {
                     let impl_generics = generics_of(impl_params);
-                    var has_trait = false;
-                    match (trait_ty) {
-                        case some(_) => { has_trait = true; }
-                        case none => {}
-                    }
-                    if (has_trait && impl_generics.len() > 0) {
-                        i = i + 1;
-                        continue;
-                    }
                     let self_ty = self.resolve_type(self_ty_expr, impl_generics, ty::Ty::TErr, false, 0);
                     let self_name = Checker::type_name_of(self_ty);
                     self.cur_module = Checker::module_prefix(self_name);
@@ -4453,8 +4430,27 @@ impl Checker {
                     i = i + 1;
                 }
                 let substituted_ret = subst_named(def.info.ret, lookup.subst);
+                // Impl parameters bound by the receiver are removed. Impl
+                // parameters that do not occur in the self type (`U` in
+                // `impl<T, U> Trait<U> for Type<T>`) stay generic so
+                // `instantiate_fn` infers them from the call (v0.5 M23C 36th
+                // slice).
                 var method_generics: [String] = [];
-                i = lookup.impl_generic_count;
+                i = 0;
+                while (i < lookup.impl_generic_count && i < def.info.generics.len()) {
+                    var bound = false;
+                    var s = 0;
+                    while (s < lookup.subst.len()) {
+                        if (lookup.subst[s].name == def.info.generics[i]) {
+                            bound = true;
+                        }
+                        s = s + 1;
+                    }
+                    if (!bound) {
+                        method_generics.push(def.info.generics[i]);
+                    }
+                    i = i + 1;
+                }
                 while (i < def.info.generics.len()) {
                     method_generics.push(def.info.generics[i]);
                     i = i + 1;
