@@ -3091,10 +3091,48 @@ pub fn aggregate_carries_map_ty(self: &Self, ty: mir::MirTy) -> Bool {
     if (is_map_array_ty(ty)) {
         return true;
     }
+    if (self.is_agg_array_ty(ty)) {
+        return true;
+    }
     if (is_struct_value_ty(ty)) {
         return self.struct_map_leaves(ty).len() > 0;
     }
     return self.enum_carried_payloads(ty).len() > 0;
+}
+
+/// True for a struct/enum value that itself carries `Map` leaves (M23C 40th
+/// slice).
+fn value_carries_map_ty(self: &Self, ty: mir::MirTy) -> Bool {
+    if (is_struct_value_ty(ty)) {
+        return self.struct_map_leaves(ty).len() > 0;
+    }
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MEnum(_) => {
+                    return self.enum_carried_payloads(ty).len() > 0;
+                }
+                default => {}
+            }
+        }
+        default => {}
+    }
+    return false;
+}
+
+/// True for arrays whose element is a struct/enum carrying `Map` leaves (M23C
+/// 40th slice). Direct `[Map]` arrays keep the buffer reference-count path.
+pub fn is_agg_array_ty(self: &Self, ty: mir::MirTy) -> Bool {
+    match (array_element_ty(ty)) {
+        case some(elem) => {
+            if (is_map_ty(elem)) {
+                return false;
+            }
+            return self.value_carries_map_ty(elem);
+        }
+        case none => {}
+    }
+    return false;
 }
 
 fn collect_struct_map_leaves(self: &Self, ty: mir::MirTy, names: [String],
@@ -3343,6 +3381,179 @@ fn mark_struct_escape(self: &var Self, expr: ast::Expr) -> Unit {
     return;
 }
 
+/// Mark an owned aggregate-array local as escaped. Aliases and mutations can
+/// share the buffer, so the binding deliberately leaks instead of risking a
+/// dangling element release (M23C 40th slice).
+fn mark_agg_array_escape(self: &var Self, expr: ast::Expr) -> Unit {
+    match (direct_path_name(expr)) {
+        case some(name) => {
+            var i = self.vars.len();
+            while (i > 0) {
+                i = i - 1;
+                if (self.vars[i].name == name) {
+                    if (self.vars[i].agg == 3
+                        && self.is_agg_array_ty(self.vars[i].ty)) {
+                        self.vars[i].escaped = true;
+                    }
+                    return;
+                }
+            }
+        }
+        case none => {}
+    }
+    return;
+}
+
+/// Drop one buffer reference for an array shell reached through an aggregate
+/// element without zeroing the shell (M23C 40th slice).
+fn emit_array_buffer_release(self: &var Self, value: Int) -> Unit {
+    let eight = self.temp();
+    self.emit(mir::MirInstr::IConst(eight, mir::MirTy::MI64, mir::Const::CInt(8)));
+    let data_ptr = self.temp();
+    self.emit(mir::MirInstr::IPtrOffset(data_ptr,
+        mir::MirTy::MPtr(mir::MirTy::MI64), value, 8));
+    let data = self.temp();
+    self.emit(mir::MirInstr::ILoad(data, mir::MirTy::MI64, data_ptr));
+    let len = self.temp();
+    self.emit(mir::MirInstr::IArrayLen(len, mir::MirTy::MI64, value));
+    var args: [Int] = [];
+    args.push(data);
+    args.push(len);
+    self.emit(mir::MirInstr::ICall(none, "tess_array_buf_release", args,
+        mir::MirTy::MUnit));
+    let unit = self.temp();
+    self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
+    return;
+}
+
+/// Release one aggregate-array buffer element by element when this binding is
+/// the last owner (M23C 40th slice). Mirrors `lower.rs` instruction for
+/// instruction.
+pub fn emit_agg_array_release(self: &var Self, value: Int, ty: mir::MirTy) -> Unit {
+    var elem_ty = mir::MirTy::MI64;
+    match (array_element_ty(ty)) {
+        case some(elem) => { elem_ty = elem; }
+        case none => { return; }
+    }
+    let eight = self.temp();
+    self.emit(mir::MirInstr::IConst(eight, mir::MirTy::MI64, mir::Const::CInt(8)));
+    let data_ptr = self.temp();
+    self.emit(mir::MirInstr::IPtrOffset(data_ptr,
+        mir::MirTy::MPtr(mir::MirTy::MI64), value, 8));
+    let data = self.temp();
+    self.emit(mir::MirInstr::ILoad(data, mir::MirTy::MI64, data_ptr));
+    let zero = self.temp();
+    self.emit(mir::MirInstr::IConst(zero, mir::MirTy::MI64, mir::Const::CInt(0)));
+    let is_null = self.temp();
+    self.emit(mir::MirInstr::ICompare(is_null, mir::MirTy::MI64,
+        mir::CmpPred::CEq, data, zero));
+
+    let i_slot = self.alloc_slot(mir::MirTy::MI64, "agg_arr_i");
+    let rc_block = self.new_block();
+    let init_block = self.new_block();
+    let header = self.new_block();
+    let body = self.new_block();
+    let after = self.new_block();
+    let done = self.new_block();
+    self.terminate(mir::MirTerm::TCondBr(is_null, done, rc_block));
+
+    self.switch_to(rc_block);
+    var rc_args: [Int] = [];
+    rc_args.push(data);
+    let rc = self.temp();
+    self.emit(mir::MirInstr::ICall(some(rc), "tess_array_buf_rc", rc_args,
+        mir::MirTy::MI64));
+    let one_rc = self.temp();
+    self.emit(mir::MirInstr::IConst(one_rc, mir::MirTy::MI64, mir::Const::CInt(1)));
+    let is_last = self.temp();
+    self.emit(mir::MirInstr::ICompare(is_last, mir::MirTy::MI64,
+        mir::CmpPred::CEq, rc, one_rc));
+    self.terminate(mir::MirTerm::TCondBr(is_last, init_block, after));
+
+    self.switch_to(init_block);
+    let i_addr_init = self.emit_stack_addr(i_slot, mir::MirTy::MI64);
+    self.emit(mir::MirInstr::IStore(mir::MirTy::MI64, i_addr_init, zero));
+    self.terminate(mir::MirTerm::TGoto(header));
+
+    self.switch_to(header);
+    let i_addr_head = self.emit_stack_addr(i_slot, mir::MirTy::MI64);
+    let index_head = self.temp();
+    self.emit(mir::MirInstr::ILoad(index_head, mir::MirTy::MI64, i_addr_head));
+    let len = self.temp();
+    self.emit(mir::MirInstr::IArrayLen(len, mir::MirTy::MI64, value));
+    let more = self.temp();
+    self.emit(mir::MirInstr::ICompare(more, mir::MirTy::MI64,
+        mir::CmpPred::CLt, index_head, len));
+    self.terminate(mir::MirTerm::TCondBr(more, body, after));
+
+    self.switch_to(body);
+    let i_addr_body = self.emit_stack_addr(i_slot, mir::MirTy::MI64);
+    let index_body = self.temp();
+    self.emit(mir::MirInstr::ILoad(index_body, mir::MirTy::MI64, i_addr_body));
+    let stride = self.temp();
+    self.emit(mir::MirInstr::IConst(stride, mir::MirTy::MI64,
+        mir::Const::CInt(8)));
+    let offset = self.temp();
+    self.emit(mir::MirInstr::IBinary(offset, mir::MirTy::MI64,
+        mir::BinOp::BMul, index_body, stride, false));
+    let elem_addr = self.temp();
+    self.emit(mir::MirInstr::IBinary(elem_addr, mir::MirTy::MI64,
+        mir::BinOp::BAdd, data, offset, false));
+    let elem_ptr = self.temp();
+    self.emit(mir::MirInstr::ICast(elem_ptr, mir::MirTy::MI64,
+        mir::MirTy::MPtr(elem_ty), mir::CastKind::KBitcast, elem_addr));
+    let elem = self.temp();
+    self.emit(mir::MirInstr::ILoad(elem, elem_ty, elem_ptr));
+    if (is_struct_value_ty(elem_ty)) {
+        let leaves = self.struct_map_leaves(elem_ty);
+        var l = 0;
+        while (l < leaves.len()) {
+            let leaf = leaves[l];
+            var field = elem;
+            var s = 0;
+            while (s < leaf.offsets.len()) {
+                let dst = self.temp();
+                self.emit(mir::MirInstr::IFieldGet(dst, leaf.step_tys[s],
+                    field, leaf.offsets[s]));
+                field = dst;
+                s = s + 1;
+            }
+            if (leaf.kind == 0) {
+                self.emit_map_release(field);
+            } else if (leaf.kind == 1) {
+                self.emit_array_buffer_release(field);
+            } else if (leaf.kind == 2) {
+                self.emit_enum_carried_dispatch(field, leaf.ty, false);
+            }
+            l = l + 1;
+        }
+    } else {
+        self.emit_enum_carried_dispatch(elem, elem_ty, false);
+    }
+    let i_addr_inc = self.emit_stack_addr(i_slot, mir::MirTy::MI64);
+    let index_inc = self.temp();
+    self.emit(mir::MirInstr::ILoad(index_inc, mir::MirTy::MI64, i_addr_inc));
+    let one_inc = self.temp();
+    self.emit(mir::MirInstr::IConst(one_inc, mir::MirTy::MI64, mir::Const::CInt(1)));
+    let next = self.temp();
+    self.emit(mir::MirInstr::IBinary(next, mir::MirTy::MI64,
+        mir::BinOp::BAdd, index_inc, one_inc, true));
+    let i_addr_store = self.emit_stack_addr(i_slot, mir::MirTy::MI64);
+    self.emit(mir::MirInstr::IStore(mir::MirTy::MI64, i_addr_store, next));
+    self.terminate(mir::MirTerm::TGoto(header));
+
+    self.switch_to(after);
+    var rel_args: [Int] = [];
+    rel_args.push(value);
+    self.emit(mir::MirInstr::ICall(none, "tess_array_release", rel_args,
+        mir::MirTy::MUnit));
+    let unit = self.temp();
+    self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
+    self.terminate(mir::MirTerm::TGoto(done));
+    self.switch_to(done);
+    return;
+}
+
 /// Index of the innermost binding named `name`, or -1.
 fn find_var_index(self: &Self, name: String) -> Int {
     var i = self.vars.len();
@@ -3468,6 +3679,11 @@ fn retain_carried_value(self: &var Self, value: Int, ty: mir::MirTy) -> Int {
     if (is_map_array_ty(ty)) {
         return self.clone_array_value(value, ty);
     }
+    if (self.is_agg_array_ty(ty)) {
+        // A container owns a separate shell; the shared buffer reference keeps
+        // element maps alive while the source may be released (M23C 40th).
+        return self.clone_array_value(value, ty);
+    }
     if (is_struct_value_ty(ty)) {
         let leaves = self.struct_map_leaves(ty);
         var i = 0;
@@ -3569,6 +3785,18 @@ fn setup_agg_binding(self: &var Self, ty: mir::MirTy, value: Int,
         return MirAggSetup { value: stored, kind: 3, fields: no_fields,
             slots: no_slots, tys: no_tys, kinds: no_kinds };
     }
+    if (self.is_agg_array_ty(ty)) {
+        // Only a freshly owned buffer is walked element by element; a
+        // borrowed source is cloned for value semantics and stays untracked
+        // (M23C 40th slice).
+        if (owned) {
+            return MirAggSetup { value: value, kind: 3, fields: no_fields,
+                slots: no_slots, tys: no_tys, kinds: no_kinds };
+        }
+        return MirAggSetup { value: self.clone_array_value(value, ty),
+            kind: 0, fields: no_fields, slots: no_slots, tys: no_tys,
+            kinds: no_kinds };
+    }
     return MirAggSetup { value: value, kind: 0, fields: no_fields,
         slots: no_slots, tys: no_tys, kinds: no_kinds };
 }
@@ -3612,6 +3840,10 @@ fn release_agg_var(self: &var Self, binding: MirVar) -> Unit {
     }
     if (binding.agg == 3) {
         let value = self.load_slot_value(binding.slot, binding.ty);
+        if (self.is_agg_array_ty(binding.ty)) {
+            self.emit_agg_array_release(value, binding.ty);
+            return;
+        }
         var args: [Int] = [];
         args.push(value);
         self.emit(mir::MirInstr::ICall(none, "tess_array_release", args,
@@ -3768,6 +4000,7 @@ pub fn is_map_array_ty(ty: mir::MirTy) -> Bool {
     }
     return false;
 }
+
 /// A composite value produced by a constructor/literal/`?` owns its carried
 /// map references; a path/field/index read is borrowed.
 pub fn agg_expr_owned(expr: ast::Expr) -> Bool {
@@ -3782,6 +4015,21 @@ pub fn agg_expr_owned(expr: ast::Expr) -> Bool {
     }
     return false;
 }
+/// Name of a direct local binding (`x`, `(x)`); field and index projections
+/// name only an element, never the whole aggregate array binding (M23C 40th).
+fn direct_path_name(expr: ast::Expr) -> String? {
+    match (expr.kind) {
+        case EPath(path) => {
+            if (path.segments.len() == 1) {
+                return some(path.segments[0].name);
+            }
+        }
+        case EParen(inner) => { return direct_path_name(inner); }
+        default => {}
+    }
+    return none;
+}
+
 /// Root local name of a place expression (`s`, `s.inner`, `xs[i]`).
 fn root_path_name(expr: ast::Expr) -> String? {
     match (expr.kind) {
@@ -5379,6 +5627,18 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                             self.emit_map_retain(value);
                             r = r + 1;
                         }
+                    } else if (self.value_carries_map_ty(elem_ty)) {
+                        // Every aggregate slot owns its carried maps; the
+                        // element walk releases each slot again (M23C 40th).
+                        var extra = count;
+                        if (elem_owned && count > 0) {
+                            extra = count - 1;
+                        }
+                        var r = 0;
+                        while (r < extra) {
+                            self.retain_carried_value(value, elem_ty);
+                            r = r + 1;
+                        }
                     } else if (!elem_owned) {
                         value = self.retain_carried_value(value, elem_ty);
                     }
@@ -5434,6 +5694,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                         match (init) {
                             case some(initializer) => {
                                 self.mark_struct_escape(initializer);
+                                self.mark_agg_array_escape(initializer);
                                 source_owned = value_expr_owned(initializer, field_ty);
                                 match (self.lower_expr(initializer, some(field_ty))) {
                                     case some(reg) => { value = reg; }
@@ -5444,6 +5705,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                                 match (item.default_value) {
                                     case some(default_expr) => {
                                         self.mark_struct_escape(default_expr);
+                                        self.mark_agg_array_escape(default_expr);
                                         source_owned = value_expr_owned(default_expr, field_ty);
                                         match (self.lower_expr(default_expr, some(field_ty))) {
                                             case some(reg) => { value = reg; }
@@ -5639,7 +5901,14 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
             var escape_i = 0;
             while (escape_i < args.len()) {
                 self.mark_struct_escape(args[escape_i]);
+                self.mark_agg_array_escape(args[escape_i]);
                 escape_i = escape_i + 1;
+            }
+            // Mutating array methods can copy a shared buffer; the tracked
+            // source escapes instead of walking elements the copy still owns
+            // (M23C 40th slice).
+            if (method.name == "push" || method.name == "set" || method.name == "sort") {
+                self.mark_agg_array_escape(receiver);
             }
             var info = MethodReceiver {
                 expr_ty: mir::MirTy::MUnit,
@@ -5990,6 +6259,11 @@ pub fn lower_array_method(
     method: ast::Ident,
     args: [ast::Expr],
 ) -> Int? {
+    // Mutating array methods can copy a shared buffer; the tracked source
+    // escapes instead of walking elements the copy still owns (M23C 40th).
+    if (method.name == "push" || method.name == "set" || method.name == "sort") {
+        self.mark_agg_array_escape(receiver);
+    }
     var info = MethodReceiver {
         expr_ty: mir::MirTy::MUnit,
         actual_ty: mir::MirTy::MUnit,
@@ -6878,10 +7152,12 @@ pub fn lower_call(
     hint: mir::MirTy?,
 ) -> Int? {
     // A mutable struct argument may be stored by the callee; never release its
-    // snapshot while the callee could alias it (v0.5 M23C 38th slice).
+    // snapshot while the callee could alias it (v0.5 M23C 38th slice). An
+    // aggregate array may be copied or returned, so it escapes too (M23C 40th).
     var escape_i = 0;
     while (escape_i < args.len()) {
         self.mark_struct_escape(args[escape_i]);
+        self.mark_agg_array_escape(args[escape_i]);
         escape_i = escape_i + 1;
     }
     match (callee.kind) {
@@ -6961,6 +7237,7 @@ pub fn lower_call(
                                     a = 0;
                                     while (a < args.len()) {
                                         self.mark_struct_escape(args[a]);
+                                        self.mark_agg_array_escape(args[a]);
                                         match (self.expr_ty(args[a],
                                                 param_hint(payload_hints, a))) {
                                             case some(arg_ty) => {
@@ -7025,6 +7302,7 @@ pub fn lower_call(
                     case none => { return none; }
                 }
                 self.mark_struct_escape(args[0]);
+                self.mark_agg_array_escape(args[0]);
                 match (self.expr_ty(args[0], none)) {
                     case some(arg_ty) => {
                         let owned = value_expr_owned(args[0], arg_ty);
@@ -10113,8 +10391,15 @@ pub fn lower_let(
                     var snap_tys: [mir::MirTy] = [];
                     var snap_kinds: [Int] = [];
                     if (composite) {
+                        let owned = value_expr_owned(value, actual);
+                        if (!owned && self.is_agg_array_ty(actual)) {
+                            // The copy shares the source buffer; the source
+                            // must never walk its elements afterwards (M23C
+                            // 40th slice).
+                            self.mark_agg_array_escape(value);
+                        }
                         let setup = self.setup_agg_binding(actual, value_reg,
-                            value_expr_owned(value, actual));
+                            owned);
                         stored = setup.value;
                         agg = setup.kind;
                         snap_fields = setup.fields;
@@ -10157,6 +10442,10 @@ pub fn lower_assign(
     // read the current value after evaluating the right-hand side.
     match (target.kind) {
         case EIndex(array_expr, index_expr) => {
+            // Writing an element mutates the buffer; a tracked aggregate
+            // array escapes so its element walk never sees a copied buffer
+            // (M23C 40th slice).
+            self.mark_agg_array_escape(array_expr);
             var array = 0;
             match (self.lower_expr(array_expr, none)) {
                 case some(reg) => { array = reg; }
@@ -10249,7 +10538,8 @@ pub fn lower_assign(
                     // Assignment is a value copy as well (M24 third slice).
                     // Map arrays clone only a borrowed source so a constructor
                     // transfers its buffer reference (M23C 38th slice).
-                    if (!is_map_array_ty(place.ty)) {
+                    if (!is_map_array_ty(place.ty)
+                        && !self.is_agg_array_ty(place.ty)) {
                         stored = self.clone_array_value(stored, place.ty);
                     }
                     var target_field = false;
@@ -10295,6 +10585,10 @@ pub fn lower_assign(
                             self.emit_map_release(old);
                         }
                     } else if (op == "=" && self.aggregate_carries_map_ty(place.ty)) {
+                        if (self.is_agg_array_ty(place.ty)
+                            && !value_expr_owned(value, place.ty)) {
+                            self.mark_agg_array_escape(value);
+                        }
                         if (target_field) {
                             self.mark_struct_escape(value);
                             self.mark_struct_escape(target);
@@ -10357,14 +10651,19 @@ pub fn lower_assign(
                                         self.emit_enum_carried_dispatch(old, old_ty, false);
                                     } else if (self.vars[index].agg == 3) {
                                         let old = self.load_slot_value(slot, old_ty);
-                                        var old_args: [Int] = [];
-                                        old_args.push(old);
-                                        self.emit(mir::MirInstr::ICall(none,
-                                            "tess_array_release", old_args,
-                                            mir::MirTy::MUnit));
-                                        let unit = self.temp();
-                                        self.emit(mir::MirInstr::IConst(unit,
-                                            mir::MirTy::MUnit, mir::Const::CUnit));
+                                        if (self.is_agg_array_ty(old_ty)) {
+                                            self.emit_agg_array_release(old, old_ty);
+                                        } else {
+                                            var old_args: [Int] = [];
+                                            old_args.push(old);
+                                            self.emit(mir::MirInstr::ICall(none,
+                                                "tess_array_release", old_args,
+                                                mir::MirTy::MUnit));
+                                            let unit = self.temp();
+                                            self.emit(mir::MirInstr::IConst(unit,
+                                                mir::MirTy::MUnit,
+                                                mir::Const::CUnit));
+                                        }
                                     }
                                 }
                                 self.vars[index].agg = setup.kind;

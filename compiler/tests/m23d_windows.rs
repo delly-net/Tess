@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.93.0"),
+        stage1_version.contains("0.5.94.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -1054,6 +1054,114 @@ fn bootstrap_std_map_strings_matches_reference_and_runs() {
         stderr(&run)
     );
     assert_eq!(text(&run), STD_MAP_STRINGS_OUTPUT);
+}
+
+fn agg_array_map_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("agg_array_map_reclaim.tess")
+}
+
+fn agg_array_map_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("agg_array_map_reclaim_memory.tess")
+}
+
+const AGG_ARRAY_MAP_RECLAIM_OUTPUT: &str = "literal 2 30 40\ncopy 50 50\n\
+borrow 60 60 60\nloop 0 100\nloop 1 110\nloop 2 120\nreturn 2 20\n\
+nested 1 70 1\noption 2 80\noption2 none\nenum 2\nenum-has 90\nenum2 empty\n\
+repeat 2 110\nmutate 2 140 130\ndone\n";
+
+#[test]
+fn bootstrap_agg_array_map_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("agg-array-map-reclaim");
+    let source = agg_array_map_reclaim_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the aggregate array fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap aggregate array build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap aggregate array app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), AGG_ARRAY_MAP_RECLAIM_OUTPUT);
+}
+
+#[test]
+fn bootstrap_agg_array_map_reclaim_releases_elements_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("agg-array-map-reclaim-memory");
+    let source = agg_array_map_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap aggregate array memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 150k iterations build arrays of map-carrying aggregate elements. Leaked
+    // element maps would exceed ~250 MiB; the element walk keeps the run well
+    // under the cap (struct/enum objects and array shells still leak).
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "reclaimed\n"
+    );
 }
 
 #[test]

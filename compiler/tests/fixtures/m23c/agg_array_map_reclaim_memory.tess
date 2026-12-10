@@ -1,0 +1,39 @@
+import std::map;
+
+struct Holder {
+    pub var m: Map<Int, Int>,
+}
+
+struct Nested {
+    pub var inner: Holder,
+}
+
+enum Cell {
+    Has(Map<Int, Int>),
+    Empty,
+}
+
+fn main() -> Unit {
+    var i = 0;
+    while (i < 150000) {
+        let xs: [Holder] = [Holder { m: Map::new() },
+            Holder { m: Map::new() }];
+        xs[0].m.insert(1, i);
+        xs[1].m.insert(2, i);
+
+        let n: [Nested] = [Nested { inner: Holder { m: Map::new() } }];
+        n[0].inner.m.insert(3, i);
+
+        let cells: [Cell] = [Cell::Has(Map::new()), Cell::Empty];
+        match (cells[0]) {
+            case Has(m) => {
+                m.insert(4, i);
+            }
+            case Empty => {}
+        }
+
+        i += 1;
+    }
+    print("reclaimed\n");
+    return;
+}

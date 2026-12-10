@@ -1,0 +1,139 @@
+import std::map;
+
+struct Holder {
+    pub var m: Map<Int, Int>,
+}
+
+struct Nested {
+    pub var inner: Holder,
+    pub var tag: Int,
+}
+
+struct MaybeHolder {
+    pub var slot: Option<Map<Int, Int>>,
+}
+
+enum Cell {
+    Has(Map<Int, Int>),
+    Empty,
+}
+
+fn make(base: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(base, base * 10);
+    return m;
+}
+
+fn build() -> [Holder] {
+    let xs: [Holder] = [Holder { m: make(1) }, Holder { m: make(2) }];
+    return xs;
+}
+
+fn main() -> Unit {
+    // Array literal whose elements are structs carrying maps.
+    {
+        let xs: [Holder] = [Holder { m: make(3) }, Holder { m: make(4) }];
+        print(format("literal {} {} {}\n", xs.len(), xs[0].m.get(3).unwrap(),
+            xs[1].m.get(4).unwrap()));
+    }
+
+    // Copying the shell shares the buffer; the source stays leak-safe.
+    {
+        let xs: [Holder] = [Holder { m: make(5) }];
+        let ys = xs;
+        print(format("copy {} {}\n", ys[0].m.get(5).unwrap(),
+            xs[0].m.get(5).unwrap()));
+    }
+
+    // Borrowed struct elements retain their maps per slot.
+    {
+        let a = Holder { m: make(6) };
+        let xs: [Holder] = [a, a];
+        print(format("borrow {} {} {}\n", xs[0].m.get(6).unwrap(),
+            xs[1].m.get(6).unwrap(), a.m.get(6).unwrap()));
+    }
+
+    // Aggregates declared in a loop release on every iteration.
+    var i = 0;
+    while (i < 3) {
+        let xs: [Holder] = [Holder { m: make(i + 10) }];
+        print(format("loop {} {}\n", i, xs[0].m.get(i + 10).unwrap()));
+        i += 1;
+    }
+
+    // Returning an array of map-carrying structs transfers ownership.
+    {
+        let xs = build();
+        print(format("return {} {}\n", xs.len(), xs[1].m.get(2).unwrap()));
+    }
+
+    // Struct-in-struct element leaves are released through their field path.
+    {
+        let xs: [Nested] = [Nested { inner: Holder { m: make(7) }, tag: 1 }];
+        print(format("nested {} {} {}\n", xs[0].tag,
+            xs[0].inner.m.get(7).unwrap(), xs[0].inner.m.len()));
+    }
+
+    // Option<Map> field inside an array element dispatches by tag.
+    {
+        let xs: [MaybeHolder] = [MaybeHolder { slot: some(make(8)) },
+            MaybeHolder { slot: none }];
+        match (xs[0].slot) {
+            case some(m) => {
+                print(format("option {} {}\n", xs.len(), m.get(8).unwrap()));
+            }
+            case none => {
+                print("option none\n");
+            }
+        }
+        match (xs[1].slot) {
+            case some(m) => {
+                print("option2 some\n");
+            }
+            case none => {
+                print("option2 none\n");
+            }
+        }
+    }
+
+    // User enum elements with map payloads release by tag.
+    {
+        let cells: [Cell] = [Cell::Has(make(9)), Cell::Empty];
+        print(format("enum {}\n", cells.len()));
+        match (cells[0]) {
+            case Has(m) => {
+                print(format("enum-has {}\n", m.get(9).unwrap()));
+            }
+            case Empty => {
+                print("enum-empty\n");
+            }
+        }
+        match (cells[1]) {
+            case Has(m) => {
+                print("enum2 has\n");
+            }
+            case Empty => {
+                print("enum2 empty\n");
+            }
+        }
+    }
+
+    // Repeated aggregate literal retains one map reference per slot.
+    {
+        let a = Holder { m: make(11) };
+        let xs = [a; 2];
+        print(format("repeat {} {}\n", xs.len(), xs[1].m.get(11).unwrap()));
+    }
+
+    // Mutation escapes the tracked buffer; observed values stay correct.
+    {
+        var xs: [Holder] = [Holder { m: make(12) }];
+        xs.push(Holder { m: make(13) });
+        xs[0] = Holder { m: make(14) };
+        print(format("mutate {} {} {}\n", xs.len(),
+            xs[0].m.get(14).unwrap(), xs[1].m.get(13).unwrap()));
+    }
+
+    print("done\n");
+    return;
+}

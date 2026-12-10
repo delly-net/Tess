@@ -812,6 +812,18 @@ fn root_path_name(expr: &Expr) -> Option<String> {
     }
 }
 
+/// Name of a direct local binding (`x`, `(x)`); field and index projections
+/// name only an element, never the whole aggregate array binding.
+fn direct_path_name(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Path(path) if path.segments.len() == 1 => {
+            Some(path.segments[0].name.clone())
+        }
+        ExprKind::Paren(inner) => direct_path_name(inner),
+        _ => None,
+    }
+}
+
 /// Start span of a statement, used for MIR `source_loc` markers (M22E).
 fn stmt_span(stmt: &Stmt) -> Span {
     match stmt {
@@ -2661,6 +2673,11 @@ impl<'a> Lowerer<'a> {
                 let composite = self.aggregate_carries_map(&ty);
                 if composite {
                     let owned = self.value_expr_owned(&item.value, &ty);
+                    if !owned && self.is_agg_array(&ty) {
+                        // The copy shares the source buffer; the source must
+                        // never walk its elements afterwards (M23C 40th slice).
+                        self.mark_agg_array_escape(&item.value);
+                    }
                     let (stored, kind) = self.setup_agg_binding(&ty, value, owned, item.span);
                     value = stored;
                     agg = kind;
@@ -2808,6 +2825,10 @@ impl<'a> Lowerer<'a> {
         // after evaluating the right-hand side, matching the generic place
         // path (`lower_place` → rhs → load → binary → store).
         if let ExprKind::Index { target, index } = &item.target.kind {
+            // Writing an element mutates the buffer; a tracked aggregate array
+            // escapes so its element walk can never observe a copied buffer
+            // (M23C 40th slice).
+            self.mark_agg_array_escape(target);
             let array = self.lower_expr(target, None)?;
             let index = self.lower_expr(index, Some(&MirTy::I64))?;
             let array_ty = self.expr_ty(target, None).ok_or_else(|| {
@@ -2902,7 +2923,7 @@ impl<'a> Lowerer<'a> {
         // Assignment is a value copy as well: `xs = ys` must not alias the
         // target's shell with `ys` (M24 third slice). Map arrays clone only a
         // borrowed source so the constructor's buffer reference transfers.
-        if !self.is_map_array(&ty) {
+        if !self.is_map_array(&ty) && !self.is_agg_array(&ty) {
             value = self.clone_array_value(value, &ty);
         }
         let target_field = match &item.target.kind {
@@ -2947,6 +2968,9 @@ impl<'a> Lowerer<'a> {
                 }
             }
         } else if item.op == AssignOp::Assign && self.aggregate_carries_map(&ty) {
+            if self.is_agg_array(&ty) && !self.value_expr_owned(&item.value, &ty) {
+                self.mark_agg_array_escape(&item.value);
+            }
             if let Some((_, _)) = &target_field {
                 // The container owns a leaked-safe reference; mutable struct
                 // sources and the assigned-to root escape so their snapshots
@@ -4532,9 +4556,12 @@ impl<'a> Lowerer<'a> {
             lowered_args.push(self.lower_expr(arg, None)?);
         }
         // User calls borrow their arguments; a mutable struct source may be
-        // stored by the callee, so its snapshot must not be released.
+        // stored by the callee, so its snapshot must not be released. An
+        // aggregate array may be copied or returned by the callee, so it
+        // escapes as well (M23C 40th slice).
         for arg in args {
             self.mark_struct_escape(arg);
+            self.mark_agg_array_escape(arg);
         }
 
         match &callee.kind {
@@ -4858,6 +4885,7 @@ impl<'a> Lowerer<'a> {
         // never release its snapshot while the callee could alias it.
         for arg in args {
             self.mark_struct_escape(arg);
+            self.mark_agg_array_escape(arg);
         }
         let mut receiver_reg = self.lower_expr(receiver, None)?;
         let receiver_ty = self
@@ -4869,6 +4897,12 @@ impl<'a> Lowerer<'a> {
         let ret = self
             .expr_ty(expr, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown method result type", expr.span))?;
+        // Mutating array methods can copy a shared buffer; the tracked source
+        // then escapes instead of walking elements that the copy still owns
+        // (M23C 40th slice).
+        if matches!(method, "push" | "set" | "sort") {
+            self.mark_agg_array_escape(receiver);
+        }
         // Built-in methods on `String`, arrays, primitive scalars and
         // `Option`/`Result` map onto runtime primitives / MIR instructions
         // instead of user-defined `tess_m_*` symbols.
@@ -5226,6 +5260,7 @@ impl<'a> Lowerer<'a> {
     fn retain_carried_args(&mut self, args: &[Expr], lowered: &mut [VReg]) {
         for (arg, value) in args.iter().zip(lowered.iter_mut()) {
             self.mark_struct_escape(arg);
+            self.mark_agg_array_escape(arg);
             if let Some(ty) = self.expr_ty(arg, None) {
                 let owned = self.value_expr_owned(arg, &ty);
                 *value = self.store_carried_value(*value, &ty, owned);
@@ -5244,6 +5279,12 @@ impl<'a> Lowerer<'a> {
             return value;
         }
         if self.is_map_array(ty) {
+            return self.clone_array_value(value, ty);
+        }
+        if self.is_agg_array(ty) {
+            // A container owns a separate shell; the shared buffer reference
+            // keeps the element maps alive while the source binding may be
+            // released (M23C 40th slice).
             return self.clone_array_value(value, ty);
         }
         if self.is_struct_value(ty) {
@@ -5333,6 +5374,288 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+    }
+
+    /// Mark an owned aggregate-array local as escaped so its element releases
+    /// are skipped. Any alias or mutation can share the buffer, so the binding
+    /// deliberately leaks rather than risking a dangling release (M23C 40th
+    /// slice). Only a direct path names the whole tracked binding; a field or
+    /// index read yields an element and does not escape the array.
+    fn mark_agg_array_escape(&mut self, expr: &Expr) {
+        let Some(name) = direct_path_name(expr) else {
+            return;
+        };
+        let mut candidate = None;
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(info) = scope.get_mut(&name) {
+                if matches!(info.agg, AggKind::Array) && !info.escaped {
+                    candidate = Some((info.slot, info.ty.clone(), info.agg.clone()));
+                }
+                break;
+            }
+        }
+        let Some((slot, ty, agg)) = candidate else {
+            return;
+        };
+        if !matches!(agg, AggKind::Array) || !self.is_agg_array(&ty) {
+            return;
+        }
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(info) = scope.get_mut(&name) {
+                info.escaped = true;
+                break;
+            }
+        }
+        for frame in self.scope_frames.iter_mut().rev() {
+            if let Some(binding) = frame.aggs.iter_mut().find(|b| b.slot == slot) {
+                binding.escaped = true;
+                break;
+            }
+        }
+    }
+
+    /// Release one aggregate-array buffer element by element when this binding
+    /// is the last owner (M23C 40th slice). Elements whose maps were retained
+    /// at construction are released here; the shared buffer keeps the 16-byte
+    /// shell untouched for aliases that still point at their own shell copy.
+    fn emit_agg_array_release(&mut self, value: VReg, ty: &MirTy) {
+        let Some(elem_ty) = array_element_ty(ty) else {
+            return;
+        };
+        let eight = self.temp();
+        self.emit(MirInstr::Const {
+            dst: eight,
+            ty: MirTy::I64,
+            value: Const::Int(8),
+        });
+        let data_ptr = self.temp();
+        self.emit(MirInstr::PtrOffset {
+            dst: data_ptr,
+            ty: MirTy::Ptr(Box::new(MirTy::I64)),
+            base: value,
+            offset: 8,
+        });
+        let data = self.temp();
+        self.emit(MirInstr::Load {
+            dst: data,
+            ty: MirTy::I64,
+            ptr: data_ptr,
+        });
+        let zero = self.temp();
+        self.emit(MirInstr::Const {
+            dst: zero,
+            ty: MirTy::I64,
+            value: Const::Int(0),
+        });
+        let is_null = self.temp();
+        self.emit(MirInstr::Compare {
+            dst: is_null,
+            ty: MirTy::I64,
+            pred: CmpPred::Eq,
+            lhs: data,
+            rhs: zero,
+        });
+
+        let i_slot = self.alloc_slot(MirTy::I64, "agg_arr_i".to_string());
+        let rc_block = self.new_block();
+        let init_block = self.new_block();
+        let header = self.new_block();
+        let body = self.new_block();
+        let after = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::CondBr {
+            cond: is_null,
+            then_block: done,
+            else_block: rc_block,
+        });
+
+        // Only the last owner walks the elements; any other shell just drops
+        // its buffer reference in `after`.
+        self.switch_to(rc_block);
+        let rc = self.call_value("tess_array_buf_rc", vec![data], MirTy::I64);
+        let one = self.temp();
+        self.emit(MirInstr::Const {
+            dst: one,
+            ty: MirTy::I64,
+            value: Const::Int(1),
+        });
+        let is_last = self.temp();
+        self.emit(MirInstr::Compare {
+            dst: is_last,
+            ty: MirTy::I64,
+            pred: CmpPred::Eq,
+            lhs: rc,
+            rhs: one,
+        });
+        self.terminate(Terminator::CondBr {
+            cond: is_last,
+            then_block: init_block,
+            else_block: after,
+        });
+
+        self.switch_to(init_block);
+        let i_addr = self.emit_stack_addr(i_slot, MirTy::I64, Span::default());
+        self.emit(MirInstr::Store {
+            ty: MirTy::I64,
+            ptr: i_addr,
+            value: zero,
+        });
+        self.terminate(Terminator::Goto(header));
+
+        self.switch_to(header);
+        let i_addr = self.emit_stack_addr(i_slot, MirTy::I64, Span::default());
+        let index = self.temp();
+        self.emit(MirInstr::Load {
+            dst: index,
+            ty: MirTy::I64,
+            ptr: i_addr,
+        });
+        let len = self.temp();
+        self.emit(MirInstr::ArrayLen {
+            dst: len,
+            ty: MirTy::I64,
+            array: value,
+        });
+        let more = self.temp();
+        self.emit(MirInstr::Compare {
+            dst: more,
+            ty: MirTy::I64,
+            pred: CmpPred::Lt,
+            lhs: index,
+            rhs: len,
+        });
+        self.terminate(Terminator::CondBr {
+            cond: more,
+            then_block: body,
+            else_block: after,
+        });
+
+        self.switch_to(body);
+        let i_addr = self.emit_stack_addr(i_slot, MirTy::I64, Span::default());
+        let index = self.temp();
+        self.emit(MirInstr::Load {
+            dst: index,
+            ty: MirTy::I64,
+            ptr: i_addr,
+        });
+        let stride = self.temp();
+        self.emit(MirInstr::Const {
+            dst: stride,
+            ty: MirTy::I64,
+            value: Const::Int(8),
+        });
+        let offset = self.temp();
+        self.emit(MirInstr::Binary {
+            dst: offset,
+            ty: MirTy::I64,
+            op: BinOp::Mul,
+            lhs: index,
+            rhs: stride,
+            checked: false,
+        });
+        let elem_addr = self.temp();
+        self.emit(MirInstr::Binary {
+            dst: elem_addr,
+            ty: MirTy::I64,
+            op: BinOp::Add,
+            lhs: data,
+            rhs: offset,
+            checked: false,
+        });
+        let elem_ptr = self.temp();
+        self.emit(MirInstr::Cast {
+            dst: elem_ptr,
+            from: MirTy::I64,
+            to: MirTy::Ptr(Box::new(elem_ty.clone())),
+            kind: CastKind::Bitcast,
+            value: elem_addr,
+        });
+        let elem = self.temp();
+        self.emit(MirInstr::Load {
+            dst: elem,
+            ty: elem_ty.clone(),
+            ptr: elem_ptr,
+        });
+        if self.is_struct_value(&elem_ty) {
+            for leaf in self.struct_map_leaves(&elem_ty) {
+                let field = self.emit_leaf_value(elem, &leaf);
+                match leaf.kind {
+                    LeafKind::Map => self.emit_map_release_value(field),
+                    LeafKind::Array => self.emit_array_buffer_release(field),
+                    LeafKind::Enum => {
+                        self.emit_enum_carried_dispatch(field, &leaf.ty, false);
+                    }
+                }
+            }
+        } else {
+            self.emit_enum_carried_dispatch(elem, &elem_ty, false);
+        }
+        let i_addr = self.emit_stack_addr(i_slot, MirTy::I64, Span::default());
+        let index = self.temp();
+        self.emit(MirInstr::Load {
+            dst: index,
+            ty: MirTy::I64,
+            ptr: i_addr,
+        });
+        let one = self.temp();
+        self.emit(MirInstr::Const {
+            dst: one,
+            ty: MirTy::I64,
+            value: Const::Int(1),
+        });
+        let next = self.temp();
+        self.emit(MirInstr::Binary {
+            dst: next,
+            ty: MirTy::I64,
+            op: BinOp::Add,
+            lhs: index,
+            rhs: one,
+            checked: true,
+        });
+        let i_addr = self.emit_stack_addr(i_slot, MirTy::I64, Span::default());
+        self.emit(MirInstr::Store {
+            ty: MirTy::I64,
+            ptr: i_addr,
+            value: next,
+        });
+        self.terminate(Terminator::Goto(header));
+
+        self.switch_to(after);
+        self.call_void("tess_array_release", vec![value]);
+        self.terminate(Terminator::Goto(done));
+        self.switch_to(done);
+    }
+
+    /// Drop one buffer reference for an array shell reached through an
+    /// aggregate element without zeroing the shell: aliases may still hold the
+    /// same shell object (M23C 40th slice).
+    fn emit_array_buffer_release(&mut self, value: VReg) {
+        let eight = self.temp();
+        self.emit(MirInstr::Const {
+            dst: eight,
+            ty: MirTy::I64,
+            value: Const::Int(8),
+        });
+        let data_ptr = self.temp();
+        self.emit(MirInstr::PtrOffset {
+            dst: data_ptr,
+            ty: MirTy::Ptr(Box::new(MirTy::I64)),
+            base: value,
+            offset: 8,
+        });
+        let data = self.temp();
+        self.emit(MirInstr::Load {
+            dst: data,
+            ty: MirTy::I64,
+            ptr: data_ptr,
+        });
+        let len = self.temp();
+        self.emit(MirInstr::ArrayLen {
+            dst: len,
+            ty: MirTy::I64,
+            array: value,
+        });
+        self.call_void("tess_array_buf_release", vec![data, len]);
     }
 
     /// True when `ty` is a struct value (not the opaque `Map` struct).
@@ -5561,6 +5884,33 @@ impl<'a> Lowerer<'a> {
             .unwrap_or(false)
     }
 
+    /// True for arrays whose element is a struct/enum carrying `Map` leaves
+    /// (M23C 40th slice). Direct `[Map]` arrays keep the buffer reference-count
+    /// path and are excluded here.
+    fn is_agg_array(&self, ty: &MirTy) -> bool {
+        let Some(elem) = array_element_ty(ty) else {
+            return false;
+        };
+        if self.is_map_value(&elem) {
+            return false;
+        }
+        self.value_carries_map(&elem)
+    }
+
+    /// True for a struct/enum value that itself carries `Map` leaves (M23C
+    /// 40th slice).
+    fn value_carries_map(&self, ty: &MirTy) -> bool {
+        if self.is_struct_value(ty) {
+            return !self.struct_map_leaves(ty).is_empty();
+        }
+        if let MirTy::Ptr(inner) = ty {
+            if matches!(inner.as_ref(), MirTy::Enum(_)) {
+                return !self.enum_carried_payloads(ty).is_empty();
+            }
+        }
+        false
+    }
+
     /// True when an aggregate binding (not a bare `Map`) owns map leaves that
     /// must be snapshotted/released (M23C 39th slice).
     fn aggregate_carries_map(&self, ty: &MirTy) -> bool {
@@ -5568,6 +5918,9 @@ impl<'a> Lowerer<'a> {
             return false;
         }
         if self.is_map_array(ty) {
+            return true;
+        }
+        if self.is_agg_array(ty) {
             return true;
         }
         if self.is_struct_value(ty) {
@@ -5741,6 +6094,16 @@ impl<'a> Lowerer<'a> {
             };
             return (stored, AggKind::Array);
         }
+        if self.is_agg_array(ty) {
+            // Only a freshly owned buffer can be released element by element;
+            // a borrowed source is cloned for value semantics but stays
+            // untracked so mutating an alias can never dangle (M23C 40th
+            // slice).
+            if owned {
+                return (value, AggKind::Array);
+            }
+            return (self.clone_array_value(value, ty), AggKind::None);
+        }
         (value, AggKind::None)
     }
 
@@ -5805,6 +6168,10 @@ impl<'a> Lowerer<'a> {
             _ if self.is_map_array(&binding.ty) => {
                 let value = self.load_slot_value(binding.slot, &binding.ty);
                 self.call_void("tess_array_release", vec![value]);
+            }
+            _ if self.is_agg_array(&binding.ty) => {
+                let value = self.load_slot_value(binding.slot, &binding.ty);
+                self.emit_agg_array_release(value, &binding.ty);
             }
             _ => {}
         }
@@ -6649,6 +7016,9 @@ impl<'a> Lowerer<'a> {
                 expr.span,
             )
         })?;
+        if matches!(function, "push" | "set" | "sort") {
+            self.mark_agg_array_escape(receiver);
+        }
         let receiver_actual = self
             .actual_ty(receiver)
             .unwrap_or_else(|| receiver_ty.clone());
@@ -8725,6 +9095,14 @@ impl<'a> Lowerer<'a> {
                 self.emit_map_retain(value);
             }
             value
+        } else if self.value_carries_map(&elem_ty) {
+            // Every aggregate slot owns its carried maps; the element walk
+            // releases each slot again (M23C 40th slice).
+            let extra = if owned { count.saturating_sub(1) } else { count };
+            for _ in 0..extra {
+                self.borrow_carried_value(value, &elem_ty);
+            }
+            value
         } else if owned {
             value
         } else {
@@ -8811,6 +9189,7 @@ impl<'a> Lowerer<'a> {
             };
             let value = self.lower_expr(source, Some(field_ty))?;
             self.mark_struct_escape(source);
+            self.mark_agg_array_escape(source);
             let owned = self.value_expr_owned(source, field_ty);
             let value = self.store_carried_value(value, field_ty, owned);
             lowered.push(value);

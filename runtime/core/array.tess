@@ -233,6 +233,15 @@ pub fn tess_array_buf_release(data: Int, live_len: Int) -> Unit {
     return;
 }
 
+/// Read a buffer's reference count (v0.5 M23C fortieth slice). Generated code
+/// walks aggregate array elements only when this binding is the last owner.
+pub fn tess_array_buf_rc(data: Int) -> Int {
+    if (data == 0) {
+        return 0;
+    }
+    return rt_buf_rc(data);
+}
+
 /// Release and free an array shell owned by a `for ... in` loop snapshot.
 pub fn tess_array_release_temp(array: Int) -> Unit {
     if (array == 0) {
