@@ -1,0 +1,223 @@
+struct Point {
+    pub var x: Int,
+    pub var y: Int,
+}
+
+struct Holder {
+    pub var value: Int?,
+    pub var tag: Int,
+}
+
+fn take(value: Int?) -> Int {
+    match (value) {
+        case some(v) => { return v + 1; }
+        case none => { return 0; }
+    }
+}
+
+fn make(value: Int) -> Int? {
+    return some(value);
+}
+
+fn chain(value: Int) -> Int? {
+    let first = some(value);
+    let second = first?;
+    return some(second + 1);
+}
+
+fn branch_param(hint: Int?) -> Int {
+    var ret = hint;
+    // The dead nested assignment must not make the borrowed alias look owned
+    // for the later branch (the regression this slice fixes).
+    if (true) {
+        if (false) {
+            ret = some(1);
+        }
+    }
+    if (true) {
+        ret = some(2);
+    }
+    match (ret) {
+        case some(v) => { return v; }
+        case none => { return 0; }
+    }
+}
+
+fn main() -> Unit {
+    // Straight-line Option and Result objects are freed when the block ends.
+    {
+        let o = some(1);
+        match (o) {
+            case some(v) => { print(format("some {}\n", v)); }
+            case none => { print("some none\n"); }
+        }
+        let r: Result<Int, Int> = ok(2);
+        match (r) {
+            case ok(v) => { print(format("ok {}\n", v)); }
+            case err(e) => { print("ok err\n"); }
+        }
+        let n: Int? = none;
+        match (n) {
+            case some(v) => { print(format("none {}\n", v)); }
+            case none => { print("none\n"); }
+        }
+        let e: Result<Int, Int> = err(3);
+        match (e) {
+            case ok(v) => { print(format("err ok {}\n", v)); }
+            case err(v) => { print(format("err {}\n", v)); }
+        }
+    }
+
+    // A borrowed alias keeps the source block alive (leak-safe boundary).
+    {
+        let a = some(10);
+        let b = a;
+        match (b) {
+            case some(v) => { print(format("alias {} {}\n", v, take(a))); }
+            case none => {}
+        }
+    }
+
+    // Passing an owned Option to a user call marks the source escaped.
+    {
+        let a = some(11);
+        print(format("take {}\n", take(a)));
+        match (a) {
+            case some(v) => { print(format("take src {}\n", v)); }
+            case none => {}
+        }
+    }
+
+    // Storing into an array or struct field marks the source escaped.
+    {
+        let first = some(20);
+        let second: Int? = none;
+        let values: [Int?] = [first, second];
+        match (values[0]) {
+            case some(v) => { print(format("array some {}\n", v)); }
+            case none => {}
+        }
+        match (values[1]) {
+            case some(v) => { print("array some\n"); }
+            case none => { print("array none\n"); }
+        }
+        let holder = Holder { value: some(21), tag: 2 };
+        match (holder.value) {
+            case some(v) => { print(format("field {} {}\n", v, holder.tag)); }
+            case none => {}
+        }
+    }
+
+    // Straight-line reassignment releases the previous owned block.
+    {
+        var o = some(30);
+        match (o) {
+            case some(v) => { print(format("before {}\n", v)); }
+            case none => {}
+        }
+        o = some(31);
+        match (o) {
+            case some(v) => { print(format("after {}\n", v)); }
+            case none => {}
+        }
+    }
+
+    // Assignments inside sibling branches stay leak-safe: the other branch
+    // still holds the borrowed original when lowering reaches it.
+    {
+        var o: Int? = none;
+        if (true) {
+            o = some(40);
+        } else {
+            o = some(41);
+        }
+        match (o) {
+            case some(v) => { print(format("branch {}\n", v)); }
+            case none => {}
+        }
+        var p: Int? = some(42);
+        if (false) {
+            p = some(43);
+        }
+        match (p) {
+            case some(v) => { print(format("branch keep {}\n", v)); }
+            case none => {}
+        }
+        let kept = some(50);
+        print(format("param {} {}\n", branch_param(kept), kept.unwrap()));
+    }
+
+    // Each loop iteration frees its Option and Result blocks.
+    var i = 0;
+    var sum = 0;
+    while (i < 3) {
+        let o = some(i);
+        let r: Result<Int, Int> = ok(i + 10);
+        match (o) {
+            case some(v) => { sum += v; }
+            case none => {}
+        }
+        match (r) {
+            case ok(v) => { sum += v; }
+            case err(e) => {}
+        }
+        i += 1;
+    }
+    print(format("loop {}\n", sum));
+
+    // `?` propagation consumes an owned local; the ok path frees it after
+    // extracting the payload.
+    match (chain(50)) {
+        case some(v) => { print(format("chain {}\n", v)); }
+        case none => {}
+    }
+
+    // Built-in Option methods read the block before it is released.
+    {
+        let o = some(60);
+        print(format("unwrap {}\n", o.unwrap()));
+        let n: Int? = none;
+        print(format("is_some {} {}\n", o.is_some(), n.is_none()));
+    }
+
+    // Nested Option payloads are separate blocks; the outer object is freed
+    // while its borrowed payload block stays alive.
+    {
+        let inner = some(70);
+        let outer = some(inner);
+        match (outer) {
+            case some(mid) => {
+                match (mid) {
+                    case some(v) => { print(format("nested {}\n", v)); }
+                    case none => {}
+                }
+            }
+            case none => {}
+        }
+    }
+
+    // Call results are borrowed by the caller and stay process-lifetime.
+    {
+        let made = make(80);
+        match (made) {
+            case some(v) => { print(format("made {}\n", v)); }
+            case none => {}
+        }
+    }
+
+    // `break`/`continue` release the loop-body Option blocks.
+    var j = 0;
+    while (j < 5) {
+        let o = some(j + 90);
+        j += 1;
+        if (j == 2) { continue; }
+        if (j == 4) { break; }
+        match (o) {
+            case some(v) => { print(format("jump {}\n", v)); }
+            case none => {}
+        }
+    }
+
+    print("done\n");
+    return;
+}

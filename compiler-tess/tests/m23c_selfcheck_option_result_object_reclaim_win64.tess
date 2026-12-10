@@ -1,0 +1,46 @@
+/// M23C forty-second-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/option_result_object_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "struct Point {\n    pub var x: Int,\n    pub var y: Int,\n}\n\nstruct Holder {\n    pub var value: Int?,\n    pub var tag: Int,\n}\n\nfn take(value: Int?) -> Int {\n    match (value) {\n        case some(v) => { return v + 1; }\n        case none => { return 0; }\n    }\n}\n\nfn make(value: Int) -> Int? {\n    return some(value);\n}\n\nfn chain(value: Int) -> Int? {\n    let first = some(value);\n    let second = first?;\n    return some(second + 1);\n}\n\nfn branch_param(hint: Int?) -> Int {\n    var ret = hint;\n    // The dead nested assignment must not make the borrowed alias look owned\n    // for the later branch (the regression this slice fixes).\n    if (true) {\n        if (false) {\n            ret = some(1);\n        }\n    }\n    if (true) {\n        ret = some(2);\n    }\n    match (ret) {\n        case some(v) => { return v; }\n        case none => { return 0; }\n    }\n}\n\nfn main() -> Unit {\n    // Straight-line Option and Result objects are freed when the block ends.\n    {\n        let o = some(1);\n        match (o) {\n            case some(v) => { print(format(\"some {}\\n\", v)); }\n            case none => { print(\"some none\\n\"); }\n        }\n        let r: Result<Int, Int> = ok(2);\n        match (r) {\n            case ok(v) => { print(format(\"ok {}\\n\", v)); }\n            case err(e) => { print(\"ok err\\n\"); }\n        }\n        let n: Int? = none;\n        match (n) {\n            case some(v) => { print(format(\"none {}\\n\", v)); }\n            case none => { print(\"none\\n\"); }\n        }\n        let e: Result<Int, Int> = err(3);\n        match (e) {\n            case ok(v) => { print(format(\"err ok {}\\n\", v)); }\n            case err(v) => { print(format(\"err {}\\n\", v)); }\n        }\n    }\n\n    // A borrowed alias keeps the source block alive (leak-safe boundary).\n    {\n        let a = some(10);\n        let b = a;\n        match (b) {\n            case some(v) => { print(format(\"alias {} {}\\n\", v, take(a))); }\n            case none => {}\n        }\n    }\n\n    // Passing an owned Option to a user call marks the source escaped.\n    {\n        let a = some(11);\n        print(format(\"take {}\\n\", take(a)));\n        match (a) {\n            case some(v) => { print(format(\"take src {}\\n\", v)); }\n            case none => {}\n        }\n    }\n\n    // Storing into an array or struct field marks the source escaped.\n    {\n        let first = some(20);\n        let second: Int? = none;\n        let values: [Int?] = [first, second];\n        match (values[0]) {\n            case some(v) => { print(format(\"array some {}\\n\", v)); }\n            case none => {}\n        }\n        match (values[1]) {\n            case some(v) => { print(\"array some\\n\"); }\n            case none => { print(\"array none\\n\"); }\n        }\n        let holder = Holder { value: some(21), tag: 2 };\n        match (holder.value) {\n            case some(v) => { print(format(\"field {} {}\\n\", v, holder.tag)); }\n            case none => {}\n        }\n    }\n\n    // Straight-line reassignment releases the previous owned block.\n    {\n        var o = some(30);\n        match (o) {\n            case some(v) => { print(format(\"before {}\\n\", v)); }\n            case none => {}\n        }\n        o = some(31);\n        match (o) {\n            case some(v) => { print(format(\"after {}\\n\", v)); }\n            case none => {}\n        }\n    }\n\n    // Assignments inside sibling branches stay leak-safe: the other branch\n    // still holds the borrowed original when lowering reaches it.\n    {\n        var o: Int? = none;\n        if (true) {\n            o = some(40);\n        } else {\n            o = some(41);\n        }\n        match (o) {\n            case some(v) => { print(format(\"branch {}\\n\", v)); }\n            case none => {}\n        }\n        var p: Int? = some(42);\n        if (false) {\n            p = some(43);\n        }\n        match (p) {\n            case some(v) => { print(format(\"branch keep {}\\n\", v)); }\n            case none => {}\n        }\n        let kept = some(50);\n        print(format(\"param {} {}\\n\", branch_param(kept), kept.unwrap()));\n    }\n\n    // Each loop iteration frees its Option and Result blocks.\n    var i = 0;\n    var sum = 0;\n    while (i < 3) {\n        let o = some(i);\n        let r: Result<Int, Int> = ok(i + 10);\n        match (o) {\n            case some(v) => { sum += v; }\n            case none => {}\n        }\n        match (r) {\n            case ok(v) => { sum += v; }\n            case err(e) => {}\n        }\n        i += 1;\n    }\n    print(format(\"loop {}\\n\", sum));\n\n    // `?` propagation consumes an owned local; the ok path frees it after\n    // extracting the payload.\n    match (chain(50)) {\n        case some(v) => { print(format(\"chain {}\\n\", v)); }\n        case none => {}\n    }\n\n    // Built-in Option methods read the block before it is released.\n    {\n        let o = some(60);\n        print(format(\"unwrap {}\\n\", o.unwrap()));\n        let n: Int? = none;\n        print(format(\"is_some {} {}\\n\", o.is_some(), n.is_none()));\n    }\n\n    // Nested Option payloads are separate blocks; the outer object is freed\n    // while its borrowed payload block stays alive.\n    {\n        let inner = some(70);\n        let outer = some(inner);\n        match (outer) {\n            case some(mid) => {\n                match (mid) {\n                    case some(v) => { print(format(\"nested {}\\n\", v)); }\n                    case none => {}\n                }\n            }\n            case none => {}\n        }\n    }\n\n    // Call results are borrowed by the caller and stay process-lifetime.\n    {\n        let made = make(80);\n        match (made) {\n            case some(v) => { print(format(\"made {}\\n\", v)); }\n            case none => {}\n        }\n    }\n\n    // `break`/`continue` release the loop-body Option blocks.\n    var j = 0;\n    while (j < 5) {\n        let o = some(j + 90);\n        j += 1;\n        if (j == 2) { continue; }\n        if (j == 4) { break; }\n        match (o) {\n            case some(v) => { print(format(\"jump {}\\n\", v)); }\n            case none => {}\n        }\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

@@ -978,6 +978,10 @@ struct Lowerer<'a> {
     scopes: Vec<HashMap<String, VarInfo>>,
     scope_frames: Vec<ScopeFrame>,
     loops: Vec<LoopContext>,
+    /// Scope depths of the enclosing `if`/`while`/`for`/`match` bodies.
+    /// Assignments to bindings declared outside these bodies are
+    /// path-dependent and stay leak-safe (v0.5 M23C 42nd slice).
+    control_depths: Vec<usize>,
     function: MirFunction,
     /// Nesting depth of `unsafe { ... }` blocks (M21A memory intrinsics).
     unsafe_depth: usize,
@@ -1030,6 +1034,7 @@ fn lower_function(
         scopes: vec![HashMap::new()],
         scope_frames: Vec::new(),
         loops: Vec::new(),
+        control_depths: Vec::new(),
         function: MirFunction {
             symbol: symbol.clone(),
             params: Vec::new(),
@@ -1145,6 +1150,7 @@ fn lower_test(
         scopes: vec![HashMap::new()],
         scope_frames: Vec::new(),
         loops: Vec::new(),
+        control_depths: Vec::new(),
         function: MirFunction {
             symbol: format!("tess_test_{index}"),
             params: Vec::new(),
@@ -1500,6 +1506,7 @@ impl<'a> Lowerer<'a> {
             scopes: vec![HashMap::new()],
             scope_frames: Vec::new(),
             loops: Vec::new(),
+            control_depths: Vec::new(),
             function: MirFunction {
                 symbol,
                 params: Vec::new(),
@@ -2231,6 +2238,7 @@ impl<'a> Lowerer<'a> {
             scopes: vec![HashMap::new()],
             scope_frames: Vec::new(),
             loops: Vec::new(),
+            control_depths: Vec::new(),
             function: MirFunction {
                 symbol: symbol.clone(),
                 params: Vec::new(),
@@ -3044,7 +3052,14 @@ impl<'a> Lowerer<'a> {
                         AggKind::Struct(snapshots) => snapshots,
                         _ => Vec::new(),
                     };
-                    if !old_escaped {
+                    // An assignment to a binding declared outside the enclosing
+                    // `if`/`while`/`for`/`match` body is path-dependent: other
+                    // branches reaching later statements may still hold the
+                    // borrowed original. Never release the old value on such a
+                    // path and keep the binding leak-safe (v0.5 M23C 42nd
+                    // slice).
+                    let outer_control = self.binding_is_outer(name);
+                    if !old_escaped && !outer_control {
                         self.release_agg_slot(
                             slot,
                             &old_ty,
@@ -3054,10 +3069,13 @@ impl<'a> Lowerer<'a> {
                     }
                     if let Some(info) = self.lookup_var_mut(name) {
                         info.agg = kind.clone();
-                        info.escaped = false;
+                        info.escaped = outer_control;
                         info.owned_obj = owned_obj;
                     }
                     self.update_agg_binding(slot, ty.clone(), &kind, owned_obj);
+                    if outer_control {
+                        self.mark_agg_escaped(slot);
+                    }
                 }
             }
         }
@@ -3200,7 +3218,9 @@ impl<'a> Lowerer<'a> {
         });
 
         self.switch_to(then_block);
+        self.control_depths.push(self.scopes.len());
         self.lower_block(&item.then_block, true)?;
+        self.control_depths.pop();
         if !self.is_terminated() {
             self.terminate(Terminator::Goto(join));
         }
@@ -3213,7 +3233,9 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Some(ElseBranch::Else(block)) => {
+                self.control_depths.push(self.scopes.len());
                 self.lower_block(block, true)?;
+                self.control_depths.pop();
                 if !self.is_terminated() {
                     self.terminate(Terminator::Goto(join));
                 }
@@ -3243,7 +3265,9 @@ impl<'a> Lowerer<'a> {
             continue_block: cond_block,
             scope_depth: self.scope_frames.len(),
         });
+        self.control_depths.push(self.scopes.len());
         self.lower_block(&item.body, true)?;
+        self.control_depths.pop();
         self.loops.pop();
         if !self.is_terminated() {
             self.terminate(Terminator::Goto(cond_block));
@@ -3312,7 +3336,9 @@ impl<'a> Lowerer<'a> {
             continue_block: increment_block,
             scope_depth: self.scope_frames.len(),
         });
+        self.control_depths.push(self.scopes.len());
         self.lower_block(&item.body, true)?;
+        self.control_depths.pop();
         self.loops.pop();
         if !self.is_terminated() {
             self.terminate(Terminator::Goto(increment_block));
@@ -3469,7 +3495,9 @@ impl<'a> Lowerer<'a> {
             continue_block: increment_block,
             scope_depth: self.scope_frames.len(),
         });
+        self.control_depths.push(self.scopes.len());
         self.lower_block(&item.body, true)?;
+        self.control_depths.pop();
         self.loops.pop();
         if !self.is_terminated() {
             self.terminate(Terminator::Goto(increment_block));
@@ -3802,7 +3830,9 @@ impl<'a> Lowerer<'a> {
                     self.record_agg_binding(slot, ty.clone(), &agg, false);
                 }
             }
+            self.control_depths.push(self.scopes.len());
             self.lower_block(&arm.body, true)?;
+            self.control_depths.pop();
             self.pop_scope();
             if !self.is_terminated() {
                 self.terminate(Terminator::Goto(join));
@@ -4637,6 +4667,10 @@ impl<'a> Lowerer<'a> {
                     let enum_name = path.segments[path.segments.len() - 2].name.clone();
                     if let Some(variant) = variant {
                         if let Some(tag) = self.decls.enum_tag(&enum_name, &variant) {
+                            for arg in args {
+                                self.mark_struct_escape(arg);
+                                self.mark_agg_array_escape(arg);
+                            }
                             self.retain_carried_args(args, &mut lowered_args);
                             let dst = self.temp();
                             self.emit(MirInstr::EnumNew {
@@ -4663,6 +4697,10 @@ impl<'a> Lowerer<'a> {
                                 format!("`{name}` expects 1 argument"),
                                 expr.span,
                             ));
+                        }
+                        for arg in args {
+                            self.mark_struct_escape(arg);
+                            self.mark_agg_array_escape(arg);
                         }
                         self.retain_carried_args(args, &mut lowered_args);
                         let dst = self.temp();
@@ -5418,6 +5456,34 @@ impl<'a> Lowerer<'a> {
             value
         } else {
             self.borrow_carried_value(value, ty)
+        }
+    }
+
+    /// True when `name` resolves to a binding declared outside the innermost
+    /// enclosing `if`/`while`/`for`/`match` body. Its ownership flag cannot be
+    /// tracked path-sensitively across sibling branches (v0.5 M23C 42nd
+    /// slice).
+    fn binding_is_outer(&self, name: &str) -> bool {
+        let Some(&entry) = self.control_depths.last() else {
+            return false;
+        };
+        self.scopes
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, scope)| scope.contains_key(name))
+            .map(|(depth, _)| depth < entry)
+            .unwrap_or(false)
+    }
+
+    /// Mark the scope-frame binding for `slot` leak-safe without touching the
+    /// variable entry (used when a path-dependent assignment cannot release).
+    fn mark_agg_escaped(&mut self, slot: SlotId) {
+        for frame in self.scope_frames.iter_mut().rev() {
+            if let Some(binding) = frame.aggs.iter_mut().find(|b| b.slot == slot) {
+                binding.escaped = true;
+                break;
+            }
         }
     }
 
@@ -6324,7 +6390,7 @@ impl<'a> Lowerer<'a> {
         // The binding owns the heap block itself (v0.5 M23C 41st slice). Free
         // it after snapshot/tag releases, which read the object's fields;
         // nested objects, array shells and strings stay process-lifetime.
-        if binding.object && !is_builtin_enum_object_ty(&binding.ty) {
+        if binding.object {
             let value = self.load_slot_value(binding.slot, &binding.ty);
             self.call_void("tess_free", vec![value]);
         }
@@ -9383,12 +9449,6 @@ impl<'a> Lowerer<'a> {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-fn is_builtin_enum_object_ty(ty: &MirTy) -> bool {
-    let MirTy::Ptr(inner) = ty else { return false; };
-    let MirTy::Enum(name) = inner.as_ref() else { return false; };
-    name.starts_with("Option") || name.starts_with("Result")
-}
 
 fn int_ty(int: IntTy) -> MirTy {
     match int {

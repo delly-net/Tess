@@ -1,0 +1,24 @@
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 3000000) {
+        let o = some(i);
+        let r: Result<Int, Int> = ok(i + 1);
+        let e: Result<Int, Int> = err(i);
+        match (o) {
+            case some(v) => { sum += v; }
+            case none => {}
+        }
+        match (r) {
+            case ok(v) => { sum += v; }
+            case err(v) => {}
+        }
+        match (e) {
+            case ok(v) => {}
+            case err(v) => {}
+        }
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

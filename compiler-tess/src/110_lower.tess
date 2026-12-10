@@ -414,6 +414,10 @@ pub struct MirLower {
     /// Line offset subtracted from spans while lowering the current function
     /// (`line_base - 1` of the owning module).
     pub var line_shift: Int,
+    /// Scope depths of the enclosing `if`/`while`/`for`/`match` bodies.
+    /// Assignments to bindings declared outside these bodies are
+    /// path-dependent and stay leak-safe (v0.5 M23C 42nd slice).
+    pub var control_depths: [Int],
 }
 
 pub struct MirLowerOutput {
@@ -2557,6 +2561,7 @@ pub fn lower_new(
         mono_symbols: [],
         line_units: [],
         line_shift: 0,
+        control_depths: [],
     };
 }
 
@@ -3562,6 +3567,29 @@ pub fn emit_agg_array_release(self: &var Self, value: Int, ty: mir::MirTy) -> Un
     return;
 }
 
+/// True when `name` resolves to a binding declared outside the innermost
+/// enclosing `if`/`while`/`for`/`match` body. Its ownership flag cannot be
+/// tracked path-sensitively across sibling branches (v0.5 M23C 42nd slice).
+fn binding_is_outer(self: &Self, name: String) -> Bool {
+    if (self.control_depths.len() == 0) {
+        return false;
+    }
+    let entry = self.control_depths[self.control_depths.len() - 1];
+    let index = self.find_var_index(name);
+    if (index < 0) {
+        return false;
+    }
+    return index < entry;
+}
+
+/// Mark one binding leak-safe without touching its other ownership state.
+fn mark_var_escaped(self: &var Self, index: Int) -> Unit {
+    if (index >= 0 && index < self.vars.len()) {
+        self.vars[index].escaped = true;
+    }
+    return;
+}
+
 /// Index of the innermost binding named `name`, or -1.
 fn find_var_index(self: &Self, name: String) -> Int {
     var i = self.vars.len();
@@ -3859,7 +3887,7 @@ fn release_agg_var(self: &var Self, binding: MirVar) -> Unit {
     // Free the binding's own heap block after snapshot/tag releases, which
     // read its fields. Nested objects, array shells and strings stay
     // process-lifetime (v0.5 M23C 41st slice).
-    if (binding.owned_obj && !is_builtin_enum_ty(binding.ty)) {
+    if (binding.owned_obj) {
         let value = self.load_slot_value(binding.slot, binding.ty);
         var free_args: [Int] = [];
         free_args.push(value);
@@ -3998,24 +4026,6 @@ pub fn is_object_value_ty(ty: mir::MirTy) -> Bool {
                         return false;
                     }
                     return true;
-                }
-                default => {}
-            }
-        }
-        default => {}
-    }
-    return false;
-}
-
-/// True for the built-in `Option`/`Result` enum objects whose heap blocks are
-/// still process-lifetime (v0.5 M23C 41st slice).
-pub fn is_builtin_enum_ty(ty: mir::MirTy) -> Bool {
-    match (ty) {
-        case MPtr(inner) => {
-            match (inner) {
-                case MEnum(name) => {
-                    return name.starts_with("Option")
-                        || name.starts_with("Result");
                 }
                 default => {}
             }
@@ -10800,7 +10810,16 @@ pub fn lower_assign(
                                         k = k + 1;
                                     }
                                 }
-                                if (!old_escaped) {
+                                // An assignment to a binding declared outside
+                                // the enclosing control-flow body is
+                                // path-dependent: another branch reaching a
+                                // later statement may still hold the borrowed
+                                // original, so never release on this path and
+                                // keep the binding leak-safe (v0.5 M23C 42nd
+                                // slice).
+                                let outer_control = self.binding_is_outer(
+                                    target_name);
+                                if (!old_escaped && !outer_control) {
                                     var k = old_snap_slots.len();
                                     while (k > 0) {
                                         k = k - 1;
@@ -10849,8 +10868,7 @@ pub fn lower_assign(
                                                 mir::Const::CUnit));
                                         }
                                     }
-                                    if (old_owned_obj
-                                        && !is_builtin_enum_ty(old_ty)) {
+                                    if (old_owned_obj) {
                                         let old = self.load_slot_value(slot, old_ty);
                                         var free_args: [Int] = [];
                                         free_args.push(old);
@@ -10868,8 +10886,11 @@ pub fn lower_assign(
                                 self.vars[index].snap_slots = new_slots;
                                 self.vars[index].snap_tys = new_tys;
                                 self.vars[index].snap_kinds = new_kinds;
-                                self.vars[index].escaped = false;
+                                self.vars[index].escaped = outer_control;
                                 self.vars[index].owned_obj = owned_obj;
+                                if (outer_control) {
+                                    self.mark_var_escaped(index);
+                                }
                             }
                         }
                     }
@@ -10903,7 +10924,9 @@ pub fn lower_if_into(
     let else_block = self.new_block();
     self.terminate(mir::MirTerm::TCondBr(cond, then_block, else_block));
     self.switch_to(then_block);
+    self.control_depths.push(self.vars.len());
     self.lower_block(item.then_block, true);
+    self.control_depths.pop();
     if (!self.is_terminated()) {
         self.terminate(mir::MirTerm::TGoto(join));
     }
@@ -10920,7 +10943,9 @@ pub fn lower_if_into(
                     self.lower_if_into(stmt, nested, join);
                 }
                 case EElse(block) => {
+                    self.control_depths.push(self.vars.len());
                     self.lower_block(block, true);
+                    self.control_depths.pop();
                     if (!self.is_terminated()) {
                         self.terminate(mir::MirTerm::TGoto(join));
                     }
@@ -10945,7 +10970,9 @@ pub fn lower_while(self: &var Self, stmt: ast::Stmt, cond: ast::Expr, body: ast:
     self.terminate(mir::MirTerm::TCondBr(value, body_block, exit_block));
     self.switch_to(body_block);
     self.loops.push(MirLoop { break_block: exit_block, continue_block: cond_block, depth: self.vars.len() });
+    self.control_depths.push(self.vars.len());
     self.lower_block(body, true);
+    self.control_depths.pop();
     self.loops.pop();
     if (!self.is_terminated()) {
         self.terminate(mir::MirTerm::TGoto(cond_block));
@@ -11008,7 +11035,9 @@ pub fn lower_for_range(
 
     self.switch_to(body_block);
     self.loops.push(MirLoop { break_block: exit_block, continue_block: increment_block, depth: self.vars.len() });
+    self.control_depths.push(self.vars.len());
     self.lower_block(body, true);
+    self.control_depths.pop();
     self.loops.pop();
     if (!self.is_terminated()) {
         self.terminate(mir::MirTerm::TGoto(increment_block));
@@ -11119,7 +11148,9 @@ pub fn lower_for_array(
     let var_addr = self.emit_stack_addr(var_slot, elem_ty);
     self.emit(mir::MirInstr::IStore(elem_ty, var_addr, value));
     self.loops.push(MirLoop { break_block: exit_block, continue_block: increment_block, depth: self.vars.len() });
+    self.control_depths.push(self.vars.len());
     self.lower_block(body, true);
+    self.control_depths.pop();
     self.loops.pop();
     if (!self.is_terminated()) {
         self.terminate(mir::MirTerm::TGoto(increment_block));
@@ -11452,7 +11483,9 @@ pub fn lower_match(
             });
             bi = bi + 1;
         }
+        self.control_depths.push(self.vars.len());
         self.lower_block(arm.body, true);
+        self.control_depths.pop();
         self.pop_scope();
         if (!self.is_terminated()) {
             self.terminate(mir::MirTerm::TGoto(join));

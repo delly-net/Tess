@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.95.0"),
+        stage1_version.contains("0.5.96.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -2082,4 +2082,112 @@ fn bootstrap_map_reclaim_releases_objects_under_memory_cap() {
         stderr(&output)
     );
     assert_eq!(text(&output), "reclaimed\n");
+}
+
+fn option_result_object_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("option_result_object_reclaim.tess")
+}
+
+fn option_result_object_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("option_result_object_reclaim_memory.tess")
+}
+
+const OPTION_RESULT_OBJECT_RECLAIM_OUTPUT: &str = "some 1\nok 2\nnone\nerr 3\n\
+alias 10 11\ntake 12\ntake src 11\narray some 20\narray none\nfield 21 2\n\
+before 30\nafter 31\nbranch 40\nbranch keep 42\nparam 2 50\nloop 36\nchain 51\nunwrap 60\n\
+is_some true true\nnested 70\nmade 80\njump 90\njump 92\ndone\n";
+
+#[test]
+fn bootstrap_option_result_object_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("option-result-object-reclaim");
+    let source = option_result_object_reclaim_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the Option/Result object fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap Option/Result object build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap Option/Result object app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), OPTION_RESULT_OBJECT_RECLAIM_OUTPUT);
+}
+
+#[test]
+fn bootstrap_option_result_object_reclaim_releases_objects_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("option-result-object-reclaim-memory");
+    let source = option_result_object_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap Option/Result object memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 3M iterations each allocate one Option and two Result objects (16 bytes
+    // plus the allocator header). Leaked blocks would exceed ~250 MiB;
+    // freeing them per iteration keeps the run well under the 128 MiB cap.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 9000000000000\n"
+    );
 }
