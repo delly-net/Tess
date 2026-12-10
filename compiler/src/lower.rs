@@ -862,6 +862,10 @@ struct VarInfo {
     /// slice). Borrowed copies, parameters and payload bindings keep this
     /// false.
     owned_obj: bool,
+    /// True when the binding owns its own 16-byte array shell and may release
+    /// its buffer reference and free the shell at scope exit (v0.5 M23C 43rd
+    /// slice). Parameters, `for` bindings and match payloads keep this false.
+    owned_shell: bool,
 }
 
 /// Aggregate-carried `Map` ownership for one binding (M23C 38th/39th slices).
@@ -934,6 +938,14 @@ struct AggBinding {
     /// Free the binding's own struct/enum object block after releasing its
     /// carried maps (v0.5 M23C 41st slice). Nested objects are not freed.
     object: bool,
+    /// Release and free the binding's own 16-byte array shell after the
+    /// carried-map releases above (v0.5 M23C 43rd slice). When `agg` was
+    /// `Array`, the aggregate branch already dropped the buffer reference, so
+    /// only the shell itself is freed here.
+    shell: bool,
+    /// The binding was recorded with `AggKind::Array` and released its buffer
+    /// (and aggregate elements) through the aggregate branch.
+    walk: bool,
 }
 
 struct LoopContext {
@@ -2069,7 +2081,7 @@ impl<'a> Lowerer<'a> {
     fn lookup_agg_var(
         &self,
         name: &str,
-    ) -> Option<(SlotId, MirTy, AggKind, bool, bool)> {
+    ) -> Option<(SlotId, MirTy, AggKind, bool, bool, bool)> {
         self.lookup_var(name).map(|info| {
             (
                 info.slot,
@@ -2077,6 +2089,7 @@ impl<'a> Lowerer<'a> {
                 info.agg.clone(),
                 info.escaped,
                 info.owned_obj,
+                info.owned_shell,
             )
         })
     }
@@ -2202,6 +2215,7 @@ impl<'a> Lowerer<'a> {
                         agg: AggKind::None,
                         escaped: false,
                         owned_obj: false,
+                        owned_shell: false,
                     },
                 );
         }
@@ -2696,6 +2710,13 @@ impl<'a> Lowerer<'a> {
                 // M23C 41st slice); a borrowed alias never frees its source.
                 let owned_obj = self.fresh_object_expr(&item.value)
                     && self.is_object_value(&ty);
+                // A local array value owns its own 16-byte shell: the
+                // non-aggregate path clones (or takes over a fresh literal)
+                // and `setup_agg_binding` clones borrowed aggregate arrays
+                // (v0.5 M23C 43rd slice). Calls may return a parameter alias,
+                // so a tracked array taken from a call is not owned.
+                let owned_shell =
+                    self.shell_owned_expr(&item.value, &ty, composite);
                 if self.is_object_value(&ty) && !owned_obj
                     && direct_path_name(&item.value).is_some()
                 {
@@ -2712,9 +2733,12 @@ impl<'a> Lowerer<'a> {
                     let (stored, kind) = self.setup_agg_binding(&ty, value, owned, item.span);
                     value = stored;
                     agg = kind;
-                } else {
+                } else if !self.fresh_array_expr(&item.value) {
                     // `let b = a` copies the array value: a fresh shell shares
-                    // the buffer, and the first write copies it (M24 third slice).
+                    // the buffer, and the first write copies it (M24 third
+                    // slice). A freshly constructed literal already produces
+                    // the binding's own shell, so cloning it would leak the
+                    // original (v0.5 M23C 43rd slice).
                     value = self.clone_array_value(value, &ty);
                 }
                 self.scopes.last_mut().expect("scope").insert(
@@ -2726,6 +2750,7 @@ impl<'a> Lowerer<'a> {
                         agg: agg.clone(),
                         escaped: false,
                         owned_obj,
+                        owned_shell,
                     },
                 );
                 // Copying a borrowed `Map` adds one owner; a call result is
@@ -2738,8 +2763,15 @@ impl<'a> Lowerer<'a> {
                         frame.maps.push((slot, ty.clone()));
                     }
                 }
-                if !matches!(agg, AggKind::None) || owned_obj {
-                    self.record_agg_binding(slot, ty.clone(), &agg, owned_obj);
+                if !matches!(agg, AggKind::None) || owned_obj || owned_shell {
+                    self.record_agg_binding(
+                        slot,
+                        ty.clone(),
+                        &agg,
+                        owned_obj,
+                        owned_shell,
+                        matches!(agg, AggKind::Array),
+                    );
                 }
                 let addr = self.emit_stack_addr(slot, ty.clone(), item.span);
                 self.emit(MirInstr::Store {
@@ -2779,6 +2811,22 @@ impl<'a> Lowerer<'a> {
                                         .lookup_var(&path.segments[0].name)
                                     {
                                         skip_slot = Some(info.slot);
+                                    }
+                                }
+                            }
+                        }
+                        // Returning a direct array local transfers the
+                        // binding's shell reference to the caller (v0.5 M23C
+                        // 43rd slice); a field/index projection stays leaky.
+                        if self.is_array_value(&hint) {
+                            if let ExprKind::Path(path) = &expr.kind {
+                                if path.segments.len() == 1 {
+                                    if let Some(info) = self
+                                        .lookup_var(&path.segments[0].name)
+                                    {
+                                        if info.owned_shell {
+                                            skip_slot = Some(info.slot);
+                                        }
                                     }
                                 }
                             }
@@ -2925,6 +2973,7 @@ impl<'a> Lowerer<'a> {
             let mut value = value;
             if item.op == AssignOp::Assign {
                 self.mark_struct_escape(&item.value);
+                self.mark_array_escape(&item.value);
                 let owned = self.value_expr_owned(&item.value, &elem);
                 value = self.store_carried_value(value, &elem, owned);
             }
@@ -2970,7 +3019,12 @@ impl<'a> Lowerer<'a> {
         // Assignment is a value copy as well: `xs = ys` must not alias the
         // target's shell with `ys` (M24 third slice). Map arrays clone only a
         // borrowed source so the constructor's buffer reference transfers.
-        if !self.is_map_array(&ty) && !self.is_agg_array(&ty) {
+        if !self.is_map_array(&ty)
+            && !self.is_agg_array(&ty)
+            && !self.fresh_array_expr(&item.value)
+        {
+            // A fresh array literal already owns the shell the binding takes
+            // over; cloning it would leak the original (v0.5 M23C 43rd slice).
             value = self.clone_array_value(value, &ty);
         }
         let target_field = match &item.target.kind {
@@ -3015,7 +3069,9 @@ impl<'a> Lowerer<'a> {
                 }
             }
         } else if item.op == AssignOp::Assign
-            && (self.aggregate_carries_map(&ty) || self.is_object_value(&ty))
+            && (self.aggregate_carries_map(&ty)
+                || self.is_object_value(&ty)
+                || self.is_array_value(&ty))
         {
             if self.is_agg_array(&ty) && !self.value_expr_owned(&item.value, &ty) {
                 self.mark_agg_array_escape(&item.value);
@@ -3026,11 +3082,18 @@ impl<'a> Lowerer<'a> {
                 // are never released while the container may still alias them.
                 self.mark_struct_escape(&item.value);
                 self.mark_struct_escape(&item.target);
+                self.mark_array_escape(&item.value);
                 let owned = self.value_expr_owned(&item.value, &ty);
                 value = self.store_carried_value(value, &ty, owned);
             } else if let Some(name) = &target_name {
-                if let Some((slot, old_ty, old_agg, old_escaped, old_obj)) =
-                    self.lookup_agg_var(name)
+                if let Some((
+                    slot,
+                    old_ty,
+                    old_agg,
+                    old_escaped,
+                    old_obj,
+                    old_shell,
+                )) = self.lookup_agg_var(name)
                 {
                     let owned_obj = self.fresh_object_expr(&item.value)
                         && self.is_object_value(&ty);
@@ -3042,12 +3105,15 @@ impl<'a> Lowerer<'a> {
                     }
                     let tracked = self.aggregate_carries_map(&ty) || owned_obj;
                     let owned = self.value_expr_owned(&item.value, &ty);
+                    let owned_shell =
+                        self.shell_owned_expr(&item.value, &ty, tracked);
                     let (stored, kind) = if tracked {
                         self.setup_agg_binding(&ty, value, owned, item.span)
                     } else {
                         (value, AggKind::None)
                     };
                     value = stored;
+                    let old_walk = matches!(old_agg, AggKind::Array);
                     let old_snapshots = match old_agg {
                         AggKind::Struct(snapshots) => snapshots,
                         _ => Vec::new(),
@@ -3065,14 +3131,24 @@ impl<'a> Lowerer<'a> {
                             &old_ty,
                             &old_snapshots,
                             old_obj,
+                            old_shell,
+                            old_walk,
                         );
                     }
                     if let Some(info) = self.lookup_var_mut(name) {
                         info.agg = kind.clone();
                         info.escaped = outer_control;
                         info.owned_obj = owned_obj;
+                        info.owned_shell = owned_shell;
                     }
-                    self.update_agg_binding(slot, ty.clone(), &kind, owned_obj);
+                    self.update_agg_binding(
+                        slot,
+                        ty.clone(),
+                        &kind,
+                        owned_obj,
+                        owned_shell,
+                        matches!(kind, AggKind::Array),
+                    );
                     if outer_control {
                         self.mark_agg_escaped(slot);
                     }
@@ -3293,6 +3369,7 @@ impl<'a> Lowerer<'a> {
                 agg: AggKind::None,
                 escaped: false,
                 owned_obj: false,
+                owned_shell: false,
             },
         );
         let var_addr = self.emit_stack_addr(slot, MirTy::I64, item.span);
@@ -3426,6 +3503,7 @@ impl<'a> Lowerer<'a> {
                 agg: AggKind::None,
                 escaped: false,
                 owned_obj: false,
+                owned_shell: false,
             },
         );
         let zero = self.temp();
@@ -3819,6 +3897,7 @@ impl<'a> Lowerer<'a> {
                         agg: agg.clone(),
                         escaped: false,
                         owned_obj: false,
+                        owned_shell: false,
                     },
                 );
                 if owned_map {
@@ -3827,7 +3906,14 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 if !matches!(agg, AggKind::None) {
-                    self.record_agg_binding(slot, ty.clone(), &agg, false);
+                    self.record_agg_binding(
+                        slot,
+                        ty.clone(),
+                        &agg,
+                        false,
+                        false,
+                        false,
+                    );
                 }
             }
             self.control_depths.push(self.scopes.len());
@@ -4657,6 +4743,7 @@ impl<'a> Lowerer<'a> {
         for arg in args {
             self.mark_struct_escape(arg);
             self.mark_agg_array_escape(arg);
+            self.mark_array_escape(arg);
         }
 
         match &callee.kind {
@@ -4670,6 +4757,7 @@ impl<'a> Lowerer<'a> {
                             for arg in args {
                                 self.mark_struct_escape(arg);
                                 self.mark_agg_array_escape(arg);
+                                self.mark_array_escape(arg);
                             }
                             self.retain_carried_args(args, &mut lowered_args);
                             let dst = self.temp();
@@ -4701,6 +4789,7 @@ impl<'a> Lowerer<'a> {
                         for arg in args {
                             self.mark_struct_escape(arg);
                             self.mark_agg_array_escape(arg);
+                            self.mark_array_escape(arg);
                         }
                         self.retain_carried_args(args, &mut lowered_args);
                         let dst = self.temp();
@@ -4989,6 +5078,7 @@ impl<'a> Lowerer<'a> {
         for arg in args {
             self.mark_struct_escape(arg);
             self.mark_agg_array_escape(arg);
+            self.mark_array_escape(arg);
         }
         let mut receiver_reg = self.lower_expr(receiver, None)?;
         let receiver_ty = self
@@ -5370,6 +5460,7 @@ impl<'a> Lowerer<'a> {
         for (arg, value) in args.iter().zip(lowered.iter_mut()) {
             self.mark_struct_escape(arg);
             self.mark_agg_array_escape(arg);
+            self.mark_array_escape(arg);
             if let Some(ty) = self.expr_ty(arg, None) {
                 let owned = self.value_expr_owned(arg, &ty);
                 *value = self.store_carried_value(*value, &ty, owned);
@@ -5551,6 +5642,82 @@ impl<'a> Lowerer<'a> {
             if let Some(binding) = frame.aggs.iter_mut().find(|b| b.slot == slot) {
                 binding.escaped = true;
                 break;
+            }
+        }
+    }
+
+    /// True when `ty` is an array value (`ptr<[T]>` / `ptr<[T; N]>`), not a
+    /// reference to one (`ptr<ptr<[T]>>`).
+    fn is_array_value(&self, ty: &MirTy) -> bool {
+        array_element_ty(ty).is_some()
+    }
+
+    /// Whether the binding may drop one buffer reference when its shell is
+    /// freed (v0.5 M23C 43rd slice). A plain `[String]` buffer is laid out
+    /// with `elem_kind = 1`, so releasing it would release element strings
+    /// that were transferred without a retain; keep that buffer (and its
+    /// strings) process-lifetime and reclaim only the 16-byte shell.
+    fn releases_array_buffer(&self, ty: &MirTy) -> bool {
+        !matches!(array_element_ty(ty), Some(MirTy::String))
+    }
+
+    /// True when `expr` directly constructs a fresh array value whose 16-byte
+    /// shell the binding can take over without cloning (v0.5 M23C 43rd
+    /// slice). Calls/method results are excluded because a user function may
+    /// return a parameter alias.
+    fn fresh_array_expr(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Array(_) | ExprKind::ArrayRepeat { .. } => true,
+            ExprKind::Paren(inner) => self.fresh_array_expr(inner),
+            _ => false,
+        }
+    }
+
+    /// Whether a local array binding owns its 16-byte shell. Non-aggregate
+    /// arrays always bind a cloned (or freshly constructed) shell; aggregate
+    /// `[Map]` / aggregate arrays clone a borrowed source but let a call
+    /// result pass through unchanged, so a call result stays unowned.
+    fn shell_owned_expr(&self, expr: &Expr, ty: &MirTy, tracked: bool) -> bool {
+        if !self.is_array_value(ty) {
+            return false;
+        }
+        if !tracked {
+            return true;
+        }
+        match &expr.kind {
+            ExprKind::Call { .. }
+            | ExprKind::MethodCall { .. }
+            | ExprKind::Try(_) => false,
+            ExprKind::Paren(inner) => {
+                self.shell_owned_expr(inner, ty, tracked)
+            }
+            _ => true,
+        }
+    }
+
+    /// Mark an owned array-shell binding leak-safe when its shell may be kept
+    /// by a container or a callee. Only a direct path names the whole
+    /// binding; a field or index read yields an element.
+    fn mark_array_escape(&mut self, expr: &Expr) {
+        let Some(name) = direct_path_name(expr) else {
+            return;
+        };
+        let mut slot = None;
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(info) = scope.get_mut(&name) {
+                if info.owned_shell && !info.escaped {
+                    info.escaped = true;
+                    slot = Some(info.slot);
+                }
+                break;
+            }
+        }
+        if let Some(slot) = slot {
+            for frame in self.scope_frames.iter_mut().rev() {
+                if let Some(binding) = frame.aggs.iter_mut().find(|b| b.slot == slot) {
+                    binding.escaped = true;
+                    break;
+                }
             }
         }
     }
@@ -6376,11 +6543,11 @@ impl<'a> Lowerer<'a> {
                         false,
                     );
                 }
-                _ if self.is_map_array(&binding.ty) => {
+                _ if self.is_map_array(&binding.ty) && binding.walk => {
                     let value = self.load_slot_value(binding.slot, &binding.ty);
                     self.call_void("tess_array_release", vec![value]);
                 }
-                _ if self.is_agg_array(&binding.ty) => {
+                _ if self.is_agg_array(&binding.ty) && binding.walk => {
                     let value = self.load_slot_value(binding.slot, &binding.ty);
                     self.emit_agg_array_release(value, &binding.ty);
                 }
@@ -6392,6 +6559,20 @@ impl<'a> Lowerer<'a> {
         // nested objects, array shells and strings stay process-lifetime.
         if binding.object {
             let value = self.load_slot_value(binding.slot, &binding.ty);
+            self.call_void("tess_free", vec![value]);
+        }
+        // The binding owns its own 16-byte array shell (v0.5 M23C 43rd
+        // slice). `[Map]` and aggregate arrays already dropped the buffer
+        // reference in the branches above; plain arrays still own one buffer
+        // reference that must be released before the shell is freed.
+        if binding.shell {
+            let value = self.load_slot_value(binding.slot, &binding.ty);
+            let buffer_released = binding.walk
+                && (self.is_map_array(&binding.ty)
+                    || self.is_agg_array(&binding.ty));
+            if !buffer_released && self.releases_array_buffer(&binding.ty) {
+                self.call_void("tess_array_release", vec![value]);
+            }
             self.call_void("tess_free", vec![value]);
         }
     }
@@ -6418,6 +6599,8 @@ impl<'a> Lowerer<'a> {
                 snapshots: binding.snapshots.clone(),
                 escaped: binding.escaped,
                 object: binding.object,
+                shell: binding.shell,
+                walk: binding.walk,
             })
             .collect();
         for binding in &aggs {
@@ -6438,6 +6621,8 @@ impl<'a> Lowerer<'a> {
                 snapshots: binding.snapshots.clone(),
                 escaped: binding.escaped,
                 object: binding.object,
+                shell: binding.shell,
+                walk: binding.walk,
             })
             .collect();
         for binding in &aggs {
@@ -6451,8 +6636,10 @@ impl<'a> Lowerer<'a> {
         ty: MirTy,
         agg: &AggKind,
         object: bool,
+        shell: bool,
+        walk: bool,
     ) {
-        if matches!(agg, AggKind::None) && !object {
+        if matches!(agg, AggKind::None) && !object && !shell {
             return;
         }
         let snapshots = match agg {
@@ -6466,6 +6653,8 @@ impl<'a> Lowerer<'a> {
                 snapshots,
                 escaped: false,
                 object,
+                shell,
+                walk,
             });
         }
     }
@@ -6477,6 +6666,8 @@ impl<'a> Lowerer<'a> {
         ty: MirTy,
         agg: &AggKind,
         object: bool,
+        shell: bool,
+        walk: bool,
     ) {
         let snapshots = match agg {
             AggKind::Struct(snapshots) => snapshots.clone(),
@@ -6488,6 +6679,8 @@ impl<'a> Lowerer<'a> {
                 binding.snapshots = snapshots;
                 binding.escaped = false;
                 binding.object = object;
+                binding.shell = shell;
+                binding.walk = walk;
                 return;
             }
         }
@@ -6500,6 +6693,8 @@ impl<'a> Lowerer<'a> {
         ty: &MirTy,
         snapshots: &[AggSnapshot],
         object: bool,
+        shell: bool,
+        walk: bool,
     ) {
         let binding = AggBinding {
             slot,
@@ -6507,6 +6702,8 @@ impl<'a> Lowerer<'a> {
             snapshots: snapshots.to_vec(),
             escaped: false,
             object,
+            shell,
+            walk,
         };
         self.release_agg_binding(&binding);
     }
@@ -8399,6 +8596,7 @@ impl<'a> Lowerer<'a> {
             "push" if args.len() == 1 => {
                 let value = self.lower_expr(&args[0], Some(&elem))?;
                 self.mark_struct_escape(&args[0]);
+                self.mark_array_escape(&args[0]);
                 let owned = self.value_expr_owned(&args[0], &elem);
                 let value = self.store_carried_value(value, &elem, owned);
                 self.ensure_unique_array(receiver, &elem);
@@ -8412,6 +8610,7 @@ impl<'a> Lowerer<'a> {
                 let index = self.lower_expr(&args[0], Some(&MirTy::I64))?;
                 let value = self.lower_expr(&args[1], Some(&elem))?;
                 self.mark_struct_escape(&args[1]);
+                self.mark_array_escape(&args[1]);
                 let owned = self.value_expr_owned(&args[1], &elem);
                 let value = self.store_carried_value(value, &elem, owned);
                 self.ensure_unique_array(receiver, &elem);
@@ -9284,6 +9483,7 @@ impl<'a> Lowerer<'a> {
             // (v0.5 M23C 37th/38th slices); aggregate elements retain their
             // directly carried maps and mutable struct sources escape.
             self.mark_struct_escape(element);
+            self.mark_array_escape(element);
             let owned = self.value_expr_owned(element, &elem_ty);
             let value = self.store_carried_value(value, &elem_ty, owned);
             lowered.push(value);
@@ -9327,6 +9527,7 @@ impl<'a> Lowerer<'a> {
             ));
         }
         self.mark_struct_escape(elem);
+        self.mark_array_escape(elem);
         let owned = self.value_expr_owned(elem, &elem_ty);
         let value = if self.is_map_value(&elem_ty) {
             // Each repeated slot owns one direct map reference; the shared
@@ -9432,6 +9633,7 @@ impl<'a> Lowerer<'a> {
             let value = self.lower_expr(source, Some(field_ty))?;
             self.mark_struct_escape(source);
             self.mark_agg_array_escape(source);
+            self.mark_array_escape(source);
             let owned = self.value_expr_owned(source, field_ty);
             let value = self.store_carried_value(value, field_ty, owned);
             lowered.push(value);

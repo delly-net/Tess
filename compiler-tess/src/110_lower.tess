@@ -16,6 +16,65 @@ import "70_sema.tess" as sema;
 import "100_mir.tess" as mir;
 import std::string;
 
+/// True when `ty` is an array value (`ptr<[T]>` / `ptr<[T; N]>`), not a
+/// reference to one (v0.5 M23C 43rd slice).
+pub fn is_array_value_ty(ty: mir::MirTy) -> Bool {
+    match (array_element_ty(ty)) {
+        case some(_) => { return true; }
+        case none => { return false; }
+    }
+}
+
+/// Whether the binding may drop one buffer reference when its shell is freed
+/// (v0.5 M23C 43rd slice). A plain `[String]` buffer has `elem_kind = 1`, so
+/// releasing it would release element strings transferred without a retain;
+/// keep that buffer and its strings process-lifetime.
+pub fn releases_array_buffer_ty(ty: mir::MirTy) -> Bool {
+    match (array_element_ty(ty)) {
+        case some(elem) => {
+            match (elem) {
+                case MString => { return false; }
+                default => { return true; }
+            }
+        }
+        case none => { return true; }
+    }
+}
+
+/// True when `expr` directly constructs a fresh array value whose 16-byte
+/// shell the binding can take over without cloning (v0.5 M23C 43rd slice).
+pub fn fresh_array_expr(expr: ast::Expr) -> Bool {
+    match (expr.kind) {
+        case EArray(_) => { return true; }
+        case EArrayRepeat(_, _) => { return true; }
+        case EParen(inner) => { return fresh_array_expr(inner); }
+        default => { return false; }
+    }
+}
+
+/// Whether a local array binding owns its 16-byte shell, mirroring
+/// `compiler/src/lower.rs::shell_owned_expr` (v0.5 M23C 43rd slice).
+pub fn shell_owned_expr(expr: ast::Expr, ty: mir::MirTy,
+    tracked: Bool) -> Bool {
+    if (!is_array_value_ty(ty)) {
+        return false;
+    }
+    if (!tracked) {
+        return true;
+    }
+    match (expr.kind) {
+        case ECall(_, _) => { return false; }
+        case EMethod(_, _, _) => { return false; }
+        case ETry(_) => { return false; }
+        case EParen(inner) => {
+            return shell_owned_expr(inner, ty, tracked);
+        }
+        default => { return true; }
+    }
+}
+
+
+
 /// Split `ptr<struct<Map<k,v>>>` into `[key, value]` (v0.5 M23C
 /// twenty-ninth slice).
 pub fn map_kv_ty(ty: mir::MirTy) -> [mir::MirTy]? {
@@ -221,6 +280,10 @@ pub struct MirVar {
     /// slice). Borrowed copies, parameters and payload bindings keep this
     /// false.
     pub var owned_obj: Bool,
+    /// True when the binding owns its own 16-byte array shell and may release
+    /// its buffer reference and free the shell at scope exit (v0.5 M23C 43rd
+    /// slice). Parameters, `for` bindings and match payloads keep this false.
+    pub var owned_shell: Bool,
 }
 
 pub struct MirLoop {
@@ -3417,6 +3480,28 @@ fn mark_agg_array_escape(self: &var Self, expr: ast::Expr) -> Unit {
     return;
 }
 
+/// Mark an owned array-shell binding leak-safe when its shell may be kept by
+/// a container or a callee (v0.5 M23C 43rd slice).
+fn mark_array_escape(self: &var Self, expr: ast::Expr) -> Unit {
+    match (direct_path_name(expr)) {
+        case some(name) => {
+            var i = self.vars.len();
+            while (i > 0) {
+                i = i - 1;
+                if (self.vars[i].name == name) {
+                    if (self.vars[i].owned_shell
+                        && !self.vars[i].escaped) {
+                        self.vars[i].escaped = true;
+                    }
+                    return;
+                }
+            }
+        }
+        case none => {}
+    }
+    return;
+}
+
 /// Drop one buffer reference for an array shell reached through an aggregate
 /// element without zeroing the shell (M23C 40th slice).
 fn emit_array_buffer_release(self: &var Self, value: Int) -> Unit {
@@ -3897,6 +3982,31 @@ fn release_agg_var(self: &var Self, binding: MirVar) -> Unit {
         self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
             mir::Const::CUnit));
     }
+    // The binding owns its own 16-byte array shell (v0.5 M23C 43rd slice).
+    // `[Map]` and aggregate arrays already dropped the buffer reference in
+    // the branches above; plain arrays still own one buffer reference that
+    // must be released before the shell is freed.
+    if (binding.owned_shell) {
+        let value = self.load_slot_value(binding.slot, binding.ty);
+        if (!(is_map_array_ty(binding.ty)
+            || (self.is_agg_array_ty(binding.ty) && binding.agg == 3))
+            && releases_array_buffer_ty(binding.ty)) {
+            var rel_args: [Int] = [];
+            rel_args.push(value);
+            self.emit(mir::MirInstr::ICall(none, "tess_array_release",
+                rel_args, mir::MirTy::MUnit));
+            let rel_unit = self.temp();
+            self.emit(mir::MirInstr::IConst(rel_unit, mir::MirTy::MUnit,
+                mir::Const::CUnit));
+        }
+        var free_args: [Int] = [];
+        free_args.push(value);
+        self.emit(mir::MirInstr::ICall(none, "tess_free", free_args,
+            mir::MirTy::MUnit));
+        let unit = self.temp();
+        self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
+            mir::Const::CUnit));
+    }
     return;
 }
 
@@ -3909,7 +4019,8 @@ fn release_vars_above(self: &var Self, mark: Int) -> Unit {
     var i = self.vars.len();
     while (i > mark) {
         i = i - 1;
-        if (self.vars[i].agg != 0 || self.vars[i].owned_obj) {
+        if (self.vars[i].agg != 0 || self.vars[i].owned_obj
+            || self.vars[i].owned_shell) {
             self.release_agg_var(self.vars[i]);
         }
     }
@@ -3929,7 +4040,8 @@ fn release_maps_for_return(self: &var Self, skip_slot: Int) -> Unit {
     var i = self.vars.len();
     while (i > 0) {
         i = i - 1;
-        if ((self.vars[i].agg != 0 || self.vars[i].owned_obj)
+        if ((self.vars[i].agg != 0 || self.vars[i].owned_obj
+            || self.vars[i].owned_shell)
             && self.vars[i].slot != skip_slot) {
             self.release_agg_var(self.vars[i]);
         }
@@ -5696,6 +5808,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                         match (elem_hint) {
                             case some(elem_ty) => {
                                 self.mark_struct_escape(elements[i]);
+                                self.mark_array_escape(elements[i]);
                                 let owned = value_expr_owned(elements[i], elem_ty);
                                 value = self.store_carried_value(value, elem_ty, owned);
                             }
@@ -5736,6 +5849,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                         case none => { return none; }
                     }
                     self.mark_struct_escape(elem);
+                    self.mark_array_escape(elem);
                     let elem_owned = value_expr_owned(elem, elem_ty);
                     if (is_map_ty(elem_ty)) {
                         // Each repeated slot owns one direct map reference; an
@@ -5817,6 +5931,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                             case some(initializer) => {
                                 self.mark_struct_escape(initializer);
                                 self.mark_agg_array_escape(initializer);
+                                self.mark_array_escape(initializer);
                                 source_owned = value_expr_owned(initializer, field_ty);
                                 match (self.lower_expr(initializer, some(field_ty))) {
                                     case some(reg) => { value = reg; }
@@ -5828,6 +5943,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                                     case some(default_expr) => {
                                         self.mark_struct_escape(default_expr);
                                         self.mark_agg_array_escape(default_expr);
+                                        self.mark_array_escape(default_expr);
                                         source_owned = value_expr_owned(default_expr, field_ty);
                                         match (self.lower_expr(default_expr, some(field_ty))) {
                                             case some(reg) => { value = reg; }
@@ -6024,6 +6140,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
             while (escape_i < args.len()) {
                 self.mark_struct_escape(args[escape_i]);
                 self.mark_agg_array_escape(args[escape_i]);
+                self.mark_array_escape(args[escape_i]);
                 escape_i = escape_i + 1;
             }
             // Mutating array methods can copy a shared buffer; the tracked
@@ -6464,6 +6581,7 @@ pub fn lower_array_method(
             case none => { return none; }
         }
         self.mark_struct_escape(args[0]);
+        self.mark_array_escape(args[0]);
         let pushed_owned = value_expr_owned(args[0], elem);
         pushed = self.store_carried_value(pushed, elem, pushed_owned);
         self.ensure_unique_array(value, elem);
@@ -6502,6 +6620,7 @@ pub fn lower_array_method(
             case none => { return none; }
         }
         self.mark_struct_escape(args[1]);
+        self.mark_array_escape(args[1]);
         let stored_owned = value_expr_owned(args[1], elem);
         stored = self.store_carried_value(stored, elem, stored_owned);
         self.ensure_unique_array(value, elem);
@@ -7286,7 +7405,9 @@ pub fn lower_call(
 ) -> Int? {
     // `format`/`assert`/unsafe builtins are intercepted before argument
     // lowering by the reference backend, so their arguments never escape
-    // (v0.5 M23C 41st slice). Other calls borrow their arguments.
+    // (v0.5 M23C 41st slice). Built-in standard-library module calls are
+    // dispatched before the reference's generic escape loop as well (v0.5
+    // M23C 43rd slice). Other calls borrow their arguments.
     var skip_escape = false;
     match (callee.kind) {
         case EPath(path) => {
@@ -7295,6 +7416,12 @@ pub fn lower_call(
                 if (builtin == "format" || builtin == "assert"
                     || is_unsafe_builtin(builtin)) {
                     skip_escape = true;
+                }
+            }
+            if (path.segments.len() == 2) {
+                match (self.std_builtin_module(path.segments[0].name)) {
+                    case some(_) => { skip_escape = true; }
+                    case none => {}
                 }
             }
         }
@@ -7309,6 +7436,7 @@ pub fn lower_call(
         while (escape_i < args.len()) {
             self.mark_struct_escape(args[escape_i]);
             self.mark_agg_array_escape(args[escape_i]);
+            self.mark_array_escape(args[escape_i]);
             escape_i = escape_i + 1;
         }
     }
@@ -7390,6 +7518,7 @@ pub fn lower_call(
                                     while (a < args.len()) {
                                         self.mark_struct_escape(args[a]);
                                         self.mark_agg_array_escape(args[a]);
+                                        self.mark_array_escape(args[a]);
                                         match (self.expr_ty(args[a],
                                                 param_hint(payload_hints, a))) {
                                             case some(arg_ty) => {
@@ -7454,7 +7583,9 @@ pub fn lower_call(
                     case none => { return none; }
                 }
                 self.mark_struct_escape(args[0]);
+        self.mark_array_escape(args[0]);
                 self.mark_agg_array_escape(args[0]);
+                self.mark_array_escape(args[0]);
                 match (self.expr_ty(args[0], none)) {
                     case some(arg_ty) => {
                         let owned = value_expr_owned(args[0], arg_ty);
@@ -10547,6 +10678,14 @@ pub fn lower_let(
                             case none => {}
                         }
                     }
+                    // A local array value owns its own 16-byte shell: the
+                    // non-aggregate path clones (or takes over a fresh
+                    // literal) and `setup_agg_binding` clones borrowed
+                    // aggregate arrays (v0.5 M23C 43rd slice). Calls may
+                    // return a parameter alias, so a tracked array taken from
+                    // a call is not owned. Mirrors `shell_owned_expr`.
+                    let owned_shell =
+                        shell_owned_expr(value, actual, composite);
                     let tracked = composite || owned_obj;
                     var stored = value_reg;
                     var agg = 0;
@@ -10570,8 +10709,11 @@ pub fn lower_let(
                         snap_slots = setup.slots;
                         snap_tys = setup.tys;
                         snap_kinds = setup.kinds;
-                    } else {
-                        // `let b = a` copies the array value (M24 third slice).
+                    } else if (!fresh_array_expr(value)) {
+                        // `let b = a` copies the array value (M24 third
+                        // slice). A freshly constructed literal already
+                        // produces the binding's own shell, so cloning it
+                        // would leak the original (v0.5 M23C 43rd slice).
                         stored = self.clone_array_value(value_reg, actual);
                     }
                     self.vars.push(MirVar { name: name.name, ty: actual,
@@ -10579,7 +10721,7 @@ pub fn lower_let(
                         agg: agg, snap_fields: snap_fields,
                         snap_slots: snap_slots, snap_tys: snap_tys,
                         snap_kinds: snap_kinds, escaped: false,
-                        owned_obj: owned_obj });
+                        owned_obj: owned_obj, owned_shell: owned_shell });
                     // Copying a borrowed map adds one owner; a call result is
                     // transferred as is (M23C thirty-seventh slice).
                     if (owned_map && !map_expr_owned(value)) {
@@ -10666,6 +10808,7 @@ pub fn lower_assign(
             // mark mutable struct sources escaped (M23C 37th/38th slices).
             if (op == "=") {
                 self.mark_struct_escape(value);
+                self.mark_array_escape(value);
                 let owned = value_expr_owned(value, elem_ty);
                 stored = self.store_carried_value(stored, elem_ty, owned);
             }
@@ -10704,7 +10847,11 @@ pub fn lower_assign(
                     // Map arrays clone only a borrowed source so a constructor
                     // transfers its buffer reference (M23C 38th slice).
                     if (!is_map_array_ty(place.ty)
-                        && !self.is_agg_array_ty(place.ty)) {
+                        && !self.is_agg_array_ty(place.ty)
+                        && !fresh_array_expr(value)) {
+                        // A fresh array literal already owns the shell the
+                        // binding takes over; cloning it would leak the
+                        // original (v0.5 M23C 43rd slice).
                         stored = self.clone_array_value(stored, place.ty);
                     }
                     var target_field = false;
@@ -10750,7 +10897,8 @@ pub fn lower_assign(
                             self.emit_map_release(old);
                         }
                     } else if (op == "=" && (self.aggregate_carries_map_ty(place.ty)
-                        || is_object_value_ty(place.ty))) {
+                        || is_object_value_ty(place.ty)
+                        || is_array_value_ty(place.ty))) {
                         if (self.is_agg_array_ty(place.ty)
                             && !value_expr_owned(value, place.ty)) {
                             self.mark_agg_array_escape(value);
@@ -10758,6 +10906,7 @@ pub fn lower_assign(
                         if (target_field) {
                             self.mark_struct_escape(value);
                             self.mark_struct_escape(target);
+                            self.mark_array_escape(value);
                             let owned = value_expr_owned(value, place.ty);
                             stored = self.store_carried_value(stored, place.ty, owned);
                         } else if (target_name != "") {
@@ -10776,6 +10925,8 @@ pub fn lower_assign(
                                 let tracked =
                                     self.aggregate_carries_map_ty(place.ty)
                                     || owned_obj;
+                                let owned_shell = shell_owned_expr(value,
+                                    place.ty, tracked);
                                 var new_kind = 0;
                                 var new_fields: [String] = [];
                                 var new_slots: [Int] = [];
@@ -10798,6 +10949,7 @@ pub fn lower_assign(
                                 let old_escaped = self.vars[index].escaped;
                                 let old_agg = self.vars[index].agg;
                                 let old_owned_obj = self.vars[index].owned_obj;
+                                let old_shell = self.vars[index].owned_shell;
                                 var old_snap_slots: [Int] = [];
                                 var old_snap_tys: [mir::MirTy] = [];
                                 var old_snap_kinds: [Int] = [];
@@ -10880,6 +11032,34 @@ pub fn lower_assign(
                                             mir::MirTy::MUnit,
                                             mir::Const::CUnit));
                                     }
+                                    // Release and free the old owned array
+                                    // shell (v0.5 M23C 43rd slice).
+                                    if (old_shell) {
+                                        let old = self.load_slot_value(slot, old_ty);
+                                        if (!(is_map_array_ty(old_ty)
+                                            || (self.is_agg_array_ty(old_ty)
+                                                && old_agg == 3))
+                                            && releases_array_buffer_ty(old_ty)) {
+                                            var rel_args: [Int] = [];
+                                            rel_args.push(old);
+                                            self.emit(mir::MirInstr::ICall(none,
+                                                "tess_array_release", rel_args,
+                                                mir::MirTy::MUnit));
+                                            let rel_unit = self.temp();
+                                            self.emit(mir::MirInstr::IConst(rel_unit,
+                                                mir::MirTy::MUnit,
+                                                mir::Const::CUnit));
+                                        }
+                                        var shell_args: [Int] = [];
+                                        shell_args.push(old);
+                                        self.emit(mir::MirInstr::ICall(none,
+                                            "tess_free", shell_args,
+                                            mir::MirTy::MUnit));
+                                        let shell_unit = self.temp();
+                                        self.emit(mir::MirInstr::IConst(shell_unit,
+                                            mir::MirTy::MUnit,
+                                            mir::Const::CUnit));
+                                    }
                                 }
                                 self.vars[index].agg = new_kind;
                                 self.vars[index].snap_fields = new_fields;
@@ -10888,6 +11068,7 @@ pub fn lower_assign(
                                 self.vars[index].snap_kinds = new_kinds;
                                 self.vars[index].escaped = outer_control;
                                 self.vars[index].owned_obj = owned_obj;
+                                self.vars[index].owned_shell = owned_shell;
                                 if (outer_control) {
                                     self.mark_var_escaped(index);
                                 }
@@ -11014,7 +11195,7 @@ pub fn lower_for_range(
         val_ty: mir::MirTy::MI64, slot: slot, owned_map: false,
         agg: 0, snap_fields: no_fields, snap_slots: no_slots,
         snap_tys: no_tys, snap_kinds: no_kinds, escaped: false,
-        owned_obj: false });
+        owned_obj: false, owned_shell: false });
     let var_addr = self.emit_stack_addr(slot, mir::MirTy::MI64);
     self.emit(mir::MirInstr::IStore(mir::MirTy::MI64, var_addr, start_value));
 
@@ -11118,7 +11299,7 @@ pub fn lower_for_array(
         val_ty: elem_ty, slot: var_slot, owned_map: false,
         agg: 0, snap_fields: no_fields, snap_slots: no_slots,
         snap_tys: no_tys, snap_kinds: no_kinds, escaped: false,
-        owned_obj: false });
+        owned_obj: false, owned_shell: false });
     let zero = self.temp();
     self.emit(mir::MirInstr::IConst(zero, mir::MirTy::MI64, mir::Const::CInt(0)));
     let index_addr = self.emit_stack_addr(index_slot, mir::MirTy::MI64);
@@ -11480,6 +11661,7 @@ pub fn lower_match(
                 snap_kinds: snap_kinds,
                 escaped: false,
                 owned_obj: false,
+                owned_shell: false,
             });
             bi = bi + 1;
         }
@@ -11781,6 +11963,26 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                             default => {}
                         }
                     }
+                    // Returning a direct array local transfers the binding's
+                    // shell reference to the caller (v0.5 M23C 43rd slice).
+                    if (is_array_value_ty(ret)) {
+                        match (item.kind) {
+                            case EPath(path) => {
+                                if (path.segments.len() == 1) {
+                                    match (self.lookup_var(
+                                            path.segments[0].name)) {
+                                        case some(variable) => {
+                                            if (variable.owned_shell) {
+                                                skip_slot = variable.slot;
+                                            }
+                                        }
+                                        case none => {}
+                                    }
+                                }
+                            }
+                            default => {}
+                        }
+                    }
                     if (is_map_ty(ret)) {
                         // Returning a borrowed map value adds one owner; an
                         // owned local transfers its reference (M23C
@@ -11940,7 +12142,7 @@ pub fn lower_function_mir(
             val_ty: val_ty, slot: slot, owned_map: false,
             agg: 0, snap_fields: no_fields, snap_slots: no_slots,
             snap_tys: no_tys, snap_kinds: no_kinds, escaped: false,
-        owned_obj: false });
+        owned_obj: false, owned_shell: false });
         p = p + 1;
     }
     // `source_loc` markers are always emitted (v0.5 M24 fourth slice) so panic
@@ -12438,6 +12640,7 @@ pub fn lower_lambda(
             snap_kinds: no_kinds,
             escaped: false,
             owned_obj: false,
+            owned_shell: false,
         });
         p = p + 1;
     }

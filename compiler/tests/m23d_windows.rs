@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.96.0"),
+        stage1_version.contains("0.5.97.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -2189,5 +2189,111 @@ fn bootstrap_option_result_object_reclaim_releases_objects_under_memory_cap() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sum 9000000000000\n"
+    );
+}
+
+fn array_shell_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("array_shell_reclaim.tess")
+}
+
+fn array_shell_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("array_shell_reclaim_memory.tess")
+}
+
+const ARRAY_SHELL_RECLAIM_OUTPUT: &str = "literal 3 2\nrepeat 4\nalias 10 30\n\
+reassign 3\ntake 2\ntake src 6\nfield 9 1\nstrings 2\nstring src s7\njump 2\nmade 3\nborrow 3\nloop 12\ndone\n";
+
+#[test]
+fn bootstrap_array_shell_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("array-shell-reclaim");
+    let source = array_shell_reclaim_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the array shell fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap array shell build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap array shell app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), ARRAY_SHELL_RECLAIM_OUTPUT);
+}
+
+#[test]
+fn bootstrap_array_shell_reclaim_releases_shells_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("array-shell-reclaim-memory");
+    let source = array_shell_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap array shell memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 3M iterations each allocate one 16-byte shell and its 32-byte buffer
+    // header. Without shell reclamation the leaked blocks exceed 128 MiB;
+    // freeing them per iteration keeps the run well under the cap.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 12000000\n"
     );
 }

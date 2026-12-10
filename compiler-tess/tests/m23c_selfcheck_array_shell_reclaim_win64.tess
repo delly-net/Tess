@@ -1,0 +1,46 @@
+/// M23C forty-third-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/array_shell_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "struct Holder {\n    pub var items: [Int],\n    pub var tag: Int,\n}\n\nfn take(xs: [Int]) -> Int {\n    return xs.len();\n}\n\nfn make(n: Int) -> [Int] {\n    return [n, n + 1, n + 2];\n}\n\nfn borrow_len(xs: &[Int]) -> Int {\n    return xs.len();\n}\n\nfn main() -> Unit {\n    // A fresh array literal binding owns and frees its 16-byte shell.\n    {\n        let xs: [Int] = [1, 2, 3];\n        print(format(\"literal {} {}\\n\", xs.len(), xs[1]));\n    }\n\n    // A repeat literal takes the same fresh-shell path.\n    {\n        let ys = [7; 4];\n        print(format(\"repeat {}\\n\", ys.len()));\n    }\n\n    // `let b = a` clones the shell; both bindings release their own copy.\n    {\n        let a = [10, 20, 30];\n        let b = a;\n        print(format(\"alias {} {}\\n\", a[0], b[2]));\n    }\n\n    // Reassignment frees the previous owned shell and takes over the new one.\n    {\n        var xs = [1, 2];\n        xs = [3, 4, 5];\n        print(format(\"reassign {}\\n\", xs.len()));\n    }\n\n    // Passing an array to a user call marks the source escaped (leak-safe).\n    {\n        let xs = [6, 7];\n        print(format(\"take {}\\n\", take(xs)));\n        print(format(\"take src {}\\n\", xs[0]));\n    }\n\n    // Storing an array in a struct field marks the source escaped.\n    {\n        let xs = [8, 9];\n        let h = Holder { items: xs, tag: 1 };\n        print(format(\"field {} {}\\n\", h.items[1], h.tag));\n    }\n\n    // A `[String]` buffer keeps its `elem_kind = 1` element strings and only\n    // the 16-byte shell is reclaimed; a borrowed element stays valid.\n    {\n        let s = format(\"s{}\", 7);\n        {\n            let names: [String] = [s, \"b\"];\n            print(format(\"strings {}\\n\", names.len()));\n        }\n        print(format(\"string src {}\\n\", s));\n    }\n\n    // `break`/`continue` release loop-body array shells before jumping.\n    var i = 0;\n    var sum = 0;\n    while (i < 5) {\n        let xs = [i, i + 1];\n        i += 1;\n        if (i == 2) { continue; }\n        if (i == 4) { break; }\n        sum += xs[0];\n    }\n    print(format(\"jump {}\\n\", sum));\n\n    // A returned local array transfers its shell to the caller.\n    {\n        let made = make(5);\n        print(format(\"made {}\\n\", made.len()));\n    }\n\n    // A `&[Int]` parameter is a borrow and is never freed.\n    {\n        let xs = [11, 12, 13];\n        print(format(\"borrow {}\\n\", borrow_len(&xs)));\n    }\n\n    // Loop-local array literals are reclaimed on every iteration.\n    var j = 0;\n    var total = 0;\n    while (j < 3) {\n        let xs: [Int] = [j, j + 1, j + 2, j + 3];\n        total += xs.len();\n        j += 1;\n    }\n    print(format(\"loop {}\\n\", total));\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

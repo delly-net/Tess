@@ -1,0 +1,106 @@
+struct Holder {
+    pub var items: [Int],
+    pub var tag: Int,
+}
+
+fn take(xs: [Int]) -> Int {
+    return xs.len();
+}
+
+fn make(n: Int) -> [Int] {
+    return [n, n + 1, n + 2];
+}
+
+fn borrow_len(xs: &[Int]) -> Int {
+    return xs.len();
+}
+
+fn main() -> Unit {
+    // A fresh array literal binding owns and frees its 16-byte shell.
+    {
+        let xs: [Int] = [1, 2, 3];
+        print(format("literal {} {}\n", xs.len(), xs[1]));
+    }
+
+    // A repeat literal takes the same fresh-shell path.
+    {
+        let ys = [7; 4];
+        print(format("repeat {}\n", ys.len()));
+    }
+
+    // `let b = a` clones the shell; both bindings release their own copy.
+    {
+        let a = [10, 20, 30];
+        let b = a;
+        print(format("alias {} {}\n", a[0], b[2]));
+    }
+
+    // Reassignment frees the previous owned shell and takes over the new one.
+    {
+        var xs = [1, 2];
+        xs = [3, 4, 5];
+        print(format("reassign {}\n", xs.len()));
+    }
+
+    // Passing an array to a user call marks the source escaped (leak-safe).
+    {
+        let xs = [6, 7];
+        print(format("take {}\n", take(xs)));
+        print(format("take src {}\n", xs[0]));
+    }
+
+    // Storing an array in a struct field marks the source escaped.
+    {
+        let xs = [8, 9];
+        let h = Holder { items: xs, tag: 1 };
+        print(format("field {} {}\n", h.items[1], h.tag));
+    }
+
+    // A `[String]` buffer keeps its `elem_kind = 1` element strings and only
+    // the 16-byte shell is reclaimed; a borrowed element stays valid.
+    {
+        let s = format("s{}", 7);
+        {
+            let names: [String] = [s, "b"];
+            print(format("strings {}\n", names.len()));
+        }
+        print(format("string src {}\n", s));
+    }
+
+    // `break`/`continue` release loop-body array shells before jumping.
+    var i = 0;
+    var sum = 0;
+    while (i < 5) {
+        let xs = [i, i + 1];
+        i += 1;
+        if (i == 2) { continue; }
+        if (i == 4) { break; }
+        sum += xs[0];
+    }
+    print(format("jump {}\n", sum));
+
+    // A returned local array transfers its shell to the caller.
+    {
+        let made = make(5);
+        print(format("made {}\n", made.len()));
+    }
+
+    // A `&[Int]` parameter is a borrow and is never freed.
+    {
+        let xs = [11, 12, 13];
+        print(format("borrow {}\n", borrow_len(&xs)));
+    }
+
+    // Loop-local array literals are reclaimed on every iteration.
+    var j = 0;
+    var total = 0;
+    while (j < 3) {
+        let xs: [Int] = [j, j + 1, j + 2, j + 3];
+        total += xs.len();
+        j += 1;
+    }
+    print(format("loop {}\n", total));
+
+    print("done\n");
+    return;
+}
