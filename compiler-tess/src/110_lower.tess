@@ -216,6 +216,11 @@ pub struct MirVar {
     /// A mutable struct escaped into a container or user call; its snapshot is
     /// intentionally not released.
     pub var escaped: Bool,
+    /// True when the binding owns the heap object block produced by a
+    /// constructor expression and may free it at scope exit (v0.5 M23C 41st
+    /// slice). Borrowed copies, parameters and payload bindings keep this
+    /// false.
+    pub var owned_obj: Bool,
 }
 
 pub struct MirLoop {
@@ -3369,7 +3374,10 @@ fn mark_struct_escape(self: &var Self, expr: ast::Expr) -> Unit {
             while (i > 0) {
                 i = i - 1;
                 if (self.vars[i].name == name) {
-                    if (self.vars[i].agg == 1) {
+                    let tracked = self.vars[i].agg == 1
+                        || self.vars[i].agg == 2
+                        || self.vars[i].owned_obj;
+                    if (tracked) {
                         self.vars[i].escaped = true;
                     }
                     return;
@@ -3831,22 +3839,31 @@ fn release_agg_var(self: &var Self, binding: MirVar) -> Unit {
                     false);
             }
         }
-        return;
-    }
-    if (binding.agg == 2) {
+    } else if (binding.agg == 2) {
         let value = self.load_slot_value(binding.slot, binding.ty);
         self.emit_enum_carried_dispatch(value, binding.ty, false);
-        return;
-    }
-    if (binding.agg == 3) {
+    } else if (binding.agg == 3) {
         let value = self.load_slot_value(binding.slot, binding.ty);
         if (self.is_agg_array_ty(binding.ty)) {
             self.emit_agg_array_release(value, binding.ty);
-            return;
+        } else {
+            var args: [Int] = [];
+            args.push(value);
+            self.emit(mir::MirInstr::ICall(none, "tess_array_release", args,
+                mir::MirTy::MUnit));
+            let unit = self.temp();
+            self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
+                mir::Const::CUnit));
         }
-        var args: [Int] = [];
-        args.push(value);
-        self.emit(mir::MirInstr::ICall(none, "tess_array_release", args,
+    }
+    // Free the binding's own heap block after snapshot/tag releases, which
+    // read its fields. Nested objects, array shells and strings stay
+    // process-lifetime (v0.5 M23C 41st slice).
+    if (binding.owned_obj && !is_builtin_enum_ty(binding.ty)) {
+        let value = self.load_slot_value(binding.slot, binding.ty);
+        var free_args: [Int] = [];
+        free_args.push(value);
+        self.emit(mir::MirInstr::ICall(none, "tess_free", free_args,
             mir::MirTy::MUnit));
         let unit = self.temp();
         self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
@@ -3864,7 +3881,7 @@ fn release_vars_above(self: &var Self, mark: Int) -> Unit {
     var i = self.vars.len();
     while (i > mark) {
         i = i - 1;
-        if (self.vars[i].agg != 0) {
+        if (self.vars[i].agg != 0 || self.vars[i].owned_obj) {
             self.release_agg_var(self.vars[i]);
         }
     }
@@ -3884,7 +3901,8 @@ fn release_maps_for_return(self: &var Self, skip_slot: Int) -> Unit {
     var i = self.vars.len();
     while (i > 0) {
         i = i - 1;
-        if (self.vars[i].agg != 0 && self.vars[i].slot != skip_slot) {
+        if ((self.vars[i].agg != 0 || self.vars[i].owned_obj)
+            && self.vars[i].slot != skip_slot) {
             self.release_agg_var(self.vars[i]);
         }
     }
@@ -3964,6 +3982,45 @@ pub fn is_struct_value_ty(ty: mir::MirTy) -> Bool {
             return true;
         }
         default => { return false; }
+    }
+    return false;
+}
+
+/// True for a struct/enum heap object value produced by a constructor.
+/// Opaque handle structs (`Map`, `Json`) are excluded (v0.5 M23C 41st slice).
+pub fn is_object_value_ty(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MEnum(_) => { return true; }
+                case MStruct(name) => {
+                    if (name == "Json" || is_map_ty(ty)) {
+                        return false;
+                    }
+                    return true;
+                }
+                default => {}
+            }
+        }
+        default => {}
+    }
+    return false;
+}
+
+/// True for the built-in `Option`/`Result` enum objects whose heap blocks are
+/// still process-lifetime (v0.5 M23C 41st slice).
+pub fn is_builtin_enum_ty(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MEnum(name) => {
+                    return name.starts_with("Option")
+                        || name.starts_with("Result");
+                }
+                default => {}
+            }
+        }
+        default => {}
     }
     return false;
 }
@@ -4070,6 +4127,61 @@ fn value_expr_owned(expr: ast::Expr, ty: mir::MirTy) -> Bool {
         return array_expr_owned(expr);
     }
     return agg_expr_owned(expr);
+}
+
+/// True when `expr` directly constructs a fresh struct/enum object that a
+/// binding can own. User calls/method results are excluded because they may
+/// return a parameter alias (v0.5 M23C 41st slice).
+pub fn fresh_object_expr(expr: ast::Expr, enums: [MirEnumInfo]) -> Bool {
+    match (expr.kind) {
+        case EStruct(_, _) => { return true; }
+        case ENone => { return true; }
+        case EPath(path) => {
+            if (path.segments.len() >= 2) {
+                let enum_name = path.segments[path.segments.len() - 2].name;
+                let variant = path.segments[path.segments.len() - 1].name;
+                match (find_enum(enums, enum_name)) {
+                    case some(info) => {
+                        match (enum_variant(info, variant)) {
+                            case some(_) => { return true; }
+                            case none => {}
+                        }
+                    }
+                    case none => {}
+                }
+            }
+        }
+        case ECall(callee, _) => {
+            match (callee.kind) {
+                case EPath(path) => {
+                    if (path.segments.len() == 1) {
+                        let name = path.segments[0].name;
+                        return name == "some" || name == "ok"
+                            || name == "err";
+                    }
+                    if (path.segments.len() >= 2) {
+                        let enum_name =
+                            path.segments[path.segments.len() - 2].name;
+                        let variant =
+                            path.segments[path.segments.len() - 1].name;
+                        match (find_enum(enums, enum_name)) {
+                            case some(info) => {
+                                match (enum_variant(info, variant)) {
+                                    case some(_) => { return true; }
+                                    case none => {}
+                                }
+                            }
+                            case none => {}
+                        }
+                    }
+                }
+                default => {}
+            }
+        }
+        case EParen(inner) => { return fresh_object_expr(inner, enums); }
+        default => {}
+    }
+    return false;
 }
 
 pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig],
@@ -5910,6 +6022,17 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
             if (method.name == "push" || method.name == "set" || method.name == "sort") {
                 self.mark_agg_array_escape(receiver);
             }
+            // A method returning a struct/enum value may hand back the
+            // receiver itself; never free a tracked receiver that the result
+            // may alias (v0.5 M23C 41st slice).
+            match (self.expr_ty(expr, none)) {
+                case some(method_ret) => {
+                    if (is_object_value_ty(method_ret)) {
+                        self.mark_struct_escape(receiver);
+                    }
+                }
+                case none => {}
+            }
             var info = MethodReceiver {
                 expr_ty: mir::MirTy::MUnit,
                 actual_ty: mir::MirTy::MUnit,
@@ -7151,14 +7274,33 @@ pub fn lower_call(
     args: [ast::Expr],
     hint: mir::MirTy?,
 ) -> Int? {
-    // A mutable struct argument may be stored by the callee; never release its
-    // snapshot while the callee could alias it (v0.5 M23C 38th slice). An
-    // aggregate array may be copied or returned, so it escapes too (M23C 40th).
-    var escape_i = 0;
-    while (escape_i < args.len()) {
-        self.mark_struct_escape(args[escape_i]);
-        self.mark_agg_array_escape(args[escape_i]);
-        escape_i = escape_i + 1;
+    // `format`/`assert`/unsafe builtins are intercepted before argument
+    // lowering by the reference backend, so their arguments never escape
+    // (v0.5 M23C 41st slice). Other calls borrow their arguments.
+    var skip_escape = false;
+    match (callee.kind) {
+        case EPath(path) => {
+            if (path.segments.len() == 1) {
+                let builtin = path.segments[0].name;
+                if (builtin == "format" || builtin == "assert"
+                    || is_unsafe_builtin(builtin)) {
+                    skip_escape = true;
+                }
+            }
+        }
+        default => {}
+    }
+    if (!skip_escape) {
+        // A mutable struct argument may be stored by the callee; never
+        // release its snapshot while the callee could alias it (v0.5 M23C
+        // 38th slice). An aggregate array may be copied or returned, so it
+        // escapes too (M23C 40th).
+        var escape_i = 0;
+        while (escape_i < args.len()) {
+            self.mark_struct_escape(args[escape_i]);
+            self.mark_agg_array_escape(args[escape_i]);
+            escape_i = escape_i + 1;
+        }
     }
     match (callee.kind) {
         case EPath(path) => {
@@ -10384,13 +10526,25 @@ pub fn lower_let(
                     let slot = self.alloc_slot(actual, name.name);
                     let owned_map = is_map_ty(actual);
                     let composite = self.aggregate_carries_map_ty(actual);
+                    // A fresh constructor block is owned by this binding; a
+                    // borrowed alias never frees its source (v0.5 M23C 41st
+                    // slice).
+                    let owned_obj = fresh_object_expr(value, self.enums)
+                        && is_object_value_ty(actual);
+                    if (is_object_value_ty(actual) && !owned_obj) {
+                        match (direct_path_name(value)) {
+                            case some(_) => { self.mark_struct_escape(value); }
+                            case none => {}
+                        }
+                    }
+                    let tracked = composite || owned_obj;
                     var stored = value_reg;
                     var agg = 0;
                     var snap_fields: [String] = [];
                     var snap_slots: [Int] = [];
                     var snap_tys: [mir::MirTy] = [];
                     var snap_kinds: [Int] = [];
-                    if (composite) {
+                    if (tracked) {
                         let owned = value_expr_owned(value, actual);
                         if (!owned && self.is_agg_array_ty(actual)) {
                             // The copy shares the source buffer; the source
@@ -10414,7 +10568,8 @@ pub fn lower_let(
                         val_ty: actual, slot: slot, owned_map: owned_map,
                         agg: agg, snap_fields: snap_fields,
                         snap_slots: snap_slots, snap_tys: snap_tys,
-                        snap_kinds: snap_kinds, escaped: false });
+                        snap_kinds: snap_kinds, escaped: false,
+                        owned_obj: owned_obj });
                     // Copying a borrowed map adds one owner; a call result is
                     // transferred as is (M23C thirty-seventh slice).
                     if (owned_map && !map_expr_owned(value)) {
@@ -10584,7 +10739,8 @@ pub fn lower_assign(
                                 place.address));
                             self.emit_map_release(old);
                         }
-                    } else if (op == "=" && self.aggregate_carries_map_ty(place.ty)) {
+                    } else if (op == "=" && (self.aggregate_carries_map_ty(place.ty)
+                        || is_object_value_ty(place.ty))) {
                         if (self.is_agg_array_ty(place.ty)
                             && !value_expr_owned(value, place.ty)) {
                             self.mark_agg_array_escape(value);
@@ -10597,17 +10753,45 @@ pub fn lower_assign(
                         } else if (target_name != "") {
                             let index = self.find_var_index(target_name);
                             if (index >= 0) {
-                                let owned = value_expr_owned(value, place.ty);
-                                let setup = self.setup_agg_binding(place.ty,
-                                    stored, owned);
-                                stored = setup.value;
+                                let owned_obj = fresh_object_expr(value, self.enums)
+                                    && is_object_value_ty(place.ty);
+                                if (is_object_value_ty(place.ty) && !owned_obj) {
+                                    match (direct_path_name(value)) {
+                                        case some(_) => {
+                                            self.mark_struct_escape(value);
+                                        }
+                                        case none => {}
+                                    }
+                                }
+                                let tracked =
+                                    self.aggregate_carries_map_ty(place.ty)
+                                    || owned_obj;
+                                var new_kind = 0;
+                                var new_fields: [String] = [];
+                                var new_slots: [Int] = [];
+                                var new_tys: [mir::MirTy] = [];
+                                var new_kinds: [Int] = [];
+                                if (tracked) {
+                                    let owned = value_expr_owned(value,
+                                        place.ty);
+                                    let setup = self.setup_agg_binding(
+                                        place.ty, stored, owned);
+                                    stored = setup.value;
+                                    new_kind = setup.kind;
+                                    new_fields = setup.fields;
+                                    new_slots = setup.slots;
+                                    new_tys = setup.tys;
+                                    new_kinds = setup.kinds;
+                                }
                                 let slot = self.vars[index].slot;
                                 let old_ty = self.vars[index].ty;
                                 let old_escaped = self.vars[index].escaped;
+                                let old_agg = self.vars[index].agg;
+                                let old_owned_obj = self.vars[index].owned_obj;
                                 var old_snap_slots: [Int] = [];
                                 var old_snap_tys: [mir::MirTy] = [];
                                 var old_snap_kinds: [Int] = [];
-                                if (self.vars[index].agg == 1) {
+                                if (old_agg == 1) {
                                     var k = 0;
                                     while (k < self.vars[index].snap_slots.len()) {
                                         old_snap_slots.push(self.vars[index].snap_slots[k]);
@@ -10646,10 +10830,10 @@ pub fn lower_assign(
                                                 old, old_snap_tys[k], false);
                                         }
                                     }
-                                    if (self.vars[index].agg == 2) {
+                                    if (old_agg == 2) {
                                         let old = self.load_slot_value(slot, old_ty);
                                         self.emit_enum_carried_dispatch(old, old_ty, false);
-                                    } else if (self.vars[index].agg == 3) {
+                                    } else if (old_agg == 3) {
                                         let old = self.load_slot_value(slot, old_ty);
                                         if (self.is_agg_array_ty(old_ty)) {
                                             self.emit_agg_array_release(old, old_ty);
@@ -10665,13 +10849,27 @@ pub fn lower_assign(
                                                 mir::Const::CUnit));
                                         }
                                     }
+                                    if (old_owned_obj
+                                        && !is_builtin_enum_ty(old_ty)) {
+                                        let old = self.load_slot_value(slot, old_ty);
+                                        var free_args: [Int] = [];
+                                        free_args.push(old);
+                                        self.emit(mir::MirInstr::ICall(none,
+                                            "tess_free", free_args,
+                                            mir::MirTy::MUnit));
+                                        let unit = self.temp();
+                                        self.emit(mir::MirInstr::IConst(unit,
+                                            mir::MirTy::MUnit,
+                                            mir::Const::CUnit));
+                                    }
                                 }
-                                self.vars[index].agg = setup.kind;
-                                self.vars[index].snap_fields = setup.fields;
-                                self.vars[index].snap_slots = setup.slots;
-                                self.vars[index].snap_tys = setup.tys;
-                                self.vars[index].snap_kinds = setup.kinds;
+                                self.vars[index].agg = new_kind;
+                                self.vars[index].snap_fields = new_fields;
+                                self.vars[index].snap_slots = new_slots;
+                                self.vars[index].snap_tys = new_tys;
+                                self.vars[index].snap_kinds = new_kinds;
                                 self.vars[index].escaped = false;
+                                self.vars[index].owned_obj = owned_obj;
                             }
                         }
                     }
@@ -10788,7 +10986,8 @@ pub fn lower_for_range(
     self.vars.push(MirVar { name: loop_var.name, ty: mir::MirTy::MI64,
         val_ty: mir::MirTy::MI64, slot: slot, owned_map: false,
         agg: 0, snap_fields: no_fields, snap_slots: no_slots,
-        snap_tys: no_tys, snap_kinds: no_kinds, escaped: false });
+        snap_tys: no_tys, snap_kinds: no_kinds, escaped: false,
+        owned_obj: false });
     let var_addr = self.emit_stack_addr(slot, mir::MirTy::MI64);
     self.emit(mir::MirInstr::IStore(mir::MirTy::MI64, var_addr, start_value));
 
@@ -10889,7 +11088,8 @@ pub fn lower_for_array(
     self.vars.push(MirVar { name: loop_var.name, ty: elem_ty,
         val_ty: elem_ty, slot: var_slot, owned_map: false,
         agg: 0, snap_fields: no_fields, snap_slots: no_slots,
-        snap_tys: no_tys, snap_kinds: no_kinds, escaped: false });
+        snap_tys: no_tys, snap_kinds: no_kinds, escaped: false,
+        owned_obj: false });
     let zero = self.temp();
     self.emit(mir::MirInstr::IConst(zero, mir::MirTy::MI64, mir::Const::CInt(0)));
     let index_addr = self.emit_stack_addr(index_slot, mir::MirTy::MI64);
@@ -11248,6 +11448,7 @@ pub fn lower_match(
                 snap_tys: snap_tys,
                 snap_kinds: snap_kinds,
                 escaped: false,
+                owned_obj: false,
             });
             bi = bi + 1;
         }
@@ -11527,6 +11728,26 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                 case some(reg) => {
                     var skip_slot = -1;
                     var result = reg;
+                    // Returning a direct object local transfers its heap
+                    // block to the caller; a field/index projection yields a
+                    // nested object that is never freed here (v0.5 M23C 41st
+                    // slice).
+                    if (is_object_value_ty(ret)) {
+                        match (item.kind) {
+                            case EPath(path) => {
+                                if (path.segments.len() == 1) {
+                                    match (self.lookup_var(
+                                            path.segments[0].name)) {
+                                        case some(variable) => {
+                                            skip_slot = variable.slot;
+                                        }
+                                        case none => {}
+                                    }
+                                }
+                            }
+                            default => {}
+                        }
+                    }
                     if (is_map_ty(ret)) {
                         // Returning a borrowed map value adds one owner; an
                         // owned local transfers its reference (M23C
@@ -11685,7 +11906,8 @@ pub fn lower_function_mir(
         self.vars.push(MirVar { name: params[p].name, ty: params[p].ty,
             val_ty: val_ty, slot: slot, owned_map: false,
             agg: 0, snap_fields: no_fields, snap_slots: no_slots,
-            snap_tys: no_tys, snap_kinds: no_kinds, escaped: false });
+            snap_tys: no_tys, snap_kinds: no_kinds, escaped: false,
+        owned_obj: false });
         p = p + 1;
     }
     // `source_loc` markers are always emitted (v0.5 M24 fourth slice) so panic
@@ -12182,6 +12404,7 @@ pub fn lower_lambda(
             snap_tys: no_tys,
             snap_kinds: no_kinds,
             escaped: false,
+            owned_obj: false,
         });
         p = p + 1;
     }

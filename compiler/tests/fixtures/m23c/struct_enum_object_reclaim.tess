@@ -1,0 +1,157 @@
+struct Point {
+    pub var x: Int,
+    pub var y: Int,
+    pub var z: Int,
+}
+
+struct Wrap {
+    pub var inner: Point,
+    pub var tag: Int,
+}
+
+struct Holder {
+    pub var cell: Cell,
+    pub var weight: Int,
+}
+
+enum Cell {
+    Has(Int),
+    Empty,
+}
+
+fn consume(p: Point) -> Int {
+    return p.x + p.y + p.z;
+}
+
+fn make(x: Int) -> Point {
+    let p = Point { x: x, y: x + 1, z: x + 2 };
+    return p;
+}
+
+fn make_cell(x: Int) -> Cell {
+    let cell = Cell::Has(x);
+    return cell;
+}
+
+fn main() -> Unit {
+    // Struct literal object is freed when the block ends.
+    {
+        let p = Point { x: 1, y: 2, z: 3 };
+        print(format("point {} {} {}\n", p.x, p.y, p.z));
+    }
+
+    // Nested struct objects are separate allocations; the outer block is
+    // freed and the nested value stays readable.
+    {
+        let w = Wrap { inner: Point { x: 4, y: 5, z: 6 }, tag: 7 };
+        print(format("wrap {} {} {} {}\n", w.inner.x, w.inner.y,
+            w.inner.z, w.tag));
+    }
+
+    // User enum constructor objects are freed at block exit.
+    {
+        let cell = Cell::Has(8);
+        match (cell) {
+            case Has(v) => { print(format("cell {}\n", v)); }
+            case Empty => { print("cell empty\n"); }
+        }
+        let empty = Cell::Empty;
+        match (empty) {
+            case Has(v) => { print("empty has\n"); }
+            case Empty => { print("empty\n"); }
+        }
+    }
+
+    // Each loop iteration frees its struct and enum objects.
+    var i = 0;
+    while (i < 3) {
+        let p = Point { x: i, y: i + 1, z: i + 2 };
+        let cell = Cell::Has(i + 10);
+        match (cell) {
+            case Has(v) => { print(format("loop {} {} {}\n", i, p.x, v)); }
+            case Empty => { print("loop empty\n"); }
+        }
+        i += 1;
+    }
+
+    // Reassignment releases the previous struct object before the store.
+    {
+        var p = Point { x: 20, y: 21, z: 22 };
+        print(format("before {}\n", p.x));
+        p = Point { x: 23, y: 24, z: 25 };
+        print(format("after {}\n", p.x));
+    }
+
+    // Reassignment also releases a previous user enum object.
+    {
+        var cell = Cell::Has(30);
+        match (cell) {
+            case Has(v) => { print(format("enum before {}\n", v)); }
+            case Empty => {}
+        }
+        cell = Cell::Empty;
+        match (cell) {
+            case Has(v) => { print("enum after has\n"); }
+            case Empty => { print("enum after empty\n"); }
+        }
+    }
+
+    // A borrowed alias keeps the source object alive (leak-safe boundary).
+    {
+        let a = Point { x: 40, y: 41, z: 42 };
+        let b = a;
+        print(format("alias {} {} {}\n", a.x, b.x, b.z));
+    }
+
+    // Passing a struct to a user call marks the source escaped.
+    {
+        let a = Point { x: 50, y: 51, z: 52 };
+        print(format("consume {}\n", consume(a)));
+        print(format("consume src {}\n", a.y));
+    }
+
+    // Returning a direct local transfers ownership to the caller.
+    {
+        let p = make(60);
+        print(format("made {} {} {}\n", p.x, p.y, p.z));
+    }
+    {
+        let cell = make_cell(70);
+        match (cell) {
+            case Has(v) => { print(format("made cell {}\n", v)); }
+            case Empty => {}
+        }
+    }
+
+    // Storing into an array or struct field marks the source escaped.
+    {
+        let cells: [Cell] = [Cell::Has(80), Cell::Empty];
+        match (cells[0]) {
+            case Has(v) => { print(format("array cell {}\n", v)); }
+            case Empty => {}
+        }
+        let h = Holder { cell: Cell::Has(81), weight: 2 };
+        match (h.cell) {
+            case Has(v) => { print(format("field cell {} {}\n", v, h.weight)); }
+            case Empty => {}
+        }
+    }
+
+    // Option/Result objects remain process-lifetime in this slice; the
+    // values still behave correctly.
+    {
+        let o = some(90);
+        match (o) {
+            case some(v) => { print(format("option {}\n", v)); }
+            case none => { print("option none\n"); }
+        }
+        let r: Result<Int, Int> = ok(91);
+        match (r) {
+            case ok(v) => { print(format("result {}\n", v)); }
+            case err(e) => { print("result err\n"); }
+        }
+    }
+
+    print("done\n");
+    return;
+}

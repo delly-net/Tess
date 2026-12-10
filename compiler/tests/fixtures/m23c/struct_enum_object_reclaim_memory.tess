@@ -1,0 +1,29 @@
+struct Node {
+    pub var a: Int,
+    pub var b: Int,
+    pub var c: Int,
+    pub var d: Int,
+}
+
+enum Tag {
+    One(Int),
+    None,
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 2000000) {
+        let node = Node { a: i, b: i + 1, c: i + 2, d: i + 3 };
+        let tag = Tag::One(i);
+        match (tag) {
+            case One(v) => {
+                sum += node.a + node.d + v;
+            }
+            case None => {}
+        }
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

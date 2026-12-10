@@ -1,0 +1,46 @@
+/// M23C forty-first-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/struct_enum_object_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "struct Point {\n    pub var x: Int,\n    pub var y: Int,\n    pub var z: Int,\n}\n\nstruct Wrap {\n    pub var inner: Point,\n    pub var tag: Int,\n}\n\nstruct Holder {\n    pub var cell: Cell,\n    pub var weight: Int,\n}\n\nenum Cell {\n    Has(Int),\n    Empty,\n}\n\nfn consume(p: Point) -> Int {\n    return p.x + p.y + p.z;\n}\n\nfn make(x: Int) -> Point {\n    let p = Point { x: x, y: x + 1, z: x + 2 };\n    return p;\n}\n\nfn make_cell(x: Int) -> Cell {\n    let cell = Cell::Has(x);\n    return cell;\n}\n\nfn main() -> Unit {\n    // Struct literal object is freed when the block ends.\n    {\n        let p = Point { x: 1, y: 2, z: 3 };\n        print(format(\"point {} {} {}\\n\", p.x, p.y, p.z));\n    }\n\n    // Nested struct objects are separate allocations; the outer block is\n    // freed and the nested value stays readable.\n    {\n        let w = Wrap { inner: Point { x: 4, y: 5, z: 6 }, tag: 7 };\n        print(format(\"wrap {} {} {} {}\\n\", w.inner.x, w.inner.y,\n            w.inner.z, w.tag));\n    }\n\n    // User enum constructor objects are freed at block exit.\n    {\n        let cell = Cell::Has(8);\n        match (cell) {\n            case Has(v) => { print(format(\"cell {}\\n\", v)); }\n            case Empty => { print(\"cell empty\\n\"); }\n        }\n        let empty = Cell::Empty;\n        match (empty) {\n            case Has(v) => { print(\"empty has\\n\"); }\n            case Empty => { print(\"empty\\n\"); }\n        }\n    }\n\n    // Each loop iteration frees its struct and enum objects.\n    var i = 0;\n    while (i < 3) {\n        let p = Point { x: i, y: i + 1, z: i + 2 };\n        let cell = Cell::Has(i + 10);\n        match (cell) {\n            case Has(v) => { print(format(\"loop {} {} {}\\n\", i, p.x, v)); }\n            case Empty => { print(\"loop empty\\n\"); }\n        }\n        i += 1;\n    }\n\n    // Reassignment releases the previous struct object before the store.\n    {\n        var p = Point { x: 20, y: 21, z: 22 };\n        print(format(\"before {}\\n\", p.x));\n        p = Point { x: 23, y: 24, z: 25 };\n        print(format(\"after {}\\n\", p.x));\n    }\n\n    // Reassignment also releases a previous user enum object.\n    {\n        var cell = Cell::Has(30);\n        match (cell) {\n            case Has(v) => { print(format(\"enum before {}\\n\", v)); }\n            case Empty => {}\n        }\n        cell = Cell::Empty;\n        match (cell) {\n            case Has(v) => { print(\"enum after has\\n\"); }\n            case Empty => { print(\"enum after empty\\n\"); }\n        }\n    }\n\n    // A borrowed alias keeps the source object alive (leak-safe boundary).\n    {\n        let a = Point { x: 40, y: 41, z: 42 };\n        let b = a;\n        print(format(\"alias {} {} {}\\n\", a.x, b.x, b.z));\n    }\n\n    // Passing a struct to a user call marks the source escaped.\n    {\n        let a = Point { x: 50, y: 51, z: 52 };\n        print(format(\"consume {}\\n\", consume(a)));\n        print(format(\"consume src {}\\n\", a.y));\n    }\n\n    // Returning a direct local transfers ownership to the caller.\n    {\n        let p = make(60);\n        print(format(\"made {} {} {}\\n\", p.x, p.y, p.z));\n    }\n    {\n        let cell = make_cell(70);\n        match (cell) {\n            case Has(v) => { print(format(\"made cell {}\\n\", v)); }\n            case Empty => {}\n        }\n    }\n\n    // Storing into an array or struct field marks the source escaped.\n    {\n        let cells: [Cell] = [Cell::Has(80), Cell::Empty];\n        match (cells[0]) {\n            case Has(v) => { print(format(\"array cell {}\\n\", v)); }\n            case Empty => {}\n        }\n        let h = Holder { cell: Cell::Has(81), weight: 2 };\n        match (h.cell) {\n            case Has(v) => { print(format(\"field cell {} {}\\n\", v, h.weight)); }\n            case Empty => {}\n        }\n    }\n\n    // Option/Result objects remain process-lifetime in this slice; the\n    // values still behave correctly.\n    {\n        let o = some(90);\n        match (o) {\n            case some(v) => { print(format(\"option {}\\n\", v)); }\n            case none => { print(\"option none\\n\"); }\n        }\n        let r: Result<Int, Int> = ok(91);\n        match (r) {\n            case ok(v) => { print(format(\"result {}\\n\", v)); }\n            case err(e) => { print(\"result err\\n\"); }\n        }\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
