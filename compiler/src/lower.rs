@@ -864,7 +864,9 @@ struct VarInfo {
     owned_obj: bool,
     /// True when the binding owns its own 16-byte array shell and may release
     /// its buffer reference and free the shell at scope exit (v0.5 M23C 43rd
-    /// slice). Parameters, `for` bindings and match payloads keep this false.
+    /// slice). By-value array parameters also own the shell cloned by
+    /// `install_params` and release it at function exit (44th slice);
+    /// `&[T]`, `for` bindings and match payloads keep this false.
     owned_shell: bool,
 }
 
@@ -1007,6 +1009,10 @@ struct Lowerer<'a> {
     /// Rigid generic parameter -> concrete MIR type substitution for the
     /// function being lowered (M23C 27th slice).
     generic_subst: HashMap<String, MirTy>,
+    /// By-value array parameters in declaration order (v0.5 M23C 44th slice).
+    /// `install_params` clones one 16-byte shell per array parameter, so the
+    /// callee owns it and releases it at every function exit.
+    param_shells: Vec<(String, SlotId)>,
     /// Shared specialisation registry (M23C 27th slice).
     mono: &'a MonoState,
 }
@@ -1065,6 +1071,7 @@ fn lower_function(
         lambda_seq,
         pending: Vec::new(),
         generic_subst: generic_subst.clone(),
+        param_shells: Vec::new(),
         mono,
     };
 
@@ -1104,7 +1111,7 @@ fn lower_function(
     };
     lowerer.function.ret = ret;
 
-    if let Err(diagnostic) = lowerer.install_params(&function.params, self_type) {
+    if let Err(diagnostic) = lowerer.install_params(&function.params, self_type, true) {
         diagnostics.push(diagnostic);
         return;
     }
@@ -1121,6 +1128,7 @@ fn lower_function(
     // `return;`; value-returning functions without a `return` keep the
     // `unreachable` terminator (the checker reports the missing return).
     if !lowerer.is_terminated() && lowerer.function.ret == MirTy::Unit {
+        lowerer.release_param_shells(None);
         lowerer.terminate(Terminator::Return(None));
     }
 
@@ -1181,6 +1189,7 @@ fn lower_test(
         lambda_seq,
         pending: Vec::new(),
         generic_subst: HashMap::new(),
+        param_shells: Vec::new(),
         mono,
     };
     lowerer.emit(MirInstr::SourceLoc { span: test.span });
@@ -1537,6 +1546,7 @@ impl<'a> Lowerer<'a> {
             lambda_seq: self.lambda_seq,
             pending: Vec::new(),
             generic_subst: subst,
+            param_shells: Vec::new(),
             mono: self.mono,
         }
     }
@@ -1599,12 +1609,13 @@ impl<'a> Lowerer<'a> {
             .resolve_type_expr(&function.ret)
             .map_err(|message| Diagnostic::error("E4008", message, function.ret.span))?;
         child.function.ret = ret;
-        child.install_params(&function.params, None)?;
+        child.install_params(&function.params, None, true)?;
         child.emit(MirInstr::SourceLoc {
             span: function.span,
         });
         child.lower_block(&function.body, true)?;
         if !child.is_terminated() && child.function.ret == MirTy::Unit {
+            child.release_param_shells(None);
             child.terminate(Terminator::Return(None));
         }
         let nested = std::mem::take(&mut child.pending);
@@ -1677,12 +1688,13 @@ impl<'a> Lowerer<'a> {
             .resolve_type_expr(&function.ret)
             .map_err(|message| Diagnostic::error("E4008", message, function.ret.span))?;
         child.function.ret = ret;
-        child.install_params(&function.params, Some(type_name))?;
+        child.install_params(&function.params, Some(type_name), true)?;
         child.emit(MirInstr::SourceLoc {
             span: function.span,
         });
         child.lower_block(&function.body, true)?;
         if !child.is_terminated() && child.function.ret == MirTy::Unit {
+            child.release_param_shells(None);
             child.terminate(Terminator::Return(None));
         }
         let nested = std::mem::take(&mut child.pending);
@@ -1920,12 +1932,13 @@ impl<'a> Lowerer<'a> {
             .resolve_type_expr(&function.ret)
             .map_err(|message| Diagnostic::error("E4008", message, function.ret.span))?;
         child.function.ret = ret;
-        child.install_params(&function.params, Some(self_name))?;
+        child.install_params(&function.params, Some(self_name), true)?;
         child.emit(MirInstr::SourceLoc {
             span: function.span,
         });
         child.lower_block(&function.body, true)?;
         if !child.is_terminated() && child.function.ret == MirTy::Unit {
+            child.release_param_shells(None);
             child.terminate(Terminator::Return(None));
         }
         let nested = std::mem::take(&mut child.pending);
@@ -2156,10 +2169,15 @@ impl<'a> Lowerer<'a> {
     /// Install function/lambda parameters: assign contiguous virtual registers
     /// (v0..vN), copy them into stack slots and bind them in the root scope.
     /// Returns the parameter types for `FnPtr` construction (M23C 26th slice).
+    /// `own_shell` records by-value array parameters as owning their cloned
+    /// 16-byte shell (v0.5 M23C 44th slice). Ordinary functions, generic
+    /// specialisations and impl methods pass `true`; lambdas pass `false`
+    /// because the bootstrap end does not clone lambda parameters.
     fn install_params(
         &mut self,
         params: &[Param],
         self_type: Option<&str>,
+        own_shell: bool,
     ) -> Result<Vec<MirTy>, Diagnostic> {
         let mut types = Vec::with_capacity(params.len());
         let mut parameters = Vec::with_capacity(params.len());
@@ -2203,6 +2221,13 @@ impl<'a> Lowerer<'a> {
                 ptr: addr,
                 value,
             });
+            // The callee owns the cloned shell and releases it at every exit
+            // (v0.5 M23C 44th slice). `&[T]` (`ptr<ptr<[T]>>`) is a borrow and
+            // stays unowned.
+            let owned_shell = own_shell && self.is_array_value(&ty);
+            if owned_shell {
+                self.param_shells.push((name.clone(), slot));
+            }
             self.scopes
                 .last_mut()
                 .expect("root scope")
@@ -2215,7 +2240,7 @@ impl<'a> Lowerer<'a> {
                         agg: AggKind::None,
                         escaped: false,
                         owned_obj: false,
-                        owned_shell: false,
+                        owned_shell,
                     },
                 );
         }
@@ -2271,9 +2296,12 @@ impl<'a> Lowerer<'a> {
             lambda_seq: self.lambda_seq,
             pending: Vec::new(),
             generic_subst: self.generic_subst.clone(),
+            param_shells: Vec::new(),
             mono: self.mono,
         };
-        let param_types = child.install_params(params, self.self_type.as_deref())?;
+        // Lambda parameters are not cloned by the bootstrap lowering, so the
+        // callee must not free them (v0.5 M23C 44th slice).
+        let param_types = child.install_params(params, self.self_type.as_deref(), false)?;
         child.emit(MirInstr::SourceLoc { span: expr.span });
         child.lower_block(body, true)?;
         if !child.is_terminated() && child.function.ret == MirTy::Unit {
@@ -2644,6 +2672,9 @@ impl<'a> Lowerer<'a> {
             });
             returned
         };
+        // `?` leaves the function early; owned parameter shells are still
+        // released here (v0.5 M23C 44th slice).
+        self.release_param_shells(None);
         self.terminate(Terminator::Return(Some(returned)));
         self.switch_to(ok_block);
         let payload = self.temp();
@@ -2870,11 +2901,13 @@ impl<'a> Lowerer<'a> {
                         }
                         self.release_aggs_for_return(skip_slot);
                         self.release_maps_for_return(skip_slot);
+                        self.release_param_shells(skip_slot);
                         self.terminate(Terminator::Return(Some(value)));
                     }
                     None => {
                         self.release_aggs_for_return(None);
                         self.release_maps_for_return(None);
+                        self.release_param_shells(None);
                         self.terminate(Terminator::Return(None));
                     }
                 }
@@ -6762,6 +6795,39 @@ impl<'a> Lowerer<'a> {
             .collect();
         for (slot, ty) in maps {
             self.emit_map_release_slot(slot, &ty);
+        }
+    }
+
+    /// Release owned by-value array parameter shells at a function exit
+    /// (v0.5 M23C 44th slice). `install_params` clones one shell per array
+    /// parameter, so the callee owns it; releasing drops one buffer reference
+    /// and frees the 16-byte shell. `[String]` buffers are kept because their
+    /// elements are transferred without a retain (0.5.97 rule). Parameters
+    /// marked `escaped` (forwarded to a user call, stored in a container, or
+    /// reassigned inside an outer control-flow body) stay leak-safe. The slot
+    /// transferred by `return x` is skipped.
+    fn release_param_shells(&mut self, skip_slot: Option<SlotId>) {
+        let params = self.param_shells.clone();
+        for (name, slot) in params {
+            if Some(slot) == skip_slot {
+                continue;
+            }
+            let Some(info) = self
+                .scopes
+                .first()
+                .and_then(|scope| scope.get(&name))
+            else {
+                continue;
+            };
+            if !info.owned_shell || info.escaped || info.slot != slot {
+                continue;
+            }
+            let ty = info.ty.clone();
+            let value = self.load_slot_value(slot, &ty);
+            if self.releases_array_buffer(&ty) {
+                self.call_void("tess_array_release", vec![value]);
+            }
+            self.call_void("tess_free", vec![value]);
         }
     }
 

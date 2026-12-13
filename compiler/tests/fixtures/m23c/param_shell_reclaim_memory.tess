@@ -1,0 +1,19 @@
+// Every call clones eight by-value array parameter shells. Without the 44th
+// slice each call leaks 8 x 16 bytes (about 384 MiB over 3M iterations);
+// releasing them per call keeps the run under the 128 MiB cap.
+
+fn probe(a: [Int], b: [Int], c: [Int], d: [Int], e: [Int], f: [Int], g: [Int], h: [Int]) -> Int {
+    return a.len() + b.len() + c.len() + d.len() + e.len() + f.len() + g.len() + h.len();
+}
+
+fn main() -> Unit {
+    let xs = [1, 2];
+    var i = 0;
+    var sum = 0;
+    while (i < 3000000) {
+        sum += probe(xs, xs, xs, xs, xs, xs, xs, xs);
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

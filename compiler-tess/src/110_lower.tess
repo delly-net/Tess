@@ -282,7 +282,10 @@ pub struct MirVar {
     pub var owned_obj: Bool,
     /// True when the binding owns its own 16-byte array shell and may release
     /// its buffer reference and free the shell at scope exit (v0.5 M23C 43rd
-    /// slice). Parameters, `for` bindings and match payloads keep this false.
+    /// slice). By-value array parameters of ordinary functions also own the
+    /// shell cloned at `lower_function_mir` and release it at function exit
+    /// (44th slice); lambda parameters, `&[T]`, `for` bindings and match
+    /// payloads keep this false.
     pub var owned_shell: Bool,
 }
 
@@ -481,6 +484,10 @@ pub struct MirLower {
     /// Assignments to bindings declared outside these bodies are
     /// path-dependent and stay leak-safe (v0.5 M23C 42nd slice).
     pub var control_depths: [Int],
+    /// Number of leading `vars` entries installed as by-value array
+    /// parameters (v0.5 M23C 44th slice). `lower_function_mir` sets this after
+    /// cloning the parameter shells; `lower_lambda` and `lower_test` keep 0.
+    pub var param_end: Int,
 }
 
 pub struct MirLowerOutput {
@@ -2625,6 +2632,7 @@ pub fn lower_new(
         line_units: [],
         line_shift: 0,
         control_depths: [],
+        param_end: 0,
     };
 }
 
@@ -4036,9 +4044,12 @@ fn release_vars_above(self: &var Self, mark: Int) -> Unit {
 
 /// Release every owned aggregate/map local before a `return`, skipping the
 /// slot whose ownership is transferred to the caller (`-1` means none).
+/// Parameter vars (`vars[0..param_end]`) are released separately by
+/// `release_param_shells`, in declaration order, matching the reference end
+/// (v0.5 M23C 44th slice).
 fn release_maps_for_return(self: &var Self, skip_slot: Int) -> Unit {
     var i = self.vars.len();
-    while (i > 0) {
+    while (i > self.param_end) {
         i = i - 1;
         if ((self.vars[i].agg != 0 || self.vars[i].owned_obj
             || self.vars[i].owned_shell)
@@ -4047,11 +4058,45 @@ fn release_maps_for_return(self: &var Self, skip_slot: Int) -> Unit {
         }
     }
     i = self.vars.len();
-    while (i > 0) {
+    while (i > self.param_end) {
         i = i - 1;
         if (self.vars[i].owned_map && self.vars[i].slot != skip_slot) {
             self.emit_map_release_slot(self.vars[i].slot, self.vars[i].ty);
         }
+    }
+    return;
+}
+
+/// Release owned by-value array parameter shells at a function exit in
+/// declaration order (v0.5 M23C 44th slice). `install_params` clones one shell
+/// per array parameter, so the callee owns it. `[String]` buffers keep their
+/// borrowed elements (0.5.97 rule); escaped parameters stay leak-safe; the
+/// slot transferred by `return x` is skipped.
+fn release_param_shells(self: &var Self, skip_slot: Int) -> Unit {
+    var i = 0;
+    while (i < self.param_end && i < self.vars.len()) {
+        let variable = self.vars[i];
+        if (variable.owned_shell && !variable.escaped
+            && variable.slot != skip_slot) {
+            let value = self.load_slot_value(variable.slot, variable.ty);
+            if (releases_array_buffer_ty(variable.ty)) {
+                var rel_args: [Int] = [];
+                rel_args.push(value);
+                self.emit(mir::MirInstr::ICall(none, "tess_array_release",
+                    rel_args, mir::MirTy::MUnit));
+                let rel_unit = self.temp();
+                self.emit(mir::MirInstr::IConst(rel_unit, mir::MirTy::MUnit,
+                    mir::Const::CUnit));
+            }
+            var free_args: [Int] = [];
+            free_args.push(value);
+            self.emit(mir::MirInstr::ICall(none, "tess_free", free_args,
+                mir::MirTy::MUnit));
+            let unit = self.temp();
+            self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
+                mir::Const::CUnit));
+        }
+        i = i + 1;
     }
     return;
 }
@@ -7389,6 +7434,9 @@ pub fn lower_try(self: &var Self, expr: ast::Expr, inner: ast::Expr) -> Int? {
         self.emit(mir::MirInstr::ICast(returned, value_ty, ret,
             mir::CastKind::KBitcast, value));
     }
+    // `?` leaves the function early; owned parameter shells are released here
+    // (v0.5 M23C 44th slice).
+    self.release_param_shells(-1);
     self.terminate(mir::MirTerm::TReturn(some(returned)));
     self.switch_to(ok_block);
     let payload = self.temp();
@@ -12033,6 +12081,7 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                         }
                     }
                     self.release_maps_for_return(skip_slot);
+                    self.release_param_shells(skip_slot);
                     self.terminate(mir::MirTerm::TReturn(some(result)));
                 }
                 case none => {}
@@ -12040,6 +12089,7 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
         }
         case none => {
             self.release_maps_for_return(-1);
+            self.release_param_shells(-1);
             self.terminate(mir::MirTerm::TReturn(none));
         }
     }
@@ -12138,18 +12188,23 @@ pub fn lower_function_mir(
         var no_slots: [Int] = [];
         var no_tys: [mir::MirTy] = [];
         var no_kinds: [Int] = [];
+        // The callee owns the cloned shell of a by-value array parameter and
+        // releases it at every function exit (v0.5 M23C 44th slice).
+        let owned_shell = is_array_value_ty(params[p].ty);
         self.vars.push(MirVar { name: params[p].name, ty: params[p].ty,
             val_ty: val_ty, slot: slot, owned_map: false,
             agg: 0, snap_fields: no_fields, snap_slots: no_slots,
             snap_tys: no_tys, snap_kinds: no_kinds, escaped: false,
-        owned_obj: false, owned_shell: false });
+        owned_obj: false, owned_shell: owned_shell });
         p = p + 1;
     }
+    self.param_end = self.vars.len();
     // `source_loc` markers are always emitted (v0.5 M24 fourth slice) so panic
     // reports carry a statement location without `--debug`.
     self.emit(mir::MirInstr::ISourceLoc(self.local_span(function.span)));
     self.lower_block(function.body, true);
     if (!self.is_terminated() && mir::mir_ty_is_unit(ret)) {
+        self.release_param_shells(-1);
         self.terminate(mir::MirTerm::TReturn(none));
     }
     var resolved_symbol = "tess_fn_" + function.name.name;

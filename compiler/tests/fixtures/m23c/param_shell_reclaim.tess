@@ -1,0 +1,79 @@
+// v0.5 M23C 44th slice: by-value array parameter shells are cloned by
+// `install_params` and released by the callee at every function exit.
+
+fn take4(a: [Int], b: [Int], c: [Int], d: [Int]) -> Int {
+    return a.len() + b.len() + c.len() + d.len();
+}
+
+fn total(xs: [Int]) -> Int {
+    var sum = 0;
+    var i = 0;
+    while (i < xs.len()) {
+        sum += xs[i];
+        i += 1;
+    }
+    return sum;
+}
+
+fn identity(xs: [Int]) -> [Int] {
+    // Returning the direct parameter transfers its cloned shell to the
+    // caller instead of releasing it here.
+    return xs;
+}
+
+fn may_fail(xs: [Int], fail: Bool) -> Result<Int, Int> {
+    if (fail) {
+        return err(11);
+    }
+    return ok(xs.len());
+}
+
+fn checked(a: [Int], fail: Bool) -> Result<Int, Int> {
+    // `a` is not forwarded, so both the `?` early-return path and the normal
+    // path release its cloned shell.
+    let inner = may_fail([1, 2], fail)?;
+    return ok(inner + a.len());
+}
+
+fn borrow_len(xs: &[Int]) -> Int {
+    return xs.len();
+}
+
+fn onward(xs: [Int]) -> Int {
+    // Forwarding the parameter marks it escaped (leak-safe).
+    return take4(xs, xs, xs, xs);
+}
+
+fn names_len(names: [String]) -> Int {
+    // `[String]` parameters release only the shell; the buffer keeps its
+    // borrowed element strings.
+    return names.len();
+}
+
+fn main() -> Unit {
+    let xs = [1, 2, 3];
+
+    print(format("total {}\n", total(xs)));
+    print(format("take4 {}\n", take4(xs, xs, [4, 5], xs)));
+
+    let y = identity(xs);
+    print(format("identity {} {}\n", y.len(), xs[0]));
+
+    match (checked(xs, false)) {
+        case ok(n) => { print(format("checked ok {}\n", n)); }
+        case err(e) => { print(format("checked err {}\n", e)); }
+    }
+    match (checked(xs, true)) {
+        case ok(n) => { print(format("early ok {}\n", n)); }
+        case err(e) => { print(format("early err {}\n", e)); }
+    }
+
+    print(format("borrow {}\n", borrow_len(&xs)));
+    print(format("onward {}\n", onward(xs)));
+
+    let names = [format("a{}", 1), "b"];
+    print(format("names {} {}\n", names_len(names), names[0]));
+
+    print("done\n");
+    return;
+}

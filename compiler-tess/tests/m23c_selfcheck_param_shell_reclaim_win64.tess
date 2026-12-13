@@ -1,0 +1,46 @@
+/// M23C forty-fourth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/param_shell_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 44th slice: by-value array parameter shells are cloned by\n// `install_params` and released by the callee at every function exit.\n\nfn take4(a: [Int], b: [Int], c: [Int], d: [Int]) -> Int {\n    return a.len() + b.len() + c.len() + d.len();\n}\n\nfn total(xs: [Int]) -> Int {\n    var sum = 0;\n    var i = 0;\n    while (i < xs.len()) {\n        sum += xs[i];\n        i += 1;\n    }\n    return sum;\n}\n\nfn identity(xs: [Int]) -> [Int] {\n    // Returning the direct parameter transfers its cloned shell to the\n    // caller instead of releasing it here.\n    return xs;\n}\n\nfn may_fail(xs: [Int], fail: Bool) -> Result<Int, Int> {\n    if (fail) {\n        return err(11);\n    }\n    return ok(xs.len());\n}\n\nfn checked(a: [Int], fail: Bool) -> Result<Int, Int> {\n    // `a` is not forwarded, so both the `?` early-return path and the normal\n    // path release its cloned shell.\n    let inner = may_fail([1, 2], fail)?;\n    return ok(inner + a.len());\n}\n\nfn borrow_len(xs: &[Int]) -> Int {\n    return xs.len();\n}\n\nfn onward(xs: [Int]) -> Int {\n    // Forwarding the parameter marks it escaped (leak-safe).\n    return take4(xs, xs, xs, xs);\n}\n\nfn names_len(names: [String]) -> Int {\n    // `[String]` parameters release only the shell; the buffer keeps its\n    // borrowed element strings.\n    return names.len();\n}\n\nfn main() -> Unit {\n    let xs = [1, 2, 3];\n\n    print(format(\"total {}\\n\", total(xs)));\n    print(format(\"take4 {}\\n\", take4(xs, xs, [4, 5], xs)));\n\n    let y = identity(xs);\n    print(format(\"identity {} {}\\n\", y.len(), xs[0]));\n\n    match (checked(xs, false)) {\n        case ok(n) => { print(format(\"checked ok {}\\n\", n)); }\n        case err(e) => { print(format(\"checked err {}\\n\", e)); }\n    }\n    match (checked(xs, true)) {\n        case ok(n) => { print(format(\"early ok {}\\n\", n)); }\n        case err(e) => { print(format(\"early err {}\\n\", e)); }\n    }\n\n    print(format(\"borrow {}\\n\", borrow_len(&xs)));\n    print(format(\"onward {}\\n\", onward(xs)));\n\n    let names = [format(\"a{}\", 1), \"b\"];\n    print(format(\"names {} {}\\n\", names_len(names), names[0]));\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
