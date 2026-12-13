@@ -3517,6 +3517,37 @@ impl<'a> Lowerer<'a> {
         let elem_ty = array_element_ty(&array_ty).ok_or_else(|| {
             Diagnostic::error("E4008", "`for` requires an array iterable", item.iter.span)
         })?;
+        // A directly constructed iterable (`for (x in [..])`) produces a
+        // fresh 16-byte shell that no source binding owns (v0.5 M23C 45th
+        // slice). Track it in a hidden scope so every exit releases the
+        // buffer reference and shell through the existing aggregate path.
+        // Calls/method results may return a parameter alias and `&array` is
+        // a borrow, so both stay leak-safe.
+        let mut iter_shell = false;
+        if self.is_array_value(&array_ty) && self.fresh_array_expr(&item.iter) {
+            self.push_scope();
+            let iter_slot = self.alloc_slot(
+                array_ty.clone(),
+                format!("{}_iter", item.var.name),
+            );
+            let (stored, kind) =
+                self.setup_agg_binding(&array_ty, array, true, item.span);
+            let iter_addr = self.emit_stack_addr(iter_slot, array_ty.clone(), item.span);
+            self.emit(MirInstr::Store {
+                ty: array_ty.clone(),
+                ptr: iter_addr,
+                value: stored,
+            });
+            self.record_agg_binding(
+                iter_slot,
+                array_ty.clone(),
+                &kind,
+                false,
+                true,
+                matches!(kind, AggKind::Array),
+            );
+            iter_shell = true;
+        }
         let len = self.temp();
         self.emit(MirInstr::ArrayLen {
             dst: len,
@@ -3647,6 +3678,12 @@ impl<'a> Lowerer<'a> {
 
         self.switch_to(exit_block);
         self.pop_scope();
+        if iter_shell {
+            // Release the hidden iterable shell after the loop's own scope.
+            // `break` lands here too, and `return` paths already released it
+            // through `release_aggs_for_return`.
+            self.pop_scope();
+        }
         Ok(())
     }
 

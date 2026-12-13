@@ -1,0 +1,46 @@
+/// M23C forty-fifth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/iter_shell_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 45th slice: a `for (x in [..])` literal produces a fresh 16-byte\n// shell; the loop releases the buffer reference and the shell on normal exit,\n// `break`/`continue` and `return` early exits.\n\nfn total_literal() -> Int {\n    var sum = 0;\n    for (x in [1, 2, 3]) {\n        sum += x;\n    }\n    return sum;\n}\n\nfn guard_literal() -> Int {\n    var sum = 0;\n    for (x in [1, 2, 3, 4]) {\n        if (x == 2) {\n            continue;\n        }\n        if (x == 4) {\n            break;\n        }\n        sum += x;\n    }\n    return sum;\n}\n\nfn find_early(target: Int) -> Int {\n    // Returning from inside the loop releases the hidden iterable shell.\n    for (x in [10, 20, 30]) {\n        if (x == target) {\n            return x;\n        }\n    }\n    return 0;\n}\n\nfn repeat_literal(seed: Int) -> Int {\n    var sum = 0;\n    for (x in [seed; 3]) {\n        sum += x;\n    }\n    return sum;\n}\n\nfn make() -> [Int] {\n    return [7, 8];\n}\n\nfn walk(n: Int) -> Int {\n    var sum = 0;\n    let xs = [n, n + 1];\n    // A variable array is borrowed, not owned by the loop.\n    for (x in xs) {\n        sum += x;\n    }\n    // A call result may alias a caller binding and stays leak-safe.\n    for (x in make()) {\n        sum += x;\n    }\n    return sum;\n}\n\nfn main() -> Unit {\n    print(format(\"literal {}\\n\", total_literal()));\n    print(format(\"guard {}\\n\", guard_literal()));\n    print(format(\"early {} {}\\n\", find_early(20), find_early(99)));\n    print(format(\"repeat {}\\n\", repeat_literal(5)));\n    print(format(\"walk {}\\n\", walk(1)));\n\n    // `[String]` literals release only the 16-byte shell; the buffer and its\n    // borrowed element strings stay process-lifetime.\n    for (name in [\"a\", \"b\"]) {\n        print(format(\"name {}\\n\", name));\n    }\n\n    // The inner literal shell is released on every outer pass.\n    var pairs = 0;\n    for (outer in [1, 2]) {\n        for (inner in [3, 4]) {\n            pairs += outer * inner;\n        }\n    }\n    print(format(\"pairs {}\\n\", pairs));\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

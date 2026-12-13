@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.98.0"),
+        stage1_version.contains("0.5.99.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -2400,5 +2400,111 @@ fn bootstrap_param_shell_reclaim_releases_shells_under_memory_cap() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sum 48000000\n"
+    );
+}
+
+fn iter_shell_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("iter_shell_reclaim.tess")
+}
+
+fn iter_shell_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("iter_shell_reclaim_memory.tess")
+}
+
+const ITER_SHELL_RECLAIM_OUTPUT: &str = "literal 6\nguard 4\nearly 20 0\n\
+repeat 15\nwalk 18\nname a\nname b\npairs 21\ndone\n";
+
+#[test]
+fn bootstrap_iter_shell_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("iter-shell-reclaim");
+    let source = iter_shell_reclaim_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the iteration shell fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap iteration shell build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap iteration shell app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), ITER_SHELL_RECLAIM_OUTPUT);
+}
+
+#[test]
+fn bootstrap_iter_shell_reclaim_releases_shells_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("iter-shell-reclaim-memory");
+    let source = iter_shell_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap iteration shell memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 3M passes each create a four-element array literal shell and buffer.
+    // Without iteration shell reclamation the leaked blocks (about 240 MiB)
+    // exceed 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 18000012000000\n"
     );
 }

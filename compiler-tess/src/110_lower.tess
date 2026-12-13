@@ -11333,6 +11333,27 @@ pub fn lower_for_array(
             return;
         }
     }
+    // A directly constructed iterable (`for (x in [..])`) produces a fresh
+    // 16-byte shell that no source binding owns (v0.5 M23C 45th slice).
+    // Track it in a hidden scope so every exit releases the buffer reference
+    // and shell through the existing aggregate path. Calls/method results may
+    // return a parameter alias and `&array` is a borrow, so both stay
+    // leak-safe.
+    var iter_shell = false;
+    if (is_array_value_ty(array_ty) && fresh_array_expr(iter)) {
+        self.push_scope();
+        let iter_slot = self.alloc_slot(array_ty, loop_var.name + "_iter");
+        let iter_setup = self.setup_agg_binding(array_ty, array, true);
+        let iter_addr = self.emit_stack_addr(iter_slot, array_ty);
+        self.emit(mir::MirInstr::IStore(array_ty, iter_addr, iter_setup.value));
+        self.vars.push(MirVar { name: loop_var.name + "_iter", ty: array_ty,
+            val_ty: array_ty, slot: iter_slot, owned_map: false,
+            agg: iter_setup.kind, snap_fields: iter_setup.fields,
+            snap_slots: iter_setup.slots, snap_tys: iter_setup.tys,
+            snap_kinds: iter_setup.kinds, escaped: false,
+            owned_obj: false, owned_shell: true });
+        iter_shell = true;
+    }
     let len = self.temp();
     self.emit(mir::MirInstr::IArrayLen(len, mir::MirTy::MI64, array));
 
@@ -11400,6 +11421,12 @@ pub fn lower_for_array(
 
     self.switch_to(exit_block);
     self.pop_scope();
+    if (iter_shell) {
+        // Release the hidden iterable shell after the loop's own scope.
+        // `break` lands here too, and `return` paths already released it
+        // through `release_maps_for_return`.
+        self.pop_scope();
+    }
     return;
 }
 
