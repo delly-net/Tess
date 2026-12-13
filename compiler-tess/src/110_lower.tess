@@ -25,6 +25,43 @@ pub fn is_array_value_ty(ty: mir::MirTy) -> Bool {
     }
 }
 
+/// True when `ty` is an array value whose element is itself an array value
+/// (`ptr<[ptr<[T]>]>`), v0.5 M23C 47th slice. The buffer owns one 16-byte
+/// inner shell per element.
+pub fn nested_array_ty(ty: mir::MirTy) -> Bool {
+    match (array_element_ty(ty)) {
+        case some(elem) => { return is_array_value_ty(elem); }
+        case none => {}
+    }
+    return false;
+}
+
+/// Buffer element kind (v0.5 M23C 38th/47th slices): 1 `String`, 2 `Map`,
+/// 3 nested array shell that also returns its buffer reference, 4 nested
+/// `[String]` shell (only the shell is freed), 0 plain.
+pub fn elem_kind_for(elem: mir::MirTy) -> Int {
+    match (elem) {
+        case MString => { return 1; }
+        default => {}
+    }
+    if (is_map_ty(elem)) {
+        return 2;
+    }
+    if (is_array_value_ty(elem)) {
+        match (array_element_ty(elem)) {
+            case some(inner) => {
+                match (inner) {
+                    case MString => { return 4; }
+                    default => {}
+                }
+            }
+            case none => {}
+        }
+        return 3;
+    }
+    return 0;
+}
+
 /// Whether the binding may drop one buffer reference when its shell is freed
 /// (v0.5 M23C 43rd slice). A plain `[String]` buffer has `elem_kind = 1`, so
 /// releasing it would release element strings transferred without a retain;
@@ -59,13 +96,14 @@ pub fn shell_owned_expr(expr: ast::Expr, ty: mir::MirTy,
     if (!is_array_value_ty(ty)) {
         return false;
     }
-    if (!tracked) {
-        return true;
-    }
     match (expr.kind) {
         case ECall(_, _) => { return false; }
         case EMethod(_, _, _) => { return false; }
         case ETry(_) => { return false; }
+        // An element read borrows the shell stored in the container; the
+        // container (or its buffer) owns it (v0.5 M23C 47th slice).
+        case EIndex(_, _) => { return false; }
+        case EField(_, _) => { return false; }
         case EParen(inner) => {
             return shell_owned_expr(inner, ty, tracked);
         }
@@ -3081,14 +3119,7 @@ pub fn clone_array_value(self: &var Self, value: Int, ty: mir::MirTy) -> Int {
 pub fn ensure_unique_array(self: &var Self, array: Int, elem: mir::MirTy) -> Unit {
     let eight = self.temp();
     self.emit(mir::MirInstr::IConst(eight, mir::MirTy::MI64, mir::Const::CInt(8)));
-    var elem_kind = 0;
-    match (elem) {
-        case MString => { elem_kind = 1; }
-        default => {}
-    }
-    if (is_map_ty(elem)) {
-        elem_kind = 2;
-    }
+    let elem_kind = elem_kind_for(elem);
     let flag = self.temp();
     self.emit(mir::MirInstr::IConst(flag, mir::MirTy::MI64,
         mir::Const::CInt(elem_kind)));
@@ -3808,6 +3839,12 @@ fn retain_carried_value(self: &var Self, value: Int, ty: mir::MirTy) -> Int {
     if (is_map_array_ty(ty)) {
         return self.clone_array_value(value, ty);
     }
+    if (is_array_value_ty(ty)) {
+        // An array buffer owns one private shell per array element
+        // (v0.5 M23C 47th slice); clone a borrowed source shell so the buffer
+        // can free it without touching the source binding.
+        return self.clone_array_value(value, ty);
+    }
     if (self.is_agg_array_ty(ty)) {
         // A container owns a separate shell; the shared buffer reference keeps
         // element maps alive while the source may be released (M23C 40th).
@@ -4344,7 +4381,23 @@ fn value_expr_owned(expr: ast::Expr, ty: mir::MirTy) -> Bool {
     if (is_map_array_ty(ty)) {
         return array_expr_owned(expr);
     }
+    if (nested_array_ty(ty)) {
+        // Only a directly constructed array literal transfers its shell to a
+        // nested container (v0.5 M23C 47th slice).
+        return fresh_array_expr(expr);
+    }
     return agg_expr_owned(expr);
+}
+
+/// Ownership of a value stored into an array buffer (v0.5 M23C 47th slice).
+/// An array-valued element only transfers when directly constructed by a
+/// literal; every other source is cloned because the buffer frees element
+/// shells on release.
+fn element_owned(expr: ast::Expr, elem: mir::MirTy) -> Bool {
+    if (is_array_value_ty(elem)) {
+        return fresh_array_expr(expr);
+    }
+    return value_expr_owned(expr, elem);
 }
 
 /// True when `expr` directly constructs a fresh struct/enum object that a
@@ -5905,7 +5958,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                             case some(elem_ty) => {
                                 self.mark_struct_escape(elements[i]);
                                 self.mark_array_escape(elements[i]);
-                                let owned = value_expr_owned(elements[i], elem_ty);
+                                let owned = element_owned(elements[i], elem_ty);
                                 value = self.store_carried_value(value, elem_ty, owned);
                             }
                             case none => {}
@@ -5946,7 +5999,25 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                     }
                     self.mark_struct_escape(elem);
                     self.mark_array_escape(elem);
-                    let elem_owned = value_expr_owned(elem, elem_ty);
+                    let elem_owned = element_owned(elem, elem_ty);
+                    if (nested_array_ty(ty)) {
+                        // Every slot owns a private inner shell freed with the
+                        // buffer (v0.5 M23C 47th slice).
+                        let transfer = fresh_array_expr(elem);
+                        var slots: [Int] = [];
+                        var r = 0;
+                        while (r < count) {
+                            var slot = value;
+                            if (!(transfer && r == 0)) {
+                                slot = self.clone_array_value(value, elem_ty);
+                            }
+                            slots.push(slot);
+                            r = r + 1;
+                        }
+                        let inner_dst = self.temp();
+                        self.emit(mir::MirInstr::IArrayNew(inner_dst, ty, slots));
+                        return some(inner_dst);
+                    }
                     if (is_map_ty(elem_ty)) {
                         // Each repeated slot owns one direct map reference; an
                         // owned source already contributes one.
@@ -6678,17 +6749,10 @@ pub fn lower_array_method(
         }
         self.mark_struct_escape(args[0]);
         self.mark_array_escape(args[0]);
-        let pushed_owned = value_expr_owned(args[0], elem);
+        let pushed_owned = element_owned(args[0], elem);
         pushed = self.store_carried_value(pushed, elem, pushed_owned);
         self.ensure_unique_array(value, elem);
-        var push_kind = 0;
-        match (elem) {
-            case MString => { push_kind = 1; }
-            default => {}
-        }
-        if (is_map_ty(elem)) {
-            push_kind = 2;
-        }
+        let push_kind = elem_kind_for(elem);
         let kind_reg = self.temp();
         self.emit(mir::MirInstr::IConst(kind_reg, mir::MirTy::MI64,
             mir::Const::CInt(push_kind)));
@@ -6717,7 +6781,7 @@ pub fn lower_array_method(
         }
         self.mark_struct_escape(args[1]);
         self.mark_array_escape(args[1]);
-        let stored_owned = value_expr_owned(args[1], elem);
+        let stored_owned = element_owned(args[1], elem);
         stored = self.store_carried_value(stored, elem, stored_owned);
         self.ensure_unique_array(value, elem);
         self.emit(mir::MirInstr::IArraySet(elem, value, index, stored));
@@ -6913,14 +6977,7 @@ pub fn lower_array_method(
         }
         let eight = self.temp();
         self.emit(mir::MirInstr::IConst(eight, mir::MirTy::MI64, mir::Const::CInt(8)));
-        var retain = 0;
-        match (elem) {
-            case MString => { retain = 1; }
-            default => {}
-        }
-        if (is_map_ty(elem)) {
-            retain = 2;
-        }
+        let retain = elem_kind_for(elem);
         let retain_reg = self.temp();
         self.emit(mir::MirInstr::IConst(retain_reg, mir::MirTy::MI64,
             mir::Const::CInt(retain)));
@@ -10966,7 +11023,7 @@ pub fn lower_assign(
             if (op == "=") {
                 self.mark_struct_escape(value);
                 self.mark_array_escape(value);
-                let owned = value_expr_owned(value, elem_ty);
+                let owned = element_owned(value, elem_ty);
                 stored = self.store_carried_value(stored, elem_ty, owned);
             }
             self.ensure_unique_array(array, elem_ty);

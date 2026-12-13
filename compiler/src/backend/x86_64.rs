@@ -1954,11 +1954,23 @@ fn is_map_mir_ty(ty: &MirTy) -> bool {
     )
 }
 
-/// Buffer element kind: 0 plain, 1 `String`, 2 `Map` (v0.5 M23C 38th slice).
+/// Buffer element kind: 0 plain, 1 `String`, 2 `Map` (v0.5 M23C 38th slice),
+/// 3 nested array shell (the buffer also owns its buffer reference), 4 nested
+/// `[String]` shell (only the shell is freed; v0.5 M23C 47th slice).
 fn elem_kind(ty: &MirTy) -> u8 {
     match elem_ty(ty) {
         Some(MirTy::String) => 1,
         Some(inner) if is_map_mir_ty(inner) => 2,
+        Some(MirTy::Ptr(deep)) => match deep.as_ref() {
+            MirTy::Array(elem) | MirTy::ArrayN(elem, _) => {
+                if matches!(elem.as_ref(), MirTy::String) {
+                    4
+                } else {
+                    3
+                }
+            }
+            _ => 0,
+        },
         _ => 0,
     }
 }

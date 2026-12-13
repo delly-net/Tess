@@ -1,0 +1,46 @@
+/// M23C forty-seventh-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/nested_shell_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 47th slice: an outer array buffer owns one 16-byte shell per\n// nested array element. Kinds 3/4 free those shells (and kind 3 also returns\n// the inner buffer reference); construction, COW, growth and `slice` clone\n// element shells so ownership stays unique.\n\nimport std::map;\n\nfn make_rows() -> [[Int]] {\n    return [[1, 2], [3, 4]];\n}\n\nfn rows_len(rows: [[Int]]) -> Int {\n    return rows.len();\n}\n\nfn inner_len(row: [Int]) -> Int {\n    return row.len();\n}\n\nfn first_inner(rows: [[Int]]) -> [Int] {\n    return rows[0];\n}\n\nfn main() -> Unit {\n    // Direct nested literal: the binding owns the outer shell and every inner\n    // shell; scope exit releases the buffer and both inner shells.\n    let rows = [[1, 2], [3, 4]];\n    print(format(\"literal {} {} {}\\n\", rows.len(), rows[0][1], rows[1][0]));\n\n    // Element reads are borrows; the container still owns the shells.\n    let row = rows[0];\n    print(format(\"borrow {} {}\\n\", row.len(), rows[1][1]));\n\n    // Variables stored as elements are cloned; the source binding stays the\n    // owner of its own shell.\n    let a = [5, 6];\n    let b = [7, 8];\n    let mixed: [[Int]] = [a, b];\n    print(format(\"mixed {} {} {}\\n\", mixed[0][1], mixed[1][0], inner_len(a)));\n\n    // `push` clones a borrowed element and transfers a fresh literal.\n    let pushed: [[Int]] = [];\n    pushed.push(a);\n    pushed.push([9, 10]);\n    print(format(\"pushed {} {} {}\\n\", pushed.len(), pushed[0][0], pushed[1][1]));\n\n    // COW: the alias copies the buffer and clones the element shells before\n    // mutating, so the original binding still reads its own rows.\n    let base = [[1], [2]];\n    let alias = base;\n    alias.push([3]);\n    print(format(\"cow {} {} {} {}\\n\", base.len(), base[1][0], alias.len(), alias[0][0]));\n\n    // `slice` clones element shells into its own buffer.\n    let part = base.slice(0, 2);\n    print(format(\"slice {} {} {}\\n\", part.len(), part[0][0], part[1][0]));\n\n    // Repeat literals give every slot a private shell.\n    let repeated = [[4, 5]; 3];\n    print(format(\"repeat {} {} {}\\n\", repeated.len(), repeated[0][1], repeated[2][0]));\n\n    // `[String]` inner arrays use kind 4: only the shell is freed, the inner\n    // buffer and its borrowed strings stay process-lifetime.\n    let words = [[\"a\", \"b\"], [\"c\"]];\n    print(format(\"words {} {} {}\\n\", words.len(), words[0].len(), words[1][0]));\n\n    // `[Map]` inner arrays release their maps with the inner buffer (kind 3).\n    let m1: Map<Int, Int> = Map::new();\n    m1.insert(1, 11);\n    let m2: Map<Int, Int> = Map::new();\n    m2.insert(2, 22);\n    let grid: [[Map<Int, Int>]] = [[m1], [m2]];\n    print(format(\"maps {} {} {}\\n\", grid.len(), grid[0][0].get(1).unwrap(),\n        grid[1][0].get(2).unwrap()));\n\n    // A call result is cloned rather than transferred, and the returned shell\n    // stays leak-safe.\n    let called = make_rows();\n    print(format(\"called {} {} {}\\n\", called.len(), called[0][0], rows_len(called)));\n\n    // Returning the first inner row: the callee's shell is a borrow of the\n    // caller's element, so it must not be freed again.\n    let first = first_inner(rows);\n    print(format(\"first {} {}\\n\", first.len(), first[1]));\n\n    // `for ... in` over a nested literal releases the iterable shell and its\n    // inner shells while the loop variable stays borrowed.\n    var sum = 0;\n    for (item in [[1, 2], [3, 4]]) {\n        sum = sum + item[0] + item[1];\n    }\n    print(format(\"iter {}\\n\", sum));\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

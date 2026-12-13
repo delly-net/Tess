@@ -1,0 +1,15 @@
+// v0.5 M23C 47th slice: 3M nested literals must stay within a 128 MiB cap.
+// Without element-shell reclaim each iteration keeps one outer shell, one
+// outer buffer and two inner shells/buffers (about 192 bytes, roughly 576 MiB).
+
+fn main() -> Unit {
+    var sum = 0;
+    var i = 0;
+    while (i < 3000000) {
+        let rows = [[i, i + 1], [i + 2, i + 3]];
+        sum = sum + rows[0][0] + rows[1][1];
+        i = i + 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

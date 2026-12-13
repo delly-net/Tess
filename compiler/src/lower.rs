@@ -3007,7 +3007,7 @@ impl<'a> Lowerer<'a> {
             if item.op == AssignOp::Assign {
                 self.mark_struct_escape(&item.value);
                 self.mark_array_escape(&item.value);
-                let owned = self.value_expr_owned(&item.value, &elem);
+                let owned = self.element_owned(&item.value, &elem);
                 value = self.store_carried_value(value, &elem, owned);
             }
             self.ensure_unique_array(array, &elem);
@@ -5565,6 +5565,12 @@ impl<'a> Lowerer<'a> {
         if self.is_map_array(ty) {
             return self.clone_array_value(value, ty);
         }
+        if self.is_array_value(ty) {
+            // An array buffer owns one private shell per array element
+            // (v0.5 M23C 47th slice); clone a borrowed source shell so the
+            // buffer can free it without touching the source binding.
+            return self.clone_array_value(value, ty);
+        }
         if self.is_agg_array(ty) {
             // A container owns a separate shell; the shared buffer reference
             // keeps the element maps alive while the source binding may be
@@ -5604,6 +5610,11 @@ impl<'a> Lowerer<'a> {
             self.map_expr_owned(expr)
         } else if self.is_map_array(ty) {
             self.array_expr_owned(expr)
+        } else if self.is_nested_array(ty) {
+            // Only a directly constructed array literal transfers its shell to
+            // a nested container; calls and element reads may alias a source
+            // shell that this container must not free (v0.5 M23C 47th slice).
+            self.fresh_array_expr(expr)
         } else {
             self.agg_expr_owned(expr)
         }
@@ -5621,6 +5632,18 @@ impl<'a> Lowerer<'a> {
             | ExprKind::Try(_) => true,
             ExprKind::Paren(inner) => self.array_expr_owned(inner),
             _ => false,
+        }
+    }
+
+    /// Ownership of a value stored into an array buffer (v0.5 M23C 47th slice).
+    /// An array-valued element only transfers when directly constructed by a
+    /// literal; every other source is cloned because the buffer frees element
+    /// shells on release. Other kinds keep the existing carried-value rule.
+    fn element_owned(&self, expr: &Expr, elem: &MirTy) -> bool {
+        if array_element_ty(elem).is_some() {
+            self.fresh_array_expr(expr)
+        } else {
+            self.value_expr_owned(expr, elem)
         }
     }
 
@@ -5812,13 +5835,13 @@ impl<'a> Lowerer<'a> {
         if !self.is_array_value(ty) {
             return false;
         }
-        if !tracked {
-            return true;
-        }
         match &expr.kind {
             ExprKind::Call { .. }
             | ExprKind::MethodCall { .. }
             | ExprKind::Try(_) => false,
+            // An element read borrows the shell stored in the container; the
+            // container (or its buffer) owns it (v0.5 M23C 47th slice).
+            ExprKind::Index { .. } | ExprKind::Field { .. } => false,
             ExprKind::Paren(inner) => {
                 self.shell_owned_expr(inner, ty, tracked)
             }
@@ -6385,6 +6408,35 @@ impl<'a> Lowerer<'a> {
         array_element_ty(ty)
             .map(|elem| self.is_map_value(&elem))
             .unwrap_or(false)
+    }
+
+    /// True when `ty` is an array value whose element is itself an array
+    /// value (`ptr<[ptr<[T]>]>`), v0.5 M23C 47th slice. The buffer owns one
+    /// 16-byte shell per element; element kinds 3/4 drive the release.
+    fn is_nested_array(&self, ty: &MirTy) -> bool {
+        array_element_ty(ty)
+            .map(|elem| array_element_ty(&elem).is_some())
+            .unwrap_or(false)
+    }
+
+    /// Buffer element kind passed to `ArrayNew`/`ensure_unique`/`push`/`slice`
+    /// (v0.5 M23C 38th/47th slices): 1 `String`, 2 direct `Map`, 3 nested array
+    /// shell that also returns its buffer reference, 4 nested `[String]` shell
+    /// (only the shell is freed), 0 otherwise.
+    fn array_elem_kind(&self, elem: &MirTy) -> i64 {
+        if matches!(elem, MirTy::String) {
+            1
+        } else if self.is_map_value(elem) {
+            2
+        } else if array_element_ty(elem).is_some() {
+            if matches!(array_element_ty(elem), Some(MirTy::String)) {
+                4
+            } else {
+                3
+            }
+        } else {
+            0
+        }
     }
 
     /// True for arrays whose element is a struct/enum carrying `Map` leaves
@@ -6955,16 +7007,10 @@ impl<'a> Lowerer<'a> {
 
     /// Write barrier for COW arrays: give the shell an exclusive buffer before
     /// mutating its elements. Callers mirror this in the bootstrap lowering.
-    /// Element kind passed to `tess_mir_array_push`: 1 for `String`, 2 for a
-    /// direct `Map`, 0 otherwise. Growth retains copied elements by kind.
+    /// Element kind passed to `tess_mir_array_push` (see `array_elem_kind`).
+    /// Growth retains copied elements by kind.
     fn elem_kind_reg(&mut self, elem: &MirTy) -> VReg {
-        let kind = if matches!(elem, MirTy::String) {
-            1
-        } else if self.is_map_value(elem) {
-            2
-        } else {
-            0
-        };
+        let kind = self.array_elem_kind(elem);
         let dst = self.temp();
         self.emit(MirInstr::Const {
             dst,
@@ -6982,13 +7028,7 @@ impl<'a> Lowerer<'a> {
             value: Const::Int(8),
         });
         let kind = self.temp();
-        let elem_kind = if matches!(elem, MirTy::String) {
-            1
-        } else if self.is_map_value(elem) {
-            2
-        } else {
-            0
-        };
+        let elem_kind = self.array_elem_kind(elem);
         self.emit(MirInstr::Const {
             dst: kind,
             ty: MirTy::I64,
@@ -8761,7 +8801,7 @@ impl<'a> Lowerer<'a> {
                 let value = self.lower_expr(&args[0], Some(&elem))?;
                 self.mark_struct_escape(&args[0]);
                 self.mark_array_escape(&args[0]);
-                let owned = self.value_expr_owned(&args[0], &elem);
+                let owned = self.element_owned(&args[0], &elem);
                 let value = self.store_carried_value(value, &elem, owned);
                 self.ensure_unique_array(receiver, &elem);
                 let kind = self.elem_kind_reg(&elem);
@@ -8775,7 +8815,7 @@ impl<'a> Lowerer<'a> {
                 let value = self.lower_expr(&args[1], Some(&elem))?;
                 self.mark_struct_escape(&args[1]);
                 self.mark_array_escape(&args[1]);
-                let owned = self.value_expr_owned(&args[1], &elem);
+                let owned = self.element_owned(&args[1], &elem);
                 let value = self.store_carried_value(value, &elem, owned);
                 self.ensure_unique_array(receiver, &elem);
                 self.emit(MirInstr::ArraySet {
@@ -9008,13 +9048,7 @@ impl<'a> Lowerer<'a> {
                     value: Const::Int(8),
                 });
                 let kind = self.temp();
-                let elem_kind = if matches!(elem, MirTy::String) {
-                    1
-                } else if self.is_map_value(&elem) {
-                    2
-                } else {
-                    0
-                };
+                let elem_kind = self.array_elem_kind(&elem);
                 self.emit(MirInstr::Const {
                     dst: kind,
                     ty: MirTy::I64,
@@ -9648,7 +9682,7 @@ impl<'a> Lowerer<'a> {
             // directly carried maps and mutable struct sources escape.
             self.mark_struct_escape(element);
             self.mark_array_escape(element);
-            let owned = self.value_expr_owned(element, &elem_ty);
+            let owned = self.element_owned(element, &elem_ty);
             let value = self.store_carried_value(value, &elem_ty, owned);
             lowered.push(value);
         }
@@ -9693,6 +9727,27 @@ impl<'a> Lowerer<'a> {
         self.mark_struct_escape(elem);
         self.mark_array_escape(elem);
         let owned = self.value_expr_owned(elem, &elem_ty);
+        if self.is_nested_array(&ty) {
+            // Every slot owns a private 16-byte inner shell freed with the
+            // buffer (v0.5 M23C 47th slice): transfer one fresh literal and
+            // clone the remaining slots (a borrowed source is cloned for all).
+            let transfer = self.fresh_array_expr(elem);
+            let mut slots = Vec::with_capacity(count as usize);
+            for index in 0..count {
+                if index == 0 && transfer {
+                    slots.push(value);
+                } else {
+                    slots.push(self.clone_array_value(value, &elem_ty));
+                }
+            }
+            let dst = self.temp();
+            self.emit(MirInstr::ArrayNew {
+                dst,
+                ty,
+                elems: slots,
+            });
+            return Ok(dst);
+        }
         let value = if self.is_map_value(&elem_ty) {
             // Each repeated slot owns one direct map reference; the shared
             // buffer releases every slot at zero (v0.5 M23C 38th slice). An

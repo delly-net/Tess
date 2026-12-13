@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.100.0"),
+        stage1_version.contains("0.5.101.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -2613,5 +2613,112 @@ fn bootstrap_arg_shell_reclaim_releases_shells_under_memory_cap() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sum 12000000\n"
+    );
+}
+
+fn nested_shell_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_shell_reclaim.tess")
+}
+
+fn nested_shell_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_shell_reclaim_memory.tess")
+}
+
+const NESTED_SHELL_RECLAIM_OUTPUT: &str = "literal 2 2 3\nborrow 2 4\n\
+mixed 6 7 2\npushed 2 5 10\ncow 2 2 3 1\nslice 2 1 2\nrepeat 3 5 4\n\
+words 2 2 c\nmaps 2 11 22\ncalled 2 1 2\nfirst 2 2\niter 10\ndone\n";
+
+#[test]
+fn bootstrap_nested_shell_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("nested-shell-reclaim");
+    let source = nested_shell_reclaim_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the nested shell fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap nested shell build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap nested shell app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), NESTED_SHELL_RECLAIM_OUTPUT);
+}
+
+#[test]
+fn bootstrap_nested_shell_reclaim_releases_shells_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("nested-shell-reclaim-memory");
+    let source = nested_shell_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap nested shell memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 3M nested literals keep one outer shell/buffer and two inner
+    // shells/buffers per iteration without element-shell reclamation (about
+    // 576 MiB), which exceeds 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 9000006000000\n"
     );
 }

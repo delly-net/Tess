@@ -1,0 +1,96 @@
+// v0.5 M23C 47th slice: an outer array buffer owns one 16-byte shell per
+// nested array element. Kinds 3/4 free those shells (and kind 3 also returns
+// the inner buffer reference); construction, COW, growth and `slice` clone
+// element shells so ownership stays unique.
+
+import std::map;
+
+fn make_rows() -> [[Int]] {
+    return [[1, 2], [3, 4]];
+}
+
+fn rows_len(rows: [[Int]]) -> Int {
+    return rows.len();
+}
+
+fn inner_len(row: [Int]) -> Int {
+    return row.len();
+}
+
+fn first_inner(rows: [[Int]]) -> [Int] {
+    return rows[0];
+}
+
+fn main() -> Unit {
+    // Direct nested literal: the binding owns the outer shell and every inner
+    // shell; scope exit releases the buffer and both inner shells.
+    let rows = [[1, 2], [3, 4]];
+    print(format("literal {} {} {}\n", rows.len(), rows[0][1], rows[1][0]));
+
+    // Element reads are borrows; the container still owns the shells.
+    let row = rows[0];
+    print(format("borrow {} {}\n", row.len(), rows[1][1]));
+
+    // Variables stored as elements are cloned; the source binding stays the
+    // owner of its own shell.
+    let a = [5, 6];
+    let b = [7, 8];
+    let mixed: [[Int]] = [a, b];
+    print(format("mixed {} {} {}\n", mixed[0][1], mixed[1][0], inner_len(a)));
+
+    // `push` clones a borrowed element and transfers a fresh literal.
+    let pushed: [[Int]] = [];
+    pushed.push(a);
+    pushed.push([9, 10]);
+    print(format("pushed {} {} {}\n", pushed.len(), pushed[0][0], pushed[1][1]));
+
+    // COW: the alias copies the buffer and clones the element shells before
+    // mutating, so the original binding still reads its own rows.
+    let base = [[1], [2]];
+    let alias = base;
+    alias.push([3]);
+    print(format("cow {} {} {} {}\n", base.len(), base[1][0], alias.len(), alias[0][0]));
+
+    // `slice` clones element shells into its own buffer.
+    let part = base.slice(0, 2);
+    print(format("slice {} {} {}\n", part.len(), part[0][0], part[1][0]));
+
+    // Repeat literals give every slot a private shell.
+    let repeated = [[4, 5]; 3];
+    print(format("repeat {} {} {}\n", repeated.len(), repeated[0][1], repeated[2][0]));
+
+    // `[String]` inner arrays use kind 4: only the shell is freed, the inner
+    // buffer and its borrowed strings stay process-lifetime.
+    let words = [["a", "b"], ["c"]];
+    print(format("words {} {} {}\n", words.len(), words[0].len(), words[1][0]));
+
+    // `[Map]` inner arrays release their maps with the inner buffer (kind 3).
+    let m1: Map<Int, Int> = Map::new();
+    m1.insert(1, 11);
+    let m2: Map<Int, Int> = Map::new();
+    m2.insert(2, 22);
+    let grid: [[Map<Int, Int>]] = [[m1], [m2]];
+    print(format("maps {} {} {}\n", grid.len(), grid[0][0].get(1).unwrap(),
+        grid[1][0].get(2).unwrap()));
+
+    // A call result is cloned rather than transferred, and the returned shell
+    // stays leak-safe.
+    let called = make_rows();
+    print(format("called {} {} {}\n", called.len(), called[0][0], rows_len(called)));
+
+    // Returning the first inner row: the callee's shell is a borrow of the
+    // caller's element, so it must not be freed again.
+    let first = first_inner(rows);
+    print(format("first {} {}\n", first.len(), first[1]));
+
+    // `for ... in` over a nested literal releases the iterable shell and its
+    // inner shells while the loop variable stays borrowed.
+    var sum = 0;
+    for (item in [[1, 2], [3, 4]]) {
+        sum = sum + item[0] + item[1];
+    }
+    print(format("iter {}\n", sum));
+
+    print("done\n");
+    return;
+}

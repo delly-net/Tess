@@ -113,6 +113,10 @@ fn rt_buf_new(length: Int, elem_size: Int, is_string: Int) -> Int {
 }
 
 /// Drop one reference; at zero release the `[String]` payload and the block.
+/// Element kinds 3 (`ptr<[T]>`, `T` non-`String`) and 4 (`[String]` shell)
+/// own one 16-byte nested shell per element (v0.5 M23C 47th slice): kind 3
+/// also returns the nested buffer reference, kind 4 frees the shell only so
+/// the `[String]` buffer and its strings stay process-lifetime.
 fn rt_buf_release(data: Int, live_len: Int) -> Unit {
     if (data == 0) {
         return;
@@ -135,6 +139,25 @@ fn rt_buf_release(data: Int, live_len: Int) -> Unit {
             __tess_map_release(rt_load(data + index * 8));
             index = index + 1;
         }
+    } else if (kind == 3) {
+        var index: Int = 0;
+        while (index < live_len) {
+            let nested: Int = rt_load(data + index * 8);
+            if (nested != 0) {
+                tess_array_release(nested);
+                __tess_free(nested);
+            }
+            index = index + 1;
+        }
+    } else if (kind == 4) {
+        var index: Int = 0;
+        while (index < live_len) {
+            let nested: Int = rt_load(data + index * 8);
+            if (nested != 0) {
+                __tess_free(nested);
+            }
+            index = index + 1;
+        }
     }
     __tess_free(data - 32);
     return;
@@ -149,6 +172,8 @@ pub fn tess_array_buf_new(length: Int, elem_size: Int, is_string: Int) -> Int {
 /// pointer to use. Capacity doubles so repeated `push` is amortised O(1).
 /// The old buffer is intentionally not released: shallow copies of composite
 /// values may still point at it (see the nested-array limitation in README).
+/// Nested kinds 3/4 clone every element shell into the grown buffer so each
+/// buffer owns its own shells (v0.5 M23C 47th slice).
 pub fn tess_array_buf_reserve(
     data: Int,
     live_len: Int,
@@ -202,6 +227,14 @@ pub fn tess_array_buf_reserve(
         var index: Int = 0;
         while (index < live_len) {
             __tess_map_retain(rt_load(grown + index * 8));
+            index = index + 1;
+        }
+    } else if (is_string == 3 || is_string == 4) {
+        var index: Int = 0;
+        while (index < live_len) {
+            let nested: Int = rt_load(grown + index * 8);
+            let copy: Int = tess_array_clone(nested, 8);
+            rt_store(grown + index * 8, copy);
             index = index + 1;
         }
     }
@@ -272,7 +305,8 @@ pub fn tess_array_clone(source: Int, elem_size: Int) -> Int {
 
 /// Make `array->data` exclusively owned before a write. Shared buffers are
 /// copied; `[String]` elements are retained by the new buffer before the old
-/// reference is released.
+/// reference is released. Nested kinds 3/4 clone each element shell so the
+/// copied buffer owns its own shells (v0.5 M23C 47th slice).
 pub fn tess_array_ensure_unique(array: Int, elem_size: Int, is_string: Int) -> Unit {
     if (array == 0) {
         return;
@@ -304,6 +338,14 @@ pub fn tess_array_ensure_unique(array: Int, elem_size: Int, is_string: Int) -> U
         var index: Int = 0;
         while (index < length) {
             __tess_map_retain(rt_load(copy + index * 8));
+            index = index + 1;
+        }
+    } else if (is_string == 3 || is_string == 4) {
+        var index: Int = 0;
+        while (index < length) {
+            let nested: Int = rt_load(copy + index * 8);
+            let cloned: Int = tess_array_clone(nested, 8);
+            rt_store(copy + index * 8, cloned);
             index = index + 1;
         }
     }
@@ -340,8 +382,9 @@ pub fn tess_mir_array_new(length: Int, elem_size: Int, is_string: Int) -> Int {
 }
 
 /// Append one 8-byte element, growing the shared buffer as needed. The element
-/// kind (0 plain, 1 `String`, 2 `Map`) keeps copied map elements retained on a
-/// grow; the replaced buffer reference is released (v0.5 M23C 38th slice).
+/// kind (0 plain, 1 `String`, 2 `Map`, 3/4 nested array shell) keeps copied
+/// map elements retained and nested shells cloned on a grow; the replaced
+/// buffer reference is released (v0.5 M23C 38th/47th slices).
 pub fn tess_mir_array_push(array: Int, value: Int, elem_kind: Int) -> Unit {
     if (array == 0) {
         return;
@@ -389,7 +432,8 @@ pub fn tess_mir_array_pop(array: Int) -> Int {
 }
 
 /// Copy `[start, end)` into a fresh array. Bounds are clamped; `[String]`
-/// payloads are retained when `retain_strings` is non-zero.
+/// payloads are retained and nested kinds 3/4 clone element shells so the
+/// slice owns its own shells (v0.5 M23C 47th slice).
 pub fn tess_array_slice(
     source: Int,
     start: Int,
@@ -445,6 +489,14 @@ pub fn tess_array_slice(
         var index: Int = 0;
         while (index < count) {
             __tess_map_retain(rt_load(sliced + index * 8));
+            index = index + 1;
+        }
+    } else if (retain_strings == 3 || retain_strings == 4) {
+        var index: Int = 0;
+        while (index < count) {
+            let nested: Int = rt_load(sliced + index * 8);
+            let cloned: Int = tess_array_clone(nested, 8);
+            rt_store(sliced + index * 8, cloned);
             index = index + 1;
         }
     }

@@ -1079,6 +1079,18 @@ pub fn emit_array_new(self: &var Self, dst: Int, ty: mir::MirTy, elems: [Int]) -
                                 elem_kind = 2;
                             }
                         }
+                        case MArray(deep) => {
+                            match (deep) {
+                                case MString => { elem_kind = 4; }
+                                default => { elem_kind = 3; }
+                            }
+                        }
+                        case MArrayN(deep, _) => {
+                            match (deep) {
+                                case MString => { elem_kind = 4; }
+                                default => { elem_kind = 3; }
+                            }
+                        }
                         default => {}
                     }
                 }
