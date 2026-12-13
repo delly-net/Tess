@@ -1,0 +1,46 @@
+/// M23C forty-sixth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/arg_shell_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 46th slice: fresh array literals passed as by-value call\n// arguments are cloned by `install_params`; the caller releases its own\n// 16-byte shell (and buffer reference) once the call returns.\n\nimport std::map;\n\nstruct Acc {\n    pub var base: Int,\n}\n\nstruct Tagged {\n    pub var value: Int,\n    pub var data: Map<Int, Int>,\n}\n\nstruct Box2<T> {\n    pub var value: T,\n}\n\nimpl Acc {\n    fn total(self: &Self, xs: [Int]) -> Int {\n        return self.base + xs.len();\n    }\n\n    fn count(xs: [Int]) -> Int {\n        return xs.len();\n    }\n\n    fn pick<T>(self: &Self, item: T) -> T {\n        return item;\n    }\n}\n\nimpl<T> Box2<T> {\n    fn take_second(self: &Self, items: [T]) -> T {\n        return items[1];\n    }\n}\n\nfn consume(xs: [Int]) -> Int {\n    return xs.len();\n}\n\nfn first<T>(xs: [T]) -> T {\n    return xs[0];\n}\n\nfn identity(xs: [Int]) -> [Int] {\n    return xs;\n}\n\nfn names_len(names: [String]) -> Int {\n    return names.len();\n}\n\nfn tagged_count(items: [Tagged]) -> Int {\n    return items.len();\n}\n\nfn make_map(base: Int) -> Map<Int, Int> {\n    let m: Map<Int, Int> = Map::new();\n    m.insert(base, base * 10);\n    return m;\n}\n\nfn main() -> Unit {\n    // Direct and parenthesized literals passed by value. (A repeat literal\n    // types as `[T; N]`, which cannot be passed to a `[T]` parameter today.)\n    print(format(\"direct {}\\n\", consume([1, 2, 3])));\n    print(format(\"paren {}\\n\", consume(([5, 6]))));\n\n    // Generic function and method/static-method array parameters.\n    print(format(\"generic {}\\n\", first([9, 8, 7])));\n    let acc = Acc { base: 10 };\n    print(format(\"method_generic {}\\n\", acc.pick([11, 12]).len()));\n    let boxed = Box2 { value: 5 };\n    print(format(\"impl_generic {}\\n\", boxed.take_second([21, 22])));\n    print(format(\"method {}\\n\", acc.total([3, 4, 5])));\n    print(format(\"static {}\\n\", Acc::count([1, 2])));\n\n    // A call result argument may alias a binding and is not a fresh literal;\n    // it stays leak-safe while the inner literal is released.\n    print(format(\"nested {}\\n\", consume(identity([4, 5]))));\n\n    // Returning a literal from `identity` transfers the cloned shell.\n    let r = identity([6, 7]);\n    print(format(\"returned {} {}\\n\", r.len(), consume(r)));\n\n    // `[String]` literals release only the shell; the buffer and its borrowed\n    // strings stay process-lifetime.\n    print(format(\"names {}\\n\", names_len([format(\"a{}\", 1), \"b\"])));\n\n    // Aggregate arrays carrying Map literals walk their elements when the\n    // argument's buffer is the last reference.\n    print(format(\"tags {}\\n\", tagged_count([\n        Tagged { value: 1, data: make_map(1) },\n        Tagged { value: 2, data: make_map(2) },\n    ])));\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

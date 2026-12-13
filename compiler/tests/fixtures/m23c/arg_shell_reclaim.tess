@@ -1,0 +1,102 @@
+// v0.5 M23C 46th slice: fresh array literals passed as by-value call
+// arguments are cloned by `install_params`; the caller releases its own
+// 16-byte shell (and buffer reference) once the call returns.
+
+import std::map;
+
+struct Acc {
+    pub var base: Int,
+}
+
+struct Tagged {
+    pub var value: Int,
+    pub var data: Map<Int, Int>,
+}
+
+struct Box2<T> {
+    pub var value: T,
+}
+
+impl Acc {
+    fn total(self: &Self, xs: [Int]) -> Int {
+        return self.base + xs.len();
+    }
+
+    fn count(xs: [Int]) -> Int {
+        return xs.len();
+    }
+
+    fn pick<T>(self: &Self, item: T) -> T {
+        return item;
+    }
+}
+
+impl<T> Box2<T> {
+    fn take_second(self: &Self, items: [T]) -> T {
+        return items[1];
+    }
+}
+
+fn consume(xs: [Int]) -> Int {
+    return xs.len();
+}
+
+fn first<T>(xs: [T]) -> T {
+    return xs[0];
+}
+
+fn identity(xs: [Int]) -> [Int] {
+    return xs;
+}
+
+fn names_len(names: [String]) -> Int {
+    return names.len();
+}
+
+fn tagged_count(items: [Tagged]) -> Int {
+    return items.len();
+}
+
+fn make_map(base: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(base, base * 10);
+    return m;
+}
+
+fn main() -> Unit {
+    // Direct and parenthesized literals passed by value. (A repeat literal
+    // types as `[T; N]`, which cannot be passed to a `[T]` parameter today.)
+    print(format("direct {}\n", consume([1, 2, 3])));
+    print(format("paren {}\n", consume(([5, 6]))));
+
+    // Generic function and method/static-method array parameters.
+    print(format("generic {}\n", first([9, 8, 7])));
+    let acc = Acc { base: 10 };
+    print(format("method_generic {}\n", acc.pick([11, 12]).len()));
+    let boxed = Box2 { value: 5 };
+    print(format("impl_generic {}\n", boxed.take_second([21, 22])));
+    print(format("method {}\n", acc.total([3, 4, 5])));
+    print(format("static {}\n", Acc::count([1, 2])));
+
+    // A call result argument may alias a binding and is not a fresh literal;
+    // it stays leak-safe while the inner literal is released.
+    print(format("nested {}\n", consume(identity([4, 5]))));
+
+    // Returning a literal from `identity` transfers the cloned shell.
+    let r = identity([6, 7]);
+    print(format("returned {} {}\n", r.len(), consume(r)));
+
+    // `[String]` literals release only the shell; the buffer and its borrowed
+    // strings stay process-lifetime.
+    print(format("names {}\n", names_len([format("a{}", 1), "b"])));
+
+    // Aggregate arrays carrying Map literals walk their elements when the
+    // argument's buffer is the last reference.
+    print(format("tags {}\n", tagged_count([
+        Tagged { value: 1, data: make_map(1) },
+        Tagged { value: 2, data: make_map(2) },
+    ])));
+
+    print("done\n");
+    return;
+}

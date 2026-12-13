@@ -1,0 +1,20 @@
+// Every pass passes a fresh four-element array literal by value. The callee
+// clones the parameter shell and releases its clone; without the 46th slice
+// the caller's shell and buffer leak (about 240 MiB over 3M passes). The
+// caller releases its own shell and buffer reference after the call, keeping
+// the run under the 128 MiB cap.
+
+fn consume(xs: [Int]) -> Int {
+    return xs.len();
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 3000000) {
+        sum += consume([i, i + 1, i + 2, i + 3]);
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

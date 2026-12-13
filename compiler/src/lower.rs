@@ -4593,6 +4593,7 @@ impl<'a> Lowerer<'a> {
                     for (arg, hint) in args.iter().zip(hints.iter()) {
                         lowered_args.push(self.lower_expr(arg, hint.as_ref())?);
                     }
+                    let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
                     let dst = if matches!(ret, MirTy::Unit) {
                         None
                     } else {
@@ -4604,6 +4605,7 @@ impl<'a> Lowerer<'a> {
                         args: lowered_args,
                         ret: ret.clone(),
                     });
+                    self.release_arg_shells(fresh_shells);
                     return Ok(match dst {
                         Some(dst) => dst,
                         None => {
@@ -4668,6 +4670,7 @@ impl<'a> Lowerer<'a> {
                     for (arg, hint) in args.iter().zip(hints.iter()) {
                         lowered_args.push(self.lower_expr(arg, hint.as_ref())?);
                     }
+                    let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
                     let dst = if matches!(ret, MirTy::Unit) {
                         None
                     } else {
@@ -4679,6 +4682,7 @@ impl<'a> Lowerer<'a> {
                         args: lowered_args,
                         ret: ret.clone(),
                     });
+                    self.release_arg_shells(fresh_shells);
                     return Ok(match dst {
                         Some(dst) => dst,
                         None => {
@@ -4775,6 +4779,7 @@ impl<'a> Lowerer<'a> {
                         for (arg, hint) in args.iter().zip(hints.iter()) {
                             lowered_args.push(self.lower_expr(arg, hint.as_ref())?);
                         }
+                        let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
                         let dst = if matches!(ret, MirTy::Unit) {
                             None
                         } else {
@@ -4786,6 +4791,7 @@ impl<'a> Lowerer<'a> {
                             args: lowered_args,
                             ret: ret.clone(),
                         });
+                        self.release_arg_shells(fresh_shells);
                         return Ok(match dst {
                             Some(dst) => dst,
                             None => {
@@ -4935,6 +4941,7 @@ impl<'a> Lowerer<'a> {
                 {
                     symbol = mapped.clone();
                 }
+                let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
                 let dst = if matches!(ret, MirTy::Unit) {
                     None
                 } else {
@@ -4946,6 +4953,7 @@ impl<'a> Lowerer<'a> {
                     args: lowered_args,
                     ret: ret.clone(),
                 });
+                self.release_arg_shells(fresh_shells);
                 Ok(match dst {
                     Some(dst) => dst,
                     None => {
@@ -5287,6 +5295,7 @@ impl<'a> Lowerer<'a> {
             for (arg, hint) in args.iter().zip(hints.iter()) {
                 lowered_args.push(self.lower_expr(arg, hint.as_ref())?);
             }
+            let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args[1..]);
             let dst = if matches!(ret, MirTy::Unit) {
                 None
             } else {
@@ -5298,6 +5307,7 @@ impl<'a> Lowerer<'a> {
                 args: lowered_args,
                 ret: ret.clone(),
             });
+            self.release_arg_shells(fresh_shells);
             return Ok(match dst {
                 Some(dst) => dst,
                 None => self.unit_temp(),
@@ -5414,6 +5424,7 @@ impl<'a> Lowerer<'a> {
             for (arg, hint) in args.iter().zip(hints.iter()) {
                 lowered_args.push(self.lower_expr(arg, hint.as_ref())?);
             }
+            let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args[1..]);
             let dst = if matches!(ret, MirTy::Unit) {
                 None
             } else {
@@ -5425,12 +5436,14 @@ impl<'a> Lowerer<'a> {
                 args: lowered_args,
                 ret: ret.clone(),
             });
+            self.release_arg_shells(fresh_shells);
             return Ok(dst.unwrap_or_else(|| self.unit_temp()));
         }
         let mut lowered_args = vec![self_arg];
         for arg in args {
             lowered_args.push(self.lower_expr(arg, None)?);
         }
+        let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args[1..]);
         let symbol = format!("tess_m_{}_{}", sanitize(&symbol_ty), method);
         let dst = if matches!(ret, MirTy::Unit) {
             None
@@ -5443,6 +5456,7 @@ impl<'a> Lowerer<'a> {
             args: lowered_args,
             ret: ret.clone(),
         });
+        self.release_arg_shells(fresh_shells);
         Ok(dst.unwrap_or_else(|| {
             let dst = self.temp();
             self.emit(MirInstr::Const {
@@ -5741,6 +5755,53 @@ impl<'a> Lowerer<'a> {
             ExprKind::Paren(inner) => self.fresh_array_expr(inner),
             _ => false,
         }
+    }
+
+    /// Collect the caller-owned 16-byte shells created by fresh array
+    /// literals used as by-value call arguments (v0.5 M23C 46th slice). The
+    /// callee clones every array value parameter in `install_params`
+    /// (`tess_array_clone`), so the caller's literal shell is an independent
+    /// temporary that can be released once the call returns.
+    fn fresh_array_arg_shells(
+        &self,
+        args: &[Expr],
+        lowered: &[VReg],
+    ) -> Vec<(VReg, MirTy)> {
+        let mut shells = Vec::new();
+        for (arg, value) in args.iter().zip(lowered.iter()) {
+            if !self.fresh_array_expr(arg) {
+                continue;
+            }
+            let Some(ty) = self.expr_ty(arg, None) else {
+                continue;
+            };
+            if !self.is_array_value(&ty) {
+                continue;
+            }
+            shells.push((*value, ty));
+        }
+        shells
+    }
+
+    /// Release the argument shells collected by `fresh_array_arg_shells`.
+    /// Aggregate arrays walk elements only when their buffer is the last
+    /// reference; `[String]` buffers stay process-lifetime, so only the
+    /// 16-byte shell is freed.
+    fn release_arg_shells(&mut self, shells: Vec<(VReg, MirTy)>) {
+        for (value, ty) in shells {
+            self.release_array_temp(value, &ty);
+        }
+    }
+
+    /// Release one caller-owned array value (v0.5 M23C 46th slice). Mirrors
+    /// the shell branch of `release_agg_binding` for an expression temporary.
+    fn release_array_temp(&mut self, value: VReg, ty: &MirTy) {
+        if self.is_agg_array(ty) {
+            self.emit_agg_array_release(value, ty);
+        } else if self.releases_array_buffer(ty) {
+            self.call_void("tess_array_release", vec![value]);
+        }
+        self.call_void("tess_free", vec![value]);
     }
 
     /// Whether a local array binding owns its 16-byte shell. Non-aggregate

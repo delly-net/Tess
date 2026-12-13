@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.99.0"),
+        stage1_version.contains("0.5.100.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -2506,5 +2506,112 @@ fn bootstrap_iter_shell_reclaim_releases_shells_under_memory_cap() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sum 18000012000000\n"
+    );
+}
+
+fn arg_shell_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("arg_shell_reclaim.tess")
+}
+
+fn arg_shell_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("arg_shell_reclaim_memory.tess")
+}
+
+const ARG_SHELL_RECLAIM_OUTPUT: &str = "direct 3\nparen 2\ngeneric 9\n\
+method_generic 2\nimpl_generic 22\nmethod 13\nstatic 2\nnested 2\n\
+returned 2 2\nnames 2\ntags 2\ndone\n";
+
+#[test]
+fn bootstrap_arg_shell_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("arg-shell-reclaim");
+    let source = arg_shell_reclaim_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the argument shell fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap argument shell build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap argument shell app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), ARG_SHELL_RECLAIM_OUTPUT);
+}
+
+#[test]
+fn bootstrap_arg_shell_reclaim_releases_shells_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("arg-shell-reclaim-memory");
+    let source = arg_shell_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap argument shell memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 3M passes each pass a four-element array literal by value. Without
+    // argument shell reclamation the caller's shell and buffer leak (about
+    // 240 MiB) and exceed 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 12000000\n"
     );
 }

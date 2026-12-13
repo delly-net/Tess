@@ -4101,6 +4101,57 @@ fn release_param_shells(self: &var Self, skip_slot: Int) -> Unit {
     return;
 }
 
+/// Release caller-owned 16-byte shells produced by fresh array literals used
+/// as by-value call arguments (v0.5 M23C 46th slice). `skip` is the number of
+/// leading lowered registers that are not argument expressions (method
+/// receivers); `hints` holds the declared/substituted parameter type per
+/// argument so an empty `[]` literal (which has no checker type table) still
+/// resolves. The callee clones every array value parameter, so the caller's
+/// literal shell can be freed once the call returns.
+fn release_fresh_array_args(self: &var Self, args: [ast::Expr],
+    lowered: [Int], skip: Int, hints: [mir::MirTy]) -> Unit {
+    var i = 0;
+    while (i < args.len() && skip + i < lowered.len()) {
+        if (fresh_array_expr(args[i])) {
+            let hint = param_hint(hints, i);
+            match (self.expr_ty(args[i], hint)) {
+                case some(ty) => {
+                    if (is_array_value_ty(ty)) {
+                        self.release_array_temp(lowered[skip + i], ty);
+                    }
+                }
+                case none => {}
+            }
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+/// Release one caller-owned array value (v0.5 M23C 46th slice). Mirrors the
+/// shell branch of `release_agg_var` for an expression temporary.
+fn release_array_temp(self: &var Self, value: Int, ty: mir::MirTy) -> Unit {
+    if (self.is_agg_array_ty(ty)) {
+        self.emit_agg_array_release(value, ty);
+    } else if (releases_array_buffer_ty(ty)) {
+        var rel_args: [Int] = [];
+        rel_args.push(value);
+        self.emit(mir::MirInstr::ICall(none, "tess_array_release",
+            rel_args, mir::MirTy::MUnit));
+        let rel_unit = self.temp();
+        self.emit(mir::MirInstr::IConst(rel_unit, mir::MirTy::MUnit,
+            mir::Const::CUnit));
+    }
+    var free_args: [Int] = [];
+    free_args.push(value);
+    self.emit(mir::MirInstr::ICall(none, "tess_free", free_args,
+        mir::MirTy::MUnit));
+    let unit = self.temp();
+    self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
+        mir::Const::CUnit));
+    return;
+}
+
 pub fn pop_scope(self: &var Self) -> Unit {
     if (self.scope_marks.len() == 0) {
         return;
@@ -7160,6 +7211,7 @@ pub fn lower_user_method(
             }
             var generic_args: [Int] = [];
             generic_args.push(self_arg);
+            var generic_hints: [mir::MirTy] = [];
             var gi = 0;
             while (gi < args.len()) {
                 var hint: mir::MirTy? = none;
@@ -7175,6 +7227,12 @@ pub fn lower_user_method(
                         case none => {}
                     }
                 }
+                var hint_ty = mir::MirTy::MUnit;
+                match (hint) {
+                    case some(ty) => { hint_ty = ty; }
+                    case none => {}
+                }
+                generic_hints.push(hint_ty);
                 match (self.lower_expr(args[gi], hint)) {
                     case some(value) => { generic_args.push(value); }
                     case none => { return none; }
@@ -7184,6 +7242,8 @@ pub fn lower_user_method(
             if (mir::mir_ty_is_unit(call_ret)) {
                 self.emit(mir::MirInstr::ICall(none, symbol, generic_args,
                     call_ret));
+                self.release_fresh_array_args(args, generic_args, 1,
+                    generic_hints);
                 let unit = self.temp();
                 self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
                     mir::Const::CUnit));
@@ -7192,6 +7252,8 @@ pub fn lower_user_method(
             let dst = self.temp();
             self.emit(mir::MirInstr::ICall(some(dst), symbol, generic_args,
                 call_ret));
+            self.release_fresh_array_args(args, generic_args, 1,
+                generic_hints);
             return some(dst);
         }
         case none => {}
@@ -7302,6 +7364,7 @@ pub fn lower_user_method(
                 }
                 var call_args: [Int] = [];
                 call_args.push(self_arg);
+                var call_hints: [mir::MirTy] = [];
                 var ai = 0;
                 while (ai < args.len()) {
                     var hint: mir::MirTy? = none;
@@ -7318,6 +7381,12 @@ pub fn lower_user_method(
                             case none => {}
                         }
                     }
+                    var hint_ty = mir::MirTy::MUnit;
+                    match (hint) {
+                        case some(ty) => { hint_ty = ty; }
+                        case none => {}
+                    }
+                    call_hints.push(hint_ty);
                     match (self.lower_expr(args[ai], hint)) {
                         case some(value) => { call_args.push(value); }
                         case none => { return none; }
@@ -7327,6 +7396,8 @@ pub fn lower_user_method(
                 if (mir::mir_ty_is_unit(call_ret)) {
                     self.emit(mir::MirInstr::ICall(none, symbol, call_args,
                         call_ret));
+                    self.release_fresh_array_args(args, call_args, 1,
+                        call_hints);
                     let unit = self.temp();
                     self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
                         mir::Const::CUnit));
@@ -7335,6 +7406,7 @@ pub fn lower_user_method(
                 let dst = self.temp();
                 self.emit(mir::MirInstr::ICall(some(dst), symbol, call_args,
                     call_ret));
+                self.release_fresh_array_args(args, call_args, 1, call_hints);
                 return some(dst);
             }
             case none => {}
@@ -7372,6 +7444,7 @@ pub fn lower_user_method(
     }
     if (mir::mir_ty_is_unit(sig.ret)) {
         self.emit(mir::MirInstr::ICall(none, sig.symbol, lowered, sig.ret));
+        self.release_fresh_array_args(args, lowered, 1, sig.params);
         let unit = self.temp();
         self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
             mir::Const::CUnit));
@@ -7379,6 +7452,7 @@ pub fn lower_user_method(
     }
     let dst = self.temp();
     self.emit(mir::MirInstr::ICall(some(dst), sig.symbol, lowered, sig.ret));
+    self.release_fresh_array_args(args, lowered, 1, sig.params);
     return some(dst);
 }
 
@@ -7818,6 +7892,7 @@ pub fn lower_call(
                                     }
                                 }
                                 var gen_args: [Int] = [];
+                                var gen_hints: [mir::MirTy] = [];
                                 var ga = 0;
                                 while (ga < args.len()) {
                                     var gen_hint: mir::MirTy? = none;
@@ -7836,6 +7911,12 @@ pub fn lower_call(
                                             case none => {}
                                         }
                                     }
+                                    var hint_ty = mir::MirTy::MUnit;
+                                    match (gen_hint) {
+                                        case some(ty) => { hint_ty = ty; }
+                                        case none => {}
+                                    }
+                                    gen_hints.push(hint_ty);
                                     match (self.lower_expr(args[ga], gen_hint)) {
                                         case some(value) => { gen_args.push(value); }
                                         case none => { return none; }
@@ -7845,6 +7926,8 @@ pub fn lower_call(
                                 if (mir::mir_ty_is_unit(gen_ret)) {
                                     self.emit(mir::MirInstr::ICall(none,
                                         gen_symbol, gen_args, gen_ret));
+                                    self.release_fresh_array_args(args,
+                                        gen_args, 0, gen_hints);
                                     let unit = self.temp();
                                     self.emit(mir::MirInstr::IConst(unit,
                                         mir::MirTy::MUnit, mir::Const::CUnit));
@@ -7853,6 +7936,8 @@ pub fn lower_call(
                                 let dst = self.temp();
                                 self.emit(mir::MirInstr::ICall(some(dst),
                                     gen_symbol, gen_args, gen_ret));
+                                self.release_fresh_array_args(args,
+                                    gen_args, 0, gen_hints);
                                 return some(dst);
                             }
                             case none => {
@@ -7946,6 +8031,7 @@ pub fn lower_call(
                             }
                         }
                         var gen_args: [Int] = [];
+                        var gen_hints: [mir::MirTy] = [];
                         var ga = 0;
                         while (ga < args.len()) {
                             var gen_hint: mir::MirTy? = none;
@@ -7964,6 +8050,12 @@ pub fn lower_call(
                                     case none => {}
                                 }
                             }
+                            var hint_ty = mir::MirTy::MUnit;
+                            match (gen_hint) {
+                                case some(ty) => { hint_ty = ty; }
+                                case none => {}
+                            }
+                            gen_hints.push(hint_ty);
                             match (self.lower_expr(args[ga], gen_hint)) {
                                 case some(value) => { gen_args.push(value); }
                                 case none => { return none; }
@@ -7973,6 +8065,8 @@ pub fn lower_call(
                         if (mir::mir_ty_is_unit(gen_ret)) {
                             self.emit(mir::MirInstr::ICall(none, gen_symbol,
                                 gen_args, gen_ret));
+                            self.release_fresh_array_args(args, gen_args, 0,
+                                gen_hints);
                             let unit = self.temp();
                             self.emit(mir::MirInstr::IConst(unit,
                                 mir::MirTy::MUnit, mir::Const::CUnit));
@@ -7981,6 +8075,8 @@ pub fn lower_call(
                         let dst = self.temp();
                         self.emit(mir::MirInstr::ICall(some(dst), gen_symbol,
                             gen_args, gen_ret));
+                        self.release_fresh_array_args(args, gen_args, 0,
+                            gen_hints);
                         return some(dst);
                     }
                     case none => {}
@@ -8054,6 +8150,7 @@ pub fn lower_call(
                             impl_self_hint = some(self.self_type);
                         }
                         var impl_args: [Int] = [];
+                        var impl_hints: [mir::MirTy] = [];
                         var ia = 0;
                         while (ia < args.len()) {
                             var impl_hint: mir::MirTy? = none;
@@ -8072,6 +8169,12 @@ pub fn lower_call(
                                     case none => {}
                                 }
                             }
+                            var hint_ty = mir::MirTy::MUnit;
+                            match (impl_hint) {
+                                case some(ty) => { hint_ty = ty; }
+                                case none => {}
+                            }
+                            impl_hints.push(hint_ty);
                             match (self.lower_expr(args[ia], impl_hint)) {
                                 case some(value) => { impl_args.push(value); }
                                 case none => { return none; }
@@ -8081,6 +8184,8 @@ pub fn lower_call(
                         if (mir::mir_ty_is_unit(gen_ret2)) {
                             self.emit(mir::MirInstr::ICall(none, impl_symbol,
                                 impl_args, gen_ret2));
+                            self.release_fresh_array_args(args, impl_args, 0,
+                                impl_hints);
                             let unit = self.temp();
                             self.emit(mir::MirInstr::IConst(unit,
                                 mir::MirTy::MUnit, mir::Const::CUnit));
@@ -8089,6 +8194,8 @@ pub fn lower_call(
                         let dst = self.temp();
                         self.emit(mir::MirInstr::ICall(some(dst), impl_symbol,
                             impl_args, gen_ret2));
+                        self.release_fresh_array_args(args, impl_args, 0,
+                            impl_hints);
                         return some(dst);
                     }
                     case none => {}
@@ -8142,12 +8249,14 @@ pub fn lower_call(
             }
             if (mir::mir_ty_is_unit(ret_ty)) {
                 self.emit(mir::MirInstr::ICall(none, symbol, lowered_args, ret_ty));
+                self.release_fresh_array_args(args, lowered_args, 0, param_tys);
                 let unit = self.temp();
                 self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
                 return some(unit);
             }
             let dst = self.temp();
             self.emit(mir::MirInstr::ICall(some(dst), symbol, lowered_args, ret_ty));
+            self.release_fresh_array_args(args, lowered_args, 0, param_tys);
             return some(dst);
         }
         default => {
