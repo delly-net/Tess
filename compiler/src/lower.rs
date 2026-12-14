@@ -5187,7 +5187,7 @@ impl<'a> Lowerer<'a> {
         // aggregate array may be copied or returned by the callee, so it
         // escapes as well (M23C 40th slice).
         for arg in args {
-            self.mark_struct_escape(arg);
+            self.mark_object_arg_escape(arg);
             self.mark_agg_array_escape(arg);
             self.mark_array_escape(arg);
         }
@@ -5201,7 +5201,7 @@ impl<'a> Lowerer<'a> {
                     if let Some(variant) = variant {
                         if let Some(tag) = self.decls.enum_tag(&enum_name, &variant) {
                             for arg in args {
-                                self.mark_struct_escape(arg);
+                                self.mark_object_arg_escape(arg);
                                 self.mark_agg_array_escape(arg);
                                 self.mark_array_escape(arg);
                             }
@@ -5233,7 +5233,7 @@ impl<'a> Lowerer<'a> {
                             ));
                         }
                         for arg in args {
-                            self.mark_struct_escape(arg);
+                            self.mark_object_arg_escape(arg);
                             self.mark_agg_array_escape(arg);
                             self.mark_array_escape(arg);
                         }
@@ -5524,7 +5524,7 @@ impl<'a> Lowerer<'a> {
         // A mutable struct argument may be stored by the method receiver;
         // never release its snapshot while the callee could alias it.
         for arg in args {
-            self.mark_struct_escape(arg);
+            self.mark_object_arg_escape(arg);
             self.mark_agg_array_escape(arg);
             self.mark_array_escape(arg);
         }
@@ -5564,14 +5564,14 @@ impl<'a> Lowerer<'a> {
             if !self.mark_nested_payload_escape(receiver, tag, 0) {
                 self.mark_nested_escape(receiver);
                 if self.is_object_value(&ret) {
-                    self.mark_struct_escape(receiver);
+                    self.mark_object_arg_escape(receiver);
                 }
             }
         } else if self.is_object_value(&ret) {
             // A method returning a struct/enum value may hand back the receiver
             // itself; never free a tracked receiver that the result may alias
-            // (v0.5 M23C 41st slice).
-            self.mark_struct_escape(receiver);
+            // (v0.5 M23C 41st/59th slices).
+            self.mark_object_arg_escape(receiver);
         }
         // Mutating array methods can copy a shared buffer; the tracked source
         // then escapes instead of walking elements that the copy still owns
@@ -5941,7 +5941,7 @@ impl<'a> Lowerer<'a> {
     /// never dangles after the source binding is released.
     fn retain_carried_args(&mut self, args: &[Expr], lowered: &mut [VReg]) {
         for (arg, value) in args.iter().zip(lowered.iter_mut()) {
-            self.mark_struct_escape(arg);
+            self.mark_object_arg_escape(arg);
             self.mark_agg_array_escape(arg);
             self.mark_array_escape(arg);
             if let Some(ty) = self.expr_ty(arg, None) {
@@ -6111,6 +6111,38 @@ impl<'a> Lowerer<'a> {
                     break;
                 }
             }
+        }
+    }
+
+    /// Escape an object-valued expression handed to a callee or returned as a
+    /// receiver alias (v0.5 M23C 59th slice). A non-empty field projection of
+    /// an object value whose type carries no `Map` only aliases its own nested
+    /// slot subtree, so remove just that subtree and still release the root
+    /// object and sibling slots. Root paths, non-object values, `Map`-carrying
+    /// types (root-owned map snapshots) and unresolvable types fall back to the
+    /// whole-binding escape.
+    fn mark_object_arg_escape(&mut self, expr: &Expr) {
+        let Some((_, path)) = field_path_name(expr) else {
+            self.mark_struct_escape(expr);
+            return;
+        };
+        if path.is_empty() {
+            self.mark_struct_escape(expr);
+            return;
+        }
+        let ty = self
+            .expr_ty(expr, None)
+            .or_else(|| self.actual_ty(expr));
+        let precise = match ty {
+            Some(ty) => {
+                self.is_object_value(&ty) && !self.aggregate_carries_map(&ty)
+            }
+            None => false,
+        };
+        if precise {
+            self.mark_nested_escape(expr);
+        } else {
+            self.mark_struct_escape(expr);
         }
     }
 

@@ -1,0 +1,56 @@
+// v0.5 M23C 59th slice memory fixture: 1M iterations each construct a
+// loop-scoped root, pass a nested object field by value to a function and read
+// a scalar nested field. Only the tiny passed leaf leaks; the root, parent and
+// sibling bulk objects release every pass. Without slot-precise call-argument
+// escape the whole root leaks every pass and exceeds 128 MiB.
+
+struct Leaf {
+    pub var a: Int,
+}
+
+struct Bulk {
+    pub var a: Int,
+    pub var b: Int,
+    pub var c: Int,
+    pub var d: Int,
+}
+
+struct Mid {
+    pub var leaf: Leaf,
+    pub var b1: Bulk,
+    pub var b2: Bulk,
+    pub var b3: Bulk,
+    pub var tag: Int,
+}
+
+struct Root {
+    pub var mid: Mid,
+    pub var outer: Bulk,
+    pub var tag: Int,
+}
+
+fn take_leaf(l: Leaf) -> Int {
+    return l.a;
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: i },
+                b1: Bulk { a: i, b: i, c: i, d: i },
+                b2: Bulk { a: i, b: i, c: i, d: i },
+                b3: Bulk { a: i, b: i, c: i, d: i },
+                tag: i,
+            },
+            outer: Bulk { a: i, b: i, c: i, d: i },
+            tag: i,
+        };
+        sum += take_leaf(r.mid.leaf) + r.mid.tag;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

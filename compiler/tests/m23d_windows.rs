@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.112.0"),
+        stage1_version.contains("0.5.113.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -3884,5 +3884,115 @@ fn bootstrap_payload_extract_escape_releases_under_memory_cap() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sum 249999500000\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M23C fifty-ninth slice: call-argument / method-receiver nested field escape
+// ---------------------------------------------------------------------------
+
+fn call_arg_escape_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("call_arg_escape.tess")
+}
+
+fn call_arg_escape_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("call_arg_escape_memory.tess")
+}
+
+const CALL_ARG_ESCAPE_OUTPUT: &str = "fn 3 8\nenum 21 14\nctor 41 27\n\
+method 60 62 34\nmarg 182 47 57\nroot 67\nmap 70 73\ndone\n";
+
+#[test]
+fn bootstrap_call_arg_escape_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("call-arg-escape");
+    let source = call_arg_escape_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the call arg escape fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap call arg escape build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap call arg escape app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), CALL_ARG_ESCAPE_OUTPUT);
+}
+
+#[test]
+fn bootstrap_call_arg_escape_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("call-arg-escape-memory");
+    let source = call_arg_escape_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap call arg escape memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 1M loop iterations each construct a Root with several sibling Bulk
+    // objects and pass `r.mid.leaf` by value. The root and siblings must
+    // release every pass; only the passed leaf leaks under the 128 MiB cap.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 999999000000\n"
     );
 }

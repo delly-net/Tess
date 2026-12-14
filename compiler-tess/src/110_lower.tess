@@ -3840,6 +3840,36 @@ fn mark_struct_escape(self: &var Self, expr: ast::Expr) -> Unit {
     return;
 }
 
+/// Escape an object-valued expression handed to a callee or returned as a
+/// receiver alias (v0.5 M23C 59th slice). A non-empty field projection of an
+/// object value without carried `Map` leaves only its own nested slot subtree
+/// leak-safe; everything else falls back to the whole-binding escape. Mirrors
+/// `Lowerer::mark_object_arg_escape`.
+fn mark_object_arg_escape(self: &var Self, expr: ast::Expr) -> Unit {
+    var path: [String] = [];
+    if (self.collect_field_path(expr, &var path) && path.len() > 0) {
+        var ty_opt: mir::MirTy? = self.expr_ty(expr, none);
+        match (ty_opt) {
+            case none => {
+                ty_opt = self.actual_ty(expr);
+            }
+            case some(_) => {}
+        }
+        match (ty_opt) {
+            case some(ty) => {
+                if (is_object_value_ty(ty)
+                    && !self.aggregate_carries_map_ty(ty)) {
+                    self.mark_nested_escape(expr);
+                    return;
+                }
+            }
+            case none => {}
+        }
+    }
+    self.mark_struct_escape(expr);
+    return;
+}
+
 /// Find the nested slot index matching `(parent, offset/tag, payload index)`,
 /// or `-1`. Mirrors the reference ledger lookup (v0.5 M23C 56th slice).
 pub fn find_nested_slot(self: &var Self, parents: [Int], offsets: [Int],
@@ -7532,7 +7562,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
             // the reference backend.
             var escape_i = 0;
             while (escape_i < args.len()) {
-                self.mark_struct_escape(args[escape_i]);
+                self.mark_object_arg_escape(args[escape_i]);
                 self.mark_agg_array_escape(args[escape_i]);
                 self.mark_array_escape(args[escape_i]);
                 escape_i = escape_i + 1;
@@ -7586,7 +7616,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                 match (self.expr_ty(expr, none)) {
                     case some(method_ret) => {
                         if (is_object_value_ty(method_ret)) {
-                            self.mark_struct_escape(receiver);
+                            self.mark_object_arg_escape(receiver);
                         }
                     }
                     case none => {}
@@ -7615,7 +7645,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                         match (self.expr_ty(expr, none)) {
                             case some(method_ret) => {
                                 if (is_object_value_ty(method_ret)) {
-                                    self.mark_struct_escape(receiver);
+                                    self.mark_object_arg_escape(receiver);
                                 }
                             }
                             case none => {}
@@ -8889,7 +8919,7 @@ pub fn lower_call(
         // escapes too (M23C 40th).
         var escape_i = 0;
         while (escape_i < args.len()) {
-            self.mark_struct_escape(args[escape_i]);
+            self.mark_object_arg_escape(args[escape_i]);
             self.mark_agg_array_escape(args[escape_i]);
             self.mark_array_escape(args[escape_i]);
             escape_i = escape_i + 1;
@@ -8971,7 +9001,7 @@ pub fn lower_call(
                                     // (M23C 37th/38th slices).
                                     a = 0;
                                     while (a < args.len()) {
-                                        self.mark_struct_escape(args[a]);
+                                        self.mark_object_arg_escape(args[a]);
                                         self.mark_agg_array_escape(args[a]);
                                         self.mark_array_escape(args[a]);
                                         match (self.expr_ty(args[a],
@@ -9037,7 +9067,7 @@ pub fn lower_call(
                     case some(value) => { payload.push(value); }
                     case none => { return none; }
                 }
-                self.mark_struct_escape(args[0]);
+                self.mark_object_arg_escape(args[0]);
         self.mark_array_escape(args[0]);
                 self.mark_agg_array_escape(args[0]);
                 self.mark_array_escape(args[0]);

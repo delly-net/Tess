@@ -1,0 +1,46 @@
+/// M23C fifty-ninth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/call_arg_escape.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 59th slice: call arguments and object-returning method receivers\n// that are nested object field projections mark only their own slot subtree\n// leak-safe; the root object and sibling slots still release. Map-carrying\n// field types and root arguments keep the whole-binding leak-safe fallback.\n\nimport std::map;\n\nstruct Leaf {\n    pub var a: Int,\n    pub var b: Int,\n}\n\nstruct Bulk {\n    pub var x: Int,\n    pub var y: Int,\n}\n\nstruct Mid {\n    pub var leaf: Leaf,\n    pub var other: Bulk,\n    pub var tag: Int,\n}\n\nstruct Root {\n    pub var mid: Mid,\n    pub var other: Bulk,\n    pub var tag: Int,\n}\n\nenum Wrap {\n    Has(Leaf),\n    Empty,\n}\n\nstruct MapLeaf {\n    pub var m: Map<String, Int>,\n    pub var tag: Int,\n}\n\nstruct MapRoot {\n    pub var item: MapLeaf,\n    pub var bulk: Bulk,\n}\n\nimpl Leaf {\n    pub fn doubled(self: &Self) -> Leaf {\n        return Leaf { a: self.a * 2, b: self.b * 2 };\n    }\n\n    pub fn combine(self: &Self, other: Leaf) -> Int {\n        return self.a + other.a + self.b + other.b;\n    }\n}\n\nfn take_leaf(l: Leaf) -> Int {\n    return l.a + l.b;\n}\n\nfn take_map_leaf(l: MapLeaf) -> Int {\n    return l.tag;\n}\n\nfn take_root(r: Root) -> Int {\n    return r.tag;\n}\n\nfn main() -> Unit {\n    // 1. Free function argument: nested field projection escapes only its slot.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 1, b: 2 },\n                other: Bulk { x: 3, y: 4 },\n                tag: 5,\n            },\n            other: Bulk { x: 6, y: 7 },\n            tag: 8,\n        };\n        let total = take_leaf(r.mid.leaf);\n        print(format(\"fn {} {}\\n\", total, r.tag));\n    }\n\n    // 2. User enum constructor argument with a nested field payload.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 10, b: 11 },\n                other: Bulk { x: 12, y: 13 },\n                tag: 14,\n            },\n            other: Bulk { x: 15, y: 16 },\n            tag: 17,\n        };\n        let w = Wrap::Has(r.mid.leaf);\n        match (w) {\n            case Has(leaf) => {\n                print(format(\"enum {} {}\\n\", leaf.a + leaf.b, r.mid.tag));\n            }\n            case Empty => { print(\"enum empty\\n\"); }\n        }\n    }\n\n    // 3. Built-in `some`/`ok` constructor argument with a nested field payload.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 20, b: 21 },\n                other: Bulk { x: 22, y: 23 },\n                tag: 24,\n            },\n            other: Bulk { x: 25, y: 26 },\n            tag: 27,\n        };\n        let o: Option<Leaf> = some(r.mid.leaf);\n        let res: Result<Leaf, Bulk> = ok(r.mid.leaf);\n        var acc = 0;\n        match (o) {\n            case some(leaf) => { acc = acc + leaf.a; }\n            case none => {}\n        }\n        match (res) {\n            case ok(leaf) => { acc = acc + leaf.b; }\n            case err(bulk) => { acc = acc + bulk.x; }\n        }\n        print(format(\"ctor {} {}\\n\", acc, r.tag));\n    }\n\n    // 4. Object-returning method with a nested field receiver.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 30, b: 31 },\n                other: Bulk { x: 32, y: 33 },\n                tag: 34,\n            },\n            other: Bulk { x: 35, y: 36 },\n            tag: 37,\n        };\n        let d = r.mid.leaf.doubled();\n        print(format(\"method {} {} {}\\n\", d.a, d.b, r.mid.tag));\n    }\n\n    // 5. Method argument with a nested field value.\n    {\n        var left = Root {\n            mid: Mid {\n                leaf: Leaf { a: 40, b: 41 },\n                other: Bulk { x: 42, y: 43 },\n                tag: 44,\n            },\n            other: Bulk { x: 45, y: 46 },\n            tag: 47,\n        };\n        var right = Root {\n            mid: Mid {\n                leaf: Leaf { a: 50, b: 51 },\n                other: Bulk { x: 52, y: 53 },\n                tag: 54,\n            },\n            other: Bulk { x: 55, y: 56 },\n            tag: 57,\n        };\n        let combined = left.mid.leaf.combine(right.mid.leaf);\n        print(format(\"marg {} {} {}\\n\", combined, left.tag, right.tag));\n    }\n\n    // 6. Root argument keeps the whole-binding leak-safe escape.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 60, b: 61 },\n                other: Bulk { x: 62, y: 63 },\n                tag: 64,\n            },\n            other: Bulk { x: 65, y: 66 },\n            tag: 67,\n        };\n        let tag = take_root(r);\n        print(format(\"root {}\\n\", tag));\n    }\n\n    // 7. Map-carrying field type falls back to the whole-binding escape.\n    {\n        var mr = MapRoot {\n            item: MapLeaf { m: map::new(), tag: 70 },\n            bulk: Bulk { x: 71, y: 72 },\n        };\n        map::insert(mr.item.m, \"k\", 73);\n        let tag = take_map_leaf(mr.item);\n        print(format(\"map {} {}\\n\", tag, map::get(mr.item.m, \"k\").unwrap()));\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
