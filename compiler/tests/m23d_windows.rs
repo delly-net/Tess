@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.108.0"),
+        stage1_version.contains("0.5.109.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -3454,4 +3454,108 @@ fn bootstrap_nested_field_path_reassign_releases_under_memory_cap() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "sum 1000000\n");
+}
+
+fn nested_field_escape_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_field_escape.tess")
+}
+
+fn nested_field_escape_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_field_escape_memory.tess")
+}
+
+const NESTED_FIELD_ESCAPE_OUTPUT: &str = "read 1 2 8\naddr 21 25 14\n\
+return 20 21\nreplace 30 38 34\nscalar 44\noption 50 52\n\
+siblings 60 64 61\ncall 70 74 71\nmatch 80 done\ndone\n";
+
+#[test]
+fn bootstrap_nested_field_escape_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("nested-field-escape");
+    let source = nested_field_escape_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the nested field escape fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap nested field escape build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap nested field escape app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), NESTED_FIELD_ESCAPE_OUTPUT);
+}
+
+#[test]
+fn bootstrap_nested_field_escape_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("nested-field-escape-memory");
+    let source = nested_field_escape_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap nested field escape memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 1M loop-scoped iterations each read `r.mid.leaf` into an alias and
+    // `r.mid.tag` (scalar). Only the aliased leaf leaks; the root, parent and
+    // sibling bulk objects must release every pass or the run exceeds 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "sum 999999000000\n");
 }

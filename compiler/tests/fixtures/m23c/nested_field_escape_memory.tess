@@ -1,0 +1,53 @@
+// v0.5 M23C 55th slice memory fixture: 1M iterations each construct a
+// loop-scoped root, read a nested object-field alias (precise slot escape) and
+// a scalar nested field. Only the tiny aliased leaf leaks; the root, parent and
+// sibling bulk objects release every pass. Without slot-precise escape (or if
+// the field-reader receiver escaped) the loop exceeds 128 MiB.
+
+struct Leaf {
+    pub var a: Int,
+}
+
+struct Bulk {
+    pub var a: Int,
+    pub var b: Int,
+    pub var c: Int,
+    pub var d: Int,
+}
+
+struct Mid {
+    pub var leaf: Leaf,
+    pub var b1: Bulk,
+    pub var b2: Bulk,
+    pub var b3: Bulk,
+    pub var tag: Int,
+}
+
+struct Root {
+    pub var mid: Mid,
+    pub var outer: Bulk,
+    pub var tag: Int,
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: i },
+                b1: Bulk { a: i, b: i, c: i, d: i },
+                b2: Bulk { a: i, b: i, c: i, d: i },
+                b3: Bulk { a: i, b: i, c: i, d: i },
+                tag: i,
+            },
+            outer: Bulk { a: i, b: i, c: i, d: i },
+            tag: i,
+        };
+        let alias = r.mid.leaf;
+        sum += alias.a + r.mid.tag;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

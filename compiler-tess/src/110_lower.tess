@@ -3840,27 +3840,114 @@ fn mark_struct_escape(self: &var Self, expr: ast::Expr) -> Unit {
     return;
 }
 
-/// Mark the binding rooted at `expr` leak-safe for nested array shells (v0.5
-/// M23C 49th slice). Mirrors `Lowerer::mark_nested_escape`.
+/// Mark the binding rooted at `expr` leak-safe for nested object shells (v0.5
+/// M23C 49th/55th slices). A field path removes only its target slot subtree
+/// from the ownership ledger so sibling subtrees still release; the whole
+/// binding (root path, index place, ...) keeps the legacy whole-tree escape.
+/// Mirrors `Lowerer::mark_nested_escape`.
 fn mark_nested_escape(self: &var Self, expr: ast::Expr) -> Unit {
     if (self.suppress_nested_escape) {
         return;
     }
+    var name = "";
     match (root_path_name(expr)) {
-        case some(name) => {
-            var i = self.vars.len();
-            while (i > 0) {
-                i = i - 1;
-                if (self.vars[i].name == name) {
-                    if (self.vars[i].nested_parents.len() > 0) {
-                        self.vars[i].nested_escaped = true;
-                    }
-                    return;
-                }
-            }
-        }
-        case none => {}
+        case some(value) => { name = value; }
+        case none => { return; }
     }
+    let index = self.find_var_index(name);
+    if (index < 0) {
+        return;
+    }
+    if (self.vars[index].nested_parents.len() == 0) {
+        return;
+    }
+    var path: [String] = [];
+    if (!self.collect_field_path(expr, &var path)) {
+        self.vars[index].nested_escaped = true;
+        return;
+    }
+    if (path.len() == 0) {
+        self.vars[index].nested_escaped = true;
+        return;
+    }
+    var step_offsets: [Int] = [];
+    var step_tys: [mir::MirTy] = [];
+    if (!self.resolve_struct_field_path(self.vars[index].ty, path,
+            &var step_offsets, &var step_tys)) {
+        return;
+    }
+    let old_parents = self.vars[index].nested_parents;
+    let old_offsets = self.vars[index].nested_offsets;
+    let old_indices = self.vars[index].nested_indices;
+    let old_tys = self.vars[index].nested_tys;
+    let old_count = old_parents.len();
+    var parent_slot = -1;
+    var target = -1;
+    var pi = 0;
+    while (pi < path.len()) {
+        var found = -1;
+        var j = 0;
+        while (j < old_count) {
+            if (found < 0 && old_parents[j] == parent_slot
+                && old_offsets[j] == step_offsets[pi] && old_indices[j] == 0) {
+                found = j;
+            }
+            j = j + 1;
+        }
+        if (found < 0) {
+            return;
+        }
+        target = found;
+        parent_slot = found;
+        pi = pi + 1;
+    }
+    var removed: [Bool] = [];
+    var i = 0;
+    while (i < old_count) {
+        removed.push(false);
+        i = i + 1;
+    }
+    if (target >= 0) {
+        removed[target] = true;
+        i = 0;
+        while (i < old_count) {
+            let p = old_parents[i];
+            if (p >= 0 && removed[p]) {
+                removed[i] = true;
+            }
+            i = i + 1;
+        }
+    }
+    var remap: [Int] = [];
+    i = 0;
+    while (i < old_count) {
+        remap.push(-1);
+        i = i + 1;
+    }
+    var next_parents: [Int] = [];
+    var next_offsets: [Int] = [];
+    var next_indices: [Int] = [];
+    var next_tys: [mir::MirTy] = [];
+    i = 0;
+    while (i < old_count) {
+        if (!removed[i]) {
+            let p = old_parents[i];
+            var np = -1;
+            if (p >= 0) {
+                np = remap[p];
+            }
+            remap[i] = next_parents.len();
+            next_parents.push(np);
+            next_offsets.push(old_offsets[i]);
+            next_indices.push(old_indices[i]);
+            next_tys.push(old_tys[i]);
+        }
+        i = i + 1;
+    }
+    self.vars[index].nested_parents = next_parents;
+    self.vars[index].nested_offsets = next_offsets;
+    self.vars[index].nested_indices = next_indices;
+    self.vars[index].nested_tys = next_tys;
     return;
 }
 
@@ -6953,7 +7040,11 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
         }
         case EField(receiver, field) => {
             var base = 0;
-            match (self.lower_expr(receiver, none)) {
+            let saved_suppress = self.suppress_nested_escape;
+            self.suppress_nested_escape = true;
+            let lowered_receiver = self.lower_expr(receiver, none);
+            self.suppress_nested_escape = saved_suppress;
+            match (lowered_receiver) {
                 case some(value) => { base = value; }
                 case none => { return none; }
             }
@@ -7025,7 +7116,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                         }
                     }
                     if (is_object_value_ty(field_ty)) {
-                        self.mark_nested_escape(receiver);
+                        self.mark_nested_escape(expr);
                     }
                     let dst = self.temp();
                     self.emit(mir::MirInstr::IFieldGet(dst, field_ty, base, index * 8));
@@ -11203,12 +11294,12 @@ pub fn lower_unary(self: &var Self, expr: ast::Expr, op: String, operand: ast::E
         var addressable = false;
         match (operand.kind) {
             case EPath(_) => { addressable = true; }
-            case EField(receiver, _) => {
+            case EField(_, _) => {
                 addressable = true;
                 // Taking the address of a field aliases its nested object;
-                // keep the root's nested shells leak-safe (v0.5 M23C 53rd
-                // slice preserves the 49th-slice boundary).
-                self.mark_nested_escape(receiver);
+                // drop only that field's slot subtree and keep siblings
+                // releasable (v0.5 M23C 53rd/55th slices).
+                self.mark_nested_escape(operand);
             }
             default => {}
         }
@@ -12209,11 +12300,11 @@ pub fn lower_assign(
                     }
                     if (target_field && !nested_field_replaced) {
                         match (target_receiver) {
-                            case some(receiver) => {
-                                // Non-replaced field writes keep the root's
-                                // nested shells leak-safe (v0.5 M23C
-                                // 49th/53rd slices).
-                                self.mark_nested_escape(receiver);
+                            case some(_) => {
+                                // Non-replaced field writes keep the written
+                                // field's nested shells leak-safe (v0.5 M23C
+                                // 49th/53rd/55th slices).
+                                self.mark_nested_escape(target);
                             }
                             case none => {}
                         }

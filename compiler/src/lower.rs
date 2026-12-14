@@ -3497,11 +3497,11 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        if let Some((receiver, _)) = &target_field {
+        if let Some((_, _)) = &target_field {
             if !nested_field_replaced {
-                // Non-replaced field writes keep the root's nested shells
-                // leak-safe (v0.5 M23C 49th/53rd slices).
-                self.mark_nested_escape(receiver);
+                // Non-replaced field writes keep the written field's nested
+                // shells leak-safe (v0.5 M23C 49th/53rd/55th slices).
+                self.mark_nested_escape(&item.target);
             }
         }
         self.emit(MirInstr::Store {
@@ -6706,18 +6706,35 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Mark the binding rooted at `expr` leak-safe for nested array shells
-    /// (v0.5 M23C 49th slice). Called for object-valued field reads, field
-    /// assignments, `return` projections and enum `match` scrutinees so a
-    /// surviving alias can never observe a freed nested shell.
+    /// Mark the binding rooted at `expr` leak-safe for nested object shells
+    /// (v0.5 M23C 49th/55th slices). A field path removes only its target slot
+    /// subtree from the ownership ledger so sibling subtrees still release;
+    /// the whole binding (root path, index place, ...) keeps the legacy
+    /// whole-tree escape.
     fn mark_nested_escape(&mut self, expr: &Expr) {
         if self.suppress_nested_escape {
             return;
         }
-        let Some(name) = root_path_name(expr) else {
+        let Some((name, path)) = field_path_name(expr) else {
+            let Some(name) = root_path_name(expr) else {
+                return;
+            };
+            self.mark_nested_escape_whole(&name);
             return;
         };
-        let Some(info) = self.lookup_var(&name) else {
+        if path.is_empty() {
+            self.mark_nested_escape_whole(&name);
+            return;
+        }
+        if !self.drop_nested_slot_path(&name, &path) {
+            self.mark_nested_escape_whole(&name);
+        }
+    }
+
+    /// Mark the entire nested-object ledger of `name` leak-safe (v0.5 M23C
+    /// 49th/55th slices).
+    fn mark_nested_escape_whole(&mut self, name: &str) {
+        let Some(info) = self.lookup_var(name) else {
             return;
         };
         if !info.nested_owned {
@@ -6731,6 +6748,110 @@ impl<'a> Lowerer<'a> {
                 return;
             }
         }
+    }
+
+    /// Remove the owned nested slot subtree at the field path `path` of local
+    /// `name` from the binding's ledger so the aliased subtree leaks safely
+    /// while sibling slots still release (v0.5 M23C 55th slice). Returns
+    /// `false` only when the variable is not tracked, so the caller can fall
+    /// back conservatively; a path with no owned slot is a leak-safe no-op.
+    fn drop_nested_slot_path(&mut self, name: &str, path: &[String]) -> bool {
+        let Some(info) = self.lookup_var(name) else {
+            return false;
+        };
+        if !info.nested_owned {
+            return true;
+        }
+        let info_ty = info.ty.clone();
+        let root_slot = info.slot;
+        let Some((old_slots, nested_escaped, _)) =
+            self.agg_binding_state(root_slot)
+        else {
+            return true;
+        };
+        if nested_escaped || old_slots.is_empty() {
+            return true;
+        }
+        let mut cur_ty = info_ty;
+        let mut steps: Vec<i64> = Vec::with_capacity(path.len());
+        for segment in path {
+            if !self.is_struct_value(&cur_ty) {
+                return true;
+            }
+            let MirTy::Ptr(inner) = &cur_ty else {
+                return true;
+            };
+            let MirTy::Struct(type_name) = inner.as_ref() else {
+                return true;
+            };
+            let type_name = type_name.clone();
+            let Some(offset) = self.decls.field_offset(&type_name, segment)
+            else {
+                return true;
+            };
+            steps.push(offset);
+            let subst = self.field_subst_name(&type_name);
+            let Some(field_expr) = self.decls.field_type(&type_name, segment)
+            else {
+                return true;
+            };
+            let Ok(step_ty) =
+                self.resolve_type_expr_subst(field_expr, &subst)
+            else {
+                return true;
+            };
+            cur_ty = step_ty;
+        }
+        let mut parent_slot: i32 = -1;
+        let mut target: Option<usize> = None;
+        for offset in steps {
+            let Some(index) = old_slots.iter().position(|slot| {
+                slot.parent == parent_slot
+                    && slot.offset == offset
+                    && slot.index == 0
+            }) else {
+                // No ledger entry at this path: nothing would be released.
+                return true;
+            };
+            target = Some(index);
+            parent_slot = index as i32;
+        }
+        let Some(target) = target else {
+            return true;
+        };
+        let mut removed = vec![false; old_slots.len()];
+        removed[target] = true;
+        for (index, slot) in old_slots.iter().enumerate() {
+            let parent = slot.parent;
+            if parent >= 0 && removed[parent as usize] {
+                removed[index] = true;
+            }
+        }
+        let mut remap = vec![-1i32; old_slots.len()];
+        let mut next_slots = Vec::new();
+        for (index, slot) in old_slots.iter().enumerate() {
+            if removed[index] {
+                continue;
+            }
+            let mut kept = slot.clone();
+            if kept.parent >= 0 {
+                kept.parent = remap[kept.parent as usize];
+            }
+            remap[index] = next_slots.len() as i32;
+            next_slots.push(kept);
+        }
+        if let Some(info) = self.lookup_var_mut(name) {
+            info.nested_owned = !next_slots.is_empty();
+        }
+        for frame in self.scope_frames.iter_mut().rev() {
+            if let Some(binding) =
+                frame.aggs.iter_mut().find(|binding| binding.slot == root_slot)
+            {
+                binding.nested_slots = next_slots;
+                return true;
+            }
+        }
+        true
     }
 
     /// Release the nested object slots directly below `parent`: struct parents
@@ -10090,7 +10211,11 @@ impl<'a> Lowerer<'a> {
         receiver: &Expr,
         field_name: &str,
     ) -> Result<VReg, Diagnostic> {
-        let mut base = self.lower_expr(receiver, None)?;
+        let saved_suppress = self.suppress_nested_escape;
+        self.suppress_nested_escape = true;
+        let base_result = self.lower_expr(receiver, None);
+        self.suppress_nested_escape = saved_suppress;
+        let mut base = base_result?;
         let mut base_ty = self
             .actual_ty(receiver)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown field receiver type", expr.span))?;
@@ -10164,10 +10289,10 @@ impl<'a> Lowerer<'a> {
             .map_err(|message| Diagnostic::error("E4008", message, expr.span))?
             .unwrap_or_else(|| self.expr_ty(expr, None).unwrap_or(MirTy::I64));
         // Reading an object-valued field can alias a nested object owned by
-        // the root binding; keep its nested shells leaked (v0.5 M23C 49th
-        // slice).
+        // the root binding; drop only that field's slot subtree so sibling
+        // subtrees still release (v0.5 M23C 49th/55th slices).
         if self.is_object_value(&field_ty) {
-            self.mark_nested_escape(receiver);
+            self.mark_nested_escape(expr);
         }
         let dst = self.temp();
         self.emit(MirInstr::FieldGet {
@@ -10233,11 +10358,11 @@ impl<'a> Lowerer<'a> {
                     let (address, _) = self.lower_place(operand)?;
                     Ok(address)
                 }
-                ExprKind::Field { receiver, .. } => {
+                ExprKind::Field { .. } => {
                     // Taking the address of a field aliases its nested object;
-                    // keep the root's nested shells leak-safe (v0.5 M23C 53rd
-                    // slice preserves the 49th-slice boundary).
-                    self.mark_nested_escape(receiver);
+                    // drop only that field's slot subtree and keep siblings
+                    // releasable (v0.5 M23C 53rd/55th slices).
+                    self.mark_nested_escape(operand);
                     let (address, _) = self.lower_place(operand)?;
                     Ok(address)
                 }

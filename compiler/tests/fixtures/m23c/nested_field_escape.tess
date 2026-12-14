@@ -1,0 +1,184 @@
+// v0.5 M23C 55th slice: nested object escape marking is slot-precise.
+// Reading an object-valued field, taking a field address or returning a field
+// projection removes only the aliased slot subtree from the ownership ledger;
+// sibling nested objects and the root still release. Whole-root escapes
+// (match on a root, index places) keep the legacy tree escape.
+
+struct Leaf {
+    pub var a: Int,
+    pub var b: Int,
+}
+
+struct Bulk {
+    pub var x: Int,
+    pub var y: Int,
+}
+
+struct Mid {
+    pub var leaf: Leaf,
+    pub var other: Bulk,
+    pub var tag: Int,
+}
+
+struct Root {
+    pub var mid: Mid,
+    pub var other: Bulk,
+    pub var tag: Int,
+}
+
+struct OptHolder {
+    pub var item: Option<Leaf>,
+    pub var tag: Int,
+}
+
+struct Two {
+    pub var left: Leaf,
+    pub var right: Leaf,
+}
+
+fn bulk_sum(b: &Bulk) -> Int {
+    return b.x + b.y;
+}
+
+fn leaf_sum(l: &Leaf) -> Int {
+    return l.a + l.b;
+}
+
+fn local_projection(x: Int) -> Leaf {
+    var r = Root {
+        mid: Mid {
+            leaf: Leaf { a: x, b: x + 1 },
+            other: Bulk { x: x + 2, y: x + 3 },
+            tag: x + 4,
+        },
+        other: Bulk { x: x + 5, y: x + 6 },
+        tag: x + 7,
+    };
+    return r.mid.leaf;
+}
+
+fn make_leaf(a: Int, b: Int) -> Leaf {
+    return Leaf { a: a, b: b };
+}
+
+fn main() -> Unit {
+    // 1. Object field read escapes only the read subtree; sibling nested
+    // objects and the root still release at scope exit.
+    {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: 1, b: 2 },
+                other: Bulk { x: 3, y: 4 },
+                tag: 5,
+            },
+            other: Bulk { x: 6, y: 7 },
+            tag: 8,
+        };
+        let alias = r.mid.leaf;
+        print(format("read {} {} {}\n", alias.a, alias.b, r.tag));
+    }
+
+    // 2. Taking the address of a nested object field escapes only that slot.
+    {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: 10, b: 11 },
+                other: Bulk { x: 12, y: 13 },
+                tag: 14,
+            },
+            other: Bulk { x: 15, y: 16 },
+            tag: 17,
+        };
+        let total = leaf_sum(&r.mid.leaf);
+        let bx = bulk_sum(&r.mid.other);
+        print(format("addr {} {} {}\n", total, bx, r.mid.tag));
+    }
+
+    // 3. Return projection of a local nested field: the callee frees the root
+    // and siblings while the returned leaf stays valid for the caller.
+    {
+        let leaf = local_projection(20);
+        print(format("return {} {}\n", leaf.a, leaf.b));
+    }
+
+    // 4. Reading an alias then replacing the same path keeps the old aliased
+    // block leaked and releases the new fresh constructor at scope exit.
+    {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: 30, b: 31 },
+                other: Bulk { x: 32, y: 33 },
+                tag: 34,
+            },
+            other: Bulk { x: 35, y: 36 },
+            tag: 37,
+        };
+        let alias = r.mid.leaf;
+        r.mid.leaf = Leaf { a: 38, b: 39 };
+        print(format("replace {} {} {}\n", alias.a, r.mid.leaf.a, r.mid.tag));
+    }
+
+    // 5. Reading a scalar nested field does not escape any owned nested slot.
+    {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: 40, b: 41 },
+                other: Bulk { x: 42, y: 43 },
+                tag: 44,
+            },
+            other: Bulk { x: 45, y: 46 },
+            tag: 47,
+        };
+        let t = r.mid.tag;
+        print(format("scalar {}\n", t));
+    }
+
+    // 6. Enum/Option field match escapes the scrutinee slot subtree; sibling
+    // slots still release.
+    {
+        var h = OptHolder { item: some(Leaf { a: 50, b: 51 }), tag: 52 };
+        match (h.item) {
+            case some(leaf) => {
+                print(format("option {} {}\n", leaf.a, h.tag));
+            }
+            case none => { print("option none\n"); }
+        }
+    }
+
+    // 7. Read one sibling while the other sibling is replaced: the aliased
+    // left slot leaks, while the replaced right slot frees its old tree and
+    // the new fresh constructor at scope exit.
+    {
+        var t = Two {
+            left: Leaf { a: 60, b: 61 },
+            right: Leaf { a: 62, b: 63 },
+        };
+        let alias = t.left;
+        t.right = Leaf { a: 64, b: 65 };
+        print(format("siblings {} {} {}\n", alias.a, t.right.a, t.left.b));
+    }
+
+    // 8. Call result right-hand side keeps the legacy fallback leak-safe.
+    {
+        var t = Two {
+            left: Leaf { a: 70, b: 71 },
+            right: Leaf { a: 72, b: 73 },
+        };
+        let alias = t.left;
+        t.right = make_leaf(74, 75);
+        print(format("call {} {} {}\n", alias.a, t.right.a, t.left.b));
+    }
+
+    // 9. Whole-root match scrutinee keeps the legacy tree escape.
+    {
+        var o = some(Leaf { a: 80, b: 81 });
+        match (o) {
+            case some(leaf) => { print(format("match {}", leaf.a)); }
+            case none => { print("match none"); }
+        }
+        print(" done\n");
+    }
+
+    print("done\n");
+    return;
+}

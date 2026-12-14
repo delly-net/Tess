@@ -1,0 +1,46 @@
+/// M23C fifty-fifth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/nested_field_escape.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 55th slice: nested object escape marking is slot-precise.\n// Reading an object-valued field, taking a field address or returning a field\n// projection removes only the aliased slot subtree from the ownership ledger;\n// sibling nested objects and the root still release. Whole-root escapes\n// (match on a root, index places) keep the legacy tree escape.\n\nstruct Leaf {\n    pub var a: Int,\n    pub var b: Int,\n}\n\nstruct Bulk {\n    pub var x: Int,\n    pub var y: Int,\n}\n\nstruct Mid {\n    pub var leaf: Leaf,\n    pub var other: Bulk,\n    pub var tag: Int,\n}\n\nstruct Root {\n    pub var mid: Mid,\n    pub var other: Bulk,\n    pub var tag: Int,\n}\n\nstruct OptHolder {\n    pub var item: Option<Leaf>,\n    pub var tag: Int,\n}\n\nstruct Two {\n    pub var left: Leaf,\n    pub var right: Leaf,\n}\n\nfn bulk_sum(b: &Bulk) -> Int {\n    return b.x + b.y;\n}\n\nfn leaf_sum(l: &Leaf) -> Int {\n    return l.a + l.b;\n}\n\nfn local_projection(x: Int) -> Leaf {\n    var r = Root {\n        mid: Mid {\n            leaf: Leaf { a: x, b: x + 1 },\n            other: Bulk { x: x + 2, y: x + 3 },\n            tag: x + 4,\n        },\n        other: Bulk { x: x + 5, y: x + 6 },\n        tag: x + 7,\n    };\n    return r.mid.leaf;\n}\n\nfn make_leaf(a: Int, b: Int) -> Leaf {\n    return Leaf { a: a, b: b };\n}\n\nfn main() -> Unit {\n    // 1. Object field read escapes only the read subtree; sibling nested\n    // objects and the root still release at scope exit.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 1, b: 2 },\n                other: Bulk { x: 3, y: 4 },\n                tag: 5,\n            },\n            other: Bulk { x: 6, y: 7 },\n            tag: 8,\n        };\n        let alias = r.mid.leaf;\n        print(format(\"read {} {} {}\\n\", alias.a, alias.b, r.tag));\n    }\n\n    // 2. Taking the address of a nested object field escapes only that slot.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 10, b: 11 },\n                other: Bulk { x: 12, y: 13 },\n                tag: 14,\n            },\n            other: Bulk { x: 15, y: 16 },\n            tag: 17,\n        };\n        let total = leaf_sum(&r.mid.leaf);\n        let bx = bulk_sum(&r.mid.other);\n        print(format(\"addr {} {} {}\\n\", total, bx, r.mid.tag));\n    }\n\n    // 3. Return projection of a local nested field: the callee frees the root\n    // and siblings while the returned leaf stays valid for the caller.\n    {\n        let leaf = local_projection(20);\n        print(format(\"return {} {}\\n\", leaf.a, leaf.b));\n    }\n\n    // 4. Reading an alias then replacing the same path keeps the old aliased\n    // block leaked and releases the new fresh constructor at scope exit.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 30, b: 31 },\n                other: Bulk { x: 32, y: 33 },\n                tag: 34,\n            },\n            other: Bulk { x: 35, y: 36 },\n            tag: 37,\n        };\n        let alias = r.mid.leaf;\n        r.mid.leaf = Leaf { a: 38, b: 39 };\n        print(format(\"replace {} {} {}\\n\", alias.a, r.mid.leaf.a, r.mid.tag));\n    }\n\n    // 5. Reading a scalar nested field does not escape any owned nested slot.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 40, b: 41 },\n                other: Bulk { x: 42, y: 43 },\n                tag: 44,\n            },\n            other: Bulk { x: 45, y: 46 },\n            tag: 47,\n        };\n        let t = r.mid.tag;\n        print(format(\"scalar {}\\n\", t));\n    }\n\n    // 6. Enum/Option field match escapes the scrutinee slot subtree; sibling\n    // slots still release.\n    {\n        var h = OptHolder { item: some(Leaf { a: 50, b: 51 }), tag: 52 };\n        match (h.item) {\n            case some(leaf) => {\n                print(format(\"option {} {}\\n\", leaf.a, h.tag));\n            }\n            case none => { print(\"option none\\n\"); }\n        }\n    }\n\n    // 7. Read one sibling while the other sibling is replaced: the aliased\n    // left slot leaks, while the replaced right slot frees its old tree and\n    // the new fresh constructor at scope exit.\n    {\n        var t = Two {\n            left: Leaf { a: 60, b: 61 },\n            right: Leaf { a: 62, b: 63 },\n        };\n        let alias = t.left;\n        t.right = Leaf { a: 64, b: 65 };\n        print(format(\"siblings {} {} {}\\n\", alias.a, t.right.a, t.left.b));\n    }\n\n    // 8. Call result right-hand side keeps the legacy fallback leak-safe.\n    {\n        var t = Two {\n            left: Leaf { a: 70, b: 71 },\n            right: Leaf { a: 72, b: 73 },\n        };\n        let alias = t.left;\n        t.right = make_leaf(74, 75);\n        print(format(\"call {} {} {}\\n\", alias.a, t.right.a, t.left.b));\n    }\n\n    // 9. Whole-root match scrutinee keeps the legacy tree escape.\n    {\n        var o = some(Leaf { a: 80, b: 81 });\n        match (o) {\n            case some(leaf) => { print(format(\"match {}\", leaf.a)); }\n            case none => { print(\"match none\"); }\n        }\n        print(\" done\\n\");\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
