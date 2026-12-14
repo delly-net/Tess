@@ -1,0 +1,72 @@
+// v0.5 M23C 57th slice memory fixture: 1M iterations each construct a
+// loop-scoped root with many scalar fields, borrow the root (`&r`) to return a
+// nested leaf alias, and read it. The root block must still release every pass
+// (only the borrowed leaf leaks); if the escape were routed through
+// `mark_struct_escape`, the large root block would leak and exceed 128 MiB.
+
+struct Leaf {
+    pub var a: Int,
+}
+
+struct Root {
+    pub var leaf: Leaf,
+    pub var f1: Int,
+    pub var f2: Int,
+    pub var f3: Int,
+    pub var f4: Int,
+    pub var f5: Int,
+    pub var f6: Int,
+    pub var f7: Int,
+    pub var f8: Int,
+    pub var f9: Int,
+    pub var f10: Int,
+    pub var f11: Int,
+    pub var f12: Int,
+    pub var f13: Int,
+    pub var f14: Int,
+    pub var f15: Int,
+    pub var f16: Int,
+    pub var f17: Int,
+    pub var f18: Int,
+    pub var f19: Int,
+    pub var f20: Int,
+}
+
+fn leaf_of(r: &Root) -> Leaf {
+    return r.leaf;
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        var r = Root {
+            leaf: Leaf { a: i },
+            f1: i,
+            f2: i,
+            f3: i,
+            f4: i,
+            f5: i,
+            f6: i,
+            f7: i,
+            f8: i,
+            f9: i,
+            f10: i,
+            f11: i,
+            f12: i,
+            f13: i,
+            f14: i,
+            f15: i,
+            f16: i,
+            f17: i,
+            f18: i,
+            f19: i,
+            f20: i,
+        };
+        let alias = leaf_of(&r);
+        sum = sum + alias.a;
+        i = i + 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

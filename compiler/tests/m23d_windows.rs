@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.110.0"),
+        stage1_version.contains("0.5.111.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -3654,6 +3654,113 @@ fn bootstrap_match_payload_escape_releases_under_memory_cap() {
     // 1M loop-scoped iterations each bind only the Leaf payload of a three
     // payload enum; both sibling Bulk payloads and the root must release every
     // pass or the run exceeds 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 499999500000\n"
+    );
+}
+
+fn borrow_root_escape_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("borrow_root_escape.tess")
+}
+
+fn borrow_root_escape_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("borrow_root_escape_memory.tess")
+}
+
+const BORROW_ROOT_ESCAPE_OUTPUT: &str = "basic 111 222 7228\n\
+mut 10 11 32\nfield 41 45 27\nreplace 30 31 38\n\
+reassign 40 41 48 55\ndeep 62 63 8\nenum 70 71 11\ndone\n";
+
+#[test]
+fn bootstrap_borrow_root_escape_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("borrow-root-escape");
+    let source = borrow_root_escape_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the borrow root escape fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap borrow root escape build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap borrow root escape app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), BORROW_ROOT_ESCAPE_OUTPUT);
+}
+
+#[test]
+fn bootstrap_borrow_root_escape_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("borrow-root-escape-memory");
+    let source = borrow_root_escape_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap borrow root escape memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 1M loop-scoped iterations construct a large root and borrow it through
+    // `&r` to return a tiny leaf alias. The root block must still release
+    // every pass; only the borrowed leaf leaks under the 128 MiB cap.
     let mut command = Command::new(&app);
     let output = memguard::output_limited(&mut command, 128).expect("run limited app");
     assert!(

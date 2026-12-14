@@ -11556,7 +11556,13 @@ pub fn lower_unary(self: &var Self, expr: ast::Expr, op: String, operand: ast::E
     if (op == "&" || op == "&var") {
         var addressable = false;
         match (operand.kind) {
-            case EPath(_) => { addressable = true; }
+            case EPath(_) => {
+                addressable = true;
+                // Borrowing a root binding lets the callee hand back any
+                // nested field alias; keep the whole nested tree leaked
+                // while the root block still releases (v0.5 M23C 57th slice).
+                self.mark_nested_escape(operand);
+            }
             case EField(_, _) => {
                 addressable = true;
                 // Taking the address of a field aliases its nested object;

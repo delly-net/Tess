@@ -10580,6 +10580,11 @@ impl<'a> Lowerer<'a> {
             UnaryOp::Pos => self.lower_expr(operand, None),
             UnaryOp::Ref { .. } => match &operand.kind {
                 ExprKind::Path(_) => {
+                    // Borrowing a root binding lets the callee hand back any
+                    // nested field alias; keep the whole nested tree leaked
+                    // while the root block still releases (v0.5 M23C 57th
+                    // slice).
+                    self.mark_nested_escape(operand);
                     let (address, _) = self.lower_place(operand)?;
                     Ok(address)
                 }

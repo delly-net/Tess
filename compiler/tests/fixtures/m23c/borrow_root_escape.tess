@@ -1,0 +1,234 @@
+// v0.5 M23C 57th slice: borrowing a root binding (`&r` / `&var r`) marks the
+// whole nested object ledger leak-safe so a callee may hand back any nested
+// field alias; the root block still releases. Field-path address taking
+// (`&r.mid.leaf`) keeps the slot-precise behavior from the 55th slice.
+
+struct Leaf {
+    pub var a: Int,
+    pub var b: Int,
+}
+
+struct Bulk {
+    pub var x: Int,
+    pub var y: Int,
+}
+
+struct Mid {
+    pub var leaf: Leaf,
+    pub var other: Bulk,
+    pub var tag: Int,
+}
+
+struct Root {
+    pub var mid: Mid,
+    pub var other: Bulk,
+    pub var tag: Int,
+}
+
+enum Wrap {
+    Has(Leaf),
+    Empty,
+}
+
+struct WrapHolder {
+    pub var item: Wrap,
+    pub var bulk: Bulk,
+}
+
+fn leaf_of(r: &Root) -> Leaf {
+    return r.mid.leaf;
+}
+
+fn bulk_of(r: &Root) -> Bulk {
+    return r.mid.other;
+}
+
+fn tag_of(r: &Root) -> Int {
+    return r.tag + r.mid.tag;
+}
+
+fn bump(r: &var Root) -> Unit {
+    r.tag = r.tag + 1;
+}
+
+fn wrap_leaf(h: &WrapHolder) -> Leaf {
+    match (h.item) {
+        case Has(leaf) => { return leaf; }
+        case Empty => { return Leaf { a: 0, b: 0 }; }
+    }
+    return Leaf { a: 0, b: 0 };
+}
+
+fn leaf_sum(l: &Leaf) -> Int {
+    return l.a + l.b;
+}
+
+fn bulk_sum(b: &Bulk) -> Int {
+    return b.x + b.y;
+}
+
+fn main() -> Unit {
+    // 1. A nested field alias returned through `&r` survives the root scope
+    // exit; later roots reuse memory without clobbering the leaked leaf.
+    {
+        var alias = Leaf { a: 0, b: 0 };
+        {
+            var r = Root {
+                mid: Mid {
+                    leaf: Leaf { a: 111, b: 222 },
+                    other: Bulk { x: 1, y: 2 },
+                    tag: 3,
+                },
+                other: Bulk { x: 4, y: 5 },
+                tag: 6,
+            };
+            alias = leaf_of(&r);
+        }
+        var j = 0;
+        var acc = 0;
+        while (j < 8) {
+            var churn = Root {
+                mid: Mid {
+                    leaf: Leaf { a: 900 + j, b: 800 + j },
+                    other: Bulk { x: j, y: j },
+                    tag: j,
+                },
+                other: Bulk { x: j, y: j },
+                tag: j,
+            };
+            acc = acc + churn.mid.leaf.a;
+            j = j + 1;
+        }
+        print(format("basic {} {} {}\n", alias.a, alias.b, acc));
+    }
+
+    // 2. `&var r` borrow also escapes the nested ledger; scalar root reads
+    // through `&r` stay correct.
+    {
+        var alias = Leaf { a: 0, b: 0 };
+        var tag = 0;
+        {
+            var r = Root {
+                mid: Mid {
+                    leaf: Leaf { a: 10, b: 11 },
+                    other: Bulk { x: 12, y: 13 },
+                    tag: 14,
+                },
+                other: Bulk { x: 15, y: 16 },
+                tag: 17,
+            };
+            bump(&var r);
+            alias = leaf_of(&r);
+            tag = tag_of(&r);
+        }
+        print(format("mut {} {} {}\n", alias.a, alias.b, tag));
+    }
+
+    // 3. Field-path address taking keeps slot-precise escape: the borrowed
+    // leaf and bulk slots leak while unborrowed siblings still release.
+    {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: 20, b: 21 },
+                other: Bulk { x: 22, y: 23 },
+                tag: 24,
+            },
+            other: Bulk { x: 25, y: 26 },
+            tag: 27,
+        };
+        let total = leaf_sum(&r.mid.leaf);
+        let bx = bulk_sum(&r.mid.other);
+        print(format("field {} {} {}\n", total, bx, r.tag));
+    }
+
+    // 4. Root borrow followed by field replacement keeps the old aliased leaf
+    // leaked while the new fresh leaf remains readable.
+    {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: 30, b: 31 },
+                other: Bulk { x: 32, y: 33 },
+                tag: 34,
+            },
+            other: Bulk { x: 35, y: 36 },
+            tag: 37,
+        };
+        let old = leaf_of(&r);
+        r.mid.leaf = Leaf { a: 38, b: 39 };
+        print(format("replace {} {} {}\n", old.a, old.b, r.mid.leaf.a));
+    }
+
+    // 5. Root borrow followed by whole reassignment frees the old root block
+    // safely while the aliased leaf stays valid; the new fresh tree releases
+    // at scope exit.
+    {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: 40, b: 41 },
+                other: Bulk { x: 42, y: 43 },
+                tag: 44,
+            },
+            other: Bulk { x: 45, y: 46 },
+            tag: 47,
+        };
+        let old = leaf_of(&r);
+        r = Root {
+            mid: Mid {
+                leaf: Leaf { a: 48, b: 49 },
+                other: Bulk { x: 50, y: 51 },
+                tag: 52,
+            },
+            other: Bulk { x: 53, y: 54 },
+            tag: 55,
+        };
+        print(format("reassign {} {} {} {}\n", old.a, old.b, r.mid.leaf.a, r.tag));
+    }
+
+    // 6. Multi-level nested object alias through a borrowed root.
+    {
+        var alias = Bulk { x: 0, y: 0 };
+        {
+            var r = Root {
+                mid: Mid {
+                    leaf: Leaf { a: 60, b: 61 },
+                    other: Bulk { x: 62, y: 63 },
+                    tag: 64,
+                },
+                other: Bulk { x: 65, y: 66 },
+                tag: 67,
+            };
+            alias = bulk_of(&r);
+        }
+        var churn = Root {
+            mid: Mid {
+                leaf: Leaf { a: 1, b: 2 },
+                other: Bulk { x: 3, y: 4 },
+                tag: 5,
+            },
+            other: Bulk { x: 6, y: 7 },
+            tag: 8,
+        };
+        print(format("deep {} {} {}\n", alias.x, alias.y, churn.tag));
+    }
+
+    // 7. Enum payload alias returned from a borrowed holder (match scrutinee
+    // through `&h` marks the whole nested ledger).
+    {
+        var alias = Leaf { a: 0, b: 0 };
+        {
+            var h = WrapHolder {
+                item: Wrap::Has(Leaf { a: 70, b: 71 }),
+                bulk: Bulk { x: 72, y: 73 },
+            };
+            alias = wrap_leaf(&h);
+        }
+        var churn = WrapHolder {
+            item: Wrap::Has(Leaf { a: 9, b: 10 }),
+            bulk: Bulk { x: 11, y: 12 },
+        };
+        print(format("enum {} {} {}\n", alias.a, alias.b, churn.bulk.x));
+    }
+
+    print("done\n");
+    return;
+}

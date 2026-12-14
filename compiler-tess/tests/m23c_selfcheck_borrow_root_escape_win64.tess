@@ -1,0 +1,46 @@
+/// M23C fifty-seventh-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/borrow_root_escape.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 57th slice: borrowing a root binding (`&r` / `&var r`) marks the\n// whole nested object ledger leak-safe so a callee may hand back any nested\n// field alias; the root block still releases. Field-path address taking\n// (`&r.mid.leaf`) keeps the slot-precise behavior from the 55th slice.\n\nstruct Leaf {\n    pub var a: Int,\n    pub var b: Int,\n}\n\nstruct Bulk {\n    pub var x: Int,\n    pub var y: Int,\n}\n\nstruct Mid {\n    pub var leaf: Leaf,\n    pub var other: Bulk,\n    pub var tag: Int,\n}\n\nstruct Root {\n    pub var mid: Mid,\n    pub var other: Bulk,\n    pub var tag: Int,\n}\n\nenum Wrap {\n    Has(Leaf),\n    Empty,\n}\n\nstruct WrapHolder {\n    pub var item: Wrap,\n    pub var bulk: Bulk,\n}\n\nfn leaf_of(r: &Root) -> Leaf {\n    return r.mid.leaf;\n}\n\nfn bulk_of(r: &Root) -> Bulk {\n    return r.mid.other;\n}\n\nfn tag_of(r: &Root) -> Int {\n    return r.tag + r.mid.tag;\n}\n\nfn bump(r: &var Root) -> Unit {\n    r.tag = r.tag + 1;\n}\n\nfn wrap_leaf(h: &WrapHolder) -> Leaf {\n    match (h.item) {\n        case Has(leaf) => { return leaf; }\n        case Empty => { return Leaf { a: 0, b: 0 }; }\n    }\n    return Leaf { a: 0, b: 0 };\n}\n\nfn leaf_sum(l: &Leaf) -> Int {\n    return l.a + l.b;\n}\n\nfn bulk_sum(b: &Bulk) -> Int {\n    return b.x + b.y;\n}\n\nfn main() -> Unit {\n    // 1. A nested field alias returned through `&r` survives the root scope\n    // exit; later roots reuse memory without clobbering the leaked leaf.\n    {\n        var alias = Leaf { a: 0, b: 0 };\n        {\n            var r = Root {\n                mid: Mid {\n                    leaf: Leaf { a: 111, b: 222 },\n                    other: Bulk { x: 1, y: 2 },\n                    tag: 3,\n                },\n                other: Bulk { x: 4, y: 5 },\n                tag: 6,\n            };\n            alias = leaf_of(&r);\n        }\n        var j = 0;\n        var acc = 0;\n        while (j < 8) {\n            var churn = Root {\n                mid: Mid {\n                    leaf: Leaf { a: 900 + j, b: 800 + j },\n                    other: Bulk { x: j, y: j },\n                    tag: j,\n                },\n                other: Bulk { x: j, y: j },\n                tag: j,\n            };\n            acc = acc + churn.mid.leaf.a;\n            j = j + 1;\n        }\n        print(format(\"basic {} {} {}\\n\", alias.a, alias.b, acc));\n    }\n\n    // 2. `&var r` borrow also escapes the nested ledger; scalar root reads\n    // through `&r` stay correct.\n    {\n        var alias = Leaf { a: 0, b: 0 };\n        var tag = 0;\n        {\n            var r = Root {\n                mid: Mid {\n                    leaf: Leaf { a: 10, b: 11 },\n                    other: Bulk { x: 12, y: 13 },\n                    tag: 14,\n                },\n                other: Bulk { x: 15, y: 16 },\n                tag: 17,\n            };\n            bump(&var r);\n            alias = leaf_of(&r);\n            tag = tag_of(&r);\n        }\n        print(format(\"mut {} {} {}\\n\", alias.a, alias.b, tag));\n    }\n\n    // 3. Field-path address taking keeps slot-precise escape: the borrowed\n    // leaf and bulk slots leak while unborrowed siblings still release.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 20, b: 21 },\n                other: Bulk { x: 22, y: 23 },\n                tag: 24,\n            },\n            other: Bulk { x: 25, y: 26 },\n            tag: 27,\n        };\n        let total = leaf_sum(&r.mid.leaf);\n        let bx = bulk_sum(&r.mid.other);\n        print(format(\"field {} {} {}\\n\", total, bx, r.tag));\n    }\n\n    // 4. Root borrow followed by field replacement keeps the old aliased leaf\n    // leaked while the new fresh leaf remains readable.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 30, b: 31 },\n                other: Bulk { x: 32, y: 33 },\n                tag: 34,\n            },\n            other: Bulk { x: 35, y: 36 },\n            tag: 37,\n        };\n        let old = leaf_of(&r);\n        r.mid.leaf = Leaf { a: 38, b: 39 };\n        print(format(\"replace {} {} {}\\n\", old.a, old.b, r.mid.leaf.a));\n    }\n\n    // 5. Root borrow followed by whole reassignment frees the old root block\n    // safely while the aliased leaf stays valid; the new fresh tree releases\n    // at scope exit.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 40, b: 41 },\n                other: Bulk { x: 42, y: 43 },\n                tag: 44,\n            },\n            other: Bulk { x: 45, y: 46 },\n            tag: 47,\n        };\n        let old = leaf_of(&r);\n        r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 48, b: 49 },\n                other: Bulk { x: 50, y: 51 },\n                tag: 52,\n            },\n            other: Bulk { x: 53, y: 54 },\n            tag: 55,\n        };\n        print(format(\"reassign {} {} {} {}\\n\", old.a, old.b, r.mid.leaf.a, r.tag));\n    }\n\n    // 6. Multi-level nested object alias through a borrowed root.\n    {\n        var alias = Bulk { x: 0, y: 0 };\n        {\n            var r = Root {\n                mid: Mid {\n                    leaf: Leaf { a: 60, b: 61 },\n                    other: Bulk { x: 62, y: 63 },\n                    tag: 64,\n                },\n                other: Bulk { x: 65, y: 66 },\n                tag: 67,\n            };\n            alias = bulk_of(&r);\n        }\n        var churn = Root {\n            mid: Mid {\n                leaf: Leaf { a: 1, b: 2 },\n                other: Bulk { x: 3, y: 4 },\n                tag: 5,\n            },\n            other: Bulk { x: 6, y: 7 },\n            tag: 8,\n        };\n        print(format(\"deep {} {} {}\\n\", alias.x, alias.y, churn.tag));\n    }\n\n    // 7. Enum payload alias returned from a borrowed holder (match scrutinee\n    // through `&h` marks the whole nested ledger).\n    {\n        var alias = Leaf { a: 0, b: 0 };\n        {\n            var h = WrapHolder {\n                item: Wrap::Has(Leaf { a: 70, b: 71 }),\n                bulk: Bulk { x: 72, y: 73 },\n            };\n            alias = wrap_leaf(&h);\n        }\n        var churn = WrapHolder {\n            item: Wrap::Has(Leaf { a: 9, b: 10 }),\n            bulk: Bulk { x: 11, y: 12 },\n        };\n        print(format(\"enum {} {} {}\\n\", alias.a, alias.b, churn.bulk.x));\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
