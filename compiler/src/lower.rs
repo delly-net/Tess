@@ -952,27 +952,37 @@ struct AggBinding {
     /// The binding was recorded with `AggKind::Array` and released its buffer
     /// (and aggregate elements) through the aggregate branch.
     walk: bool,
-    /// One-level nested object slots created by fresh constructor
-    /// initializers: `(field offset, field type)` for struct roots (v0.5
-    /// M23C 49th slice).
-    nested_fields: Vec<(i64, MirTy)>,
-    /// One-level nested object payload slots created by fresh constructor
-    /// payloads: `(tag, payload index, payload type)` for enum roots (v0.5
-    /// M23C 49th slice).
-    nested_payloads: Vec<(u32, u32, MirTy)>,
+    /// Nested object slots created by fresh constructor initializers at any
+    /// depth (v0.5 M23C 49th/50th/51st slices). Each slot records its parent
+    /// slot (`-1` for the binding root), the field offset (struct parent) or
+    /// variant tag (enum parent), the payload index (enum parent) and the
+    /// slot's object type.
+    nested_slots: Vec<OwnedNestedSlot>,
     /// A nested object slot was read into an alias or mutated; its direct
-    /// array shells and object block stay leaked (v0.5 M23C 49th/50th slices).
+    /// array shells and object blocks stay leaked (v0.5 M23C 49th/50th slices).
     nested_escaped: bool,
 }
 
-/// One-level nested object blocks owned by a binding initialized from a fresh
-/// constructor (v0.5 M23C 49th/50th slices).
+/// One nested object slot owned by a binding initialized from a fresh
+/// constructor (v0.5 M23C 49th/50th/51st slices). Parents are always pushed
+/// before their children, so a slot index is also a valid release-order key.
+#[derive(Clone)]
+struct OwnedNestedSlot {
+    /// Parent slot index, or `-1` when this slot belongs to the root binding.
+    parent: i32,
+    /// Field offset for a struct parent, variant tag for an enum parent.
+    offset: i64,
+    /// Payload index for an enum parent (`0` for a struct field).
+    index: u32,
+    /// The nested object's type.
+    ty: MirTy,
+}
+
+/// Nested object blocks owned by a binding initialized from a fresh
+/// constructor (v0.5 M23C 49th/50th/51st slices).
 #[derive(Clone, Default)]
 struct OwnedNested {
-    /// `(field offset, field type)` for a struct root.
-    fields: Vec<(i64, MirTy)>,
-    /// `(tag, payload index, payload type)` for an enum root.
-    payloads: Vec<(u32, u32, MirTy)>,
+    slots: Vec<OwnedNestedSlot>,
 }
 
 struct LoopContext {
@@ -2815,8 +2825,7 @@ impl<'a> Lowerer<'a> {
                         escaped: false,
                         owned_obj,
                         owned_shell,
-                        nested_owned: !nested.fields.is_empty()
-                            || !nested.payloads.is_empty(),
+                        nested_owned: !nested.slots.is_empty(),
                     },
                 );
                 // Copying a borrowed `Map` adds one owner; a call result is
@@ -2837,8 +2846,7 @@ impl<'a> Lowerer<'a> {
                         owned_obj,
                         owned_shell,
                         matches!(agg, AggKind::Array),
-                        nested.fields.clone(),
-                        nested.payloads.clone(),
+                        nested.slots.clone(),
                     );
                 }
                 let addr = self.emit_stack_addr(slot, ty.clone(), item.span);
@@ -3210,7 +3218,6 @@ impl<'a> Lowerer<'a> {
                             old_shell,
                             old_walk,
                             &[],
-                            &[],
                         );
                     }
                     if let Some(info) = self.lookup_var_mut(name) {
@@ -3229,7 +3236,6 @@ impl<'a> Lowerer<'a> {
                         owned_obj,
                         owned_shell,
                         matches!(kind, AggKind::Array),
-                        Vec::new(),
                         Vec::new(),
                     );
                     if outer_control {
@@ -3599,7 +3605,6 @@ impl<'a> Lowerer<'a> {
                 false,
                 true,
                 matches!(kind, AggKind::Array),
-                Vec::new(),
                 Vec::new(),
             );
             iter_shell = true;
@@ -4044,7 +4049,6 @@ impl<'a> Lowerer<'a> {
                         false,
                         false,
                         false,
-                        Vec::new(),
                         Vec::new(),
                     );
                 }
@@ -6306,25 +6310,40 @@ impl<'a> Lowerer<'a> {
         out
     }
 
-    /// One-level nested object slots owned by a binding initialized from a
-    /// fresh constructor (v0.5 M23C 49th/50th slices). Only initializers that
-    /// are themselves fresh constructors transfer ownership; borrowed sources
-    /// and call results stay shared/leaked. Struct roots record every
-    /// object-valued field written by a fresh constructor, enum roots record
-    /// every fresh object payload (with or without direct array shells).
+    /// Nested object slots owned by a binding initialized from a fresh
+    /// constructor at any depth (v0.5 M23C 49th/50th/51st slices). Only
+    /// initializers that are themselves fresh constructors transfer ownership;
+    /// borrowed sources and call results stay shared/leaked. Each struct root
+    /// records every object-valued field written by a fresh constructor, each
+    /// enum root records every fresh object payload, and the same rules apply
+    /// recursively to every recorded slot. Slots are flattened with parent
+    /// indices (`-1` for the binding root), parents always before children.
     fn owned_nested_slots(&self, expr: &Expr, ty: &MirTy) -> OwnedNested {
         let mut out = OwnedNested::default();
+        self.collect_owned_nested(expr, ty, -1, &mut out.slots);
+        out
+    }
+
+    fn collect_owned_nested(
+        &self,
+        expr: &Expr,
+        ty: &MirTy,
+        parent: i32,
+        out: &mut Vec<OwnedNestedSlot>,
+    ) {
         match &expr.kind {
-            ExprKind::Paren(inner) => self.owned_nested_slots(inner, ty),
+            ExprKind::Paren(inner) => {
+                self.collect_owned_nested(inner, ty, parent, out);
+            }
             ExprKind::StructLiteral { ty: path, fields } => {
                 if !self.is_struct_value(ty) {
-                    return out;
+                    return;
                 }
                 let Some(name) = path.segments.last().map(|ident| ident.name.clone()) else {
-                    return out;
+                    return;
                 };
                 let Some(definition) = self.decls.struct_def(&name) else {
-                    return out;
+                    return;
                 };
                 // Use the canonical `Name<args>` from the MIR type so generic
                 // field types substitute like `lower_struct_literal`.
@@ -6358,20 +6377,31 @@ impl<'a> Lowerer<'a> {
                         continue;
                     };
                     if self.fresh_object_expr(init) {
-                        out.fields.push(((index as i64) * 8, field_ty));
+                        let slot_index = out.len() as i32;
+                        out.push(OwnedNestedSlot {
+                            parent,
+                            offset: (index as i64) * 8,
+                            index: 0,
+                            ty: field_ty.clone(),
+                        });
+                        self.collect_owned_nested(
+                            init,
+                            &field_ty,
+                            slot_index,
+                            out,
+                        );
                     }
                 }
-                out
             }
             ExprKind::Call { callee, args } => {
                 let ExprKind::Path(path) = &callee.kind else {
-                    return out;
+                    return;
                 };
                 let tag = if path.segments.len() == 1 {
                     match path.segments[0].name.as_str() {
                         "some" | "ok" => 0,
                         "err" => 1,
-                        _ => return out,
+                        _ => return,
                     }
                 } else {
                     let enum_name =
@@ -6383,7 +6413,7 @@ impl<'a> Lowerer<'a> {
                         .unwrap_or_default();
                     let Some(tag) = self.decls.enum_tag(&enum_name, &variant)
                     else {
-                        return out;
+                        return;
                     };
                     tag
                 };
@@ -6395,12 +6425,23 @@ impl<'a> Lowerer<'a> {
                         continue;
                     };
                     if self.is_object_value(&arg_ty) {
-                        out.payloads.push((tag, index as u32, arg_ty));
+                        let slot_index = out.len() as i32;
+                        out.push(OwnedNestedSlot {
+                            parent,
+                            offset: tag as i64,
+                            index: index as u32,
+                            ty: arg_ty.clone(),
+                        });
+                        self.collect_owned_nested(
+                            arg,
+                            &arg_ty,
+                            slot_index,
+                            out,
+                        );
                     }
                 }
-                out
             }
-            _ => out,
+            _ => {}
         }
     }
 
@@ -6428,57 +6469,56 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Release the direct array shells of a nested object one level below the
-    /// owning root, then free the nested object block itself (v0.5 M23C
-    /// 49th/50th slices). The root binding owns these blocks because their
-    /// initializers are fresh constructors; `[Map]` buffers remain owned by
-    /// their snapshots.
-    fn release_nested_direct(&mut self, value: VReg, ty: &MirTy) {
+    /// Release the nested object slots directly below `parent`: struct parents
+    /// iterate fields in declaration order, enum parents group payload slots
+    /// by tag in first-seen order (v0.5 M23C 49th/50th/51st slices).
+    fn emit_nested_children_release(
+        &mut self,
+        value: VReg,
+        ty: &MirTy,
+        parent: i32,
+        slots: &[OwnedNestedSlot],
+    ) {
         if self.is_struct_value(ty) {
-            for (offset, field_ty) in self.struct_array_fields(ty) {
+            for (slot_index, slot) in slots.iter().enumerate() {
+                if slot.parent != parent {
+                    continue;
+                }
                 let field = self.temp();
                 self.emit(MirInstr::FieldGet {
                     dst: field,
-                    ty: field_ty.clone(),
+                    ty: slot.ty.clone(),
                     base: value,
-                    offset,
+                    offset: slot.offset,
                 });
-                self.emit_array_shell_release(field, &field_ty);
+                self.release_nested_object(
+                    field,
+                    &slot.ty,
+                    slot_index as i32,
+                    slots,
+                );
             }
-        } else if matches!(ty, MirTy::Ptr(inner) if matches!(inner.as_ref(), MirTy::Enum(_))) {
-            self.emit_enum_array_release(value, ty);
-        }
-        self.call_void("tess_free", vec![value]);
-    }
-
-    /// Release one-level nested object slots recorded at binding time: struct
-    /// field slots first in declaration order, then enum payload slots by tag
-    /// (v0.5 M23C 49th slice).
-    fn emit_nested_array_release(
-        &mut self,
-        value: VReg,
-        fields: &[(i64, MirTy)],
-        payloads: &[(u32, u32, MirTy)],
-    ) {
-        for (offset, field_ty) in fields {
-            let field = self.temp();
-            self.emit(MirInstr::FieldGet {
-                dst: field,
-                ty: field_ty.clone(),
-                base: value,
-                offset: *offset,
-            });
-            self.release_nested_direct(field, field_ty);
-        }
-        if payloads.is_empty() {
             return;
         }
-        let mut tags: Vec<(u32, Vec<(u32, MirTy)>)> = Vec::new();
-        for (tag, index, payload_ty) in payloads {
-            match tags.iter_mut().find(|(seen, _)| seen == tag) {
-                Some((_, group)) => group.push((*index, payload_ty.clone())),
-                None => tags.push((*tag, vec![(*index, payload_ty.clone())])),
+        if !matches!(
+            ty,
+            MirTy::Ptr(inner) if matches!(inner.as_ref(), MirTy::Enum(_))
+        ) {
+            return;
+        }
+        let mut tags: Vec<(u32, Vec<(usize, u32)>)> = Vec::new();
+        for (slot_index, slot) in slots.iter().enumerate() {
+            if slot.parent != parent {
+                continue;
             }
+            let tag = slot.offset as u32;
+            match tags.iter_mut().find(|(seen, _)| *seen == tag) {
+                Some((_, group)) => group.push((slot_index, slot.index)),
+                None => tags.push((tag, vec![(slot_index, slot.index)])),
+            }
+        }
+        if tags.is_empty() {
+            return;
         }
         let tag_value = self.temp();
         self.emit(MirInstr::EnumTag {
@@ -6515,7 +6555,8 @@ impl<'a> Lowerer<'a> {
                 else_block: next,
             });
             self.switch_to(case);
-            for (payload_index, payload_ty) in group {
+            for (slot_index, payload_index) in group {
+                let payload_ty = slots[slot_index].ty.clone();
                 let payload = self.temp();
                 self.emit(MirInstr::EnumPayload {
                     dst: payload,
@@ -6523,12 +6564,50 @@ impl<'a> Lowerer<'a> {
                     value,
                     index: payload_index,
                 });
-                self.release_nested_direct(payload, &payload_ty);
+                self.release_nested_object(
+                    payload,
+                    &payload_ty,
+                    slot_index as i32,
+                    slots,
+                );
             }
             self.terminate(Terminator::Goto(done));
             self.switch_to(next);
         }
         self.switch_to(done);
+    }
+
+    /// Free one nested object block (v0.5 M23C 49th/50th/51st slices): release
+    /// its own nested children first (post-order), then its direct array
+    /// shells, then the block itself. The root binding owns these blocks
+    /// because their initializers are fresh constructors; `[Map]` buffers
+    /// remain owned by their snapshots.
+    fn release_nested_object(
+        &mut self,
+        value: VReg,
+        ty: &MirTy,
+        slot_index: i32,
+        slots: &[OwnedNestedSlot],
+    ) {
+        self.emit_nested_children_release(value, ty, slot_index, slots);
+        if self.is_struct_value(ty) {
+            for (offset, field_ty) in self.struct_array_fields(ty) {
+                let field = self.temp();
+                self.emit(MirInstr::FieldGet {
+                    dst: field,
+                    ty: field_ty.clone(),
+                    base: value,
+                    offset,
+                });
+                self.emit_array_shell_release(field, &field_ty);
+            }
+        } else if matches!(
+            ty,
+            MirTy::Ptr(inner) if matches!(inner.as_ref(), MirTy::Enum(_))
+        ) {
+            self.emit_enum_array_release(value, ty);
+        }
+        self.call_void("tess_free", vec![value]);
     }
 
     fn collect_struct_map_leaves(
@@ -7202,15 +7281,16 @@ impl<'a> Lowerer<'a> {
         // 48th slice). Nested objects and strings stay process-lifetime.
         if binding.object {
             let value = self.load_slot_value(binding.slot, &binding.ty);
-            // One-level nested objects created by fresh initializers release
-            // their direct array shells and then their own blocks before the
-            // root block is freed (v0.5 M23C 49th/50th slices). A nested
-            // read/assignment disables this.
+            // Nested objects created by fresh initializers at any depth release
+            // their own children first, then their direct array shells and
+            // their blocks before the root block is freed (v0.5 M23C
+            // 49th/50th/51st slices). A nested read/assignment disables this.
             if !binding.nested_escaped {
-                self.emit_nested_array_release(
+                self.emit_nested_children_release(
                     value,
-                    &binding.nested_fields,
-                    &binding.nested_payloads,
+                    &binding.ty,
+                    -1,
+                    &binding.nested_slots,
                 );
             }
             if self.is_struct_value(&binding.ty) {
@@ -7269,8 +7349,7 @@ impl<'a> Lowerer<'a> {
                 object: binding.object,
                 shell: binding.shell,
                 walk: binding.walk,
-                nested_fields: binding.nested_fields.clone(),
-                nested_payloads: binding.nested_payloads.clone(),
+                nested_slots: binding.nested_slots.clone(),
                 nested_escaped: binding.nested_escaped,
             })
             .collect();
@@ -7294,8 +7373,7 @@ impl<'a> Lowerer<'a> {
                 object: binding.object,
                 shell: binding.shell,
                 walk: binding.walk,
-                nested_fields: binding.nested_fields.clone(),
-                nested_payloads: binding.nested_payloads.clone(),
+                nested_slots: binding.nested_slots.clone(),
                 nested_escaped: binding.nested_escaped,
             })
             .collect();
@@ -7312,8 +7390,7 @@ impl<'a> Lowerer<'a> {
         object: bool,
         shell: bool,
         walk: bool,
-        nested_fields: Vec<(i64, MirTy)>,
-        nested_payloads: Vec<(u32, u32, MirTy)>,
+        nested_slots: Vec<OwnedNestedSlot>,
     ) {
         if matches!(agg, AggKind::None) && !object && !shell {
             return;
@@ -7331,8 +7408,7 @@ impl<'a> Lowerer<'a> {
                 object,
                 shell,
                 walk,
-                nested_fields,
-                nested_payloads,
+                nested_slots,
                 nested_escaped: false,
             });
         }
@@ -7347,8 +7423,7 @@ impl<'a> Lowerer<'a> {
         object: bool,
         shell: bool,
         walk: bool,
-        nested_fields: Vec<(i64, MirTy)>,
-        nested_payloads: Vec<(u32, u32, MirTy)>,
+        nested_slots: Vec<OwnedNestedSlot>,
     ) {
         let snapshots = match agg {
             AggKind::Struct(snapshots) => snapshots.clone(),
@@ -7362,8 +7437,7 @@ impl<'a> Lowerer<'a> {
                 binding.object = object;
                 binding.shell = shell;
                 binding.walk = walk;
-                binding.nested_fields = nested_fields;
-                binding.nested_payloads = nested_payloads;
+                binding.nested_slots = nested_slots;
                 binding.nested_escaped = false;
                 return;
             }
@@ -7379,8 +7453,7 @@ impl<'a> Lowerer<'a> {
         object: bool,
         shell: bool,
         walk: bool,
-        nested_fields: &[(i64, MirTy)],
-        nested_payloads: &[(u32, u32, MirTy)],
+        nested_slots: &[OwnedNestedSlot],
     ) {
         let binding = AggBinding {
             slot,
@@ -7390,8 +7463,7 @@ impl<'a> Lowerer<'a> {
             object,
             shell,
             walk,
-            nested_fields: nested_fields.to_vec(),
-            nested_payloads: nested_payloads.to_vec(),
+            nested_slots: nested_slots.to_vec(),
             nested_escaped: false,
         };
         self.release_agg_binding(&binding);

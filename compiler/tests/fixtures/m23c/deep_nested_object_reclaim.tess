@@ -1,0 +1,168 @@
+// v0.5 M23C 51st slice: nested object blocks written by fresh constructor
+// initializers are owned at every depth. An unescaped root binding releases
+// its nested tree post-order: grandchildren first, then each nested object's
+// direct array shells and block, then the root's direct array shells and
+// block. Reading an object-valued field, assigning a field, returning a
+// projection or matching an enum marks the root leak-safe so the whole nested
+// tree stays alive while an alias may observe it. Borrowed sources and call
+// results stay process-lifetime.
+
+struct Leaf {
+    pub var a: Int,
+    pub var b: Int,
+}
+
+struct Mid {
+    pub var leaf: Leaf,
+    pub var tag: Int,
+}
+
+struct Root {
+    pub var mid: Mid,
+    pub var tag: Int,
+}
+
+struct ArrLeaf {
+    pub var items: [Int],
+    pub var x: Int,
+}
+
+struct ArrMid {
+    pub var leaf: ArrLeaf,
+    pub var xs: [Int],
+    pub var tag: Int,
+}
+
+struct ArrRoot {
+    pub var mid: ArrMid,
+    pub var xs: [Int],
+    pub var tag: Int,
+}
+
+enum Payload {
+    One(Leaf),
+    Empty,
+}
+
+struct Holder {
+    pub var item: Payload,
+    pub var tag: Int,
+}
+
+fn pick() -> Leaf {
+    let r = Root {
+        mid: Mid { leaf: Leaf { a: 19, b: 20 }, tag: 21 },
+        tag: 22,
+    };
+    return r.mid.leaf;
+}
+
+fn main() -> Unit {
+    // Two-level and three-level unread chains are owned and freed at exit.
+    {
+        let r = Root {
+            mid: Mid { leaf: Leaf { a: 1, b: 2 }, tag: 3 },
+            tag: 4,
+        };
+        print(format("two {}\n", r.tag));
+    }
+
+    // Direct array fields at every nested level are released with each block.
+    {
+        let r = ArrRoot {
+            mid: ArrMid {
+                leaf: ArrLeaf { items: [1, 2, 3], x: 5 },
+                xs: [4, 5],
+                tag: 6,
+            },
+            xs: [6, 7, 8],
+            tag: 9,
+        };
+        print(format("arrays {}\n", r.tag));
+    }
+
+    // A three-level enum payload chain frees its object payloads bottom-up.
+    {
+        let h = Holder {
+            item: Payload::One(Leaf { a: 5, b: 6 }),
+            tag: 7,
+        };
+        print(format("enum {}\n", h.tag));
+    }
+
+    // Nested built-in Option and Result payloads are owned recursively.
+    {
+        let o: Option<Option<Leaf>> = some(some(Leaf { a: 8, b: 9 }));
+        print("option\n");
+    }
+    {
+        let e: Result<Int, Leaf> = err(Leaf { a: 10, b: 11 });
+        print("result\n");
+    }
+
+    // Reading an object-valued field escapes the whole nested tree.
+    {
+        let r = Root {
+            mid: Mid { leaf: Leaf { a: 12, b: 13 }, tag: 14 },
+            tag: 15,
+        };
+        print(format("read {} {} {}\n", r.mid.tag, r.mid.leaf.a, r.tag));
+    }
+
+    // Matching a nested enum field escapes the root.
+    {
+        let h = Holder {
+            item: Payload::One(Leaf { a: 16, b: 17 }),
+            tag: 18,
+        };
+        match (h.item) {
+            case One(leaf) => {
+                print(format("match {} {} {}\n", leaf.a, leaf.b, h.tag));
+            }
+            case Empty => { print("match empty\n"); }
+        }
+    }
+
+    // Returning a nested projection hands an alias to the caller.
+    {
+        let p = pick();
+        print(format("return {} {}\n", p.a, p.b));
+    }
+
+    // Whole-root reassignment releases the old root; nested slots are not
+    // inherited by the new value (leak-safe).
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 23, b: 24 }, tag: 25 },
+            tag: 26,
+        };
+        r = Root {
+            mid: Mid { leaf: Leaf { a: 27, b: 28 }, tag: 29 },
+            tag: 30,
+        };
+        print(format("reassign {}\n", r.tag));
+    }
+
+    // A borrowed nested source is not owned by the root.
+    {
+        let leaf = Leaf { a: 31, b: 32 };
+        let r = Root {
+            mid: Mid { leaf: leaf, tag: 33 },
+            tag: 34,
+        };
+        print(format("borrow {} {} {}\n", r.mid.leaf.a, leaf.b, r.tag));
+    }
+
+    // A nested field assignment escapes the root.
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 35, b: 36 }, tag: 37 },
+            tag: 38,
+        };
+        r.mid = Mid { leaf: Leaf { a: 39, b: 40 }, tag: 41 };
+        print(format("assign {} {}\n", r.mid.tag, r.mid.leaf.b));
+    }
+
+    print("done\n");
+    return;
+}

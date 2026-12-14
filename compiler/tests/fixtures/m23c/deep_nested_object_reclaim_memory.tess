@@ -1,0 +1,78 @@
+// v0.5 M23C 51st slice: 1M iterations each build a three-level nested object
+// graph (root -> mid -> leaf) that is never read. Every block is owned and
+// released each pass, including the leaf at depth two. Without deep nested
+// block reclamation the 20-field leaf plus mid/root blocks (about 200 bytes
+// with allocator overhead) leak about 200 MiB and the run exceeds the 128 MiB
+// cap.
+
+struct BigLeaf {
+    pub var f0: Int,
+    pub var f1: Int,
+    pub var f2: Int,
+    pub var f3: Int,
+    pub var f4: Int,
+    pub var f5: Int,
+    pub var f6: Int,
+    pub var f7: Int,
+    pub var f8: Int,
+    pub var f9: Int,
+    pub var f10: Int,
+    pub var f11: Int,
+    pub var f12: Int,
+    pub var f13: Int,
+    pub var f14: Int,
+    pub var f15: Int,
+    pub var f16: Int,
+    pub var f17: Int,
+    pub var f18: Int,
+    pub var f19: Int,
+}
+
+struct BigMid {
+    pub var leaf: BigLeaf,
+    pub var tag: Int,
+}
+
+struct BigRoot {
+    pub var mid: BigMid,
+    pub var tag: Int,
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let r = BigRoot {
+            mid: BigMid {
+                leaf: BigLeaf {
+                    f0: i,
+                    f1: i + 1,
+                    f2: i + 2,
+                    f3: i + 3,
+                    f4: i + 4,
+                    f5: i + 5,
+                    f6: i + 6,
+                    f7: i + 7,
+                    f8: i + 8,
+                    f9: i + 9,
+                    f10: i + 10,
+                    f11: i + 11,
+                    f12: i + 12,
+                    f13: i + 13,
+                    f14: i + 14,
+                    f15: i + 15,
+                    f16: i + 16,
+                    f17: i + 17,
+                    f18: i + 18,
+                    f19: i + 19,
+                },
+                tag: 2,
+            },
+            tag: 1,
+        };
+        sum += r.tag;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

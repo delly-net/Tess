@@ -3039,3 +3039,106 @@ fn bootstrap_nested_object_reclaim_releases_under_memory_cap() {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "sum 1000000\n");
 }
+
+fn deep_nested_object_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("deep_nested_object_reclaim.tess")
+}
+
+fn deep_nested_object_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("deep_nested_object_reclaim_memory.tess")
+}
+
+const DEEP_NESTED_OBJECT_RECLAIM_OUTPUT: &str = "two 4\narrays 9\nenum 7\n\
+option\nresult\nread 14 12 15\nmatch 16 17 18\nreturn 19 20\nreassign 30\n\
+borrow 31 32 34\nassign 41 40\ndone\n";
+
+#[test]
+fn bootstrap_deep_nested_object_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("deep-nested-object-reclaim");
+    let source = deep_nested_object_reclaim_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the deep nested object fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap deep nested object build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap deep nested object app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), DEEP_NESTED_OBJECT_RECLAIM_OUTPUT);
+}
+
+#[test]
+fn bootstrap_deep_nested_object_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("deep-nested-object-reclaim-memory");
+    let source = deep_nested_object_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap deep nested object memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 1M iterations each build a three-level nested graph that is never read.
+    // Without deep nested block reclamation the run exceeds 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "sum 1000000\n");
+}

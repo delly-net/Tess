@@ -1,0 +1,46 @@
+/// M23C fifty-first-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/deep_nested_object_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 51st slice: nested object blocks written by fresh constructor\n// initializers are owned at every depth. An unescaped root binding releases\n// its nested tree post-order: grandchildren first, then each nested object's\n// direct array shells and block, then the root's direct array shells and\n// block. Reading an object-valued field, assigning a field, returning a\n// projection or matching an enum marks the root leak-safe so the whole nested\n// tree stays alive while an alias may observe it. Borrowed sources and call\n// results stay process-lifetime.\n\nstruct Leaf {\n    pub var a: Int,\n    pub var b: Int,\n}\n\nstruct Mid {\n    pub var leaf: Leaf,\n    pub var tag: Int,\n}\n\nstruct Root {\n    pub var mid: Mid,\n    pub var tag: Int,\n}\n\nstruct ArrLeaf {\n    pub var items: [Int],\n    pub var x: Int,\n}\n\nstruct ArrMid {\n    pub var leaf: ArrLeaf,\n    pub var xs: [Int],\n    pub var tag: Int,\n}\n\nstruct ArrRoot {\n    pub var mid: ArrMid,\n    pub var xs: [Int],\n    pub var tag: Int,\n}\n\nenum Payload {\n    One(Leaf),\n    Empty,\n}\n\nstruct Holder {\n    pub var item: Payload,\n    pub var tag: Int,\n}\n\nfn pick() -> Leaf {\n    let r = Root {\n        mid: Mid { leaf: Leaf { a: 19, b: 20 }, tag: 21 },\n        tag: 22,\n    };\n    return r.mid.leaf;\n}\n\nfn main() -> Unit {\n    // Two-level and three-level unread chains are owned and freed at exit.\n    {\n        let r = Root {\n            mid: Mid { leaf: Leaf { a: 1, b: 2 }, tag: 3 },\n            tag: 4,\n        };\n        print(format(\"two {}\\n\", r.tag));\n    }\n\n    // Direct array fields at every nested level are released with each block.\n    {\n        let r = ArrRoot {\n            mid: ArrMid {\n                leaf: ArrLeaf { items: [1, 2, 3], x: 5 },\n                xs: [4, 5],\n                tag: 6,\n            },\n            xs: [6, 7, 8],\n            tag: 9,\n        };\n        print(format(\"arrays {}\\n\", r.tag));\n    }\n\n    // A three-level enum payload chain frees its object payloads bottom-up.\n    {\n        let h = Holder {\n            item: Payload::One(Leaf { a: 5, b: 6 }),\n            tag: 7,\n        };\n        print(format(\"enum {}\\n\", h.tag));\n    }\n\n    // Nested built-in Option and Result payloads are owned recursively.\n    {\n        let o: Option<Option<Leaf>> = some(some(Leaf { a: 8, b: 9 }));\n        print(\"option\\n\");\n    }\n    {\n        let e: Result<Int, Leaf> = err(Leaf { a: 10, b: 11 });\n        print(\"result\\n\");\n    }\n\n    // Reading an object-valued field escapes the whole nested tree.\n    {\n        let r = Root {\n            mid: Mid { leaf: Leaf { a: 12, b: 13 }, tag: 14 },\n            tag: 15,\n        };\n        print(format(\"read {} {} {}\\n\", r.mid.tag, r.mid.leaf.a, r.tag));\n    }\n\n    // Matching a nested enum field escapes the root.\n    {\n        let h = Holder {\n            item: Payload::One(Leaf { a: 16, b: 17 }),\n            tag: 18,\n        };\n        match (h.item) {\n            case One(leaf) => {\n                print(format(\"match {} {} {}\\n\", leaf.a, leaf.b, h.tag));\n            }\n            case Empty => { print(\"match empty\\n\"); }\n        }\n    }\n\n    // Returning a nested projection hands an alias to the caller.\n    {\n        let p = pick();\n        print(format(\"return {} {}\\n\", p.a, p.b));\n    }\n\n    // Whole-root reassignment releases the old root; nested slots are not\n    // inherited by the new value (leak-safe).\n    {\n        var r = Root {\n            mid: Mid { leaf: Leaf { a: 23, b: 24 }, tag: 25 },\n            tag: 26,\n        };\n        r = Root {\n            mid: Mid { leaf: Leaf { a: 27, b: 28 }, tag: 29 },\n            tag: 30,\n        };\n        print(format(\"reassign {}\\n\", r.tag));\n    }\n\n    // A borrowed nested source is not owned by the root.\n    {\n        let leaf = Leaf { a: 31, b: 32 };\n        let r = Root {\n            mid: Mid { leaf: leaf, tag: 33 },\n            tag: 34,\n        };\n        print(format(\"borrow {} {} {}\\n\", r.mid.leaf.a, leaf.b, r.tag));\n    }\n\n    // A nested field assignment escapes the root.\n    {\n        var r = Root {\n            mid: Mid { leaf: Leaf { a: 35, b: 36 }, tag: 37 },\n            tag: 38,\n        };\n        r.mid = Mid { leaf: Leaf { a: 39, b: 40 }, tag: 41 };\n        print(format(\"assign {} {}\\n\", r.mid.tag, r.mid.leaf.b));\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
