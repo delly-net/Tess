@@ -4015,10 +4015,15 @@ impl<'a> Lowerer<'a> {
         let scrutinee_ty = self
             .expr_ty(&item.scrutinee, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown match value type", item.span))?;
-        // Payload bindings alias nested objects owned by the scrutinee; keep
-        // the root's nested shells leaked (v0.5 M23C 49th slice).
-        self.mark_nested_escape(&item.scrutinee);
         let scrutinee_ast_ty = self.table.get(&item.scrutinee);
+        // Payload bindings alias nested objects owned by the scrutinee; drop
+        // only the payload slot subtrees bound by arm patterns (v0.5 M23C
+        // 49th/56th slices).
+        self.mark_match_nested_escape(
+            &item.scrutinee,
+            scrutinee_ast_ty.as_ref(),
+            &item.arms,
+        );
         let join = self.new_block();
         let mut has_default = false;
 
@@ -6819,8 +6824,26 @@ impl<'a> Lowerer<'a> {
         let Some(target) = target else {
             return true;
         };
+        self.remove_nested_slot_targets(name, root_slot, &old_slots, &[target]);
+        true
+    }
+
+    /// Remove the union of `targets` and all their descendants from the
+    /// nested-object ledger of `name`, remapping kept parent indices (v0.5
+    /// M23C 55th/56th slices).
+    fn remove_nested_slot_targets(
+        &mut self,
+        name: &str,
+        root_slot: SlotId,
+        old_slots: &[OwnedNestedSlot],
+        targets: &[usize],
+    ) {
         let mut removed = vec![false; old_slots.len()];
-        removed[target] = true;
+        for &target in targets {
+            if let Some(flag) = removed.get_mut(target) {
+                *flag = true;
+            }
+        }
         for (index, slot) in old_slots.iter().enumerate() {
             let parent = slot.parent;
             if parent >= 0 && removed[parent as usize] {
@@ -6848,10 +6871,212 @@ impl<'a> Lowerer<'a> {
                 frame.aggs.iter_mut().find(|binding| binding.slot == root_slot)
             {
                 binding.nested_slots = next_slots;
-                return true;
+                return;
             }
         }
-        true
+    }
+
+    /// Mark the nested-object slots that enum `match` payload bindings may
+    /// alias leak-safe (v0.5 M23C 56th slice). Only payload slots bound by
+    /// some arm pattern (including nested pattern chains) are dropped; unbound
+    /// sibling payloads and ordinary field slots still release. Falls back to
+    /// `mark_nested_escape` for non-place scrutinees, non-enum base types and
+    /// patterns whose types cannot be resolved.
+    fn mark_match_nested_escape(
+        &mut self,
+        scrutinee_expr: &Expr,
+        scrutinee_ast_ty: Option<&Ty>,
+        arms: &[MatchArm],
+    ) {
+        if self.suppress_nested_escape {
+            return;
+        }
+        let Some((name, path)) = field_path_name(scrutinee_expr) else {
+            self.mark_nested_escape(scrutinee_expr);
+            return;
+        };
+        let Some(info) = self.lookup_var(&name) else {
+            return;
+        };
+        if !info.nested_owned {
+            return;
+        }
+        let info_ty = info.ty.clone();
+        let root_slot = info.slot;
+        let Some((old_slots, nested_escaped, _)) =
+            self.agg_binding_state(root_slot)
+        else {
+            return;
+        };
+        if nested_escaped || old_slots.is_empty() {
+            return;
+        }
+        let mut base_parent: i32 = -1;
+        let mut base_ty = info_ty;
+        if !path.is_empty() {
+            let mut cur_ty = base_ty.clone();
+            let mut steps: Vec<i64> = Vec::with_capacity(path.len());
+            for segment in &path {
+                if !self.is_struct_value(&cur_ty) {
+                    self.mark_nested_escape(scrutinee_expr);
+                    return;
+                }
+                let MirTy::Ptr(inner) = &cur_ty else {
+                    self.mark_nested_escape(scrutinee_expr);
+                    return;
+                };
+                let MirTy::Struct(type_name) = inner.as_ref() else {
+                    self.mark_nested_escape(scrutinee_expr);
+                    return;
+                };
+                let type_name = type_name.clone();
+                let Some(offset) = self.decls.field_offset(&type_name, segment)
+                else {
+                    self.mark_nested_escape(scrutinee_expr);
+                    return;
+                };
+                steps.push(offset);
+                let subst = self.field_subst_name(&type_name);
+                let Some(field_expr) = self.decls.field_type(&type_name, segment)
+                else {
+                    self.mark_nested_escape(scrutinee_expr);
+                    return;
+                };
+                let Ok(step_ty) =
+                    self.resolve_type_expr_subst(field_expr, &subst)
+                else {
+                    self.mark_nested_escape(scrutinee_expr);
+                    return;
+                };
+                cur_ty = step_ty;
+            }
+            let mut parent_slot: i32 = -1;
+            let mut found: Option<usize> = None;
+            for offset in steps {
+                let Some(index) = old_slots.iter().position(|slot| {
+                    slot.parent == parent_slot
+                        && slot.offset == offset
+                        && slot.index == 0
+                }) else {
+                    return;
+                };
+                found = Some(index);
+                parent_slot = index as i32;
+            }
+            let Some(index) = found else {
+                return;
+            };
+            base_parent = index as i32;
+            base_ty = cur_ty;
+        }
+        let MirTy::Ptr(inner) = &base_ty else {
+            self.mark_nested_escape(scrutinee_expr);
+            return;
+        };
+        let MirTy::Enum(enum_name) = inner.as_ref() else {
+            self.mark_nested_escape(scrutinee_expr);
+            return;
+        };
+        let enum_name = enum_name.clone();
+        let mut targets: Vec<usize> = Vec::new();
+        for arm in arms {
+            let Some(pattern) = &arm.pattern else {
+                continue;
+            };
+            if !self.collect_match_pattern_targets(
+                pattern,
+                &enum_name,
+                scrutinee_ast_ty,
+                base_parent,
+                &old_slots,
+                &mut targets,
+            ) {
+                self.mark_nested_escape(scrutinee_expr);
+                return;
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        self.remove_nested_slot_targets(&name, root_slot, &old_slots, &targets);
+    }
+
+    /// Collect nested-object slot targets bound by one match pattern (v0.5
+    /// M23C 56th slice). Returns `false` when the pattern or payload types
+    /// cannot be resolved so the caller falls back conservatively.
+    fn collect_match_pattern_targets(
+        &self,
+        pattern: &Pattern,
+        enum_name: &str,
+        scrutinee_ast_ty: Option<&Ty>,
+        parent_slot: i32,
+        old_slots: &[OwnedNestedSlot],
+        targets: &mut Vec<usize>,
+    ) -> bool {
+        match &pattern.kind {
+            PatternKind::Wildcard
+            | PatternKind::None
+            | PatternKind::Literal(_) => true,
+            PatternKind::Error => false,
+            PatternKind::Variant { name, args } => {
+                let Some(tag) = self.decls.enum_tag(enum_name, &name.name)
+                else {
+                    return false;
+                };
+                let Some(arg_patterns) = args else {
+                    return true;
+                };
+                let Some(payload_types) = self.variant_payload_types(
+                    enum_name,
+                    &name.name,
+                    scrutinee_ast_ty,
+                ) else {
+                    return false;
+                };
+                if payload_types.len() != arg_patterns.len() {
+                    return false;
+                }
+                for (index, arg) in arg_patterns.iter().enumerate() {
+                    let slot_index = old_slots.iter().position(|slot| {
+                        slot.parent == parent_slot
+                            && slot.offset == tag as i64
+                            && slot.index == index as u32
+                    });
+                    if self.pattern_is_nested(arg, &payload_types[index]) {
+                        let MirTy::Ptr(inner) = &payload_types[index] else {
+                            return false;
+                        };
+                        let MirTy::Enum(inner_name) = inner.as_ref() else {
+                            return false;
+                        };
+                        let inner_name = inner_name.clone();
+                        if let Some(slot_index) = slot_index {
+                            if !self.collect_match_pattern_targets(
+                                arg,
+                                &inner_name,
+                                None,
+                                slot_index as i32,
+                                old_slots,
+                                targets,
+                            ) {
+                                return false;
+                            }
+                        }
+                    } else {
+                        match &arg.kind {
+                            PatternKind::Variant { args: None, .. } => {
+                                if let Some(slot_index) = slot_index {
+                                    targets.push(slot_index);
+                                }
+                            }
+                            PatternKind::Wildcard => {}
+                            _ => return false,
+                        }
+                    }
+                }
+                true
+            }
+        }
     }
 
     /// Release the nested object slots directly below `parent`: struct parents

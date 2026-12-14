@@ -1,0 +1,62 @@
+// v0.5 M23C 56th slice memory fixture: 1M iterations construct a loop-scoped
+// enum with one bound Leaf payload and two unbound Bulk payloads. The match
+// drops only the bound Leaf slot; both sibling Bulk payloads and the root
+// release every pass. Without payload-slot precision (whole-tree escape) the
+// loop exceeds 128 MiB.
+
+struct Leaf {
+    pub var a: Int,
+}
+
+struct Bulk {
+    pub var a: Int,
+    pub var b: Int,
+    pub var c: Int,
+    pub var d: Int,
+    pub var e: Int,
+    pub var f: Int,
+    pub var g: Int,
+    pub var h: Int,
+}
+
+enum Quad {
+    Four(Leaf, Bulk, Bulk),
+    Zero,
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        var q = Quad::Four(
+            Leaf { a: i },
+            Bulk {
+                a: i,
+                b: i,
+                c: i,
+                d: i,
+                e: i,
+                f: i,
+                g: i,
+                h: i,
+            },
+            Bulk {
+                a: i,
+                b: i,
+                c: i,
+                d: i,
+                e: i,
+                f: i,
+                g: i,
+                h: i,
+            },
+        );
+        match (q) {
+            case Four(leaf, _, _) => { sum += leaf.a; }
+            case Zero => {}
+        }
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

@@ -8059,3 +8059,165 @@ fn bootstrap_nested_field_escape_releases_under_memory_cap() {
         "sum 999999000000\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// M23C fifty-sixth slice: payload-slot precise enum match escape marking
+// ---------------------------------------------------------------------------
+
+fn match_payload_escape_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("match_payload_escape.tess")
+}
+
+fn match_payload_escape_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("match_payload_escape_memory.tess")
+}
+
+const MATCH_PAYLOAD_ESCAPE_OUTPUT: &str = "pair 1 2\noption 5 6\n\
+result 7 8\nnested 9 10\nnested-wild\nallwild\nscalar 17\n\
+field 20 21 24\npath 26 27 28\nquad 31 32\ncall 90 91\ndone\n";
+
+#[test]
+fn bootstrap_match_payload_escape_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("match-payload-escape-mir");
+    let source = match_payload_escape_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the match payload escape fixture"
+    );
+}
+
+#[test]
+fn bootstrap_match_payload_escape_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("match-payload-escape-asm");
+    let source = match_payload_escape_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the match payload escape fixture"
+    );
+}
+
+#[test]
+fn bootstrap_match_payload_escape_win64_asm_matches_reference() {
+    let dir = temp_dir("match-payload-escape-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver(
+        "m23c_selfcheck_match_payload_escape_win64.tess",
+        &driver,
+    );
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(
+        &match_payload_escape_fixture(),
+        "x86_64-pc-windows-msvc",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the match payload escape fixture"
+    );
+}
+
+#[test]
+fn bootstrap_match_payload_escape_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("match-payload-escape-run");
+    let source = match_payload_escape_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, MATCH_PAYLOAD_ESCAPE_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        MATCH_PAYLOAD_ESCAPE_OUTPUT
+    );
+}
+
+#[test]
+fn bootstrap_match_payload_escape_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("match-payload-escape-deterministic");
+    let source = match_payload_escape_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(
+        first_mir, second_mir,
+        "bootstrap MIR is not deterministic"
+    );
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+#[test]
+fn bootstrap_match_payload_escape_releases_under_memory_cap() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("match-payload-escape-memory");
+    let source = match_payload_escape_memory_fixture();
+    let app = dir.join("app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 1M loop-scoped iterations each bind only the Leaf payload of a three
+    // payload enum; both sibling Bulk payloads and the root must release every
+    // pass or the run exceeds 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 499999500000\n"
+    );
+}

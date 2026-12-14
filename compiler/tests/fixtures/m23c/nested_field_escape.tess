@@ -1,8 +1,8 @@
 // v0.5 M23C 55th slice: nested object escape marking is slot-precise.
 // Reading an object-valued field, taking a field address or returning a field
 // projection removes only the aliased slot subtree from the ownership ledger;
-// sibling nested objects and the root still release. Whole-root escapes
-// (match on a root, index places) keep the legacy tree escape.
+// sibling nested objects and the root still release. Non-field places
+// (index places, other non-field places) keep the legacy tree escape.
 
 struct Leaf {
     pub var a: Int,
@@ -169,7 +169,7 @@ fn main() -> Unit {
         print(format("call {} {} {}\n", alias.a, t.right.a, t.left.b));
     }
 
-    // 9. Whole-root match scrutinee keeps the legacy tree escape.
+    // 9. Enum match drops only the payload slot bound by the arm pattern.
     {
         var o = some(Leaf { a: 80, b: 81 });
         match (o) {

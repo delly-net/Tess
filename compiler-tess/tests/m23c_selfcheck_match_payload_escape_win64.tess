@@ -1,0 +1,46 @@
+/// M23C fifty-sixth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/match_payload_escape.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 56th slice: enum match escape marking is payload-slot precise.\n// Matching an enum removes only the payload slots bound by arm patterns from\n// the scrutinee's nested object ledger; unbound sibling payloads and ordinary\n// struct field slots still release at scope exit. Nested pattern chains locate\n// inner payload slots; wildcard unit tests bind nothing and escape nothing.\n\nstruct Leaf {\n    pub var a: Int,\n    pub var b: Int,\n}\n\nstruct Bulk {\n    pub var x: Int,\n    pub var y: Int,\n}\n\nenum Pair {\n    Both(Leaf, Bulk),\n    Empty,\n}\n\nenum Mixed {\n    Has(Int, Bulk),\n    Missing,\n}\n\nenum InnerWrap {\n    Has(Leaf),\n    Empty,\n}\n\nenum OuterWrap {\n    Wrap(InnerWrap),\n    Nothing,\n}\n\nenum Quad {\n    Four(Leaf, Bulk, Bulk),\n    Zero,\n}\n\nstruct Holder {\n    pub var item: Pair,\n    pub var bulk: Bulk,\n}\n\nstruct OptMid {\n    pub var opt: Option<Leaf>,\n    pub var bulk: Bulk,\n}\n\nstruct OptRoot {\n    pub var mid: OptMid,\n    pub var tag: Int,\n}\n\nfn pick_pair() -> Pair {\n    return Pair::Both(Leaf { a: 90, b: 91 }, Bulk { x: 92, y: 93 });\n}\n\nfn main() -> Unit {\n    // 1. Binding one payload drops only that slot subtree; the sibling Bulk\n    // payload stays owned and releases with the root at scope exit.\n    {\n        let p = Pair::Both(Leaf { a: 1, b: 2 }, Bulk { x: 3, y: 4 });\n        match (p) {\n            case Both(leaf, _) => {\n                print(format(\"pair {} {}\\n\", leaf.a, leaf.b));\n            }\n            case Empty => { print(\"pair empty\\n\"); }\n        }\n    }\n\n    // 2. Built-in Option payload binding.\n    {\n        let o: Option<Leaf> = some(Leaf { a: 5, b: 6 });\n        match (o) {\n            case some(leaf) => {\n                print(format(\"option {} {}\\n\", leaf.a, leaf.b));\n            }\n            case none => { print(\"option none\\n\"); }\n        }\n    }\n\n    // 3. Built-in Result payload binding.\n    {\n        let r: Result<Leaf, Bulk> = err(Bulk { x: 7, y: 8 });\n        match (r) {\n            case ok(leaf) => {\n                print(format(\"result ok {} {}\\n\", leaf.a, leaf.b));\n            }\n            case err(bulk) => {\n                print(format(\"result {} {}\\n\", bulk.x, bulk.y));\n            }\n        }\n    }\n\n    // 4. Nested pattern chain binds the inner object payload; the outer enum\n    // payload block still releases while the aliased inner leaf leaks safely.\n    {\n        let w = OuterWrap::Wrap(InnerWrap::Has(Leaf { a: 9, b: 10 }));\n        match (w) {\n            case Wrap(Has(leaf)) => {\n                print(format(\"nested {} {}\\n\", leaf.a, leaf.b));\n            }\n            case Wrap(Empty) => { print(\"nested empty\\n\"); }\n            case Nothing => { print(\"nested nothing\\n\"); }\n        }\n    }\n\n    // 5. Nested pattern with a wildcard inner payload binds no object and\n    // releases the whole fresh tree.\n    {\n        let w = OuterWrap::Wrap(InnerWrap::Has(Leaf { a: 11, b: 12 }));\n        match (w) {\n            case Wrap(Has(_)) => { print(\"nested-wild\\n\"); }\n            case Wrap(Empty) => { print(\"nested-wild empty\\n\"); }\n            case Nothing => { print(\"nested-wild nothing\\n\"); }\n        }\n    }\n\n    // 6. All-wildcard arm binds nothing; every payload slot stays owned and frees.\n    {\n        let p = Pair::Both(Leaf { a: 13, b: 14 }, Bulk { x: 15, y: 16 });\n        match (p) {\n            case Both(_, _) => { print(\"allwild\\n\"); }\n            case Empty => { print(\"allwild empty\\n\"); }\n        }\n    }\n\n    // 7. Scalar payload binding does not escape an object payload of the same\n    // variant.\n    {\n        let m = Mixed::Has(17, Bulk { x: 18, y: 19 });\n        match (m) {\n            case Has(n, _) => { print(format(\"scalar {}\\n\", n)); }\n            case Missing => { print(\"scalar missing\\n\"); }\n        }\n    }\n\n    // 8. Field-path scrutinee: only the bound payload slot under the field is\n    // dropped; the sibling payload and other struct fields still release.\n    {\n        let h = Holder {\n            item: Pair::Both(Leaf { a: 20, b: 21 }, Bulk { x: 22, y: 23 }),\n            bulk: Bulk { x: 24, y: 25 },\n        };\n        match (h.item) {\n            case Both(leaf, _) => {\n                print(format(\"field {} {} {}\\n\", leaf.a, leaf.b, h.bulk.x));\n            }\n            case Empty => { print(\"field empty\\n\"); }\n        }\n    }\n\n    // 9. Nested field-path scrutinee (`r.mid.opt`) resolves the base slot and\n    // drops only the Option payload; sibling fields still release.\n    {\n        let r = OptRoot {\n            mid: OptMid {\n                opt: some(Leaf { a: 26, b: 27 }),\n                bulk: Bulk { x: 28, y: 29 },\n            },\n            tag: 30,\n        };\n        match (r.mid.opt) {\n            case some(leaf) => {\n                print(format(\"path {} {} {}\\n\", leaf.a, leaf.b, r.mid.bulk.x));\n            }\n            case none => { print(\"path none\\n\"); }\n        }\n    }\n\n    // 10. Multiple sibling object payloads: binding one keeps the remaining\n    // sibling payloads releasable.\n    {\n        let q = Quad::Four(\n            Leaf { a: 31, b: 32 },\n            Bulk { x: 33, y: 34 },\n            Bulk { x: 35, y: 36 },\n        );\n        match (q) {\n            case Four(leaf, _, _) => {\n                print(format(\"quad {} {}\\n\", leaf.a, leaf.b));\n            }\n            case Zero => { print(\"quad zero\\n\"); }\n        }\n    }\n\n    // 11. Call-result scrutinee keeps the conservative fallback (no ledger).\n    {\n        match (pick_pair()) {\n            case Both(leaf, _) => {\n                print(format(\"call {} {}\\n\", leaf.a, leaf.b));\n            }\n            case Empty => { print(\"call empty\\n\"); }\n        }\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

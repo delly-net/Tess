@@ -3840,6 +3840,269 @@ fn mark_struct_escape(self: &var Self, expr: ast::Expr) -> Unit {
     return;
 }
 
+/// Find the nested slot index matching `(parent, offset/tag, payload index)`,
+/// or `-1`. Mirrors the reference ledger lookup (v0.5 M23C 56th slice).
+pub fn find_nested_slot(self: &var Self, parents: [Int], offsets: [Int],
+        indices: [Int], parent: Int, offset: Int, index: Int) -> Int {
+    var i = 0;
+    while (i < parents.len()) {
+        if (parents[i] == parent && offsets[i] == offset
+            && indices[i] == index) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+/// Remove the union of `targets` and all their descendants from the nested
+/// slot ledger of `self.vars[var_index]`, remapping kept parent indices (v0.5
+/// M23C 55th/56th slices). Mirrors `Lowerer::remove_nested_slot_targets`.
+fn remove_nested_target_slots(self: &var Self, var_index: Int,
+        targets: [Int]) -> Unit {
+    let old_parents = self.vars[var_index].nested_parents;
+    let old_offsets = self.vars[var_index].nested_offsets;
+    let old_indices = self.vars[var_index].nested_indices;
+    let old_tys = self.vars[var_index].nested_tys;
+    let old_count = old_parents.len();
+    var removed: [Bool] = [];
+    var i = 0;
+    while (i < old_count) {
+        removed.push(false);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < targets.len()) {
+        let target = targets[i];
+        if (target >= 0 && target < old_count) {
+            removed[target] = true;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < old_count) {
+        let p = old_parents[i];
+        if (p >= 0 && removed[p]) {
+            removed[i] = true;
+        }
+        i = i + 1;
+    }
+    var remap: [Int] = [];
+    i = 0;
+    while (i < old_count) {
+        remap.push(-1);
+        i = i + 1;
+    }
+    var next_parents: [Int] = [];
+    var next_offsets: [Int] = [];
+    var next_indices: [Int] = [];
+    var next_tys: [mir::MirTy] = [];
+    i = 0;
+    while (i < old_count) {
+        if (!removed[i]) {
+            let p = old_parents[i];
+            var np = -1;
+            if (p >= 0) {
+                np = remap[p];
+            }
+            remap[i] = next_parents.len();
+            next_parents.push(np);
+            next_offsets.push(old_offsets[i]);
+            next_indices.push(old_indices[i]);
+            next_tys.push(old_tys[i]);
+        }
+        i = i + 1;
+    }
+    self.vars[var_index].nested_parents = next_parents;
+    self.vars[var_index].nested_offsets = next_offsets;
+    self.vars[var_index].nested_indices = next_indices;
+    self.vars[var_index].nested_tys = next_tys;
+    return;
+}
+
+/// Collect nested object slot targets bound by one match pattern (v0.5 M23C
+/// 56th slice). Returns false when the pattern or payload types cannot be
+/// resolved so the caller falls back conservatively. Mirrors
+/// `Lowerer::collect_match_pattern_targets`.
+fn collect_match_pattern_targets(self: &var Self, pattern: ast::Pattern,
+        enum_name: String, parent_slot: Int, old_parents: [Int],
+        old_offsets: [Int], old_indices: [Int],
+        targets: &var [Int]) -> Bool {
+    match (pattern.kind) {
+        case PWildcard => { return true; }
+        case PNone => { return true; }
+        case PLiteral(_) => { return true; }
+        case PError => { return false; }
+        case PVariant(name, args_opt) => {
+            let base = enum_base_name(enum_name);
+            var tag_value = 0 - 1;
+            var payload_tys: [mir::MirTy]? = none;
+            if (base == "Option" || base == "Result") {
+                tag_value = builtin_enum_variant_index(base, name.name);
+                if (tag_value < 0) { return false; }
+                payload_tys = builtin_variant_payload_types(enum_name,
+                    name.name);
+            } else {
+                match (find_enum(self.enums, base)) {
+                    case none => { return false; }
+                    case some(info) => {
+                        tag_value = enum_variant_index(info, name.name);
+                        if (tag_value < 0) { return false; }
+                        payload_tys = enum_payload_types(info, name.name,
+                            self.structs, self.enums);
+                    }
+                }
+            }
+            match (payload_tys) {
+                case none => { return false; }
+                case some(types) => {
+                    match (args_opt) {
+                        case none => { return true; }
+                        case some(arg_patterns) => {
+                            if (types.len() != arg_patterns.len()) {
+                                return false;
+                            }
+                            var pi = 0;
+                            while (pi < arg_patterns.len()) {
+                                let arg = arg_patterns[pi];
+                                let slot_index = self.find_nested_slot(old_parents,
+                                    old_offsets, old_indices, parent_slot,
+                                    tag_value, pi);
+                                if (self.pattern_is_nested(arg, types[pi])) {
+                                    if (slot_index >= 0) {
+                                        var inner_name = "";
+                                        match (enum_type_name(types[pi])) {
+                                            case some(canonical) => {
+                                                inner_name = canonical;
+                                            }
+                                            case none => { return false; }
+                                        }
+                                        if (!self.collect_match_pattern_targets(
+                                                arg, inner_name, slot_index,
+                                                old_parents, old_offsets,
+                                                old_indices, targets)) {
+                                            return false;
+                                        }
+                                    }
+                                } else {
+                                    match (arg.kind) {
+                                        case PVariant(binding, binding_args) => {
+                                            match (binding_args) {
+                                                case none => {
+                                                    if (slot_index >= 0) {
+                                                        targets.push(slot_index);
+                                                    }
+                                                }
+                                                case some(_) => { return false; }
+                                            }
+                                        }
+                                        case PWildcard => {}
+                                        default => { return false; }
+                                    }
+                                }
+                                pi = pi + 1;
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        default => { return false; }
+    }
+    return false;
+}
+
+/// Mark the nested object slots that enum `match` payload bindings may alias
+/// leak-safe (v0.5 M23C 56th slice). Only payload slots bound by some arm
+/// pattern are dropped; unbound sibling payloads and ordinary field slots
+/// still release. Mirrors `Lowerer::mark_match_nested_escape`.
+fn mark_match_nested_escape(self: &var Self, scrutinee_expr: ast::Expr,
+        arms: [ast::MatchArm]) -> Unit {
+    if (self.suppress_nested_escape) {
+        return;
+    }
+    var name = "";
+    match (root_path_name(scrutinee_expr)) {
+        case some(value) => { name = value; }
+        case none => { return; }
+    }
+    let index = self.find_var_index(name);
+    if (index < 0) {
+        return;
+    }
+    if (self.vars[index].nested_parents.len() == 0) {
+        return;
+    }
+    if (self.vars[index].nested_escaped) {
+        return;
+    }
+    var path: [String] = [];
+    if (!self.collect_field_path(scrutinee_expr, &var path)) {
+        self.mark_nested_escape(scrutinee_expr);
+        return;
+    }
+    var base_parent = 0 - 1;
+    var base_ty = self.vars[index].ty;
+    if (path.len() > 0) {
+        var step_offsets: [Int] = [];
+        var step_tys: [mir::MirTy] = [];
+        if (!self.resolve_struct_field_path(base_ty, path,
+                &var step_offsets, &var step_tys)) {
+            self.mark_nested_escape(scrutinee_expr);
+            return;
+        }
+        let old_parents = self.vars[index].nested_parents;
+        let old_offsets = self.vars[index].nested_offsets;
+        let old_indices = self.vars[index].nested_indices;
+        var cur_parent = 0 - 1;
+        var pi = 0;
+        while (pi < path.len()) {
+            let found = self.find_nested_slot(old_parents, old_offsets, old_indices,
+                cur_parent, step_offsets[pi], 0);
+            if (found < 0) {
+                return;
+            }
+            cur_parent = found;
+            base_parent = found;
+            pi = pi + 1;
+        }
+        base_ty = step_tys[step_tys.len() - 1];
+    }
+    var enum_name = "";
+    match (enum_type_name(base_ty)) {
+        case some(canonical) => { enum_name = canonical; }
+        case none => {
+            self.mark_nested_escape(scrutinee_expr);
+            return;
+        }
+    }
+    let old_parents = self.vars[index].nested_parents;
+    let old_offsets = self.vars[index].nested_offsets;
+    let old_indices = self.vars[index].nested_indices;
+    var targets: [Int] = [];
+    var ai = 0;
+    while (ai < arms.len()) {
+        match (arms[ai].pattern) {
+            case none => {}
+            case some(pattern) => {
+                if (!self.collect_match_pattern_targets(pattern, enum_name,
+                        base_parent, old_parents, old_offsets, old_indices,
+                        &var targets)) {
+                    self.mark_nested_escape(scrutinee_expr);
+                    return;
+                }
+            }
+        }
+        ai = ai + 1;
+    }
+    if (targets.len() == 0) {
+        return;
+    }
+    self.remove_nested_target_slots(index, targets);
+    return;
+}
+
 /// Mark the binding rooted at `expr` leak-safe for nested object shells (v0.5
 /// M23C 49th/55th slices). A field path removes only its target slot subtree
 /// from the ownership ledger so sibling subtrees still release; the whole
@@ -12651,9 +12914,10 @@ pub fn lower_match(
             return;
         }
     }
-    // Payload bindings alias nested objects owned by the scrutinee; keep the
-    // root's nested shells leaked (v0.5 M23C 49th slice).
-    self.mark_nested_escape(scrutinee_expr);
+    // Payload bindings alias nested objects owned by the scrutinee; drop only
+    // the payload slot subtrees bound by arm patterns (v0.5 M23C 49th/56th
+    // slices).
+    self.mark_match_nested_escape(scrutinee_expr, arms);
     let join = self.new_block();
     var has_default = false;
     let arm_count = arms.len();
