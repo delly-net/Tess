@@ -868,6 +868,10 @@ struct VarInfo {
     /// `install_params` and release it at function exit (44th slice);
     /// `&[T]`, `for` bindings and match payloads keep this false.
     owned_shell: bool,
+    /// True when the binding owns one nested object slot created by a fresh
+    /// constructor initializer (v0.5 M23C 49th slice). Any read/assignment of
+    /// that nested object marks the binding leak-safe.
+    nested_owned: bool,
 }
 
 /// Aggregate-carried `Map` ownership for one binding (M23C 38th/39th slices).
@@ -948,6 +952,27 @@ struct AggBinding {
     /// The binding was recorded with `AggKind::Array` and released its buffer
     /// (and aggregate elements) through the aggregate branch.
     walk: bool,
+    /// One-level nested object slots created by fresh constructor
+    /// initializers: `(field offset, field type)` for struct roots (v0.5
+    /// M23C 49th slice).
+    nested_fields: Vec<(i64, MirTy)>,
+    /// One-level nested object payload slots created by fresh constructor
+    /// payloads: `(tag, payload index, payload type)` for enum roots (v0.5
+    /// M23C 49th slice).
+    nested_payloads: Vec<(u32, u32, MirTy)>,
+    /// A nested object slot was read into an alias or mutated; its direct
+    /// array shells stay leaked (v0.5 M23C 49th slice).
+    nested_escaped: bool,
+}
+
+/// One-level nested object slots whose direct array shells are owned by a
+/// binding initialized from a fresh constructor (v0.5 M23C 49th slice).
+#[derive(Clone, Default)]
+struct OwnedNested {
+    /// `(field offset, field type)` for a struct root.
+    fields: Vec<(i64, MirTy)>,
+    /// `(tag, payload index, payload type)` for an enum root.
+    payloads: Vec<(u32, u32, MirTy)>,
 }
 
 struct LoopContext {
@@ -2241,6 +2266,7 @@ impl<'a> Lowerer<'a> {
                         escaped: false,
                         owned_obj: false,
                         owned_shell,
+                        nested_owned: false,
                     },
                 );
         }
@@ -2748,6 +2774,13 @@ impl<'a> Lowerer<'a> {
                 // so a tracked array taken from a call is not owned.
                 let owned_shell =
                     self.shell_owned_expr(&item.value, &ty, composite);
+                // Fresh nested object initializers transfer their direct array
+                // fields/payloads to this binding (v0.5 M23C 49th slice).
+                let nested = if owned_obj {
+                    self.owned_nested_slots(&item.value, &ty)
+                } else {
+                    OwnedNested::default()
+                };
                 if self.is_object_value(&ty) && !owned_obj
                     && direct_path_name(&item.value).is_some()
                 {
@@ -2782,6 +2815,8 @@ impl<'a> Lowerer<'a> {
                         escaped: false,
                         owned_obj,
                         owned_shell,
+                        nested_owned: !nested.fields.is_empty()
+                            || !nested.payloads.is_empty(),
                     },
                 );
                 // Copying a borrowed `Map` adds one owner; a call result is
@@ -2802,6 +2837,8 @@ impl<'a> Lowerer<'a> {
                         owned_obj,
                         owned_shell,
                         matches!(agg, AggKind::Array),
+                        nested.fields.clone(),
+                        nested.payloads.clone(),
                     );
                 }
                 let addr = self.emit_stack_addr(slot, ty.clone(), item.span);
@@ -2898,6 +2935,12 @@ impl<'a> Lowerer<'a> {
                             } else {
                                 value = self.borrow_carried_value(value, &hint);
                             }
+                        }
+                        // Returning an object-valued projection hands an alias
+                        // to the caller; nested shells stay leaked (v0.5 M23C
+                        // 49th slice).
+                        if self.is_object_value(&hint) {
+                            self.mark_nested_escape(expr);
                         }
                         self.release_aggs_for_return(skip_slot);
                         self.release_maps_for_return(skip_slot);
@@ -3166,6 +3209,8 @@ impl<'a> Lowerer<'a> {
                             old_obj,
                             old_shell,
                             old_walk,
+                            &[],
+                            &[],
                         );
                     }
                     if let Some(info) = self.lookup_var_mut(name) {
@@ -3173,6 +3218,9 @@ impl<'a> Lowerer<'a> {
                         info.escaped = outer_control;
                         info.owned_obj = owned_obj;
                         info.owned_shell = owned_shell;
+                        // Nested slots are not inherited across a whole-value
+                        // reassignment (v0.5 M23C 49th slice, leak-safe).
+                        info.nested_owned = false;
                     }
                     self.update_agg_binding(
                         slot,
@@ -3181,6 +3229,8 @@ impl<'a> Lowerer<'a> {
                         owned_obj,
                         owned_shell,
                         matches!(kind, AggKind::Array),
+                        Vec::new(),
+                        Vec::new(),
                     );
                     if outer_control {
                         self.mark_agg_escaped(slot);
@@ -3220,6 +3270,9 @@ impl<'a> Lowerer<'a> {
                 Ok((addr, ty))
             }
             ExprKind::Field { receiver, field } => {
+                // A field write may replace an owned nested object, so its
+                // nested shells stay leak-safe (v0.5 M23C 49th slice).
+                self.mark_nested_escape(receiver);
                 let mut base = self.lower_expr(receiver, None)?;
                 let mut base_ty = self.actual_ty(receiver).ok_or_else(|| {
                     Diagnostic::error("E4008", "unknown field receiver type", expr.span)
@@ -3403,6 +3456,7 @@ impl<'a> Lowerer<'a> {
                 escaped: false,
                 owned_obj: false,
                 owned_shell: false,
+                nested_owned: false,
             },
         );
         let var_addr = self.emit_stack_addr(slot, MirTy::I64, item.span);
@@ -3545,6 +3599,8 @@ impl<'a> Lowerer<'a> {
                 false,
                 true,
                 matches!(kind, AggKind::Array),
+                Vec::new(),
+                Vec::new(),
             );
             iter_shell = true;
         }
@@ -3568,6 +3624,7 @@ impl<'a> Lowerer<'a> {
                 escaped: false,
                 owned_obj: false,
                 owned_shell: false,
+                nested_owned: false,
             },
         );
         let zero = self.temp();
@@ -3692,6 +3749,9 @@ impl<'a> Lowerer<'a> {
         let scrutinee_ty = self
             .expr_ty(&item.scrutinee, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown match value type", item.span))?;
+        // Payload bindings alias nested objects owned by the scrutinee; keep
+        // the root's nested shells leaked (v0.5 M23C 49th slice).
+        self.mark_nested_escape(&item.scrutinee);
         let scrutinee_ast_ty = self.table.get(&item.scrutinee);
         let join = self.new_block();
         let mut has_default = false;
@@ -3968,6 +4028,7 @@ impl<'a> Lowerer<'a> {
                         escaped: false,
                         owned_obj: false,
                         owned_shell: false,
+                        nested_owned: false,
                     },
                 );
                 if owned_map {
@@ -3983,6 +4044,8 @@ impl<'a> Lowerer<'a> {
                         false,
                         false,
                         false,
+                        Vec::new(),
+                        Vec::new(),
                     );
                 }
             }
@@ -6243,6 +6306,244 @@ impl<'a> Lowerer<'a> {
         out
     }
 
+    /// True when a nested object type directly owns at least one array shell
+    /// (v0.5 M23C 49th slice). Slots without direct arrays are not recorded so
+    /// existing MIR stays byte-identical.
+    fn nested_has_direct_arrays(&self, ty: &MirTy) -> bool {
+        if self.is_struct_value(ty) {
+            return !self.struct_array_fields(ty).is_empty();
+        }
+        if matches!(ty, MirTy::Ptr(inner) if matches!(inner.as_ref(), MirTy::Enum(_))) {
+            return !self.enum_array_payloads(ty).is_empty();
+        }
+        false
+    }
+
+    /// One-level nested object slots owned by a binding initialized from a
+    /// fresh constructor (v0.5 M23C 49th slice). Only initializers that are
+    /// themselves fresh constructors transfer ownership; borrowed sources and
+    /// call results stay shared/leaked. Struct roots record direct
+    /// object-valued fields, enum roots record fresh object payloads.
+    fn owned_nested_slots(&self, expr: &Expr, ty: &MirTy) -> OwnedNested {
+        let mut out = OwnedNested::default();
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.owned_nested_slots(inner, ty),
+            ExprKind::StructLiteral { ty: path, fields } => {
+                if !self.is_struct_value(ty) {
+                    return out;
+                }
+                let Some(name) = path.segments.last().map(|ident| ident.name.clone()) else {
+                    return out;
+                };
+                let Some(definition) = self.decls.struct_def(&name) else {
+                    return out;
+                };
+                // Use the canonical `Name<args>` from the MIR type so generic
+                // field types substitute like `lower_struct_literal`.
+                let canonical = match ty {
+                    MirTy::Ptr(inner) => match inner.as_ref() {
+                        MirTy::Struct(name) => Some(name.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let subst = match canonical {
+                    Some(name) => self.field_subst_name(&name),
+                    None => self.field_subst(self.table.get(expr)),
+                };
+                for (index, (field_name, field_ty, default)) in
+                    definition.fields.iter().enumerate()
+                {
+                    let Ok(field_ty) = self.resolve_type_expr_subst(field_ty, &subst)
+                    else {
+                        continue;
+                    };
+                    if !self.is_object_value(&field_ty) {
+                        continue;
+                    }
+                    let init = fields
+                        .iter()
+                        .find(|init| &init.name.name == field_name)
+                        .map(|init| &init.value)
+                        .or(default.as_ref());
+                    let Some(init) = init else {
+                        continue;
+                    };
+                    if self.fresh_object_expr(init)
+                        && self.nested_has_direct_arrays(&field_ty)
+                    {
+                        out.fields.push(((index as i64) * 8, field_ty));
+                    }
+                }
+                out
+            }
+            ExprKind::Call { callee, args } => {
+                let ExprKind::Path(path) = &callee.kind else {
+                    return out;
+                };
+                let tag = if path.segments.len() == 1 {
+                    match path.segments[0].name.as_str() {
+                        "some" | "ok" => 0,
+                        "err" => 1,
+                        _ => return out,
+                    }
+                } else {
+                    let enum_name =
+                        path.segments[path.segments.len() - 2].name.clone();
+                    let variant = path
+                        .segments
+                        .last()
+                        .map(|ident| ident.name.clone())
+                        .unwrap_or_default();
+                    let Some(tag) = self.decls.enum_tag(&enum_name, &variant)
+                    else {
+                        return out;
+                    };
+                    tag
+                };
+                for (index, arg) in args.iter().enumerate() {
+                    if !self.fresh_object_expr(arg) {
+                        continue;
+                    }
+                    let Some(arg_ty) = self.expr_ty(arg, None) else {
+                        continue;
+                    };
+                    if self.is_object_value(&arg_ty)
+                        && self.nested_has_direct_arrays(&arg_ty)
+                    {
+                        out.payloads.push((tag, index as u32, arg_ty));
+                    }
+                }
+                out
+            }
+            _ => out,
+        }
+    }
+
+    /// Mark the binding rooted at `expr` leak-safe for nested array shells
+    /// (v0.5 M23C 49th slice). Called for object-valued field reads, field
+    /// assignments, `return` projections and enum `match` scrutinees so a
+    /// surviving alias can never observe a freed nested shell.
+    fn mark_nested_escape(&mut self, expr: &Expr) {
+        let Some(name) = root_path_name(expr) else {
+            return;
+        };
+        let Some(info) = self.lookup_var(&name) else {
+            return;
+        };
+        if !info.nested_owned {
+            return;
+        }
+        let slot = info.slot;
+        for frame in self.scope_frames.iter_mut().rev() {
+            if let Some(binding) = frame.aggs.iter_mut().find(|b| b.slot == slot)
+            {
+                binding.nested_escaped = true;
+                return;
+            }
+        }
+    }
+
+    /// Release the direct array shells of a nested object one level below the
+    /// owning root (v0.5 M23C 49th slice). The nested object block itself stays
+    /// process-lifetime; `[Map]` buffers remain owned by their snapshots.
+    fn release_nested_direct(&mut self, value: VReg, ty: &MirTy) {
+        if self.is_struct_value(ty) {
+            for (offset, field_ty) in self.struct_array_fields(ty) {
+                let field = self.temp();
+                self.emit(MirInstr::FieldGet {
+                    dst: field,
+                    ty: field_ty.clone(),
+                    base: value,
+                    offset,
+                });
+                self.emit_array_shell_release(field, &field_ty);
+            }
+        } else if matches!(ty, MirTy::Ptr(inner) if matches!(inner.as_ref(), MirTy::Enum(_))) {
+            self.emit_enum_array_release(value, ty);
+        }
+    }
+
+    /// Release one-level nested object slots recorded at binding time: struct
+    /// field slots first in declaration order, then enum payload slots by tag
+    /// (v0.5 M23C 49th slice).
+    fn emit_nested_array_release(
+        &mut self,
+        value: VReg,
+        fields: &[(i64, MirTy)],
+        payloads: &[(u32, u32, MirTy)],
+    ) {
+        for (offset, field_ty) in fields {
+            let field = self.temp();
+            self.emit(MirInstr::FieldGet {
+                dst: field,
+                ty: field_ty.clone(),
+                base: value,
+                offset: *offset,
+            });
+            self.release_nested_direct(field, field_ty);
+        }
+        if payloads.is_empty() {
+            return;
+        }
+        let mut tags: Vec<(u32, Vec<(u32, MirTy)>)> = Vec::new();
+        for (tag, index, payload_ty) in payloads {
+            match tags.iter_mut().find(|(seen, _)| seen == tag) {
+                Some((_, group)) => group.push((*index, payload_ty.clone())),
+                None => tags.push((*tag, vec![(*index, payload_ty.clone())])),
+            }
+        }
+        let tag_value = self.temp();
+        self.emit(MirInstr::EnumTag {
+            dst: tag_value,
+            ty: MirTy::I64,
+            value,
+        });
+        let done = self.new_block();
+        let variant_count = tags.len();
+        for (index, (variant_tag, group)) in tags.into_iter().enumerate() {
+            let case = self.new_block();
+            let next = if index + 1 == variant_count {
+                done
+            } else {
+                self.new_block()
+            };
+            let expected = self.temp();
+            self.emit(MirInstr::Const {
+                dst: expected,
+                ty: MirTy::I64,
+                value: Const::Int(variant_tag as i64),
+            });
+            let cond = self.temp();
+            self.emit(MirInstr::Compare {
+                dst: cond,
+                ty: MirTy::I64,
+                pred: CmpPred::Eq,
+                lhs: tag_value,
+                rhs: expected,
+            });
+            self.terminate(Terminator::CondBr {
+                cond,
+                then_block: case,
+                else_block: next,
+            });
+            self.switch_to(case);
+            for (payload_index, payload_ty) in group {
+                let payload = self.temp();
+                self.emit(MirInstr::EnumPayload {
+                    dst: payload,
+                    ty: payload_ty.clone(),
+                    value,
+                    index: payload_index,
+                });
+                self.release_nested_direct(payload, &payload_ty);
+            }
+            self.terminate(Terminator::Goto(done));
+            self.switch_to(next);
+        }
+        self.switch_to(done);
+    }
+
     fn collect_struct_map_leaves(
         &self,
         ty: &MirTy,
@@ -6914,6 +7215,16 @@ impl<'a> Lowerer<'a> {
         // 48th slice). Nested objects and strings stay process-lifetime.
         if binding.object {
             let value = self.load_slot_value(binding.slot, &binding.ty);
+            // One-level nested objects created by fresh initializers release
+            // their direct array shells before the root block is freed (v0.5
+            // M23C 49th slice). A nested read/assignment disables this.
+            if !binding.nested_escaped {
+                self.emit_nested_array_release(
+                    value,
+                    &binding.nested_fields,
+                    &binding.nested_payloads,
+                );
+            }
             if self.is_struct_value(&binding.ty) {
                 for (offset, field_ty) in self.struct_array_fields(&binding.ty) {
                     let field = self.temp();
@@ -6970,6 +7281,9 @@ impl<'a> Lowerer<'a> {
                 object: binding.object,
                 shell: binding.shell,
                 walk: binding.walk,
+                nested_fields: binding.nested_fields.clone(),
+                nested_payloads: binding.nested_payloads.clone(),
+                nested_escaped: binding.nested_escaped,
             })
             .collect();
         for binding in &aggs {
@@ -6992,6 +7306,9 @@ impl<'a> Lowerer<'a> {
                 object: binding.object,
                 shell: binding.shell,
                 walk: binding.walk,
+                nested_fields: binding.nested_fields.clone(),
+                nested_payloads: binding.nested_payloads.clone(),
+                nested_escaped: binding.nested_escaped,
             })
             .collect();
         for binding in &aggs {
@@ -7007,6 +7324,8 @@ impl<'a> Lowerer<'a> {
         object: bool,
         shell: bool,
         walk: bool,
+        nested_fields: Vec<(i64, MirTy)>,
+        nested_payloads: Vec<(u32, u32, MirTy)>,
     ) {
         if matches!(agg, AggKind::None) && !object && !shell {
             return;
@@ -7024,6 +7343,9 @@ impl<'a> Lowerer<'a> {
                 object,
                 shell,
                 walk,
+                nested_fields,
+                nested_payloads,
+                nested_escaped: false,
             });
         }
     }
@@ -7037,6 +7359,8 @@ impl<'a> Lowerer<'a> {
         object: bool,
         shell: bool,
         walk: bool,
+        nested_fields: Vec<(i64, MirTy)>,
+        nested_payloads: Vec<(u32, u32, MirTy)>,
     ) {
         let snapshots = match agg {
             AggKind::Struct(snapshots) => snapshots.clone(),
@@ -7050,6 +7374,9 @@ impl<'a> Lowerer<'a> {
                 binding.object = object;
                 binding.shell = shell;
                 binding.walk = walk;
+                binding.nested_fields = nested_fields;
+                binding.nested_payloads = nested_payloads;
+                binding.nested_escaped = false;
                 return;
             }
         }
@@ -7064,6 +7391,8 @@ impl<'a> Lowerer<'a> {
         object: bool,
         shell: bool,
         walk: bool,
+        nested_fields: &[(i64, MirTy)],
+        nested_payloads: &[(u32, u32, MirTy)],
     ) {
         let binding = AggBinding {
             slot,
@@ -7073,6 +7402,9 @@ impl<'a> Lowerer<'a> {
             object,
             shell,
             walk,
+            nested_fields: nested_fields.to_vec(),
+            nested_payloads: nested_payloads.to_vec(),
+            nested_escaped: false,
         };
         self.release_agg_binding(&binding);
     }
@@ -9506,6 +9838,12 @@ impl<'a> Lowerer<'a> {
             .transpose()
             .map_err(|message| Diagnostic::error("E4008", message, expr.span))?
             .unwrap_or_else(|| self.expr_ty(expr, None).unwrap_or(MirTy::I64));
+        // Reading an object-valued field can alias a nested object owned by
+        // the root binding; keep its nested shells leaked (v0.5 M23C 49th
+        // slice).
+        if self.is_object_value(&field_ty) {
+            self.mark_nested_escape(receiver);
+        }
         let dst = self.temp();
         self.emit(MirInstr::FieldGet {
             dst,

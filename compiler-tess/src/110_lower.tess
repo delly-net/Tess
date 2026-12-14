@@ -325,6 +325,16 @@ pub struct MirVar {
     /// (44th slice); lambda parameters, `&[T]`, `for` bindings and match
     /// payloads keep this false.
     pub var owned_shell: Bool,
+    /// One-level nested object slots created by fresh constructor initializers
+    /// (v0.5 M23C 49th slice): struct-root field offset/type pairs.
+    pub var nested_field_offsets: [Int],
+    pub var nested_field_tys: [mir::MirTy],
+    /// Enum-root payload slots as parallel arrays `(tag, payload index, type)`.
+    pub var nested_payload_tags: [Int],
+    pub var nested_payload_indices: [Int],
+    pub var nested_payload_tys: [mir::MirTy],
+    /// A nested slot was read/mutated/matched; its array shells stay leaked.
+    pub var nested_escaped: Bool,
 }
 
 pub struct MirLoop {
@@ -352,6 +362,16 @@ pub struct MirMapField {
 pub struct MirArrayField {
     pub var offset: Int,
     pub var ty: mir::MirTy,
+}
+
+/// One-level nested object slots owned by a fresh constructor binding (v0.5
+/// M23C 49th slice). Parallel arrays mirror the reference `OwnedNested`.
+pub struct MirOwnedNested {
+    pub var field_offsets: [Int],
+    pub var field_tys: [mir::MirTy],
+    pub var payload_tags: [Int],
+    pub var payload_indices: [Int],
+    pub var payload_tys: [mir::MirTy],
 }
 
 /// One enum variant whose payloads carry maps (M23C 38th/39th slices).
@@ -3253,6 +3273,160 @@ pub fn struct_array_fields(self: &Self, ty: mir::MirTy) -> [MirArrayField] {
     return out;
 }
 
+/// True when a nested object type directly owns at least one array shell (v0.5
+/// M23C 49th slice). Mirrors `Lowerer::nested_has_direct_arrays`.
+fn nested_has_direct_arrays(self: &Self, ty: mir::MirTy) -> Bool {
+    if (is_struct_value_ty(ty)) {
+        return self.struct_array_fields(ty).len() > 0;
+    }
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MEnum(_) => {
+                    return self.enum_array_payloads(ty).len() > 0;
+                }
+                default => {}
+            }
+        }
+        default => {}
+    }
+    return false;
+}
+
+/// One-level nested object slots owned by a binding initialized from a fresh
+/// constructor (v0.5 M23C 49th slice). Mirrors `Lowerer::owned_nested_slots`.
+pub fn owned_nested_slots(self: &Self, expr: ast::Expr,
+        ty: mir::MirTy) -> MirOwnedNested {
+    var out = MirOwnedNested { field_offsets: [], field_tys: [],
+        payload_tags: [], payload_indices: [], payload_tys: [] };
+    match (expr.kind) {
+        case EParen(inner) => {
+            return self.owned_nested_slots(inner, ty);
+        }
+        case EStruct(path, fields) => {
+            if (!is_struct_value_ty(ty) || path.segments.len() == 0) {
+                return out;
+            }
+            let name = path.segments[path.segments.len() - 1].name;
+            match (find_struct(self.structs, name)) {
+                case some(info) => {
+                    // Use the canonical `Name<args>` from the MIR type so
+                    // generic field types substitute like the struct literal.
+                    var canonical = name;
+                    match (ty) {
+                        case MPtr(inner) => {
+                            match (inner) {
+                                case MStruct(cname) => { canonical = cname; }
+                                default => {}
+                            }
+                        }
+                        default => {}
+                    }
+                    let subst = self.struct_field_subst(info, canonical);
+                    var self_ty: String? = none;
+                    if (self.self_type != "") {
+                        self_ty = some(self.self_type);
+                    }
+                    var i = 0;
+                    while (i < info.fields.len()) {
+                        match (lower_type_expr_subst(info.fields[i].ty,
+                                self.structs, self.enums, self_ty, subst)) {
+                            case some(field_ty) => {
+                                if (is_object_value_ty(field_ty)) {
+                                    var init: ast::Expr? = none;
+                                    var fi = 0;
+                                    while (fi < fields.len()) {
+                                        if (fields[fi].name.name
+                                            == info.fields[i].name) {
+                                            init = some(fields[fi].value);
+                                        }
+                                        fi = fi + 1;
+                                    }
+                                    match (init) {
+                                        case none => {
+                                            init = info.fields[i].default_value;
+                                        }
+                                        case some(_) => {}
+                                    }
+                                    match (init) {
+                                        case some(init_expr) => {
+                                            if (fresh_object_expr(init_expr,
+                                                    self.enums)
+                                                && self.nested_has_direct_arrays(
+                                                    field_ty)) {
+                                                out.field_offsets.push(i * 8);
+                                                out.field_tys.push(field_ty);
+                                            }
+                                        }
+                                        case none => {}
+                                    }
+                                }
+                            }
+                            case none => {}
+                        }
+                        i = i + 1;
+                    }
+                }
+                case none => {}
+            }
+        }
+        case ECall(callee, args) => {
+            match (callee.kind) {
+                case EPath(path) => {
+                    var tag = 0;
+                    if (path.segments.len() == 1) {
+                        let name = path.segments[0].name;
+                        if (name == "some" || name == "ok") {
+                            tag = 0;
+                        } else if (name == "err") {
+                            tag = 1;
+                        } else {
+                            return out;
+                        }
+                    } else if (path.segments.len() >= 2) {
+                        let enum_name =
+                            path.segments[path.segments.len() - 2].name;
+                        let variant =
+                            path.segments[path.segments.len() - 1].name;
+                        match (find_enum(self.enums, enum_name)) {
+                            case some(info) => {
+                                tag = enum_variant_index(info, variant);
+                            }
+                            case none => { return out; }
+                        }
+                        if (tag < 0) {
+                            return out;
+                        }
+                    } else {
+                        return out;
+                    }
+                    var i = 0;
+                    while (i < args.len()) {
+                        if (fresh_object_expr(args[i], self.enums)) {
+                            match (self.expr_ty(args[i], none)) {
+                                case some(arg_ty) => {
+                                    if (is_object_value_ty(arg_ty)
+                                        && self.nested_has_direct_arrays(
+                                            arg_ty)) {
+                                        out.payload_tags.push(tag);
+                                        out.payload_indices.push(i);
+                                        out.payload_tys.push(arg_ty);
+                                    }
+                                }
+                                case none => {}
+                            }
+                        }
+                        i = i + 1;
+                    }
+                }
+                default => {}
+            }
+        }
+        default => {}
+    }
+    return out;
+}
+
 /// True when an aggregate binding (not a bare `Map`) owns map leaves that must
 /// be snapshotted/released (M23C 39th slice).
 pub fn aggregate_carries_map_ty(self: &Self, ty: mir::MirTy) -> Bool {
@@ -3660,6 +3834,28 @@ fn mark_struct_escape(self: &var Self, expr: ast::Expr) -> Unit {
     return;
 }
 
+/// Mark the binding rooted at `expr` leak-safe for nested array shells (v0.5
+/// M23C 49th slice). Mirrors `Lowerer::mark_nested_escape`.
+fn mark_nested_escape(self: &var Self, expr: ast::Expr) -> Unit {
+    match (root_path_name(expr)) {
+        case some(name) => {
+            var i = self.vars.len();
+            while (i > 0) {
+                i = i - 1;
+                if (self.vars[i].name == name) {
+                    if (self.vars[i].nested_field_offsets.len() > 0
+                        || self.vars[i].nested_payload_tags.len() > 0) {
+                        self.vars[i].nested_escaped = true;
+                    }
+                    return;
+                }
+            }
+        }
+        case none => {}
+    }
+    return;
+}
+
 /// Mark an owned aggregate-array local as escaped. Aliases and mutations can
 /// share the buffer, so the binding deliberately leaks instead of risking a
 /// dangling element release (M23C 40th slice).
@@ -4048,6 +4244,107 @@ fn emit_enum_array_release(self: &var Self, value: Int, ty: mir::MirTy) -> Unit 
     return;
 }
 
+/// Release the direct array shells of a nested object one level below the
+/// owning root (v0.5 M23C 49th slice). The nested block itself stays
+/// process-lifetime; `[Map]` buffers remain owned by their snapshots.
+fn release_nested_direct(self: &var Self, value: Int,
+        ty: mir::MirTy) -> Unit {
+    if (is_struct_value_ty(ty)) {
+        let fields = self.struct_array_fields(ty);
+        var fi = 0;
+        while (fi < fields.len()) {
+            let field = self.temp();
+            self.emit(mir::MirInstr::IFieldGet(field, fields[fi].ty, value,
+                fields[fi].offset));
+            self.emit_array_shell_release(field, fields[fi].ty);
+            fi = fi + 1;
+        }
+    } else {
+        match (ty) {
+            case MPtr(inner) => {
+                match (inner) {
+                    case MEnum(_) => {
+                        self.emit_enum_array_release(value, ty);
+                    }
+                    default => {}
+                }
+            }
+            default => {}
+        }
+    }
+    return;
+}
+
+/// Release one-level nested object slots recorded at binding time: struct
+/// field slots first, then enum payload slots by tag (v0.5 M23C 49th slice).
+fn emit_nested_array_release(self: &var Self, value: Int,
+        field_offsets: [Int], field_tys: [mir::MirTy], payload_tags: [Int],
+        payload_indices: [Int], payload_tys: [mir::MirTy]) -> Unit {
+    var fi = 0;
+    while (fi < field_offsets.len()) {
+        let field = self.temp();
+        self.emit(mir::MirInstr::IFieldGet(field, field_tys[fi], value,
+            field_offsets[fi]));
+        self.release_nested_direct(field, field_tys[fi]);
+        fi = fi + 1;
+    }
+    if (payload_tags.len() == 0) {
+        return;
+    }
+    var unique: [Int] = [];
+    var ui = 0;
+    while (ui < payload_tags.len()) {
+        let tag_value = payload_tags[ui];
+        var seen = false;
+        var sj = 0;
+        while (sj < unique.len()) {
+            if (unique[sj] == tag_value) {
+                seen = true;
+            }
+            sj = sj + 1;
+        }
+        if (!seen) {
+            unique.push(tag_value);
+        }
+        ui = ui + 1;
+    }
+    let tag = self.temp();
+    self.emit(mir::MirInstr::IEnumTag(tag, mir::MirTy::MI64, value));
+    let done = self.new_block();
+    var vi = 0;
+    while (vi < unique.len()) {
+        let variant_tag = unique[vi];
+        let case_block = self.new_block();
+        var next_block = done;
+        if (vi + 1 < unique.len()) {
+            next_block = self.new_block();
+        }
+        let expected = self.temp();
+        self.emit(mir::MirInstr::IConst(expected, mir::MirTy::MI64,
+            mir::Const::CInt(variant_tag)));
+        let cond = self.temp();
+        self.emit(mir::MirInstr::ICompare(cond, mir::MirTy::MI64,
+            mir::CmpPred::CEq, tag, expected));
+        self.terminate(mir::MirTerm::TCondBr(cond, case_block, next_block));
+        self.switch_to(case_block);
+        var pi = 0;
+        while (pi < payload_tags.len()) {
+            if (payload_tags[pi] == variant_tag) {
+                let payload = self.temp();
+                self.emit(mir::MirInstr::IEnumPayload(payload,
+                    payload_tys[pi], value, payload_indices[pi]));
+                self.release_nested_direct(payload, payload_tys[pi]);
+            }
+            pi = pi + 1;
+        }
+        self.terminate(mir::MirTerm::TGoto(done));
+        self.switch_to(next_block);
+        vi = vi + 1;
+    }
+    self.switch_to(done);
+    return;
+}
+
 /// Store a composite value into a container: an owned source transfers its
 /// references; a borrowed source retains/clones them.
 fn store_carried_value(self: &var Self, value: Int, ty: mir::MirTy,
@@ -4245,6 +4542,14 @@ fn release_agg_var(self: &var Self, binding: MirVar) -> Unit {
     // (v0.5 M23C 48th slice); nested objects and strings stay process-lifetime.
     if (binding.owned_obj) {
         let value = self.load_slot_value(binding.slot, binding.ty);
+        // One-level nested objects created by fresh initializers release
+        // their direct array shells before the root block is freed (v0.5
+        // M23C 49th slice). A nested read/assignment disables this.
+        if (!binding.nested_escaped) {
+            self.emit_nested_array_release(value, binding.nested_field_offsets,
+                binding.nested_field_tys, binding.nested_payload_tags,
+                binding.nested_payload_indices, binding.nested_payload_tys);
+        }
         if (is_struct_value_ty(binding.ty)) {
             let fields = self.struct_array_fields(binding.ty);
             var fi = 0;
@@ -6453,6 +6758,9 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                                 expr.span);
                             return none;
                         }
+                    }
+                    if (is_object_value_ty(field_ty)) {
+                        self.mark_nested_escape(receiver);
                     }
                     let dst = self.temp();
                     self.emit(mir::MirInstr::IFieldGet(dst, field_ty, base, index * 8));
@@ -10909,6 +11217,9 @@ pub fn lower_place(self: &var Self, expr: ast::Expr) -> MirPlace? {
             }
         }
         case EField(receiver, field) => {
+            // A field write may replace an owned nested object, so its nested
+            // shells stay leak-safe (v0.5 M23C 49th slice).
+            self.mark_nested_escape(receiver);
             var base = 0;
             match (self.lower_expr(receiver, none)) {
                 case some(value) => { base = value; }
@@ -11146,6 +11457,22 @@ pub fn lower_let(
                     var snap_slots: [Int] = [];
                     var snap_tys: [mir::MirTy] = [];
                     var snap_kinds: [Int] = [];
+                    // Fresh nested object initializers transfer their direct
+                    // array fields/payloads to this binding (v0.5 M23C 49th
+                    // slice).
+                    var nested_field_offsets: [Int] = [];
+                    var nested_field_tys: [mir::MirTy] = [];
+                    var nested_payload_tags: [Int] = [];
+                    var nested_payload_indices: [Int] = [];
+                    var nested_payload_tys: [mir::MirTy] = [];
+                    if (owned_obj) {
+                        let nested = self.owned_nested_slots(value, actual);
+                        nested_field_offsets = nested.field_offsets;
+                        nested_field_tys = nested.field_tys;
+                        nested_payload_tags = nested.payload_tags;
+                        nested_payload_indices = nested.payload_indices;
+                        nested_payload_tys = nested.payload_tys;
+                    }
                     if (tracked) {
                         let owned = value_expr_owned(value, actual);
                         if (!owned && self.is_agg_array_ty(actual)) {
@@ -11174,7 +11501,13 @@ pub fn lower_let(
                         agg: agg, snap_fields: snap_fields,
                         snap_slots: snap_slots, snap_tys: snap_tys,
                         snap_kinds: snap_kinds, escaped: false,
-                        owned_obj: owned_obj, owned_shell: owned_shell });
+                        owned_obj: owned_obj, owned_shell: owned_shell,
+                        nested_field_offsets: nested_field_offsets,
+                        nested_field_tys: nested_field_tys,
+                        nested_payload_tags: nested_payload_tags,
+                        nested_payload_indices: nested_payload_indices,
+                        nested_payload_tys: nested_payload_tys,
+                        nested_escaped: false });
                     // Copying a borrowed map adds one owner; a call result is
                     // transferred as is (M23C thirty-seventh slice).
                     if (owned_map && !map_expr_owned(value)) {
@@ -11657,7 +11990,10 @@ pub fn lower_for_range(
         val_ty: mir::MirTy::MI64, slot: slot, owned_map: false,
         agg: 0, snap_fields: no_fields, snap_slots: no_slots,
         snap_tys: no_tys, snap_kinds: no_kinds, escaped: false,
-        owned_obj: false, owned_shell: false });
+        owned_obj: false, owned_shell: false,
+        nested_field_offsets: no_slots, nested_field_tys: no_tys,
+        nested_payload_tags: no_slots, nested_payload_indices: no_slots,
+        nested_payload_tys: no_tys, nested_escaped: false });
     let var_addr = self.emit_stack_addr(slot, mir::MirTy::MI64);
     self.emit(mir::MirInstr::IStore(mir::MirTy::MI64, var_addr, start_value));
 
@@ -11760,12 +12096,19 @@ pub fn lower_for_array(
         let iter_setup = self.setup_agg_binding(array_ty, array, true);
         let iter_addr = self.emit_stack_addr(iter_slot, array_ty);
         self.emit(mir::MirInstr::IStore(array_ty, iter_addr, iter_setup.value));
+        var no_iter_ints: [Int] = [];
+        var no_iter_tys: [mir::MirTy] = [];
         self.vars.push(MirVar { name: loop_var.name + "_iter", ty: array_ty,
             val_ty: array_ty, slot: iter_slot, owned_map: false,
             agg: iter_setup.kind, snap_fields: iter_setup.fields,
             snap_slots: iter_setup.slots, snap_tys: iter_setup.tys,
             snap_kinds: iter_setup.kinds, escaped: false,
-            owned_obj: false, owned_shell: true });
+            owned_obj: false, owned_shell: true,
+            nested_field_offsets: no_iter_ints,
+            nested_field_tys: no_iter_tys,
+            nested_payload_tags: no_iter_ints,
+            nested_payload_indices: no_iter_ints,
+            nested_payload_tys: no_iter_tys, nested_escaped: false });
         iter_shell = true;
     }
     let len = self.temp();
@@ -11782,7 +12125,10 @@ pub fn lower_for_array(
         val_ty: elem_ty, slot: var_slot, owned_map: false,
         agg: 0, snap_fields: no_fields, snap_slots: no_slots,
         snap_tys: no_tys, snap_kinds: no_kinds, escaped: false,
-        owned_obj: false, owned_shell: false });
+        owned_obj: false, owned_shell: false,
+        nested_field_offsets: no_slots, nested_field_tys: no_tys,
+        nested_payload_tags: no_slots, nested_payload_indices: no_slots,
+        nested_payload_tys: no_tys, nested_escaped: false });
     let zero = self.temp();
     self.emit(mir::MirInstr::IConst(zero, mir::MirTy::MI64, mir::Const::CInt(0)));
     let index_addr = self.emit_stack_addr(index_slot, mir::MirTy::MI64);
@@ -11867,6 +12213,9 @@ pub fn lower_match(
             return;
         }
     }
+    // Payload bindings alias nested objects owned by the scrutinee; keep the
+    // root's nested shells leaked (v0.5 M23C 49th slice).
+    self.mark_nested_escape(scrutinee_expr);
     let join = self.new_block();
     var has_default = false;
     let arm_count = arms.len();
@@ -12099,6 +12448,8 @@ pub fn lower_match(
 
         self.switch_to(body_block);
         self.push_scope();
+        var no_match_ints: [Int] = [];
+        var no_match_tys: [mir::MirTy] = [];
         var bi = 0;
         while (bi < payload_bindings.len()) {
             let binding = payload_bindings[bi];
@@ -12151,6 +12502,12 @@ pub fn lower_match(
                 escaped: false,
                 owned_obj: false,
                 owned_shell: false,
+                nested_field_offsets: no_match_ints,
+                nested_field_tys: no_match_tys,
+                nested_payload_tags: no_match_ints,
+                nested_payload_indices: no_match_ints,
+                nested_payload_tys: no_match_tys,
+                nested_escaped: false,
             });
             bi = bi + 1;
         }
@@ -12521,6 +12878,9 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                             result = self.retain_carried_value(reg, ret);
                         }
                     }
+                    if (is_object_value_ty(ret)) {
+                        self.mark_nested_escape(item);
+                    }
                     self.release_maps_for_return(skip_slot);
                     self.release_param_shells(skip_slot);
                     self.terminate(mir::MirTerm::TReturn(some(result)));
@@ -12636,7 +12996,10 @@ pub fn lower_function_mir(
             val_ty: val_ty, slot: slot, owned_map: false,
             agg: 0, snap_fields: no_fields, snap_slots: no_slots,
             snap_tys: no_tys, snap_kinds: no_kinds, escaped: false,
-        owned_obj: false, owned_shell: owned_shell });
+        owned_obj: false, owned_shell: owned_shell,
+        nested_field_offsets: no_slots, nested_field_tys: no_tys,
+        nested_payload_tags: no_slots, nested_payload_indices: no_slots,
+        nested_payload_tys: no_tys, nested_escaped: false });
         p = p + 1;
     }
     self.param_end = self.vars.len();
@@ -13137,6 +13500,12 @@ pub fn lower_lambda(
             escaped: false,
             owned_obj: false,
             owned_shell: false,
+            nested_field_offsets: no_slots,
+            nested_field_tys: no_tys,
+            nested_payload_tags: no_slots,
+            nested_payload_indices: no_slots,
+            nested_payload_tys: no_tys,
+            nested_escaped: false,
         });
         p = p + 1;
     }

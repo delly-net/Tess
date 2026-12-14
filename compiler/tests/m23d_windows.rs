@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.102.0"),
+        stage1_version.contains("0.5.103.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -2828,5 +2828,111 @@ fn bootstrap_struct_enum_array_shell_reclaim_releases_under_memory_cap() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sum 18000012000000\n"
+    );
+}
+
+fn nested_struct_array_shell_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_struct_array_shell_reclaim.tess")
+}
+
+fn nested_struct_array_shell_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_struct_array_shell_reclaim_memory.tess")
+}
+
+const NESTED_STRUCT_ARRAY_SHELL_RECLAIM_OUTPUT: &str = "ss 3 7 9\nsf 2 5 6\n\
+es 9 2 8\nee 2 11\nws 2 b\nmg 11 13\nborrow 13 12\nalias 16 15\nassign 23 2\n\
+return 25 1 24\nreassign 32 31\ndone\n";
+
+#[test]
+fn bootstrap_nested_struct_array_shell_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("nested-struct-array-shell-reclaim");
+    let source = nested_struct_array_shell_reclaim_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the nested struct array shell fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap nested struct array shell build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap nested struct array shell app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), NESTED_STRUCT_ARRAY_SHELL_RECLAIM_OUTPUT);
+}
+
+#[test]
+fn bootstrap_nested_struct_array_shell_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("nested-struct-array-shell-reclaim-memory");
+    let source = nested_struct_array_shell_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap nested struct array shell memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 1M iterations each keep three nested array shells and buffers (about
+    // 192 bytes). Without nested shell reclamation the run exceeds 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 499999500000\n"
     );
 }

@@ -1,0 +1,161 @@
+// v0.5 M23C 49th slice: an owned struct/enum root also owns the direct array
+// shells of a one-level nested object written by a fresh constructor
+// initializer (`StructLiteral`, `some`/`ok`/`err`, `Type::Variant(...)`).
+// Reading an object-valued field, assigning a field, returning a projection or
+// matching the enum root marks the root leak-safe: its nested shells are never
+// freed while an alias may still observe them.
+
+import std::map;
+
+struct Inner {
+    pub var xs: [Int],
+    pub var tag: Int,
+}
+
+struct Outer {
+    pub var inner: Inner,
+    pub var name: Int,
+}
+
+struct WordsInner {
+    pub var names: [String],
+}
+
+struct WordsOuter {
+    pub var inner: WordsInner,
+}
+
+struct MapInner {
+    pub var m: Map<Int, Int>,
+    pub var xs: [Int],
+}
+
+struct MapOuter {
+    pub var inner: MapInner,
+}
+
+enum Leaf {
+    Items([Int]),
+    Empty,
+}
+
+struct LeafField {
+    pub var leaf: Leaf,
+    pub var tag: Int,
+}
+
+enum Wrapper {
+    One(Inner),
+    Nothing,
+}
+
+enum OuterLeaf {
+    Nested(Leaf),
+    Empty2,
+}
+
+fn pick() -> Inner {
+    let o = Outer { inner: Inner { xs: [24], tag: 25 }, name: 26 };
+    return o.inner;
+}
+
+fn main() -> Unit {
+    // struct -> struct field written by a fresh literal.
+    {
+        let o = Outer { inner: Inner { xs: [1, 2, 3], tag: 7 }, name: 9 };
+        print(format("ss {} {} {}\n", o.inner.xs.len(), o.inner.tag, o.name));
+    }
+
+    // struct -> enum field written by a fresh variant constructor.
+    {
+        let f = LeafField { leaf: Leaf::Items([4, 5]), tag: 6 };
+        match (f.leaf) {
+            case Items(xs) => {
+                print(format("sf {} {} {}\n", xs.len(), xs[1], f.tag));
+            }
+            case Empty => { print("sf empty\n"); }
+        }
+    }
+
+    // enum -> struct payload written by a fresh literal.
+    {
+        let w = Wrapper::One(Inner { xs: [7, 8], tag: 9 });
+        match (w) {
+            case One(inner) => {
+                print(format("es {} {} {}\n", inner.tag, inner.xs.len(),
+                    inner.xs[1]));
+            }
+            case Nothing => { print("es nothing\n"); }
+        }
+    }
+
+    // enum -> enum payload written by a fresh variant constructor.
+    {
+        let ol = OuterLeaf::Nested(Leaf::Items([10, 11]));
+        match (ol) {
+            case Nested(leaf) => {
+                match (leaf) {
+                    case Items(xs) => {
+                        print(format("ee {} {}\n", xs.len(), xs[1]));
+                    }
+                    case Empty => { print("ee empty\n"); }
+                }
+            }
+            case Empty2 => { print("ee outer empty\n"); }
+        }
+    }
+
+    // Nested `[String]` field: its array shell is owned one level down.
+    {
+        let w = WordsOuter { inner: WordsInner { names: ["a", "b"] } };
+        print(format("ws {} {}\n", w.inner.names.len(), w.inner.names[1]));
+    }
+
+    // Nested `[Map]` field stays on the map snapshot path; the sibling `[Int]`
+    // array is a nested shell and must not double-release the buffer.
+    {
+        let m: Map<Int, Int> = Map::new();
+        m.insert(1, 11);
+        let o = MapOuter { inner: MapInner { m: m, xs: [12, 13] } };
+        print(format("mg {} {}\n", o.inner.m.get(1).unwrap(), o.inner.xs[1]));
+    }
+
+    // A borrowed nested source is shared with its binding: no nested slot is
+    // recorded and the source binding stays leak-safe.
+    {
+        let inner = Inner { xs: [12], tag: 13 };
+        let o = Outer { inner: inner, name: 14 };
+        print(format("borrow {} {}\n", o.inner.tag, inner.xs[0]));
+    }
+
+    // Reading an object-valued field aliases the nested object.
+    {
+        let o = Outer { inner: Inner { xs: [15], tag: 16 }, name: 17 };
+        let alias = o.inner;
+        print(format("alias {} {}\n", alias.tag, o.inner.xs[0]));
+    }
+
+    // A field assignment may replace the nested object.
+    {
+        var o = Outer { inner: Inner { xs: [18], tag: 19 }, name: 20 };
+        o.inner = Inner { xs: [21, 22], tag: 23 };
+        print(format("assign {} {}\n", o.inner.tag, o.inner.xs.len()));
+    }
+
+    // Returning a nested projection hands an alias to the caller.
+    {
+        let p = pick();
+        print(format("return {} {} {}\n", p.tag, p.xs.len(), p.xs[0]));
+    }
+
+    // Whole-root reassignment releases the old root; nested slots are not
+    // inherited by the new value (leak-safe).
+    {
+        var o = Outer { inner: Inner { xs: [27], tag: 28 }, name: 29 };
+        o = Outer { inner: Inner { xs: [30, 31], tag: 32 }, name: 33 };
+        print(format("reassign {} {}\n", o.inner.tag, o.inner.xs[1]));
+    }
+
+    print("done\n");
+    return;
+}

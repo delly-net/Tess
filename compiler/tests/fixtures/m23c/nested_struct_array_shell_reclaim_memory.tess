@@ -1,0 +1,45 @@
+// v0.5 M23C 49th slice: 1M iterations each build a struct root with a nested
+// struct array field, a struct root with a nested enum array payload and an
+// enum root with a nested struct array field. Without nested shell reclamation
+// every iteration keeps three array shells and buffers (about 192 bytes, roughly
+// 190 MiB); nested object blocks (about 48 bytes per pass) stay process-lifetime
+// and keep the run under the 128 MiB cap.
+
+struct Inner {
+    pub var xs: [Int],
+    pub var tag: Int,
+}
+
+struct Outer {
+    pub var inner: Inner,
+    pub var name: Int,
+}
+
+enum Leaf {
+    Items([Int]),
+    Empty,
+}
+
+struct LeafOuter {
+    pub var leaf: Leaf,
+    pub var tag: Int,
+}
+
+enum Wrapper {
+    One(Inner),
+    Nothing,
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = Outer { inner: Inner { xs: [i, i + 1], tag: 1 }, name: 2 };
+        let b = LeafOuter { leaf: Leaf::Items([i + 2, i + 3]), tag: 3 };
+        let c = Wrapper::One(Inner { xs: [i + 4], tag: 4 });
+        sum += i;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}
