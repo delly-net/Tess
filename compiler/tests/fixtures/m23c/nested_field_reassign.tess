@@ -1,0 +1,219 @@
+// v0.5 M23C 53rd slice: direct struct field assignment `r.field = <fresh>`
+// releases the replaced nested object subtree (post-order) and registers the
+// new constructor's nested slots on the root binding. Escaped old trees,
+// borrowed right-hand sides, nested-path targets and outer control-flow
+// bindings fall back to the existing leak-safe escape marking.
+
+struct Leaf {
+    pub var a: Int,
+    pub var b: Int,
+}
+
+struct Mid {
+    pub var leaf: Leaf,
+    pub var tag: Int,
+}
+
+struct Root {
+    pub var mid: Mid,
+    pub var tag: Int,
+}
+
+struct ArrLeaf {
+    pub var items: [Int],
+    pub var x: Int,
+}
+
+struct ArrMid {
+    pub var leaf: ArrLeaf,
+    pub var xs: [Int],
+    pub var tag: Int,
+}
+
+struct ArrRoot {
+    pub var mid: ArrMid,
+    pub var xs: [Int],
+    pub var tag: Int,
+}
+
+enum Payload {
+    One(Leaf),
+    Empty,
+}
+
+struct Holder {
+    pub var item: Payload,
+    pub var tag: Int,
+}
+
+struct OptHolder {
+    pub var item: Option<Leaf>,
+    pub var tag: Int,
+}
+
+struct ResHolder {
+    pub var item: Result<Int, Leaf>,
+    pub var tag: Int,
+}
+
+struct Pair {
+    pub var left: Mid,
+    pub var right: Mid,
+}
+
+fn main() -> Unit {
+    // Direct field replacement releases the old nested tree and registers the
+    // new fresh constructor's slots.
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 1, b: 2 }, tag: 3 },
+            tag: 4,
+        };
+        r.mid = Mid { leaf: Leaf { a: 5, b: 6 }, tag: 7 };
+        print(format("basic {} {} {}\n", r.tag, r.mid.tag, r.mid.leaf.a));
+    }
+
+    // Direct array fields at every nested level release per replacement.
+    {
+        var r = ArrRoot {
+            mid: ArrMid {
+                leaf: ArrLeaf { items: [1, 2, 3], x: 5 },
+                xs: [4, 5],
+                tag: 6,
+            },
+            xs: [6, 7, 8],
+            tag: 9,
+        };
+        r.mid = ArrMid {
+            leaf: ArrLeaf { items: [10, 11], x: 12 },
+            xs: [13, 14, 15],
+            tag: 16,
+        };
+        print(format("arrays {} {}\n", r.mid.tag, r.mid.xs.len()));
+    }
+
+    // Enum payload field replacement releases the old payload tree.
+    {
+        var h = Holder { item: Payload::One(Leaf { a: 20, b: 21 }), tag: 22 };
+        h.item = Payload::One(Leaf { a: 23, b: 24 });
+        match (h.item) {
+            case One(leaf) => {
+                print(format("enum {} {}\n", leaf.a, leaf.b));
+            }
+            case Empty => { print("enum empty\n"); }
+        }
+    }
+
+    // Built-in Option and Result object fields release and re-register.
+    {
+        var o = OptHolder { item: some(Leaf { a: 25, b: 26 }), tag: 27 };
+        o.item = some(Leaf { a: 28, b: 29 });
+        match (o.item) {
+            case some(leaf) => {
+                print(format("option {} {}\n", leaf.a, leaf.b));
+            }
+            case none => { print("option none\n"); }
+        }
+    }
+    {
+        var e = ResHolder { item: err(Leaf { a: 30, b: 31 }), tag: 32 };
+        e.item = err(Leaf { a: 33, b: 34 });
+        match (e.item) {
+            case err(leaf) => {
+                print(format("result {} {}\n", leaf.a, leaf.b));
+            }
+            case ok(_) => { print("result ok\n"); }
+        }
+    }
+
+    // Reading a nested object into an alias escapes the old root: the field
+    // replacement keeps the old and new trees leaked.
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 35, b: 36 }, tag: 37 },
+            tag: 38,
+        };
+        let alias = r.mid;
+        r.mid = Mid { leaf: Leaf { a: 39, b: 40 }, tag: 41 };
+        print(format("escaped-old {} {} {}\n", alias.tag, alias.leaf.a, r.tag));
+    }
+
+    // A borrowed right-hand side falls back to escape marking.
+    {
+        let mid = Mid { leaf: Leaf { a: 42, b: 43 }, tag: 44 };
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 45, b: 46 }, tag: 47 },
+            tag: 48,
+        };
+        r.mid = mid;
+        print(format("borrow {} {} {}\n", r.mid.tag, mid.leaf.a, r.tag));
+    }
+
+    // A nested-path target (`r.mid.leaf`) falls back to escape marking.
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 49, b: 50 }, tag: 51 },
+            tag: 52,
+        };
+        r.mid.leaf = Leaf { a: 53, b: 54 };
+        print(format("deep {} {} {}\n", r.mid.leaf.a, r.mid.leaf.b, r.tag));
+    }
+
+    // Loop-scoped field replacement releases the old tree and registers the
+    // new one on every pass.
+    {
+        var i = 0;
+        var sum = 0;
+        while (i < 5) {
+            var r = Root {
+                mid: Mid { leaf: Leaf { a: i, b: i + 1 }, tag: i + 2 },
+                tag: i + 3,
+            };
+            r.mid = Mid { leaf: Leaf { a: i + 1, b: i + 2 }, tag: i + 3 };
+            sum += r.tag;
+            i += 1;
+        }
+        print(format("loop {}\n", sum));
+    }
+
+    // Assigning a field of a binding declared outside a loop stays
+    // path-dependent and leak-safe.
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 0, b: 0 }, tag: 0 },
+            tag: 0,
+        };
+        var i = 0;
+        var sum = 0;
+        while (i < 5) {
+            r.mid = Mid { leaf: Leaf { a: i, b: i + 1 }, tag: i + 2 };
+            sum += i;
+            i += 1;
+        }
+        print(format("outer-loop {}\n", sum));
+    }
+
+    // Reading the new tree after replacement escapes the new tree.
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 55, b: 56 }, tag: 57 },
+            tag: 58,
+        };
+        r.mid = Mid { leaf: Leaf { a: 59, b: 60 }, tag: 61 };
+        print(format("new-read {} {} {}\n", r.mid.tag, r.mid.leaf.a, r.tag));
+    }
+
+    // Replacing sibling object fields remaps the remaining slot parents.
+    {
+        var p = Pair {
+            left: Mid { leaf: Leaf { a: 62, b: 63 }, tag: 64 },
+            right: Mid { leaf: Leaf { a: 65, b: 66 }, tag: 67 },
+        };
+        p.right = Mid { leaf: Leaf { a: 68, b: 69 }, tag: 70 };
+        p.left = Mid { leaf: Leaf { a: 71, b: 72 }, tag: 73 };
+        print(format("pair {} {} {}\n", p.left.leaf.a, p.right.leaf.a, p.left.tag));
+    }
+
+    print("done\n");
+    return;
+}

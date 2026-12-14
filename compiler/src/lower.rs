@@ -2155,6 +2155,139 @@ impl<'a> Lowerer<'a> {
         (Vec::new(), false)
     }
 
+    /// Nested object slots plus escape flags recorded for the aggregate
+    /// binding at `slot` (v0.5 M23C 53rd slice). Returns `None` when the slot
+    /// has no aggregate binding.
+    fn agg_binding_state(
+        &self,
+        slot: SlotId,
+    ) -> Option<(Vec<OwnedNestedSlot>, bool, bool)> {
+        for frame in self.scope_frames.iter().rev() {
+            if let Some(binding) = frame.aggs.iter().find(|b| b.slot == slot) {
+                return Some((
+                    binding.nested_slots.clone(),
+                    binding.nested_escaped,
+                    binding.escaped,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Replace the nested object slots of a direct struct field assignment
+    /// `root.field = <fresh constructor>` (v0.5 M23C 53rd slice). Releases the
+    /// old slot subtree in post-order, removes those slot entries and appends
+    /// the new initializer's slots to the root binding. Returns `false` when
+    /// the assignment must stay leak-safe (borrowed right-hand side, escaped
+    /// tree, outer control-flow binding, non-direct receiver, ...).
+    fn try_replace_nested_field(
+        &mut self,
+        receiver: &Expr,
+        field_name: &str,
+        field_ty: &MirTy,
+        addr: VReg,
+        init: &Expr,
+    ) -> bool {
+        if !self.fresh_object_expr(init) || !self.is_object_value(field_ty) {
+            return false;
+        }
+        let Some(name) = direct_path_name(receiver) else {
+            return false;
+        };
+        let Some(info) = self.lookup_var(&name) else {
+            return false;
+        };
+        let owned_obj = info.owned_obj;
+        let info_ty = info.ty.clone();
+        let root_slot = info.slot;
+        if !owned_obj || !self.is_struct_value(&info_ty) {
+            return false;
+        }
+        if self.binding_is_outer(&name) {
+            return false;
+        }
+        let MirTy::Ptr(inner) = &info_ty else {
+            return false;
+        };
+        let MirTy::Struct(type_name) = inner.as_ref() else {
+            return false;
+        };
+        let type_name = type_name.clone();
+        let Some(field_offset) = self.decls.field_offset(&type_name, field_name)
+        else {
+            return false;
+        };
+        let Some((old_slots, nested_escaped, escaped)) =
+            self.agg_binding_state(root_slot)
+        else {
+            return false;
+        };
+        if nested_escaped || escaped {
+            return false;
+        }
+        let old_index = old_slots.iter().position(|slot| {
+            slot.parent == -1 && slot.offset == field_offset && slot.index == 0
+        });
+        if let Some(slot_index) = old_index {
+            let old_ty = old_slots[slot_index].ty.clone();
+            let old_value = self.temp();
+            self.emit(MirInstr::Load {
+                dst: old_value,
+                ty: old_ty.clone(),
+                ptr: addr,
+            });
+            self.release_nested_object(
+                old_value,
+                &old_ty,
+                slot_index as i32,
+                &old_slots,
+            );
+        }
+        let mut removed = vec![false; old_slots.len()];
+        if let Some(slot_index) = old_index {
+            removed[slot_index] = true;
+            for index in 0..old_slots.len() {
+                let parent = old_slots[index].parent;
+                if parent >= 0 && removed[parent as usize] {
+                    removed[index] = true;
+                }
+            }
+        }
+        let mut remap = vec![usize::MAX; old_slots.len()];
+        let mut next_slots = Vec::new();
+        for (index, slot) in old_slots.iter().enumerate() {
+            if removed[index] {
+                continue;
+            }
+            let mut slot = slot.clone();
+            if slot.parent >= 0 {
+                slot.parent = remap[slot.parent as usize] as i32;
+            }
+            remap[index] = next_slots.len();
+            next_slots.push(slot);
+        }
+        let base = next_slots.len() as i32;
+        let fresh = self.owned_nested_slots(init, field_ty);
+        for mut slot in fresh.slots {
+            if slot.parent >= 0 {
+                slot.parent += base;
+            }
+            next_slots.push(slot);
+        }
+        if let Some(info) = self.lookup_var_mut(&name) {
+            info.nested_owned = !next_slots.is_empty();
+        }
+        for frame in self.scope_frames.iter_mut().rev() {
+            if let Some(binding) =
+                frame.aggs.iter_mut().find(|binding| binding.slot == root_slot)
+            {
+                binding.nested_slots = next_slots;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Refresh the direct `Map` snapshot of a tracked struct binding after a
     /// field assignment `s.m = x` (v0.5 M23C thirty-eighth slice).
     fn update_struct_map_snapshot(
@@ -3134,6 +3267,7 @@ impl<'a> Lowerer<'a> {
             }
             _ => None,
         };
+        let mut nested_field_replaced = false;
         if self.is_map_value(&ty) && item.op == AssignOp::Assign {
             // A borrowed source adds one owner. A struct field keeps the
             // reference in the owning binding's snapshot; a `var` local
@@ -3173,15 +3307,34 @@ impl<'a> Lowerer<'a> {
             if self.is_agg_array(&ty) && !self.value_expr_owned(&item.value, &ty) {
                 self.mark_agg_array_escape(&item.value);
             }
-            if let Some((_, _)) = &target_field {
-                // The container owns a leaked-safe reference; mutable struct
-                // sources and the assigned-to root escape so their snapshots
-                // are never released while the container may still alias them.
-                self.mark_struct_escape(&item.value);
-                self.mark_struct_escape(&item.target);
-                self.mark_array_escape(&item.value);
-                let owned = self.value_expr_owned(&item.value, &ty);
-                value = self.store_carried_value(value, &ty, owned);
+            if let Some((receiver, field_name)) = &target_field {
+                let replaced = self.try_replace_nested_field(
+                    receiver,
+                    field_name,
+                    &ty,
+                    addr,
+                    &item.value,
+                );
+                if replaced {
+                    // The old nested subtree was released and the new fresh
+                    // constructor's slots registered; keep the root releasable
+                    // (v0.5 M23C 53rd slice).
+                    nested_field_replaced = true;
+                    self.mark_struct_escape(&item.value);
+                    self.mark_array_escape(&item.value);
+                    let owned = self.value_expr_owned(&item.value, &ty);
+                    value = self.store_carried_value(value, &ty, owned);
+                } else {
+                    // The container owns a leaked-safe reference; mutable
+                    // struct sources and the assigned-to root escape so their
+                    // snapshots are never released while the container may
+                    // still alias them.
+                    self.mark_struct_escape(&item.value);
+                    self.mark_struct_escape(&item.target);
+                    self.mark_array_escape(&item.value);
+                    let owned = self.value_expr_owned(&item.value, &ty);
+                    value = self.store_carried_value(value, &ty, owned);
+                }
             } else if let Some(name) = &target_name {
                 if let Some((
                     slot,
@@ -3266,6 +3419,13 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        if let Some((receiver, _)) = &target_field {
+            if !nested_field_replaced {
+                // Non-replaced field writes keep the root's nested shells
+                // leak-safe (v0.5 M23C 49th/53rd slices).
+                self.mark_nested_escape(receiver);
+            }
+        }
         self.emit(MirInstr::Store {
             ty,
             ptr: addr,
@@ -3298,9 +3458,6 @@ impl<'a> Lowerer<'a> {
                 Ok((addr, ty))
             }
             ExprKind::Field { receiver, field } => {
-                // A field write may replace an owned nested object, so its
-                // nested shells stay leak-safe (v0.5 M23C 49th slice).
-                self.mark_nested_escape(receiver);
                 let mut base = self.lower_expr(receiver, None)?;
                 let mut base_ty = self.actual_ty(receiver).ok_or_else(|| {
                     Diagnostic::error("E4008", "unknown field receiver type", expr.span)
@@ -9987,7 +10144,15 @@ impl<'a> Lowerer<'a> {
         match op {
             UnaryOp::Pos => self.lower_expr(operand, None),
             UnaryOp::Ref { .. } => match &operand.kind {
-                ExprKind::Path(_) | ExprKind::Field { .. } => {
+                ExprKind::Path(_) => {
+                    let (address, _) = self.lower_place(operand)?;
+                    Ok(address)
+                }
+                ExprKind::Field { receiver, .. } => {
+                    // Taking the address of a field aliases its nested object;
+                    // keep the root's nested shells leak-safe (v0.5 M23C 53rd
+                    // slice preserves the 49th-slice boundary).
+                    self.mark_nested_escape(receiver);
                     let (address, _) = self.lower_place(operand)?;
                     Ok(address)
                 }
