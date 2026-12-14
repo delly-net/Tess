@@ -868,9 +868,9 @@ struct VarInfo {
     /// `install_params` and release it at function exit (44th slice);
     /// `&[T]`, `for` bindings and match payloads keep this false.
     owned_shell: bool,
-    /// True when the binding owns one nested object slot created by a fresh
-    /// constructor initializer (v0.5 M23C 49th slice). Any read/assignment of
-    /// that nested object marks the binding leak-safe.
+    /// True when the binding owns one or more nested object blocks created by
+    /// fresh constructor initializers (v0.5 M23C 49th/50th slices). Any
+    /// read/assignment of a nested object marks the binding leak-safe.
     nested_owned: bool,
 }
 
@@ -961,12 +961,12 @@ struct AggBinding {
     /// M23C 49th slice).
     nested_payloads: Vec<(u32, u32, MirTy)>,
     /// A nested object slot was read into an alias or mutated; its direct
-    /// array shells stay leaked (v0.5 M23C 49th slice).
+    /// array shells and object block stay leaked (v0.5 M23C 49th/50th slices).
     nested_escaped: bool,
 }
 
-/// One-level nested object slots whose direct array shells are owned by a
-/// binding initialized from a fresh constructor (v0.5 M23C 49th slice).
+/// One-level nested object blocks owned by a binding initialized from a fresh
+/// constructor (v0.5 M23C 49th/50th slices).
 #[derive(Clone, Default)]
 struct OwnedNested {
     /// `(field offset, field type)` for a struct root.
@@ -6306,24 +6306,12 @@ impl<'a> Lowerer<'a> {
         out
     }
 
-    /// True when a nested object type directly owns at least one array shell
-    /// (v0.5 M23C 49th slice). Slots without direct arrays are not recorded so
-    /// existing MIR stays byte-identical.
-    fn nested_has_direct_arrays(&self, ty: &MirTy) -> bool {
-        if self.is_struct_value(ty) {
-            return !self.struct_array_fields(ty).is_empty();
-        }
-        if matches!(ty, MirTy::Ptr(inner) if matches!(inner.as_ref(), MirTy::Enum(_))) {
-            return !self.enum_array_payloads(ty).is_empty();
-        }
-        false
-    }
-
     /// One-level nested object slots owned by a binding initialized from a
-    /// fresh constructor (v0.5 M23C 49th slice). Only initializers that are
-    /// themselves fresh constructors transfer ownership; borrowed sources and
-    /// call results stay shared/leaked. Struct roots record direct
-    /// object-valued fields, enum roots record fresh object payloads.
+    /// fresh constructor (v0.5 M23C 49th/50th slices). Only initializers that
+    /// are themselves fresh constructors transfer ownership; borrowed sources
+    /// and call results stay shared/leaked. Struct roots record every
+    /// object-valued field written by a fresh constructor, enum roots record
+    /// every fresh object payload (with or without direct array shells).
     fn owned_nested_slots(&self, expr: &Expr, ty: &MirTy) -> OwnedNested {
         let mut out = OwnedNested::default();
         match &expr.kind {
@@ -6369,9 +6357,7 @@ impl<'a> Lowerer<'a> {
                     let Some(init) = init else {
                         continue;
                     };
-                    if self.fresh_object_expr(init)
-                        && self.nested_has_direct_arrays(&field_ty)
-                    {
+                    if self.fresh_object_expr(init) {
                         out.fields.push(((index as i64) * 8, field_ty));
                     }
                 }
@@ -6408,9 +6394,7 @@ impl<'a> Lowerer<'a> {
                     let Some(arg_ty) = self.expr_ty(arg, None) else {
                         continue;
                     };
-                    if self.is_object_value(&arg_ty)
-                        && self.nested_has_direct_arrays(&arg_ty)
-                    {
+                    if self.is_object_value(&arg_ty) {
                         out.payloads.push((tag, index as u32, arg_ty));
                     }
                 }
@@ -6445,8 +6429,10 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Release the direct array shells of a nested object one level below the
-    /// owning root (v0.5 M23C 49th slice). The nested object block itself stays
-    /// process-lifetime; `[Map]` buffers remain owned by their snapshots.
+    /// owning root, then free the nested object block itself (v0.5 M23C
+    /// 49th/50th slices). The root binding owns these blocks because their
+    /// initializers are fresh constructors; `[Map]` buffers remain owned by
+    /// their snapshots.
     fn release_nested_direct(&mut self, value: VReg, ty: &MirTy) {
         if self.is_struct_value(ty) {
             for (offset, field_ty) in self.struct_array_fields(ty) {
@@ -6462,6 +6448,7 @@ impl<'a> Lowerer<'a> {
         } else if matches!(ty, MirTy::Ptr(inner) if matches!(inner.as_ref(), MirTy::Enum(_))) {
             self.emit_enum_array_release(value, ty);
         }
+        self.call_void("tess_free", vec![value]);
     }
 
     /// Release one-level nested object slots recorded at binding time: struct
@@ -7216,8 +7203,9 @@ impl<'a> Lowerer<'a> {
         if binding.object {
             let value = self.load_slot_value(binding.slot, &binding.ty);
             // One-level nested objects created by fresh initializers release
-            // their direct array shells before the root block is freed (v0.5
-            // M23C 49th slice). A nested read/assignment disables this.
+            // their direct array shells and then their own blocks before the
+            // root block is freed (v0.5 M23C 49th/50th slices). A nested
+            // read/assignment disables this.
             if !binding.nested_escaped {
                 self.emit_nested_array_release(
                     value,

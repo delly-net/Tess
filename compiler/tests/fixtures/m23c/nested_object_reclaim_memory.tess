@@ -1,0 +1,69 @@
+// v0.5 M23C 50th slice: 1M iterations each build a root struct with a fresh
+// nested struct field that is never read. The root and the nested block are
+// both owned and released each pass. Without nested block reclamation the
+// 20-field nested struct (about 176 bytes with allocator overhead) leaks about
+// 168 MiB and the run exceeds the 128 MiB cap.
+
+struct BigInner {
+    pub var f0: Int,
+    pub var f1: Int,
+    pub var f2: Int,
+    pub var f3: Int,
+    pub var f4: Int,
+    pub var f5: Int,
+    pub var f6: Int,
+    pub var f7: Int,
+    pub var f8: Int,
+    pub var f9: Int,
+    pub var f10: Int,
+    pub var f11: Int,
+    pub var f12: Int,
+    pub var f13: Int,
+    pub var f14: Int,
+    pub var f15: Int,
+    pub var f16: Int,
+    pub var f17: Int,
+    pub var f18: Int,
+    pub var f19: Int,
+}
+
+struct BigOuter {
+    pub var inner: BigInner,
+    pub var tag: Int,
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let o = BigOuter {
+            inner: BigInner {
+                f0: i,
+                f1: i + 1,
+                f2: i + 2,
+                f3: i + 3,
+                f4: i + 4,
+                f5: i + 5,
+                f6: i + 6,
+                f7: i + 7,
+                f8: i + 8,
+                f9: i + 9,
+                f10: i + 10,
+                f11: i + 11,
+                f12: i + 12,
+                f13: i + 13,
+                f14: i + 14,
+                f15: i + 15,
+                f16: i + 16,
+                f17: i + 17,
+                f18: i + 18,
+                f19: i + 19,
+            },
+            tag: 1,
+        };
+        sum += o.tag;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

@@ -326,14 +326,15 @@ pub struct MirVar {
     /// payloads keep this false.
     pub var owned_shell: Bool,
     /// One-level nested object slots created by fresh constructor initializers
-    /// (v0.5 M23C 49th slice): struct-root field offset/type pairs.
+    /// (v0.5 M23C 49th/50th slices): struct-root field offset/type pairs.
     pub var nested_field_offsets: [Int],
     pub var nested_field_tys: [mir::MirTy],
     /// Enum-root payload slots as parallel arrays `(tag, payload index, type)`.
     pub var nested_payload_tags: [Int],
     pub var nested_payload_indices: [Int],
     pub var nested_payload_tys: [mir::MirTy],
-    /// A nested slot was read/mutated/matched; its array shells stay leaked.
+    /// A nested slot was read/mutated/matched; its shells and block stay
+    /// leaked.
     pub var nested_escaped: Bool,
 }
 
@@ -365,7 +366,7 @@ pub struct MirArrayField {
 }
 
 /// One-level nested object slots owned by a fresh constructor binding (v0.5
-/// M23C 49th slice). Parallel arrays mirror the reference `OwnedNested`.
+/// M23C 49th/50th slices). Parallel arrays mirror the reference `OwnedNested`.
 pub struct MirOwnedNested {
     pub var field_offsets: [Int],
     pub var field_tys: [mir::MirTy],
@@ -3273,28 +3274,9 @@ pub fn struct_array_fields(self: &Self, ty: mir::MirTy) -> [MirArrayField] {
     return out;
 }
 
-/// True when a nested object type directly owns at least one array shell (v0.5
-/// M23C 49th slice). Mirrors `Lowerer::nested_has_direct_arrays`.
-fn nested_has_direct_arrays(self: &Self, ty: mir::MirTy) -> Bool {
-    if (is_struct_value_ty(ty)) {
-        return self.struct_array_fields(ty).len() > 0;
-    }
-    match (ty) {
-        case MPtr(inner) => {
-            match (inner) {
-                case MEnum(_) => {
-                    return self.enum_array_payloads(ty).len() > 0;
-                }
-                default => {}
-            }
-        }
-        default => {}
-    }
-    return false;
-}
-
 /// One-level nested object slots owned by a binding initialized from a fresh
-/// constructor (v0.5 M23C 49th slice). Mirrors `Lowerer::owned_nested_slots`.
+/// constructor (v0.5 M23C 49th/50th slices). Mirrors
+/// `Lowerer::owned_nested_slots`.
 pub fn owned_nested_slots(self: &Self, expr: ast::Expr,
         ty: mir::MirTy) -> MirOwnedNested {
     var out = MirOwnedNested { field_offsets: [], field_tys: [],
@@ -3351,9 +3333,7 @@ pub fn owned_nested_slots(self: &Self, expr: ast::Expr,
                                     match (init) {
                                         case some(init_expr) => {
                                             if (fresh_object_expr(init_expr,
-                                                    self.enums)
-                                                && self.nested_has_direct_arrays(
-                                                    field_ty)) {
+                                                    self.enums)) {
                                                 out.field_offsets.push(i * 8);
                                                 out.field_tys.push(field_ty);
                                             }
@@ -3405,9 +3385,7 @@ pub fn owned_nested_slots(self: &Self, expr: ast::Expr,
                         if (fresh_object_expr(args[i], self.enums)) {
                             match (self.expr_ty(args[i], none)) {
                                 case some(arg_ty) => {
-                                    if (is_object_value_ty(arg_ty)
-                                        && self.nested_has_direct_arrays(
-                                            arg_ty)) {
+                                    if (is_object_value_ty(arg_ty)) {
                                         out.payload_tags.push(tag);
                                         out.payload_indices.push(i);
                                         out.payload_tys.push(arg_ty);
@@ -4245,8 +4223,9 @@ fn emit_enum_array_release(self: &var Self, value: Int, ty: mir::MirTy) -> Unit 
 }
 
 /// Release the direct array shells of a nested object one level below the
-/// owning root (v0.5 M23C 49th slice). The nested block itself stays
-/// process-lifetime; `[Map]` buffers remain owned by their snapshots.
+/// owning root, then free the nested object block itself (v0.5 M23C 49th/50th
+/// slices). The root binding owns these blocks because their initializers are
+/// fresh constructors; `[Map]` buffers remain owned by their snapshots.
 fn release_nested_direct(self: &var Self, value: Int,
         ty: mir::MirTy) -> Unit {
     if (is_struct_value_ty(ty)) {
@@ -4272,6 +4251,13 @@ fn release_nested_direct(self: &var Self, value: Int,
             default => {}
         }
     }
+    var free_args: [Int] = [];
+    free_args.push(value);
+    self.emit(mir::MirInstr::ICall(none, "tess_free", free_args,
+        mir::MirTy::MUnit));
+    let free_unit = self.temp();
+    self.emit(mir::MirInstr::IConst(free_unit, mir::MirTy::MUnit,
+        mir::Const::CUnit));
     return;
 }
 
@@ -4539,12 +4525,14 @@ fn release_agg_var(self: &var Self, binding: MirVar) -> Unit {
     }
     // Free the binding's own heap block after snapshot/tag releases, which
     // read its fields. Direct array fields/payloads release their shells first
-    // (v0.5 M23C 48th slice); nested objects and strings stay process-lifetime.
+    // (v0.5 M23C 48th slice); nested objects release their shells and blocks
+    // (49th/50th slices), while strings stay process-lifetime.
     if (binding.owned_obj) {
         let value = self.load_slot_value(binding.slot, binding.ty);
         // One-level nested objects created by fresh initializers release
-        // their direct array shells before the root block is freed (v0.5
-        // M23C 49th slice). A nested read/assignment disables this.
+        // their direct array shells and then their own blocks before the root
+        // block is freed (v0.5 M23C 49th/50th slices). A nested
+        // read/assignment disables this.
         if (!binding.nested_escaped) {
             self.emit_nested_array_release(value, binding.nested_field_offsets,
                 binding.nested_field_tys, binding.nested_payload_tags,
@@ -11864,6 +11852,15 @@ pub fn lower_assign(
                                 self.vars[index].escaped = outer_control;
                                 self.vars[index].owned_obj = owned_obj;
                                 self.vars[index].owned_shell = owned_shell;
+                                // Nested slots are not inherited across a
+                                // whole-value reassignment (v0.5 M23C
+                                // 49th/50th slices, leak-safe).
+                                self.vars[index].nested_field_offsets = [];
+                                self.vars[index].nested_field_tys = [];
+                                self.vars[index].nested_payload_tags = [];
+                                self.vars[index].nested_payload_indices = [];
+                                self.vars[index].nested_payload_tys = [];
+                                self.vars[index].nested_escaped = false;
                                 if (outer_control) {
                                     self.mark_var_escaped(index);
                                 }

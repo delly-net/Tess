@@ -1,0 +1,138 @@
+// v0.5 M23C 50th slice: a fresh one-level nested struct/enum object written by
+// a constructor initializer is owned by an unescaped root binding. The root
+// releases the nested object's direct array shells and then frees the nested
+// object block itself. Reading an object-valued field, assigning a field,
+// returning a projection or matching the enum root marks the root leak-safe,
+// so its nested blocks are never freed while an alias may observe them.
+// Deeper nesting (a nested enum payload that is itself an object) and call
+// results stay process-lifetime.
+
+struct Inner {
+    pub var a: Int,
+    pub var b: Int,
+}
+
+struct Outer {
+    pub var inner: Inner,
+    pub var tag: Int,
+}
+
+enum Payload {
+    One(Inner),
+    Empty,
+}
+
+struct Holder {
+    pub var item: Payload,
+    pub var tag: Int,
+}
+
+enum OuterP {
+    Wrapped(Inner),
+    Nothing,
+}
+
+struct Plain {
+    pub var x: Int,
+}
+
+struct PlainOuter {
+    pub var inner: Plain,
+    pub var tag: Int,
+}
+
+fn pick() -> Inner {
+    let o = Outer { inner: Inner { a: 24, b: 25 }, tag: 26 };
+    return o.inner;
+}
+
+fn main() -> Unit {
+    // An unread nested struct block is owned by the root and freed at exit.
+    {
+        let o = Outer { inner: Inner { a: 1, b: 2 }, tag: 3 };
+        print(format("unread {} {}\n", o.tag, 3));
+    }
+
+    // Reading an object-valued field aliases the nested object: leak-safe.
+    {
+        let o = Outer { inner: Inner { a: 4, b: 5 }, tag: 6 };
+        print(format("read {} {} {}\n", o.inner.a, o.inner.b, o.tag));
+    }
+
+    // An unread fresh struct field without direct arrays is still owned.
+    {
+        let p = PlainOuter { inner: Plain { x: 7 }, tag: 8 };
+        print(format("plain {} {}\n", p.tag, 8));
+    }
+
+    // Matching a built-in Option payload aliases it: the payload block stays
+    // leak-safe while its value remains readable.
+    {
+        let o = some(Inner { a: 9, b: 10 });
+        match (o) {
+            case some(inner) => {
+                print(format("option {} {}\n", inner.a, inner.b));
+            }
+            case none => { print("option none\n"); }
+        }
+    }
+
+    // An unread nested user-enum field block is freed with the root.
+    {
+        let h = Holder { item: Payload::One(Inner { a: 11, b: 12 }), tag: 13 };
+        print(format("holder {}\n", h.tag));
+    }
+
+    // Matching a nested enum field aliases it: leak-safe.
+    {
+        let h = Holder { item: Payload::One(Inner { a: 14, b: 15 }), tag: 16 };
+        match (h.item) {
+            case One(inner) => {
+                print(format("match {} {} {}\n", inner.a, inner.b, h.tag));
+            }
+            case Empty => { print("match empty\n"); }
+        }
+    }
+
+    // An enum root with a fresh struct payload is owned and matched.
+    {
+        let w = OuterP::Wrapped(Inner { a: 17, b: 18 });
+        match (w) {
+            case Wrapped(inner) => {
+                print(format("wrapper {} {}\n", inner.a, inner.b));
+            }
+            case Nothing => { print("wrapper nothing\n"); }
+        }
+    }
+
+    // A borrowed nested source is not owned by the root.
+    {
+        let inner = Inner { a: 19, b: 20 };
+        let o = Outer { inner: inner, tag: 21 };
+        print(format("borrow {} {} {}\n", o.inner.a, inner.b, o.tag));
+    }
+
+    // Returning a nested projection hands an alias to the caller.
+    {
+        let p = pick();
+        print(format("return {} {} {}\n", p.a, p.b, 22));
+    }
+
+    // Whole-root reassignment releases the old root; nested slots are not
+    // inherited by the new value (leak-safe).
+    {
+        var o = Outer { inner: Inner { a: 23, b: 24 }, tag: 25 };
+        o = Outer { inner: Inner { a: 26, b: 27 }, tag: 28 };
+        print(format("reassign {} {}\n", o.tag, 28));
+    }
+
+    // A nested enum block is freed one level down; its object payload is a
+    // second level and stays process-lifetime.
+    {
+        let h = Holder { item: Payload::One(Inner { a: 29, b: 30 }), tag: 31 };
+        print(format("deep {}\n", h.tag));
+    }
+
+    print("done\n");
+    return;
+}

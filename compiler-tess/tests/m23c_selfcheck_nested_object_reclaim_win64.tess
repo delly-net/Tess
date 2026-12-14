@@ -1,0 +1,46 @@
+/// M23C fiftieth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/nested_object_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 50th slice: a fresh one-level nested struct/enum object written by\n// a constructor initializer is owned by an unescaped root binding. The root\n// releases the nested object's direct array shells and then frees the nested\n// object block itself. Reading an object-valued field, assigning a field,\n// returning a projection or matching the enum root marks the root leak-safe,\n// so its nested blocks are never freed while an alias may observe them.\n// Deeper nesting (a nested enum payload that is itself an object) and call\n// results stay process-lifetime.\n\nstruct Inner {\n    pub var a: Int,\n    pub var b: Int,\n}\n\nstruct Outer {\n    pub var inner: Inner,\n    pub var tag: Int,\n}\n\nenum Payload {\n    One(Inner),\n    Empty,\n}\n\nstruct Holder {\n    pub var item: Payload,\n    pub var tag: Int,\n}\n\nenum OuterP {\n    Wrapped(Inner),\n    Nothing,\n}\n\nstruct Plain {\n    pub var x: Int,\n}\n\nstruct PlainOuter {\n    pub var inner: Plain,\n    pub var tag: Int,\n}\n\nfn pick() -> Inner {\n    let o = Outer { inner: Inner { a: 24, b: 25 }, tag: 26 };\n    return o.inner;\n}\n\nfn main() -> Unit {\n    // An unread nested struct block is owned by the root and freed at exit.\n    {\n        let o = Outer { inner: Inner { a: 1, b: 2 }, tag: 3 };\n        print(format(\"unread {} {}\\n\", o.tag, 3));\n    }\n\n    // Reading an object-valued field aliases the nested object: leak-safe.\n    {\n        let o = Outer { inner: Inner { a: 4, b: 5 }, tag: 6 };\n        print(format(\"read {} {} {}\\n\", o.inner.a, o.inner.b, o.tag));\n    }\n\n    // An unread fresh struct field without direct arrays is still owned.\n    {\n        let p = PlainOuter { inner: Plain { x: 7 }, tag: 8 };\n        print(format(\"plain {} {}\\n\", p.tag, 8));\n    }\n\n    // Matching a built-in Option payload aliases it: the payload block stays\n    // leak-safe while its value remains readable.\n    {\n        let o = some(Inner { a: 9, b: 10 });\n        match (o) {\n            case some(inner) => {\n                print(format(\"option {} {}\\n\", inner.a, inner.b));\n            }\n            case none => { print(\"option none\\n\"); }\n        }\n    }\n\n    // An unread nested user-enum field block is freed with the root.\n    {\n        let h = Holder { item: Payload::One(Inner { a: 11, b: 12 }), tag: 13 };\n        print(format(\"holder {}\\n\", h.tag));\n    }\n\n    // Matching a nested enum field aliases it: leak-safe.\n    {\n        let h = Holder { item: Payload::One(Inner { a: 14, b: 15 }), tag: 16 };\n        match (h.item) {\n            case One(inner) => {\n                print(format(\"match {} {} {}\\n\", inner.a, inner.b, h.tag));\n            }\n            case Empty => { print(\"match empty\\n\"); }\n        }\n    }\n\n    // An enum root with a fresh struct payload is owned and matched.\n    {\n        let w = OuterP::Wrapped(Inner { a: 17, b: 18 });\n        match (w) {\n            case Wrapped(inner) => {\n                print(format(\"wrapper {} {}\\n\", inner.a, inner.b));\n            }\n            case Nothing => { print(\"wrapper nothing\\n\"); }\n        }\n    }\n\n    // A borrowed nested source is not owned by the root.\n    {\n        let inner = Inner { a: 19, b: 20 };\n        let o = Outer { inner: inner, tag: 21 };\n        print(format(\"borrow {} {} {}\\n\", o.inner.a, inner.b, o.tag));\n    }\n\n    // Returning a nested projection hands an alias to the caller.\n    {\n        let p = pick();\n        print(format(\"return {} {} {}\\n\", p.a, p.b, 22));\n    }\n\n    // Whole-root reassignment releases the old root; nested slots are not\n    // inherited by the new value (leak-safe).\n    {\n        var o = Outer { inner: Inner { a: 23, b: 24 }, tag: 25 };\n        o = Outer { inner: Inner { a: 26, b: 27 }, tag: 28 };\n        print(format(\"reassign {} {}\\n\", o.tag, 28));\n    }\n\n    // A nested enum block is freed one level down; its object payload is a\n    // second level and stays process-lifetime.\n    {\n        let h = Holder { item: Payload::One(Inner { a: 29, b: 30 }), tag: 31 };\n        print(format(\"deep {}\\n\", h.tag));\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
