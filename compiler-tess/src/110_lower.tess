@@ -555,6 +555,10 @@ pub struct MirLower {
     /// parameters (v0.5 M23C 44th slice). `lower_function_mir` sets this after
     /// cloning the parameter shells; `lower_lambda` and `lower_test` keep 0.
     pub var param_end: Int,
+    /// Suppress nested-escape marking while `lower_place` resolves a field
+    /// path address; a failed replacement re-marks the root in `lower_assign`
+    /// (v0.5 M23C 54th slice).
+    pub var suppress_nested_escape: Bool,
 }
 
 pub struct MirLowerOutput {
@@ -2700,6 +2704,7 @@ pub fn lower_new(
         line_shift: 0,
         control_depths: [],
         param_end: 0,
+        suppress_nested_escape: false,
     };
 }
 
@@ -3838,6 +3843,9 @@ fn mark_struct_escape(self: &var Self, expr: ast::Expr) -> Unit {
 /// Mark the binding rooted at `expr` leak-safe for nested array shells (v0.5
 /// M23C 49th slice). Mirrors `Lowerer::mark_nested_escape`.
 fn mark_nested_escape(self: &var Self, expr: ast::Expr) -> Unit {
+    if (self.suppress_nested_escape) {
+        return;
+    }
     match (root_path_name(expr)) {
         case some(name) => {
             var i = self.vars.len();
@@ -3856,11 +3864,76 @@ fn mark_nested_escape(self: &var Self, expr: ast::Expr) -> Unit {
     return;
 }
 
-/// Replace the nested object slots of a direct struct field assignment
-/// `root.field = <fresh constructor>` (v0.5 M23C 53rd slice). Releases the old
-/// slot subtree in post-order, removes those slot entries and appends the new
-/// initializer's slots to the root binding. Mirrors
-/// `Lowerer::try_replace_nested_field`.
+/// Collect the field chain of a place expression into `out`; returns false
+/// unless `expr` is a single-segment local path with zero or more field
+/// projections (v0.5 M23C 54th slice).
+fn collect_field_path(self: &Self, expr: ast::Expr,
+        out: &var [String]) -> Bool {
+    match (expr.kind) {
+        case EPath(path) => {
+            if (path.segments.len() == 1) { return true; }
+            return false;
+        }
+        case EField(receiver, field) => {
+            if (!self.collect_field_path(receiver, out)) { return false; }
+            out.push(field.name);
+            return true;
+        }
+        case EParen(inner) => {
+            return self.collect_field_path(inner, out);
+        }
+        default => {}
+    }
+    return false;
+}
+
+/// Resolve each field segment of `segments` from `root_ty` into parallel
+/// offset/type arrays; mirrors the reference `try_replace_nested_field`
+/// walk (v0.5 M23C 54th slice).
+fn resolve_struct_field_path(self: &Self, root_ty: mir::MirTy,
+        segments: [String], out_offsets: &var [Int],
+        out_tys: &var [mir::MirTy]) -> Bool {
+    var cur_ty = root_ty;
+    var i = 0;
+    while (i < segments.len()) {
+        if (!is_struct_value_ty(cur_ty)) { return false; }
+        var struct_name = "";
+        match (struct_type_name(cur_ty)) {
+            case some(value) => { struct_name = value; }
+            case none => { return false; }
+        }
+        match (find_struct(self.structs, struct_name)) {
+            case some(info) => {
+                let index = struct_field_index(info, segments[i]);
+                if (index < 0) { return false; }
+                let item = info.fields[index];
+                var self_ty: String? = none;
+                if (self.self_type != "") {
+                    self_ty = some(self.self_type);
+                }
+                let field_subst = self.struct_field_subst(info, struct_name);
+                var step_ty = mir::MirTy::MI64;
+                match (lower_type_expr_subst(item.ty, self.structs,
+                        self.enums, self_ty, field_subst)) {
+                    case some(value) => { step_ty = value; }
+                    case none => { return false; }
+                }
+                out_offsets.push(index * 8);
+                out_tys.push(step_ty);
+                cur_ty = step_ty;
+            }
+            case none => { return false; }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Replace the nested object slots of a struct field assignment
+/// `root.a.b = <fresh constructor>` (v0.5 M23C 53rd/54th slices). Releases the
+/// old slot subtree in post-order, removes those slot entries, registers the
+/// replaced field itself and appends the new initializer's slots under that
+/// field slot. Mirrors `Lowerer::try_replace_nested_field`.
 fn replace_nested_field_slots(self: &var Self, receiver: ast::Expr,
         field_name: String, field_ty: mir::MirTy, address: Int,
         init: ast::Expr) -> Bool {
@@ -3868,10 +3941,13 @@ fn replace_nested_field_slots(self: &var Self, receiver: ast::Expr,
         return false;
     }
     var name = "";
-    match (direct_path_name(receiver)) {
+    match (root_path_name(receiver)) {
         case some(value) => { name = value; }
         case none => { return false; }
     }
+    var path: [String] = [];
+    if (!self.collect_field_path(receiver, &var path)) { return false; }
+    path.push(field_name);
     let index = self.find_var_index(name);
     if (index < 0) { return false; }
     if (!self.vars[index].owned_obj
@@ -3882,106 +3958,131 @@ fn replace_nested_field_slots(self: &var Self, receiver: ast::Expr,
     if (self.vars[index].escaped || self.vars[index].nested_escaped) {
         return false;
     }
-    var struct_name = "";
-    match (struct_type_name(self.vars[index].ty)) {
-        case some(value) => { struct_name = value; }
-        case none => { return false; }
+    var step_offsets: [Int] = [];
+    var step_tys: [mir::MirTy] = [];
+    if (!self.resolve_struct_field_path(self.vars[index].ty, path,
+            &var step_offsets, &var step_tys)) {
+        return false;
     }
-    match (find_struct(self.structs, struct_name)) {
-        case some(info) => {
-            let field_index = struct_field_index(info, field_name);
-            if (field_index < 0) { return false; }
-            let field_offset = field_index * 8;
-            let old_parents = self.vars[index].nested_parents;
-            let old_offsets = self.vars[index].nested_offsets;
-            let old_indices = self.vars[index].nested_indices;
-            let old_tys = self.vars[index].nested_tys;
-            let old_count = old_parents.len();
-            var old_slot = -1;
-            var i = 0;
-            while (i < old_count) {
-                if (old_parents[i] == -1 && old_offsets[i] == field_offset
-                    && old_indices[i] == 0) {
-                    old_slot = i;
-                    i = old_count;
-                } else {
-                    i = i + 1;
-                }
+    var si = 0;
+    while (si + 1 < path.len()) {
+        if (!is_struct_value_ty(step_tys[si])) { return false; }
+        si = si + 1;
+    }
+    let last_offset = step_offsets[step_offsets.len() - 1];
+    let last_ty = field_ty;
+    let old_parents = self.vars[index].nested_parents;
+    let old_offsets = self.vars[index].nested_offsets;
+    let old_indices = self.vars[index].nested_indices;
+    let old_tys = self.vars[index].nested_tys;
+    let old_count = old_parents.len();
+    var parent_slot = -1;
+    var pi = 0;
+    while (pi + 1 < path.len()) {
+        var found = -1;
+        var j = 0;
+        while (j < old_count) {
+            if (found < 0 && old_parents[j] == parent_slot
+                && old_offsets[j] == step_offsets[pi] && old_indices[j] == 0) {
+                found = j;
             }
-            if (old_slot >= 0) {
-                let old_ty = old_tys[old_slot];
-                let old_value = self.temp();
-                self.emit(mir::MirInstr::ILoad(old_value, old_ty, address));
-                self.release_nested_object(old_value, old_ty, old_slot,
-                    old_parents, old_offsets, old_indices, old_tys);
-            }
-            var removed: [Bool] = [];
-            i = 0;
-            while (i < old_count) {
-                removed.push(false);
-                i = i + 1;
-            }
-            if (old_slot >= 0) {
-                removed[old_slot] = true;
-                i = 0;
-                while (i < old_count) {
-                    let p = old_parents[i];
-                    if (p >= 0 && removed[p]) {
-                        removed[i] = true;
-                    }
-                    i = i + 1;
-                }
-            }
-            var remap: [Int] = [];
-            i = 0;
-            while (i < old_count) {
-                remap.push(-1);
-                i = i + 1;
-            }
-            var next_parents: [Int] = [];
-            var next_offsets: [Int] = [];
-            var next_indices: [Int] = [];
-            var next_tys: [mir::MirTy] = [];
-            i = 0;
-            while (i < old_count) {
-                if (!removed[i]) {
-                    let p = old_parents[i];
-                    var np = -1;
-                    if (p >= 0) {
-                        np = remap[p];
-                    }
-                    remap[i] = next_parents.len();
-                    next_parents.push(np);
-                    next_offsets.push(old_offsets[i]);
-                    next_indices.push(old_indices[i]);
-                    next_tys.push(old_tys[i]);
-                }
-                i = i + 1;
-            }
-            let base = next_parents.len();
-            let fresh = self.owned_nested_slots(init, field_ty);
-            i = 0;
-            while (i < fresh.parents.len()) {
-                let p = fresh.parents[i];
-                var np = -1;
-                if (p >= 0) {
-                    np = base + p;
-                }
-                next_parents.push(np);
-                next_offsets.push(fresh.offsets[i]);
-                next_indices.push(fresh.indices[i]);
-                next_tys.push(fresh.tys[i]);
-                i = i + 1;
-            }
-            self.vars[index].nested_parents = next_parents;
-            self.vars[index].nested_offsets = next_offsets;
-            self.vars[index].nested_indices = next_indices;
-            self.vars[index].nested_tys = next_tys;
-            self.vars[index].nested_escaped = false;
-            return true;
+            j = j + 1;
         }
-        case none => { return false; }
+        if (found < 0) { return false; }
+        parent_slot = found;
+        pi = pi + 1;
     }
+    var old_slot = -1;
+    var i = 0;
+    while (i < old_count) {
+        if (old_slot < 0 && old_parents[i] == parent_slot
+            && old_offsets[i] == last_offset && old_indices[i] == 0) {
+            old_slot = i;
+        }
+        i = i + 1;
+    }
+    if (old_slot >= 0) {
+        let old_ty = old_tys[old_slot];
+        let old_value = self.temp();
+        self.emit(mir::MirInstr::ILoad(old_value, old_ty, address));
+        self.release_nested_object(old_value, old_ty, old_slot,
+            old_parents, old_offsets, old_indices, old_tys);
+    }
+    var removed: [Bool] = [];
+    i = 0;
+    while (i < old_count) {
+        removed.push(false);
+        i = i + 1;
+    }
+    if (old_slot >= 0) {
+        removed[old_slot] = true;
+        i = 0;
+        while (i < old_count) {
+            let p = old_parents[i];
+            if (p >= 0 && removed[p]) {
+                removed[i] = true;
+            }
+            i = i + 1;
+        }
+    }
+    var remap: [Int] = [];
+    i = 0;
+    while (i < old_count) {
+        remap.push(-1);
+        i = i + 1;
+    }
+    var next_parents: [Int] = [];
+    var next_offsets: [Int] = [];
+    var next_indices: [Int] = [];
+    var next_tys: [mir::MirTy] = [];
+    i = 0;
+    while (i < old_count) {
+        if (!removed[i]) {
+            let p = old_parents[i];
+            var np = -1;
+            if (p >= 0) {
+                np = remap[p];
+            }
+            remap[i] = next_parents.len();
+            next_parents.push(np);
+            next_offsets.push(old_offsets[i]);
+            next_indices.push(old_indices[i]);
+            next_tys.push(old_tys[i]);
+        }
+        i = i + 1;
+    }
+    // Register the replaced field itself as an owned nested object slot, then
+    // hang the fresh initializer's own slots below it (v0.5 M23C 54th slice).
+    var self_parent = -1;
+    if (parent_slot >= 0) {
+        self_parent = remap[parent_slot];
+    }
+    let self_index = next_parents.len();
+    next_parents.push(self_parent);
+    next_offsets.push(last_offset);
+    next_indices.push(0);
+    next_tys.push(last_ty);
+    let fresh = self.owned_nested_slots(init, last_ty);
+    let fresh_base = self_index + 1;
+    i = 0;
+    while (i < fresh.parents.len()) {
+        let p = fresh.parents[i];
+        var np = self_index;
+        if (p >= 0) {
+            np = fresh_base + p;
+        }
+        next_parents.push(np);
+        next_offsets.push(fresh.offsets[i]);
+        next_indices.push(fresh.indices[i]);
+        next_tys.push(fresh.tys[i]);
+        i = i + 1;
+    }
+    self.vars[index].nested_parents = next_parents;
+    self.vars[index].nested_offsets = next_offsets;
+    self.vars[index].nested_indices = next_indices;
+    self.vars[index].nested_tys = next_tys;
+    self.vars[index].nested_escaped = false;
+    return true;
 }
 
 /// Mark an owned aggregate-array local as escaped. Aliases and mutations can
@@ -11388,7 +11489,11 @@ pub fn lower_place(self: &var Self, expr: ast::Expr) -> MirPlace? {
         }
         case EField(receiver, field) => {
             var base = 0;
-            match (self.lower_expr(receiver, none)) {
+            let saved_suppress = self.suppress_nested_escape;
+            self.suppress_nested_escape = true;
+            let lowered_receiver = self.lower_expr(receiver, none);
+            self.suppress_nested_escape = saved_suppress;
+            match (lowered_receiver) {
                 case some(value) => { base = value; }
                 case none => { return none; }
             }

@@ -7734,3 +7734,166 @@ fn bootstrap_nested_field_reassign_releases_under_memory_cap() {
         "sum 1000000\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// M23C 54th slice: nested object slots across nested-path field assignment
+// ---------------------------------------------------------------------------
+
+fn nested_field_path_reassign_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_field_path_reassign.tess")
+}
+
+fn nested_field_path_reassign_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_field_path_reassign_memory.tess")
+}
+
+const NESTED_FIELD_PATH_REASSIGN_OUTPUT: &str = "basic 5 6 4\narrays 12 2 2\n\
+deep4 8\npair 71 68\nparent 9 7\nnested-new 80 79 5\noption 23 24\n\
+escaped-old 35 36 39\nborrow 42 42 48\ncall 9 10\nborrowed-parent 54 54\n\
+outer-loop 4\nloop 25\ncompound 6\ndone\n";
+
+#[test]
+fn bootstrap_nested_field_path_reassign_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("nested-field-path-reassign-mir");
+    let source = nested_field_path_reassign_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the nested field path reassignment fixture"
+    );
+}
+
+#[test]
+fn bootstrap_nested_field_path_reassign_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("nested-field-path-reassign-asm");
+    let source = nested_field_path_reassign_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the nested field path reassignment fixture"
+    );
+}
+
+#[test]
+fn bootstrap_nested_field_path_reassign_win64_asm_matches_reference() {
+    let dir = temp_dir("nested-field-path-reassign-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver(
+        "m23c_selfcheck_nested_field_path_reassign_win64.tess",
+        &driver,
+    );
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(
+        &nested_field_path_reassign_fixture(),
+        "x86_64-pc-windows-msvc",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the nested field path reassignment fixture"
+    );
+}
+
+#[test]
+fn bootstrap_nested_field_path_reassign_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("nested-field-path-reassign-run");
+    let source = nested_field_path_reassign_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, NESTED_FIELD_PATH_REASSIGN_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        NESTED_FIELD_PATH_REASSIGN_OUTPUT
+    );
+}
+
+#[test]
+fn bootstrap_nested_field_path_reassign_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("nested-field-path-reassign-deterministic");
+    let source = nested_field_path_reassign_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(
+        first_mir, second_mir,
+        "bootstrap MIR is not deterministic"
+    );
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+#[test]
+fn bootstrap_nested_field_path_reassign_releases_under_memory_cap() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("nested-field-path-reassign-memory");
+    let source = nested_field_path_reassign_memory_fixture();
+    let app = dir.join("app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 1M loop-scoped iterations each replace a nested path with a fresh
+    // constructor and release the tree at scope exit. Without nested-path
+    // slot release/re-registration the run exceeds 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 1000000\n"
+    );
+}

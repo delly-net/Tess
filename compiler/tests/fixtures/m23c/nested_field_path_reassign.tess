@@ -1,0 +1,256 @@
+// v0.5 M23C 54th slice: nested-path field assignment `r.mid.leaf = <fresh>`
+// releases the replaced nested object subtree (post-order), removes the old
+// slot subtree and re-registers the replaced field's own slot plus the new
+// constructor's slots. Escaped old trees, borrowed right-hand sides, missing
+// parent slot chains and assignments to outer control-flow bindings stay
+// leak-safe.
+
+struct Leaf {
+    pub var a: Int,
+    pub var b: Int,
+}
+
+struct Mid {
+    pub var leaf: Leaf,
+    pub var tag: Int,
+}
+
+struct Root {
+    pub var mid: Mid,
+    pub var tag: Int,
+}
+
+struct Core {
+    pub var n: Int,
+}
+
+struct L1 {
+    pub var core: Core,
+}
+
+struct L2 {
+    pub var one: L1,
+}
+
+struct L3 {
+    pub var two: L2,
+}
+
+struct ArrLeaf {
+    pub var items: [Int],
+    pub var x: Int,
+}
+
+struct ArrMid {
+    pub var leaf: ArrLeaf,
+    pub var xs: [Int],
+    pub var tag: Int,
+}
+
+struct ArrRoot {
+    pub var mid: ArrMid,
+    pub var xs: [Int],
+    pub var tag: Int,
+}
+
+struct Pair {
+    pub var left: Mid,
+    pub var right: Mid,
+}
+
+struct OptHolder {
+    pub var item: Option<Leaf>,
+    pub var tag: Int,
+}
+
+struct WrapOpt {
+    pub var holder: OptHolder,
+}
+
+struct Top {
+    pub var root: Root,
+    pub var tag: Int,
+}
+
+fn make_leaf(a: Int, b: Int) -> Leaf {
+    return Leaf { a: a, b: b };
+}
+
+fn main() -> Unit {
+    // Basic nested-path replacement releases the old nested subtree.
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 1, b: 2 }, tag: 3 },
+            tag: 4,
+        };
+        r.mid.leaf = Leaf { a: 5, b: 6 };
+        print(format("basic {} {} {}\n", r.mid.leaf.a, r.mid.leaf.b, r.tag));
+    }
+
+    // Array fields nested under the replaced part are released per layer.
+    {
+        var r = ArrRoot {
+            mid: ArrMid {
+                leaf: ArrLeaf { items: [1, 2, 3], x: 5 },
+                xs: [4, 5],
+                tag: 6,
+            },
+            xs: [6, 7, 8],
+            tag: 9,
+        };
+        r.mid.leaf = ArrLeaf { items: [10, 11], x: 12 };
+        print(format("arrays {} {} {}\n", r.mid.leaf.x,
+            r.mid.leaf.items.len(), r.mid.xs.len()));
+    }
+
+    // Three-level nested path replacement.
+    {
+        var d = L3 { two: L2 { one: L1 { core: Core { n: 7 } } } };
+        d.two.one.core = Core { n: 8 };
+        print(format("deep4 {}\n", d.two.one.core.n));
+    }
+
+    // Sibling slot remapping after replacing nested paths and whole parents.
+    {
+        var p = Pair {
+            left: Mid { leaf: Leaf { a: 62, b: 63 }, tag: 64 },
+            right: Mid { leaf: Leaf { a: 65, b: 66 }, tag: 67 },
+        };
+        p.right.leaf = Leaf { a: 68, b: 69 };
+        p.left.leaf = Leaf { a: 71, b: 72 };
+        print(format("pair {} {}\n", p.left.leaf.a, p.right.leaf.a));
+    }
+    {
+        var p = Pair {
+            left: Mid { leaf: Leaf { a: 1, b: 2 }, tag: 3 },
+            right: Mid { leaf: Leaf { a: 4, b: 5 }, tag: 6 },
+        };
+        p.right.leaf = Leaf { a: 7, b: 8 };
+        p.left = Mid { leaf: Leaf { a: 9, b: 10 }, tag: 11 };
+        print(format("parent {} {}\n", p.left.leaf.a, p.right.leaf.a));
+    }
+
+    // A fresh parent with nested children attaches its child slots under the
+    // replaced field slot.
+    {
+        var t = Top {
+            root: Root {
+                mid: Mid { leaf: Leaf { a: 1, b: 2 }, tag: 3 },
+                tag: 4,
+            },
+            tag: 5,
+        };
+        t.root.mid = Mid { leaf: Leaf { a: 77, b: 78 }, tag: 79 };
+        t.root.mid.leaf = Leaf { a: 80, b: 81 };
+        print(format("nested-new {} {} {}\n", t.root.mid.leaf.a,
+            t.root.mid.tag, t.tag));
+    }
+
+    // Enum/Option/Result object values reached through a nested path replace
+    // and re-register.
+    {
+        var w = WrapOpt {
+            holder: OptHolder {
+                item: some(Leaf { a: 20, b: 21 }),
+                tag: 22,
+            },
+        };
+        w.holder.item = some(Leaf { a: 23, b: 24 });
+        match (w.holder.item) {
+            case some(leaf) => {
+                print(format("option {} {}\n", leaf.a, leaf.b));
+            }
+            case none => { print("option none\n"); }
+        }
+    }
+
+    // Reading the old nested object into an alias escapes the root: the
+    // nested-path replacement keeps the old and new trees leaked.
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 35, b: 36 }, tag: 37 },
+            tag: 38,
+        };
+        let alias = r.mid.leaf;
+        r.mid.leaf = Leaf { a: 39, b: 40 };
+        print(format("escaped-old {} {} {}\n", alias.a, alias.b,
+            r.mid.leaf.a));
+    }
+
+    // A borrowed right-hand side falls back to escape marking.
+    {
+        let leaf = Leaf { a: 42, b: 43 };
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 45, b: 46 }, tag: 47 },
+            tag: 48,
+        };
+        r.mid.leaf = leaf;
+        print(format("borrow {} {} {}\n", r.mid.leaf.a, leaf.a, r.tag));
+    }
+
+    // A call result right-hand side is not a fresh constructor and falls back
+    // to escape marking.
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 1, b: 2 }, tag: 3 },
+            tag: 4,
+        };
+        r.mid.leaf = make_leaf(9, 10);
+        print(format("call {} {}\n", r.mid.leaf.a, r.mid.leaf.b));
+    }
+
+    // A borrowed intermediate parent has no registered slot chain; the nested
+    // path falls back to leak-safe escape marking (the shared parent is
+    // mutated in place and nothing is freed).
+    {
+        let m = Mid { leaf: Leaf { a: 50, b: 51 }, tag: 52 };
+        var r = Root { mid: m, tag: 53 };
+        r.mid.leaf = Leaf { a: 54, b: 55 };
+        print(format("borrowed-parent {} {}\n", r.mid.leaf.a, m.leaf.a));
+    }
+
+    // Assigning to a nested path of a binding declared outside a loop stays
+    // path-dependent and leak-safe.
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 0, b: 0 }, tag: 0 },
+            tag: 0,
+        };
+        var i = 0;
+        while (i < 5) {
+            r.mid.leaf = Leaf { a: i, b: i + 1 };
+            i += 1;
+        }
+        print(format("outer-loop {}\n", r.mid.leaf.a));
+    }
+
+    // Loop-scoped nested-path replacement releases the old subtree and
+    // re-registers the new one on every pass.
+    {
+        var i = 0;
+        var sum = 0;
+        while (i < 5) {
+            var r = Root {
+                mid: Mid { leaf: Leaf { a: i, b: i + 1 }, tag: i + 2 },
+                tag: i + 3,
+            };
+            r.mid.leaf = Leaf { a: i + 1, b: i + 2 };
+            sum += r.tag;
+            i += 1;
+        }
+        print(format("loop {}\n", sum));
+    }
+
+    // Compound field assignment on a nested path stays leak-safe.
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 1, b: 2 }, tag: 3 },
+            tag: 4,
+        };
+        r.mid.leaf.a += 5;
+        print(format("compound {}\n", r.mid.leaf.a));
+    }
+
+    print("done\n");
+    return;
+}

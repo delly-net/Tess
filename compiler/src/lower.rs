@@ -824,6 +824,24 @@ fn direct_path_name(expr: &Expr) -> Option<String> {
     }
 }
 
+/// Root local name plus the field chain of a place expression (`r.mid.leaf`
+/// -> `("r", ["mid", "leaf"])`), used by nested-path field replacement
+/// (v0.5 M23C 54th slice).
+fn field_path_name(expr: &Expr) -> Option<(String, Vec<String>)> {
+    match &expr.kind {
+        ExprKind::Path(path) if path.segments.len() == 1 => {
+            Some((path.segments[0].name.clone(), Vec::new()))
+        }
+        ExprKind::Field { receiver, field } => {
+            let (root, mut fields) = field_path_name(receiver)?;
+            fields.push(field.name.clone());
+            Some((root, fields))
+        }
+        ExprKind::Paren(inner) => field_path_name(inner),
+        _ => None,
+    }
+}
+
 /// Start span of a statement, used for MIR `source_loc` markers (M22E).
 fn stmt_span(stmt: &Stmt) -> Span {
     match stmt {
@@ -1050,6 +1068,10 @@ struct Lowerer<'a> {
     param_shells: Vec<(String, SlotId)>,
     /// Shared specialisation registry (M23C 27th slice).
     mono: &'a MonoState,
+    /// Suppress nested-escape marking while `lower_place` resolves a field
+    /// path address; a failed replacement re-marks the root in `lower_assign`
+    /// (v0.5 M23C 54th slice).
+    suppress_nested_escape: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1108,6 +1130,7 @@ fn lower_function(
         generic_subst: generic_subst.clone(),
         param_shells: Vec::new(),
         mono,
+        suppress_nested_escape: false,
     };
 
     // Default method bodies are checked once with `Self` as a rigid type;
@@ -1226,6 +1249,7 @@ fn lower_test(
         generic_subst: HashMap::new(),
         param_shells: Vec::new(),
         mono,
+        suppress_nested_escape: false,
     };
     lowerer.emit(MirInstr::SourceLoc { span: test.span });
 
@@ -1583,6 +1607,7 @@ impl<'a> Lowerer<'a> {
             generic_subst: subst,
             param_shells: Vec::new(),
             mono: self.mono,
+            suppress_nested_escape: false,
         }
     }
 
@@ -2174,12 +2199,13 @@ impl<'a> Lowerer<'a> {
         None
     }
 
-    /// Replace the nested object slots of a direct struct field assignment
-    /// `root.field = <fresh constructor>` (v0.5 M23C 53rd slice). Releases the
-    /// old slot subtree in post-order, removes those slot entries and appends
-    /// the new initializer's slots to the root binding. Returns `false` when
-    /// the assignment must stay leak-safe (borrowed right-hand side, escaped
-    /// tree, outer control-flow binding, non-direct receiver, ...).
+    /// Replace the nested object slots of a struct field assignment
+    /// `root.a.b = <fresh constructor>` (v0.5 M23C 53rd/54th slices). Releases
+    /// the old slot subtree in post-order, removes those slot entries, registers
+    /// the replaced field itself and appends the new initializer's slots under
+    /// that field slot. Returns `false` when the assignment must stay leak-safe
+    /// (borrowed right-hand side, escaped tree, outer control-flow binding,
+    /// missing parent slot chain, ...).
     fn try_replace_nested_field(
         &mut self,
         receiver: &Expr,
@@ -2191,9 +2217,10 @@ impl<'a> Lowerer<'a> {
         if !self.fresh_object_expr(init) || !self.is_object_value(field_ty) {
             return false;
         }
-        let Some(name) = direct_path_name(receiver) else {
+        let Some((name, mut path)) = field_path_name(receiver) else {
             return false;
         };
+        path.push(field_name.to_string());
         let Some(info) = self.lookup_var(&name) else {
             return false;
         };
@@ -2206,17 +2233,6 @@ impl<'a> Lowerer<'a> {
         if self.binding_is_outer(&name) {
             return false;
         }
-        let MirTy::Ptr(inner) = &info_ty else {
-            return false;
-        };
-        let MirTy::Struct(type_name) = inner.as_ref() else {
-            return false;
-        };
-        let type_name = type_name.clone();
-        let Some(field_offset) = self.decls.field_offset(&type_name, field_name)
-        else {
-            return false;
-        };
         let Some((old_slots, nested_escaped, escaped)) =
             self.agg_binding_state(root_slot)
         else {
@@ -2225,8 +2241,52 @@ impl<'a> Lowerer<'a> {
         if nested_escaped || escaped {
             return false;
         }
+        let mut steps: Vec<(i64, MirTy)> = Vec::new();
+        let mut cur_ty = info_ty.clone();
+        for segment in &path {
+            if !self.is_struct_value(&cur_ty) {
+                return false;
+            }
+            let MirTy::Ptr(inner) = &cur_ty else {
+                return false;
+            };
+            let MirTy::Struct(type_name) = inner.as_ref() else {
+                return false;
+            };
+            let type_name = type_name.clone();
+            let Some(offset) = self.decls.field_offset(&type_name, segment)
+            else {
+                return false;
+            };
+            let subst = self.field_subst_name(&type_name);
+            let Some(field_expr) = self.decls.field_type(&type_name, segment)
+            else {
+                return false;
+            };
+            let Ok(step_ty) = self.resolve_type_expr_subst(field_expr, &subst)
+            else {
+                return false;
+            };
+            steps.push((offset, step_ty.clone()));
+            cur_ty = step_ty;
+        }
+        let Some((last_offset, _)) = steps.last().cloned() else {
+            return false;
+        };
+        let last_ty = field_ty.clone();
+        let mut parent_slot: i32 = -1;
+        for (offset, _) in steps.iter().take(steps.len() - 1) {
+            let Some(index) = old_slots.iter().position(|slot| {
+                slot.parent == parent_slot
+                    && slot.offset == *offset
+                    && slot.index == 0
+            }) else {
+                return false;
+            };
+            parent_slot = index as i32;
+        }
         let old_index = old_slots.iter().position(|slot| {
-            slot.parent == -1 && slot.offset == field_offset && slot.index == 0
+            slot.parent == parent_slot && slot.offset == last_offset && slot.index == 0
         });
         if let Some(slot_index) = old_index {
             let old_ty = old_slots[slot_index].ty.clone();
@@ -2266,12 +2326,29 @@ impl<'a> Lowerer<'a> {
             remap[index] = next_slots.len();
             next_slots.push(slot);
         }
-        let base = next_slots.len() as i32;
-        let fresh = self.owned_nested_slots(init, field_ty);
+        // Register the replaced field itself as an owned nested object slot,
+        // then hang the fresh initializer's own slots below it (v0.5 M23C
+        // 54th slice).
+        let self_parent = if parent_slot >= 0 {
+            remap[parent_slot as usize] as i32
+        } else {
+            -1
+        };
+        let self_index = next_slots.len() as i32;
+        next_slots.push(OwnedNestedSlot {
+            parent: self_parent,
+            offset: last_offset,
+            index: 0,
+            ty: last_ty.clone(),
+        });
+        let fresh = self.owned_nested_slots(init, &last_ty);
+        let fresh_base = self_index + 1;
         for mut slot in fresh.slots {
-            if slot.parent >= 0 {
-                slot.parent += base;
-            }
+            slot.parent = if slot.parent >= 0 {
+                fresh_base + slot.parent
+            } else {
+                self_index
+            };
             next_slots.push(slot);
         }
         if let Some(info) = self.lookup_var_mut(&name) {
@@ -2480,6 +2557,7 @@ impl<'a> Lowerer<'a> {
             generic_subst: self.generic_subst.clone(),
             param_shells: Vec::new(),
             mono: self.mono,
+            suppress_nested_escape: false,
         };
         // Lambda parameters are not cloned by the bootstrap lowering, so the
         // callee must not free them (v0.5 M23C 44th slice).
@@ -3458,7 +3536,11 @@ impl<'a> Lowerer<'a> {
                 Ok((addr, ty))
             }
             ExprKind::Field { receiver, field } => {
-                let mut base = self.lower_expr(receiver, None)?;
+                let saved_suppress = self.suppress_nested_escape;
+                self.suppress_nested_escape = true;
+                let base_result = self.lower_expr(receiver, None);
+                self.suppress_nested_escape = saved_suppress;
+                let mut base = base_result?;
                 let mut base_ty = self.actual_ty(receiver).ok_or_else(|| {
                     Diagnostic::error("E4008", "unknown field receiver type", expr.span)
                 })?;
@@ -6629,6 +6711,9 @@ impl<'a> Lowerer<'a> {
     /// assignments, `return` projections and enum `match` scrutinees so a
     /// surviving alias can never observe a freed nested shell.
     fn mark_nested_escape(&mut self, expr: &Expr) {
+        if self.suppress_nested_escape {
+            return;
+        }
         let Some(name) = root_path_name(expr) else {
             return;
         };

@@ -149,7 +149,8 @@ fn main() -> Unit {
         print(format("borrow {} {} {}\n", r.mid.tag, mid.leaf.a, r.tag));
     }
 
-    // A nested-path target (`r.mid.leaf`) falls back to escape marking.
+    // A nested-path target (`r.mid.leaf`) releases the old subtree and
+    // registers the new one (v0.5 M23C 54th slice).
     {
         var r = Root {
             mid: Mid { leaf: Leaf { a: 49, b: 50 }, tag: 51 },

@@ -1,6 +1,7 @@
-// v0.5 M23C 53rd slice memory fixture: 1M iterations each replace the nested
-// object subtree stored in a struct field. Without field-level release and
-// re-registration the run exceeds 128 MiB.
+// v0.5 M23C 53rd slice memory fixture: 1M iterations each construct a
+// loop-scoped root, replace the direct nested object field with a fresh
+// constructor, and let the scope exit release the new tree. Without
+// field-level release and re-registration the run exceeds 128 MiB.
 
 struct Leaf {
     pub var a: Int,
@@ -19,12 +20,14 @@ struct Root {
 
 fn main() -> Unit {
     var i = 0;
-    var r = Root {
-        mid: Mid { leaf: Leaf { a: 0, b: 1 }, tag: 2 },
-        tag: 3,
-    };
+    var sum = 0;
     while (i < 1000000) {
-        r.mid = Mid { leaf: Leaf { a: i, b: i + 1 }, tag: i + 2 };
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: i, b: i + 1 }, tag: i + 2 },
+            tag: i + 3,
+        };
+        r.mid = Mid { leaf: Leaf { a: i + 1, b: i + 2 }, tag: i + 3 };
+        sum += r.tag;
         i += 1;
     }
     print(format("sum {}\n", i));

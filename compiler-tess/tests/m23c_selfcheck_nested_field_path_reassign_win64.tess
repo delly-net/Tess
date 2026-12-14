@@ -1,0 +1,46 @@
+/// M23C fifty-fourth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/nested_field_path_reassign.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 54th slice: nested-path field assignment `r.mid.leaf = <fresh>`\n// releases the replaced nested object subtree (post-order), removes the old\n// slot subtree and re-registers the replaced field's own slot plus the new\n// constructor's slots. Escaped old trees, borrowed right-hand sides, missing\n// parent slot chains and assignments to outer control-flow bindings stay\n// leak-safe.\n\nstruct Leaf {\n    pub var a: Int,\n    pub var b: Int,\n}\n\nstruct Mid {\n    pub var leaf: Leaf,\n    pub var tag: Int,\n}\n\nstruct Root {\n    pub var mid: Mid,\n    pub var tag: Int,\n}\n\nstruct Core {\n    pub var n: Int,\n}\n\nstruct L1 {\n    pub var core: Core,\n}\n\nstruct L2 {\n    pub var one: L1,\n}\n\nstruct L3 {\n    pub var two: L2,\n}\n\nstruct ArrLeaf {\n    pub var items: [Int],\n    pub var x: Int,\n}\n\nstruct ArrMid {\n    pub var leaf: ArrLeaf,\n    pub var xs: [Int],\n    pub var tag: Int,\n}\n\nstruct ArrRoot {\n    pub var mid: ArrMid,\n    pub var xs: [Int],\n    pub var tag: Int,\n}\n\nstruct Pair {\n    pub var left: Mid,\n    pub var right: Mid,\n}\n\nstruct OptHolder {\n    pub var item: Option<Leaf>,\n    pub var tag: Int,\n}\n\nstruct WrapOpt {\n    pub var holder: OptHolder,\n}\n\nstruct Top {\n    pub var root: Root,\n    pub var tag: Int,\n}\n\nfn make_leaf(a: Int, b: Int) -> Leaf {\n    return Leaf { a: a, b: b };\n}\n\nfn main() -> Unit {\n    // Basic nested-path replacement releases the old nested subtree.\n    {\n        var r = Root {\n            mid: Mid { leaf: Leaf { a: 1, b: 2 }, tag: 3 },\n            tag: 4,\n        };\n        r.mid.leaf = Leaf { a: 5, b: 6 };\n        print(format(\"basic {} {} {}\\n\", r.mid.leaf.a, r.mid.leaf.b, r.tag));\n    }\n\n    // Array fields nested under the replaced part are released per layer.\n    {\n        var r = ArrRoot {\n            mid: ArrMid {\n                leaf: ArrLeaf { items: [1, 2, 3], x: 5 },\n                xs: [4, 5],\n                tag: 6,\n            },\n            xs: [6, 7, 8],\n            tag: 9,\n        };\n        r.mid.leaf = ArrLeaf { items: [10, 11], x: 12 };\n        print(format(\"arrays {} {} {}\\n\", r.mid.leaf.x,\n            r.mid.leaf.items.len(), r.mid.xs.len()));\n    }\n\n    // Three-level nested path replacement.\n    {\n        var d = L3 { two: L2 { one: L1 { core: Core { n: 7 } } } };\n        d.two.one.core = Core { n: 8 };\n        print(format(\"deep4 {}\\n\", d.two.one.core.n));\n    }\n\n    // Sibling slot remapping after replacing nested paths and whole parents.\n    {\n        var p = Pair {\n            left: Mid { leaf: Leaf { a: 62, b: 63 }, tag: 64 },\n            right: Mid { leaf: Leaf { a: 65, b: 66 }, tag: 67 },\n        };\n        p.right.leaf = Leaf { a: 68, b: 69 };\n        p.left.leaf = Leaf { a: 71, b: 72 };\n        print(format(\"pair {} {}\\n\", p.left.leaf.a, p.right.leaf.a));\n    }\n    {\n        var p = Pair {\n            left: Mid { leaf: Leaf { a: 1, b: 2 }, tag: 3 },\n            right: Mid { leaf: Leaf { a: 4, b: 5 }, tag: 6 },\n        };\n        p.right.leaf = Leaf { a: 7, b: 8 };\n        p.left = Mid { leaf: Leaf { a: 9, b: 10 }, tag: 11 };\n        print(format(\"parent {} {}\\n\", p.left.leaf.a, p.right.leaf.a));\n    }\n\n    // A fresh parent with nested children attaches its child slots under the\n    // replaced field slot.\n    {\n        var t = Top {\n            root: Root {\n                mid: Mid { leaf: Leaf { a: 1, b: 2 }, tag: 3 },\n                tag: 4,\n            },\n            tag: 5,\n        };\n        t.root.mid = Mid { leaf: Leaf { a: 77, b: 78 }, tag: 79 };\n        t.root.mid.leaf = Leaf { a: 80, b: 81 };\n        print(format(\"nested-new {} {} {}\\n\", t.root.mid.leaf.a,\n            t.root.mid.tag, t.tag));\n    }\n\n    // Enum/Option/Result object values reached through a nested path replace\n    // and re-register.\n    {\n        var w = WrapOpt {\n            holder: OptHolder {\n                item: some(Leaf { a: 20, b: 21 }),\n                tag: 22,\n            },\n        };\n        w.holder.item = some(Leaf { a: 23, b: 24 });\n        match (w.holder.item) {\n            case some(leaf) => {\n                print(format(\"option {} {}\\n\", leaf.a, leaf.b));\n            }\n            case none => { print(\"option none\\n\"); }\n        }\n    }\n\n    // Reading the old nested object into an alias escapes the root: the\n    // nested-path replacement keeps the old and new trees leaked.\n    {\n        var r = Root {\n            mid: Mid { leaf: Leaf { a: 35, b: 36 }, tag: 37 },\n            tag: 38,\n        };\n        let alias = r.mid.leaf;\n        r.mid.leaf = Leaf { a: 39, b: 40 };\n        print(format(\"escaped-old {} {} {}\\n\", alias.a, alias.b,\n            r.mid.leaf.a));\n    }\n\n    // A borrowed right-hand side falls back to escape marking.\n    {\n        let leaf = Leaf { a: 42, b: 43 };\n        var r = Root {\n            mid: Mid { leaf: Leaf { a: 45, b: 46 }, tag: 47 },\n            tag: 48,\n        };\n        r.mid.leaf = leaf;\n        print(format(\"borrow {} {} {}\\n\", r.mid.leaf.a, leaf.a, r.tag));\n    }\n\n    // A call result right-hand side is not a fresh constructor and falls back\n    // to escape marking.\n    {\n        var r = Root {\n            mid: Mid { leaf: Leaf { a: 1, b: 2 }, tag: 3 },\n            tag: 4,\n        };\n        r.mid.leaf = make_leaf(9, 10);\n        print(format(\"call {} {}\\n\", r.mid.leaf.a, r.mid.leaf.b));\n    }\n\n    // A borrowed intermediate parent has no registered slot chain; the nested\n    // path falls back to leak-safe escape marking (the shared parent is\n    // mutated in place and nothing is freed).\n    {\n        let m = Mid { leaf: Leaf { a: 50, b: 51 }, tag: 52 };\n        var r = Root { mid: m, tag: 53 };\n        r.mid.leaf = Leaf { a: 54, b: 55 };\n        print(format(\"borrowed-parent {} {}\\n\", r.mid.leaf.a, m.leaf.a));\n    }\n\n    // Assigning to a nested path of a binding declared outside a loop stays\n    // path-dependent and leak-safe.\n    {\n        var r = Root {\n            mid: Mid { leaf: Leaf { a: 0, b: 0 }, tag: 0 },\n            tag: 0,\n        };\n        var i = 0;\n        while (i < 5) {\n            r.mid.leaf = Leaf { a: i, b: i + 1 };\n            i += 1;\n        }\n        print(format(\"outer-loop {}\\n\", r.mid.leaf.a));\n    }\n\n    // Loop-scoped nested-path replacement releases the old subtree and\n    // re-registers the new one on every pass.\n    {\n        var i = 0;\n        var sum = 0;\n        while (i < 5) {\n            var r = Root {\n                mid: Mid { leaf: Leaf { a: i, b: i + 1 }, tag: i + 2 },\n                tag: i + 3,\n            };\n            r.mid.leaf = Leaf { a: i + 1, b: i + 2 };\n            sum += r.tag;\n            i += 1;\n        }\n        print(format(\"loop {}\\n\", sum));\n    }\n\n    // Compound field assignment on a nested path stays leak-safe.\n    {\n        var r = Root {\n            mid: Mid { leaf: Leaf { a: 1, b: 2 }, tag: 3 },\n            tag: 4,\n        };\n        r.mid.leaf.a += 5;\n        print(format(\"compound {}\\n\", r.mid.leaf.a));\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
