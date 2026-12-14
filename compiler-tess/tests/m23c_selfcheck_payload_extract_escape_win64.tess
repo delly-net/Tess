@@ -1,0 +1,46 @@
+/// M23C fifty-eighth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/payload_extract_escape.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 58th slice: Option/Result payload extraction (`?`, `unwrap`,\n// `unwrap_err`) marks only the extracted payload slot leak-safe. The enum\n// root block, the enclosing struct root and sibling slots still release.\n\nstruct Leaf {\n    pub var a: Int,\n    pub var b: Int,\n}\n\nstruct Bulk {\n    pub var x: Int,\n    pub var y: Int,\n}\n\nstruct Holder {\n    pub var item: Option<Leaf>,\n    pub var bulk: Bulk,\n}\n\nstruct ResultHolder {\n    pub var item: Result<Leaf, Bulk>,\n    pub var bulk: Bulk,\n}\n\nstruct MidOpt {\n    pub var opt: Option<Leaf>,\n    pub var bulk: Bulk,\n}\n\nstruct DeepHolder {\n    pub var mid: MidOpt,\n    pub var bulk: Bulk,\n}\n\nfn take_try_option() -> Option<Leaf> {\n    let opt: Option<Leaf> = some(Leaf { a: 100, b: 101 });\n    let leaf = opt?;\n    return some(leaf);\n}\n\nfn take_try_result() -> Result<Leaf, Bulk> {\n    let res: Result<Leaf, Bulk> = ok(Leaf { a: 110, b: 111 });\n    let leaf = res?;\n    return ok(leaf);\n}\n\nfn take_field_try() -> Option<Leaf> {\n    let h = Holder {\n        item: some(Leaf { a: 120, b: 121 }),\n        bulk: Bulk { x: 122, y: 123 },\n    };\n    let leaf = h.item?;\n    return some(leaf);\n}\n\nfn take_field_try_result() -> Result<Leaf, Bulk> {\n    let h = ResultHolder {\n        item: ok(Leaf { a: 130, b: 131 }),\n        bulk: Bulk { x: 132, y: 133 },\n    };\n    let leaf = h.item?;\n    return ok(leaf);\n}\n\nfn take_deep_try() -> Option<Leaf> {\n    let d = DeepHolder {\n        mid: MidOpt {\n            opt: some(Leaf { a: 140, b: 141 }),\n            bulk: Bulk { x: 142, y: 143 },\n        },\n        bulk: Bulk { x: 144, y: 145 },\n    };\n    let leaf = d.mid.opt?;\n    return some(leaf);\n}\n\nfn take_unwrap_option() -> Leaf {\n    let opt: Option<Leaf> = some(Leaf { a: 150, b: 151 });\n    let leaf = opt.unwrap();\n    return leaf;\n}\n\nfn take_unwrap_field() -> Leaf {\n    let h = Holder {\n        item: some(Leaf { a: 160, b: 161 }),\n        bulk: Bulk { x: 162, y: 163 },\n    };\n    let leaf = h.item.unwrap();\n    return leaf;\n}\n\nfn take_unwrap_err() -> Bulk {\n    let res: Result<Leaf, Bulk> = err(Bulk { x: 170, y: 171 });\n    let bulk = res.unwrap_err();\n    return bulk;\n}\n\nfn take_unwrap_err_field() -> Bulk {\n    let h = ResultHolder {\n        item: err(Bulk { x: 180, y: 181 }),\n        bulk: Bulk { x: 182, y: 183 },\n    };\n    let bulk = h.item.unwrap_err();\n    return bulk;\n}\n\nfn take_unwrap_deep() -> Leaf {\n    let d = DeepHolder {\n        mid: MidOpt {\n            opt: some(Leaf { a: 190, b: 191 }),\n            bulk: Bulk { x: 192, y: 193 },\n        },\n        bulk: Bulk { x: 194, y: 195 },\n    };\n    let leaf = d.mid.opt.unwrap();\n    return leaf;\n}\n\nfn churn(seed: Int) -> Int {\n    var i = 0;\n    var acc = 0;\n    while (i < 64) {\n        let first = Leaf { a: 9000 + seed + i, b: 8000 + seed + i };\n        let second = Leaf { a: 7000 + seed + i, b: 6000 + seed + i };\n        let bulk = Bulk { x: 5000 + seed + i, y: 4000 + seed + i };\n        acc = acc + first.a + second.b + bulk.x;\n        i = i + 1;\n    }\n    return acc;\n}\n\nfn main() -> Unit {\n    // 1. `?` on a local Option root.\n    {\n        var leaf_alias = Leaf { a: 0, b: 0 };\n        {\n            let got = take_try_option();\n            match (got) {\n                case some(leaf) => { leaf_alias = leaf; }\n                case none => {}\n            }\n        }\n        let c = churn(1);\n        print(format(\"try-opt {} {}\\n\", leaf_alias.a, leaf_alias.b));\n    }\n\n    // 2. `?` on a local Result root.\n    {\n        var leaf_alias = Leaf { a: 0, b: 0 };\n        {\n            let got = take_try_result();\n            match (got) {\n                case ok(leaf) => { leaf_alias = leaf; }\n                case err(_) => {}\n            }\n        }\n        let c = churn(2);\n        print(format(\"try-res {} {}\\n\", leaf_alias.a, leaf_alias.b));\n    }\n\n    // 3. `?` on a struct field Option.\n    {\n        var leaf_alias = Leaf { a: 0, b: 0 };\n        {\n            let got = take_field_try();\n            match (got) {\n                case some(leaf) => { leaf_alias = leaf; }\n                case none => {}\n            }\n        }\n        let c = churn(3);\n        print(format(\"try-field {} {}\\n\", leaf_alias.a, leaf_alias.b));\n    }\n\n    // 4. `?` on a struct field Result.\n    {\n        var leaf_alias = Leaf { a: 0, b: 0 };\n        {\n            let got = take_field_try_result();\n            match (got) {\n                case ok(leaf) => { leaf_alias = leaf; }\n                case err(_) => {}\n            }\n        }\n        let c = churn(4);\n        print(format(\"try-res-field {} {}\\n\", leaf_alias.a, leaf_alias.b));\n    }\n\n    // 5. `?` on a multi-level field path (`d.mid.opt`).\n    {\n        var leaf_alias = Leaf { a: 0, b: 0 };\n        {\n            let got = take_deep_try();\n            match (got) {\n                case some(leaf) => { leaf_alias = leaf; }\n                case none => {}\n            }\n        }\n        let c = churn(5);\n        print(format(\"try-deep {} {}\\n\", leaf_alias.a, leaf_alias.b));\n    }\n\n    // 6. `unwrap` on a local Option root.\n    {\n        var leaf_alias = Leaf { a: 0, b: 0 };\n        {\n            leaf_alias = take_unwrap_option();\n        }\n        let c = churn(6);\n        print(format(\"unwrap-opt {} {}\\n\", leaf_alias.a, leaf_alias.b));\n    }\n\n    // 7. `unwrap` on a struct field Option.\n    {\n        var leaf_alias = Leaf { a: 0, b: 0 };\n        {\n            leaf_alias = take_unwrap_field();\n        }\n        let c = churn(7);\n        print(format(\"unwrap-field {} {}\\n\", leaf_alias.a, leaf_alias.b));\n    }\n\n    // 8. `unwrap_err` on a local Result root.\n    {\n        var bulk_alias = Bulk { x: 0, y: 0 };\n        {\n            bulk_alias = take_unwrap_err();\n        }\n        let c = churn(8);\n        print(format(\"unwrap-err {} {}\\n\", bulk_alias.x, bulk_alias.y));\n    }\n\n    // 9. `unwrap_err` on a struct field Result.\n    {\n        var bulk_alias = Bulk { x: 0, y: 0 };\n        {\n            bulk_alias = take_unwrap_err_field();\n        }\n        let c = churn(9);\n        print(format(\"unwrap-err-field {} {}\\n\", bulk_alias.x, bulk_alias.y));\n    }\n\n    // 10. `unwrap` on a multi-level field path (`d.mid.opt`).\n    {\n        var leaf_alias = Leaf { a: 0, b: 0 };\n        {\n            leaf_alias = take_unwrap_deep();\n        }\n        let c = churn(10);\n        print(format(\"unwrap-deep {} {}\\n\", leaf_alias.a, leaf_alias.b));\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

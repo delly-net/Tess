@@ -798,6 +798,30 @@ fn base_type_name(name: &str) -> &str {
     name.split('<').next().unwrap_or(name).trim()
 }
 
+/// `"Option"`/`"Result"` base name for an enum value or reference to one
+/// (`ptr<enum<Option<T>>>`, `ptr<ptr<enum<Result<T, E>>>>`) (v0.5 M23C 58th
+/// slice). Returns `None` for other types and user enums.
+fn option_result_enum_base(ty: &MirTy) -> Option<&'static str> {
+    let mut cur = ty;
+    for _ in 0..3 {
+        let MirTy::Ptr(inner) = cur else {
+            return None;
+        };
+        cur = inner.as_ref();
+        if let MirTy::Enum(name) = cur {
+            let base = base_type_name(name);
+            if base == "Option" {
+                return Some("Option");
+            }
+            if base == "Result" {
+                return Some("Result");
+            }
+            return None;
+        }
+    }
+    None
+}
+
 /// Root local name of a place expression (`s`, `s.inner`, `xs[i]`), used to
 /// mark escaped mutable struct bindings (v0.5 M23C thirty-eighth slice).
 fn root_path_name(expr: &Expr) -> Option<String> {
@@ -2849,7 +2873,14 @@ impl<'a> Lowerer<'a> {
     /// `{tag, payload}` layout intact); otherwise the payload is extracted and
     /// evaluation continues in the fallthrough block.
     fn lower_try(&mut self, expr: &Expr, inner: &Expr) -> Result<VReg, Diagnostic> {
-        let value = self.lower_expr(inner, None)?;
+        let place = field_path_name(inner).is_some();
+        let saved_suppress = self.suppress_nested_escape;
+        if place {
+            self.suppress_nested_escape = true;
+        }
+        let lowered = self.lower_expr(inner, None);
+        self.suppress_nested_escape = saved_suppress;
+        let value = lowered?;
         let value_ty = self.expr_ty(inner, None).ok_or_else(|| {
             Diagnostic::error(
                 "E4008",
@@ -2890,6 +2921,12 @@ impl<'a> Lowerer<'a> {
                 ),
                 expr.span,
             ));
+        }
+        // The ok path hands out an alias to the extracted payload; drop only
+        // that payload slot from the operand's nested ledger so the enum root
+        // and any error payload still release (v0.5 M23C 58th slice).
+        if !self.mark_nested_payload_escape(inner, 0, 0) {
+            self.mark_nested_escape(inner);
         }
         let tag = self.temp();
         self.emit(MirInstr::EnumTag {
@@ -5491,7 +5528,28 @@ impl<'a> Lowerer<'a> {
             self.mark_agg_array_escape(arg);
             self.mark_array_escape(arg);
         }
-        let mut receiver_reg = self.lower_expr(receiver, None)?;
+        // `Option`/`Result` payload accessors return an alias to one payload
+        // slot only; mark that slot instead of the whole receiver ledger and
+        // defer the field-read escape until the call is resolved (v0.5 M23C
+        // 58th slice).
+        let precise_payload = matches!(method, "unwrap" | "unwrap_err")
+            && (self
+                .expr_ty(receiver, None)
+                .as_ref()
+                .and_then(option_result_enum_base)
+                .is_some()
+                || self
+                    .actual_ty(receiver)
+                    .as_ref()
+                    .and_then(option_result_enum_base)
+                    .is_some());
+        let saved_suppress = self.suppress_nested_escape;
+        if precise_payload {
+            self.suppress_nested_escape = true;
+        }
+        let lowered_receiver = self.lower_expr(receiver, None);
+        self.suppress_nested_escape = saved_suppress;
+        let mut receiver_reg = lowered_receiver?;
         let receiver_ty = self
             .expr_ty(receiver, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown receiver type", expr.span))?;
@@ -5501,10 +5559,18 @@ impl<'a> Lowerer<'a> {
         let ret = self
             .expr_ty(expr, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown method result type", expr.span))?;
-        // A method returning a struct/enum value may hand back the receiver
-        // itself; never free a tracked receiver that the result may alias
-        // (v0.5 M23C 41st slice).
-        if self.is_object_value(&ret) {
+        if precise_payload {
+            let tag = if method == "unwrap_err" { 1 } else { 0 };
+            if !self.mark_nested_payload_escape(receiver, tag, 0) {
+                self.mark_nested_escape(receiver);
+                if self.is_object_value(&ret) {
+                    self.mark_struct_escape(receiver);
+                }
+            }
+        } else if self.is_object_value(&ret) {
+            // A method returning a struct/enum value may hand back the receiver
+            // itself; never free a tracked receiver that the result may alias
+            // (v0.5 M23C 41st slice).
             self.mark_struct_escape(receiver);
         }
         // Mutating array methods can copy a shared buffer; the tracked source
@@ -6999,6 +7065,104 @@ impl<'a> Lowerer<'a> {
             return;
         }
         self.remove_nested_slot_targets(&name, root_slot, &old_slots, &targets);
+    }
+
+    /// Mark the nested-object slot extracted from an `Option`/`Result` place
+    /// (`?`, `unwrap`, `unwrap_err`) leak-safe (v0.5 M23C 58th slice). Only
+    /// the payload slot `(parent, tag, payload_index)` and its descendants
+    /// leave the ledger; the enum block itself and sibling slots still
+    /// release. Returns `false` when the place or its types cannot be
+    /// resolved so the caller can fall back conservatively.
+    fn mark_nested_payload_escape(
+        &mut self,
+        expr: &Expr,
+        tag: u32,
+        payload_index: u32,
+    ) -> bool {
+        let Some((name, path)) = field_path_name(expr) else {
+            return false;
+        };
+        let Some(info) = self.lookup_var(&name) else {
+            return false;
+        };
+        if !info.nested_owned {
+            return true;
+        }
+        let info_ty = info.ty.clone();
+        let root_slot = info.slot;
+        let Some((old_slots, nested_escaped, _)) =
+            self.agg_binding_state(root_slot)
+        else {
+            return true;
+        };
+        if nested_escaped || old_slots.is_empty() {
+            return true;
+        }
+        let mut base_parent: i32 = -1;
+        let mut base_ty = info_ty;
+        if !path.is_empty() {
+            let mut cur_ty = base_ty.clone();
+            let mut steps: Vec<i64> = Vec::with_capacity(path.len());
+            for segment in &path {
+                if !self.is_struct_value(&cur_ty) {
+                    return false;
+                }
+                let MirTy::Ptr(inner) = &cur_ty else {
+                    return false;
+                };
+                let MirTy::Struct(type_name) = inner.as_ref() else {
+                    return false;
+                };
+                let type_name = type_name.clone();
+                let Some(offset) = self.decls.field_offset(&type_name, segment)
+                else {
+                    return false;
+                };
+                steps.push(offset);
+                let subst = self.field_subst_name(&type_name);
+                let Some(field_expr) = self.decls.field_type(&type_name, segment)
+                else {
+                    return false;
+                };
+                let Ok(step_ty) =
+                    self.resolve_type_expr_subst(field_expr, &subst)
+                else {
+                    return false;
+                };
+                cur_ty = step_ty;
+            }
+            let mut parent_slot: i32 = -1;
+            let mut found: Option<usize> = None;
+            for offset in steps {
+                let Some(index) = old_slots.iter().position(|slot| {
+                    slot.parent == parent_slot
+                        && slot.offset == offset
+                        && slot.index == 0
+                }) else {
+                    // No ledger entry at this path: nothing owned can leak.
+                    return true;
+                };
+                found = Some(index);
+                parent_slot = index as i32;
+            }
+            let Some(index) = found else {
+                return true;
+            };
+            base_parent = index as i32;
+            base_ty = cur_ty;
+        }
+        if option_result_enum_base(&base_ty).is_none() {
+            return false;
+        }
+        let Some(target) = old_slots.iter().position(|slot| {
+            slot.parent == base_parent
+                && slot.offset == tag as i64
+                && slot.index == payload_index
+        }) else {
+            return true;
+        };
+        self.remove_nested_slot_targets(&name, root_slot, &old_slots, &[target]);
+        true
     }
 
     /// Collect nested-object slot targets bound by one match pattern (v0.5

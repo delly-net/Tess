@@ -3920,6 +3920,67 @@ fn remove_nested_target_slots(self: &var Self, var_index: Int,
     return;
 }
 
+/// Mark the nested object slot extracted from an `Option`/`Result` place
+/// (`?`, `unwrap`, `unwrap_err`) leak-safe (v0.5 M23C 58th slice). Only the
+/// payload slot `(parent, tag, payload_index)` and its descendants leave the
+/// ledger; the enum block itself and sibling slots still release. Mirrors
+/// `Lowerer::mark_nested_payload_escape`.
+fn mark_nested_payload_escape(self: &var Self, expr: ast::Expr, tag: Int,
+        payload_index: Int) -> Bool {
+    var name = "";
+    match (root_path_name(expr)) {
+        case some(value) => { name = value; }
+        case none => { return false; }
+    }
+    var path: [String] = [];
+    if (!self.collect_field_path(expr, &var path)) { return false; }
+    let index = self.find_var_index(name);
+    if (index < 0) { return false; }
+    if (self.vars[index].nested_parents.len() == 0) { return true; }
+    if (self.vars[index].nested_escaped) { return true; }
+    var base_parent = 0 - 1;
+    var base_ty = self.vars[index].ty;
+    if (path.len() > 0) {
+        var step_offsets: [Int] = [];
+        var step_tys: [mir::MirTy] = [];
+        if (!self.resolve_struct_field_path(base_ty, path,
+                &var step_offsets, &var step_tys)) {
+            return false;
+        }
+        let old_parents = self.vars[index].nested_parents;
+        let old_offsets = self.vars[index].nested_offsets;
+        let old_indices = self.vars[index].nested_indices;
+        var cur_parent = 0 - 1;
+        var pi = 0;
+        while (pi < path.len()) {
+            let found = self.find_nested_slot(old_parents, old_offsets,
+                old_indices, cur_parent, step_offsets[pi], 0);
+            if (found < 0) { return true; }
+            cur_parent = found;
+            base_parent = found;
+            pi = pi + 1;
+        }
+        base_ty = step_tys[step_tys.len() - 1];
+    }
+    var enum_name = "";
+    match (enum_type_name(base_ty)) {
+        case some(value) => { enum_name = value; }
+        case none => { return false; }
+    }
+    let base = enum_base_name(enum_name);
+    if (base != "Option" && base != "Result") { return false; }
+    let old_parents = self.vars[index].nested_parents;
+    let old_offsets = self.vars[index].nested_offsets;
+    let old_indices = self.vars[index].nested_indices;
+    let target = self.find_nested_slot(old_parents, old_offsets, old_indices,
+        base_parent, tag, payload_index);
+    if (target < 0) { return true; }
+    var targets: [Int] = [];
+    targets.push(target);
+    self.remove_nested_target_slots(index, targets);
+    return true;
+}
+
 /// Collect nested object slot targets bound by one match pattern (v0.5 M23C
 /// 56th slice). Returns false when the pattern or payload types cannot be
 /// resolved so the caller falls back conservatively. Mirrors
@@ -7482,17 +7543,6 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
             if (method.name == "push" || method.name == "set" || method.name == "sort") {
                 self.mark_agg_array_escape(receiver);
             }
-            // A method returning a struct/enum value may hand back the
-            // receiver itself; never free a tracked receiver that the result
-            // may alias (v0.5 M23C 41st slice).
-            match (self.expr_ty(expr, none)) {
-                case some(method_ret) => {
-                    if (is_object_value_ty(method_ret)) {
-                        self.mark_struct_escape(receiver);
-                    }
-                }
-                case none => {}
-            }
             var info = MethodReceiver {
                 expr_ty: mir::MirTy::MUnit,
                 actual_ty: mir::MirTy::MUnit,
@@ -7508,13 +7558,6 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                 case none => {}
             }
             let receiver_ty = info.dispatch_ty;
-            if (known_receiver && mir::mir_ty_text(receiver_ty) == "string") {
-                return self.lower_string_method(expr, receiver, method, args);
-            }
-            if (known_receiver && args.len() == 0
-                && self.is_to_string_receiver(receiver_ty)) {
-                return self.lower_to_string_value(expr, receiver, receiver_ty);
-            }
             var enum_base = "";
             if (known_receiver) {
                 match (enum_type_name(receiver_ty)) {
@@ -7527,7 +7570,59 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                     case none => {}
                 }
             }
+            // `Option`/`Result` payload accessors return an alias to one payload
+            // slot only; mark that slot instead of the whole receiver ledger and
+            // defer the field-read escape until the call is resolved (v0.5 M23C
+            // 58th slice).
+            var precise_payload = false;
+            if (enum_base != ""
+                && (method.name == "unwrap" || method.name == "unwrap_err")) {
+                precise_payload = true;
+            }
+            // A method returning a struct/enum value may hand back the
+            // receiver itself; never free a tracked receiver that the result
+            // may alias (v0.5 M23C 41st slice).
+            if (!precise_payload) {
+                match (self.expr_ty(expr, none)) {
+                    case some(method_ret) => {
+                        if (is_object_value_ty(method_ret)) {
+                            self.mark_struct_escape(receiver);
+                        }
+                    }
+                    case none => {}
+                }
+            }
+            if (known_receiver && mir::mir_ty_text(receiver_ty) == "string") {
+                return self.lower_string_method(expr, receiver, method, args);
+            }
+            if (known_receiver && args.len() == 0
+                && self.is_to_string_receiver(receiver_ty)) {
+                return self.lower_to_string_value(expr, receiver, receiver_ty);
+            }
             if (enum_base != "") {
+                if (precise_payload) {
+                    let saved_suppress = self.suppress_nested_escape;
+                    self.suppress_nested_escape = true;
+                    let result = self.lower_option_method(expr, receiver, method,
+                        args, enum_base);
+                    self.suppress_nested_escape = saved_suppress;
+                    var tag = 0;
+                    if (method.name == "unwrap_err") {
+                        tag = 1;
+                    }
+                    if (!self.mark_nested_payload_escape(receiver, tag, 0)) {
+                        self.mark_nested_escape(receiver);
+                        match (self.expr_ty(expr, none)) {
+                            case some(method_ret) => {
+                                if (is_object_value_ty(method_ret)) {
+                                    self.mark_struct_escape(receiver);
+                                }
+                            }
+                            case none => {}
+                        }
+                    }
+                    return result;
+                }
                 return self.lower_option_method(expr, receiver, method, args, enum_base);
             }
             // User `impl` methods (v0.5 M23C twentieth slice): dispatch after
@@ -8684,11 +8779,20 @@ pub fn lower_user_method(
 /// cond_br; the err block returns the operand (bitcast when the operand and
 /// function return types differ), the ok block extracts payload index 0.
 pub fn lower_try(self: &var Self, expr: ast::Expr, inner: ast::Expr) -> Int? {
+    var place_path: [String] = [];
+    let place = self.collect_field_path(inner, &var place_path);
+    let saved_suppress = self.suppress_nested_escape;
+    if (place) {
+        self.suppress_nested_escape = true;
+    }
     var value = 0;
+    var lowered_ok = true;
     match (self.lower_expr(inner, none)) {
         case some(reg) => { value = reg; }
-        case none => { return none; }
+        case none => { lowered_ok = false; }
     }
+    self.suppress_nested_escape = saved_suppress;
+    if (!lowered_ok) { return none; }
     var value_ty = mir::MirTy::MUnit;
     match (self.expr_ty(inner, none)) {
         case some(ty) => { value_ty = ty; }
@@ -8713,6 +8817,12 @@ pub fn lower_try(self: &var Self, expr: ast::Expr, inner: ast::Expr) -> Int? {
             return none;
         }
         case some(_) => {}
+    }
+    // The ok path hands out an alias to the extracted payload; drop only that
+    // payload slot from the operand's nested ledger so the enum root and any
+    // error payload still release (v0.5 M23C 58th slice).
+    if (!self.mark_nested_payload_escape(inner, 0, 0)) {
+        self.mark_nested_escape(inner);
     }
     let tag = self.temp();
     self.emit(mir::MirInstr::IEnumTag(tag, mir::MirTy::MI64, value));

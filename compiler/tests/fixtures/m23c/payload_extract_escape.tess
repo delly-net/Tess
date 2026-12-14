@@ -1,0 +1,255 @@
+// v0.5 M23C 58th slice: Option/Result payload extraction (`?`, `unwrap`,
+// `unwrap_err`) marks only the extracted payload slot leak-safe. The enum
+// root block, the enclosing struct root and sibling slots still release.
+
+struct Leaf {
+    pub var a: Int,
+    pub var b: Int,
+}
+
+struct Bulk {
+    pub var x: Int,
+    pub var y: Int,
+}
+
+struct Holder {
+    pub var item: Option<Leaf>,
+    pub var bulk: Bulk,
+}
+
+struct ResultHolder {
+    pub var item: Result<Leaf, Bulk>,
+    pub var bulk: Bulk,
+}
+
+struct MidOpt {
+    pub var opt: Option<Leaf>,
+    pub var bulk: Bulk,
+}
+
+struct DeepHolder {
+    pub var mid: MidOpt,
+    pub var bulk: Bulk,
+}
+
+fn take_try_option() -> Option<Leaf> {
+    let opt: Option<Leaf> = some(Leaf { a: 100, b: 101 });
+    let leaf = opt?;
+    return some(leaf);
+}
+
+fn take_try_result() -> Result<Leaf, Bulk> {
+    let res: Result<Leaf, Bulk> = ok(Leaf { a: 110, b: 111 });
+    let leaf = res?;
+    return ok(leaf);
+}
+
+fn take_field_try() -> Option<Leaf> {
+    let h = Holder {
+        item: some(Leaf { a: 120, b: 121 }),
+        bulk: Bulk { x: 122, y: 123 },
+    };
+    let leaf = h.item?;
+    return some(leaf);
+}
+
+fn take_field_try_result() -> Result<Leaf, Bulk> {
+    let h = ResultHolder {
+        item: ok(Leaf { a: 130, b: 131 }),
+        bulk: Bulk { x: 132, y: 133 },
+    };
+    let leaf = h.item?;
+    return ok(leaf);
+}
+
+fn take_deep_try() -> Option<Leaf> {
+    let d = DeepHolder {
+        mid: MidOpt {
+            opt: some(Leaf { a: 140, b: 141 }),
+            bulk: Bulk { x: 142, y: 143 },
+        },
+        bulk: Bulk { x: 144, y: 145 },
+    };
+    let leaf = d.mid.opt?;
+    return some(leaf);
+}
+
+fn take_unwrap_option() -> Leaf {
+    let opt: Option<Leaf> = some(Leaf { a: 150, b: 151 });
+    let leaf = opt.unwrap();
+    return leaf;
+}
+
+fn take_unwrap_field() -> Leaf {
+    let h = Holder {
+        item: some(Leaf { a: 160, b: 161 }),
+        bulk: Bulk { x: 162, y: 163 },
+    };
+    let leaf = h.item.unwrap();
+    return leaf;
+}
+
+fn take_unwrap_err() -> Bulk {
+    let res: Result<Leaf, Bulk> = err(Bulk { x: 170, y: 171 });
+    let bulk = res.unwrap_err();
+    return bulk;
+}
+
+fn take_unwrap_err_field() -> Bulk {
+    let h = ResultHolder {
+        item: err(Bulk { x: 180, y: 181 }),
+        bulk: Bulk { x: 182, y: 183 },
+    };
+    let bulk = h.item.unwrap_err();
+    return bulk;
+}
+
+fn take_unwrap_deep() -> Leaf {
+    let d = DeepHolder {
+        mid: MidOpt {
+            opt: some(Leaf { a: 190, b: 191 }),
+            bulk: Bulk { x: 192, y: 193 },
+        },
+        bulk: Bulk { x: 194, y: 195 },
+    };
+    let leaf = d.mid.opt.unwrap();
+    return leaf;
+}
+
+fn churn(seed: Int) -> Int {
+    var i = 0;
+    var acc = 0;
+    while (i < 64) {
+        let first = Leaf { a: 9000 + seed + i, b: 8000 + seed + i };
+        let second = Leaf { a: 7000 + seed + i, b: 6000 + seed + i };
+        let bulk = Bulk { x: 5000 + seed + i, y: 4000 + seed + i };
+        acc = acc + first.a + second.b + bulk.x;
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn main() -> Unit {
+    // 1. `?` on a local Option root.
+    {
+        var leaf_alias = Leaf { a: 0, b: 0 };
+        {
+            let got = take_try_option();
+            match (got) {
+                case some(leaf) => { leaf_alias = leaf; }
+                case none => {}
+            }
+        }
+        let c = churn(1);
+        print(format("try-opt {} {}\n", leaf_alias.a, leaf_alias.b));
+    }
+
+    // 2. `?` on a local Result root.
+    {
+        var leaf_alias = Leaf { a: 0, b: 0 };
+        {
+            let got = take_try_result();
+            match (got) {
+                case ok(leaf) => { leaf_alias = leaf; }
+                case err(_) => {}
+            }
+        }
+        let c = churn(2);
+        print(format("try-res {} {}\n", leaf_alias.a, leaf_alias.b));
+    }
+
+    // 3. `?` on a struct field Option.
+    {
+        var leaf_alias = Leaf { a: 0, b: 0 };
+        {
+            let got = take_field_try();
+            match (got) {
+                case some(leaf) => { leaf_alias = leaf; }
+                case none => {}
+            }
+        }
+        let c = churn(3);
+        print(format("try-field {} {}\n", leaf_alias.a, leaf_alias.b));
+    }
+
+    // 4. `?` on a struct field Result.
+    {
+        var leaf_alias = Leaf { a: 0, b: 0 };
+        {
+            let got = take_field_try_result();
+            match (got) {
+                case ok(leaf) => { leaf_alias = leaf; }
+                case err(_) => {}
+            }
+        }
+        let c = churn(4);
+        print(format("try-res-field {} {}\n", leaf_alias.a, leaf_alias.b));
+    }
+
+    // 5. `?` on a multi-level field path (`d.mid.opt`).
+    {
+        var leaf_alias = Leaf { a: 0, b: 0 };
+        {
+            let got = take_deep_try();
+            match (got) {
+                case some(leaf) => { leaf_alias = leaf; }
+                case none => {}
+            }
+        }
+        let c = churn(5);
+        print(format("try-deep {} {}\n", leaf_alias.a, leaf_alias.b));
+    }
+
+    // 6. `unwrap` on a local Option root.
+    {
+        var leaf_alias = Leaf { a: 0, b: 0 };
+        {
+            leaf_alias = take_unwrap_option();
+        }
+        let c = churn(6);
+        print(format("unwrap-opt {} {}\n", leaf_alias.a, leaf_alias.b));
+    }
+
+    // 7. `unwrap` on a struct field Option.
+    {
+        var leaf_alias = Leaf { a: 0, b: 0 };
+        {
+            leaf_alias = take_unwrap_field();
+        }
+        let c = churn(7);
+        print(format("unwrap-field {} {}\n", leaf_alias.a, leaf_alias.b));
+    }
+
+    // 8. `unwrap_err` on a local Result root.
+    {
+        var bulk_alias = Bulk { x: 0, y: 0 };
+        {
+            bulk_alias = take_unwrap_err();
+        }
+        let c = churn(8);
+        print(format("unwrap-err {} {}\n", bulk_alias.x, bulk_alias.y));
+    }
+
+    // 9. `unwrap_err` on a struct field Result.
+    {
+        var bulk_alias = Bulk { x: 0, y: 0 };
+        {
+            bulk_alias = take_unwrap_err_field();
+        }
+        let c = churn(9);
+        print(format("unwrap-err-field {} {}\n", bulk_alias.x, bulk_alias.y));
+    }
+
+    // 10. `unwrap` on a multi-level field path (`d.mid.opt`).
+    {
+        var leaf_alias = Leaf { a: 0, b: 0 };
+        {
+            leaf_alias = take_unwrap_deep();
+        }
+        let c = churn(10);
+        print(format("unwrap-deep {} {}\n", leaf_alias.a, leaf_alias.b));
+    }
+
+    print("done\n");
+    return;
+}
