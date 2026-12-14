@@ -347,6 +347,13 @@ pub struct MirMapField {
     pub var ty: mir::MirTy,
 }
 
+/// One direct array-valued struct field (v0.5 M23C 48th slice). Nested structs
+/// are not traversed; direct `[Map]` fields stay on the map snapshot path.
+pub struct MirArrayField {
+    pub var offset: Int,
+    pub var ty: mir::MirTy,
+}
+
 /// One enum variant whose payloads carry maps (M23C 38th/39th slices).
 pub struct MirEnumMapVariant {
     pub var tag: Int,
@@ -3194,6 +3201,58 @@ pub fn struct_map_leaves(self: &Self, ty: mir::MirTy) -> [MirMapField] {
         visiting, 0);
 }
 
+/// Direct array-valued fields of a struct value in declaration order (v0.5
+/// M23C 48th slice). Nested structs are not traversed: nested object blocks
+/// stay process-lifetime, so reclaiming a shared nested field could double
+/// free. Direct `[Map]` fields are left to the map snapshot path.
+pub fn struct_array_fields(self: &Self, ty: mir::MirTy) -> [MirArrayField] {
+    var out: [MirArrayField] = [];
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MStruct(name) => {
+                    if (name == "Json" || is_map_ty(ty)) {
+                        return out;
+                    }
+                    match (find_struct(self.structs, name)) {
+                        case some(info) => {
+                            let subst = self.struct_field_subst(info, name);
+                            var self_ty: String? = none;
+                            if (self.self_type != "") {
+                                self_ty = some(self.self_type);
+                            }
+                            var i = 0;
+                            while (i < info.fields.len()) {
+                                match (lower_type_expr_subst(info.fields[i].ty,
+                                        self.structs, self.enums, self_ty, subst)) {
+                                    case some(field_ty) => {
+                                        match (array_element_ty(field_ty)) {
+                                            case some(_) => {
+                                                if (!is_map_array_ty(field_ty)) {
+                                                    out.push(MirArrayField {
+                                                        offset: i * 8,
+                                                        ty: field_ty });
+                                                }
+                                            }
+                                            case none => {}
+                                        }
+                                    }
+                                    case none => {}
+                                }
+                                i = i + 1;
+                            }
+                        }
+                        case none => {}
+                    }
+                }
+                default => {}
+            }
+        }
+        default => {}
+    }
+    return out;
+}
+
 /// True when an aggregate binding (not a bare `Map`) owns map leaves that must
 /// be snapshotted/released (M23C 39th slice).
 pub fn aggregate_carries_map_ty(self: &Self, ty: mir::MirTy) -> Bool {
@@ -3467,11 +3526,116 @@ fn enum_carried_payloads_inner(self: &Self, ty: mir::MirTy,
     return out;
 }
 
-
-
-
-
-
+/// Enum/`Option`/`Result` variants whose payload is directly an array value
+/// (v0.5 M23C 48th slice). Nested enum payloads are not traversed, and this is
+/// deliberately separate from `enum_carried_payloads` so map and aggregate
+/// array predicates keep their existing meaning.
+pub fn enum_array_payloads(self: &Self, ty: mir::MirTy) -> [MirEnumMapVariant] {
+    var out: [MirEnumMapVariant] = [];
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MEnum(name) => {
+                    let base = base_type_name(name);
+                    if (base == "Option" || base == "Result") {
+                        match (canonical_type_args(name)) {
+                            case some(args) => {
+                                if (args.len() > 0) {
+                                    match (array_element_ty(args[0])) {
+                                        case some(_) => {
+                                            var indices: [Int] = [0];
+                                            var tys: [mir::MirTy] = [args[0]];
+                                            var kinds: [Int] = [0];
+                                            out.push(MirEnumMapVariant { tag: 0,
+                                                indices: indices, tys: tys,
+                                                kinds: kinds });
+                                        }
+                                        case none => {}
+                                    }
+                                }
+                                if (base == "Result" && args.len() > 1) {
+                                    match (array_element_ty(args[1])) {
+                                        case some(_) => {
+                                            var indices2: [Int] = [0];
+                                            var tys2: [mir::MirTy] = [args[1]];
+                                            var kinds2: [Int] = [0];
+                                            out.push(MirEnumMapVariant { tag: 1,
+                                                indices: indices2, tys: tys2,
+                                                kinds: kinds2 });
+                                        }
+                                        case none => {}
+                                    }
+                                }
+                            }
+                            case none => {}
+                        }
+                        return out;
+                    }
+                    match (find_enum(self.enums, base)) {
+                        case some(info) => {
+                            var subst: [MirTypeSubst] = [];
+                            var g = 0;
+                            while (g < self.generic_subst.len()) {
+                                subst.push(self.generic_subst[g]);
+                                g = g + 1;
+                            }
+                            match (canonical_type_args(name)) {
+                                case some(args) => {
+                                    g = 0;
+                                    while (g < info.generics.len() && g < args.len()) {
+                                        subst.push(MirTypeSubst {
+                                            name: info.generics[g], ty: args[g] });
+                                        g = g + 1;
+                                    }
+                                }
+                                case none => {}
+                            }
+                            var self_ty: String? = none;
+                            if (self.self_type != "") {
+                                self_ty = some(self.self_type);
+                            }
+                            var vi = 0;
+                            while (vi < info.variants.len()) {
+                                var indices: [Int] = [];
+                                var tys: [mir::MirTy] = [];
+                                var kinds: [Int] = [];
+                                var pi = 0;
+                                while (pi < info.variants[vi].payload.len()) {
+                                    match (lower_type_expr_subst(
+                                            info.variants[vi].payload[pi],
+                                            self.structs, self.enums, self_ty, subst)) {
+                                        case some(payload_ty) => {
+                                            match (array_element_ty(payload_ty)) {
+                                                case some(_) => {
+                                                    indices.push(pi);
+                                                    tys.push(payload_ty);
+                                                    kinds.push(0);
+                                                }
+                                                case none => {}
+                                            }
+                                        }
+                                        case none => {}
+                                    }
+                                    pi = pi + 1;
+                                }
+                                if (indices.len() > 0) {
+                                    out.push(MirEnumMapVariant { tag: vi,
+                                        indices: indices, tys: tys,
+                                        kinds: kinds });
+                                }
+                                vi = vi + 1;
+                            }
+                        }
+                        case none => {}
+                    }
+                }
+                default => {}
+            }
+        }
+        default => {}
+    }
+    return out;
+}
 
 /// Mark a mutable struct local that escapes into a container/user call.
 fn mark_struct_escape(self: &var Self, expr: ast::Expr) -> Unit {
@@ -3817,7 +3981,72 @@ fn emit_enum_carried_dispatch(self: &var Self, value: Int, ty: mir::MirTy,
     return;
 }
 
+/// Release one array shell owned by a container: drop one buffer reference and
+/// free the 16-byte shell (v0.5 M23C 48th slice). A plain `[String]` buffer is
+/// kept process-lifetime (its elements were transferred without a retain).
+fn emit_array_shell_release(self: &var Self, value: Int, ty: mir::MirTy) -> Unit {
+    if (releases_array_buffer_ty(ty)) {
+        var rel_args: [Int] = [];
+        rel_args.push(value);
+        self.emit(mir::MirInstr::ICall(none, "tess_array_release", rel_args,
+            mir::MirTy::MUnit));
+        let rel_unit = self.temp();
+        self.emit(mir::MirInstr::IConst(rel_unit, mir::MirTy::MUnit,
+            mir::Const::CUnit));
+    }
+    var free_args: [Int] = [];
+    free_args.push(value);
+    self.emit(mir::MirInstr::ICall(none, "tess_free", free_args,
+        mir::MirTy::MUnit));
+    let free_unit = self.temp();
+    self.emit(mir::MirInstr::IConst(free_unit, mir::MirTy::MUnit,
+        mir::Const::CUnit));
+    return;
+}
 
+/// Release the direct array payloads of an enum/`Option`/`Result` value by tag
+/// (v0.5 M23C 48th slice). Construction already normalised payload ownership
+/// through `store_carried_value`, so only the release path is emitted; nested
+/// enum payloads stay process-lifetime.
+fn emit_enum_array_release(self: &var Self, value: Int, ty: mir::MirTy) -> Unit {
+    let variants = self.enum_array_payloads(ty);
+    if (variants.len() == 0) {
+        return;
+    }
+    let tag = self.temp();
+    self.emit(mir::MirInstr::IEnumTag(tag, mir::MirTy::MI64, value));
+    let done = self.new_block();
+    var vi = 0;
+    while (vi < variants.len()) {
+        let variant = variants[vi];
+        let case_block = self.new_block();
+        var next_block = done;
+        if (vi + 1 < variants.len()) {
+            next_block = self.new_block();
+        }
+        let tag_value = self.temp();
+        self.emit(mir::MirInstr::IConst(tag_value, mir::MirTy::MI64,
+            mir::Const::CInt(variant.tag)));
+        let cond = self.temp();
+        self.emit(mir::MirInstr::ICompare(cond, mir::MirTy::MI64,
+            mir::CmpPred::CEq, tag, tag_value));
+        self.terminate(mir::MirTerm::TCondBr(cond, case_block, next_block));
+        self.switch_to(case_block);
+        var pi = 0;
+        while (pi < variant.indices.len()) {
+            let payload = self.temp();
+            self.emit(mir::MirInstr::IEnumPayload(payload, variant.tys[pi],
+                value, variant.indices[pi]));
+            self.emit_array_shell_release(payload, variant.tys[pi]);
+            pi = pi + 1;
+        }
+        self.terminate(mir::MirTerm::TGoto(done));
+        self.switch_to(next_block);
+        vi = vi + 1;
+    }
+    self.switch_to(done);
+    return;
+}
 
 /// Store a composite value into a container: an owned source transfers its
 /// references; a borrowed source retains/clones them.
@@ -3983,13 +4212,10 @@ fn release_agg_var(self: &var Self, binding: MirVar) -> Unit {
             } else if (kind == 1) {
                 let value = self.load_slot_value(binding.snap_slots[i],
                     binding.snap_tys[i]);
-                var args: [Int] = [];
-                args.push(value);
-                self.emit(mir::MirInstr::ICall(none, "tess_array_release",
-                    args, mir::MirTy::MUnit));
-                let unit = self.temp();
-                self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
-                    mir::Const::CUnit));
+                // The snapshot owns its own shell (a borrowed source was
+                // cloned at binding time), so release the buffer reference and
+                // free the shell (v0.5 M23C 48th slice).
+                self.emit_array_shell_release(value, binding.snap_tys[i]);
             } else if (kind == 2) {
                 let value = self.load_slot_value(binding.snap_slots[i],
                     binding.snap_tys[i]);
@@ -4015,10 +4241,23 @@ fn release_agg_var(self: &var Self, binding: MirVar) -> Unit {
         }
     }
     // Free the binding's own heap block after snapshot/tag releases, which
-    // read its fields. Nested objects, array shells and strings stay
-    // process-lifetime (v0.5 M23C 41st slice).
+    // read its fields. Direct array fields/payloads release their shells first
+    // (v0.5 M23C 48th slice); nested objects and strings stay process-lifetime.
     if (binding.owned_obj) {
         let value = self.load_slot_value(binding.slot, binding.ty);
+        if (is_struct_value_ty(binding.ty)) {
+            let fields = self.struct_array_fields(binding.ty);
+            var fi = 0;
+            while (fi < fields.len()) {
+                let field = self.temp();
+                self.emit(mir::MirInstr::IFieldGet(field, fields[fi].ty,
+                    value, fields[fi].offset));
+                self.emit_array_shell_release(field, fields[fi].ty);
+                fi = fi + 1;
+            }
+        } else {
+            self.emit_enum_array_release(value, binding.ty);
+        }
         var free_args: [Int] = [];
         free_args.push(value);
         self.emit(mir::MirInstr::ICall(none, "tess_free", free_args,
@@ -11198,15 +11437,8 @@ pub fn lower_assign(
                                             let old = self.load_slot_value(
                                                 old_snap_slots[k],
                                                 old_snap_tys[k]);
-                                            var old_args: [Int] = [];
-                                            old_args.push(old);
-                                            self.emit(mir::MirInstr::ICall(none,
-                                                "tess_array_release", old_args,
-                                                mir::MirTy::MUnit));
-                                            let unit = self.temp();
-                                            self.emit(mir::MirInstr::IConst(unit,
-                                                mir::MirTy::MUnit,
-                                                mir::Const::CUnit));
+                                            self.emit_array_shell_release(old,
+                                                old_snap_tys[k]);
                                         } else if (kind == 2) {
                                             let old = self.load_slot_value(
                                                 old_snap_slots[k],
@@ -11236,6 +11468,22 @@ pub fn lower_assign(
                                     }
                                     if (old_owned_obj) {
                                         let old = self.load_slot_value(slot, old_ty);
+                                        if (is_struct_value_ty(old_ty)) {
+                                            let fields = self.struct_array_fields(old_ty);
+                                            var fi = 0;
+                                            while (fi < fields.len()) {
+                                                let field = self.temp();
+                                                self.emit(mir::MirInstr::IFieldGet(
+                                                    field, fields[fi].ty, old,
+                                                    fields[fi].offset));
+                                                self.emit_array_shell_release(
+                                                    field, fields[fi].ty);
+                                                fi = fi + 1;
+                                            }
+                                        } else {
+                                            self.emit_enum_array_release(old,
+                                                old_ty);
+                                        }
                                         var free_args: [Int] = [];
                                         free_args.push(old);
                                         self.emit(mir::MirInstr::ICall(none,

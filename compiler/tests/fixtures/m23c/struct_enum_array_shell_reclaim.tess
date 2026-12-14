@@ -1,0 +1,165 @@
+// v0.5 M23C 48th slice: an owned struct/enum object releases the 16-byte array
+// shells held directly by its fields/payloads before the object block itself is
+// freed. Non-`[String]` buffers drop one reference first; `[String]` arrays
+// only free the shell. Borrowed sources are cloned into the container at
+// construction, and field assignment / aliases / user calls keep the binding
+// leak-safe.
+
+import std::map;
+
+struct Ints {
+    pub var items: [Int],
+    pub var tag: Int,
+}
+
+struct Words {
+    pub var names: [String],
+}
+
+struct Grid {
+    pub var rows: [[Int]],
+}
+
+struct Mixed {
+    pub var map: Map<Int, Int>,
+    pub var items: [Int],
+}
+
+enum Node {
+    Items([Int]),
+    Empty,
+}
+
+fn total(xs: [Int]) -> Int {
+    var sum = 0;
+    var i = 0;
+    while (i < xs.len()) {
+        sum += xs[i];
+        i += 1;
+    }
+    return sum;
+}
+
+fn main() -> Unit {
+    // A direct array literal transfers its shell into the struct field; the
+    // struct object frees the shell and buffer at block exit.
+    {
+        let s = Ints { items: [1, 2, 3], tag: 7 };
+        print(format("field {} {} {}\n", s.items.len(), s.items[2], s.tag));
+    }
+
+    // A borrowed array source is cloned into the field; the source binding
+    // keeps its own escaped shell.
+    {
+        let src = [4, 5];
+        let s = Ints { items: src, tag: 8 };
+        print(format("borrow {} {} {}\n", s.items.len(), s.items[1], src[0]));
+    }
+
+    // `push` through the field keeps the shell pointer stable while the
+    // buffer may grow; the final shell contents are released with the object.
+    {
+        var s = Ints { items: [6], tag: 9 };
+        s.items.push(7);
+        s.items.push(8);
+        print(format("push {} {} {}\n", s.items.len(), s.items[2], s.tag));
+    }
+
+    // `[String]` fields only free the 16-byte shell; the kind-1 buffer and its
+    // borrowed strings stay process-lifetime.
+    {
+        let w = Words { names: ["a", "b"] };
+        print(format("words {} {}\n", w.names.len(), w.names[1]));
+    }
+
+    // Nested arrays release through the field shell: the outer buffer owns
+    // the inner shells (kinds 3/4).
+    {
+        let g = Grid { rows: [[1, 2], [3]] };
+        print(format("grid {} {} {}\n", g.rows.len(), g.rows[0][1], g.rows[1][0]));
+    }
+
+    // A direct `[Map]` field is released by its map snapshot; this slice also
+    // frees the snapshot's own shell.
+    {
+        let m: Map<Int, Int> = Map::new();
+        m.insert(1, 11);
+        let mixed = Mixed { map: m, items: [12, 13] };
+        print(format("mixed {} {} {}\n", mixed.map.get(1).unwrap(),
+            mixed.items[1], mixed.items.len()));
+    }
+
+    // User enum payload arrays are released by tag at object exit.
+    {
+        let n = Node::Items([14, 15]);
+        match (n) {
+            case Items(xs) => { print(format("node {} {}\n", xs.len(), xs[1])); }
+            case Empty => { print("node empty\n"); }
+        }
+    }
+    {
+        let e = Node::Empty;
+        match (e) {
+            case Items(xs) => { print("empty items\n"); }
+            case Empty => { print("empty\n"); }
+        }
+    }
+
+    // Built-in Option/Result payload arrays share the tag dispatch.
+    {
+        let o: Option<[Int]> = some([16, 17]);
+        match (o) {
+            case some(xs) => { print(format("option {} {}\n", xs.len(), xs[0])); }
+            case none => { print("option none\n"); }
+        }
+    }
+    {
+        let r: Result<[Int], Int> = ok([18]);
+        match (r) {
+            case ok(xs) => { print(format("result {} {}\n", xs.len(), xs[0])); }
+            case err(e) => { print("result err\n"); }
+        }
+    }
+
+    // A borrowed array payload is cloned before entering the enum object.
+    {
+        let src = [19, 20];
+        let o: Option<[Int]> = some(src);
+        match (o) {
+            case some(xs) => {
+                print(format("borrow payload {} {}\n", xs.len(), src[0]));
+            }
+            case none => {}
+        }
+    }
+
+    // Whole-struct reassignment releases the previous object and its array
+    // before storing the new literal.
+    {
+        var s = Ints { items: [21], tag: 1 };
+        s = Ints { items: [22, 23], tag: 2 };
+        print(format("reassign {} {} {}\n", s.items.len(), s.items[1], s.tag));
+    }
+
+    // Aliases and user calls keep the source object escaped: its shell is
+    // never released while another binding may still read it.
+    {
+        let a = Ints { items: [24], tag: 3 };
+        let b = a;
+        print(format("alias {} {} {}\n", a.items[0], b.tag, total(a.items)));
+    }
+    {
+        let a = Ints { items: [25, 26], tag: 4 };
+        print(format("call {} {}\n", total(a.items), a.tag));
+    }
+
+    // A field assignment marks the root object escaped (leak-safe boundary).
+    {
+        var s = Ints { items: [27], tag: 5 };
+        s.items = [28, 29];
+        print(format("assign {} {}\n", s.items.len(), s.tag));
+    }
+
+    print("done\n");
+    return;
+}

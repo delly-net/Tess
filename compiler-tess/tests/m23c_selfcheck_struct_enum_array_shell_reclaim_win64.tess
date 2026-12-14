@@ -1,0 +1,46 @@
+/// M23C forty-eighth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/struct_enum_array_shell_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 48th slice: an owned struct/enum object releases the 16-byte array\n// shells held directly by its fields/payloads before the object block itself is\n// freed. Non-`[String]` buffers drop one reference first; `[String]` arrays\n// only free the shell. Borrowed sources are cloned into the container at\n// construction, and field assignment / aliases / user calls keep the binding\n// leak-safe.\n\nimport std::map;\n\nstruct Ints {\n    pub var items: [Int],\n    pub var tag: Int,\n}\n\nstruct Words {\n    pub var names: [String],\n}\n\nstruct Grid {\n    pub var rows: [[Int]],\n}\n\nstruct Mixed {\n    pub var map: Map<Int, Int>,\n    pub var items: [Int],\n}\n\nenum Node {\n    Items([Int]),\n    Empty,\n}\n\nfn total(xs: [Int]) -> Int {\n    var sum = 0;\n    var i = 0;\n    while (i < xs.len()) {\n        sum += xs[i];\n        i += 1;\n    }\n    return sum;\n}\n\nfn main() -> Unit {\n    // A direct array literal transfers its shell into the struct field; the\n    // struct object frees the shell and buffer at block exit.\n    {\n        let s = Ints { items: [1, 2, 3], tag: 7 };\n        print(format(\"field {} {} {}\\n\", s.items.len(), s.items[2], s.tag));\n    }\n\n    // A borrowed array source is cloned into the field; the source binding\n    // keeps its own escaped shell.\n    {\n        let src = [4, 5];\n        let s = Ints { items: src, tag: 8 };\n        print(format(\"borrow {} {} {}\\n\", s.items.len(), s.items[1], src[0]));\n    }\n\n    // `push` through the field keeps the shell pointer stable while the\n    // buffer may grow; the final shell contents are released with the object.\n    {\n        var s = Ints { items: [6], tag: 9 };\n        s.items.push(7);\n        s.items.push(8);\n        print(format(\"push {} {} {}\\n\", s.items.len(), s.items[2], s.tag));\n    }\n\n    // `[String]` fields only free the 16-byte shell; the kind-1 buffer and its\n    // borrowed strings stay process-lifetime.\n    {\n        let w = Words { names: [\"a\", \"b\"] };\n        print(format(\"words {} {}\\n\", w.names.len(), w.names[1]));\n    }\n\n    // Nested arrays release through the field shell: the outer buffer owns\n    // the inner shells (kinds 3/4).\n    {\n        let g = Grid { rows: [[1, 2], [3]] };\n        print(format(\"grid {} {} {}\\n\", g.rows.len(), g.rows[0][1], g.rows[1][0]));\n    }\n\n    // A direct `[Map]` field is released by its map snapshot; this slice also\n    // frees the snapshot's own shell.\n    {\n        let m: Map<Int, Int> = Map::new();\n        m.insert(1, 11);\n        let mixed = Mixed { map: m, items: [12, 13] };\n        print(format(\"mixed {} {} {}\\n\", mixed.map.get(1).unwrap(),\n            mixed.items[1], mixed.items.len()));\n    }\n\n    // User enum payload arrays are released by tag at object exit.\n    {\n        let n = Node::Items([14, 15]);\n        match (n) {\n            case Items(xs) => { print(format(\"node {} {}\\n\", xs.len(), xs[1])); }\n            case Empty => { print(\"node empty\\n\"); }\n        }\n    }\n    {\n        let e = Node::Empty;\n        match (e) {\n            case Items(xs) => { print(\"empty items\\n\"); }\n            case Empty => { print(\"empty\\n\"); }\n        }\n    }\n\n    // Built-in Option/Result payload arrays share the tag dispatch.\n    {\n        let o: Option<[Int]> = some([16, 17]);\n        match (o) {\n            case some(xs) => { print(format(\"option {} {}\\n\", xs.len(), xs[0])); }\n            case none => { print(\"option none\\n\"); }\n        }\n    }\n    {\n        let r: Result<[Int], Int> = ok([18]);\n        match (r) {\n            case ok(xs) => { print(format(\"result {} {}\\n\", xs.len(), xs[0])); }\n            case err(e) => { print(\"result err\\n\"); }\n        }\n    }\n\n    // A borrowed array payload is cloned before entering the enum object.\n    {\n        let src = [19, 20];\n        let o: Option<[Int]> = some(src);\n        match (o) {\n            case some(xs) => {\n                print(format(\"borrow payload {} {}\\n\", xs.len(), src[0]));\n            }\n            case none => {}\n        }\n    }\n\n    // Whole-struct reassignment releases the previous object and its array\n    // before storing the new literal.\n    {\n        var s = Ints { items: [21], tag: 1 };\n        s = Ints { items: [22, 23], tag: 2 };\n        print(format(\"reassign {} {} {}\\n\", s.items.len(), s.items[1], s.tag));\n    }\n\n    // Aliases and user calls keep the source object escaped: its shell is\n    // never released while another binding may still read it.\n    {\n        let a = Ints { items: [24], tag: 3 };\n        let b = a;\n        print(format(\"alias {} {} {}\\n\", a.items[0], b.tag, total(a.items)));\n    }\n    {\n        let a = Ints { items: [25, 26], tag: 4 };\n        print(format(\"call {} {}\\n\", total(a.items), a.tag));\n    }\n\n    // A field assignment marks the root object escaped (leak-safe boundary).\n    {\n        var s = Ints { items: [27], tag: 5 };\n        s.items = [28, 29];\n        print(format(\"assign {} {}\\n\", s.items.len(), s.tag));\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

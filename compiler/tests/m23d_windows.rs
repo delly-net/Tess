@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.101.0"),
+        stage1_version.contains("0.5.102.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -2720,5 +2720,113 @@ fn bootstrap_nested_shell_reclaim_releases_shells_under_memory_cap() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sum 9000006000000\n"
+    );
+}
+
+fn struct_enum_array_shell_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("struct_enum_array_shell_reclaim.tess")
+}
+
+fn struct_enum_array_shell_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("struct_enum_array_shell_reclaim_memory.tess")
+}
+
+const STRUCT_ENUM_ARRAY_SHELL_RECLAIM_OUTPUT: &str = "field 3 3 7\nborrow 2 5 4\n\
+push 3 8 9\nwords 2 b\ngrid 2 2 3\nmixed 11 13 2\nnode 2 15\nempty\noption 2 16\n\
+result 1 18\nborrow payload 2 19\nreassign 2 23 2\nalias 24 3 24\ncall 51 4\n\
+assign 2 5\ndone\n";
+
+#[test]
+fn bootstrap_struct_enum_array_shell_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("struct-enum-array-shell-reclaim");
+    let source = struct_enum_array_shell_reclaim_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the struct/enum array shell fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap struct/enum array shell build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap struct/enum array shell app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), STRUCT_ENUM_ARRAY_SHELL_RECLAIM_OUTPUT);
+}
+
+#[test]
+fn bootstrap_struct_enum_array_shell_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("struct-enum-array-shell-reclaim-memory");
+    let source = struct_enum_array_shell_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap struct/enum array shell memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 3M iterations each keep one struct object, one enum object, two shells
+    // and two buffers (about 150 bytes). Without field/payload shell
+    // reclamation the run exceeds 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 18000012000000\n"
     );
 }

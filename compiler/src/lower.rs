@@ -6211,6 +6211,38 @@ impl<'a> Lowerer<'a> {
 
     const MAX_MAP_LEAF_DEPTH: usize = 8;
 
+    /// Direct array-valued fields of a struct value as `(offset, field type)`
+    /// in declaration order (v0.5 M23C 48th slice). Nested structs are not
+    /// traversed: nested object blocks stay process-lifetime, so reclaiming a
+    /// shared nested field could double free. Direct `[Map]` fields are left to
+    /// the map snapshot path, which already owns their buffer reference.
+    fn struct_array_fields(&self, ty: &MirTy) -> Vec<(i64, MirTy)> {
+        let MirTy::Ptr(inner) = ty else {
+            return Vec::new();
+        };
+        let MirTy::Struct(name) = inner.as_ref() else {
+            return Vec::new();
+        };
+        if name == "Json" || self.is_map_value(ty) {
+            return Vec::new();
+        }
+        let Some(definition) = self.decls.struct_def(name) else {
+            return Vec::new();
+        };
+        let subst = self.field_subst_name(name);
+        let mut out = Vec::new();
+        for (index, (_, field_ty, _)) in definition.fields.iter().enumerate() {
+            let Ok(field_ty) = self.resolve_type_expr_subst(field_ty, &subst)
+            else {
+                continue;
+            };
+            if self.is_array_value(&field_ty) && !self.is_map_array(&field_ty) {
+                out.push(((index as i64) * 8, field_ty));
+            }
+        }
+        out
+    }
+
     fn collect_struct_map_leaves(
         &self,
         ty: &MirTy,
@@ -6403,6 +6435,71 @@ impl<'a> Lowerer<'a> {
         None
     }
 
+    /// Enum/`Option`/`Result` variants whose payload is directly an array value,
+    /// in declaration order as `(tag, [(payload index, payload type)])` (v0.5
+    /// M23C 48th slice). Nested enum payloads are not traversed, and this is
+    /// deliberately separate from [`Self::enum_carried_payloads`] so map and
+    /// aggregate-array predicates keep their existing meaning.
+    fn enum_array_payloads(&self, ty: &MirTy) -> Vec<(u32, Vec<(u32, MirTy)>)> {
+        let MirTy::Ptr(inner) = ty else {
+            return Vec::new();
+        };
+        let MirTy::Enum(name) = inner.as_ref() else {
+            return Vec::new();
+        };
+        let base = base_type_name(name);
+        if base == "Option" || base == "Result" {
+            let args = canonical_type_args(name).unwrap_or_default();
+            let payloads: Vec<(u32, MirTy)> = if base == "Option" {
+                args.first()
+                    .map(|payload| vec![(0, payload.clone())])
+                    .unwrap_or_default()
+            } else {
+                let mut payloads = Vec::new();
+                if let Some(payload) = args.first() {
+                    payloads.push((0, payload.clone()));
+                }
+                if let Some(payload) = args.get(1) {
+                    payloads.push((1, payload.clone()));
+                }
+                payloads
+            };
+            let mut variants = Vec::new();
+            for (tag, payload_ty) in payloads {
+                if self.is_array_value(&payload_ty) {
+                    variants.push((tag, vec![(0, payload_ty)]));
+                }
+            }
+            return variants;
+        }
+        let Some(definition) = self.decls.enums.get(base) else {
+            return Vec::new();
+        };
+        let mut subst = self.generic_subst.clone();
+        if let Some(args) = canonical_type_args(name) {
+            for (generic, arg) in definition.generics.iter().zip(args) {
+                subst.insert(generic.clone(), arg);
+            }
+        }
+        let mut variants = Vec::new();
+        for (tag, (_, payload)) in definition.variants.iter().enumerate() {
+            let mut specs = Vec::new();
+            for (index, payload_ty) in payload.iter().enumerate() {
+                let Ok(payload_ty) = self.resolve_type_expr_subst(payload_ty, &subst)
+                else {
+                    continue;
+                };
+                if self.is_array_value(&payload_ty) {
+                    specs.push((index as u32, payload_ty));
+                }
+            }
+            if !specs.is_empty() {
+                variants.push((tag as u32, specs));
+            }
+        }
+        variants
+    }
+
     /// True for `ptr<[Map]>` / `ptr<[Map; N]>` values (M23C 38th slice).
     fn is_map_array(&self, ty: &MirTy) -> bool {
         array_element_ty(ty)
@@ -6500,6 +6597,77 @@ impl<'a> Lowerer<'a> {
             current = dst;
         }
         current
+    }
+
+    /// Release one array shell owned by a container: drop one buffer reference
+    /// and free the 16-byte shell (v0.5 M23C 48th slice). A plain `[String]`
+    /// buffer is kept process-lifetime (its elements were transferred without
+    /// a retain), matching the local/parameter/argument shell rule.
+    fn emit_array_shell_release(&mut self, value: VReg, ty: &MirTy) {
+        if self.releases_array_buffer(ty) {
+            self.call_void("tess_array_release", vec![value]);
+        }
+        self.call_void("tess_free", vec![value]);
+    }
+
+    /// Release the direct array payloads of an enum/`Option`/`Result` value by
+    /// tag (v0.5 M23C 48th slice). Construction already normalised payload
+    /// ownership through `store_carried_value`, so only the release path is
+    /// emitted; nested enum payloads stay process-lifetime.
+    fn emit_enum_array_release(&mut self, value: VReg, ty: &MirTy) {
+        let variants = self.enum_array_payloads(ty);
+        if variants.is_empty() {
+            return;
+        }
+        let tag = self.temp();
+        self.emit(MirInstr::EnumTag {
+            dst: tag,
+            ty: MirTy::I64,
+            value,
+        });
+        let done = self.new_block();
+        let variant_count = variants.len();
+        for (index, (variant_tag, payloads)) in variants.into_iter().enumerate() {
+            let case = self.new_block();
+            let next = if index + 1 == variant_count {
+                done
+            } else {
+                self.new_block()
+            };
+            let tag_value = self.temp();
+            self.emit(MirInstr::Const {
+                dst: tag_value,
+                ty: MirTy::I64,
+                value: Const::Int(variant_tag as i64),
+            });
+            let cond = self.temp();
+            self.emit(MirInstr::Compare {
+                dst: cond,
+                ty: MirTy::I64,
+                pred: CmpPred::Eq,
+                lhs: tag,
+                rhs: tag_value,
+            });
+            self.terminate(Terminator::CondBr {
+                cond,
+                then_block: case,
+                else_block: next,
+            });
+            self.switch_to(case);
+            for (payload_index, payload_ty) in payloads {
+                let payload = self.temp();
+                self.emit(MirInstr::EnumPayload {
+                    dst: payload,
+                    ty: payload_ty.clone(),
+                    value,
+                    index: payload_index,
+                });
+                self.emit_array_shell_release(payload, &payload_ty);
+            }
+            self.terminate(Terminator::Goto(done));
+            self.switch_to(next);
+        }
+        self.switch_to(done);
     }
 
     /// Emit a tag dispatch that retains or releases the map payloads of an
@@ -6700,7 +6868,10 @@ impl<'a> Lowerer<'a> {
                     LeafKind::Array => {
                         let value =
                             self.load_slot_value(snapshot.slot, &snapshot.ty);
-                        self.call_void("tess_array_release", vec![value]);
+                        // The snapshot owns its own shell (a borrowed source
+                        // was cloned at binding time), so release the buffer
+                        // reference and free the shell (v0.5 M23C 48th slice).
+                        self.emit_array_shell_release(value, &snapshot.ty);
                     }
                     LeafKind::Enum => {
                         let value =
@@ -6739,9 +6910,24 @@ impl<'a> Lowerer<'a> {
         }
         // The binding owns the heap block itself (v0.5 M23C 41st slice). Free
         // it after snapshot/tag releases, which read the object's fields;
-        // nested objects, array shells and strings stay process-lifetime.
+        // direct array fields/payloads release their shells first (v0.5 M23C
+        // 48th slice). Nested objects and strings stay process-lifetime.
         if binding.object {
             let value = self.load_slot_value(binding.slot, &binding.ty);
+            if self.is_struct_value(&binding.ty) {
+                for (offset, field_ty) in self.struct_array_fields(&binding.ty) {
+                    let field = self.temp();
+                    self.emit(MirInstr::FieldGet {
+                        dst: field,
+                        ty: field_ty.clone(),
+                        base: value,
+                        offset,
+                    });
+                    self.emit_array_shell_release(field, &field_ty);
+                }
+            } else {
+                self.emit_enum_array_release(value, &binding.ty);
+            }
             self.call_void("tess_free", vec![value]);
         }
         // The binding owns its own 16-byte array shell (v0.5 M23C 43rd

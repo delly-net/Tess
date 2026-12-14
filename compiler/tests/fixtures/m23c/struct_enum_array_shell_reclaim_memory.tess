@@ -1,0 +1,31 @@
+// v0.5 M23C 48th slice: 3M iterations each build a struct array field and an
+// enum array payload. Without field/payload shell reclamation every iteration
+// keeps two object blocks, two shells and two buffers (about 150 bytes, roughly
+// 450 MiB), which exceeds the 128 MiB cap.
+
+struct Holder {
+    pub var items: [Int],
+}
+
+enum Payload {
+    Items([Int]),
+    Empty,
+}
+
+fn main() -> Unit {
+    var sum = 0;
+    var i = 0;
+    while (i < 3000000) {
+        let h = Holder { items: [i, i + 1] };
+        let p = Payload::Items([i + 2, i + 3]);
+        match (p) {
+            case Items(xs) => {
+                sum += h.items[0] + h.items[1] + xs[0] + xs[1];
+            }
+            case Empty => {}
+        }
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}
