@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.104.0"),
+        stage1_version.contains("0.5.106.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -3133,6 +3133,110 @@ fn bootstrap_deep_nested_object_reclaim_releases_under_memory_cap() {
 
     // 1M iterations each build a three-level nested graph that is never read.
     // Without deep nested block reclamation the run exceeds 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "sum 1000000\n");
+}
+
+fn nested_object_reassign_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_object_reassign.tess")
+}
+
+fn nested_object_reassign_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_object_reassign_memory.tess")
+}
+
+const NESTED_OBJECT_REASSIGN_OUTPUT: &str = "plain 8\narrays 19\nenum 25\n\
+option\nresult\nescaped-old 36 34 41\nassign-old 52\nborrow 53 54 60\n\
+new-read 67 65 68\nmatch 72 73 74\nloop 30\nouter-loop 25\ndone\n";
+
+#[test]
+fn bootstrap_nested_object_reassign_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("nested-object-reassign");
+    let source = nested_object_reassign_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the nested object reassignment fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap nested object reassignment build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap nested object reassignment app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), NESTED_OBJECT_REASSIGN_OUTPUT);
+}
+
+#[test]
+fn bootstrap_nested_object_reassign_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("nested-object-reassign-memory");
+    let source = nested_object_reassign_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap nested object reassignment memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 1M iterations each reassign a three-level nested graph that is never
+    // read. Without nested slot release/re-registration the run exceeds
+    // 128 MiB.
     let mut command = Command::new(&app);
     let output = memguard::output_limited(&mut command, 128).expect("run limited app");
     assert!(

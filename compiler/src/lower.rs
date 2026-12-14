@@ -2142,6 +2142,19 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Nested object slots and their escape flag currently recorded for the
+    /// aggregate binding at `slot` (v0.5 M23C 52nd slice). Used when a
+    /// whole-value reassignment must release the previous binding's nested
+    /// tree before overwriting it.
+    fn agg_nested_state(&self, slot: SlotId) -> (Vec<OwnedNestedSlot>, bool) {
+        for frame in self.scope_frames.iter().rev() {
+            if let Some(binding) = frame.aggs.iter().find(|b| b.slot == slot) {
+                return (binding.nested_slots.clone(), binding.nested_escaped);
+            }
+        }
+        (Vec::new(), false)
+    }
+
     /// Refresh the direct `Map` snapshot of a tracked struct binding after a
     /// field assignment `s.m = x` (v0.5 M23C thirty-eighth slice).
     fn update_struct_map_snapshot(
@@ -3210,6 +3223,8 @@ impl<'a> Lowerer<'a> {
                     // slice).
                     let outer_control = self.binding_is_outer(name);
                     if !old_escaped && !outer_control {
+                        let (old_nested, old_nested_escaped) =
+                            self.agg_nested_state(slot);
                         self.release_agg_slot(
                             slot,
                             &old_ty,
@@ -3217,17 +3232,24 @@ impl<'a> Lowerer<'a> {
                             old_obj,
                             old_shell,
                             old_walk,
-                            &[],
+                            &old_nested,
+                            old_nested_escaped,
                         );
                     }
+                    // A fresh constructor initializer transfers its nested
+                    // object slots to the reassigned binding (v0.5 M23C 52nd
+                    // slice); borrowed sources and call results register none.
+                    let nested = if owned_obj {
+                        self.owned_nested_slots(&item.value, &ty)
+                    } else {
+                        OwnedNested::default()
+                    };
                     if let Some(info) = self.lookup_var_mut(name) {
                         info.agg = kind.clone();
                         info.escaped = outer_control;
                         info.owned_obj = owned_obj;
                         info.owned_shell = owned_shell;
-                        // Nested slots are not inherited across a whole-value
-                        // reassignment (v0.5 M23C 49th slice, leak-safe).
-                        info.nested_owned = false;
+                        info.nested_owned = !nested.slots.is_empty();
                     }
                     self.update_agg_binding(
                         slot,
@@ -3236,7 +3258,7 @@ impl<'a> Lowerer<'a> {
                         owned_obj,
                         owned_shell,
                         matches!(kind, AggKind::Array),
-                        Vec::new(),
+                        nested.slots,
                     );
                     if outer_control {
                         self.mark_agg_escaped(slot);
@@ -7454,6 +7476,7 @@ impl<'a> Lowerer<'a> {
         shell: bool,
         walk: bool,
         nested_slots: &[OwnedNestedSlot],
+        nested_escaped: bool,
     ) {
         let binding = AggBinding {
             slot,
@@ -7464,7 +7487,7 @@ impl<'a> Lowerer<'a> {
             shell,
             walk,
             nested_slots: nested_slots.to_vec(),
-            nested_escaped: false,
+            nested_escaped,
         };
         self.release_agg_binding(&binding);
     }

@@ -1,0 +1,46 @@
+/// M23C fifty-second-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/nested_object_reassign.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 52nd slice: whole-value reassignment of a local object binding\n// releases the replaced binding's nested object tree (post-order) and\n// registers the new fresh constructor's nested slots for release at scope\n// exit. Old trees that escaped through a field read/assignment or a match\n// stay leak-safe; borrowed sources and call results register no nested slots.\n\nstruct Leaf {\n    pub var a: Int,\n    pub var b: Int,\n}\n\nstruct Mid {\n    pub var leaf: Leaf,\n    pub var tag: Int,\n}\n\nstruct Root {\n    pub var mid: Mid,\n    pub var tag: Int,\n}\n\nstruct ArrLeaf {\n    pub var items: [Int],\n    pub var x: Int,\n}\n\nstruct ArrMid {\n    pub var leaf: ArrLeaf,\n    pub var xs: [Int],\n    pub var tag: Int,\n}\n\nstruct ArrRoot {\n    pub var mid: ArrMid,\n    pub var xs: [Int],\n    pub var tag: Int,\n}\n\nenum Payload {\n    One(Leaf),\n    Empty,\n}\n\nstruct Holder {\n    pub var item: Payload,\n    pub var tag: Int,\n}\n\nfn main() -> Unit {\n    // Plain whole reassignment releases the old tree and registers the new.\n    {\n        var r = Root {\n            mid: Mid { leaf: Leaf { a: 1, b: 2 }, tag: 3 },\n            tag: 4,\n        };\n        r = Root {\n            mid: Mid { leaf: Leaf { a: 5, b: 6 }, tag: 7 },\n            tag: 8,\n        };\n        print(format(\"plain {}\\n\", r.tag));\n    }\n\n    // Direct array fields at every nested level release per reassignment.\n    {\n        var r = ArrRoot {\n            mid: ArrMid {\n                leaf: ArrLeaf { items: [1, 2, 3], x: 5 },\n                xs: [4, 5],\n                tag: 6,\n            },\n            xs: [6, 7, 8],\n            tag: 9,\n        };\n        r = ArrRoot {\n            mid: ArrMid {\n                leaf: ArrLeaf { items: [10, 11], x: 12 },\n                xs: [13, 14, 15],\n                tag: 16,\n            },\n            xs: [17, 18],\n            tag: 19,\n        };\n        print(format(\"arrays {}\\n\", r.tag));\n    }\n\n    // Enum payload chains release their old object tree on reassignment.\n    {\n        var h = Holder { item: Payload::One(Leaf { a: 20, b: 21 }), tag: 22 };\n        h = Holder { item: Payload::One(Leaf { a: 23, b: 24 }), tag: 25 };\n        print(format(\"enum {}\\n\", h.tag));\n    }\n\n    // Built-in Option and Result nested payloads are released and re-registered.\n    {\n        var o: Option<Option<Leaf>> = some(some(Leaf { a: 26, b: 27 }));\n        o = some(some(Leaf { a: 28, b: 29 }));\n        print(\"option\\n\");\n    }\n    {\n        var e: Result<Int, Leaf> = err(Leaf { a: 30, b: 31 });\n        e = err(Leaf { a: 32, b: 33 });\n        print(\"result\\n\");\n    }\n\n    // Reading a nested object into an alias escapes the old root: the old tree\n    // stays leak-safe while the new tree is registered and freed at exit.\n    {\n        var r = Root {\n            mid: Mid { leaf: Leaf { a: 34, b: 35 }, tag: 36 },\n            tag: 37,\n        };\n        let alias = r.mid;\n        r = Root {\n            mid: Mid { leaf: Leaf { a: 38, b: 39 }, tag: 40 },\n            tag: 41,\n        };\n        print(format(\"escaped-old {} {} {}\\n\", alias.tag, alias.leaf.a, r.tag));\n    }\n\n    // A nested field assignment escapes the old root; the following whole\n    // reassignment keeps the old tree leaked and registers the new one.\n    {\n        var r = Root {\n            mid: Mid { leaf: Leaf { a: 42, b: 43 }, tag: 44 },\n            tag: 45,\n        };\n        r.mid = Mid { leaf: Leaf { a: 46, b: 47 }, tag: 48 };\n        r = Root {\n            mid: Mid { leaf: Leaf { a: 49, b: 50 }, tag: 51 },\n            tag: 52,\n        };\n        print(format(\"assign-old {}\\n\", r.tag));\n    }\n\n    // A borrowed source in the new value registers no nested slot; the leaf\n    // keeps its own local ownership and is released at its scope exit.\n    {\n        let leaf = Leaf { a: 53, b: 54 };\n        var r = Root {\n            mid: Mid { leaf: Leaf { a: 55, b: 56 }, tag: 57 },\n            tag: 58,\n        };\n        r = Root { mid: Mid { leaf: leaf, tag: 59 }, tag: 60 };\n        print(format(\"borrow {} {} {}\\n\", r.mid.leaf.a, leaf.b, r.tag));\n    }\n\n    // Reading a nested object after reassignment escapes the new tree.\n    {\n        var r = Root {\n            mid: Mid { leaf: Leaf { a: 61, b: 62 }, tag: 63 },\n            tag: 64,\n        };\n        r = Root {\n            mid: Mid { leaf: Leaf { a: 65, b: 66 }, tag: 67 },\n            tag: 68,\n        };\n        print(format(\"new-read {} {} {}\\n\", r.mid.tag, r.mid.leaf.a, r.tag));\n    }\n\n    // Matching an enum payload after reassignment escapes the new tree.\n    {\n        var h = Holder { item: Payload::One(Leaf { a: 69, b: 70 }), tag: 71 };\n        h = Holder { item: Payload::One(Leaf { a: 72, b: 73 }), tag: 74 };\n        match (h.item) {\n            case One(leaf) => {\n                print(format(\"match {} {} {}\\n\", leaf.a, leaf.b, h.tag));\n            }\n            case Empty => { print(\"match empty\\n\"); }\n        }\n    }\n\n    // Loop-scoped reassignment releases the old tree and registers the new;\n    // the new tree is released at the loop body scope exit on every pass.\n    {\n        var i = 0;\n        var sum = 0;\n        while (i < 5) {\n            var r = Root {\n                mid: Mid { leaf: Leaf { a: i, b: i + 1 }, tag: i + 2 },\n                tag: i + 3,\n            };\n            r = Root {\n                mid: Mid { leaf: Leaf { a: i + 1, b: i + 2 }, tag: i + 3 },\n                tag: i + 4,\n            };\n            sum += r.tag;\n            i += 1;\n        }\n        print(format(\"loop {}\\n\", sum));\n    }\n\n    // Reassigning a binding declared outside a loop stays path-dependent and\n    // leak-safe (the old tree is never released inside the loop body).\n    {\n        var r = Root {\n            mid: Mid { leaf: Leaf { a: 0, b: 0 }, tag: 0 },\n            tag: 0,\n        };\n        var i = 0;\n        var sum = 0;\n        while (i < 5) {\n            r = Root {\n                mid: Mid { leaf: Leaf { a: i, b: i + 1 }, tag: i + 2 },\n                tag: i + 3,\n            };\n            sum += r.tag;\n            i += 1;\n        }\n        print(format(\"outer-loop {}\\n\", sum));\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

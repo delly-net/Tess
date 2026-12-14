@@ -11751,6 +11751,10 @@ pub fn lower_assign(
                                 var new_slots: [Int] = [];
                                 var new_tys: [mir::MirTy] = [];
                                 var new_kinds: [Int] = [];
+                                var new_nested_parents: [Int] = [];
+                                var new_nested_offsets: [Int] = [];
+                                var new_nested_indices: [Int] = [];
+                                var new_nested_tys: [mir::MirTy] = [];
                                 if (tracked) {
                                     let owned = value_expr_owned(value,
                                         place.ty);
@@ -11769,6 +11773,16 @@ pub fn lower_assign(
                                 let old_agg = self.vars[index].agg;
                                 let old_owned_obj = self.vars[index].owned_obj;
                                 let old_shell = self.vars[index].owned_shell;
+                                let old_nested_parents =
+                                    self.vars[index].nested_parents;
+                                let old_nested_offsets =
+                                    self.vars[index].nested_offsets;
+                                let old_nested_indices =
+                                    self.vars[index].nested_indices;
+                                let old_nested_tys =
+                                    self.vars[index].nested_tys;
+                                let old_nested_escaped =
+                                    self.vars[index].nested_escaped;
                                 var old_snap_slots: [Int] = [];
                                 var old_snap_tys: [mir::MirTy] = [];
                                 var old_snap_kinds: [Int] = [];
@@ -11834,6 +11848,13 @@ pub fn lower_assign(
                                     }
                                     if (old_owned_obj) {
                                         let old = self.load_slot_value(slot, old_ty);
+                                        if (!old_nested_escaped) {
+                                            self.emit_nested_children_release(old,
+                                                old_ty, -1, old_nested_parents,
+                                                old_nested_offsets,
+                                                old_nested_indices,
+                                                old_nested_tys);
+                                        }
                                         if (is_struct_value_ty(old_ty)) {
                                             let fields = self.struct_array_fields(old_ty);
                                             var fi = 0;
@@ -11889,6 +11910,17 @@ pub fn lower_assign(
                                             mir::Const::CUnit));
                                     }
                                 }
+                                // A fresh constructor initializer transfers
+                                // its nested object slots to the reassigned
+                                // binding (v0.5 M23C 52nd slice).
+                                if (owned_obj) {
+                                    let nested = self.owned_nested_slots(
+                                        value, place.ty);
+                                    new_nested_parents = nested.parents;
+                                    new_nested_offsets = nested.offsets;
+                                    new_nested_indices = nested.indices;
+                                    new_nested_tys = nested.tys;
+                                }
                                 self.vars[index].agg = new_kind;
                                 self.vars[index].snap_fields = new_fields;
                                 self.vars[index].snap_slots = new_slots;
@@ -11897,13 +11929,14 @@ pub fn lower_assign(
                                 self.vars[index].escaped = outer_control;
                                 self.vars[index].owned_obj = owned_obj;
                                 self.vars[index].owned_shell = owned_shell;
-                                // Nested slots are not inherited across a
-                                // whole-value reassignment (v0.5 M23C
-                                // 49th/50th/51st slices, leak-safe).
-                                self.vars[index].nested_parents = [];
-                                self.vars[index].nested_offsets = [];
-                                self.vars[index].nested_indices = [];
-                                self.vars[index].nested_tys = [];
+                                self.vars[index].nested_parents =
+                                    new_nested_parents;
+                                self.vars[index].nested_offsets =
+                                    new_nested_offsets;
+                                self.vars[index].nested_indices =
+                                    new_nested_indices;
+                                self.vars[index].nested_tys =
+                                    new_nested_tys;
                                 self.vars[index].nested_escaped = false;
                                 if (outer_control) {
                                     self.mark_var_escaped(index);

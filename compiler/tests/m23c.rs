@@ -7410,3 +7410,165 @@ fn bootstrap_deep_nested_object_reclaim_releases_under_memory_cap() {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "sum 1000000\n");
 }
+
+// ---------------------------------------------------------------------------
+// M23C 52nd slice: nested object slots across whole-value reassignment
+// ---------------------------------------------------------------------------
+
+fn nested_object_reassign_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_object_reassign.tess")
+}
+
+fn nested_object_reassign_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_object_reassign_memory.tess")
+}
+
+const NESTED_OBJECT_REASSIGN_OUTPUT: &str = "plain 8\narrays 19\nenum 25\n\
+option\nresult\nescaped-old 36 34 41\nassign-old 52\nborrow 53 54 60\n\
+new-read 67 65 68\nmatch 72 73 74\nloop 30\nouter-loop 25\ndone\n";
+
+#[test]
+fn bootstrap_nested_object_reassign_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("nested-object-reassign-mir");
+    let source = nested_object_reassign_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the nested object reassignment fixture"
+    );
+}
+
+#[test]
+fn bootstrap_nested_object_reassign_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("nested-object-reassign-asm");
+    let source = nested_object_reassign_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the nested object reassignment fixture"
+    );
+}
+
+#[test]
+fn bootstrap_nested_object_reassign_win64_asm_matches_reference() {
+    let dir = temp_dir("nested-object-reassign-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver(
+        "m23c_selfcheck_nested_object_reassign_win64.tess",
+        &driver,
+    );
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(
+        &nested_object_reassign_fixture(),
+        "x86_64-pc-windows-msvc",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the nested object reassignment fixture"
+    );
+}
+
+#[test]
+fn bootstrap_nested_object_reassign_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("nested-object-reassign-run");
+    let source = nested_object_reassign_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, NESTED_OBJECT_REASSIGN_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        NESTED_OBJECT_REASSIGN_OUTPUT
+    );
+}
+
+#[test]
+fn bootstrap_nested_object_reassign_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("nested-object-reassign-deterministic");
+    let source = nested_object_reassign_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(
+        first_mir, second_mir,
+        "bootstrap MIR is not deterministic"
+    );
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+#[test]
+fn bootstrap_nested_object_reassign_releases_under_memory_cap() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("nested-object-reassign-memory");
+    let source = nested_object_reassign_memory_fixture();
+    let app = dir.join("app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 1M iterations each reassign a three-level nested graph that is never
+    // read. Without nested slot release/re-registration the run exceeds
+    // 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 1000000\n"
+    );
+}

@@ -1,0 +1,214 @@
+// v0.5 M23C 52nd slice: whole-value reassignment of a local object binding
+// releases the replaced binding's nested object tree (post-order) and
+// registers the new fresh constructor's nested slots for release at scope
+// exit. Old trees that escaped through a field read/assignment or a match
+// stay leak-safe; borrowed sources and call results register no nested slots.
+
+struct Leaf {
+    pub var a: Int,
+    pub var b: Int,
+}
+
+struct Mid {
+    pub var leaf: Leaf,
+    pub var tag: Int,
+}
+
+struct Root {
+    pub var mid: Mid,
+    pub var tag: Int,
+}
+
+struct ArrLeaf {
+    pub var items: [Int],
+    pub var x: Int,
+}
+
+struct ArrMid {
+    pub var leaf: ArrLeaf,
+    pub var xs: [Int],
+    pub var tag: Int,
+}
+
+struct ArrRoot {
+    pub var mid: ArrMid,
+    pub var xs: [Int],
+    pub var tag: Int,
+}
+
+enum Payload {
+    One(Leaf),
+    Empty,
+}
+
+struct Holder {
+    pub var item: Payload,
+    pub var tag: Int,
+}
+
+fn main() -> Unit {
+    // Plain whole reassignment releases the old tree and registers the new.
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 1, b: 2 }, tag: 3 },
+            tag: 4,
+        };
+        r = Root {
+            mid: Mid { leaf: Leaf { a: 5, b: 6 }, tag: 7 },
+            tag: 8,
+        };
+        print(format("plain {}\n", r.tag));
+    }
+
+    // Direct array fields at every nested level release per reassignment.
+    {
+        var r = ArrRoot {
+            mid: ArrMid {
+                leaf: ArrLeaf { items: [1, 2, 3], x: 5 },
+                xs: [4, 5],
+                tag: 6,
+            },
+            xs: [6, 7, 8],
+            tag: 9,
+        };
+        r = ArrRoot {
+            mid: ArrMid {
+                leaf: ArrLeaf { items: [10, 11], x: 12 },
+                xs: [13, 14, 15],
+                tag: 16,
+            },
+            xs: [17, 18],
+            tag: 19,
+        };
+        print(format("arrays {}\n", r.tag));
+    }
+
+    // Enum payload chains release their old object tree on reassignment.
+    {
+        var h = Holder { item: Payload::One(Leaf { a: 20, b: 21 }), tag: 22 };
+        h = Holder { item: Payload::One(Leaf { a: 23, b: 24 }), tag: 25 };
+        print(format("enum {}\n", h.tag));
+    }
+
+    // Built-in Option and Result nested payloads are released and re-registered.
+    {
+        var o: Option<Option<Leaf>> = some(some(Leaf { a: 26, b: 27 }));
+        o = some(some(Leaf { a: 28, b: 29 }));
+        print("option\n");
+    }
+    {
+        var e: Result<Int, Leaf> = err(Leaf { a: 30, b: 31 });
+        e = err(Leaf { a: 32, b: 33 });
+        print("result\n");
+    }
+
+    // Reading a nested object into an alias escapes the old root: the old tree
+    // stays leak-safe while the new tree is registered and freed at exit.
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 34, b: 35 }, tag: 36 },
+            tag: 37,
+        };
+        let alias = r.mid;
+        r = Root {
+            mid: Mid { leaf: Leaf { a: 38, b: 39 }, tag: 40 },
+            tag: 41,
+        };
+        print(format("escaped-old {} {} {}\n", alias.tag, alias.leaf.a, r.tag));
+    }
+
+    // A nested field assignment escapes the old root; the following whole
+    // reassignment keeps the old tree leaked and registers the new one.
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 42, b: 43 }, tag: 44 },
+            tag: 45,
+        };
+        r.mid = Mid { leaf: Leaf { a: 46, b: 47 }, tag: 48 };
+        r = Root {
+            mid: Mid { leaf: Leaf { a: 49, b: 50 }, tag: 51 },
+            tag: 52,
+        };
+        print(format("assign-old {}\n", r.tag));
+    }
+
+    // A borrowed source in the new value registers no nested slot; the leaf
+    // keeps its own local ownership and is released at its scope exit.
+    {
+        let leaf = Leaf { a: 53, b: 54 };
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 55, b: 56 }, tag: 57 },
+            tag: 58,
+        };
+        r = Root { mid: Mid { leaf: leaf, tag: 59 }, tag: 60 };
+        print(format("borrow {} {} {}\n", r.mid.leaf.a, leaf.b, r.tag));
+    }
+
+    // Reading a nested object after reassignment escapes the new tree.
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 61, b: 62 }, tag: 63 },
+            tag: 64,
+        };
+        r = Root {
+            mid: Mid { leaf: Leaf { a: 65, b: 66 }, tag: 67 },
+            tag: 68,
+        };
+        print(format("new-read {} {} {}\n", r.mid.tag, r.mid.leaf.a, r.tag));
+    }
+
+    // Matching an enum payload after reassignment escapes the new tree.
+    {
+        var h = Holder { item: Payload::One(Leaf { a: 69, b: 70 }), tag: 71 };
+        h = Holder { item: Payload::One(Leaf { a: 72, b: 73 }), tag: 74 };
+        match (h.item) {
+            case One(leaf) => {
+                print(format("match {} {} {}\n", leaf.a, leaf.b, h.tag));
+            }
+            case Empty => { print("match empty\n"); }
+        }
+    }
+
+    // Loop-scoped reassignment releases the old tree and registers the new;
+    // the new tree is released at the loop body scope exit on every pass.
+    {
+        var i = 0;
+        var sum = 0;
+        while (i < 5) {
+            var r = Root {
+                mid: Mid { leaf: Leaf { a: i, b: i + 1 }, tag: i + 2 },
+                tag: i + 3,
+            };
+            r = Root {
+                mid: Mid { leaf: Leaf { a: i + 1, b: i + 2 }, tag: i + 3 },
+                tag: i + 4,
+            };
+            sum += r.tag;
+            i += 1;
+        }
+        print(format("loop {}\n", sum));
+    }
+
+    // Reassigning a binding declared outside a loop stays path-dependent and
+    // leak-safe (the old tree is never released inside the loop body).
+    {
+        var r = Root {
+            mid: Mid { leaf: Leaf { a: 0, b: 0 }, tag: 0 },
+            tag: 0,
+        };
+        var i = 0;
+        var sum = 0;
+        while (i < 5) {
+            r = Root {
+                mid: Mid { leaf: Leaf { a: i, b: i + 1 }, tag: i + 2 },
+                tag: i + 3,
+            };
+            sum += r.tag;
+            i += 1;
+        }
+        print(format("outer-loop {}\n", sum));
+    }
+
+    print("done\n");
+    return;
+}
