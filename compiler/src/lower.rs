@@ -6124,12 +6124,13 @@ impl<'a> Lowerer<'a> {
 
     /// Escape an object-valued expression handed to a callee, returned as a
     /// receiver alias or stored into a container/aggregate (v0.5 M23C
-    /// 59th/60th slices). A non-empty field projection of an object value whose
+    /// 59th/60th/62nd slices). A non-empty field projection of an object value whose
     /// type carries no `Map` only aliases its own nested slot subtree, so
     /// remove just that subtree and still release the root object and sibling
-    /// slots. Scalar field projections copy their value and need no escape;
-    /// root paths, `Map`/array-carrying types and unresolvable types fall back
-    /// to the whole-binding escape.
+    /// slots. Copy-only field projections (scalars, string handles, function
+    /// pointers) copy their value and need no escape; root paths,
+    /// `Map`/array-carrying types and unresolvable types fall back to the
+    /// whole-binding escape.
     fn mark_object_arg_escape(&mut self, expr: &Expr) {
         let Some((_, path)) = field_path_name(expr) else {
             self.mark_struct_escape(expr);
@@ -6161,9 +6162,12 @@ impl<'a> Lowerer<'a> {
                 | MirTy::U64
                 | MirTy::F32
                 | MirTy::F64
+                | MirTy::String
+                | MirTy::FnPtr(..)
         ) {
-            // A scalar field projection copies its value; no aggregate state
-            // of the root can be aliased (v0.5 M23C 60th slice).
+            // A copy-only field projection (scalar, string handle or function
+            // pointer) aliases no aggregate state of the root; no escape
+            // (v0.5 M23C 60th/62nd slices).
             return;
         }
         if self.is_object_value(&ty) && !self.aggregate_carries_map(&ty) {

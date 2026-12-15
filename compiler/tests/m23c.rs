@@ -9034,3 +9034,166 @@ fn bootstrap_nested_field_write_escape_releases_under_memory_cap() {
         "sum 2500004500000\n"
     );
 }
+
+
+// ---------------------------------------------------------------------------
+// M23C sixty-second slice: copy-only field projection escape shortcut
+// ---------------------------------------------------------------------------
+
+fn copy_field_escape_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("copy_field_escape.tess")
+}
+
+fn copy_field_escape_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("copy_field_escape_memory.tess")
+}
+
+const COPY_FIELD_ESCAPE_OUTPUT: &str = "call 5 42 9\nmethod 16 17 16\n\
+struct 5 10 17 15\narrays 2 5 5 74\nassign 7 40 7 33\nroot 4 46 84\ndone\n";
+
+#[test]
+fn bootstrap_copy_field_escape_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("copy-field-escape-mir");
+    let source = copy_field_escape_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the copy field escape fixture"
+    );
+}
+
+#[test]
+fn bootstrap_copy_field_escape_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("copy-field-escape-asm");
+    let source = copy_field_escape_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the copy field escape fixture"
+    );
+}
+
+#[test]
+fn bootstrap_copy_field_escape_win64_asm_matches_reference() {
+    let dir = temp_dir("copy-field-escape-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver(
+        "m23c_selfcheck_copy_field_escape_win64.tess",
+        &driver,
+    );
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(
+        &copy_field_escape_fixture(),
+        "x86_64-pc-windows-msvc",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the copy field escape fixture"
+    );
+}
+
+#[test]
+fn bootstrap_copy_field_escape_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("copy-field-escape-run");
+    let source = copy_field_escape_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, COPY_FIELD_ESCAPE_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        COPY_FIELD_ESCAPE_OUTPUT
+    );
+}
+
+#[test]
+fn bootstrap_copy_field_escape_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("copy-field-escape-deterministic");
+    let source = copy_field_escape_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(
+        first_mir, second_mir,
+        "bootstrap MIR is not deterministic"
+    );
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+#[test]
+fn bootstrap_copy_field_escape_releases_under_memory_cap() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("copy-field-escape-memory");
+    let source = copy_field_escape_memory_fixture();
+    let app = dir.join("app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 1M loop iterations each construct a Root with String/function-pointer
+    // fields and several sibling Bulk objects and pass/store those copy-only
+    // field projections. The root and siblings must release every pass under
+    // the 128 MiB cap.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 3000007000000\n"
+    );
+}

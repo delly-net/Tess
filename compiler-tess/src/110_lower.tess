@@ -16,8 +16,9 @@ import "70_sema.tess" as sema;
 import "100_mir.tess" as mir;
 import std::string;
 
-/// True for primitive scalar MIR types whose values are copied on read
-/// (v0.5 M23C 60th slice).
+/// True for copy-only scalar, string-handle and function-pointer MIR types
+/// whose field projections copy their value and need no escape
+/// (v0.5 M23C 60th/62nd slices).
 pub fn is_scalar_mir_ty(ty: mir::MirTy) -> Bool {
     match (ty) {
         case MUnit => { return true; }
@@ -33,6 +34,8 @@ pub fn is_scalar_mir_ty(ty: mir::MirTy) -> Bool {
         case MU64 => { return true; }
         case MF32 => { return true; }
         case MF64 => { return true; }
+        case MString => { return true; }
+        case MFnPtr(_, _) => { return true; }
         default => { return false; }
     }
 }
@@ -3862,11 +3865,12 @@ fn mark_struct_escape(self: &var Self, expr: ast::Expr) -> Unit {
 }
 
 /// Escape an object-valued expression handed to a callee, returned as a
-/// receiver alias or stored into a container/aggregate (v0.5 M23C 59th/60th
+/// receiver alias or stored into a container/aggregate (v0.5 M23C 59th/60th/62nd
 /// slices). A non-empty field projection of an object value without carried
-/// `Map` leaves only its own nested slot subtree leak-safe; scalar field
-/// projections copy their value and need no escape; everything else falls back
-/// to the whole-binding escape. Mirrors `Lowerer::mark_object_arg_escape`.
+/// `Map` leaves only its own nested slot subtree leak-safe; copy-only field
+/// projections (scalars, string handles, function pointers) copy their value
+/// and need no escape; everything else falls back to the whole-binding escape.
+/// Mirrors `Lowerer::mark_object_arg_escape`.
 fn mark_object_arg_escape(self: &var Self, expr: ast::Expr) -> Unit {
     var path: [String] = [];
     if (self.collect_field_path(expr, &var path) && path.len() > 0) {

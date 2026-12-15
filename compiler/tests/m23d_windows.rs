@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.115.0"),
+        stage1_version.contains("0.5.116.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -4218,5 +4218,117 @@ fn bootstrap_nested_field_write_escape_releases_under_memory_cap() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sum 2500004500000\n"
+    );
+}
+
+
+// ---------------------------------------------------------------------------
+// M23C sixty-second slice: copy-only field projection escape shortcut
+// ---------------------------------------------------------------------------
+
+fn copy_field_escape_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("copy_field_escape.tess")
+}
+
+fn copy_field_escape_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("copy_field_escape_memory.tess")
+}
+
+const COPY_FIELD_ESCAPE_OUTPUT: &str = "call 5 42 9\nmethod 16 17 16\n\
+struct 5 10 17 15\narrays 2 5 5 74\nassign 7 40 7 33\nroot 4 46 84\ndone\n";
+
+#[test]
+fn bootstrap_copy_field_escape_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("copy-field-escape");
+    let source = copy_field_escape_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the copy field escape fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap copy field escape build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap copy field escape app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), COPY_FIELD_ESCAPE_OUTPUT);
+}
+
+#[test]
+fn bootstrap_copy_field_escape_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("copy-field-escape-memory");
+    let source = copy_field_escape_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap copy field escape memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 1M loop iterations each construct a Root with String/function-pointer
+    // fields and several sibling Bulk objects and pass/store those copy-only
+    // field projections. The root and siblings must release every pass under
+    // the 128 MiB cap.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 3000007000000\n"
     );
 }

@@ -1,0 +1,46 @@
+/// M23C sixty-second-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/copy_field_escape.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 62nd slice: copy-only field projections (String handles and\n// function pointers) passed to calls, stored into containers/aggregates or\n// used as write sources alias no aggregate state of the root, so they need no\n// whole-binding escape; the root object, parent and sibling slots still\n// release.\n\nstruct Leaf {\n    pub var a: Int,\n    pub var b: Int,\n}\n\nstruct Bulk {\n    pub var x: Int,\n    pub var y: Int,\n}\n\nstruct Root {\n    pub var name: String,\n    pub var f: fn(Int) -> Int,\n    pub var leaf: Leaf,\n    pub var bulk: Bulk,\n    pub var tag: Int,\n}\n\nstruct Holder {\n    pub var name: String,\n    pub var f: fn(Int) -> Int,\n    pub var tag: Int,\n}\n\nstruct Sink {\n    pub var bias: Int,\n}\n\nimpl Sink {\n    pub fn consume(self: &Self, s: String, v: Int) -> Int {\n        return s.len() + self.bias + v;\n    }\n\n    pub fn apply_f(self: &Self, f: fn(Int) -> Int, v: Int) -> Int {\n        return f(v) + self.bias;\n    }\n}\n\nfn name_len(s: String) -> Int {\n    return s.len();\n}\n\nfn apply(f: fn(Int) -> Int, v: Int) -> Int {\n    return f(v);\n}\n\nfn bump(x: Int) -> Int {\n    return x + 1;\n}\n\nfn main() -> Unit {\n    // 1. User call arguments: String handle and function pointer fields.\n    {\n        let r = Root {\n            name: \"alpha\",\n            f: fn(x: Int) -> Int { return x + 1; },\n            leaf: Leaf { a: 1, b: 2 },\n            bulk: Bulk { x: 3, y: 4 },\n            tag: 5,\n        };\n        print(format(\"call {} {} {}\\n\", name_len(r.name), apply(r.f, 41),\n            r.tag + r.leaf.a + r.bulk.x));\n    }\n\n    // 2. Method receiver arguments: String handle and function pointer fields.\n    {\n        let sink = Sink { bias: 10 };\n        let r = Root {\n            name: \"beta\",\n            f: fn(x: Int) -> Int { return x + 1; },\n            leaf: Leaf { a: 6, b: 7 },\n            bulk: Bulk { x: 8, y: 9 },\n            tag: 11,\n        };\n        print(format(\"method {} {} {}\\n\", sink.consume(r.name, 2),\n            sink.apply_f(r.f, 6), r.leaf.b + r.bulk.y));\n    }\n\n    // 3. Struct literal field initializers from copy-only field projections.\n    {\n        let r = Root {\n            name: \"gamma\",\n            f: fn(x: Int) -> Int { return x + 1; },\n            leaf: Leaf { a: 12, b: 13 },\n            bulk: Bulk { x: 14, y: 15 },\n            tag: 16,\n        };\n        let h = Holder { name: r.name, f: r.f, tag: r.tag + 1 };\n        print(format(\"struct {} {} {} {}\\n\", h.name.len(), apply(h.f, 9),\n            h.tag, r.bulk.y));\n    }\n\n    // 4. Array literal elements, push and set with String/function pointer\n    // field projections.\n    {\n        var r = Root {\n            name: \"delta\",\n            f: fn(x: Int) -> Int { return x + 1; },\n            leaf: Leaf { a: 20, b: 21 },\n            bulk: Bulk { x: 22, y: 23 },\n            tag: 24,\n        };\n        var names: [String] = [r.name];\n        names.push(r.name);\n        names.set(0, r.name);\n        var funcs: [fn(Int) -> Int] = [r.f];\n        funcs.push(r.f);\n        funcs.set(0, r.f);\n        print(format(\"arrays {} {} {} {}\\n\", names.len(), names[0].len(),\n            names[1].len(), apply(funcs[0], 29) + r.leaf.a + r.tag));\n    }\n\n    // 5. Field assignment right-hand sides and array repeat elements.\n    {\n        var r = Root {\n            name: \"epsilon\",\n            f: fn(x: Int) -> Int { return x + 1; },\n            leaf: Leaf { a: 30, b: 31 },\n            bulk: Bulk { x: 32, y: 33 },\n            tag: 34,\n        };\n        var h = Holder { name: \"x\", f: fn(x: Int) -> Int { return x + 1; }, tag: 0 };\n        h.name = r.name;\n        h.f = r.f;\n        let reps = [r.name; 2];\n        print(format(\"assign {} {} {} {}\\n\", h.name.len(), apply(h.f, 39),\n            reps[1].len(), r.bulk.y));\n    }\n\n    // 6. Root path arguments still fall back to the whole-binding escape and\n    // keep their existing output semantics.\n    {\n        let r = Root {\n            name: \"zeta\",\n            f: fn(x: Int) -> Int { return x + 1; },\n            leaf: Leaf { a: 40, b: 41 },\n            bulk: Bulk { x: 42, y: 43 },\n            tag: 44,\n        };\n        print(format(\"root {} {} {}\\n\", name_len(r.name), apply(r.f, 45),\n            r.leaf.b + r.bulk.y));\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

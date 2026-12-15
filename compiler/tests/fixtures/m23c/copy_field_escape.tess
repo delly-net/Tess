@@ -1,0 +1,152 @@
+// v0.5 M23C 62nd slice: copy-only field projections (String handles and
+// function pointers) passed to calls, stored into containers/aggregates or
+// used as write sources alias no aggregate state of the root, so they need no
+// whole-binding escape; the root object, parent and sibling slots still
+// release.
+
+struct Leaf {
+    pub var a: Int,
+    pub var b: Int,
+}
+
+struct Bulk {
+    pub var x: Int,
+    pub var y: Int,
+}
+
+struct Root {
+    pub var name: String,
+    pub var f: fn(Int) -> Int,
+    pub var leaf: Leaf,
+    pub var bulk: Bulk,
+    pub var tag: Int,
+}
+
+struct Holder {
+    pub var name: String,
+    pub var f: fn(Int) -> Int,
+    pub var tag: Int,
+}
+
+struct Sink {
+    pub var bias: Int,
+}
+
+impl Sink {
+    pub fn consume(self: &Self, s: String, v: Int) -> Int {
+        return s.len() + self.bias + v;
+    }
+
+    pub fn apply_f(self: &Self, f: fn(Int) -> Int, v: Int) -> Int {
+        return f(v) + self.bias;
+    }
+}
+
+fn name_len(s: String) -> Int {
+    return s.len();
+}
+
+fn apply(f: fn(Int) -> Int, v: Int) -> Int {
+    return f(v);
+}
+
+fn bump(x: Int) -> Int {
+    return x + 1;
+}
+
+fn main() -> Unit {
+    // 1. User call arguments: String handle and function pointer fields.
+    {
+        let r = Root {
+            name: "alpha",
+            f: fn(x: Int) -> Int { return x + 1; },
+            leaf: Leaf { a: 1, b: 2 },
+            bulk: Bulk { x: 3, y: 4 },
+            tag: 5,
+        };
+        print(format("call {} {} {}\n", name_len(r.name), apply(r.f, 41),
+            r.tag + r.leaf.a + r.bulk.x));
+    }
+
+    // 2. Method receiver arguments: String handle and function pointer fields.
+    {
+        let sink = Sink { bias: 10 };
+        let r = Root {
+            name: "beta",
+            f: fn(x: Int) -> Int { return x + 1; },
+            leaf: Leaf { a: 6, b: 7 },
+            bulk: Bulk { x: 8, y: 9 },
+            tag: 11,
+        };
+        print(format("method {} {} {}\n", sink.consume(r.name, 2),
+            sink.apply_f(r.f, 6), r.leaf.b + r.bulk.y));
+    }
+
+    // 3. Struct literal field initializers from copy-only field projections.
+    {
+        let r = Root {
+            name: "gamma",
+            f: fn(x: Int) -> Int { return x + 1; },
+            leaf: Leaf { a: 12, b: 13 },
+            bulk: Bulk { x: 14, y: 15 },
+            tag: 16,
+        };
+        let h = Holder { name: r.name, f: r.f, tag: r.tag + 1 };
+        print(format("struct {} {} {} {}\n", h.name.len(), apply(h.f, 9),
+            h.tag, r.bulk.y));
+    }
+
+    // 4. Array literal elements, push and set with String/function pointer
+    // field projections.
+    {
+        var r = Root {
+            name: "delta",
+            f: fn(x: Int) -> Int { return x + 1; },
+            leaf: Leaf { a: 20, b: 21 },
+            bulk: Bulk { x: 22, y: 23 },
+            tag: 24,
+        };
+        var names: [String] = [r.name];
+        names.push(r.name);
+        names.set(0, r.name);
+        var funcs: [fn(Int) -> Int] = [r.f];
+        funcs.push(r.f);
+        funcs.set(0, r.f);
+        print(format("arrays {} {} {} {}\n", names.len(), names[0].len(),
+            names[1].len(), apply(funcs[0], 29) + r.leaf.a + r.tag));
+    }
+
+    // 5. Field assignment right-hand sides and array repeat elements.
+    {
+        var r = Root {
+            name: "epsilon",
+            f: fn(x: Int) -> Int { return x + 1; },
+            leaf: Leaf { a: 30, b: 31 },
+            bulk: Bulk { x: 32, y: 33 },
+            tag: 34,
+        };
+        var h = Holder { name: "x", f: fn(x: Int) -> Int { return x + 1; }, tag: 0 };
+        h.name = r.name;
+        h.f = r.f;
+        let reps = [r.name; 2];
+        print(format("assign {} {} {} {}\n", h.name.len(), apply(h.f, 39),
+            reps[1].len(), r.bulk.y));
+    }
+
+    // 6. Root path arguments still fall back to the whole-binding escape and
+    // keep their existing output semantics.
+    {
+        let r = Root {
+            name: "zeta",
+            f: fn(x: Int) -> Int { return x + 1; },
+            leaf: Leaf { a: 40, b: 41 },
+            bulk: Bulk { x: 42, y: 43 },
+            tag: 44,
+        };
+        print(format("root {} {} {}\n", name_len(r.name), apply(r.f, 45),
+            r.leaf.b + r.bulk.y));
+    }
+
+    print("done\n");
+    return;
+}
