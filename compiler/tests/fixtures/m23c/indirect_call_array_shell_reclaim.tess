@@ -1,0 +1,79 @@
+// v0.5 M23C 68th slice: lambda array value parameters are cloned like
+// ordinary function array parameters, so a lambda returning or mutating a
+// parameter never aliases the caller's shell. Local function-pointer
+// indirect calls (CallIndirect) return caller-owned array shells: bindings
+// take over the shell (no redundant tess_array_clone) and release it on
+// scope exit, reassignment, break/continue, return transfer, for-iteration
+// exit and after a call argument finishes. Option/Result payload extraction
+// and `?` keep the conservative cloned/leaked path.
+
+fn loop_continue() -> Int {
+    let make = fn(n: Int) -> [Int] {
+        return [n, n + 1];
+    };
+    var i = 0;
+    var sum = 0;
+    while (i < 5) {
+        let xs = make(i);
+        i += 1;
+        if (i == 2) {
+            continue;
+        }
+        if (i == 4) {
+            break;
+        }
+        sum += xs.len() + xs[0];
+    }
+    return sum;
+}
+
+fn main() -> Unit {
+    let make = fn(n: Int) -> [Int] {
+        return [n, n + 1, n + 2];
+    };
+    let a = make(1);
+    print(format("call {} {} {} {}\n", a.len(), a[0], a[1], a[2]));
+
+    let p = (make(4));
+    print(format("paren {} {}\n", p.len(), p[0]));
+
+    var r = make(1);
+    r = make(5);
+    print(format("reassign {} {}\n", r.len(), r[0] * 10));
+
+    let id = fn(xs: [Int]) -> [Int] {
+        return xs;
+    };
+    let b = id([7, 8, 9]);
+    print(format("id {} {} {}\n", b.len(), b[0], b[2]));
+
+    let orig = [10, 20];
+    let grow = fn(xs: [Int]) -> [Int] {
+        xs.push(30);
+        return xs;
+    };
+    let out = grow(orig);
+    print(format("clone {} {} {} {}\n", orig.len(), orig[1], out.len(), out[2]));
+
+    let take = fn(xs: [Int]) -> Int {
+        return xs.len() + xs[0];
+    };
+    print(format("arg {}\n", take(make(3))));
+
+    var total = 0;
+    for (x in make(10)) {
+        total += x;
+    }
+    print(format("iter {}\n", total));
+
+    let drop_last = fn(xs: [Int]) -> Unit {
+        xs.push(99);
+        print(format("param {}\n", xs.len()));
+    };
+    drop_last(orig);
+    print(format("after {} {}\n", orig.len(), orig[1]));
+
+    print(format("loop {}\n", loop_continue()));
+    print("done\n");
+    return;
+}

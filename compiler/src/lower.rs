@@ -2497,9 +2497,8 @@ impl<'a> Lowerer<'a> {
     /// (v0..vN), copy them into stack slots and bind them in the root scope.
     /// Returns the parameter types for `FnPtr` construction (M23C 26th slice).
     /// `own_shell` records by-value array parameters as owning their cloned
-    /// 16-byte shell (v0.5 M23C 44th slice). Ordinary functions, generic
-    /// specialisations and impl methods pass `true`; lambdas pass `false`
-    /// because the bootstrap end does not clone lambda parameters.
+    /// 16-byte shell (v0.5 M23C 44th/68th slices). Ordinary functions, generic
+    /// specialisations, impl methods and lambdas all pass `true`.
     fn install_params(
         &mut self,
         params: &[Param],
@@ -2628,12 +2627,13 @@ impl<'a> Lowerer<'a> {
             mono: self.mono,
             suppress_nested_escape: false,
         };
-        // Lambda parameters are not cloned by the bootstrap lowering, so the
-        // callee must not free them (v0.5 M23C 44th slice).
-        let param_types = child.install_params(params, self.self_type.as_deref(), false)?;
+        // Lambda array value parameters are cloned and owned like ordinary
+        // function parameters (v0.5 M23C 44th/68th slices).
+        let param_types = child.install_params(params, self.self_type.as_deref(), true)?;
         child.emit(MirInstr::SourceLoc { span: expr.span });
         child.lower_block(body, true)?;
         if !child.is_terminated() && child.function.ret == MirTy::Unit {
+            child.release_param_shells(None);
             child.terminate(Terminator::Return(None));
         }
         let nested = std::mem::take(&mut child.pending);
@@ -5373,6 +5373,7 @@ impl<'a> Lowerer<'a> {
                         .iter()
                         .map(|arg| self.expr_ty(arg, None).unwrap_or(MirTy::I64))
                         .collect::<Vec<_>>();
+                    let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
                     let dst = if matches!(ret, MirTy::Unit) {
                         None
                     } else {
@@ -5385,6 +5386,7 @@ impl<'a> Lowerer<'a> {
                         params,
                         ret: ret.clone(),
                     });
+                    self.release_arg_shells(fresh_shells);
                     return Ok(match dst {
                         Some(dst) => dst,
                         None => {
@@ -5458,6 +5460,7 @@ impl<'a> Lowerer<'a> {
                     .iter()
                     .map(|arg| self.expr_ty(arg, None).unwrap_or(MirTy::I64))
                     .collect::<Vec<_>>();
+                let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
                 let dst = if matches!(ret, MirTy::Unit) {
                     None
                 } else {
@@ -5470,6 +5473,7 @@ impl<'a> Lowerer<'a> {
                     params,
                     ret: ret.clone(),
                 });
+                self.release_arg_shells(fresh_shells);
                 Ok(dst.unwrap_or_else(|| {
                     let dst = self.temp();
                     self.emit(MirInstr::Const {
@@ -6408,25 +6412,17 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// True when `expr` is a direct function or method call yielding a fresh
-    /// caller-owned array shell (v0.5 M23C 67th slice). Array value parameters
-    /// are cloned by the callee and array returns transfer their local shell or
-    /// copy projections/payloads, so a direct call result owns its shell and
-    /// buffer reference. Indirect calls through a local function pointer and
-    /// `Option`/`Result` payload extraction (`unwrap`/`unwrap_err`) may alias a
-    /// borrowed shell and stay excluded.
+    /// True when `expr` is a function or method call yielding a fresh
+    /// caller-owned array shell (v0.5 M23C 67th/68th slices). Array value
+    /// parameters are cloned by every callee (including lambdas, 68th slice)
+    /// and array returns transfer their local shell or copy projections and
+    /// payload extractions (65th/66th slices), so direct and indirect call
+    /// results own their shell and buffer reference. `Option`/`Result` payload
+    /// extraction (`unwrap`/`unwrap_err`) aliases the enum payload shell and
+    /// stays excluded.
     fn owned_call_array_expr(&self, expr: &Expr) -> bool {
         match &expr.kind {
-            ExprKind::Call { callee, .. } => {
-                if let ExprKind::Path(path) = &callee.kind {
-                    if path.segments.len() == 1
-                        && self.lookup_var(&path.segments[0].name).is_some()
-                    {
-                        return false;
-                    }
-                }
-                true
-            }
+            ExprKind::Call { .. } => true,
             ExprKind::MethodCall { method, args, .. } => {
                 !(args.is_empty()
                     && matches!(method.name.as_str(), "unwrap" | "unwrap_err"))
@@ -6490,8 +6486,8 @@ impl<'a> Lowerer<'a> {
 
     /// Whether a local array binding owns its 16-byte shell. Non-aggregate
     /// arrays always bind a cloned (or freshly constructed) shell; aggregate
-    /// `[Map]` / aggregate arrays clone a borrowed source but let a call
-    /// result pass through unchanged, so a call result stays unowned.
+    /// `[Map]` / aggregate arrays clone a borrowed source and take over direct
+    /// and indirect call results (67th/68th slices) unchanged.
     fn shell_owned_expr(&self, expr: &Expr, ty: &MirTy, tracked: bool) -> bool {
         if !self.is_array_value(ty) {
             return false;

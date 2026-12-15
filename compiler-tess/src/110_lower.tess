@@ -2736,25 +2736,12 @@ pub struct MirPlace {
 }
 
 impl MirLower {
-    /// True when `expr` is a direct function or method call yielding a fresh
-    /// caller-owned array shell (v0.5 M23C 67th slice). Mirrors
+    /// True when `expr` is a function or method call yielding a fresh
+    /// caller-owned array shell (v0.5 M23C 67th/68th slices). Mirrors
     /// `compiler/src/lower.rs::owned_call_array_expr`.
     pub fn owned_call_array_expr(self: &Self, expr: ast::Expr) -> Bool {
         match (expr.kind) {
-            case ECall(callee, _) => {
-                match (callee.kind) {
-                    case EPath(path) => {
-                        if (path.segments.len() == 1) {
-                            match (self.lookup_var(path.segments[0].name)) {
-                                case some(_) => { return false; }
-                                case none => {}
-                            }
-                        }
-                    }
-                    default => {}
-                }
-                return true;
-            }
+            case ECall(_, _) => { return true; }
             case EMethod(_, method, args) => {
                 if (args.len() == 0
                     && (method.name == "unwrap" || method.name == "unwrap_err")) {
@@ -9405,9 +9392,12 @@ pub fn lower_call(
                     case some(value) => { callee_reg = value; }
                     case none => { return none; }
                 }
+                var indirect_hints: [mir::MirTy] = [];
                 if (mir::mir_ty_is_unit(call_ret)) {
                     self.emit(mir::MirInstr::ICallIndirect(none, callee_reg,
                         lowered_args, lowered_arg_tys, call_ret));
+                    self.release_fresh_array_args(args, lowered_args, 0,
+                        indirect_hints);
                     let unit = self.temp();
                     self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
                         mir::Const::CUnit));
@@ -9416,6 +9406,8 @@ pub fn lower_call(
                 let dst = self.temp();
                 self.emit(mir::MirInstr::ICallIndirect(some(dst), callee_reg,
                     lowered_args, lowered_arg_tys, call_ret));
+                self.release_fresh_array_args(args, lowered_args, 0,
+                    indirect_hints);
                 return some(dst);
             }
             // Generic free-function call: infer type arguments from the
@@ -14602,17 +14594,22 @@ pub fn lower_lambda(
         i = i + 1;
     }
     // Copy parameters into stack slots after assigning all registers, keeping
-    // numbering contiguous (v0..vN) like `lower_function`.
+    // numbering contiguous (v0..vN) like `lower_function`. Lambda array value
+    // parameters are cloned and owned like ordinary function parameters
+    // (v0.5 M23C 44th/68th slices).
     var p = 0;
     while (p < mir_params.len()) {
         let slot = child.alloc_slot(mir_params[p].ty, mir_params[p].name);
+        let value_reg = child.clone_array_value(mir_params[p].reg,
+            mir_params[p].ty);
         let address = child.emit_stack_addr(slot, mir_params[p].ty);
-        child.emit(mir::MirInstr::IStore(mir_params[p].ty, address, mir_params[p].reg));
+        child.emit(mir::MirInstr::IStore(mir_params[p].ty, address, value_reg));
         var no_fields: [String] = [];
         var no_slots: [Int] = [];
         var no_tys: [mir::MirTy] = [];
         var no_kinds: [Int] = [];
         var no_bools: [Bool] = [];
+        let owned_shell = is_array_value_ty(mir_params[p].ty);
         child.vars.push(MirVar {
             name: mir_params[p].name,
             ty: mir_params[p].ty,
@@ -14627,7 +14624,7 @@ pub fn lower_lambda(
             snap_escaped: no_bools,
             escaped: false,
             owned_obj: false,
-            owned_shell: false,
+            owned_shell: owned_shell,
             nested_parents: no_slots,
             nested_offsets: no_slots,
             nested_indices: no_slots,
@@ -14636,6 +14633,7 @@ pub fn lower_lambda(
         });
         p = p + 1;
     }
+    child.param_end = child.vars.len();
     child.emit(mir::MirInstr::ISourceLoc(child.local_span(span)));
     child.lower_block(body, true);
     // Propagate child diagnostics (including nested lambda failures) so an
@@ -14649,6 +14647,7 @@ pub fn lower_lambda(
         return none;
     }
     if (!child.is_terminated() && mir::mir_ty_is_unit(ret)) {
+        child.release_param_shells(-1);
         child.terminate(mir::MirTerm::TReturn(none));
     }
     self.lambda_seq = child.lambda_seq;

@@ -1,0 +1,28 @@
+// v0.5 M23C 68th slice memory fixture: each iteration calls a local function
+// pointer returning an array, passes a call result to an indirect call, and
+// returns an array parameter from a lambda. Taking over indirect call result
+// shells, releasing argument temporaries after the call, and cloning/releasing
+// lambda parameter shells keeps the run under 128 MiB.
+fn main() -> Unit {
+    let make = fn(v: Int) -> [Int] {
+        return [v, v + 1, v + 2, v + 3];
+    };
+    let take = fn(xs: [Int]) -> Int {
+        return xs.len() + xs[0];
+    };
+    let id = fn(xs: [Int]) -> [Int] {
+        return xs;
+    };
+    var i = 0;
+    var sum = 0;
+    while (i < 1200000) {
+        let a = make(i);
+        sum += a.len() + a[0];
+        sum += take(make(i));
+        let b = id([i, i + 1, i + 2, i + 3]);
+        sum += b.len() + b[0];
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

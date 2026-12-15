@@ -1,0 +1,46 @@
+/// M23C sixty-eighth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/indirect_call_array_shell_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 68th slice: lambda array value parameters are cloned like\n// ordinary function array parameters, so a lambda returning or mutating a\n// parameter never aliases the caller's shell. Local function-pointer\n// indirect calls (CallIndirect) return caller-owned array shells: bindings\n// take over the shell (no redundant tess_array_clone) and release it on\n// scope exit, reassignment, break/continue, return transfer, for-iteration\n// exit and after a call argument finishes. Option/Result payload extraction\n// and `?` keep the conservative cloned/leaked path.\n\nfn loop_continue() -> Int {\n    let make = fn(n: Int) -> [Int] {\n        return [n, n + 1];\n    };\n    var i = 0;\n    var sum = 0;\n    while (i < 5) {\n        let xs = make(i);\n        i += 1;\n        if (i == 2) {\n            continue;\n        }\n        if (i == 4) {\n            break;\n        }\n        sum += xs.len() + xs[0];\n    }\n    return sum;\n}\n\nfn main() -> Unit {\n    let make = fn(n: Int) -> [Int] {\n        return [n, n + 1, n + 2];\n    };\n    let a = make(1);\n    print(format(\"call {} {} {} {}\\n\", a.len(), a[0], a[1], a[2]));\n\n    let p = (make(4));\n    print(format(\"paren {} {}\\n\", p.len(), p[0]));\n\n    var r = make(1);\n    r = make(5);\n    print(format(\"reassign {} {}\\n\", r.len(), r[0] * 10));\n\n    let id = fn(xs: [Int]) -> [Int] {\n        return xs;\n    };\n    let b = id([7, 8, 9]);\n    print(format(\"id {} {} {}\\n\", b.len(), b[0], b[2]));\n\n    let orig = [10, 20];\n    let grow = fn(xs: [Int]) -> [Int] {\n        xs.push(30);\n        return xs;\n    };\n    let out = grow(orig);\n    print(format(\"clone {} {} {} {}\\n\", orig.len(), orig[1], out.len(), out[2]));\n\n    let take = fn(xs: [Int]) -> Int {\n        return xs.len() + xs[0];\n    };\n    print(format(\"arg {}\\n\", take(make(3))));\n\n    var total = 0;\n    for (x in make(10)) {\n        total += x;\n    }\n    print(format(\"iter {}\\n\", total));\n\n    let drop_last = fn(xs: [Int]) -> Unit {\n        xs.push(99);\n        print(format(\"param {}\\n\", xs.len()));\n    };\n    drop_last(orig);\n    print(format(\"after {} {}\\n\", orig.len(), orig[1]));\n\n    print(format(\"loop {}\\n\", loop_continue()));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
