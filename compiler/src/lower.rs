@@ -3090,6 +3090,30 @@ impl<'a> Lowerer<'a> {
     }
 
     /// True when `expr` extracts an array payload from an `Option`/`Result`
+    /// (`unwrap`/`unwrap_err` or `?`) whether or not the operand is a fresh
+    /// temporary (v0.5 M23C 70th slice). Temporary operands hand over the
+    /// original payload shell (69th slice); other operands are cloned by
+    /// `clone_array_value`, and the binding owns that cloned shell as well.
+    fn payload_extract_array_expr(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } if args.is_empty()
+                && matches!(method.name.as_str(), "unwrap" | "unwrap_err") =>
+            {
+                self.is_option_result_expr(receiver)
+            }
+            ExprKind::Try(inner) => self.is_option_result_expr(inner),
+            ExprKind::Paren(inner) => {
+                self.payload_extract_array_expr(inner)
+            }
+            _ => false,
+        }
+    }
+
+    /// True when `expr` extracts an array payload from an `Option`/`Result`
     /// receiver via `unwrap`/`unwrap_err` (v0.5 M23C 66th slice). Returning
     /// the extracted array aliases the enum's payload shell, which the source
     /// binding releases on return, so the return value must be copied first
@@ -6549,10 +6573,16 @@ impl<'a> Lowerer<'a> {
     /// Whether a local array binding owns its 16-byte shell. Non-aggregate
     /// arrays always bind a cloned (or freshly constructed) shell; aggregate
     /// `[Map]` / aggregate arrays clone a borrowed source and take over direct
-    /// and indirect call results (67th/68th slices) unchanged.
+    /// and indirect call results (67th/68th slices) unchanged. An
+    /// `Option`/`Result` payload extraction binding owns either the transferred
+    /// payload shell or the cloned shell produced for non-temporary operands
+    /// (v0.5 M23C 69th/70th slices).
     fn shell_owned_expr(&self, expr: &Expr, ty: &MirTy, tracked: bool) -> bool {
         if !self.is_array_value(ty) {
             return false;
+        }
+        if self.payload_extract_array_expr(expr) {
+            return true;
         }
         match &expr.kind {
             ExprKind::Call { .. } | ExprKind::MethodCall { .. } => {

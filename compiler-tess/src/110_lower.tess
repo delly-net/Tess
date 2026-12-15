@@ -2803,6 +2803,30 @@ impl MirLower {
         return false;
     }
 
+    /// True when `expr` extracts an array payload from an `Option`/`Result`
+    /// (`unwrap`/`unwrap_err` or `?`) whether or not the operand is a fresh
+    /// temporary (v0.5 M23C 70th slice). Mirrors
+    /// `compiler/src/lower.rs::payload_extract_array_expr`.
+    pub fn payload_extract_array_expr(self: &Self, expr: ast::Expr) -> Bool {
+        match (expr.kind) {
+            case EMethod(receiver, method, args) => {
+                if (args.len() == 0
+                    && (method.name == "unwrap" || method.name == "unwrap_err")) {
+                    return self.is_option_result_expr(receiver);
+                }
+                return false;
+            }
+            case ETry(inner) => {
+                return self.is_option_result_expr(inner);
+            }
+            case EParen(inner) => {
+                return self.payload_extract_array_expr(inner);
+            }
+            default => {}
+        }
+        return false;
+    }
+
     /// A `[Map]` value produced by a call/method (`slice`) or literal owns a
     /// fresh shell/buffer reference; a path/field/index read is borrowed
     /// (M23C 39th; v0.5 M23C 67th/69th slices for payload extraction).
@@ -2880,11 +2904,15 @@ impl MirLower {
     }
 
     /// Whether a local array binding owns its 16-byte shell, mirroring
-    /// `compiler/src/lower.rs::shell_owned_expr` (v0.5 M23C 43rd/67th slices).
+    /// `compiler/src/lower.rs::shell_owned_expr` (v0.5 M23C 43rd/67th/70th
+    /// slices).
     pub fn shell_owned_expr(self: &Self, expr: ast::Expr, ty: mir::MirTy,
         tracked: Bool) -> Bool {
         if (!is_array_value_ty(ty)) {
             return false;
+        }
+        if (self.payload_extract_array_expr(expr)) {
+            return true;
         }
         match (expr.kind) {
             case ECall(_, _) => {

@@ -1,0 +1,39 @@
+// v0.5 M23C 70th slice memory fixture: each iteration binds arrays extracted
+// from a local `Option`/`Result` binding, a field projection receiver, and `?`
+// on a local binding (inside `try_many`). Releasing the cloned 16-byte shells
+// on scope exit keeps 1M iterations of 32-element arrays under 128 MiB.
+struct Holder {
+    pub var opt: Option<[Int]>,
+}
+
+fn try_many(n: Int) -> Option<Int> {
+    var i = 0;
+    var sum = 0;
+    while (i < n) {
+        let o: Option<[Int]> = some([i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7, i + 8, i + 9, i + 10, i + 11, i + 12, i + 13, i + 14, i + 15, i + 16, i + 17, i + 18, i + 19, i + 20, i + 21, i + 22, i + 23, i + 24, i + 25, i + 26, i + 27, i + 28, i + 29, i + 30, i + 31]);
+        let xs = o?;
+        sum += xs.len() + xs[0] + xs[31];
+        i += 1;
+    }
+    return some(sum);
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let o: Option<[Int]> = some([i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7, i + 8, i + 9, i + 10, i + 11, i + 12, i + 13, i + 14, i + 15, i + 16, i + 17, i + 18, i + 19, i + 20, i + 21, i + 22, i + 23, i + 24, i + 25, i + 26, i + 27, i + 28, i + 29, i + 30, i + 31]);
+        let a = o.unwrap();
+        sum += a.len() + a[0] + a[31];
+        let r: Result<[Int], Int> = ok([i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7, i + 8, i + 9, i + 10, i + 11, i + 12, i + 13, i + 14, i + 15, i + 16, i + 17, i + 18, i + 19, i + 20, i + 21, i + 22, i + 23, i + 24, i + 25, i + 26, i + 27, i + 28, i + 29, i + 30, i + 31]);
+        let b = r.unwrap();
+        sum += b.len() + b[0] + b[31];
+        let h = Holder { opt: some([i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7, i + 8, i + 9, i + 10, i + 11, i + 12, i + 13, i + 14, i + 15, i + 16, i + 17, i + 18, i + 19, i + 20, i + 21, i + 22, i + 23, i + 24, i + 25, i + 26, i + 27, i + 28, i + 29, i + 30, i + 31]) };
+        let c = h.opt.unwrap();
+        sum += c.len() + c[0] + c[31];
+        i += 1;
+    }
+    sum += try_many(1000000).unwrap();
+    print(format("sum {}\n", sum));
+    return;
+}

@@ -1,0 +1,134 @@
+// v0.5 M23C 70th slice: conservative `Option`/`Result` payload extraction
+// bindings reclaim the cloned array shell produced for non-temporary operands.
+// Local bindings, field projections and call results still clone the payload
+// shell (the receiver keeps its own payload shell), and `?` on a local binding
+// clones likewise; the binding now releases that cloned shell on scope exit or
+// reassignment. Fresh temporary receivers keep the 69th-slice shell transfer.
+// User methods named `unwrap`/`unwrap_err` stay ordinary fresh-shell methods.
+
+import std::map;
+
+struct Box {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+impl Box {
+    fn unwrap(self: &Self) -> [Int] {
+        return [self.tag, self.tag + 1, self.tag + 2];
+    }
+
+    fn unwrap_err(self: &Self) -> [Int] {
+        return self.items;
+    }
+}
+
+struct Holder {
+    pub var opt: Option<[Int]>,
+}
+
+struct MBox {
+    pub var tag: Int,
+    pub var m: Map<Int, Int>,
+}
+
+fn call_receiver(v: Int) -> Option<[Int]> {
+    return some([v + 30, v + 31]);
+}
+
+fn local_unwrap(v: Int) -> Int {
+    let o: Option<[Int]> = some([v, v + 1, v + 2]);
+    let xs = o.unwrap();
+    return xs.len() + xs[0] + xs[1] + xs[2];
+}
+
+fn local_unwrap_err(v: Int) -> Int {
+    let r: Result<Int, [Int]> = err([v + 3, v + 4]);
+    let xs = r.unwrap_err();
+    return xs.len() + xs[0] + xs[1];
+}
+
+fn try_local(v: Int) -> Option<Int> {
+    let o: Option<[Int]> = some([v + 5, v + 6]);
+    let xs = o?;
+    return some(xs.len() + xs[0] + xs[1]);
+}
+
+fn field_unwrap(v: Int) -> Int {
+    let h = Holder { opt: some([v + 7, v + 8, v + 9]) };
+    let xs = h.opt.unwrap();
+    return xs.len() + xs[0] + xs[2];
+}
+
+fn call_unwrap(v: Int) -> Int {
+    let xs = call_receiver(v).unwrap();
+    return xs.len() + xs[0] + xs[1];
+}
+
+fn paren_unwrap(v: Int) -> Int {
+    let o: Option<[Int]> = some([v + 10, v + 11]);
+    let xs = (o.unwrap());
+    return xs.len() + xs[0] + xs[1];
+}
+
+fn reassign_unwrap(v: Int) -> Int {
+    var xs: [Int] = [0];
+    let o: Option<[Int]> = some([v + 12, v + 13]);
+    xs = o.unwrap();
+    return xs.len() + xs[0] + xs[1];
+}
+
+fn nested_unwrap(v: Int) -> Int {
+    let o: Option<[[Int]]> = some([[v + 14], [v + 15, v + 16]]);
+    let xs = o.unwrap();
+    return xs.len() + xs[0].len() + xs[1][0] + xs[1].len();
+}
+
+fn string_unwrap(v: Int) -> Int {
+    let o: Option<[String]> = some(["alpha", "beta"]);
+    let xs = o.unwrap();
+    return v + xs.len();
+}
+
+fn map_unwrap(v: Int) -> Int {
+    var m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 1);
+    let o: Option<[Map<Int, Int>]> = some([m]);
+    let xs = o.unwrap();
+    let got = xs[0].get(v).unwrap();
+    return xs.len() + got;
+}
+
+fn agg_array_unwrap(v: Int) -> Int {
+    var m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 2);
+    let o: Option<[MBox]> = some([MBox { tag: v + 3, m: m }]);
+    let xs = o.unwrap();
+    return xs.len() + xs[0].tag + xs[0].m.get(v).unwrap();
+}
+
+fn main() -> Unit {
+    let b = Box { tag: 5, items: [7, 8] };
+    let a = b.unwrap();
+    print(format("user-unwrap {} {} {}\n", a.len(), a[0], a[2]));
+    let e = b.unwrap_err();
+    print(format("user-err {} {}\n", e.len(), e[1]));
+
+    print(format("local {}\n", local_unwrap(1)));
+    print(format("local-err {}\n", local_unwrap_err(2)));
+    print(format("try-local {}\n", try_local(3).unwrap()));
+    print(format("field {}\n", field_unwrap(4)));
+    print(format("call {}\n", call_unwrap(5)));
+    print(format("paren {}\n", paren_unwrap(6)));
+    print(format("reassign {}\n", reassign_unwrap(7)));
+    print(format("nested {}\n", nested_unwrap(8)));
+    print(format("string {}\n", string_unwrap(9)));
+    print(format("map {}\n", map_unwrap(10)));
+    print(format("agg {}\n", agg_array_unwrap(11)));
+
+    let temp = some([20, 21, 22]).unwrap();
+    print(format("temp {} {} {}\n", temp.len(), temp[0], temp[2]));
+
+    print(format("done\n"));
+    return;
+}
