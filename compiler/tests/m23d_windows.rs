@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.118.0"),
+        stage1_version.contains("0.5.119.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -4551,5 +4551,115 @@ fn bootstrap_generic_call_arg_escape_releases_under_memory_cap() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sum 2000001000000\n"
+    );
+}
+
+
+// ---------------------------------------------------------------------------
+// M23C sixty-fifth slice: array field/index projection return copies the shell
+// ---------------------------------------------------------------------------
+fn array_field_return_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("array_field_return.tess")
+}
+
+fn array_field_return_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("array_field_return_memory.tess")
+}
+
+const ARRAY_FIELD_RETURN_OUTPUT: &str = "arr 3 1 2 3\nparen 2 3 5\nmatrix 2 13 14\ninner 3 47 48 49\nwords 3 one two three\ndone\n";
+
+#[test]
+fn bootstrap_array_field_return_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("array-field-return");
+    let source = array_field_return_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the array field return fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap array field return build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap array field return app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), ARRAY_FIELD_RETURN_OUTPUT);
+}
+
+#[test]
+fn bootstrap_array_field_return_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("array-field-return-memory");
+    let source = array_field_return_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap array field return memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 500k loop iterations each construct a loop-local Root with four large
+    // nested Leaf siblings and return the `arr` field projection. The returned
+    // shell is cloned before the root releases; the root block, nested objects
+    // and sibling array shells release every pass under the 128 MiB cap.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 250001000000\n"
     );
 }

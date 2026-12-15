@@ -5731,6 +5731,18 @@ fn root_path_name(expr: ast::Expr) -> String? {
     return none;
 }
 
+/// True when `expr` is a field/index place projection reading an array value
+/// borrowed from its container (v0.5 M23C 65th slice).
+fn array_projection_expr(expr: ast::Expr) -> Bool {
+    match (expr.kind) {
+        case EField(_, _) => { return true; }
+        case EIndex(_, _) => { return true; }
+        case EParen(inner) => { return array_projection_expr(inner); }
+        default => {}
+    }
+    return false;
+}
+
 /// A `[Map]` value produced by a call/method (`slice`) or literal owns a fresh
 /// shell/buffer reference; a path/field/index read is borrowed (M23C 39th).
 fn array_expr_owned(expr: ast::Expr) -> Bool {
@@ -13807,8 +13819,12 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                         }
                     }
                     // Returning a direct array local transfers the binding's
-                    // shell reference to the caller (v0.5 M23C 43rd slice).
+                    // shell reference to the caller (v0.5 M23C 43rd slice); a
+                    // field/index projection borrows the container's shell, so
+                    // copy the array value before the source releases it
+                    // (v0.5 M23C 65th slice).
                     if (is_array_value_ty(ret)) {
+                        var transferred = false;
                         match (item.kind) {
                             case EPath(path) => {
                                 if (path.segments.len() == 1) {
@@ -13817,6 +13833,7 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                                         case some(variable) => {
                                             if (variable.owned_shell) {
                                                 skip_slot = variable.slot;
+                                                transferred = true;
                                             }
                                         }
                                         case none => {}
@@ -13824,6 +13841,11 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                                 }
                             }
                             default => {}
+                        }
+                        if (!transferred
+                            && !self.aggregate_carries_map_ty(ret)
+                            && array_projection_expr(item)) {
+                            result = self.clone_array_value(result, ret);
                         }
                     }
                     if (is_map_ty(ret)) {

@@ -1,0 +1,62 @@
+// v0.5 M23C 65th slice memory fixture: 500k iterations each construct a
+// loop-local Root with several large nested Leaf siblings and array fields,
+// return the `arr` field projection (cloned before the root releases), and
+// read the returned array. The root block, nested objects and sibling array
+// shells must release every pass so the process stays under the 128 MiB cap;
+// only the call-returned array shell/buffer (existing call-result boundary)
+// remains per call.
+struct Leaf {
+    pub var a: Int,
+    pub var b: Int,
+    pub var c: Int,
+    pub var d: Int,
+    pub var e: Int,
+    pub var f: Int,
+    pub var g: Int,
+    pub var h: Int,
+}
+
+struct Inner {
+    pub var arr: [Int],
+    pub var leaf: Leaf,
+    pub var tag: Int,
+}
+
+struct Root {
+    pub var arr: [Int],
+    pub var leaf1: Leaf,
+    pub var leaf2: Leaf,
+    pub var leaf3: Leaf,
+    pub var leaf4: Leaf,
+    pub var inner: Inner,
+    pub var tag: Int,
+}
+
+fn make_arr(v: Int) -> [Int] {
+    let r = Root {
+        arr: [v, v + 1],
+        leaf1: Leaf { a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v },
+        leaf2: Leaf { a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v },
+        leaf3: Leaf { a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v },
+        leaf4: Leaf { a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v },
+        inner: Inner {
+            arr: [v, v + 1, v + 2],
+            leaf: Leaf { a: v, b: v, c: v, d: v, e: v, f: v, g: v, h: v },
+            tag: v,
+        },
+        tag: v,
+    };
+    return r.arr;
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 500000) {
+        let a = make_arr(i);
+        sum += a.len() + a[0] + a[1];
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

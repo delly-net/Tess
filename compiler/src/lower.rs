@@ -848,6 +848,16 @@ fn direct_path_name(expr: &Expr) -> Option<String> {
     }
 }
 
+/// True when `expr` is a field/index place projection reading an array value
+/// borrowed from its container (v0.5 M23C 65th slice).
+fn array_projection_expr(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Field { .. } | ExprKind::Index { .. } => true,
+        ExprKind::Paren(inner) => array_projection_expr(inner),
+        _ => false,
+    }
+}
+
 /// Root local name plus the field chain of a place expression (`r.mid.leaf`
 /// -> `("r", ["mid", "leaf"])`), used by nested-path field replacement
 /// (v0.5 M23C 54th slice).
@@ -3189,8 +3199,11 @@ impl<'a> Lowerer<'a> {
                         }
                         // Returning a direct array local transfers the
                         // binding's shell reference to the caller (v0.5 M23C
-                        // 43rd slice); a field/index projection stays leaky.
+                        // 43rd slice); a field/index projection borrows the
+                        // container's shell, so copy the array value before the
+                        // source binding releases it (v0.5 M23C 65th slice).
                         if self.is_array_value(&hint) {
+                            let mut transferred = false;
                             if let ExprKind::Path(path) = &expr.kind {
                                 if path.segments.len() == 1 {
                                     if let Some(info) = self
@@ -3198,9 +3211,16 @@ impl<'a> Lowerer<'a> {
                                     {
                                         if info.owned_shell {
                                             skip_slot = Some(info.slot);
+                                            transferred = true;
                                         }
                                     }
                                 }
+                            }
+                            if !transferred
+                                && !self.aggregate_carries_map(&hint)
+                                && array_projection_expr(expr)
+                            {
+                                value = self.clone_array_value(value, &hint);
                             }
                         }
                         if self.is_map_value(&hint) {

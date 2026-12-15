@@ -1,0 +1,46 @@
+/// M23C sixty-fifth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/array_field_return.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 65th slice: returning an array value borrowed from a field or\n// index projection copies the 16-byte array shell (tess_array_clone) before\n// the source binding releases its struct/enum object and direct array shells,\n// so the returned array stays valid while the local root still releases.\nstruct Leaf {\n    pub var a: Int,\n    pub var b: Int,\n    pub var c: Int,\n    pub var d: Int,\n}\n\nstruct Inner {\n    pub var arr: [Int],\n    pub var tag: Int,\n}\n\nstruct Root {\n    pub var arr: [Int],\n    pub var mat: [[Int]],\n    pub var words: [String],\n    pub var inner: Inner,\n    pub var leaf: Leaf,\n    pub var tag: Int,\n}\n\nfn make_leaf(v: Int) -> Leaf {\n    return Leaf { a: v, b: v + 1, c: v + 2, d: v + 3 };\n}\n\nfn make_arr(v: Int) -> [Int] {\n    let r = Root {\n        arr: [v, v + 1, v + 2],\n        mat: [[v + 10, v + 11], [v + 20, v + 21]],\n        words: [\"alpha\", \"beta\", \"gamma\"],\n        inner: Inner { arr: [v + 30, v + 31], tag: v },\n        leaf: make_leaf(v + 100),\n        tag: v,\n    };\n    return r.arr;\n}\n\nfn make_paren(v: Int) -> [Int] {\n    let r = Root {\n        arr: [v, v + 2],\n        mat: [[v], [v + 5]],\n        words: [\"p\"],\n        inner: Inner { arr: [v + 7], tag: v },\n        leaf: make_leaf(v),\n        tag: v,\n    };\n    return (r.arr);\n}\n\nfn make_matrix(v: Int) -> [Int] {\n    let r = Root {\n        arr: [v],\n        mat: [[v + 1, v + 2], [v + 8, v + 9]],\n        words: [\"m\"],\n        inner: Inner { arr: [v + 3], tag: v },\n        leaf: make_leaf(v),\n        tag: v,\n    };\n    return r.mat[1];\n}\n\nfn make_inner(v: Int) -> [Int] {\n    let r = Root {\n        arr: [v],\n        mat: [[v]],\n        words: [\"i\"],\n        inner: Inner { arr: [v + 40, v + 41, v + 42], tag: v },\n        leaf: make_leaf(v),\n        tag: v,\n    };\n    return r.inner.arr;\n}\n\nfn make_words(v: Int) -> [String] {\n    let r = Root {\n        arr: [v],\n        mat: [[v]],\n        words: [\"one\", \"two\", \"three\"],\n        inner: Inner { arr: [v], tag: v },\n        leaf: make_leaf(v),\n        tag: v,\n    };\n    return r.words;\n}\n\nfn main() -> Unit {\n    let a = make_arr(1);\n    let p = make_paren(3);\n    let m = make_matrix(5);\n    let i = make_inner(7);\n    let w = make_words(9);\n    print(format(\"arr {} {} {} {}\\n\", a.len(), a[0], a[1], a[2]));\n    print(format(\"paren {} {} {}\\n\", p.len(), p[0], p[1]));\n    print(format(\"matrix {} {} {}\\n\", m.len(), m[0], m[1]));\n    print(format(\"inner {} {} {} {}\\n\", i.len(), i[0], i[1], i[2]));\n    print(format(\"words {} {} {} {}\\n\", w.len(), w[0], w[1], w[2]));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

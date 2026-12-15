@@ -1,0 +1,103 @@
+// v0.5 M23C 65th slice: returning an array value borrowed from a field or
+// index projection copies the 16-byte array shell (tess_array_clone) before
+// the source binding releases its struct/enum object and direct array shells,
+// so the returned array stays valid while the local root still releases.
+struct Leaf {
+    pub var a: Int,
+    pub var b: Int,
+    pub var c: Int,
+    pub var d: Int,
+}
+
+struct Inner {
+    pub var arr: [Int],
+    pub var tag: Int,
+}
+
+struct Root {
+    pub var arr: [Int],
+    pub var mat: [[Int]],
+    pub var words: [String],
+    pub var inner: Inner,
+    pub var leaf: Leaf,
+    pub var tag: Int,
+}
+
+fn make_leaf(v: Int) -> Leaf {
+    return Leaf { a: v, b: v + 1, c: v + 2, d: v + 3 };
+}
+
+fn make_arr(v: Int) -> [Int] {
+    let r = Root {
+        arr: [v, v + 1, v + 2],
+        mat: [[v + 10, v + 11], [v + 20, v + 21]],
+        words: ["alpha", "beta", "gamma"],
+        inner: Inner { arr: [v + 30, v + 31], tag: v },
+        leaf: make_leaf(v + 100),
+        tag: v,
+    };
+    return r.arr;
+}
+
+fn make_paren(v: Int) -> [Int] {
+    let r = Root {
+        arr: [v, v + 2],
+        mat: [[v], [v + 5]],
+        words: ["p"],
+        inner: Inner { arr: [v + 7], tag: v },
+        leaf: make_leaf(v),
+        tag: v,
+    };
+    return (r.arr);
+}
+
+fn make_matrix(v: Int) -> [Int] {
+    let r = Root {
+        arr: [v],
+        mat: [[v + 1, v + 2], [v + 8, v + 9]],
+        words: ["m"],
+        inner: Inner { arr: [v + 3], tag: v },
+        leaf: make_leaf(v),
+        tag: v,
+    };
+    return r.mat[1];
+}
+
+fn make_inner(v: Int) -> [Int] {
+    let r = Root {
+        arr: [v],
+        mat: [[v]],
+        words: ["i"],
+        inner: Inner { arr: [v + 40, v + 41, v + 42], tag: v },
+        leaf: make_leaf(v),
+        tag: v,
+    };
+    return r.inner.arr;
+}
+
+fn make_words(v: Int) -> [String] {
+    let r = Root {
+        arr: [v],
+        mat: [[v]],
+        words: ["one", "two", "three"],
+        inner: Inner { arr: [v], tag: v },
+        leaf: make_leaf(v),
+        tag: v,
+    };
+    return r.words;
+}
+
+fn main() -> Unit {
+    let a = make_arr(1);
+    let p = make_paren(3);
+    let m = make_matrix(5);
+    let i = make_inner(7);
+    let w = make_words(9);
+    print(format("arr {} {} {} {}\n", a.len(), a[0], a[1], a[2]));
+    print(format("paren {} {} {}\n", p.len(), p[0], p[1]));
+    print(format("matrix {} {} {}\n", m.len(), m[0], m[1]));
+    print(format("inner {} {} {} {}\n", i.len(), i[0], i[1], i[2]));
+    print(format("words {} {} {} {}\n", w.len(), w[0], w[1], w[2]));
+    print("done\n");
+    return;
+}
