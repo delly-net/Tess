@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.116.0"),
+        stage1_version.contains("0.5.117.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -4330,5 +4330,116 @@ fn bootstrap_copy_field_escape_releases_under_memory_cap() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sum 3000007000000\n"
+    );
+}
+
+
+// ---------------------------------------------------------------------------
+// M23C sixty-third slice: Map-carrying field projection snapshot escape
+// ---------------------------------------------------------------------------
+
+fn map_field_projection_escape_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("map_field_projection_escape.tess")
+}
+
+fn map_field_projection_escape_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("map_field_projection_escape_memory.tess")
+}
+
+const MAP_FIELD_PROJECTION_ESCAPE_OUTPUT: &str = "direct 2 105 2 2 2\ndirect-sibling 2 1 2 10 2\nreset-before 2\nreset-after 2 400\nnested 2 12\nmaps 2 9\nobject 14 2\nopt 2 10\nchoice 2\ndone\n";
+
+#[test]
+fn bootstrap_map_field_projection_escape_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("map-field-projection-escape");
+    let source = map_field_projection_escape_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the map field projection escape fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap map field projection escape build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap map field projection escape app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), MAP_FIELD_PROJECTION_ESCAPE_OUTPUT);
+}
+
+#[test]
+fn bootstrap_map_field_projection_escape_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("map-field-projection-escape-memory");
+    let source = map_field_projection_escape_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap map field projection escape memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 1M loop iterations each construct a Root with shared Map fields and
+    // large sibling nested objects and pass `r.m` / `r.inner.m` field
+    // projections. Only the aliased Map snapshot references leak; the root
+    // block and nested siblings must release every pass under the 128 MiB cap.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 2499999500000\n"
     );
 }

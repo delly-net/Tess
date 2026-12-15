@@ -954,6 +954,10 @@ struct AggSnapshot {
     slot: SlotId,
     kind: LeafKind,
     ty: MirTy,
+    /// True when a field-projection escape aliased this leaf's `Map` handle
+    /// (v0.5 M23C 63rd slice); release skips the snapshot so sibling slots
+    /// and the root object still release.
+    escaped: bool,
 }
 
 /// One `Map` leaf reachable through a struct's fields, with the field-access
@@ -2411,24 +2415,55 @@ impl<'a> Lowerer<'a> {
         let AggKind::Struct(snapshots) = &info.agg else {
             return false;
         };
-        let Some((slot, slot_ty)) = snapshots
+        let Some((slot, slot_ty, escaped)) = snapshots
             .iter()
             .find(|snapshot| {
                 snapshot.kind == LeafKind::Map
                     && snapshot.names.len() == 1
                     && snapshot.names[0] == field
             })
-            .map(|snapshot| (snapshot.slot, snapshot.ty.clone()))
+            .map(|snapshot| (snapshot.slot, snapshot.ty.clone(), snapshot.escaped))
         else {
             return false;
         };
-        self.emit_map_release_slot(slot, &slot_ty);
+        // A snapshot escaped through a field projection may still be aliased;
+        // overwriting the field must not release its old map reference
+        // (v0.5 M23C 63rd slice). The newly stored map becomes owned again.
+        if !escaped {
+            self.emit_map_release_slot(slot, &slot_ty);
+        }
         let addr = self.emit_stack_addr(slot, map_ty.clone(), Span::default());
         self.emit(MirInstr::Store {
             ty: map_ty.clone(),
             ptr: addr,
             value,
         });
+        let root_slot = self.lookup_var(name).map(|info| info.slot);
+        if let Some(info) = self.lookup_var_mut(name) {
+            if let AggKind::Struct(snapshots) = &mut info.agg {
+                for snapshot in snapshots.iter_mut() {
+                    if snapshot.slot == slot && snapshot.kind == LeafKind::Map {
+                        snapshot.escaped = false;
+                    }
+                }
+            }
+        }
+        if let Some(root_slot) = root_slot {
+            for frame in self.scope_frames.iter_mut().rev() {
+                if let Some(binding) =
+                    frame.aggs.iter_mut().find(|b| b.slot == root_slot)
+                {
+                    for snapshot in binding.snapshots.iter_mut() {
+                        if snapshot.slot == slot
+                            && snapshot.kind == LeafKind::Map
+                        {
+                            snapshot.escaped = false;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         true
     }
 
@@ -6124,13 +6159,15 @@ impl<'a> Lowerer<'a> {
 
     /// Escape an object-valued expression handed to a callee, returned as a
     /// receiver alias or stored into a container/aggregate (v0.5 M23C
-    /// 59th/60th/62nd slices). A non-empty field projection of an object value whose
-    /// type carries no `Map` only aliases its own nested slot subtree, so
-    /// remove just that subtree and still release the root object and sibling
-    /// slots. Copy-only field projections (scalars, string handles, function
-    /// pointers) copy their value and need no escape; root paths,
-    /// `Map`/array-carrying types and unresolvable types fall back to the
-    /// whole-binding escape.
+    /// 59th/60th/62nd/63rd slices). A non-empty field projection of an object
+    /// value whose type carries no `Map` only aliases its own nested slot
+    /// subtree, so remove just that subtree and still release the root object
+    /// and sibling slots. Copy-only field projections (scalars, string
+    /// handles, function pointers) copy their value and need no escape. A
+    /// `Map`-carrying field projection escapes only the matching `Map`
+    /// snapshot leaves under its field path (dropping the nested object slot
+    /// subtree for object values); root paths, array field projections and
+    /// unresolvable types fall back to the whole-binding escape.
     fn mark_object_arg_escape(&mut self, expr: &Expr) {
         let Some((_, path)) = field_path_name(expr) else {
             self.mark_struct_escape(expr);
@@ -6172,9 +6209,66 @@ impl<'a> Lowerer<'a> {
         }
         if self.is_object_value(&ty) && !self.aggregate_carries_map(&ty) {
             self.mark_nested_escape(expr);
-        } else {
-            self.mark_struct_escape(expr);
+            return;
         }
+        if self.is_map_value(&ty) || self.aggregate_carries_map(&ty) {
+            // A `Map`-carrying field projection only aliases the `Map` snapshot
+            // leaves under that field path (and, for an object value, the
+            // nested object slot subtree); the root and sibling slots/snapshots
+            // still release (v0.5 M23C 63rd slice).
+            if self.is_object_value(&ty) {
+                self.mark_nested_escape(expr);
+            }
+            if self.mark_map_snapshot_escape(expr) {
+                return;
+            }
+        }
+        self.mark_struct_escape(expr);
+    }
+
+    /// Mark the `Map` snapshot leaves under the field path of `expr` leak-safe
+    /// (v0.5 M23C 63rd slice). Snapshot names are field-path segments; a
+    /// snapshot matches when its path starts with the projection path (so both
+    /// a direct `r.m` leaf and a nested object field `r.inner` covering deeper
+    /// leaves are handled). Returns `false` when no snapshot matched so the
+    /// caller falls back to the whole-binding escape.
+    fn mark_map_snapshot_escape(&mut self, expr: &Expr) -> bool {
+        let Some((name, path)) = field_path_name(expr) else {
+            return false;
+        };
+        if path.is_empty() {
+            return false;
+        }
+        let Some(slot) = self.lookup_var(&name).map(|info| info.slot) else {
+            return false;
+        };
+        let matches = |names: &[String]| -> bool {
+            names.len() >= path.len()
+                && names.iter().zip(path.iter()).all(|(a, b)| a == b)
+        };
+        let mut matched = false;
+        for frame in self.scope_frames.iter_mut().rev() {
+            if let Some(binding) = frame.aggs.iter_mut().find(|b| b.slot == slot) {
+                for snapshot in binding.snapshots.iter_mut() {
+                    if matches(&snapshot.names) {
+                        snapshot.escaped = true;
+                        matched = true;
+                    }
+                }
+                break;
+            }
+        }
+        if let Some(info) = self.lookup_var_mut(&name) {
+            if let AggKind::Struct(snapshots) = &mut info.agg {
+                for snapshot in snapshots.iter_mut() {
+                    if matches(&snapshot.names) {
+                        snapshot.escaped = true;
+                        matched = true;
+                    }
+                }
+            }
+        }
+        matched
     }
 
     /// Mark an owned aggregate-array local as escaped so its element releases
@@ -8002,6 +8096,7 @@ impl<'a> Lowerer<'a> {
                         slot,
                         kind: leaf.kind,
                         ty: leaf.ty,
+                        escaped: false,
                     });
                 }
                 return (value, AggKind::Struct(snapshots));
@@ -8065,6 +8160,9 @@ impl<'a> Lowerer<'a> {
         }
         if !binding.snapshots.is_empty() {
             for snapshot in binding.snapshots.iter().rev() {
+                if snapshot.escaped {
+                    continue;
+                }
                 match snapshot.kind {
                     LeafKind::Map => {
                         self.emit_map_release_slot(snapshot.slot, &snapshot.ty)

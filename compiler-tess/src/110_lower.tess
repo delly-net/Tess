@@ -334,6 +334,10 @@ pub struct MirVar {
     pub var snap_slots: [Int],
     pub var snap_tys: [mir::MirTy],
     pub var snap_kinds: [Int],
+    /// Parallel to `snap_slots`: a field-projection escape aliased this map
+    /// leaf's handle, so release skips the snapshot while the root and sibling
+    /// slots still release (v0.5 M23C 63rd slice).
+    pub var snap_escaped: [Bool],
     /// A mutable struct escaped into a container or user call; its snapshot is
     /// intentionally not released.
     pub var escaped: Bool,
@@ -374,6 +378,10 @@ pub struct MirLoop {
 pub struct MirMapField {
     /// Joined field path (`inner_m`), or the direct field name.
     pub var name: String,
+    /// Dot-joined field path (`inner.m`) used for unambiguous prefix matching
+    /// of field-projection escapes (v0.5 M23C 63rd slice); slot names keep the
+    /// underscore form above so emitted MIR stays byte-identical.
+    pub var path: String,
     pub var offsets: [Int],
     pub var step_tys: [mir::MirTy],
     /// 0 Map, 1 Array (`[Map]` shell), 2 Enum/`Option`/`Result` payload.
@@ -3518,12 +3526,14 @@ fn collect_struct_map_leaves(self: &Self, ty: mir::MirTy, names: [String],
         return out;
     }
     if (is_map_ty(ty)) {
-        out.push(MirMapField { name: join_names(names), offsets: offsets,
+        out.push(MirMapField { name: join_names(names),
+            path: join_path(names), offsets: offsets,
             step_tys: step_tys, kind: 0, ty: ty });
         return out;
     }
     if (is_map_array_ty(ty)) {
-        out.push(MirMapField { name: join_names(names), offsets: offsets,
+        out.push(MirMapField { name: join_names(names),
+            path: join_path(names), offsets: offsets,
             step_tys: step_tys, kind: 1, ty: ty });
         return out;
     }
@@ -3533,6 +3543,7 @@ fn collect_struct_map_leaves(self: &Self, ty: mir::MirTy, names: [String],
                 case MEnum(_) => {
                     if (self.enum_carried_payloads(ty).len() > 0) {
                         out.push(MirMapField { name: join_names(names),
+                            path: join_path(names),
                             offsets: offsets, step_tys: step_tys, kind: 2,
                             ty: ty });
                     }
@@ -3865,11 +3876,14 @@ fn mark_struct_escape(self: &var Self, expr: ast::Expr) -> Unit {
 }
 
 /// Escape an object-valued expression handed to a callee, returned as a
-/// receiver alias or stored into a container/aggregate (v0.5 M23C 59th/60th/62nd
-/// slices). A non-empty field projection of an object value without carried
-/// `Map` leaves only its own nested slot subtree leak-safe; copy-only field
-/// projections (scalars, string handles, function pointers) copy their value
-/// and need no escape; everything else falls back to the whole-binding escape.
+/// receiver alias or stored into a container/aggregate (v0.5 M23C
+/// 59th/60th/62nd/63rd slices). A non-empty field projection of an object
+/// value without carried `Map` leaves only its own nested slot subtree
+/// leak-safe; copy-only field projections (scalars, string handles, function
+/// pointers) copy their value and need no escape; a `Map`-carrying field
+/// projection marks only the matching `Map` snapshot leaves under its path
+/// leak-safe (dropping the nested object slot subtree for object values);
+/// everything else falls back to the whole-binding escape.
 /// Mirrors `Lowerer::mark_object_arg_escape`.
 fn mark_object_arg_escape(self: &var Self, expr: ast::Expr) -> Unit {
     var path: [String] = [];
@@ -3891,12 +3905,54 @@ fn mark_object_arg_escape(self: &var Self, expr: ast::Expr) -> Unit {
                     self.mark_nested_escape(expr);
                     return;
                 }
+                if (is_map_ty(ty) || self.aggregate_carries_map_ty(ty)) {
+                    if (is_object_value_ty(ty)) {
+                        self.mark_nested_escape(expr);
+                    }
+                    if (self.mark_map_snapshot_escape(expr)) {
+                        return;
+                    }
+                }
             }
             case none => {}
         }
     }
     self.mark_struct_escape(expr);
     return;
+}
+
+/// Mark the `Map` snapshot leaves under the field path of `expr` leak-safe
+/// (v0.5 M23C 63rd slice). A snapshot matches when its dot-joined path starts
+/// with the projection path; returns true when any snapshot matched so the
+/// caller can keep the root and sibling slots releasable, false to fall back
+/// to the whole-binding escape. Mirrors `Lowerer::mark_map_snapshot_escape`.
+fn mark_map_snapshot_escape(self: &var Self, expr: ast::Expr) -> Bool {
+    var name = "";
+    match (root_path_name(expr)) {
+        case some(value) => { name = value; }
+        case none => { return false; }
+    }
+    var path: [String] = [];
+    if (!self.collect_field_path(expr, &var path)) { return false; }
+    if (path.len() == 0) { return false; }
+    let index = self.find_var_index(name);
+    if (index < 0) { return false; }
+    let prefix = join_path(path);
+    let prefix_dot = prefix + ".";
+    var matched = false;
+    if (self.vars[index].agg == 1) {
+        var j = 0;
+        while (j < self.vars[index].snap_fields.len()) {
+            let field_path = self.vars[index].snap_fields[j];
+            if (field_path == prefix
+                    || field_path.starts_with(prefix_dot)) {
+                self.vars[index].snap_escaped[j] = true;
+                matched = true;
+            }
+            j = j + 1;
+        }
+    }
+    return matched;
 }
 
 /// Find the nested slot index matching `(parent, offset/tag, payload index)`,
@@ -4805,11 +4861,19 @@ fn update_struct_map_snapshot(self: &var Self, receiver: ast::Expr, field: Strin
             while (j < self.vars[index].snap_fields.len()) {
                 if (self.vars[index].snap_fields[j] == field
                         && self.vars[index].snap_kinds[j] == 0) {
-                    self.emit_map_release_slot(self.vars[index].snap_slots[j],
-                        self.vars[index].snap_tys[j]);
+                    // A snapshot escaped through a field projection may still
+                    // be aliased; do not release the old map reference, and
+                    // the newly stored map becomes owned again (v0.5 M23C 63rd
+                    // slice).
+                    if (!self.vars[index].snap_escaped[j]) {
+                        self.emit_map_release_slot(
+                            self.vars[index].snap_slots[j],
+                            self.vars[index].snap_tys[j]);
+                    }
                     let address = self.emit_stack_addr(
                         self.vars[index].snap_slots[j], map_ty);
                     self.emit(mir::MirInstr::IStore(map_ty, address, value));
+                    self.vars[index].snap_escaped[j] = false;
                     return true;
                 }
                 j = j + 1;
@@ -5185,7 +5249,7 @@ fn setup_agg_binding(self: &var Self, ty: mir::MirTy, value: Int,
                 let slot = self.alloc_slot(leaf.ty, "snap_" + leaf.name);
                 let addr = self.emit_stack_addr(slot, leaf.ty);
                 self.emit(mir::MirInstr::IStore(leaf.ty, addr, stored));
-                names.push(leaf.name);
+                names.push(leaf.path);
                 slots.push(slot);
                 tys.push(leaf.ty);
                 kinds.push(leaf.kind);
@@ -5235,6 +5299,9 @@ fn release_agg_var(self: &var Self, binding: MirVar) -> Unit {
         var i = binding.snap_slots.len();
         while (i > 0) {
             i = i - 1;
+            if (binding.snap_escaped[i]) {
+                continue;
+            }
             let kind = binding.snap_kinds[i];
             if (kind == 0) {
                 self.emit_map_release_slot(binding.snap_slots[i],
@@ -5578,6 +5645,33 @@ fn join_names(names: [String]) -> String {
             out = out + "_";
         }
         out = out + names[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Dot-joined field path used for snapshot escape prefix matching (v0.5 M23C
+/// 63rd slice). Identifiers cannot contain `.`, so prefix matching is
+/// unambiguous even when field names contain underscores.
+fn join_path(names: [String]) -> String {
+    var out = "";
+    var i = 0;
+    while (i < names.len()) {
+        if (i > 0) {
+            out = out + ".";
+        }
+        out = out + names[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Build a `count`-element all-false flag array (v0.5 M23C 63rd slice).
+fn false_flags(count: Int) -> [Bool] {
+    var out: [Bool] = [];
+    var i = 0;
+    while (i < count) {
+        out.push(false);
         i = i + 1;
     }
     return out;
@@ -12258,6 +12352,7 @@ pub fn lower_let(
                     var snap_slots: [Int] = [];
                     var snap_tys: [mir::MirTy] = [];
                     var snap_kinds: [Int] = [];
+                    var snap_escaped: [Bool] = [];
                     // Fresh nested object initializers transfer their direct
                     // array fields/payloads to this binding (v0.5 M23C 49th
                     // slice).
@@ -12288,6 +12383,7 @@ pub fn lower_let(
                         snap_slots = setup.slots;
                         snap_tys = setup.tys;
                         snap_kinds = setup.kinds;
+                        snap_escaped = false_flags(snap_slots.len());
                     } else if (!fresh_array_expr(value)) {
                         // `let b = a` copies the array value (M24 third
                         // slice). A freshly constructed literal already
@@ -12299,7 +12395,8 @@ pub fn lower_let(
                         val_ty: actual, slot: slot, owned_map: owned_map,
                         agg: agg, snap_fields: snap_fields,
                         snap_slots: snap_slots, snap_tys: snap_tys,
-                        snap_kinds: snap_kinds, escaped: false,
+                        snap_kinds: snap_kinds, snap_escaped: snap_escaped,
+                        escaped: false,
                         owned_obj: owned_obj, owned_shell: owned_shell,
                         nested_parents: nested_parents,
                         nested_offsets: nested_offsets,
@@ -12587,12 +12684,14 @@ pub fn lower_assign(
                                 var old_snap_slots: [Int] = [];
                                 var old_snap_tys: [mir::MirTy] = [];
                                 var old_snap_kinds: [Int] = [];
+                                var old_snap_escaped: [Bool] = [];
                                 if (old_agg == 1) {
                                     var k = 0;
                                     while (k < self.vars[index].snap_slots.len()) {
                                         old_snap_slots.push(self.vars[index].snap_slots[k]);
                                         old_snap_tys.push(self.vars[index].snap_tys[k]);
                                         old_snap_kinds.push(self.vars[index].snap_kinds[k]);
+                                        old_snap_escaped.push(self.vars[index].snap_escaped[k]);
                                         k = k + 1;
                                     }
                                 }
@@ -12609,6 +12708,9 @@ pub fn lower_assign(
                                     var k = old_snap_slots.len();
                                     while (k > 0) {
                                         k = k - 1;
+                                        if (old_snap_escaped[k]) {
+                                            continue;
+                                        }
                                         let kind = old_snap_kinds[k];
                                         if (kind == 0) {
                                             self.emit_map_release_slot(
@@ -12727,6 +12829,8 @@ pub fn lower_assign(
                                 self.vars[index].snap_slots = new_slots;
                                 self.vars[index].snap_tys = new_tys;
                                 self.vars[index].snap_kinds = new_kinds;
+                                self.vars[index].snap_escaped =
+                                    false_flags(new_slots.len());
                                 self.vars[index].escaped = outer_control;
                                 self.vars[index].owned_obj = owned_obj;
                                 self.vars[index].owned_shell = owned_shell;
@@ -12872,10 +12976,12 @@ pub fn lower_for_range(
     var no_slots: [Int] = [];
     var no_tys: [mir::MirTy] = [];
     var no_kinds: [Int] = [];
+    var no_bools: [Bool] = [];
     self.vars.push(MirVar { name: loop_var.name, ty: mir::MirTy::MI64,
         val_ty: mir::MirTy::MI64, slot: slot, owned_map: false,
         agg: 0, snap_fields: no_fields, snap_slots: no_slots,
-        snap_tys: no_tys, snap_kinds: no_kinds, escaped: false,
+        snap_tys: no_tys, snap_kinds: no_kinds, snap_escaped: no_bools,
+        escaped: false,
         owned_obj: false, owned_shell: false,
         nested_parents: no_slots, nested_offsets: no_slots,
         nested_indices: no_slots, nested_tys: no_tys,
@@ -12988,7 +13094,8 @@ pub fn lower_for_array(
             val_ty: array_ty, slot: iter_slot, owned_map: false,
             agg: iter_setup.kind, snap_fields: iter_setup.fields,
             snap_slots: iter_setup.slots, snap_tys: iter_setup.tys,
-            snap_kinds: iter_setup.kinds, escaped: false,
+            snap_kinds: iter_setup.kinds,
+            snap_escaped: false_flags(iter_setup.slots.len()), escaped: false,
             owned_obj: false, owned_shell: true,
             nested_parents: no_iter_ints,
             nested_offsets: no_iter_ints,
@@ -13006,10 +13113,12 @@ pub fn lower_for_array(
     var no_slots: [Int] = [];
     var no_tys: [mir::MirTy] = [];
     var no_kinds: [Int] = [];
+    var no_bools: [Bool] = [];
     self.vars.push(MirVar { name: loop_var.name, ty: elem_ty,
         val_ty: elem_ty, slot: var_slot, owned_map: false,
         agg: 0, snap_fields: no_fields, snap_slots: no_slots,
-        snap_tys: no_tys, snap_kinds: no_kinds, escaped: false,
+        snap_tys: no_tys, snap_kinds: no_kinds, snap_escaped: no_bools,
+        escaped: false,
         owned_obj: false, owned_shell: false,
         nested_parents: no_slots, nested_offsets: no_slots,
         nested_indices: no_slots, nested_tys: no_tys,
@@ -13361,6 +13470,7 @@ pub fn lower_match(
             var snap_slots: [Int] = [];
             var snap_tys: [mir::MirTy] = [];
             var snap_kinds: [Int] = [];
+            var snap_escaped: [Bool] = [];
             let composite = self.aggregate_carries_map_ty(ty);
             if (composite) {
                 let setup = self.setup_agg_binding(ty, bound_value, false);
@@ -13369,6 +13479,7 @@ pub fn lower_match(
                 snap_slots = setup.slots;
                 snap_tys = setup.tys;
                 snap_kinds = setup.kinds;
+                snap_escaped = false_flags(snap_slots.len());
                 if (setup.value != bound_value) {
                     let address = self.emit_stack_addr(slot, ty);
                     self.emit(mir::MirInstr::IStore(ty, address, setup.value));
@@ -13385,6 +13496,7 @@ pub fn lower_match(
                 snap_slots: snap_slots,
                 snap_tys: snap_tys,
                 snap_kinds: snap_kinds,
+                snap_escaped: snap_escaped,
                 escaped: false,
                 owned_obj: false,
                 owned_shell: false,
@@ -13874,13 +13986,15 @@ pub fn lower_function_mir(
         var no_slots: [Int] = [];
         var no_tys: [mir::MirTy] = [];
         var no_kinds: [Int] = [];
+        var no_bools: [Bool] = [];
         // The callee owns the cloned shell of a by-value array parameter and
         // releases it at every function exit (v0.5 M23C 44th slice).
         let owned_shell = is_array_value_ty(params[p].ty);
         self.vars.push(MirVar { name: params[p].name, ty: params[p].ty,
             val_ty: val_ty, slot: slot, owned_map: false,
             agg: 0, snap_fields: no_fields, snap_slots: no_slots,
-            snap_tys: no_tys, snap_kinds: no_kinds, escaped: false,
+            snap_tys: no_tys, snap_kinds: no_kinds, snap_escaped: no_bools,
+            escaped: false,
         owned_obj: false, owned_shell: owned_shell,
         nested_parents: no_slots, nested_offsets: no_slots,
         nested_indices: no_slots, nested_tys: no_tys,
@@ -14371,6 +14485,7 @@ pub fn lower_lambda(
         var no_slots: [Int] = [];
         var no_tys: [mir::MirTy] = [];
         var no_kinds: [Int] = [];
+        var no_bools: [Bool] = [];
         child.vars.push(MirVar {
             name: mir_params[p].name,
             ty: mir_params[p].ty,
@@ -14382,6 +14497,7 @@ pub fn lower_lambda(
             snap_slots: no_slots,
             snap_tys: no_tys,
             snap_kinds: no_kinds,
+            snap_escaped: no_bools,
             escaped: false,
             owned_obj: false,
             owned_shell: false,

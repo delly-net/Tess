@@ -1,0 +1,159 @@
+// v0.5 M23C 63rd slice: field projections carrying Map values (`r.m`),
+// `[Map]` fields, nested-object fields carrying Map, `Option<Map>` and enum
+// payloads only alias the matching Map snapshot leaves (and, for object
+// values, the nested object slot subtree); the root object, sibling slots and
+// non-matching snapshots still release.
+import std::map;
+
+struct Leaf {
+    pub var a: Int,
+    pub var b: Int,
+}
+
+struct Inner {
+    pub var m: Map<Int, Int>,
+    pub var leaf: Leaf,
+    pub var tag: Int,
+}
+
+enum Choice {
+    One(Map<Int, Int>),
+    Empty,
+}
+
+struct Root {
+    pub var m: Map<Int, Int>,
+    pub var m2: Map<Int, Int>,
+    pub var maps: [Map<Int, Int>],
+    pub var inner: Inner,
+    pub var opt: Option<Map<Int, Int>>,
+    pub var choice: Choice,
+    pub var leaf: Leaf,
+    pub var tag: Int,
+}
+
+struct Holder {
+    pub var m: Map<Int, Int>,
+    pub var tag: Int,
+}
+
+impl Holder {
+    pub fn consume(self: &Self, m: Map<Int, Int>, v: Int) -> Int {
+        return self.tag + m.len() + v;
+    }
+}
+
+fn make_map(k: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(k, k * 10);
+    m.insert(k + 1, (k + 1) * 10);
+    return m;
+}
+
+fn map_len(m: Map<Int, Int>) -> Int {
+    return m.len();
+}
+
+fn inner_len(r: Inner) -> Int {
+    return r.m.len() + r.leaf.a + r.tag;
+}
+
+fn opt_len(o: Option<Map<Int, Int>>) -> Int {
+    match (o) {
+        case some(m) => {
+            return m.len();
+        }
+        case none => {
+            return 0;
+        }
+    }
+}
+
+fn choice_len(c: Choice) -> Int {
+    match (c) {
+        case One(m) => {
+            return m.len();
+        }
+        case Empty => {
+            return 0;
+        }
+    }
+}
+
+fn maps_len(ms: [Map<Int, Int>]) -> Int {
+    var total = 0;
+    var i = 0;
+    while (i < ms.len()) {
+        total += ms[i].len();
+        i += 1;
+    }
+    return total;
+}
+
+fn main() -> Unit {
+    // 1. Direct Map / [Map] field projections in calls, method arguments,
+    // containers, struct literals and field assignments.
+    {
+        var r = Root {
+            m: make_map(1),
+            m2: make_map(4),
+            maps: [make_map(7)],
+            inner: Inner { m: make_map(10), leaf: Leaf { a: 5, b: 6 }, tag: 7 },
+            opt: some(make_map(13)),
+            choice: Choice::One(make_map(16)),
+            leaf: Leaf { a: 8, b: 9 },
+            tag: 10,
+        };
+        var h = Holder { m: Map::new(), tag: 100 };
+        let arr: [Map<Int, Int>] = [r.m];
+        arr.push(r.m2);
+        let h2 = Holder { m: r.m, tag: r.tag };
+        h.m = r.m2;
+        print(format("direct {} {} {} {} {}\n", map_len(r.m),
+            h.consume(r.m2, 3), arr.len(), h2.m.len(), h.m.len()));
+        print(format("direct-sibling {} {} {} {} {}\n", r.m2.len(),
+            r.maps.len(), r.inner.m.len(), r.tag, maps_len(r.maps)));
+    }
+
+    // 2. Escaping a direct Map snapshot and then replacing the field: the old
+    // aliased map stays leak-safe and the new snapshot is owned again.
+    {
+        var r = Root {
+            m: make_map(30),
+            m2: make_map(31),
+            maps: [make_map(32)],
+            inner: Inner { m: make_map(33), leaf: Leaf { a: 1, b: 2 }, tag: 3 },
+            opt: some(make_map(34)),
+            choice: Choice::One(make_map(35)),
+            leaf: Leaf { a: 4, b: 5 },
+            tag: 6,
+        };
+        print(format("reset-before {}\n", map_len(r.m)));
+        r.m = make_map(40);
+        print(format("reset-after {} {}\n", r.m.len(), r.m.get(40).unwrap()));
+    }
+
+    // 3. Nested Map path (`r.inner.m`), nested-object field, `[Map]` field,
+    // `Option<Map>` field and enum payload field projections.
+    {
+        let r = Root {
+            m: make_map(50),
+            m2: make_map(51),
+            maps: [make_map(52)],
+            inner: Inner { m: make_map(55), leaf: Leaf { a: 5, b: 6 }, tag: 7 },
+            opt: some(make_map(58)),
+            choice: Choice::One(make_map(59)),
+            leaf: Leaf { a: 8, b: 9 },
+            tag: 10,
+        };
+        print(format("nested {} {}\n", map_len(r.inner.m),
+            r.inner.leaf.a + r.inner.tag));
+        print(format("maps {} {}\n", maps_len(r.maps), r.leaf.b));
+        print(format("object {} {}\n", inner_len(r.inner), r.m2.len()));
+        print(format("opt {} {}\n", opt_len(r.opt), r.tag));
+        print(format("choice {}\n", choice_len(r.choice)));
+    }
+
+    print("done\n");
+    return;
+}

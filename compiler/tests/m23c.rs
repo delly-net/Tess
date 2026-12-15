@@ -9197,3 +9197,165 @@ fn bootstrap_copy_field_escape_releases_under_memory_cap() {
         "sum 3000007000000\n"
     );
 }
+
+
+// ---------------------------------------------------------------------------
+// M23C sixty-third slice: Map-carrying field projection snapshot escape
+// ---------------------------------------------------------------------------
+
+fn map_field_projection_escape_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("map_field_projection_escape.tess")
+}
+
+fn map_field_projection_escape_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("map_field_projection_escape_memory.tess")
+}
+
+const MAP_FIELD_PROJECTION_ESCAPE_OUTPUT: &str = "direct 2 105 2 2 2\ndirect-sibling 2 1 2 10 2\nreset-before 2\nreset-after 2 400\nnested 2 12\nmaps 2 9\nobject 14 2\nopt 2 10\nchoice 2\ndone\n";
+
+#[test]
+fn bootstrap_map_field_projection_escape_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("map-field-projection-escape-mir");
+    let source = map_field_projection_escape_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the map field projection escape fixture"
+    );
+}
+
+#[test]
+fn bootstrap_map_field_projection_escape_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("map-field-projection-escape-asm");
+    let source = map_field_projection_escape_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the map field projection escape fixture"
+    );
+}
+
+#[test]
+fn bootstrap_map_field_projection_escape_win64_asm_matches_reference() {
+    let dir = temp_dir("map-field-projection-escape-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver(
+        "m23c_selfcheck_map_field_projection_escape_win64.tess",
+        &driver,
+    );
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(
+        &map_field_projection_escape_fixture(),
+        "x86_64-pc-windows-msvc",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the map field projection escape fixture"
+    );
+}
+
+#[test]
+fn bootstrap_map_field_projection_escape_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("map-field-projection-escape-run");
+    let source = map_field_projection_escape_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, MAP_FIELD_PROJECTION_ESCAPE_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        MAP_FIELD_PROJECTION_ESCAPE_OUTPUT
+    );
+}
+
+#[test]
+fn bootstrap_map_field_projection_escape_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("map-field-projection-escape-deterministic");
+    let source = map_field_projection_escape_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(
+        first_mir, second_mir,
+        "bootstrap MIR is not deterministic"
+    );
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+#[test]
+fn bootstrap_map_field_projection_escape_releases_under_memory_cap() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("map-field-projection-escape-memory");
+    let source = map_field_projection_escape_memory_fixture();
+    let app = dir.join("app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 1M loop iterations each construct a Root with shared Map fields and
+    // large sibling nested objects and pass `r.m` / `r.inner.m` field
+    // projections. Only the aliased Map snapshot references leak; the root
+    // block and nested siblings must release every pass under the 128 MiB cap.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 2499999500000\n"
+    );
+}
