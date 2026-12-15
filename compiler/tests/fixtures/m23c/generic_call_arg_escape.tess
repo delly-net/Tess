@@ -1,0 +1,169 @@
+// v0.5 M23C 64th slice: generic call arguments (generic free functions,
+// generic associated methods and impl-level generic associated calls) use the
+// same argument escape marking as ordinary calls and the bootstrap, so a
+// returned alias stays valid after the source scope exits while precise field
+// projections still release the root object and sibling nested slots.
+import std::map;
+
+struct Leaf {
+    pub var a: Int,
+    pub var b: Int,
+    pub var c: Int,
+    pub var d: Int,
+    pub var e: Int,
+    pub var f: Int,
+    pub var g: Int,
+    pub var h: Int,
+}
+
+struct Root {
+    pub var m: Map<Int, Int>,
+    pub var leaf: Leaf,
+    pub var leaf2: Leaf,
+    pub var tag: Int,
+}
+
+struct Box<T> {
+    pub var value: T,
+    pub var tag: Int,
+}
+
+impl<T> Box<T> {
+    fn pass(value: T) -> T {
+        return value;
+    }
+}
+
+struct Holder {
+    pub var tag: Int,
+}
+
+impl Holder {
+    pub fn wrap<T>(item: T) -> T {
+        return item;
+    }
+
+    pub fn echo<T>(self: &Self, item: T) -> T {
+        return item;
+    }
+}
+
+fn keep<T>(x: T) -> T {
+    return x;
+}
+
+fn make_map(k: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(k, k * 10);
+    m.insert(k + 1, (k + 1) * 10);
+    return m;
+}
+
+fn make_leaf(v: Int) -> Leaf {
+    return Leaf {
+        a: v,
+        b: v + 1,
+        c: v + 2,
+        d: v + 3,
+        e: v + 4,
+        f: v + 5,
+        g: v + 6,
+        h: v + 7,
+    };
+}
+
+fn noise(v: Int) -> Int {
+    var total = 0;
+    var i = 0;
+    while (i < 64) {
+        let n = Root {
+            m: make_map(v + i),
+            leaf: make_leaf(v + i),
+            leaf2: make_leaf(v + i + 1),
+            tag: v + i,
+        };
+        total += n.tag;
+        i += 1;
+    }
+    return total;
+}
+
+fn free_alias(v: Int) -> Root {
+    let r = Root {
+        m: make_map(v),
+        leaf: make_leaf(v),
+        leaf2: make_leaf(v + 10),
+        tag: v,
+    };
+    return keep(r);
+}
+
+fn assoc_alias(v: Int) -> Root {
+    let r = Root {
+        m: make_map(v),
+        leaf: make_leaf(v),
+        leaf2: make_leaf(v + 10),
+        tag: v,
+    };
+    return Holder::wrap(r);
+}
+
+fn impl_alias(v: Int) -> Root {
+    let r = Root {
+        m: make_map(v),
+        leaf: make_leaf(v),
+        leaf2: make_leaf(v + 10),
+        tag: v,
+    };
+    return Box::pass(r);
+}
+
+fn field_alias(v: Int) -> Leaf {
+    let r = Root {
+        m: make_map(v),
+        leaf: make_leaf(v),
+        leaf2: make_leaf(v + 100),
+        tag: v,
+    };
+    return Holder::wrap(r.leaf);
+}
+
+fn map_alias(v: Int) -> Map<Int, Int> {
+    let r = Root {
+        m: make_map(v),
+        leaf: make_leaf(v),
+        leaf2: make_leaf(v + 100),
+        tag: v,
+    };
+    return keep(r.m);
+}
+
+fn main() -> Unit {
+    let a = free_alias(3);
+    let b = assoc_alias(5);
+    let c = impl_alias(7);
+    let l = field_alias(9);
+    let m = map_alias(11);
+    let noise_sum = noise(20);
+    print(format("free {} {} {} {}\n", a.tag, a.leaf.a, a.leaf2.b, a.leaf.h));
+    print(format("assoc {} {} {} {}\n", b.tag, b.leaf.b, b.leaf2.c, b.leaf.g));
+    print(format("impl {} {} {} {}\n", c.tag, c.leaf.c, c.leaf2.d, c.leaf.f));
+    print(format("field {} {} {}\n", l.a, l.b, l.h));
+    print(format("map {} {}\n", m.len(), m.get(11).unwrap()));
+    let h = Holder { tag: 13 };
+    print(format("method {} {}\n", h.echo(a.tag), noise_sum));
+    // A Map field projection passed through a generic call escapes only the
+    // matching snapshot: the root and sibling nested slots still release.
+    {
+        let r = Root {
+            m: make_map(41),
+            leaf: make_leaf(42),
+            leaf2: make_leaf(43),
+            tag: 44,
+        };
+        let m2: Map<Int, Int> = keep(r.m);
+        print(format("reset {} {} {}\n", m2.len(), r.leaf.a, r.tag));
+    }
+    print("done\n");
+    return;
+}

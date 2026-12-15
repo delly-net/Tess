@@ -5006,6 +5006,14 @@ impl<'a> Lowerer<'a> {
                     for (arg, hint) in args.iter().zip(hints.iter()) {
                         lowered_args.push(self.lower_expr(arg, hint.as_ref())?);
                     }
+                    // Generic calls may store or return their arguments, so
+                    // they need the same escape marking as ordinary calls and
+                    // the bootstrap's up-front marking (v0.5 M23C 64th slice).
+                    for arg in args {
+                        self.mark_object_arg_escape(arg);
+                        self.mark_agg_array_escape(arg);
+                        self.mark_array_escape(arg);
+                    }
                     let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
                     let dst = if matches!(ret, MirTy::Unit) {
                         None
@@ -5082,6 +5090,11 @@ impl<'a> Lowerer<'a> {
                     let mut lowered_args = Vec::with_capacity(args.len());
                     for (arg, hint) in args.iter().zip(hints.iter()) {
                         lowered_args.push(self.lower_expr(arg, hint.as_ref())?);
+                    }
+                    for arg in args {
+                        self.mark_object_arg_escape(arg);
+                        self.mark_agg_array_escape(arg);
+                        self.mark_array_escape(arg);
                     }
                     let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
                     let dst = if matches!(ret, MirTy::Unit) {
@@ -5191,6 +5204,11 @@ impl<'a> Lowerer<'a> {
                         let mut lowered_args = Vec::with_capacity(args.len());
                         for (arg, hint) in args.iter().zip(hints.iter()) {
                             lowered_args.push(self.lower_expr(arg, hint.as_ref())?);
+                        }
+                        for arg in args {
+                            self.mark_object_arg_escape(arg);
+                            self.mark_agg_array_escape(arg);
+                            self.mark_array_escape(arg);
                         }
                         let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
                         let dst = if matches!(ret, MirTy::Unit) {

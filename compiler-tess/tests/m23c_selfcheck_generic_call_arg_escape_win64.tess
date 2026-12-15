@@ -1,0 +1,46 @@
+/// M23C sixty-fourth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/generic_call_arg_escape.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 64th slice: generic call arguments (generic free functions,\n// generic associated methods and impl-level generic associated calls) use the\n// same argument escape marking as ordinary calls and the bootstrap, so a\n// returned alias stays valid after the source scope exits while precise field\n// projections still release the root object and sibling nested slots.\nimport std::map;\n\nstruct Leaf {\n    pub var a: Int,\n    pub var b: Int,\n    pub var c: Int,\n    pub var d: Int,\n    pub var e: Int,\n    pub var f: Int,\n    pub var g: Int,\n    pub var h: Int,\n}\n\nstruct Root {\n    pub var m: Map<Int, Int>,\n    pub var leaf: Leaf,\n    pub var leaf2: Leaf,\n    pub var tag: Int,\n}\n\nstruct Box<T> {\n    pub var value: T,\n    pub var tag: Int,\n}\n\nimpl<T> Box<T> {\n    fn pass(value: T) -> T {\n        return value;\n    }\n}\n\nstruct Holder {\n    pub var tag: Int,\n}\n\nimpl Holder {\n    pub fn wrap<T>(item: T) -> T {\n        return item;\n    }\n\n    pub fn echo<T>(self: &Self, item: T) -> T {\n        return item;\n    }\n}\n\nfn keep<T>(x: T) -> T {\n    return x;\n}\n\nfn make_map(k: Int) -> Map<Int, Int> {\n    let m: Map<Int, Int> = Map::new();\n    m.insert(k, k * 10);\n    m.insert(k + 1, (k + 1) * 10);\n    return m;\n}\n\nfn make_leaf(v: Int) -> Leaf {\n    return Leaf {\n        a: v,\n        b: v + 1,\n        c: v + 2,\n        d: v + 3,\n        e: v + 4,\n        f: v + 5,\n        g: v + 6,\n        h: v + 7,\n    };\n}\n\nfn noise(v: Int) -> Int {\n    var total = 0;\n    var i = 0;\n    while (i < 64) {\n        let n = Root {\n            m: make_map(v + i),\n            leaf: make_leaf(v + i),\n            leaf2: make_leaf(v + i + 1),\n            tag: v + i,\n        };\n        total += n.tag;\n        i += 1;\n    }\n    return total;\n}\n\nfn free_alias(v: Int) -> Root {\n    let r = Root {\n        m: make_map(v),\n        leaf: make_leaf(v),\n        leaf2: make_leaf(v + 10),\n        tag: v,\n    };\n    return keep(r);\n}\n\nfn assoc_alias(v: Int) -> Root {\n    let r = Root {\n        m: make_map(v),\n        leaf: make_leaf(v),\n        leaf2: make_leaf(v + 10),\n        tag: v,\n    };\n    return Holder::wrap(r);\n}\n\nfn impl_alias(v: Int) -> Root {\n    let r = Root {\n        m: make_map(v),\n        leaf: make_leaf(v),\n        leaf2: make_leaf(v + 10),\n        tag: v,\n    };\n    return Box::pass(r);\n}\n\nfn field_alias(v: Int) -> Leaf {\n    let r = Root {\n        m: make_map(v),\n        leaf: make_leaf(v),\n        leaf2: make_leaf(v + 100),\n        tag: v,\n    };\n    return Holder::wrap(r.leaf);\n}\n\nfn map_alias(v: Int) -> Map<Int, Int> {\n    let r = Root {\n        m: make_map(v),\n        leaf: make_leaf(v),\n        leaf2: make_leaf(v + 100),\n        tag: v,\n    };\n    return keep(r.m);\n}\n\nfn main() -> Unit {\n    let a = free_alias(3);\n    let b = assoc_alias(5);\n    let c = impl_alias(7);\n    let l = field_alias(9);\n    let m = map_alias(11);\n    let noise_sum = noise(20);\n    print(format(\"free {} {} {} {}\\n\", a.tag, a.leaf.a, a.leaf2.b, a.leaf.h));\n    print(format(\"assoc {} {} {} {}\\n\", b.tag, b.leaf.b, b.leaf2.c, b.leaf.g));\n    print(format(\"impl {} {} {} {}\\n\", c.tag, c.leaf.c, c.leaf2.d, c.leaf.f));\n    print(format(\"field {} {} {}\\n\", l.a, l.b, l.h));\n    print(format(\"map {} {}\\n\", m.len(), m.get(11).unwrap()));\n    let h = Holder { tag: 13 };\n    print(format(\"method {} {}\\n\", h.echo(a.tag), noise_sum));\n    // A Map field projection passed through a generic call escapes only the\n    // matching snapshot: the root and sibling nested slots still release.\n    {\n        let r = Root {\n            m: make_map(41),\n            leaf: make_leaf(42),\n            leaf2: make_leaf(43),\n            tag: 44,\n        };\n        let m2: Map<Int, Int> = keep(r.m);\n        print(format(\"reset {} {} {}\\n\", m2.len(), r.leaf.a, r.tag));\n    }\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

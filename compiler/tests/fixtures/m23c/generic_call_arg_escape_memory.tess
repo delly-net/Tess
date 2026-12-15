@@ -1,0 +1,51 @@
+// v0.5 M23C 64th slice memory fixture: 1M iterations each construct a
+// loop-scoped Root with a shared Map field and three large nested Leaf
+// siblings, then pass `r.m` through a generic free function. The Map snapshot
+// alias stays leak-safe while the root block and sibling nested objects must
+// release every pass under the 128 MiB cap.
+import std::map;
+
+struct Leaf {
+    pub var a: Int,
+    pub var b: Int,
+    pub var c: Int,
+    pub var d: Int,
+    pub var e: Int,
+    pub var f: Int,
+    pub var g: Int,
+    pub var h: Int,
+}
+
+struct Root {
+    pub var m: Map<Int, Int>,
+    pub var leaf1: Leaf,
+    pub var leaf2: Leaf,
+    pub var leaf3: Leaf,
+    pub var tag: Int,
+}
+
+fn keep<T>(x: T) -> T {
+    return x;
+}
+
+fn main() -> Unit {
+    let shared: Map<Int, Int> = Map::new();
+    shared.insert(1, 2);
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let r = Root {
+            m: shared,
+            leaf1: Leaf { a: i, b: i, c: i, d: i, e: i, f: i, g: i, h: i },
+            leaf2: Leaf { a: i, b: i, c: i, d: i, e: i, f: i, g: i, h: i },
+            leaf3: Leaf { a: i, b: i, c: i, d: i, e: i, f: i, g: i, h: i },
+            tag: i,
+        };
+        let m2: Map<Int, Int> = keep(r.m);
+        sum += m2.len() + m2.get(1).unwrap() + r.tag
+            + r.leaf1.a + r.leaf2.b + r.leaf3.c;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}
