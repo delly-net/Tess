@@ -1,0 +1,161 @@
+// v0.5 M23C 61st slice: non-replaced nested object field writes whose target
+// type carries no `Map` only drop the target field slot from the nested ledger
+// (the overwritten old subtree leaks safely), so the root object, parent and
+// sibling slots still release. `Map`-carrying targets keep the whole-root
+// escape so the root-owned map snapshot is never released.
+
+import std::map;
+
+struct Leaf {
+    pub var a: Int,
+    pub var b: Int,
+}
+
+struct Bulk {
+    pub var x: Int,
+    pub var y: Int,
+}
+
+struct Mid {
+    pub var leaf: Leaf,
+    pub var other: Bulk,
+    pub var tag: Int,
+}
+
+struct Root {
+    pub var mid: Mid,
+    pub var other: Bulk,
+    pub var tag: Int,
+}
+
+struct Holder {
+    pub var leaf: Leaf,
+    pub var other: Bulk,
+    pub var tag: Int,
+}
+
+struct MapLeaf {
+    pub var m: Map<String, Int>,
+    pub var tag: Int,
+}
+
+struct MapRoot {
+    pub var item: MapLeaf,
+    pub var bulk: Bulk,
+}
+
+fn make_leaf(a: Int, b: Int) -> Leaf {
+    return Leaf { a: a, b: b };
+}
+
+fn main() -> Unit {
+    // 1. Direct field write from a borrowed field projection (non-replaced).
+    {
+        var src = Holder {
+            leaf: Leaf { a: 1, b: 2 },
+            other: Bulk { x: 3, y: 4 },
+            tag: 5,
+        };
+        var dst = Holder {
+            leaf: Leaf { a: 6, b: 7 },
+            other: Bulk { x: 8, y: 9 },
+            tag: 10,
+        };
+        dst.leaf = src.leaf;
+        print(format("direct {} {}\n", dst.leaf.a + dst.leaf.b, dst.tag));
+    }
+
+    // 2. Nested path field write from a borrowed field projection.
+    {
+        var src = Root {
+            mid: Mid {
+                leaf: Leaf { a: 11, b: 12 },
+                other: Bulk { x: 13, y: 14 },
+                tag: 15,
+            },
+            other: Bulk { x: 16, y: 17 },
+            tag: 18,
+        };
+        var dst = Root {
+            mid: Mid {
+                leaf: Leaf { a: 19, b: 20 },
+                other: Bulk { x: 21, y: 22 },
+                tag: 23,
+            },
+            other: Bulk { x: 24, y: 25 },
+            tag: 26,
+        };
+        dst.mid.leaf = src.mid.leaf;
+        print(format("nested {} {}\n", dst.mid.leaf.a + dst.mid.leaf.b,
+            dst.mid.tag + dst.other.x));
+    }
+
+    // 3. Field write from a borrowed binding (non-fresh path right-hand side).
+    {
+        var dst = Root {
+            mid: Mid {
+                leaf: Leaf { a: 30, b: 31 },
+                other: Bulk { x: 32, y: 33 },
+                tag: 34,
+            },
+            other: Bulk { x: 35, y: 36 },
+            tag: 37,
+        };
+        let borrowed = Leaf { a: 38, b: 39 };
+        dst.mid.leaf = borrowed;
+        print(format("binding {} {}\n", dst.mid.leaf.a + dst.mid.leaf.b,
+            dst.tag));
+    }
+
+    // 4. Field write from a call result (non-fresh right-hand side).
+    {
+        var dst = Root {
+            mid: Mid {
+                leaf: Leaf { a: 40, b: 41 },
+                other: Bulk { x: 42, y: 43 },
+                tag: 44,
+            },
+            other: Bulk { x: 45, y: 46 },
+            tag: 47,
+        };
+        dst.mid.leaf = make_leaf(48, 49);
+        print(format("call {} {}\n", dst.mid.leaf.a + dst.mid.leaf.b,
+            dst.mid.tag));
+    }
+
+    // 5. Fresh constructor replacement still frees the old subtree and
+    // registers the new slots.
+    {
+        var dst = Root {
+            mid: Mid {
+                leaf: Leaf { a: 50, b: 51 },
+                other: Bulk { x: 52, y: 53 },
+                tag: 54,
+            },
+            other: Bulk { x: 55, y: 56 },
+            tag: 57,
+        };
+        dst.mid.leaf = Leaf { a: 58, b: 59 };
+        print(format("fresh {} {}\n", dst.mid.leaf.a + dst.mid.leaf.b,
+            dst.other.y));
+    }
+
+    // 6. Map-carrying target field keeps the whole-root escape fallback.
+    {
+        var src = MapRoot {
+            item: MapLeaf { m: map::new(), tag: 60 },
+            bulk: Bulk { x: 61, y: 62 },
+        };
+        map::insert(src.item.m, "k", 63);
+        var dst = MapRoot {
+            item: MapLeaf { m: map::new(), tag: 64 },
+            bulk: Bulk { x: 65, y: 66 },
+        };
+        dst.item = src.item;
+        print(format("map {} {}\n", dst.item.tag,
+            map::get(dst.item.m, "k").unwrap()));
+    }
+
+    print("done\n");
+    return;
+}

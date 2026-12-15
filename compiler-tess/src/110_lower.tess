@@ -12510,7 +12510,16 @@ pub fn lower_assign(
                                     place.ty, owned);
                             } else {
                                 self.mark_object_arg_escape(value);
-                                self.mark_struct_escape(target);
+                                // Only Map-carrying types need the root-owned
+                                // map snapshot escape; a plain object field
+                                // is dropped from the nested ledger below by
+                                // mark_nested_escape(target) (v0.5 M23C 61st
+                                // slice).
+                                if (!(is_object_value_ty(place.ty)
+                                    && !self.aggregate_carries_map_ty(
+                                        place.ty))) {
+                                    self.mark_struct_escape(target);
+                                }
                                 self.mark_array_escape(value);
                                 let owned = value_expr_owned(value, place.ty);
                                 stored = self.store_carried_value(stored,

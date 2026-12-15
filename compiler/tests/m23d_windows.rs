@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.114.0"),
+        stage1_version.contains("0.5.115.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -4106,5 +4106,117 @@ fn bootstrap_container_escape_releases_under_memory_cap() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sum 1499998500000\n"
+    );
+}
+
+
+// ---------------------------------------------------------------------------
+// M23C sixty-first slice: non-replaced nested field write target escape
+// ---------------------------------------------------------------------------
+
+fn nested_field_write_escape_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_field_write_escape.tess")
+}
+
+fn nested_field_write_escape_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_field_write_escape_memory.tess")
+}
+
+const NESTED_FIELD_WRITE_ESCAPE_OUTPUT: &str = "direct 3 10\nnested 23 47\n\
+binding 77 37\ncall 97 44\nfresh 117 56\nmap 60 63\ndone\n";
+
+#[test]
+fn bootstrap_nested_field_write_escape_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("nested-field-write-escape");
+    let source = nested_field_write_escape_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the nested field write escape fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap nested field write escape build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap nested field write escape app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), NESTED_FIELD_WRITE_ESCAPE_OUTPUT);
+}
+
+#[test]
+fn bootstrap_nested_field_write_escape_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("nested-field-write-escape-memory");
+    let source = nested_field_write_escape_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap nested field write escape memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 1M loop iterations each construct a Root with several sibling Bulk
+    // objects and overwrite `r.mid.leaf` with a borrowed field projection. The
+    // root, parent and siblings must release every pass; only the overwritten
+    // old leaf leaks under the 128 MiB cap.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 2500004500000\n"
     );
 }

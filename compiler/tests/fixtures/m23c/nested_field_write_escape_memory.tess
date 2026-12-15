@@ -1,0 +1,66 @@
+// v0.5 M23C 61st slice memory fixture: 1M iterations each construct a
+// loop-scoped root with several sibling Bulk objects and overwrite
+// `r.mid.leaf` with a borrowed field projection. Only the overwritten old leaf
+// leaks; the root, parent and sibling bulk objects release every pass. Without
+// slot-precise non-replaced field writes the whole root leaks every pass and
+// exceeds 128 MiB.
+
+struct Leaf {
+    pub var a: Int,
+}
+
+struct Bulk {
+    pub var a: Int,
+    pub var b: Int,
+    pub var c: Int,
+    pub var d: Int,
+}
+
+struct Mid {
+    pub var leaf: Leaf,
+    pub var b1: Bulk,
+    pub var b2: Bulk,
+    pub var b3: Bulk,
+    pub var tag: Int,
+}
+
+struct Root {
+    pub var mid: Mid,
+    pub var outer: Bulk,
+    pub var tag: Int,
+}
+
+fn main() -> Unit {
+    let src = Root {
+        mid: Mid {
+            leaf: Leaf { a: 7 },
+            b1: Bulk { a: 0, b: 0, c: 0, d: 0 },
+            b2: Bulk { a: 0, b: 0, c: 0, d: 0 },
+            b3: Bulk { a: 0, b: 0, c: 0, d: 0 },
+            tag: 0,
+        },
+        outer: Bulk { a: 0, b: 0, c: 0, d: 0 },
+        tag: 0,
+    };
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: i },
+                b1: Bulk { a: i, b: i, c: i, d: i },
+                b2: Bulk { a: i, b: i, c: i, d: i },
+                b3: Bulk { a: i, b: i, c: i, d: i },
+                tag: i,
+            },
+            outer: Bulk { a: i, b: i, c: i, d: i },
+            tag: i,
+        };
+        r.mid.leaf = src.mid.leaf;
+        sum += r.mid.leaf.a + r.mid.tag + r.mid.b1.a + r.mid.b2.b
+            + r.mid.b3.c + r.outer.d;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

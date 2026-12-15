@@ -3441,11 +3441,19 @@ impl<'a> Lowerer<'a> {
                     value = self.store_carried_value(value, &ty, owned);
                 } else {
                     // The container owns a leaked-safe reference; mutable
-                    // struct sources and the assigned-to root escape so their
-                    // snapshots are never released while the container may
-                    // still alias them.
+                    // struct sources escape. The assigned-to root only keeps
+                    // the whole-binding escape for `Map`-carrying types (its
+                    // map leaf snapshot is root-owned) and non-object targets;
+                    // an object field without carried `Map` is dropped from
+                    // the nested ledger below by `mark_nested_escape(target)`
+                    // so the root and sibling slots still release (v0.5 M23C
+                    // 61st slice).
                     self.mark_object_arg_escape(&item.value);
-                    self.mark_struct_escape(&item.target);
+                    if !(self.is_object_value(&ty)
+                        && !self.aggregate_carries_map(&ty))
+                    {
+                        self.mark_struct_escape(&item.target);
+                    }
                     self.mark_array_escape(&item.value);
                     let owned = self.value_expr_owned(&item.value, &ty);
                     value = self.store_carried_value(value, &ty, owned);

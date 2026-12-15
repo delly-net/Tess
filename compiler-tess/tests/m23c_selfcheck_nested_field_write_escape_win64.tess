@@ -1,0 +1,46 @@
+/// M23C sixty-first-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/nested_field_write_escape.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 61st slice: non-replaced nested object field writes whose target\n// type carries no `Map` only drop the target field slot from the nested ledger\n// (the overwritten old subtree leaks safely), so the root object, parent and\n// sibling slots still release. `Map`-carrying targets keep the whole-root\n// escape so the root-owned map snapshot is never released.\n\nimport std::map;\n\nstruct Leaf {\n    pub var a: Int,\n    pub var b: Int,\n}\n\nstruct Bulk {\n    pub var x: Int,\n    pub var y: Int,\n}\n\nstruct Mid {\n    pub var leaf: Leaf,\n    pub var other: Bulk,\n    pub var tag: Int,\n}\n\nstruct Root {\n    pub var mid: Mid,\n    pub var other: Bulk,\n    pub var tag: Int,\n}\n\nstruct Holder {\n    pub var leaf: Leaf,\n    pub var other: Bulk,\n    pub var tag: Int,\n}\n\nstruct MapLeaf {\n    pub var m: Map<String, Int>,\n    pub var tag: Int,\n}\n\nstruct MapRoot {\n    pub var item: MapLeaf,\n    pub var bulk: Bulk,\n}\n\nfn make_leaf(a: Int, b: Int) -> Leaf {\n    return Leaf { a: a, b: b };\n}\n\nfn main() -> Unit {\n    // 1. Direct field write from a borrowed field projection (non-replaced).\n    {\n        var src = Holder {\n            leaf: Leaf { a: 1, b: 2 },\n            other: Bulk { x: 3, y: 4 },\n            tag: 5,\n        };\n        var dst = Holder {\n            leaf: Leaf { a: 6, b: 7 },\n            other: Bulk { x: 8, y: 9 },\n            tag: 10,\n        };\n        dst.leaf = src.leaf;\n        print(format(\"direct {} {}\\n\", dst.leaf.a + dst.leaf.b, dst.tag));\n    }\n\n    // 2. Nested path field write from a borrowed field projection.\n    {\n        var src = Root {\n            mid: Mid {\n                leaf: Leaf { a: 11, b: 12 },\n                other: Bulk { x: 13, y: 14 },\n                tag: 15,\n            },\n            other: Bulk { x: 16, y: 17 },\n            tag: 18,\n        };\n        var dst = Root {\n            mid: Mid {\n                leaf: Leaf { a: 19, b: 20 },\n                other: Bulk { x: 21, y: 22 },\n                tag: 23,\n            },\n            other: Bulk { x: 24, y: 25 },\n            tag: 26,\n        };\n        dst.mid.leaf = src.mid.leaf;\n        print(format(\"nested {} {}\\n\", dst.mid.leaf.a + dst.mid.leaf.b,\n            dst.mid.tag + dst.other.x));\n    }\n\n    // 3. Field write from a borrowed binding (non-fresh path right-hand side).\n    {\n        var dst = Root {\n            mid: Mid {\n                leaf: Leaf { a: 30, b: 31 },\n                other: Bulk { x: 32, y: 33 },\n                tag: 34,\n            },\n            other: Bulk { x: 35, y: 36 },\n            tag: 37,\n        };\n        let borrowed = Leaf { a: 38, b: 39 };\n        dst.mid.leaf = borrowed;\n        print(format(\"binding {} {}\\n\", dst.mid.leaf.a + dst.mid.leaf.b,\n            dst.tag));\n    }\n\n    // 4. Field write from a call result (non-fresh right-hand side).\n    {\n        var dst = Root {\n            mid: Mid {\n                leaf: Leaf { a: 40, b: 41 },\n                other: Bulk { x: 42, y: 43 },\n                tag: 44,\n            },\n            other: Bulk { x: 45, y: 46 },\n            tag: 47,\n        };\n        dst.mid.leaf = make_leaf(48, 49);\n        print(format(\"call {} {}\\n\", dst.mid.leaf.a + dst.mid.leaf.b,\n            dst.mid.tag));\n    }\n\n    // 5. Fresh constructor replacement still frees the old subtree and\n    // registers the new slots.\n    {\n        var dst = Root {\n            mid: Mid {\n                leaf: Leaf { a: 50, b: 51 },\n                other: Bulk { x: 52, y: 53 },\n                tag: 54,\n            },\n            other: Bulk { x: 55, y: 56 },\n            tag: 57,\n        };\n        dst.mid.leaf = Leaf { a: 58, b: 59 };\n        print(format(\"fresh {} {}\\n\", dst.mid.leaf.a + dst.mid.leaf.b,\n            dst.other.y));\n    }\n\n    // 6. Map-carrying target field keeps the whole-root escape fallback.\n    {\n        var src = MapRoot {\n            item: MapLeaf { m: map::new(), tag: 60 },\n            bulk: Bulk { x: 61, y: 62 },\n        };\n        map::insert(src.item.m, \"k\", 63);\n        var dst = MapRoot {\n            item: MapLeaf { m: map::new(), tag: 64 },\n            bulk: Bulk { x: 65, y: 66 },\n        };\n        dst.item = src.item;\n        print(format(\"map {} {}\\n\", dst.item.tag,\n            map::get(dst.item.m, \"k\").unwrap()));\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
