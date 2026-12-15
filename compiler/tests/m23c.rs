@@ -9681,3 +9681,164 @@ fn bootstrap_array_field_return_releases_under_memory_cap() {
         "sum 250001000000\n"
     );
 }
+
+
+// ---------------------------------------------------------------------------
+// M23C sixty-sixth slice: Option/Result payload-array extraction return copies
+// the shell
+// ---------------------------------------------------------------------------
+fn array_payload_return_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("array_payload_return.tess")
+}
+
+fn array_payload_return_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("array_payload_return_memory.tess")
+}
+
+const ARRAY_PAYLOAD_RETURN_OUTPUT: &str = "unwrap 3 1 2 3\nok 2 12 13\nerr 3 23 24 25\nparen 2 34 35\nfield 3 45 46 47\nfielderr 3 256 257 258\nnested 2 7 8 10\nwords 3 alpha beta gamma\nsibling 3 69 70 71\ndone\n";
+
+#[test]
+fn bootstrap_array_payload_return_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-payload-return-mir");
+    let source = array_payload_return_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the array payload return fixture"
+    );
+}
+
+#[test]
+fn bootstrap_array_payload_return_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-payload-return-asm");
+    let source = array_payload_return_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the array payload return fixture"
+    );
+}
+
+#[test]
+fn bootstrap_array_payload_return_win64_asm_matches_reference() {
+    let dir = temp_dir("array-payload-return-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver(
+        "m23c_selfcheck_array_payload_return_win64.tess",
+        &driver,
+    );
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(
+        &array_payload_return_fixture(),
+        "x86_64-pc-windows-msvc",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the array payload return fixture"
+    );
+}
+
+#[test]
+fn bootstrap_array_payload_return_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-payload-return-run");
+    let source = array_payload_return_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, ARRAY_PAYLOAD_RETURN_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        ARRAY_PAYLOAD_RETURN_OUTPUT
+    );
+}
+
+#[test]
+fn bootstrap_array_payload_return_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-payload-return-deterministic");
+    let source = array_payload_return_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(
+        first_mir, second_mir,
+        "bootstrap MIR is not deterministic"
+    );
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+#[test]
+fn bootstrap_array_payload_return_releases_under_memory_cap() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-payload-return-memory");
+    let source = array_payload_return_memory_fixture();
+    let app = dir.join("app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 500k loop iterations each construct a loop-local Option<[Int]> and
+    // return the payload array through unwrap(). The shell is cloned before
+    // the Option releases its payload shell every pass under the 128 MiB cap.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 500004000000\n"
+    );
+}

@@ -3029,6 +3029,34 @@ impl<'a> Lowerer<'a> {
         Ok(payload)
     }
 
+    /// True when `expr` extracts an array payload from an `Option`/`Result`
+    /// receiver via `unwrap`/`unwrap_err` (v0.5 M23C 66th slice). Returning
+    /// the extracted array aliases the enum's payload shell, which the source
+    /// binding releases on return, so the return value must be copied first.
+    fn array_payload_extract_expr(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } if args.is_empty()
+                && matches!(method.name.as_str(), "unwrap" | "unwrap_err") =>
+            {
+                self.expr_ty(receiver, None)
+                    .as_ref()
+                    .and_then(option_result_enum_base)
+                    .is_some()
+                    || self
+                        .actual_ty(receiver)
+                        .as_ref()
+                        .and_then(option_result_enum_base)
+                        .is_some()
+            }
+            ExprKind::Paren(inner) => self.array_payload_extract_expr(inner),
+            _ => false,
+        }
+    }
+
     // -- statements --------------------------------------------------------
 
     fn lower_block(&mut self, block: &Block, new_scope: bool) -> Result<(), Diagnostic> {
@@ -3200,8 +3228,10 @@ impl<'a> Lowerer<'a> {
                         // Returning a direct array local transfers the
                         // binding's shell reference to the caller (v0.5 M23C
                         // 43rd slice); a field/index projection borrows the
-                        // container's shell, so copy the array value before the
-                        // source binding releases it (v0.5 M23C 65th slice).
+                        // container's shell and an Option/Result payload
+                        // extraction aliases the enum's payload shell, so copy
+                        // the array value before the source binding releases
+                        // it (v0.5 M23C 65th/66th slices).
                         if self.is_array_value(&hint) {
                             let mut transferred = false;
                             if let ExprKind::Path(path) = &expr.kind {
@@ -3218,7 +3248,8 @@ impl<'a> Lowerer<'a> {
                             }
                             if !transferred
                                 && !self.aggregate_carries_map(&hint)
-                                && array_projection_expr(expr)
+                                && (array_projection_expr(expr)
+                                    || self.array_payload_extract_expr(expr))
                             {
                                 value = self.clone_array_value(value, &hint);
                             }

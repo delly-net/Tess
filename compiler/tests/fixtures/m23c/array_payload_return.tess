@@ -1,0 +1,93 @@
+// v0.5 M23C 66th slice: returning an array value extracted from an
+// Option/Result receiver (`unwrap`/`unwrap_err`) copies the 16-byte array
+// shell (tess_array_clone) before the source binding releases the enum object
+// and its direct array payload shell, so the returned array stays valid while
+// the local Option/Result still releases.
+struct Holder {
+    pub var opt: Option<[Int]>,
+    pub var res: Result<Int, [Int]>,
+    pub var tag: Int,
+}
+
+struct Big {
+    pub var arr: [Int],
+    pub var other: [Int],
+    pub var tag: Int,
+}
+
+fn make_unwrap(v: Int) -> [Int] {
+    let o: Option<[Int]> = some([v, v + 1, v + 2]);
+    return o.unwrap();
+}
+
+fn make_ok_unwrap(v: Int) -> [Int] {
+    let r: Result<[Int], Int> = ok([v + 10, v + 11]);
+    return r.unwrap();
+}
+
+fn make_err_unwrap(v: Int) -> [Int] {
+    let r: Result<Int, [Int]> = err([v + 20, v + 21, v + 22]);
+    return r.unwrap_err();
+}
+
+fn make_paren(v: Int) -> [Int] {
+    let o: Option<[Int]> = some([v + 30, v + 31]);
+    return (o.unwrap());
+}
+
+fn make_field_unwrap(v: Int) -> [Int] {
+    let h = Holder {
+        opt: some([v + 40, v + 41, v + 42]),
+        res: err([v + 140, v + 141]),
+        tag: v,
+    };
+    return h.opt.unwrap();
+}
+
+fn make_field_err(v: Int) -> [Int] {
+    let h = Holder {
+        opt: some([v + 50, v + 51]),
+        res: err([v + 250, v + 251, v + 252]),
+        tag: v,
+    };
+    return h.res.unwrap_err();
+}
+
+fn make_nested(v: Int) -> [[Int]] {
+    let o: Option<[[Int]]> = some([[v, v + 1], [v + 2, v + 3]]);
+    return o.unwrap();
+}
+
+fn make_words(v: Int) -> [String] {
+    let o: Option<[String]> = some(["alpha", "beta", "gamma"]);
+    return o.unwrap();
+}
+
+fn make_sibling(v: Int) -> [Int] {
+    let b = Big { arr: [v + 300, v + 301], other: [v + 400], tag: v };
+    let o: Option<[Int]> = some([v + 60, v + 61, v + 62]);
+    return o.unwrap();
+}
+
+fn main() -> Unit {
+    let u = make_unwrap(1);
+    let okv = make_ok_unwrap(2);
+    let er = make_err_unwrap(3);
+    let p = make_paren(4);
+    let fu = make_field_unwrap(5);
+    let fe = make_field_err(6);
+    let n = make_nested(7);
+    let w = make_words(8);
+    let s = make_sibling(9);
+    print(format("unwrap {} {} {} {}\n", u.len(), u[0], u[1], u[2]));
+    print(format("ok {} {} {}\n", okv.len(), okv[0], okv[1]));
+    print(format("err {} {} {} {}\n", er.len(), er[0], er[1], er[2]));
+    print(format("paren {} {} {}\n", p.len(), p[0], p[1]));
+    print(format("field {} {} {} {}\n", fu.len(), fu[0], fu[1], fu[2]));
+    print(format("fielderr {} {} {} {}\n", fe.len(), fe[0], fe[1], fe[2]));
+    print(format("nested {} {} {} {}\n", n.len(), n[0][0], n[0][1], n[1][1]));
+    print(format("words {} {} {} {}\n", w.len(), w[0], w[1], w[2]));
+    print(format("sibling {} {} {} {}\n", s.len(), s[0], s[1], s[2]));
+    print("done\n");
+    return;
+}

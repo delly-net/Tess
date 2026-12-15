@@ -1,0 +1,22 @@
+// v0.5 M23C 66th slice memory fixture: 500k iterations each construct a
+// loop-local Option<[Int]> payload array, return the array extracted through
+// `unwrap()` (cloned before the Option releases its payload shell), and read
+// the returned array. The Option block and payload shell release every pass
+// so the process stays under the 128 MiB cap; only the call-returned array
+// shell/buffer (existing call-result boundary) remains per call.
+fn make_arr(v: Int) -> [Int] {
+    let o: Option<[Int]> = some([v, v + 1, v + 2, v + 3]);
+    return o.unwrap();
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 500000) {
+        let a = make_arr(i);
+        sum += a.len() + a[0] + a[1] + a[2] + a[3];
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

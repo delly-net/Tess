@@ -1,0 +1,46 @@
+/// M23C sixty-sixth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/array_payload_return.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 66th slice: returning an array value extracted from an\n// Option/Result receiver (`unwrap`/`unwrap_err`) copies the 16-byte array\n// shell (tess_array_clone) before the source binding releases the enum object\n// and its direct array payload shell, so the returned array stays valid while\n// the local Option/Result still releases.\nstruct Holder {\n    pub var opt: Option<[Int]>,\n    pub var res: Result<Int, [Int]>,\n    pub var tag: Int,\n}\n\nstruct Big {\n    pub var arr: [Int],\n    pub var other: [Int],\n    pub var tag: Int,\n}\n\nfn make_unwrap(v: Int) -> [Int] {\n    let o: Option<[Int]> = some([v, v + 1, v + 2]);\n    return o.unwrap();\n}\n\nfn make_ok_unwrap(v: Int) -> [Int] {\n    let r: Result<[Int], Int> = ok([v + 10, v + 11]);\n    return r.unwrap();\n}\n\nfn make_err_unwrap(v: Int) -> [Int] {\n    let r: Result<Int, [Int]> = err([v + 20, v + 21, v + 22]);\n    return r.unwrap_err();\n}\n\nfn make_paren(v: Int) -> [Int] {\n    let o: Option<[Int]> = some([v + 30, v + 31]);\n    return (o.unwrap());\n}\n\nfn make_field_unwrap(v: Int) -> [Int] {\n    let h = Holder {\n        opt: some([v + 40, v + 41, v + 42]),\n        res: err([v + 140, v + 141]),\n        tag: v,\n    };\n    return h.opt.unwrap();\n}\n\nfn make_field_err(v: Int) -> [Int] {\n    let h = Holder {\n        opt: some([v + 50, v + 51]),\n        res: err([v + 250, v + 251, v + 252]),\n        tag: v,\n    };\n    return h.res.unwrap_err();\n}\n\nfn make_nested(v: Int) -> [[Int]] {\n    let o: Option<[[Int]]> = some([[v, v + 1], [v + 2, v + 3]]);\n    return o.unwrap();\n}\n\nfn make_words(v: Int) -> [String] {\n    let o: Option<[String]> = some([\"alpha\", \"beta\", \"gamma\"]);\n    return o.unwrap();\n}\n\nfn make_sibling(v: Int) -> [Int] {\n    let b = Big { arr: [v + 300, v + 301], other: [v + 400], tag: v };\n    let o: Option<[Int]> = some([v + 60, v + 61, v + 62]);\n    return o.unwrap();\n}\n\nfn main() -> Unit {\n    let u = make_unwrap(1);\n    let okv = make_ok_unwrap(2);\n    let er = make_err_unwrap(3);\n    let p = make_paren(4);\n    let fu = make_field_unwrap(5);\n    let fe = make_field_err(6);\n    let n = make_nested(7);\n    let w = make_words(8);\n    let s = make_sibling(9);\n    print(format(\"unwrap {} {} {} {}\\n\", u.len(), u[0], u[1], u[2]));\n    print(format(\"ok {} {} {}\\n\", okv.len(), okv[0], okv[1]));\n    print(format(\"err {} {} {} {}\\n\", er.len(), er[0], er[1], er[2]));\n    print(format(\"paren {} {} {}\\n\", p.len(), p[0], p[1]));\n    print(format(\"field {} {} {} {}\\n\", fu.len(), fu[0], fu[1], fu[2]));\n    print(format(\"fielderr {} {} {} {}\\n\", fe.len(), fe[0], fe[1], fe[2]));\n    print(format(\"nested {} {} {} {}\\n\", n.len(), n[0][0], n[0][1], n[1][1]));\n    print(format(\"words {} {} {} {}\\n\", w.len(), w[0], w[1], w[2]));\n    print(format(\"sibling {} {} {} {}\\n\", s.len(), s[0], s[1], s[2]));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

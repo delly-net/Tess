@@ -5743,6 +5743,29 @@ fn array_projection_expr(expr: ast::Expr) -> Bool {
     return false;
 }
 
+/// True when `ty` is an `Option`/`Result` enum value, walking up to three
+/// pointer layers like the reference `option_result_enum_base` (v0.5 M23C
+/// 66th slice).
+fn is_option_result_ty(ty: mir::MirTy) -> Bool {
+    var cur = ty;
+    var depth = 0;
+    while (depth < 3) {
+        match (cur) {
+            case MPtr(inner) => { cur = inner; }
+            default => { return false; }
+        }
+        match (cur) {
+            case MEnum(name) => {
+                let base = enum_base_name(name);
+                return base == "Option" || base == "Result";
+            }
+            default => {}
+        }
+        depth = depth + 1;
+    }
+    return false;
+}
+
 /// A `[Map]` value produced by a call/method (`slice`) or literal owns a fresh
 /// shell/buffer reference; a path/field/index read is borrowed (M23C 39th).
 fn array_expr_owned(expr: ast::Expr) -> Bool {
@@ -13790,6 +13813,40 @@ pub fn lower_pattern_chain(
     return;
 }
 
+/// True when `expr` extracts an array payload from an `Option`/`Result`
+/// receiver via `unwrap`/`unwrap_err` (v0.5 M23C 66th slice).
+pub fn array_payload_extract_expr(self: &Self, expr: ast::Expr) -> Bool {
+    match (expr.kind) {
+        case EMethod(receiver, method, args) => {
+            if (args.len() == 0
+                && (method.name == "unwrap" || method.name == "unwrap_err")) {
+                match (self.expr_ty(receiver, none)) {
+                    case some(ty) => {
+                        if (is_option_result_ty(ty)) {
+                            return true;
+                        }
+                    }
+                    case none => {}
+                }
+                match (self.actual_ty(receiver)) {
+                    case some(ty) => {
+                        if (is_option_result_ty(ty)) {
+                            return true;
+                        }
+                    }
+                    case none => {}
+                }
+            }
+            return false;
+        }
+        case EParen(inner) => {
+            return self.array_payload_extract_expr(inner);
+        }
+        default => {}
+    }
+    return false;
+}
+
 pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit {
     match (value) {
         case some(item) => {
@@ -13820,9 +13877,10 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                     }
                     // Returning a direct array local transfers the binding's
                     // shell reference to the caller (v0.5 M23C 43rd slice); a
-                    // field/index projection borrows the container's shell, so
-                    // copy the array value before the source releases it
-                    // (v0.5 M23C 65th slice).
+                    // field/index projection borrows the container's shell and
+                    // an Option/Result payload extraction aliases the enum's
+                    // payload shell, so copy the array value before the source
+                    // releases it (v0.5 M23C 65th/66th slices).
                     if (is_array_value_ty(ret)) {
                         var transferred = false;
                         match (item.kind) {
@@ -13844,7 +13902,8 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                         }
                         if (!transferred
                             && !self.aggregate_carries_map_ty(ret)
-                            && array_projection_expr(item)) {
+                            && (array_projection_expr(item)
+                                || self.array_payload_extract_expr(item))) {
                             result = self.clone_array_value(result, ret);
                         }
                     }
