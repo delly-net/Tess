@@ -3029,10 +3029,71 @@ impl<'a> Lowerer<'a> {
         Ok(payload)
     }
 
+    /// True when `expr` has a static or actual `Option`/`Result` type
+    /// (v0.5 M23C 69th slice). Mirrors the reference receiver check used by
+    /// payload extraction ownership.
+    fn is_option_result_expr(&self, expr: &Expr) -> bool {
+        self.expr_ty(expr, None)
+            .as_ref()
+            .and_then(option_result_enum_base)
+            .is_some()
+            || self
+                .actual_ty(expr)
+                .as_ref()
+                .and_then(option_result_enum_base)
+                .is_some()
+    }
+
+    /// True when `expr` yields a caller-owned array shell from an
+    /// `Option`/`Result` payload extraction without aliasing a binding
+    /// (v0.5 M23C 69th slice). A zero-argument `unwrap`/`unwrap_err` on a
+    /// non-`Option`/`Result` receiver is an ordinary user method (fresh
+    /// shell); an `Option`/`Result` receiver (or `?` operand) transfers the
+    /// payload shell only when it is itself a fresh temporary constructor
+    /// expression with no binding alias.
+    fn fresh_payload_extract_owned(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } if args.is_empty()
+                && matches!(method.name.as_str(), "unwrap" | "unwrap_err") =>
+            {
+                if !self.is_option_result_expr(receiver) {
+                    return true;
+                }
+                self.fresh_object_expr(receiver)
+            }
+            ExprKind::Try(inner) => {
+                self.is_option_result_expr(inner)
+                    && self.fresh_object_expr(inner)
+            }
+            ExprKind::Paren(inner) => {
+                self.fresh_payload_extract_owned(inner)
+            }
+            _ => false,
+        }
+    }
+
+    /// True when `expr` is a `?` extracting an array payload from a fresh
+    /// temporary `Option`/`Result` constructor (v0.5 M23C 69th slice).
+    fn owned_try_array_expr(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Try(inner) => {
+                self.is_option_result_expr(inner)
+                    && self.fresh_object_expr(inner)
+            }
+            ExprKind::Paren(inner) => self.owned_try_array_expr(inner),
+            _ => false,
+        }
+    }
+
     /// True when `expr` extracts an array payload from an `Option`/`Result`
     /// receiver via `unwrap`/`unwrap_err` (v0.5 M23C 66th slice). Returning
     /// the extracted array aliases the enum's payload shell, which the source
-    /// binding releases on return, so the return value must be copied first.
+    /// binding releases on return, so the return value must be copied first
+    /// unless the receiver is a fresh temporary (69th slice).
     fn array_payload_extract_expr(&self, expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::MethodCall {
@@ -3042,15 +3103,7 @@ impl<'a> Lowerer<'a> {
             } if args.is_empty()
                 && matches!(method.name.as_str(), "unwrap" | "unwrap_err") =>
             {
-                self.expr_ty(receiver, None)
-                    .as_ref()
-                    .and_then(option_result_enum_base)
-                    .is_some()
-                    || self
-                        .actual_ty(receiver)
-                        .as_ref()
-                        .and_then(option_result_enum_base)
-                        .is_some()
+                self.is_option_result_expr(receiver)
             }
             ExprKind::Paren(inner) => self.array_payload_extract_expr(inner),
             _ => false,
@@ -3252,6 +3305,7 @@ impl<'a> Lowerer<'a> {
                                 && !self.aggregate_carries_map(&hint)
                                 && (array_projection_expr(expr)
                                     || self.array_payload_extract_expr(expr))
+                                && !self.fresh_payload_extract_owned(expr)
                             {
                                 value = self.clone_array_value(value, &hint);
                             }
@@ -6144,10 +6198,10 @@ impl<'a> Lowerer<'a> {
     fn array_expr_owned(&self, expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Call { .. }
-            | ExprKind::MethodCall { .. }
             | ExprKind::Array(_)
-            | ExprKind::ArrayRepeat { .. }
-            | ExprKind::Try(_) => true,
+            | ExprKind::ArrayRepeat { .. } => true,
+            ExprKind::MethodCall { .. } => self.owned_call_array_expr(expr),
+            ExprKind::Try(_) => self.owned_try_array_expr(expr),
             ExprKind::Paren(inner) => self.array_expr_owned(inner),
             _ => false,
         }
@@ -6413,19 +6467,25 @@ impl<'a> Lowerer<'a> {
     }
 
     /// True when `expr` is a function or method call yielding a fresh
-    /// caller-owned array shell (v0.5 M23C 67th/68th slices). Array value
+    /// caller-owned array shell (v0.5 M23C 67th/68th/69th slices). Array value
     /// parameters are cloned by every callee (including lambdas, 68th slice)
     /// and array returns transfer their local shell or copy projections and
     /// payload extractions (65th/66th slices), so direct and indirect call
-    /// results own their shell and buffer reference. `Option`/`Result` payload
-    /// extraction (`unwrap`/`unwrap_err`) aliases the enum payload shell and
-    /// stays excluded.
+    /// results own their shell and buffer reference. Zero-argument
+    /// `unwrap`/`unwrap_err` calls are owned only for non-`Option`/`Result`
+    /// receivers (user methods) or fresh temporary constructors; binding/field/
+    /// call receivers keep the conservative cloned path (69th slice).
     fn owned_call_array_expr(&self, expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Call { .. } => true,
             ExprKind::MethodCall { method, args, .. } => {
-                !(args.is_empty()
-                    && matches!(method.name.as_str(), "unwrap" | "unwrap_err"))
+                if args.is_empty()
+                    && matches!(method.name.as_str(), "unwrap" | "unwrap_err")
+                {
+                    self.fresh_payload_extract_owned(expr)
+                } else {
+                    true
+                }
             }
             ExprKind::Paren(inner) => self.owned_call_array_expr(inner),
             _ => false,
@@ -6433,7 +6493,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn fresh_array_shell_expr(&self, expr: &Expr) -> bool {
-        self.fresh_array_expr(expr) || self.owned_call_array_expr(expr)
+        self.fresh_array_expr(expr)
+            || self.owned_call_array_expr(expr)
+            || self.owned_try_array_expr(expr)
     }
 
     /// Collect the caller-owned 16-byte shells created by fresh array
@@ -6496,8 +6558,10 @@ impl<'a> Lowerer<'a> {
             ExprKind::Call { .. } | ExprKind::MethodCall { .. } => {
                 self.owned_call_array_expr(expr)
             }
-            // `?` extracts an enum payload alias; the source keeps ownership.
-            ExprKind::Try(_) => false,
+            // `?` extracts an enum payload alias; only a fresh temporary
+            // constructor transfers the payload shell to this binding
+            // (v0.5 M23C 69th slice).
+            ExprKind::Try(_) => self.owned_try_array_expr(expr),
             // An element read borrows the shell stored in the container; the
             // container (or its buffer) owns it (v0.5 M23C 47th slice).
             ExprKind::Index { .. } | ExprKind::Field { .. } => false,

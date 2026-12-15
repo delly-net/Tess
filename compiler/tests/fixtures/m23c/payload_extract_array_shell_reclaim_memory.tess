@@ -1,0 +1,30 @@
+// v0.5 M23C 69th slice memory fixture: each iteration binds the array
+// returned by a user method named `unwrap` and the payload of a fresh
+// temporary `some([...]).unwrap()`. Taking over caller-owned shells (no
+// redundant clone) while releasing them on scope exit keeps 1M iterations of
+// 32-element arrays under 128 MiB. Temporary enum blocks stay leaked-safe.
+struct Box {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+impl Box {
+    fn unwrap(self: &Self) -> [Int] {
+        return [self.tag, self.tag + 1, self.tag + 2, self.tag + 3, self.tag + 4, self.tag + 5, self.tag + 6, self.tag + 7, self.tag + 8, self.tag + 9, self.tag + 10, self.tag + 11, self.tag + 12, self.tag + 13, self.tag + 14, self.tag + 15, self.tag + 16, self.tag + 17, self.tag + 18, self.tag + 19, self.tag + 20, self.tag + 21, self.tag + 22, self.tag + 23, self.tag + 24, self.tag + 25, self.tag + 26, self.tag + 27, self.tag + 28, self.tag + 29, self.tag + 30, self.tag + 31];
+    }
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let b = Box { tag: i, items: [i] };
+        let a = b.unwrap();
+        sum += a.len() + a[0] + a[31];
+        let t = some([i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7, i + 8, i + 9, i + 10, i + 11, i + 12, i + 13, i + 14, i + 15, i + 16, i + 17, i + 18, i + 19, i + 20, i + 21, i + 22, i + 23, i + 24, i + 25, i + 26, i + 27, i + 28, i + 29, i + 30, i + 31]).unwrap();
+        sum += t.len() + t[0] + t[31];
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

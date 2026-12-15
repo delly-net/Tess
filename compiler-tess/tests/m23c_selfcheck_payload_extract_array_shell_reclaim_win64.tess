@@ -1,0 +1,46 @@
+/// M23C sixty-ninth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/payload_extract_array_shell_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 69th slice: Option/Result payload extraction and `?` array shell\n// ownership is precise. Zero-arg `unwrap`/`unwrap_err` on a non-Option/Result\n// receiver is an ordinary user method returning a fresh caller-owned shell;\n// extracting from a fresh temporary `some`/`ok`/`err` receiver or `?` operand\n// transfers the payload shell to the binding. Local bindings, field\n// projections and call receivers keep the conservative cloned/leaked path.\n// `[Map]` payload extraction no longer treats the borrowed shell as owned.\n\nimport std::map;\n\nstruct Box {\n    pub var tag: Int,\n    pub var items: [Int],\n}\n\nimpl Box {\n    fn unwrap(self: &Self) -> [Int] {\n        return [self.tag, self.tag + 1, self.tag + 2];\n    }\n\n    fn unwrap_err(self: &Self) -> [Int] {\n        return self.items;\n    }\n\n    fn first(self: &Self) -> Int {\n        return self.items[0];\n    }\n}\n\nfn take(xs: [Int]) -> Int {\n    return xs.len() + xs[0];\n}\n\nfn try_temp_option(v: Int) -> Option<Int> {\n    let xs = some([v + 10, v + 11])?;\n    return some(xs.len() + xs[1]);\n}\n\nfn try_temp_result(v: Int) -> Result<Int, Int> {\n    let xs = ok([v, v + 1])?;\n    return ok(xs.len() + xs[0]);\n}\n\nfn local_unwrap(v: Int) -> Int {\n    let o: Option<[Int]> = some([v, v + 1]);\n    let xs = o.unwrap();\n    return xs.len() + xs[0] + xs[1];\n}\n\nstruct Holder {\n    pub var opt: Option<[Int]>,\n}\n\nfn field_unwrap(v: Int) -> Int {\n    let h = Holder { opt: some([v + 20, v + 21]) };\n    let xs = h.opt.unwrap();\n    return xs.len() + xs[0] + xs[1];\n}\n\nfn call_receiver(v: Int) -> Option<[Int]> {\n    return some([v + 30, v + 31]);\n}\n\nfn call_unwrap(v: Int) -> Int {\n    let xs = call_receiver(v).unwrap();\n    return xs.len() + xs[0];\n}\n\nfn map_unwrap(v: Int) -> Int {\n    var m: Map<Int, Int> = Map::new();\n    m.insert(v, v + 1);\n    let o: Option<[Map<Int, Int>]> = some([m]);\n    let xs = o.unwrap();\n    let got = xs[0].get(v).unwrap();\n    return xs.len() + got;\n}\n\nfn make_box(v: Int) -> Box {\n    return Box { tag: v, items: [v + 40, v + 41] };\n}\n\nfn main() -> Unit {\n    let b = Box { tag: 5, items: [7, 8] };\n    let a = b.unwrap();\n    print(format(\"user-unwrap {} {} {} {}\\n\", a.len(), a[0], a[1], a[2]));\n    let e = b.unwrap_err();\n    print(format(\"user-err {} {} {}\\n\", e.len(), e[0], e[1]));\n    let p = (b.unwrap());\n    print(format(\"paren {} {}\\n\", p.len(), p[0]));\n\n    var r = b.unwrap();\n    r = b.unwrap();\n    print(format(\"reassign {} {} {}\\n\", r.len(), r[0], r[2]));\n\n    print(format(\"arg {}\\n\", take(Box { tag: 9, items: [1] }.unwrap())));\n\n    var total = 0;\n    for (x in some([1, 2, 3]).unwrap()) {\n        total += x;\n    }\n    print(format(\"iter {}\\n\", total));\n\n    let temp = some([11, 12, 13]).unwrap();\n    print(format(\"temp-some {} {} {}\\n\", temp.len(), temp[0], temp[2]));\n\n    print(format(\"try-temp {}\\n\", try_temp_option(20).unwrap()));\n    print(format(\"try-res {}\\n\", try_temp_result(10).unwrap()));\n\n    print(format(\"local {}\\n\", local_unwrap(2)));\n    print(format(\"field {}\\n\", field_unwrap(3)));\n    print(format(\"call {} {}\\n\", call_unwrap(4), make_box(5).first()));\n    print(format(\"map {}\\n\", map_unwrap(6)));\n\n    let words = some([\"alpha\", \"beta\"]).unwrap();\n    print(format(\"words {} {} {}\\n\", words.len(), words[0], words[1]));\n\n    print(format(\"done\\n\"));\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

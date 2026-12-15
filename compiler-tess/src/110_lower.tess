@@ -2736,16 +2736,134 @@ pub struct MirPlace {
 }
 
 impl MirLower {
+    /// True when `expr` has a static or actual `Option`/`Result` type
+    /// (v0.5 M23C 69th slice). Mirrors the reference receiver check used by
+    /// payload extraction ownership.
+    pub fn is_option_result_expr(self: &Self, expr: ast::Expr) -> Bool {
+        match (self.expr_ty(expr, none)) {
+            case some(ty) => {
+                if (is_option_result_ty(ty)) {
+                    return true;
+                }
+            }
+            case none => {}
+        }
+        match (self.actual_ty(expr)) {
+            case some(ty) => {
+                if (is_option_result_ty(ty)) {
+                    return true;
+                }
+            }
+            case none => {}
+        }
+        return false;
+    }
+
+    /// True when `expr` yields a caller-owned array shell from an
+    /// `Option`/`Result` payload extraction without aliasing a binding
+    /// (v0.5 M23C 69th slice). Mirrors
+    /// `compiler/src/lower.rs::fresh_payload_extract_owned`.
+    pub fn fresh_payload_extract_owned(self: &Self, expr: ast::Expr) -> Bool {
+        match (expr.kind) {
+            case EMethod(receiver, method, args) => {
+                if (args.len() == 0
+                    && (method.name == "unwrap" || method.name == "unwrap_err")) {
+                    if (!self.is_option_result_expr(receiver)) {
+                        return true;
+                    }
+                    return fresh_object_expr(receiver, self.enums);
+                }
+                return false;
+            }
+            case ETry(inner) => {
+                return self.is_option_result_expr(inner)
+                    && fresh_object_expr(inner, self.enums);
+            }
+            case EParen(inner) => {
+                return self.fresh_payload_extract_owned(inner);
+            }
+            default => {}
+        }
+        return false;
+    }
+
+    /// True when `expr` is a `?` extracting an array payload from a fresh
+    /// temporary `Option`/`Result` constructor (v0.5 M23C 69th slice).
+    pub fn owned_try_array_expr(self: &Self, expr: ast::Expr) -> Bool {
+        match (expr.kind) {
+            case ETry(inner) => {
+                return self.is_option_result_expr(inner)
+                    && fresh_object_expr(inner, self.enums);
+            }
+            case EParen(inner) => {
+                return self.owned_try_array_expr(inner);
+            }
+            default => {}
+        }
+        return false;
+    }
+
+    /// A `[Map]` value produced by a call/method (`slice`) or literal owns a
+    /// fresh shell/buffer reference; a path/field/index read is borrowed
+    /// (M23C 39th; v0.5 M23C 67th/69th slices for payload extraction).
+    pub fn array_expr_owned(self: &Self, expr: ast::Expr) -> Bool {
+        match (expr.kind) {
+            case ECall(_, _) => { return true; }
+            case EMethod(_, _, _) => {
+                return self.owned_call_array_expr(expr);
+            }
+            case EArray(_) => { return true; }
+            case EArrayRepeat(_, _) => { return true; }
+            case ETry(_) => { return self.owned_try_array_expr(expr); }
+            case EParen(inner) => {
+                return self.array_expr_owned(inner);
+            }
+            default => {}
+        }
+        return false;
+    }
+
+    /// Whether the source expression transfers (owns) the value being stored.
+    pub fn value_expr_owned(self: &Self, expr: ast::Expr,
+        ty: mir::MirTy) -> Bool {
+        if (is_map_ty(ty)) {
+            return map_expr_owned(expr);
+        }
+        if (is_map_array_ty(ty)) {
+            return self.array_expr_owned(expr);
+        }
+        if (nested_array_ty(ty)) {
+            // Only a directly constructed array literal transfers its shell to
+            // a nested container (v0.5 M23C 47th slice).
+            return fresh_array_expr(expr);
+        }
+        return agg_expr_owned(expr);
+    }
+
+    /// Ownership of a value stored into an array buffer (v0.5 M23C 47th
+    /// slice). An array-valued element only transfers when directly
+    /// constructed by a literal; every other source is cloned because the
+    /// buffer frees element shells on release.
+    pub fn element_owned(self: &Self, expr: ast::Expr,
+        elem: mir::MirTy) -> Bool {
+        if (is_array_value_ty(elem)) {
+            return fresh_array_expr(expr);
+        }
+        return self.value_expr_owned(expr, elem);
+    }
+
     /// True when `expr` is a function or method call yielding a fresh
-    /// caller-owned array shell (v0.5 M23C 67th/68th slices). Mirrors
-    /// `compiler/src/lower.rs::owned_call_array_expr`.
+    /// caller-owned array shell (v0.5 M23C 67th/68th/69th slices). Mirrors
+    /// `compiler/src/lower.rs::owned_call_array_expr`. Zero-argument
+    /// `unwrap`/`unwrap_err` calls are owned only for non-`Option`/`Result`
+    /// receivers (user methods) or fresh temporary constructors.
     pub fn owned_call_array_expr(self: &Self, expr: ast::Expr) -> Bool {
         match (expr.kind) {
             case ECall(_, _) => { return true; }
             case EMethod(_, method, args) => {
                 if (args.len() == 0
                     && (method.name == "unwrap" || method.name == "unwrap_err")) {
-                    return false;
+                    return self.fresh_payload_extract_owned(expr);
                 }
                 return true;
             }
@@ -2757,7 +2875,8 @@ impl MirLower {
     }
 
     pub fn fresh_array_shell_expr(self: &Self, expr: ast::Expr) -> Bool {
-        return fresh_array_expr(expr) || self.owned_call_array_expr(expr);
+        return fresh_array_expr(expr) || self.owned_call_array_expr(expr)
+            || self.owned_try_array_expr(expr);
     }
 
     /// Whether a local array binding owns its 16-byte shell, mirroring
@@ -2774,8 +2893,10 @@ impl MirLower {
             case EMethod(_, _, _) => {
                 return self.owned_call_array_expr(expr);
             }
-            // `?` extracts an enum payload alias; the source keeps ownership.
-            case ETry(_) => { return false; }
+            // `?` extracts an enum payload alias; only a fresh temporary
+            // constructor transfers the payload shell to this binding
+            // (v0.5 M23C 69th slice).
+            case ETry(_) => { return self.owned_try_array_expr(expr); }
             // An element read borrows the shell stored in the container; the
             // container (or its buffer) owns it (v0.5 M23C 47th slice).
             case EIndex(_, _) => { return false; }
@@ -5796,48 +5917,6 @@ fn is_option_result_ty(ty: mir::MirTy) -> Bool {
     return false;
 }
 
-/// A `[Map]` value produced by a call/method (`slice`) or literal owns a fresh
-/// shell/buffer reference; a path/field/index read is borrowed (M23C 39th).
-fn array_expr_owned(expr: ast::Expr) -> Bool {
-    match (expr.kind) {
-        case ECall(_, _) => { return true; }
-        case EMethod(_, _, _) => { return true; }
-        case EArray(_) => { return true; }
-        case EArrayRepeat(_, _) => { return true; }
-        case ETry(_) => { return true; }
-        case EParen(inner) => { return array_expr_owned(inner); }
-        default => {}
-    }
-    return false;
-}
-
-/// Whether the source expression transfers (owns) the value being stored.
-fn value_expr_owned(expr: ast::Expr, ty: mir::MirTy) -> Bool {
-    if (is_map_ty(ty)) {
-        return map_expr_owned(expr);
-    }
-    if (is_map_array_ty(ty)) {
-        return array_expr_owned(expr);
-    }
-    if (nested_array_ty(ty)) {
-        // Only a directly constructed array literal transfers its shell to a
-        // nested container (v0.5 M23C 47th slice).
-        return fresh_array_expr(expr);
-    }
-    return agg_expr_owned(expr);
-}
-
-/// Ownership of a value stored into an array buffer (v0.5 M23C 47th slice).
-/// An array-valued element only transfers when directly constructed by a
-/// literal; every other source is cloned because the buffer frees element
-/// shells on release.
-fn element_owned(expr: ast::Expr, elem: mir::MirTy) -> Bool {
-    if (is_array_value_ty(elem)) {
-        return fresh_array_expr(expr);
-    }
-    return value_expr_owned(expr, elem);
-}
-
 /// True when `expr` directly constructs a fresh struct/enum object that a
 /// binding can own. User calls/method results are excluded because they may
 /// return a parameter alias (v0.5 M23C 41st slice).
@@ -7396,7 +7475,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                             case some(elem_ty) => {
                                 self.mark_object_arg_escape(elements[i]);
                                 self.mark_array_escape(elements[i]);
-                                let owned = element_owned(elements[i], elem_ty);
+                                let owned = self.element_owned(elements[i], elem_ty);
                                 value = self.store_carried_value(value, elem_ty, owned);
                             }
                             case none => {}
@@ -7437,7 +7516,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                     }
                     self.mark_object_arg_escape(elem);
                     self.mark_array_escape(elem);
-                    let elem_owned = element_owned(elem, elem_ty);
+                    let elem_owned = self.element_owned(elem, elem_ty);
                     if (nested_array_ty(ty)) {
                         // Every slot owns a private inner shell freed with the
                         // buffer (v0.5 M23C 47th slice).
@@ -7537,7 +7616,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                                 self.mark_object_arg_escape(initializer);
                                 self.mark_agg_array_escape(initializer);
                                 self.mark_array_escape(initializer);
-                                source_owned = value_expr_owned(initializer, field_ty);
+                                source_owned = self.value_expr_owned(initializer, field_ty);
                                 match (self.lower_expr(initializer, some(field_ty))) {
                                     case some(reg) => { value = reg; }
                                     case none => { return none; }
@@ -7549,7 +7628,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                                         self.mark_object_arg_escape(default_expr);
                                         self.mark_agg_array_escape(default_expr);
                                         self.mark_array_escape(default_expr);
-                                        source_owned = value_expr_owned(default_expr, field_ty);
+                                        source_owned = self.value_expr_owned(default_expr, field_ty);
                                         match (self.lower_expr(default_expr, some(field_ty))) {
                                             case some(reg) => { value = reg; }
                                             case none => { return none; }
@@ -8228,7 +8307,7 @@ pub fn lower_array_method(
         }
         self.mark_object_arg_escape(args[0]);
         self.mark_array_escape(args[0]);
-        let pushed_owned = element_owned(args[0], elem);
+        let pushed_owned = self.element_owned(args[0], elem);
         pushed = self.store_carried_value(pushed, elem, pushed_owned);
         self.ensure_unique_array(value, elem);
         let push_kind = elem_kind_for(elem);
@@ -8260,7 +8339,7 @@ pub fn lower_array_method(
         }
         self.mark_object_arg_escape(args[1]);
         self.mark_array_escape(args[1]);
-        let stored_owned = element_owned(args[1], elem);
+        let stored_owned = self.element_owned(args[1], elem);
         stored = self.store_carried_value(stored, elem, stored_owned);
         self.ensure_unique_array(value, elem);
         self.emit(mir::MirInstr::IArraySet(elem, value, index, stored));
@@ -9195,7 +9274,7 @@ pub fn lower_call(
                                         match (self.expr_ty(args[a],
                                                 param_hint(payload_hints, a))) {
                                             case some(arg_ty) => {
-                                                let owned = value_expr_owned(
+                                                let owned = self.value_expr_owned(
                                                     args[a], arg_ty);
                                                 payload[a] = self.store_carried_value(
                                                     payload[a], arg_ty, owned);
@@ -9261,7 +9340,7 @@ pub fn lower_call(
                 self.mark_array_escape(args[0]);
                 match (self.expr_ty(args[0], none)) {
                     case some(arg_ty) => {
-                        let owned = value_expr_owned(args[0], arg_ty);
+                        let owned = self.value_expr_owned(args[0], arg_ty);
                         payload[0] = self.store_carried_value(payload[0], arg_ty,
                             owned);
                     }
@@ -12439,7 +12518,7 @@ pub fn lower_let(
                         nested_tys = nested.tys;
                     }
                     if (tracked) {
-                        let owned = value_expr_owned(value, actual);
+                        let owned = self.value_expr_owned(value, actual);
                         if (!owned && self.is_agg_array_ty(actual)) {
                             // The copy shares the source buffer; the source
                             // must never walk its elements afterwards (M23C
@@ -12562,7 +12641,7 @@ pub fn lower_assign(
             if (op == "=") {
                 self.mark_object_arg_escape(value);
                 self.mark_array_escape(value);
-                let owned = element_owned(value, elem_ty);
+                let owned = self.element_owned(value, elem_ty);
                 stored = self.store_carried_value(stored, elem_ty, owned);
             }
             self.ensure_unique_array(array, elem_ty);
@@ -12655,7 +12734,7 @@ pub fn lower_assign(
                         || is_object_value_ty(place.ty)
                         || is_array_value_ty(place.ty))) {
                         if (self.is_agg_array_ty(place.ty)
-                            && !value_expr_owned(value, place.ty)) {
+                            && !self.value_expr_owned(value, place.ty)) {
                             self.mark_agg_array_escape(value);
                         }
                         if (target_field) {
@@ -12679,7 +12758,7 @@ pub fn lower_assign(
                                 nested_field_replaced = true;
                                 self.mark_object_arg_escape(value);
                                 self.mark_array_escape(value);
-                                let owned = value_expr_owned(value, place.ty);
+                                let owned = self.value_expr_owned(value, place.ty);
                                 stored = self.store_carried_value(stored,
                                     place.ty, owned);
                             } else {
@@ -12695,7 +12774,7 @@ pub fn lower_assign(
                                     self.mark_struct_escape(target);
                                 }
                                 self.mark_array_escape(value);
-                                let owned = value_expr_owned(value, place.ty);
+                                let owned = self.value_expr_owned(value, place.ty);
                                 stored = self.store_carried_value(stored,
                                     place.ty, owned);
                             }
@@ -12727,7 +12806,7 @@ pub fn lower_assign(
                                 var new_nested_indices: [Int] = [];
                                 var new_nested_tys: [mir::MirTy] = [];
                                 if (tracked) {
-                                    let owned = value_expr_owned(value,
+                                    let owned = self.value_expr_owned(value,
                                         place.ty);
                                     let setup = self.setup_agg_binding(
                                         place.ty, stored, owned);
@@ -13941,7 +14020,8 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                         if (!transferred
                             && !self.aggregate_carries_map_ty(ret)
                             && (array_projection_expr(item)
-                                || self.array_payload_extract_expr(item))) {
+                                || self.array_payload_extract_expr(item))
+                            && !self.fresh_payload_extract_owned(item)) {
                             result = self.clone_array_value(result, ret);
                         }
                     }
@@ -13977,7 +14057,7 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                         // An owned local transfers its aggregate reference;
                         // a borrowed value retains/clones carried maps (M23C
                         // 38th/39th slices).
-                        if (value_expr_owned(item, ret)) {
+                        if (self.value_expr_owned(item, ret)) {
                             match (item.kind) {
                                 case EPath(path) => {
                                     if (path.segments.len() == 1) {

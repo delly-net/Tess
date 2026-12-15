@@ -1,0 +1,119 @@
+// v0.5 M23C 69th slice: Option/Result payload extraction and `?` array shell
+// ownership is precise. Zero-arg `unwrap`/`unwrap_err` on a non-Option/Result
+// receiver is an ordinary user method returning a fresh caller-owned shell;
+// extracting from a fresh temporary `some`/`ok`/`err` receiver or `?` operand
+// transfers the payload shell to the binding. Local bindings, field
+// projections and call receivers keep the conservative cloned/leaked path.
+// `[Map]` payload extraction no longer treats the borrowed shell as owned.
+
+import std::map;
+
+struct Box {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+impl Box {
+    fn unwrap(self: &Self) -> [Int] {
+        return [self.tag, self.tag + 1, self.tag + 2];
+    }
+
+    fn unwrap_err(self: &Self) -> [Int] {
+        return self.items;
+    }
+
+    fn first(self: &Self) -> Int {
+        return self.items[0];
+    }
+}
+
+fn take(xs: [Int]) -> Int {
+    return xs.len() + xs[0];
+}
+
+fn try_temp_option(v: Int) -> Option<Int> {
+    let xs = some([v + 10, v + 11])?;
+    return some(xs.len() + xs[1]);
+}
+
+fn try_temp_result(v: Int) -> Result<Int, Int> {
+    let xs = ok([v, v + 1])?;
+    return ok(xs.len() + xs[0]);
+}
+
+fn local_unwrap(v: Int) -> Int {
+    let o: Option<[Int]> = some([v, v + 1]);
+    let xs = o.unwrap();
+    return xs.len() + xs[0] + xs[1];
+}
+
+struct Holder {
+    pub var opt: Option<[Int]>,
+}
+
+fn field_unwrap(v: Int) -> Int {
+    let h = Holder { opt: some([v + 20, v + 21]) };
+    let xs = h.opt.unwrap();
+    return xs.len() + xs[0] + xs[1];
+}
+
+fn call_receiver(v: Int) -> Option<[Int]> {
+    return some([v + 30, v + 31]);
+}
+
+fn call_unwrap(v: Int) -> Int {
+    let xs = call_receiver(v).unwrap();
+    return xs.len() + xs[0];
+}
+
+fn map_unwrap(v: Int) -> Int {
+    var m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 1);
+    let o: Option<[Map<Int, Int>]> = some([m]);
+    let xs = o.unwrap();
+    let got = xs[0].get(v).unwrap();
+    return xs.len() + got;
+}
+
+fn make_box(v: Int) -> Box {
+    return Box { tag: v, items: [v + 40, v + 41] };
+}
+
+fn main() -> Unit {
+    let b = Box { tag: 5, items: [7, 8] };
+    let a = b.unwrap();
+    print(format("user-unwrap {} {} {} {}\n", a.len(), a[0], a[1], a[2]));
+    let e = b.unwrap_err();
+    print(format("user-err {} {} {}\n", e.len(), e[0], e[1]));
+    let p = (b.unwrap());
+    print(format("paren {} {}\n", p.len(), p[0]));
+
+    var r = b.unwrap();
+    r = b.unwrap();
+    print(format("reassign {} {} {}\n", r.len(), r[0], r[2]));
+
+    print(format("arg {}\n", take(Box { tag: 9, items: [1] }.unwrap())));
+
+    var total = 0;
+    for (x in some([1, 2, 3]).unwrap()) {
+        total += x;
+    }
+    print(format("iter {}\n", total));
+
+    let temp = some([11, 12, 13]).unwrap();
+    print(format("temp-some {} {} {}\n", temp.len(), temp[0], temp[2]));
+
+    print(format("try-temp {}\n", try_temp_option(20).unwrap()));
+    print(format("try-res {}\n", try_temp_result(10).unwrap()));
+
+    print(format("local {}\n", local_unwrap(2)));
+    print(format("field {}\n", field_unwrap(3)));
+    print(format("call {} {}\n", call_unwrap(4), make_box(5).first()));
+    print(format("map {}\n", map_unwrap(6)));
+
+    let words = some(["alpha", "beta"]).unwrap();
+    print(format("words {} {} {}\n", words.len(), words[0], words[1]));
+
+    print(format("done\n"));
+    return;
+}
