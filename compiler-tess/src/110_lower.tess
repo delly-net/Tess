@@ -102,8 +102,10 @@ pub fn releases_array_buffer_ty(ty: mir::MirTy) -> Bool {
     }
 }
 
-/// True when `expr` directly constructs a fresh array value whose 16-byte
+/// True when `expr` directly constructs a fresh array literal whose 16-byte
 /// shell the binding can take over without cloning (v0.5 M23C 43rd slice).
+/// Direct call results are handled by `owned_call_array_expr` /
+/// `fresh_array_shell_expr` (67th slice).
 pub fn fresh_array_expr(expr: ast::Expr) -> Bool {
     match (expr.kind) {
         case EArray(_) => { return true; }
@@ -112,30 +114,6 @@ pub fn fresh_array_expr(expr: ast::Expr) -> Bool {
         default => { return false; }
     }
 }
-
-/// Whether a local array binding owns its 16-byte shell, mirroring
-/// `compiler/src/lower.rs::shell_owned_expr` (v0.5 M23C 43rd slice).
-pub fn shell_owned_expr(expr: ast::Expr, ty: mir::MirTy,
-    tracked: Bool) -> Bool {
-    if (!is_array_value_ty(ty)) {
-        return false;
-    }
-    match (expr.kind) {
-        case ECall(_, _) => { return false; }
-        case EMethod(_, _, _) => { return false; }
-        case ETry(_) => { return false; }
-        // An element read borrows the shell stored in the container; the
-        // container (or its buffer) owns it (v0.5 M23C 47th slice).
-        case EIndex(_, _) => { return false; }
-        case EField(_, _) => { return false; }
-        case EParen(inner) => {
-            return shell_owned_expr(inner, ty, tracked);
-        }
-        default => { return true; }
-    }
-}
-
-
 
 /// Split `ptr<struct<Map<k,v>>>` into `[key, value]` (v0.5 M23C
 /// twenty-ninth slice).
@@ -2758,6 +2736,70 @@ pub struct MirPlace {
 }
 
 impl MirLower {
+    /// True when `expr` is a direct function or method call yielding a fresh
+    /// caller-owned array shell (v0.5 M23C 67th slice). Mirrors
+    /// `compiler/src/lower.rs::owned_call_array_expr`.
+    pub fn owned_call_array_expr(self: &Self, expr: ast::Expr) -> Bool {
+        match (expr.kind) {
+            case ECall(callee, _) => {
+                match (callee.kind) {
+                    case EPath(path) => {
+                        if (path.segments.len() == 1) {
+                            match (self.lookup_var(path.segments[0].name)) {
+                                case some(_) => { return false; }
+                                case none => {}
+                            }
+                        }
+                    }
+                    default => {}
+                }
+                return true;
+            }
+            case EMethod(_, method, args) => {
+                if (args.len() == 0
+                    && (method.name == "unwrap" || method.name == "unwrap_err")) {
+                    return false;
+                }
+                return true;
+            }
+            case EParen(inner) => {
+                return self.owned_call_array_expr(inner);
+            }
+            default => { return false; }
+        }
+    }
+
+    pub fn fresh_array_shell_expr(self: &Self, expr: ast::Expr) -> Bool {
+        return fresh_array_expr(expr) || self.owned_call_array_expr(expr);
+    }
+
+    /// Whether a local array binding owns its 16-byte shell, mirroring
+    /// `compiler/src/lower.rs::shell_owned_expr` (v0.5 M23C 43rd/67th slices).
+    pub fn shell_owned_expr(self: &Self, expr: ast::Expr, ty: mir::MirTy,
+        tracked: Bool) -> Bool {
+        if (!is_array_value_ty(ty)) {
+            return false;
+        }
+        match (expr.kind) {
+            case ECall(_, _) => {
+                return self.owned_call_array_expr(expr);
+            }
+            case EMethod(_, _, _) => {
+                return self.owned_call_array_expr(expr);
+            }
+            // `?` extracts an enum payload alias; the source keeps ownership.
+            case ETry(_) => { return false; }
+            // An element read borrows the shell stored in the container; the
+            // container (or its buffer) owns it (v0.5 M23C 47th slice).
+            case EIndex(_, _) => { return false; }
+            case EField(_, _) => { return false; }
+            case EParen(inner) => {
+                return self.shell_owned_expr(inner, ty, tracked);
+            }
+            default => { return true; }
+        }
+    }
+
 
 /// Infer a generic function's type arguments from its concrete argument
 /// types; `none` when a parameter remains unresolved.
@@ -5484,18 +5526,19 @@ fn release_param_shells(self: &var Self, skip_slot: Int) -> Unit {
     return;
 }
 
-/// Release caller-owned 16-byte shells produced by fresh array literals used
-/// as by-value call arguments (v0.5 M23C 46th slice). `skip` is the number of
-/// leading lowered registers that are not argument expressions (method
-/// receivers); `hints` holds the declared/substituted parameter type per
-/// argument so an empty `[]` literal (which has no checker type table) still
-/// resolves. The callee clones every array value parameter, so the caller's
-/// literal shell can be freed once the call returns.
+/// Release caller-owned 16-byte shells produced by fresh array literals or
+/// direct call results used as by-value call arguments (v0.5 M23C 46th/67th
+/// slices). `skip` is the number of leading lowered registers that are not
+/// argument expressions (method receivers); `hints` holds the
+/// declared/substituted parameter type per argument so an empty `[]` literal
+/// (which has no checker type table) still resolves. The callee clones every
+/// array value parameter, so the caller's shell can be freed once the call
+/// returns.
 fn release_fresh_array_args(self: &var Self, args: [ast::Expr],
     lowered: [Int], skip: Int, hints: [mir::MirTy]) -> Unit {
     var i = 0;
     while (i < args.len() && skip + i < lowered.len()) {
-        if (fresh_array_expr(args[i])) {
+        if (self.fresh_array_shell_expr(args[i])) {
             let hint = param_hint(hints, i);
             match (self.expr_ty(args[i], hint)) {
                 case some(ty) => {
@@ -7411,7 +7454,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                     if (nested_array_ty(ty)) {
                         // Every slot owns a private inner shell freed with the
                         // buffer (v0.5 M23C 47th slice).
-                        let transfer = fresh_array_expr(elem);
+                        let transfer = self.fresh_array_shell_expr(elem);
                         var slots: [Int] = [];
                         var r = 0;
                         while (r < count) {
@@ -12373,13 +12416,14 @@ pub fn lower_let(
                         }
                     }
                     // A local array value owns its own 16-byte shell: the
-                    // non-aggregate path clones (or takes over a fresh
-                    // literal) and `setup_agg_binding` clones borrowed
-                    // aggregate arrays (v0.5 M23C 43rd slice). Calls may
-                    // return a parameter alias, so a tracked array taken from
-                    // a call is not owned. Mirrors `shell_owned_expr`.
+                    // non-aggregate path clones borrowed values or takes over
+                    // a fresh literal/direct call result, and
+                    // `setup_agg_binding` clones borrowed aggregate arrays
+                    // (v0.5 M23C 43rd/67th slices). Indirect calls and payload
+                    // extraction keep the conservative unowned path. Mirrors
+                    // `shell_owned_expr`.
                     let owned_shell =
-                        shell_owned_expr(value, actual, composite);
+                        self.shell_owned_expr(value, actual, composite);
                     let tracked = composite || owned_obj;
                     var stored = value_reg;
                     var agg = 0;
@@ -12419,11 +12463,12 @@ pub fn lower_let(
                         snap_tys = setup.tys;
                         snap_kinds = setup.kinds;
                         snap_escaped = false_flags(snap_slots.len());
-                    } else if (!fresh_array_expr(value)) {
+                    } else if (!self.fresh_array_shell_expr(value)) {
                         // `let b = a` copies the array value (M24 third
-                        // slice). A freshly constructed literal already
-                        // produces the binding's own shell, so cloning it
-                        // would leak the original (v0.5 M23C 43rd slice).
+                        // slice). A freshly constructed literal or direct call
+                        // result already produces the binding's own shell, so
+                        // cloning it would leak the original (v0.5 M23C
+                        // 43rd/67th slices).
                         stored = self.clone_array_value(value_reg, actual);
                     }
                     self.vars.push(MirVar { name: name.name, ty: actual,
@@ -12564,10 +12609,11 @@ pub fn lower_assign(
                     // transfers its buffer reference (M23C 38th slice).
                     if (!is_map_array_ty(place.ty)
                         && !self.is_agg_array_ty(place.ty)
-                        && !fresh_array_expr(value)) {
-                        // A fresh array literal already owns the shell the
-                        // binding takes over; cloning it would leak the
-                        // original (v0.5 M23C 43rd slice).
+                        && !self.fresh_array_shell_expr(value)) {
+                        // A fresh array literal or direct call result already
+                        // owns the shell the binding takes over; cloning it
+                        // would leak the original (v0.5 M23C 43rd/67th
+                        // slices).
                         stored = self.clone_array_value(stored, place.ty);
                     }
                     var target_field = false;
@@ -12677,7 +12723,7 @@ pub fn lower_assign(
                                 let tracked =
                                     self.aggregate_carries_map_ty(place.ty)
                                     || owned_obj;
-                                let owned_shell = shell_owned_expr(value,
+                                let owned_shell = self.shell_owned_expr(value,
                                     place.ty, tracked);
                                 var new_kind = 0;
                                 var new_fields: [String] = [];
@@ -13117,7 +13163,7 @@ pub fn lower_for_array(
     // return a parameter alias and `&array` is a borrow, so both stay
     // leak-safe.
     var iter_shell = false;
-    if (is_array_value_ty(array_ty) && fresh_array_expr(iter)) {
+    if (is_array_value_ty(array_ty) && self.fresh_array_shell_expr(iter)) {
         self.push_scope();
         let iter_slot = self.alloc_slot(array_ty, loop_var.name + "_iter");
         let iter_setup = self.setup_agg_binding(array_ty, array, true);

@@ -1,0 +1,23 @@
+// v0.5 M23C 67th slice memory fixture: each iteration binds a direct function
+// call result and a method slice result, taking over their fresh shells and
+// releasing the buffer references and shells at scope exit. Before this slice
+// both results leaked two shells plus their buffers per pass (about 210 MiB
+// over 1.2M passes); the capped run stays under 128 MiB.
+fn make_arr(v: Int) -> [Int] {
+    return [v, v + 1, v + 2, v + 3];
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1200000) {
+        let a = make_arr(i);
+        sum += a.len() + a[0];
+        let b = [i, i + 1, i + 2, i + 3];
+        let c = b.slice(1, 3);
+        sum += c.len() + c[0];
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

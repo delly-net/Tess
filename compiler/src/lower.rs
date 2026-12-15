@@ -3112,10 +3112,11 @@ impl<'a> Lowerer<'a> {
                 let owned_obj = self.fresh_object_expr(&item.value)
                     && self.is_object_value(&ty);
                 // A local array value owns its own 16-byte shell: the
-                // non-aggregate path clones (or takes over a fresh literal)
-                // and `setup_agg_binding` clones borrowed aggregate arrays
-                // (v0.5 M23C 43rd slice). Calls may return a parameter alias,
-                // so a tracked array taken from a call is not owned.
+                // non-aggregate path clones borrowed values or takes over a
+                // fresh literal/direct call result, and `setup_agg_binding`
+                // clones borrowed aggregate arrays (v0.5 M23C 43rd/67th
+                // slices). Indirect calls and payload extraction keep the
+                // conservative unowned path.
                 let owned_shell =
                     self.shell_owned_expr(&item.value, &ty, composite);
                 // Fresh nested object initializers transfer their direct array
@@ -3141,12 +3142,13 @@ impl<'a> Lowerer<'a> {
                     let (stored, kind) = self.setup_agg_binding(&ty, value, owned, item.span);
                     value = stored;
                     agg = kind;
-                } else if !self.fresh_array_expr(&item.value) {
+                } else if !self.fresh_array_shell_expr(&item.value) {
                     // `let b = a` copies the array value: a fresh shell shares
                     // the buffer, and the first write copies it (M24 third
-                    // slice). A freshly constructed literal already produces
-                    // the binding's own shell, so cloning it would leak the
-                    // original (v0.5 M23C 43rd slice).
+                    // slice). A freshly constructed literal or a direct call
+                    // result already produces the binding's own shell, so
+                    // cloning it would leak the original (v0.5 M23C 43rd/67th
+                    // slices).
                     value = self.clone_array_value(value, &ty);
                 }
                 self.scopes.last_mut().expect("scope").insert(
@@ -3452,10 +3454,11 @@ impl<'a> Lowerer<'a> {
         // borrowed source so the constructor's buffer reference transfers.
         if !self.is_map_array(&ty)
             && !self.is_agg_array(&ty)
-            && !self.fresh_array_expr(&item.value)
+            && !self.fresh_array_shell_expr(&item.value)
         {
-            // A fresh array literal already owns the shell the binding takes
-            // over; cloning it would leak the original (v0.5 M23C 43rd slice).
+            // A fresh array literal or direct call result already owns the
+            // shell the binding takes over; cloning it would leak the original
+            // (v0.5 M23C 43rd/67th slices).
             value = self.clone_array_value(value, &ty);
         }
         let target_field = match &item.target.kind {
@@ -3969,14 +3972,14 @@ impl<'a> Lowerer<'a> {
         let elem_ty = array_element_ty(&array_ty).ok_or_else(|| {
             Diagnostic::error("E4008", "`for` requires an array iterable", item.iter.span)
         })?;
-        // A directly constructed iterable (`for (x in [..])`) produces a
-        // fresh 16-byte shell that no source binding owns (v0.5 M23C 45th
-        // slice). Track it in a hidden scope so every exit releases the
-        // buffer reference and shell through the existing aggregate path.
-        // Calls/method results may return a parameter alias and `&array` is
-        // a borrow, so both stay leak-safe.
+        // A directly constructed iterable (`for (x in [..])`) or direct call
+        // result (`for (x in f())`, v0.5 M23C 67th slice) produces a fresh
+        // 16-byte shell that no source binding owns. Track it in a hidden
+        // scope so every exit releases the buffer reference and shell through
+        // the existing aggregate path. `&array`, indirect calls and payload
+        // extraction aliases stay leak-safe.
         let mut iter_shell = false;
-        if self.is_array_value(&array_ty) && self.fresh_array_expr(&item.iter) {
+        if self.is_array_value(&array_ty) && self.fresh_array_shell_expr(&item.iter) {
             self.push_scope();
             let iter_slot = self.alloc_slot(
                 array_ty.clone(),
@@ -6393,10 +6396,10 @@ impl<'a> Lowerer<'a> {
         !matches!(array_element_ty(ty), Some(MirTy::String))
     }
 
-    /// True when `expr` directly constructs a fresh array value whose 16-byte
-    /// shell the binding can take over without cloning (v0.5 M23C 43rd
-    /// slice). Calls/method results are excluded because a user function may
-    /// return a parameter alias.
+    /// True when `expr` directly constructs a fresh array literal whose
+    /// 16-byte shell the binding can take over without cloning (v0.5 M23C
+    /// 43rd slice). Direct call results are handled by
+    /// `owned_call_array_expr` / `fresh_array_shell_expr` (67th slice).
     fn fresh_array_expr(&self, expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Array(_) | ExprKind::ArrayRepeat { .. } => true,
@@ -6405,11 +6408,44 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// True when `expr` is a direct function or method call yielding a fresh
+    /// caller-owned array shell (v0.5 M23C 67th slice). Array value parameters
+    /// are cloned by the callee and array returns transfer their local shell or
+    /// copy projections/payloads, so a direct call result owns its shell and
+    /// buffer reference. Indirect calls through a local function pointer and
+    /// `Option`/`Result` payload extraction (`unwrap`/`unwrap_err`) may alias a
+    /// borrowed shell and stay excluded.
+    fn owned_call_array_expr(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Call { callee, .. } => {
+                if let ExprKind::Path(path) = &callee.kind {
+                    if path.segments.len() == 1
+                        && self.lookup_var(&path.segments[0].name).is_some()
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            ExprKind::MethodCall { method, args, .. } => {
+                !(args.is_empty()
+                    && matches!(method.name.as_str(), "unwrap" | "unwrap_err"))
+            }
+            ExprKind::Paren(inner) => self.owned_call_array_expr(inner),
+            _ => false,
+        }
+    }
+
+    fn fresh_array_shell_expr(&self, expr: &Expr) -> bool {
+        self.fresh_array_expr(expr) || self.owned_call_array_expr(expr)
+    }
+
     /// Collect the caller-owned 16-byte shells created by fresh array
-    /// literals used as by-value call arguments (v0.5 M23C 46th slice). The
-    /// callee clones every array value parameter in `install_params`
-    /// (`tess_array_clone`), so the caller's literal shell is an independent
-    /// temporary that can be released once the call returns.
+    /// literals or direct call results used as by-value call arguments
+    /// (v0.5 M23C 46th/67th slices). The callee clones every array value
+    /// parameter in `install_params` (`tess_array_clone`), so the caller's
+    /// shell is an independent temporary that can be released once the call
+    /// returns.
     fn fresh_array_arg_shells(
         &self,
         args: &[Expr],
@@ -6417,7 +6453,7 @@ impl<'a> Lowerer<'a> {
     ) -> Vec<(VReg, MirTy)> {
         let mut shells = Vec::new();
         for (arg, value) in args.iter().zip(lowered.iter()) {
-            if !self.fresh_array_expr(arg) {
+            if !self.fresh_array_shell_expr(arg) {
                 continue;
             }
             let Some(ty) = self.expr_ty(arg, None) else {
@@ -6461,9 +6497,11 @@ impl<'a> Lowerer<'a> {
             return false;
         }
         match &expr.kind {
-            ExprKind::Call { .. }
-            | ExprKind::MethodCall { .. }
-            | ExprKind::Try(_) => false,
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. } => {
+                self.owned_call_array_expr(expr)
+            }
+            // `?` extracts an enum payload alias; the source keeps ownership.
+            ExprKind::Try(_) => false,
             // An element read borrows the shell stored in the container; the
             // container (or its buffer) owns it (v0.5 M23C 47th slice).
             ExprKind::Index { .. } | ExprKind::Field { .. } => false,
@@ -11338,7 +11376,7 @@ impl<'a> Lowerer<'a> {
             // Every slot owns a private 16-byte inner shell freed with the
             // buffer (v0.5 M23C 47th slice): transfer one fresh literal and
             // clone the remaining slots (a borrowed source is cloned for all).
-            let transfer = self.fresh_array_expr(elem);
+            let transfer = self.fresh_array_shell_expr(elem);
             let mut slots = Vec::with_capacity(count as usize);
             for index in 0..count {
                 if index == 0 && transfer {

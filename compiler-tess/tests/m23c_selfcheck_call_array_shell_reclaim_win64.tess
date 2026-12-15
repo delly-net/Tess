@@ -1,0 +1,46 @@
+/// M23C sixty-seventh-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/call_array_shell_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 67th slice: a direct function or method call returning an array\n// owns a fresh 16-byte shell and buffer reference. Local bindings take over\n// that shell (no redundant tess_array_clone) and release it on scope exit,\n// reassignment, break/continue, return transfer, for-iteration exit and after\n// a call argument finishes. Option/Result payload extraction methods and\n// indirect function-pointer calls keep the conservative cloned/leaked path.\n\nimport std::map;\n\nfn make(n: Int) -> [Int] {\n    return [n, n + 1, n + 2];\n}\n\nfn forward(n: Int) -> [Int] {\n    let xs = make(n);\n    return xs;\n}\n\nfn consume(xs: [Int]) -> Int {\n    return xs.len() + xs[0];\n}\n\nfn loop_continue() -> Int {\n    var i = 0;\n    var sum = 0;\n    while (i < 5) {\n        let xs = make(i);\n        i += 1;\n        if (i == 2) {\n            continue;\n        }\n        if (i == 4) {\n            break;\n        }\n        sum += xs.len() + xs[0];\n    }\n    return sum;\n}\n\nfn iter_sum() -> Int {\n    var sum = 0;\n    for (x in make(10)) {\n        sum += x;\n    }\n    return sum;\n}\n\nfn reassign() -> Int {\n    var xs = make(1);\n    xs = make(5);\n    return xs[0] * 10 + xs.len();\n}\n\nfn make_unwrap_payload(n: Int) -> [Int] {\n    let o: Option<[Int]> = some([n, n + 1]);\n    return o.unwrap();\n}\n\nstruct Holder {\n    pub var items: [Int],\n    pub var tag: Int,\n}\n\nimpl Holder {\n    fn first_two(self: &Self) -> [Int] {\n        return self.items.slice(0, 2);\n    }\n}\n\nfn main() -> Unit {\n    let a = make(1);\n    print(format(\"call {} {} {} {}\\n\", a.len(), a[0], a[1], a[2]));\n\n    let p = (make(4));\n    print(format(\"paren {} {}\\n\", p.len(), p[0]));\n\n    let f = forward(7);\n    print(format(\"forward {} {} {}\\n\", f.len(), f[0], f[2]));\n\n    print(format(\"arg {}\\n\", consume(make(3))));\n\n    let base = [10, 20, 30, 40];\n    let sl = base.slice(1, 3);\n    print(format(\"slice {} {} {}\\n\", sl.len(), sl[0], sl[1]));\n\n    let parts = \"red,green,blue\".split(\",\");\n    print(format(\"split {} {} {}\\n\", parts.len(), parts[0], parts[2]));\n\n    var m: Map<Int, Int> = Map::new();\n    m.insert(1, 10);\n    m.insert(2, 20);\n    let ks = m.keys();\n    print(format(\"keys {} {}\\n\", ks.len(), ks[1]));\n\n    let h = Holder { items: [5, 6, 7], tag: 9 };\n    let head = h.first_two();\n    print(format(\"method {} {} {}\\n\", head.len(), head[0], head[1]));\n\n    let u = make_unwrap_payload(11);\n    print(format(\"unwrap {} {}\\n\", u.len(), u[0]));\n\n    let pick = fn() -> [Int] {\n        return [20, 21, 22];\n    };\n    let lam = pick();\n    print(format(\"lambda {} {}\\n\", lam.len(), lam[0]));\n\n    print(format(\"loop {}\\n\", loop_continue()));\n    print(format(\"iter {}\\n\", iter_sum()));\n    print(format(\"reassign {}\\n\", reassign()));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

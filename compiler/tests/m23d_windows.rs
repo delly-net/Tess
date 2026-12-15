@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.120.0"),
+        stage1_version.contains("0.5.121.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -4771,5 +4771,114 @@ fn bootstrap_array_payload_return_releases_under_memory_cap() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sum 500004000000\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M23C sixty-seventh slice: direct call/method result array shells are owned
+// and released by bindings/temporaries
+// ---------------------------------------------------------------------------
+fn call_array_shell_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("call_array_shell_reclaim.tess")
+}
+
+fn call_array_shell_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("call_array_shell_reclaim_memory.tess")
+}
+
+const CALL_ARRAY_SHELL_RECLAIM_OUTPUT: &str = "call 3 1 2 3\nparen 3 4\nforward 3 7 9\narg 6\nslice 2 20 30\nsplit 3 red blue\nkeys 2 2\nmethod 2 5 6\nunwrap 2 11\nlambda 3 20\nloop 8\niter 33\nreassign 53\ndone\n";
+
+#[test]
+fn bootstrap_call_array_shell_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("call-array-shell-reclaim");
+    let source = call_array_shell_reclaim_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the call array shell reclaim fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap call array shell reclaim build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap call array shell reclaim app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), CALL_ARRAY_SHELL_RECLAIM_OUTPUT);
+}
+
+#[test]
+fn bootstrap_call_array_shell_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("call-array-shell-reclaim-memory");
+    let source = call_array_shell_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap call array shell reclaim memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 1.2M iterations each take over a direct call result shell and a method
+    // slice shell; releasing both shells and buffer references keeps the run
+    // under the 128 MiB cap (the old call-result boundary leaked about 210 MiB).
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 1440007200000\n"
     );
 }
