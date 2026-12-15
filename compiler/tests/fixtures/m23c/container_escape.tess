@@ -1,0 +1,171 @@
+// v0.5 M23C 60th slice: object-valued expressions stored into containers or
+// aggregates that are nested object field projections mark only their own slot
+// subtree leak-safe; the root object and sibling slots still release.
+// Map-carrying field types and root paths keep the whole-binding fallback.
+
+import std::map;
+
+struct Leaf {
+    pub var a: Int,
+    pub var b: Int,
+}
+
+struct Bulk {
+    pub var x: Int,
+    pub var y: Int,
+}
+
+struct Mid {
+    pub var leaf: Leaf,
+    pub var other: Bulk,
+    pub var tag: Int,
+}
+
+struct Root {
+    pub var mid: Mid,
+    pub var other: Bulk,
+    pub var tag: Int,
+}
+
+struct Holder {
+    pub var leaf: Leaf,
+    pub var tag: Int,
+}
+
+struct MapLeaf {
+    pub var m: Map<String, Int>,
+    pub var tag: Int,
+}
+
+struct MapHolder {
+    pub var item: MapLeaf,
+    pub var bulk: Bulk,
+}
+
+struct MapRoot {
+    pub var item: MapLeaf,
+    pub var bulk: Bulk,
+}
+
+fn main() -> Unit {
+    // 1. Array literal element: nested field projection escapes only its slot.
+    {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: 1, b: 2 },
+                other: Bulk { x: 3, y: 4 },
+                tag: 5,
+            },
+            other: Bulk { x: 6, y: 7 },
+            tag: 8,
+        };
+        let arr: [Leaf] = [r.mid.leaf];
+        print(format("array {} {}\n", arr[0].a + arr[0].b, r.tag));
+    }
+
+    // 2. Repeat literal element with a nested field projection.
+    {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: 10, b: 11 },
+                other: Bulk { x: 12, y: 13 },
+                tag: 14,
+            },
+            other: Bulk { x: 15, y: 16 },
+            tag: 17,
+        };
+        let rep = [r.mid.leaf; 2];
+        print(format("repeat {} {}\n", rep[1].a + rep[1].b, r.tag));
+    }
+
+    // 3. Struct literal field initialized from a nested field projection.
+    {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: 20, b: 21 },
+                other: Bulk { x: 22, y: 23 },
+                tag: 24,
+            },
+            other: Bulk { x: 25, y: 26 },
+            tag: 27,
+        };
+        let h = Holder { leaf: r.mid.leaf, tag: 28 };
+        print(format("struct {} {}\n", h.leaf.a + h.leaf.b, r.mid.tag));
+    }
+
+    // 4. Array index assignment right-hand side.
+    {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: 30, b: 31 },
+                other: Bulk { x: 32, y: 33 },
+                tag: 34,
+            },
+            other: Bulk { x: 35, y: 36 },
+            tag: 37,
+        };
+        var arr: [Leaf] = [Leaf { a: 0, b: 0 }, Leaf { a: 0, b: 0 }];
+        arr[0] = r.mid.leaf;
+        print(format("index {} {}\n", arr[0].a + arr[0].b, r.tag));
+    }
+
+    // 5. Array `push` and `set` arguments.
+    {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: 40, b: 41 },
+                other: Bulk { x: 42, y: 43 },
+                tag: 44,
+            },
+            other: Bulk { x: 45, y: 46 },
+            tag: 47,
+        };
+        var pushed: [Leaf] = [];
+        pushed.push(r.mid.leaf);
+        print(format("push {} {}\n", pushed[0].a + pushed[0].b, r.tag));
+    }
+    {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: 50, b: 51 },
+                other: Bulk { x: 52, y: 53 },
+                tag: 54,
+            },
+            other: Bulk { x: 55, y: 56 },
+            tag: 57,
+        };
+        var arr: [Leaf] = [Leaf { a: 0, b: 0 }];
+        arr.set(0, r.mid.leaf);
+        print(format("set {} {}\n", arr[0].a + arr[0].b, r.tag));
+    }
+
+    // 6. Struct field assignment right-hand side.
+    {
+        var r = Root {
+            mid: Mid {
+                leaf: Leaf { a: 60, b: 61 },
+                other: Bulk { x: 62, y: 63 },
+                tag: 64,
+            },
+            other: Bulk { x: 65, y: 66 },
+            tag: 67,
+        };
+        var h = Holder { leaf: Leaf { a: 0, b: 0 }, tag: 68 };
+        h.leaf = r.mid.leaf;
+        print(format("field {} {}\n", h.leaf.a + h.leaf.b, h.tag));
+    }
+
+    // 7. Map-carrying field type falls back to the whole-binding escape.
+    {
+        var mr = MapRoot {
+            item: MapLeaf { m: map::new(), tag: 70 },
+            bulk: Bulk { x: 71, y: 72 },
+        };
+        let mh = MapHolder { item: mr.item, bulk: mr.bulk };
+        map::insert(mh.item.m, "k", 73);
+        print(format("map {} {}\n", mh.item.tag, map::get(mh.item.m, "k").unwrap()));
+    }
+
+    print("done\n");
+    return;
+}

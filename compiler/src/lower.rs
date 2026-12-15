@@ -3317,7 +3317,7 @@ impl<'a> Lowerer<'a> {
             // intentionally leaked (v0.5 M23C 37th/38th slices).
             let mut value = value;
             if item.op == AssignOp::Assign {
-                self.mark_struct_escape(&item.value);
+                self.mark_object_arg_escape(&item.value);
                 self.mark_array_escape(&item.value);
                 let owned = self.element_owned(&item.value, &elem);
                 value = self.store_carried_value(value, &elem, owned);
@@ -3435,7 +3435,7 @@ impl<'a> Lowerer<'a> {
                     // constructor's slots registered; keep the root releasable
                     // (v0.5 M23C 53rd slice).
                     nested_field_replaced = true;
-                    self.mark_struct_escape(&item.value);
+                    self.mark_object_arg_escape(&item.value);
                     self.mark_array_escape(&item.value);
                     let owned = self.value_expr_owned(&item.value, &ty);
                     value = self.store_carried_value(value, &ty, owned);
@@ -3444,7 +3444,7 @@ impl<'a> Lowerer<'a> {
                     // struct sources and the assigned-to root escape so their
                     // snapshots are never released while the container may
                     // still alias them.
-                    self.mark_struct_escape(&item.value);
+                    self.mark_object_arg_escape(&item.value);
                     self.mark_struct_escape(&item.target);
                     self.mark_array_escape(&item.value);
                     let owned = self.value_expr_owned(&item.value, &ty);
@@ -6114,13 +6114,14 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Escape an object-valued expression handed to a callee or returned as a
-    /// receiver alias (v0.5 M23C 59th slice). A non-empty field projection of
-    /// an object value whose type carries no `Map` only aliases its own nested
-    /// slot subtree, so remove just that subtree and still release the root
-    /// object and sibling slots. Root paths, non-object values, `Map`-carrying
-    /// types (root-owned map snapshots) and unresolvable types fall back to the
-    /// whole-binding escape.
+    /// Escape an object-valued expression handed to a callee, returned as a
+    /// receiver alias or stored into a container/aggregate (v0.5 M23C
+    /// 59th/60th slices). A non-empty field projection of an object value whose
+    /// type carries no `Map` only aliases its own nested slot subtree, so
+    /// remove just that subtree and still release the root object and sibling
+    /// slots. Scalar field projections copy their value and need no escape;
+    /// root paths, `Map`/array-carrying types and unresolvable types fall back
+    /// to the whole-binding escape.
     fn mark_object_arg_escape(&mut self, expr: &Expr) {
         let Some((_, path)) = field_path_name(expr) else {
             self.mark_struct_escape(expr);
@@ -6133,13 +6134,31 @@ impl<'a> Lowerer<'a> {
         let ty = self
             .expr_ty(expr, None)
             .or_else(|| self.actual_ty(expr));
-        let precise = match ty {
-            Some(ty) => {
-                self.is_object_value(&ty) && !self.aggregate_carries_map(&ty)
-            }
-            None => false,
+        let Some(ty) = ty else {
+            self.mark_struct_escape(expr);
+            return;
         };
-        if precise {
+        if matches!(
+            ty,
+            MirTy::Unit
+                | MirTy::Bool
+                | MirTy::Char
+                | MirTy::I8
+                | MirTy::I16
+                | MirTy::I32
+                | MirTy::I64
+                | MirTy::U8
+                | MirTy::U16
+                | MirTy::U32
+                | MirTy::U64
+                | MirTy::F32
+                | MirTy::F64
+        ) {
+            // A scalar field projection copies its value; no aggregate state
+            // of the root can be aliased (v0.5 M23C 60th slice).
+            return;
+        }
+        if self.is_object_value(&ty) && !self.aggregate_carries_map(&ty) {
             self.mark_nested_escape(expr);
         } else {
             self.mark_struct_escape(expr);
@@ -10184,7 +10203,7 @@ impl<'a> Lowerer<'a> {
             }
             "push" if args.len() == 1 => {
                 let value = self.lower_expr(&args[0], Some(&elem))?;
-                self.mark_struct_escape(&args[0]);
+                self.mark_object_arg_escape(&args[0]);
                 self.mark_array_escape(&args[0]);
                 let owned = self.element_owned(&args[0], &elem);
                 let value = self.store_carried_value(value, &elem, owned);
@@ -10198,7 +10217,7 @@ impl<'a> Lowerer<'a> {
             "set" if args.len() == 2 => {
                 let index = self.lower_expr(&args[0], Some(&MirTy::I64))?;
                 let value = self.lower_expr(&args[1], Some(&elem))?;
-                self.mark_struct_escape(&args[1]);
+                self.mark_object_arg_escape(&args[1]);
                 self.mark_array_escape(&args[1]);
                 let owned = self.element_owned(&args[1], &elem);
                 let value = self.store_carried_value(value, &elem, owned);
@@ -11087,8 +11106,9 @@ impl<'a> Lowerer<'a> {
             let value = self.lower_expr(element, Some(&elem_ty))?;
             // The array buffer owns one reference per direct map element
             // (v0.5 M23C 37th/38th slices); aggregate elements retain their
-            // directly carried maps and mutable struct sources escape.
-            self.mark_struct_escape(element);
+            // directly carried maps and mutable struct sources escape
+            // (v0.5 M23C 60th slice: slot-precise for field projections).
+            self.mark_object_arg_escape(element);
             self.mark_array_escape(element);
             let owned = self.element_owned(element, &elem_ty);
             let value = self.store_carried_value(value, &elem_ty, owned);
@@ -11132,7 +11152,7 @@ impl<'a> Lowerer<'a> {
                 len.span,
             ));
         }
-        self.mark_struct_escape(elem);
+        self.mark_object_arg_escape(elem);
         self.mark_array_escape(elem);
         let owned = self.value_expr_owned(elem, &elem_ty);
         if self.is_nested_array(&ty) {
@@ -11258,7 +11278,7 @@ impl<'a> Lowerer<'a> {
                 },
             };
             let value = self.lower_expr(source, Some(field_ty))?;
-            self.mark_struct_escape(source);
+            self.mark_object_arg_escape(source);
             self.mark_agg_array_escape(source);
             self.mark_array_escape(source);
             let owned = self.value_expr_owned(source, field_ty);

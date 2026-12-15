@@ -1,0 +1,46 @@
+/// M23C sixtieth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/container_escape.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 60th slice: object-valued expressions stored into containers or\n// aggregates that are nested object field projections mark only their own slot\n// subtree leak-safe; the root object and sibling slots still release.\n// Map-carrying field types and root paths keep the whole-binding fallback.\n\nimport std::map;\n\nstruct Leaf {\n    pub var a: Int,\n    pub var b: Int,\n}\n\nstruct Bulk {\n    pub var x: Int,\n    pub var y: Int,\n}\n\nstruct Mid {\n    pub var leaf: Leaf,\n    pub var other: Bulk,\n    pub var tag: Int,\n}\n\nstruct Root {\n    pub var mid: Mid,\n    pub var other: Bulk,\n    pub var tag: Int,\n}\n\nstruct Holder {\n    pub var leaf: Leaf,\n    pub var tag: Int,\n}\n\nstruct MapLeaf {\n    pub var m: Map<String, Int>,\n    pub var tag: Int,\n}\n\nstruct MapHolder {\n    pub var item: MapLeaf,\n    pub var bulk: Bulk,\n}\n\nstruct MapRoot {\n    pub var item: MapLeaf,\n    pub var bulk: Bulk,\n}\n\nfn main() -> Unit {\n    // 1. Array literal element: nested field projection escapes only its slot.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 1, b: 2 },\n                other: Bulk { x: 3, y: 4 },\n                tag: 5,\n            },\n            other: Bulk { x: 6, y: 7 },\n            tag: 8,\n        };\n        let arr: [Leaf] = [r.mid.leaf];\n        print(format(\"array {} {}\\n\", arr[0].a + arr[0].b, r.tag));\n    }\n\n    // 2. Repeat literal element with a nested field projection.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 10, b: 11 },\n                other: Bulk { x: 12, y: 13 },\n                tag: 14,\n            },\n            other: Bulk { x: 15, y: 16 },\n            tag: 17,\n        };\n        let rep = [r.mid.leaf; 2];\n        print(format(\"repeat {} {}\\n\", rep[1].a + rep[1].b, r.tag));\n    }\n\n    // 3. Struct literal field initialized from a nested field projection.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 20, b: 21 },\n                other: Bulk { x: 22, y: 23 },\n                tag: 24,\n            },\n            other: Bulk { x: 25, y: 26 },\n            tag: 27,\n        };\n        let h = Holder { leaf: r.mid.leaf, tag: 28 };\n        print(format(\"struct {} {}\\n\", h.leaf.a + h.leaf.b, r.mid.tag));\n    }\n\n    // 4. Array index assignment right-hand side.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 30, b: 31 },\n                other: Bulk { x: 32, y: 33 },\n                tag: 34,\n            },\n            other: Bulk { x: 35, y: 36 },\n            tag: 37,\n        };\n        var arr: [Leaf] = [Leaf { a: 0, b: 0 }, Leaf { a: 0, b: 0 }];\n        arr[0] = r.mid.leaf;\n        print(format(\"index {} {}\\n\", arr[0].a + arr[0].b, r.tag));\n    }\n\n    // 5. Array `push` and `set` arguments.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 40, b: 41 },\n                other: Bulk { x: 42, y: 43 },\n                tag: 44,\n            },\n            other: Bulk { x: 45, y: 46 },\n            tag: 47,\n        };\n        var pushed: [Leaf] = [];\n        pushed.push(r.mid.leaf);\n        print(format(\"push {} {}\\n\", pushed[0].a + pushed[0].b, r.tag));\n    }\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 50, b: 51 },\n                other: Bulk { x: 52, y: 53 },\n                tag: 54,\n            },\n            other: Bulk { x: 55, y: 56 },\n            tag: 57,\n        };\n        var arr: [Leaf] = [Leaf { a: 0, b: 0 }];\n        arr.set(0, r.mid.leaf);\n        print(format(\"set {} {}\\n\", arr[0].a + arr[0].b, r.tag));\n    }\n\n    // 6. Struct field assignment right-hand side.\n    {\n        var r = Root {\n            mid: Mid {\n                leaf: Leaf { a: 60, b: 61 },\n                other: Bulk { x: 62, y: 63 },\n                tag: 64,\n            },\n            other: Bulk { x: 65, y: 66 },\n            tag: 67,\n        };\n        var h = Holder { leaf: Leaf { a: 0, b: 0 }, tag: 68 };\n        h.leaf = r.mid.leaf;\n        print(format(\"field {} {}\\n\", h.leaf.a + h.leaf.b, h.tag));\n    }\n\n    // 7. Map-carrying field type falls back to the whole-binding escape.\n    {\n        var mr = MapRoot {\n            item: MapLeaf { m: map::new(), tag: 70 },\n            bulk: Bulk { x: 71, y: 72 },\n        };\n        let mh = MapHolder { item: mr.item, bulk: mr.bulk };\n        map::insert(mh.item.m, \"k\", 73);\n        print(format(\"map {} {}\\n\", mh.item.tag, map::get(mh.item.m, \"k\").unwrap()));\n    }\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
