@@ -1,0 +1,46 @@
+/// M23C seventy-first-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/discarded_array_shell_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 71st slice: discarded owned array temporaries in expression\n// statements release their 16-byte shell and buffer reference. Borrowed\n// path/field/index reads, local `Option`/`Result` payload extraction\n// statements and non-fresh `?` stay unowned (the receiver keeps the payload).\n\nimport std::map;\n\nstruct Box {\n    pub var tag: Int,\n}\n\nimpl Box {\n    fn unwrap(self: &Self) -> [Int] {\n        return [self.tag, self.tag + 1, self.tag + 2];\n    }\n\n    fn fresh(self: &Self) -> [Int] {\n        return [self.tag + 4, self.tag + 5];\n    }\n\n    fn unwrap_err(self: &Self) -> [Int] {\n        return [self.tag + 6, self.tag + 7];\n    }\n}\n\nstruct Holder {\n    pub var tag: Int,\n    pub var items: [Int],\n}\n\nstruct Tagged {\n    pub var value: Int,\n    pub var data: Map<Int, Int>,\n}\n\nfn make_array(v: Int) -> [Int] {\n    return [v, v + 1, v + 2];\n}\n\nfn make_map(v: Int) -> Map<Int, Int> {\n    let m: Map<Int, Int> = Map::new();\n    m.insert(v, v + 10);\n    return m;\n}\n\nfn temp_try_option(v: Int) -> Option<Int> {\n    some([v + 20, v + 21])?;\n    return some(v);\n}\n\nfn temp_try_result(v: Int) -> Result<Int, [Int]> {\n    ok([v + 22, v + 23])?;\n    return ok(v);\n}\n\nfn local_try(v: Int) -> Option<Int> {\n    let o: Option<[Int]> = some([v + 30, v + 31]);\n    o?;\n    return some(o.unwrap().len());\n}\n\nfn main() -> Unit {\n    // Direct literal, repeat literal and parenthesized literal.\n    [1, 2, 3];\n    [7; 4];\n    ([4, 5]);\n    print(\"literals ok\\n\");\n\n    // Direct call result and user method results (including user methods\n    // named `unwrap`/`unwrap_err` on non-Option/Result receivers).\n    make_array(3);\n    let b = Box { tag: 6 };\n    b.unwrap();\n    b.fresh();\n    b.unwrap_err();\n    print(format(\"calls {}\\n\", b.tag));\n\n    // Fresh temporary Option payload extraction and temporary `?`.\n    some([8, 9, 10]).unwrap();\n    temp_try_option(5);\n    temp_try_result(6);\n    print(\"fresh ok\\n\");\n\n    // `[String]` literal frees only the shell; nested arrays free inner shells\n    // with the outer buffer; `[Map]` and aggregate arrays walk elements.\n    [format(\"a{}\", 1), \"b\"];\n    [[1, 2], [3, 4]];\n    let m: Map<Int, Int> = Map::new();\n    m.insert(1, 2);\n    [m];\n    [Tagged { value: 1, data: make_map(1) }, Tagged { value: 2, data: make_map(2) }];\n    print(\"composites ok\\n\");\n\n    // Borrowed reads are never released: the local array survives the\n    // statement and is still usable.\n    let xs: [Int] = [21, 22, 23];\n    xs;\n    (xs);\n    print(format(\"borrow {} {}\\n\", xs.len(), xs[2]));\n\n    // Index/field projections of nested arrays are borrowed too.\n    let nested: [[Int]] = [[31], [32, 33]];\n    nested[0];\n    nested[0][0];\n    let h = Holder { tag: 7, items: [41, 42, 43] };\n    h.items;\n    print(format(\"projection {} {} {}\\n\", nested[0][0], h.items[1], h.tag));\n\n    // Local Option/Result payload extraction statements alias the enum\n    // payload; the receiver still owns and releases its shell at scope exit.\n    let o: Option<[Int]> = some([51, 52]);\n    o.unwrap();\n    print(format(\"local {}\\n\", o.unwrap().len()));\n\n    let r: Result<Int, [Int]> = err([61, 62]);\n    r.unwrap_err();\n    print(format(\"local-err {}\\n\", r.unwrap_err().len()));\n\n    // Non-fresh `?` statement also aliases; the local Option releases later.\n    print(format(\"try {}\\n\", local_try(4).unwrap()));\n\n    // A local binding read statement leaves the binding usable afterwards.\n    let b2 = Box { tag: 9 };\n    let ys = b2.unwrap();\n    ys;\n    print(format(\"user {} {}\\n\", ys.len(), ys[2]));\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

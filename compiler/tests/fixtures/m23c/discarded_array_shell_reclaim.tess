@@ -1,0 +1,130 @@
+// v0.5 M23C 71st slice: discarded owned array temporaries in expression
+// statements release their 16-byte shell and buffer reference. Borrowed
+// path/field/index reads, local `Option`/`Result` payload extraction
+// statements and non-fresh `?` stay unowned (the receiver keeps the payload).
+
+import std::map;
+
+struct Box {
+    pub var tag: Int,
+}
+
+impl Box {
+    fn unwrap(self: &Self) -> [Int] {
+        return [self.tag, self.tag + 1, self.tag + 2];
+    }
+
+    fn fresh(self: &Self) -> [Int] {
+        return [self.tag + 4, self.tag + 5];
+    }
+
+    fn unwrap_err(self: &Self) -> [Int] {
+        return [self.tag + 6, self.tag + 7];
+    }
+}
+
+struct Holder {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+struct Tagged {
+    pub var value: Int,
+    pub var data: Map<Int, Int>,
+}
+
+fn make_array(v: Int) -> [Int] {
+    return [v, v + 1, v + 2];
+}
+
+fn make_map(v: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 10);
+    return m;
+}
+
+fn temp_try_option(v: Int) -> Option<Int> {
+    some([v + 20, v + 21])?;
+    return some(v);
+}
+
+fn temp_try_result(v: Int) -> Result<Int, [Int]> {
+    ok([v + 22, v + 23])?;
+    return ok(v);
+}
+
+fn local_try(v: Int) -> Option<Int> {
+    let o: Option<[Int]> = some([v + 30, v + 31]);
+    o?;
+    return some(o.unwrap().len());
+}
+
+fn main() -> Unit {
+    // Direct literal, repeat literal and parenthesized literal.
+    [1, 2, 3];
+    [7; 4];
+    ([4, 5]);
+    print("literals ok\n");
+
+    // Direct call result and user method results (including user methods
+    // named `unwrap`/`unwrap_err` on non-Option/Result receivers).
+    make_array(3);
+    let b = Box { tag: 6 };
+    b.unwrap();
+    b.fresh();
+    b.unwrap_err();
+    print(format("calls {}\n", b.tag));
+
+    // Fresh temporary Option payload extraction and temporary `?`.
+    some([8, 9, 10]).unwrap();
+    temp_try_option(5);
+    temp_try_result(6);
+    print("fresh ok\n");
+
+    // `[String]` literal frees only the shell; nested arrays free inner shells
+    // with the outer buffer; `[Map]` and aggregate arrays walk elements.
+    [format("a{}", 1), "b"];
+    [[1, 2], [3, 4]];
+    let m: Map<Int, Int> = Map::new();
+    m.insert(1, 2);
+    [m];
+    [Tagged { value: 1, data: make_map(1) }, Tagged { value: 2, data: make_map(2) }];
+    print("composites ok\n");
+
+    // Borrowed reads are never released: the local array survives the
+    // statement and is still usable.
+    let xs: [Int] = [21, 22, 23];
+    xs;
+    (xs);
+    print(format("borrow {} {}\n", xs.len(), xs[2]));
+
+    // Index/field projections of nested arrays are borrowed too.
+    let nested: [[Int]] = [[31], [32, 33]];
+    nested[0];
+    nested[0][0];
+    let h = Holder { tag: 7, items: [41, 42, 43] };
+    h.items;
+    print(format("projection {} {} {}\n", nested[0][0], h.items[1], h.tag));
+
+    // Local Option/Result payload extraction statements alias the enum
+    // payload; the receiver still owns and releases its shell at scope exit.
+    let o: Option<[Int]> = some([51, 52]);
+    o.unwrap();
+    print(format("local {}\n", o.unwrap().len()));
+
+    let r: Result<Int, [Int]> = err([61, 62]);
+    r.unwrap_err();
+    print(format("local-err {}\n", r.unwrap_err().len()));
+
+    // Non-fresh `?` statement also aliases; the local Option releases later.
+    print(format("try {}\n", local_try(4).unwrap()));
+
+    // A local binding read statement leaves the binding usable afterwards.
+    let b2 = Box { tag: 9 };
+    let ys = b2.unwrap();
+    ys;
+    print(format("user {} {}\n", ys.len(), ys[2]));
+
+    print("done\n");
+    return;
+}

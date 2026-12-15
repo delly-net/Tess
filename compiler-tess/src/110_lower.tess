@@ -12399,6 +12399,21 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
                     if (self.expr_is_map(item) && map_expr_owned(item)) {
                         self.emit_map_release(reg);
                     }
+                    // A discarded owned array temporary (literal, call/method
+                    // result, or fresh Option/Result payload extraction)
+                    // releases its 16-byte shell and buffer reference at once
+                    // (v0.5 M23C 71st slice). Borrowed path/field/index reads
+                    // and non-fresh payload extractions stay unowned.
+                    if (self.fresh_array_shell_expr(item)) {
+                        match (self.expr_ty(item, none)) {
+                            case some(ty) => {
+                                if (is_array_value_ty(ty)) {
+                                    self.release_array_temp(reg, ty);
+                                }
+                            }
+                            case none => {}
+                        }
+                    }
                 }
                 case none => {}
             }

@@ -3276,6 +3276,18 @@ impl<'a> Lowerer<'a> {
                 if self.expr_is_map(&item.expr) && self.map_expr_owned(&item.expr) {
                     self.emit_map_release_value(value);
                 }
+                // A discarded owned array temporary (literal, call/method
+                // result, or fresh `Option`/`Result` payload extraction)
+                // releases its 16-byte shell and buffer reference immediately
+                // (v0.5 M23C 71st slice). Borrowed path/field/index reads and
+                // non-fresh payload extractions stay unowned.
+                if self.fresh_array_shell_expr(&item.expr) {
+                    if let Some(ty) = self.expr_ty(&item.expr, None) {
+                        if self.is_array_value(&ty) {
+                            self.release_array_temp(value, &ty);
+                        }
+                    }
+                }
                 Ok(())
             }
             Stmt::Assign(item) => self.lower_assign(item),
