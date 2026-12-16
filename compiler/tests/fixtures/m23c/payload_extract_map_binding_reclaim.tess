@@ -1,0 +1,94 @@
+// v0.5 M23C 76th slice: fresh temporary Option/Result constructor payload
+// extractions yielding Map are owned by the binding, assignment target,
+// return value and aggregate field storage: the constructor's single Map
+// reference transfers without an extra retain and is released once by its new
+// owner. Non-fresh receivers, local Option bindings, projections and user
+// methods stay borrowed.
+
+import std::map;
+
+struct Holder {
+    pub var map: Map<Int, Int>,
+}
+
+impl Holder {
+    fn unwrap(self: &Self) -> Int {
+        return self.map.len();
+    }
+}
+
+fn make_map(v: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 10);
+    return m;
+}
+
+fn extract_map(v: Int) -> Map<Int, Int> {
+    let m = some(make_map(v)).unwrap();
+    m.insert(v + 100, v);
+    return m;
+}
+
+fn extract_result_map(v: Int) -> Result<Map<Int, Int>, Int> {
+    let m = ok(make_map(v))?;
+    m.insert(v + 200, v);
+    return ok(m);
+}
+
+fn try_extract_map(v: Int) -> Option<Map<Int, Int>> {
+    let m = some(make_map(v))?;
+    m.insert(v + 300, v);
+    return some(m);
+}
+
+fn main() -> Unit {
+    // Binding takes over the constructor's single Map reference.
+    let m = some(make_map(1)).unwrap();
+    m.insert(2, 20);
+    print(format("bind {} {}\n", m.get(1).unwrap(), m.get(2).unwrap()));
+
+    // Result constructor and `?` extraction transfer the reference too.
+    let r = extract_map(3);
+    let q = extract_result_map(4).unwrap();
+    let t = try_extract_map(5).unwrap();
+    print(format("func {} {} {}\n", r.get(103).unwrap(), q.get(204).unwrap(), t.get(305).unwrap()));
+
+    // Borrowed local Map: the constructor retains one reference, the binding
+    // takes that reference over; releasing the binding keeps the source usable.
+    let base: Map<Int, Int> = Map::new();
+    base.insert(7, 70);
+    {
+        let alias = some(base).unwrap();
+        alias.insert(8, 80);
+        print(format("alias {} {}\n", alias.get(7).unwrap(), alias.get(8).unwrap()));
+    }
+    print(format("base {}\n", base.get(7).unwrap()));
+
+    // Assignment replaces the old owned Map and takes over the new reference.
+    var slot: Map<Int, Int> = Map::new();
+    slot.insert(1, 1);
+    slot = some(make_map(9)).unwrap();
+    print(format("assign {}\n", slot.get(9).unwrap()));
+
+    // Aggregate field storage takes over the reference through the struct
+    // binding's snapshot and releases it once at scope exit.
+    {
+        let holder = Holder { map: some(make_map(11)).unwrap() };
+        print(format("field {}\n", holder.map.get(11).unwrap()));
+    }
+
+    // Non-fresh receiver (local Option binding) stays borrowed and conservatively
+    // retained; both the local binding and alias release their own references.
+    {
+        let local: Option<Map<Int, Int>> = some(make_map(13));
+        let borrowed = local.unwrap();
+        print(format("local {}\n", borrowed.get(13).unwrap()));
+    }
+
+    // User method named unwrap on a non-Option receiver keeps its own receiver
+    // ownership; the returned scalar is unaffected.
+    let holder2 = Holder { map: make_map(15) };
+    print(format("user {}\n", holder2.unwrap()));
+    print("done\n");
+    return;
+}

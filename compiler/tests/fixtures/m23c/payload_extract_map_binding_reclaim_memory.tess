@@ -1,0 +1,22 @@
+// v0.5 M23C 76th slice memory fixture: each iteration binds a fresh Map
+// extracted from a temporary Option constructor; the binding takes over the
+// constructor's single reference and releases it at scope exit.
+
+import std::map;
+
+fn make_map(v: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 10);
+    return m;
+}
+
+fn main() -> Unit {
+    var i = 0;
+    while (i < 1000000) {
+        let m = some(make_map(i)).unwrap();
+        m.insert(i + 1, i);
+        i += 1;
+    }
+    print(format("sum {}\n", i));
+    return;
+}

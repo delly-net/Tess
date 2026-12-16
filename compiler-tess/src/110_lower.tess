@@ -179,18 +179,6 @@ pub fn is_map_ty(ty: mir::MirTy) -> Bool {
     return is_map_method_receiver(ty);
 }
 
-/// A `Map` value produced by a call owns a fresh reference; a path read or an
-/// instance-method result (for example `unwrap`) is borrowed. Mirrors
-/// `lower.rs::map_expr_owned`.
-pub fn map_expr_owned(expr: ast::Expr) -> Bool {
-    match (expr.kind) {
-        case ECall(_, _) => { return true; }
-        case EParen(inner) => { return map_expr_owned(inner); }
-        default => {}
-    }
-    return false;
-}
-
 /// Static result type of a built-in `Map<K, V>` method (v0.5 M23C thirtieth
 /// slice). Mirrors `check.rs::map_method`; `len` is handled by the generic
 /// scalar branch before this helper is consulted.
@@ -2768,6 +2756,55 @@ impl MirLower {
         return false;
     }
 
+    /// A `Map` value produced by a call owns a fresh reference, and so does a
+    /// fresh temporary `Option`/`Result` constructor payload extraction whose
+    /// constructor transferred or retained one reference (v0.5 M23C 76th
+    /// slice); a path read or any other instance-method result (for example
+    /// `unwrap` on a local binding) is borrowed. Mirrors
+    /// `lower.rs::map_expr_owned`.
+    pub fn map_expr_owned(self: &Self, expr: ast::Expr) -> Bool {
+        match (expr.kind) {
+            case ECall(_, _) => { return true; }
+            case EParen(inner) => { return self.map_expr_owned(inner); }
+            default => {}
+        }
+        return self.fresh_payload_map_owned(expr);
+    }
+
+    /// True when `expr` is a fresh temporary `Option`/`Result` constructor
+    /// payload extraction (`unwrap`/`unwrap_err` or `?`) yielding an owned
+    /// `Map` reference (v0.5 M23C 76th slice). Mirrors
+    /// `lower.rs::fresh_payload_map_owned`.
+    pub fn fresh_payload_map_owned(self: &Self, expr: ast::Expr) -> Bool {
+        match (self.fresh_payload_map_expr(expr)) {
+            case some(payload) => {
+                var map_ty = mir::MirTy::MUnit;
+                var map_matched = false;
+                match (self.expr_ty(expr, none)) {
+                    case some(ty) => {
+                        if (is_map_ty(ty)) {
+                            map_ty = ty;
+                            map_matched = true;
+                        }
+                    }
+                    case none => {}
+                }
+                if (!map_matched) {
+                    return false;
+                }
+                match (self.expr_ty(payload, none)) {
+                    case some(payload_ty) => {
+                        return mir::mir_ty_text(payload_ty)
+                            == mir::mir_ty_text(map_ty);
+                    }
+                    case none => { return false; }
+                }
+            }
+            case none => { return false; }
+        }
+        return false;
+    }
+
     /// True when `expr` yields a caller-owned array shell from an
     /// `Option`/`Result` payload extraction without aliasing a binding
     /// (v0.5 M23C 69th slice). Mirrors
@@ -2995,7 +3032,7 @@ impl MirLower {
     pub fn value_expr_owned(self: &Self, expr: ast::Expr,
         ty: mir::MirTy) -> Bool {
         if (is_map_ty(ty)) {
-            return map_expr_owned(expr);
+            return self.map_expr_owned(expr);
         }
         if (is_map_array_ty(ty)) {
             return self.array_expr_owned(expr);
@@ -12592,9 +12629,10 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
                         self.capture_payload_enum = false;
                         captured_enum = self.captured_payload_enum;
                     }
-                    // A discarded owned `Map` temporary is released at once
-                    // (M23C thirty-seventh slice).
-                    if (self.expr_is_map(item) && map_expr_owned(item)) {
+                    // A discarded owned `Map` temporary (including a fresh
+                    // temporary Option/Result constructor payload extraction,
+                    // M23C 75th/76th slices) is released at once.
+                    if (self.expr_is_map(item) && self.map_expr_owned(item)) {
                         self.emit_map_release(reg);
                     }
                     // A discarded owned array temporary (literal, call/method
@@ -12663,37 +12701,9 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
                         case none => {}
                     }
                     // A discarded Map payload extracted from a fresh temporary
-                    // `Option`/`Result` constructor releases the reference the
-                    // constructor owns (v0.5 M23C 75th slice); borrowed sources
-                    // were retained at construction. `?` error paths skip it.
-                    match (self.fresh_payload_map_expr(item)) {
-                        case some(payload) => {
-                            var map_ty = mir::MirTy::MUnit;
-                            var map_matched = false;
-                            match (self.expr_ty(item, none)) {
-                                case some(ty) => {
-                                    if (is_map_ty(ty)) {
-                                        map_ty = ty;
-                                        map_matched = true;
-                                    }
-                                }
-                                case none => {}
-                            }
-                            if (map_matched) {
-                                match (self.expr_ty(payload, none)) {
-                                    case some(payload_ty) => {
-                                        if (mir::mir_ty_text(payload_ty)
-                                            == mir::mir_ty_text(map_ty)) {
-                                            self.emit_map_release(reg);
-                                        }
-                                    }
-                                    case none => {}
-                                }
-                            }
-                        }
-                        case none => {}
-                    }
-                    // A discarded payload extraction from a fresh temporary
+                    // `Option`/`Result` constructor was already released by
+                    // the unified owned-map cleanup above (v0.5 M23C 75th/76th
+                    // slices). A discarded payload extraction from a fresh temporary
                     // `Option`/`Result` constructor frees the outer enum block
                     // itself after the payload cleanups above (v0.5 M23C 74th
                     // slice). Freeing the outer block never dereferences the
@@ -12892,7 +12902,7 @@ pub fn lower_let(
                         nested_escaped: false });
                     // Copying a borrowed map adds one owner; a call result is
                     // transferred as is (M23C thirty-seventh slice).
-                    if (owned_map && !map_expr_owned(value)) {
+                    if (owned_map && !self.map_expr_owned(value)) {
                         self.emit_map_retain(stored);
                     }
                     let address = self.emit_stack_addr(slot, actual);
@@ -13045,7 +13055,7 @@ pub fn lower_assign(
                     }
                     var nested_field_replaced = false;
                     if (is_map_ty(place.ty) && op == "=") {
-                        if (!map_expr_owned(value)) {
+                        if (!self.map_expr_owned(value)) {
                             self.emit_map_retain(stored);
                         }
                         if (target_field) {
@@ -14365,7 +14375,7 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                         // Returning a borrowed map value adds one owner; an
                         // owned local transfers its reference (M23C
                         // thirty-seventh slice).
-                        if (!map_expr_owned(item)) {
+                        if (!self.map_expr_owned(item)) {
                             var local_slot = -1;
                             match (item.kind) {
                                 case EPath(path) => {

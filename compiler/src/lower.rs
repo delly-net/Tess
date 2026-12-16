@@ -3443,7 +3443,9 @@ impl<'a> Lowerer<'a> {
                     None
                 };
                 let value = lowered?;
-                // A discarded owned `Map` temporary is released immediately.
+                // A discarded owned `Map` temporary (including a fresh
+                // temporary `Option`/`Result` constructor payload extraction,
+                // v0.5 M23C 75th/76th slices) is released immediately.
                 if self.expr_is_map(&item.expr) && self.map_expr_owned(&item.expr) {
                     self.emit_map_release_value(value);
                 }
@@ -3497,20 +3499,8 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 // A discarded Map payload extracted from a fresh temporary
-                // `Option`/`Result` constructor releases the reference owned
-                // by the constructor (v0.5 M23C 75th slice). Borrowed sources
-                // were retained at construction, so a single release keeps
-                // them usable; `?` error paths jump past this point.
-                if let Some(payload) = self.fresh_payload_map_expr(&item.expr) {
-                    if let (Some(ty), Some(payload_ty)) = (
-                        self.expr_ty(&item.expr, None),
-                        self.expr_ty(payload, None),
-                    ) {
-                        if ty == payload_ty && self.is_map_value(&ty) {
-                            self.emit_map_release_value(value);
-                        }
-                    }
-                }
+                // `Option`/`Result` constructor was already released by the
+                // unified owned-map cleanup above (v0.5 M23C 75th/76th slices).
                 // A discarded payload extraction from a fresh temporary
                 // `Option`/`Result` constructor frees the outer enum block
                 // itself after the payload cleanups above (v0.5 M23C 74th
@@ -6358,14 +6348,37 @@ impl<'a> Lowerer<'a> {
     }
 
     /// A `Map` value produced by a call owns a fresh reference (`Map::new`,
-    /// user functions/static methods returning `Map`). A path read or an
-    /// instance-method result (for example `unwrap`) is borrowed.
+    /// user functions/static methods returning `Map`), and so does a fresh
+    /// temporary `Option`/`Result` constructor payload extraction whose
+    /// constructor transferred or retained one reference (v0.5 M23C 76th
+    /// slice). A path read or any other instance-method result (for example
+    /// `unwrap` on a local binding) is borrowed.
     fn map_expr_owned(&self, expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Call { .. } => true,
             ExprKind::Paren(inner) => self.map_expr_owned(inner),
-            _ => false,
+            _ => self.fresh_payload_map_owned(expr),
         }
+    }
+
+    /// True when `expr` is a fresh temporary `Option`/`Result` constructor
+    /// payload extraction (`unwrap`/`unwrap_err` or `?`) yielding an owned
+    /// `Map` reference (v0.5 M23C 76th slice). The constructor holds one
+    /// reference (transferred or retained); the caller takes over that single
+    /// reference instead of adding another retain. The extracted result type
+    /// must match the constructor argument type so heterogeneous
+    /// `Result` payloads are never misclassified.
+    fn fresh_payload_map_owned(&self, expr: &Expr) -> bool {
+        let Some(payload) = self.fresh_payload_map_expr(expr) else {
+            return false;
+        };
+        let (Some(ty), Some(payload_ty)) = (
+            self.expr_ty(expr, None),
+            self.expr_ty(payload, None),
+        ) else {
+            return false;
+        };
+        ty == payload_ty && self.is_map_value(&ty)
     }
 
     /// Whether the expression is statically a `Map` value.

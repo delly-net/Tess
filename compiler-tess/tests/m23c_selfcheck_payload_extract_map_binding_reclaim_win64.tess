@@ -1,0 +1,46 @@
+/// M23C seventy-sixth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/payload_extract_map_binding_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 76th slice: fresh temporary Option/Result constructor payload\n// extractions yielding Map are owned by the binding, assignment target,\n// return value and aggregate field storage: the constructor's single Map\n// reference transfers without an extra retain and is released once by its new\n// owner. Non-fresh receivers, local Option bindings, projections and user\n// methods stay borrowed.\n\nimport std::map;\n\nstruct Holder {\n    pub var map: Map<Int, Int>,\n}\n\nimpl Holder {\n    fn unwrap(self: &Self) -> Int {\n        return self.map.len();\n    }\n}\n\nfn make_map(v: Int) -> Map<Int, Int> {\n    let m: Map<Int, Int> = Map::new();\n    m.insert(v, v + 10);\n    return m;\n}\n\nfn extract_map(v: Int) -> Map<Int, Int> {\n    let m = some(make_map(v)).unwrap();\n    m.insert(v + 100, v);\n    return m;\n}\n\nfn extract_result_map(v: Int) -> Result<Map<Int, Int>, Int> {\n    let m = ok(make_map(v))?;\n    m.insert(v + 200, v);\n    return ok(m);\n}\n\nfn try_extract_map(v: Int) -> Option<Map<Int, Int>> {\n    let m = some(make_map(v))?;\n    m.insert(v + 300, v);\n    return some(m);\n}\n\nfn main() -> Unit {\n    // Binding takes over the constructor's single Map reference.\n    let m = some(make_map(1)).unwrap();\n    m.insert(2, 20);\n    print(format(\"bind {} {}\\n\", m.get(1).unwrap(), m.get(2).unwrap()));\n\n    // Result constructor and `?` extraction transfer the reference too.\n    let r = extract_map(3);\n    let q = extract_result_map(4).unwrap();\n    let t = try_extract_map(5).unwrap();\n    print(format(\"func {} {} {}\\n\", r.get(103).unwrap(), q.get(204).unwrap(), t.get(305).unwrap()));\n\n    // Borrowed local Map: the constructor retains one reference, the binding\n    // takes that reference over; releasing the binding keeps the source usable.\n    let base: Map<Int, Int> = Map::new();\n    base.insert(7, 70);\n    {\n        let alias = some(base).unwrap();\n        alias.insert(8, 80);\n        print(format(\"alias {} {}\\n\", alias.get(7).unwrap(), alias.get(8).unwrap()));\n    }\n    print(format(\"base {}\\n\", base.get(7).unwrap()));\n\n    // Assignment replaces the old owned Map and takes over the new reference.\n    var slot: Map<Int, Int> = Map::new();\n    slot.insert(1, 1);\n    slot = some(make_map(9)).unwrap();\n    print(format(\"assign {}\\n\", slot.get(9).unwrap()));\n\n    // Aggregate field storage takes over the reference through the struct\n    // binding's snapshot and releases it once at scope exit.\n    {\n        let holder = Holder { map: some(make_map(11)).unwrap() };\n        print(format(\"field {}\\n\", holder.map.get(11).unwrap()));\n    }\n\n    // Non-fresh receiver (local Option binding) stays borrowed and conservatively\n    // retained; both the local binding and alias release their own references.\n    {\n        let local: Option<Map<Int, Int>> = some(make_map(13));\n        let borrowed = local.unwrap();\n        print(format(\"local {}\\n\", borrowed.get(13).unwrap()));\n    }\n\n    // User method named unwrap on a non-Option receiver keeps its own receiver\n    // ownership; the returned scalar is unaffected.\n    let holder2 = Holder { map: make_map(15) };\n    print(format(\"user {}\\n\", holder2.unwrap()));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
