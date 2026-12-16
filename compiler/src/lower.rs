@@ -5990,7 +5990,27 @@ impl<'a> Lowerer<'a> {
         if precise_payload {
             self.suppress_nested_escape = true;
         }
+        // Capture the outer temporary `Option`/`Result` enum block when a
+        // chained built-in method receiver extracts a Map payload from a fresh
+        // temporary constructor (v0.5 M23C 79th slice). The captured block is
+        // freed after the Map payload reference is released.
+        let chain_capture = self.fresh_payload_enum_expr(receiver).is_some()
+            && self.expr_is_map(receiver)
+            && self.map_expr_owned(receiver);
+        let saved_capture = self.capture_payload_enum;
+        let saved_captured = self.captured_payload_enum;
+        if chain_capture {
+            self.capture_payload_enum = true;
+            self.captured_payload_enum = None;
+        }
         let lowered_receiver = self.lower_expr(receiver, None);
+        self.capture_payload_enum = saved_capture;
+        let chain_enum = if chain_capture {
+            self.captured_payload_enum.take()
+        } else {
+            None
+        };
+        self.captured_payload_enum = saved_captured;
         self.suppress_nested_escape = saved_suppress;
         let mut receiver_reg = lowered_receiver?;
         // Capture the outer temporary `Option`/`Result` enum block when this
@@ -6047,6 +6067,9 @@ impl<'a> Lowerer<'a> {
             // non-fresh method results stay owned by their bindings.
             if self.expr_is_map(receiver) && self.map_expr_owned(receiver) {
                 self.emit_map_release_value(receiver_reg);
+                if let Some(enum_reg) = chain_enum {
+                    self.call_void("tess_free", vec![enum_reg]);
+                }
             }
             return Ok(value);
         }

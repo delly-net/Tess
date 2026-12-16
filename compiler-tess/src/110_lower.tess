@@ -10709,9 +10709,12 @@ pub fn lower_map_new(
 /// receiver map. Borrowed paths/fields/index projections and non-fresh method
 /// results are never released.
 fn release_map_method_receiver(self: &var Self, receiver: ast::Expr,
-    map: Int) -> Unit {
+    map: Int, enum_reg: Int) -> Unit {
     if (self.expr_is_map(receiver) && self.map_expr_owned(receiver)) {
         self.emit_map_release(map);
+        if (enum_reg >= 0) {
+            self.std_call_void("tess_free", [enum_reg]);
+        }
     }
     return;
 }
@@ -10750,8 +10753,25 @@ pub fn lower_map_method(
             + "` is not supported by the MIR backend yet", expr.span);
         return none;
     }
+    // Capture the outer temporary `Option`/`Result` enum block when this
+    // chained built-in method receiver extracts a Map payload from a fresh
+    // temporary constructor (v0.5 M23C 79th slice).
+    var chain_capture = self.fresh_payload_enum_expr(receiver) && self.expr_is_map(receiver) && self.map_expr_owned(receiver);
+    var saved_capture = self.capture_payload_enum;
+    var saved_captured = self.captured_payload_enum;
+    if (chain_capture) {
+        self.capture_payload_enum = true;
+        self.captured_payload_enum = -1;
+    }
+    let lowered_receiver = self.lower_expr(receiver, none);
+    self.capture_payload_enum = saved_capture;
+    var chain_enum = -1;
+    if (chain_capture) {
+        chain_enum = self.captured_payload_enum;
+    }
+    self.captured_payload_enum = saved_captured;
     var map = 0;
-    match (self.lower_expr(receiver, none)) {
+    match (lowered_receiver) {
         case some(value) => { map = value; }
         case none => { return none; }
     }
@@ -10774,7 +10794,7 @@ pub fn lower_map_method(
             value = self.std_bitcast(value, mir::MirTy::MF64, mir::MirTy::MI64);
         }
         let result = self.std_call_void("tess_map_insert", [map, key, value]);
-        self.release_map_method_receiver(receiver, map);
+        self.release_map_method_receiver(receiver, map, chain_enum);
         return some(result);
     }
     if (method.name == "get") {
@@ -10788,7 +10808,7 @@ pub fn lower_map_method(
             case none => { return none; }
         }
         let result = self.std_call_value("tess_map_get", [map, key], ret);
-        self.release_map_method_receiver(receiver, map);
+        self.release_map_method_receiver(receiver, map, chain_enum);
         return some(result);
     }
     if (method.name == "remove") {
@@ -10802,7 +10822,7 @@ pub fn lower_map_method(
             case none => { return none; }
         }
         let result = self.std_call_void("tess_map_remove", [map, key]);
-        self.release_map_method_receiver(receiver, map);
+        self.release_map_method_receiver(receiver, map, chain_enum);
         return some(result);
     }
     if (method.name == "len") {
@@ -10811,7 +10831,7 @@ pub fn lower_map_method(
             return none;
         }
         let result = self.std_call_value("tess_map_len", [map], mir::MirTy::MI64);
-        self.release_map_method_receiver(receiver, map);
+        self.release_map_method_receiver(receiver, map, chain_enum);
         return some(result);
     }
     if (method.name == "keys") {
@@ -10820,7 +10840,7 @@ pub fn lower_map_method(
             return none;
         }
         let result = self.std_call_value("tess_map_keys", [map], ret);
-        self.release_map_method_receiver(receiver, map);
+        self.release_map_method_receiver(receiver, map, chain_enum);
         return some(result);
     }
     self.fail("`Map::" + method.name

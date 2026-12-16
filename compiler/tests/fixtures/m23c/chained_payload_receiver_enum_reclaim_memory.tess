@@ -1,0 +1,25 @@
+// v0.5 M23C 79th slice memory fixture: each iteration calls `len()` on a
+// chained fresh temporary `Option` Map payload extraction receiver. Releasing
+// the outer 16-byte temporary enum block together with the payload reference
+// keeps 4M iterations (two chains each) under the 128 MiB cap.
+
+import std::map;
+
+fn make_map(v: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 10);
+    return m;
+}
+
+fn main() -> Unit {
+    let m = make_map(1);
+    var i = 0;
+    var sum = 0;
+    while (i < 4000000) {
+        sum += some(m).unwrap().len();
+        sum += some(m).unwrap().len();
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}
