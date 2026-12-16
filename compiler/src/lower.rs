@@ -5381,6 +5381,7 @@ impl<'a> Lowerer<'a> {
                         self.mark_array_escape(arg);
                     }
                     let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
+                    let fresh_maps = self.fresh_map_arg_values(args, &lowered_args);
                     let dst = if matches!(ret, MirTy::Unit) {
                         None
                     } else {
@@ -5393,6 +5394,7 @@ impl<'a> Lowerer<'a> {
                         ret: ret.clone(),
                     });
                     self.release_arg_shells(fresh_shells);
+                    self.release_map_args(fresh_maps);
                     return Ok(match dst {
                         Some(dst) => dst,
                         None => {
@@ -5463,6 +5465,7 @@ impl<'a> Lowerer<'a> {
                         self.mark_array_escape(arg);
                     }
                     let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
+                    let fresh_maps = self.fresh_map_arg_values(args, &lowered_args);
                     let dst = if matches!(ret, MirTy::Unit) {
                         None
                     } else {
@@ -5475,6 +5478,7 @@ impl<'a> Lowerer<'a> {
                         ret: ret.clone(),
                     });
                     self.release_arg_shells(fresh_shells);
+                    self.release_map_args(fresh_maps);
                     return Ok(match dst {
                         Some(dst) => dst,
                         None => {
@@ -5577,6 +5581,7 @@ impl<'a> Lowerer<'a> {
                             self.mark_array_escape(arg);
                         }
                         let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
+                        let fresh_maps = self.fresh_map_arg_values(args, &lowered_args);
                         let dst = if matches!(ret, MirTy::Unit) {
                             None
                         } else {
@@ -5589,6 +5594,7 @@ impl<'a> Lowerer<'a> {
                             ret: ret.clone(),
                         });
                         self.release_arg_shells(fresh_shells);
+                        self.release_map_args(fresh_maps);
                         return Ok(match dst {
                             Some(dst) => dst,
                             None => {
@@ -5686,6 +5692,7 @@ impl<'a> Lowerer<'a> {
                         .map(|arg| self.expr_ty(arg, None).unwrap_or(MirTy::I64))
                         .collect::<Vec<_>>();
                     let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
+                    let fresh_maps = self.fresh_map_arg_values(args, &lowered_args);
                     let dst = if matches!(ret, MirTy::Unit) {
                         None
                     } else {
@@ -5699,6 +5706,7 @@ impl<'a> Lowerer<'a> {
                         ret: ret.clone(),
                     });
                     self.release_arg_shells(fresh_shells);
+                    self.release_map_args(fresh_maps);
                     return Ok(match dst {
                         Some(dst) => dst,
                         None => {
@@ -5741,6 +5749,7 @@ impl<'a> Lowerer<'a> {
                     symbol = mapped.clone();
                 }
                 let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
+                let fresh_maps = self.fresh_map_arg_values(args, &lowered_args);
                 let dst = if matches!(ret, MirTy::Unit) {
                     None
                 } else {
@@ -5753,6 +5762,7 @@ impl<'a> Lowerer<'a> {
                     ret: ret.clone(),
                 });
                 self.release_arg_shells(fresh_shells);
+                self.release_map_args(fresh_maps);
                 Ok(match dst {
                     Some(dst) => dst,
                     None => {
@@ -5773,6 +5783,7 @@ impl<'a> Lowerer<'a> {
                     .map(|arg| self.expr_ty(arg, None).unwrap_or(MirTy::I64))
                     .collect::<Vec<_>>();
                 let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
+                let fresh_maps = self.fresh_map_arg_values(args, &lowered_args);
                 let dst = if matches!(ret, MirTy::Unit) {
                     None
                 } else {
@@ -5786,6 +5797,7 @@ impl<'a> Lowerer<'a> {
                     ret: ret.clone(),
                 });
                 self.release_arg_shells(fresh_shells);
+                self.release_map_args(fresh_maps);
                 Ok(dst.unwrap_or_else(|| {
                     let dst = self.temp();
                     self.emit(MirInstr::Const {
@@ -6137,6 +6149,7 @@ impl<'a> Lowerer<'a> {
                 lowered_args.push(self.lower_expr(arg, hint.as_ref())?);
             }
             let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args[1..]);
+            let fresh_maps = self.fresh_map_arg_values(args, &lowered_args[1..]);
             let dst = if matches!(ret, MirTy::Unit) {
                 None
             } else {
@@ -6149,6 +6162,7 @@ impl<'a> Lowerer<'a> {
                 ret: ret.clone(),
             });
             self.release_arg_shells(fresh_shells);
+            self.release_map_args(fresh_maps);
             return Ok(match dst {
                 Some(dst) => dst,
                 None => self.unit_temp(),
@@ -6266,6 +6280,7 @@ impl<'a> Lowerer<'a> {
                 lowered_args.push(self.lower_expr(arg, hint.as_ref())?);
             }
             let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args[1..]);
+            let fresh_maps = self.fresh_map_arg_values(args, &lowered_args[1..]);
             let dst = if matches!(ret, MirTy::Unit) {
                 None
             } else {
@@ -6278,6 +6293,7 @@ impl<'a> Lowerer<'a> {
                 ret: ret.clone(),
             });
             self.release_arg_shells(fresh_shells);
+            self.release_map_args(fresh_maps);
             return Ok(dst.unwrap_or_else(|| self.unit_temp()));
         }
         let mut lowered_args = vec![self_arg];
@@ -6285,6 +6301,7 @@ impl<'a> Lowerer<'a> {
             lowered_args.push(self.lower_expr(arg, None)?);
         }
         let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args[1..]);
+        let fresh_maps = self.fresh_map_arg_values(args, &lowered_args[1..]);
         let symbol = format!("tess_m_{}_{}", sanitize(&symbol_ty), method);
         let dst = if matches!(ret, MirTy::Unit) {
             None
@@ -6298,6 +6315,7 @@ impl<'a> Lowerer<'a> {
             ret: ret.clone(),
         });
         self.release_arg_shells(fresh_shells);
+        self.release_map_args(fresh_maps);
         Ok(dst.unwrap_or_else(|| {
             let dst = self.temp();
             self.emit(MirInstr::Const {
@@ -6824,6 +6842,34 @@ impl<'a> Lowerer<'a> {
     fn release_arg_shells(&mut self, shells: Vec<(VReg, MirTy)>) {
         for (value, ty) in shells {
             self.release_array_temp(value, &ty);
+        }
+    }
+
+    /// Collect caller-owned temporary `Map` argument registers (v0.5 M23C
+    /// 77th slice). Like array value parameters, the callee borrows `Map`
+    /// value parameters (it retains them when storing or returning them), so
+    /// an owned caller temporary can be released once the call returns.
+    /// Borrowed sources (paths/fields/index projections or non-fresh method
+    /// results) are never released.
+    fn fresh_map_arg_values(
+        &self,
+        args: &[Expr],
+        lowered: &[VReg],
+    ) -> Vec<VReg> {
+        let mut maps = Vec::new();
+        for (arg, value) in args.iter().zip(lowered.iter()) {
+            if self.expr_is_map(arg) && self.map_expr_owned(arg) {
+                maps.push(*value);
+            }
+        }
+        maps
+    }
+
+    /// Release the argument `Map` temporaries collected by
+    /// `fresh_map_arg_values` once the call has returned.
+    fn release_map_args(&mut self, maps: Vec<VReg>) {
+        for value in maps {
+            self.emit_map_release_value(value);
         }
     }
 

@@ -1,0 +1,87 @@
+// v0.5 M23C 77th slice: caller-owned temporary Map arguments are released
+// once the call returns. Map value parameters are borrowed by the callee
+// (which retains when returning or storing them), so `Map::new()`, returned
+// Map calls and fresh Option/Result payload extractions passed directly as
+// arguments can be released without dangling. Borrowed paths and field
+// projections stay owned by their bindings.
+
+import std::map;
+
+struct Holder {
+    pub var map: Map<Int, Int>,
+}
+
+impl Holder {
+    fn consume(self: &Self, m: Map<Int, Int>) -> Int {
+        m.insert(5, 50);
+        return m.len() + self.map.len();
+    }
+
+    fn take<T>(self: &Self, m: Map<Int, Int>, extra: T) -> Int {
+        m.insert(6, 60);
+        return m.len() + self.map.len();
+    }
+}
+
+fn make_map(v: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 10);
+    return m;
+}
+
+fn count_map(m: Map<Int, Int>) -> Int {
+    m.insert(9, 90);
+    return m.len();
+}
+
+fn count_generic<T>(m: Map<Int, Int>, extra: T) -> Int {
+    m.insert(8, 80);
+    return m.len();
+}
+
+fn keep_map(m: Map<Int, Int>) -> Map<Int, Int> {
+    m.insert(3, 30);
+    return m;
+}
+
+fn store_map(m: Map<Int, Int>) -> Holder {
+    return Holder { map: m };
+}
+
+fn main() -> Unit {
+    // `Map::new()` temporary passed by value: released after the call.
+    print(format("new {}\n", count_map(Map::new())));
+
+    // Function-returned Map temporary argument.
+    print(format("call {}\n", count_map(make_map(2))));
+
+    // Fresh Option/Result payload extraction Map temporary arguments.
+    print(format("extract {} {}\n",
+        count_map(some(make_map(3)).unwrap()),
+        count_generic(make_map(5), 7)));
+
+    // Borrowed local and field arguments stay owned by their bindings.
+    let base = make_map(6);
+    print(format("borrow {} {}\n", count_map(base), base.get(6).unwrap()));
+    let holder = Holder { map: make_map(7) };
+    print(format("field {} {}\n", count_map(holder.map), holder.map.get(7).unwrap()));
+
+    // Callee returning a borrowed Map parameter retains it before return.
+    {
+        let alias = keep_map(Map::new());
+        print(format("return {}\n", alias.get(3).unwrap()));
+    }
+
+    // Callee storing a borrowed Map parameter into a struct retains it.
+    {
+        let stored = store_map(Map::new());
+        print(format("store {}\n", stored.map.len()));
+    }
+
+    // User method and generic method Map argument temporaries.
+    print(format("method {} {}\n",
+        holder.consume(make_map(8)),
+        holder.take(make_map(10), 1)));
+    print("done\n");
+    return;
+}

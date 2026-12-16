@@ -1,0 +1,22 @@
+// v0.5 M23C 77th slice memory fixture: every iteration passes a fresh
+// `Map::new()` temporary to a borrowing callee; the caller releases the Map
+// reference immediately after the call returns, keeping the run under the
+// 128 MiB cap.
+
+import std::map;
+
+fn count_map(m: Map<Int, Int>) -> Int {
+    m.insert(9, 90);
+    return m.len();
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        sum += count_map(Map::new());
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

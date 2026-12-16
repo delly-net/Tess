@@ -5871,6 +5871,33 @@ fn release_fresh_array_args(self: &var Self, args: [ast::Expr],
     return;
 }
 
+/// Release caller-owned temporary `Map` arguments after a call (v0.5 M23C
+/// 77th slice). Mirrors `compiler/src/lower.rs::fresh_map_arg_values` and
+/// `release_map_args`: `Map` value parameters are borrowed by the callee
+/// (which retains when storing or returning them), so an owned caller
+/// temporary can be released once the call returns. Borrowed sources
+/// (paths/fields/index projections or non-fresh method results) are never
+/// released.
+fn release_fresh_map_args(self: &var Self, args: [ast::Expr],
+    lowered: [Int], skip: Int, hints: [mir::MirTy]) -> Unit {
+    var i = 0;
+    while (i < args.len() && skip + i < lowered.len()) {
+        if (self.map_expr_owned(args[i])) {
+            let hint = param_hint(hints, i);
+            match (self.expr_ty(args[i], hint)) {
+                case some(ty) => {
+                    if (is_map_ty(ty)) {
+                        self.emit_map_release(lowered[skip + i]);
+                    }
+                }
+                case none => {}
+            }
+        }
+        i = i + 1;
+    }
+    return;
+}
+
 /// Release one caller-owned array value (v0.5 M23C 46th slice). Mirrors the
 /// shell branch of `release_agg_var` for an expression temporary.
 fn release_array_temp(self: &var Self, value: Int, ty: mir::MirTy) -> Unit {
@@ -9104,6 +9131,7 @@ pub fn lower_user_method(
                     call_ret));
                 self.release_fresh_array_args(args, generic_args, 1,
                     generic_hints);
+                self.release_fresh_map_args(args, generic_args, 1, generic_hints);
                 let unit = self.temp();
                 self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
                     mir::Const::CUnit));
@@ -9114,6 +9142,7 @@ pub fn lower_user_method(
                 call_ret));
             self.release_fresh_array_args(args, generic_args, 1,
                 generic_hints);
+            self.release_fresh_map_args(args, generic_args, 1, generic_hints);
             return some(dst);
         }
         case none => {}
@@ -9258,6 +9287,7 @@ pub fn lower_user_method(
                         call_ret));
                     self.release_fresh_array_args(args, call_args, 1,
                         call_hints);
+                    self.release_fresh_map_args(args, call_args, 1, call_hints);
                     let unit = self.temp();
                     self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
                         mir::Const::CUnit));
@@ -9267,6 +9297,7 @@ pub fn lower_user_method(
                 self.emit(mir::MirInstr::ICall(some(dst), symbol, call_args,
                     call_ret));
                 self.release_fresh_array_args(args, call_args, 1, call_hints);
+                self.release_fresh_map_args(args, call_args, 1, call_hints);
                 return some(dst);
             }
             case none => {}
@@ -9305,6 +9336,7 @@ pub fn lower_user_method(
     if (mir::mir_ty_is_unit(sig.ret)) {
         self.emit(mir::MirInstr::ICall(none, sig.symbol, lowered, sig.ret));
         self.release_fresh_array_args(args, lowered, 1, sig.params);
+        self.release_fresh_map_args(args, lowered, 1, sig.params);
         let unit = self.temp();
         self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
             mir::Const::CUnit));
@@ -9313,6 +9345,7 @@ pub fn lower_user_method(
     let dst = self.temp();
     self.emit(mir::MirInstr::ICall(some(dst), sig.symbol, lowered, sig.ret));
     self.release_fresh_array_args(args, lowered, 1, sig.params);
+    self.release_fresh_map_args(args, lowered, 1, sig.params);
     return some(dst);
 }
 
@@ -9730,6 +9763,7 @@ pub fn lower_call(
                         lowered_args, lowered_arg_tys, call_ret));
                     self.release_fresh_array_args(args, lowered_args, 0,
                         indirect_hints);
+                    self.release_fresh_map_args(args, lowered_args, 0, indirect_hints);
                     let unit = self.temp();
                     self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit,
                         mir::Const::CUnit));
@@ -9740,6 +9774,7 @@ pub fn lower_call(
                     lowered_args, lowered_arg_tys, call_ret));
                 self.release_fresh_array_args(args, lowered_args, 0,
                     indirect_hints);
+                self.release_fresh_map_args(args, lowered_args, 0, indirect_hints);
                 return some(dst);
             }
             // Generic free-function call: infer type arguments from the
@@ -9816,6 +9851,7 @@ pub fn lower_call(
                                         gen_symbol, gen_args, gen_ret));
                                     self.release_fresh_array_args(args,
                                         gen_args, 0, gen_hints);
+                                    self.release_fresh_map_args(args, gen_args, 0, gen_hints);
                                     let unit = self.temp();
                                     self.emit(mir::MirInstr::IConst(unit,
                                         mir::MirTy::MUnit, mir::Const::CUnit));
@@ -9826,6 +9862,7 @@ pub fn lower_call(
                                     gen_symbol, gen_args, gen_ret));
                                 self.release_fresh_array_args(args,
                                     gen_args, 0, gen_hints);
+                                self.release_fresh_map_args(args, gen_args, 0, gen_hints);
                                 return some(dst);
                             }
                             case none => {
@@ -9955,6 +9992,7 @@ pub fn lower_call(
                                 gen_args, gen_ret));
                             self.release_fresh_array_args(args, gen_args, 0,
                                 gen_hints);
+                            self.release_fresh_map_args(args, gen_args, 0, gen_hints);
                             let unit = self.temp();
                             self.emit(mir::MirInstr::IConst(unit,
                                 mir::MirTy::MUnit, mir::Const::CUnit));
@@ -9965,6 +10003,7 @@ pub fn lower_call(
                             gen_args, gen_ret));
                         self.release_fresh_array_args(args, gen_args, 0,
                             gen_hints);
+                        self.release_fresh_map_args(args, gen_args, 0, gen_hints);
                         return some(dst);
                     }
                     case none => {}
@@ -10074,6 +10113,7 @@ pub fn lower_call(
                                 impl_args, gen_ret2));
                             self.release_fresh_array_args(args, impl_args, 0,
                                 impl_hints);
+                            self.release_fresh_map_args(args, impl_args, 0, impl_hints);
                             let unit = self.temp();
                             self.emit(mir::MirInstr::IConst(unit,
                                 mir::MirTy::MUnit, mir::Const::CUnit));
@@ -10084,6 +10124,7 @@ pub fn lower_call(
                             impl_args, gen_ret2));
                         self.release_fresh_array_args(args, impl_args, 0,
                             impl_hints);
+                        self.release_fresh_map_args(args, impl_args, 0, impl_hints);
                         return some(dst);
                     }
                     case none => {}
@@ -10138,6 +10179,7 @@ pub fn lower_call(
             if (mir::mir_ty_is_unit(ret_ty)) {
                 self.emit(mir::MirInstr::ICall(none, symbol, lowered_args, ret_ty));
                 self.release_fresh_array_args(args, lowered_args, 0, param_tys);
+                self.release_fresh_map_args(args, lowered_args, 0, param_tys);
                 let unit = self.temp();
                 self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
                 return some(unit);
@@ -10145,6 +10187,7 @@ pub fn lower_call(
             let dst = self.temp();
             self.emit(mir::MirInstr::ICall(some(dst), symbol, lowered_args, ret_ty));
             self.release_fresh_array_args(args, lowered_args, 0, param_tys);
+            self.release_fresh_map_args(args, lowered_args, 0, param_tys);
             return some(dst);
         }
         default => {

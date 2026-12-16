@@ -1,0 +1,46 @@
+/// M23C seventy-seventh-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/call_arg_map_temp_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 77th slice: caller-owned temporary Map arguments are released\n// once the call returns. Map value parameters are borrowed by the callee\n// (which retains when returning or storing them), so `Map::new()`, returned\n// Map calls and fresh Option/Result payload extractions passed directly as\n// arguments can be released without dangling. Borrowed paths and field\n// projections stay owned by their bindings.\n\nimport std::map;\n\nstruct Holder {\n    pub var map: Map<Int, Int>,\n}\n\nimpl Holder {\n    fn consume(self: &Self, m: Map<Int, Int>) -> Int {\n        m.insert(5, 50);\n        return m.len() + self.map.len();\n    }\n\n    fn take<T>(self: &Self, m: Map<Int, Int>, extra: T) -> Int {\n        m.insert(6, 60);\n        return m.len() + self.map.len();\n    }\n}\n\nfn make_map(v: Int) -> Map<Int, Int> {\n    let m: Map<Int, Int> = Map::new();\n    m.insert(v, v + 10);\n    return m;\n}\n\nfn count_map(m: Map<Int, Int>) -> Int {\n    m.insert(9, 90);\n    return m.len();\n}\n\nfn count_generic<T>(m: Map<Int, Int>, extra: T) -> Int {\n    m.insert(8, 80);\n    return m.len();\n}\n\nfn keep_map(m: Map<Int, Int>) -> Map<Int, Int> {\n    m.insert(3, 30);\n    return m;\n}\n\nfn store_map(m: Map<Int, Int>) -> Holder {\n    return Holder { map: m };\n}\n\nfn main() -> Unit {\n    // `Map::new()` temporary passed by value: released after the call.\n    print(format(\"new {}\\n\", count_map(Map::new())));\n\n    // Function-returned Map temporary argument.\n    print(format(\"call {}\\n\", count_map(make_map(2))));\n\n    // Fresh Option/Result payload extraction Map temporary arguments.\n    print(format(\"extract {} {}\\n\",\n        count_map(some(make_map(3)).unwrap()),\n        count_generic(make_map(5), 7)));\n\n    // Borrowed local and field arguments stay owned by their bindings.\n    let base = make_map(6);\n    print(format(\"borrow {} {}\\n\", count_map(base), base.get(6).unwrap()));\n    let holder = Holder { map: make_map(7) };\n    print(format(\"field {} {}\\n\", count_map(holder.map), holder.map.get(7).unwrap()));\n\n    // Callee returning a borrowed Map parameter retains it before return.\n    {\n        let alias = keep_map(Map::new());\n        print(format(\"return {}\\n\", alias.get(3).unwrap()));\n    }\n\n    // Callee storing a borrowed Map parameter into a struct retains it.\n    {\n        let stored = store_map(Map::new());\n        print(format(\"store {}\\n\", stored.map.len()));\n    }\n\n    // User method and generic method Map argument temporaries.\n    print(format(\"method {} {}\\n\",\n        holder.consume(make_map(8)),\n        holder.take(make_map(10), 1)));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.130.0"),
+        stage1_version.contains("0.5.131.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -5867,6 +5867,116 @@ fn bootstrap_payload_extract_map_binding_reclaim_releases_under_memory_cap() {
     // 1M iterations each bind a fresh temporary Option<Map> extraction; taking
     // over the constructor's single reference (no extra retain) and releasing
     // it at scope exit keeps the run under the 128 MiB cap.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 1000000\n"
+    );
+}
+
+
+// ---------------------------------------------------------------------------
+// M23C seventy-seventh slice: caller-owned temporary Map arguments are released
+// after the call returns; borrowed path/field arguments stay owned by bindings
+// ---------------------------------------------------------------------------
+fn call_arg_map_temp_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("call_arg_map_temp_reclaim.tess")
+}
+
+fn call_arg_map_temp_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("call_arg_map_temp_reclaim_memory.tess")
+}
+
+const CALL_ARG_MAP_TEMP_RECLAIM_OUTPUT: &str =
+    "new 1\ncall 2\nextract 2 2\nborrow 2 16\nfield 2 17\nreturn 30\nstore 0\nmethod 4 4\ndone\n";
+
+#[test]
+fn bootstrap_call_arg_map_temp_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("call-arg-map-temp-reclaim");
+    let source = call_arg_map_temp_reclaim_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the call arg map temp reclaim fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap call arg map temp reclaim build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap call arg map temp reclaim app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), CALL_ARG_MAP_TEMP_RECLAIM_OUTPUT);
+}
+
+#[test]
+fn bootstrap_call_arg_map_temp_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("call-arg-map-temp-reclaim-memory");
+    let source = call_arg_map_temp_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap call arg map temp reclaim memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 1M iterations pass a fresh Map::new() temporary; releasing it right
+    // after the borrowing call returns keeps the run under the 128 MiB cap.
     let mut command = Command::new(&app);
     let output = memguard::output_limited(&mut command, 128).expect("run limited app");
     assert!(
