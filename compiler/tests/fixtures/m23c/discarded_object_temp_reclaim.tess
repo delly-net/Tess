@@ -1,0 +1,86 @@
+// v0.5 M23C 72nd slice: discarded fresh struct/enum constructor temporaries in
+// expression statements release their carried Map snapshots, fresh nested
+// object tree, direct array shells and the object block itself. Call results,
+// field/index projections and temporary `?` payload objects stay leak-safe.
+
+import std::map;
+
+struct Box {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+struct Words {
+    pub var tag: Int,
+    pub var names: [String],
+}
+
+struct Inner {
+    pub var xs: [Int],
+    pub var tag: Int,
+}
+
+struct Outer {
+    pub var inner: Inner,
+    pub var name: Int,
+}
+
+struct Tagged {
+    pub var value: Int,
+    pub var data: Map<Int, Int>,
+}
+
+enum Leaf {
+    Items([Int]),
+    Empty,
+}
+
+enum Mixed {
+    Data(Map<Int, Int>),
+    Plain(Int),
+}
+
+fn make_map(v: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 10);
+    return m;
+}
+
+fn make_box(v: Int) -> Box {
+    return Box { tag: v, items: [v, v + 1] };
+}
+
+fn main() -> Unit {
+    // Struct literals with inline arrays: the block, array shell and buffer
+    // reference are released immediately.
+    Box { tag: 1, items: [10, 11, 12] };
+    // `[String]` fields release only the 16-byte shell.
+    Words { tag: 2, names: [format("a{}", 1), "b"] };
+    // Nested fresh constructor tree: inner block and array shell release
+    // before the outer block.
+    Outer { inner: Inner { xs: [20, 21], tag: 3 }, name: 4 };
+    // User enum unit variant, payload array variant and Option constructor.
+    Leaf::Empty;
+    Leaf::Items([30, 31]);
+    some([40, 41]);
+
+    // Map-carrying struct/enum: the borrowed map gets a balanced retain and
+    // release pair and stays usable; the fresh map is released with the
+    // temporary.
+    let m: Map<Int, Int> = Map::new();
+    m.insert(1, 7);
+    Tagged { value: 5, data: m };
+    Mixed::Data(m);
+    Mixed::Data(make_map(2));
+    Mixed::Plain(6);
+
+    // Ordinary call results, field/index projections and local bindings stay
+    // owned by their owners; the discarded call result is leak-safe.
+    make_box(6);
+    let b = make_box(7);
+    let o = some([b.tag, b.items[1]]);
+    o.unwrap();
+    print(format("map {} box {} {}\n", m.get(1).unwrap(), b.tag, o.unwrap()[1]));
+    print("done\n");
+    return;
+}

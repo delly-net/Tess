@@ -5714,6 +5714,33 @@ fn release_array_temp(self: &var Self, value: Int, ty: mir::MirTy) -> Unit {
     return;
 }
 
+/// Release one discarded fresh struct/enum constructor temporary (v0.5 M23C
+/// 72nd slice). Mirrors `compiler/src/lower.rs::release_fresh_object_temp`:
+/// take over its carried `Map` references through `setup_agg_binding`,
+/// collect its fresh nested object tree, store the value in a hidden slot and
+/// run the normal object release path (nested children, direct array shells,
+/// snapshots and the block itself).
+fn release_fresh_object_temp(self: &var Self, value: Int, ty: mir::MirTy,
+        expr: ast::Expr) -> Unit {
+    let owned = self.value_expr_owned(expr, ty);
+    let nested = self.owned_nested_slots(expr, ty);
+    let slot = self.alloc_slot(ty, "discarded_obj");
+    let setup = self.setup_agg_binding(ty, value, owned);
+    let address = self.emit_stack_addr(slot, ty);
+    self.emit(mir::MirInstr::IStore(ty, address, setup.value));
+    let snap_escaped = false_flags(setup.slots.len());
+    let binding = MirVar { name: "discarded_obj", ty: ty, val_ty: ty,
+        slot: slot, owned_map: false, agg: setup.kind,
+        snap_fields: setup.fields, snap_slots: setup.slots,
+        snap_tys: setup.tys, snap_kinds: setup.kinds,
+        snap_escaped: snap_escaped, escaped: false, owned_obj: true,
+        owned_shell: false, nested_parents: nested.parents,
+        nested_offsets: nested.offsets, nested_indices: nested.indices,
+        nested_tys: nested.tys, nested_escaped: false };
+    self.release_agg_var(binding);
+    return;
+}
+
 pub fn pop_scope(self: &var Self) -> Unit {
     if (self.scope_marks.len() == 0) {
         return;
@@ -12409,6 +12436,22 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
                             case some(ty) => {
                                 if (is_array_value_ty(ty)) {
                                     self.release_array_temp(reg, ty);
+                                }
+                            }
+                            case none => {}
+                        }
+                    }
+                    // A discarded fresh struct/enum constructor temporary
+                    // releases its carried Map snapshots, fresh nested object
+                    // tree, direct array shells and the object block itself
+                    // (v0.5 M23C 72nd slice). Call results, projections and
+                    // temporary `?` payload objects stay leak-safe.
+                    if (fresh_object_expr(item, self.enums)) {
+                        match (self.expr_ty(item, none)) {
+                            case some(ty) => {
+                                if (is_object_value_ty(ty)) {
+                                    self.release_fresh_object_temp(reg, ty,
+                                        item);
                                 }
                             }
                             case none => {}

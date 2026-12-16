@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.125.0"),
+        stage1_version.contains("0.5.126.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -5319,5 +5319,116 @@ fn bootstrap_discarded_array_shell_reclaim_releases_under_memory_cap() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sum 1000000 32\n"
+    );
+}
+
+
+// ---------------------------------------------------------------------------
+// M23C seventy-second slice: discarded fresh struct/enum constructor
+// temporaries in expression statements release their object blocks, array
+// shells, nested trees and Map snapshots
+// ---------------------------------------------------------------------------
+fn discarded_object_temp_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("discarded_object_temp_reclaim.tess")
+}
+
+fn discarded_object_temp_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("discarded_object_temp_reclaim_memory.tess")
+}
+
+const DISCARDED_OBJECT_TEMP_RECLAIM_OUTPUT: &str = "map 7 box 7 8\ndone\n";
+
+#[test]
+fn bootstrap_discarded_object_temp_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("discarded-object-temp-reclaim");
+    let source = discarded_object_temp_reclaim_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the discarded object temp reclaim fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap discarded object temp reclaim build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap discarded object temp reclaim app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), DISCARDED_OBJECT_TEMP_RECLAIM_OUTPUT);
+}
+
+#[test]
+fn bootstrap_discarded_object_temp_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("discarded-object-temp-reclaim-memory");
+    let source = discarded_object_temp_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap discarded object temp reclaim memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 1M iterations each discard a fresh struct literal and an enum payload
+    // constructor carrying a 32-element array; releasing the blocks, shells
+    // and buffer references immediately keeps the run under the 128 MiB cap.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 1000000\n"
     );
 }

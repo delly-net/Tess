@@ -3288,6 +3288,23 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                 }
+                // A discarded fresh struct/enum constructor temporary releases
+                // its carried Map snapshots, fresh nested object tree, direct
+                // array shells and the object block itself (v0.5 M23C 72nd
+                // slice). Call results, projections and temporary `?` payload
+                // objects stay leak-safe.
+                if self.fresh_object_expr(&item.expr) {
+                    if let Some(ty) = self.expr_ty(&item.expr, None) {
+                        if self.is_object_value(&ty) {
+                            self.release_fresh_object_temp(
+                                value,
+                                &ty,
+                                &item.expr,
+                                item.span,
+                            );
+                        }
+                    }
+                }
                 Ok(())
             }
             Stmt::Assign(item) => self.lower_assign(item),
@@ -6580,6 +6597,47 @@ impl<'a> Lowerer<'a> {
             self.call_void("tess_array_release", vec![value]);
         }
         self.call_void("tess_free", vec![value]);
+    }
+
+    /// Release one discarded fresh struct/enum constructor temporary (v0.5
+    /// M23C 72nd slice). Mirrors an owned local object binding: take over its
+    /// carried `Map` references through `setup_agg_binding`, collect its fresh
+    /// nested object tree, store the value in a hidden slot and run the normal
+    /// object release path (nested children, direct array shells, snapshots
+    /// and the block itself).
+    fn release_fresh_object_temp(
+        &mut self,
+        value: VReg,
+        ty: &MirTy,
+        expr: &Expr,
+        span: Span,
+    ) {
+        let owned = self.value_expr_owned(expr, ty);
+        let nested = self.owned_nested_slots(expr, ty);
+        let slot = self.alloc_slot(ty.clone(), "discarded_obj".to_string());
+        let (stored, agg) = self.setup_agg_binding(ty, value, owned, span);
+        let addr = self.emit_stack_addr(slot, ty.clone(), span);
+        self.emit(MirInstr::Store {
+            ty: ty.clone(),
+            ptr: addr,
+            value: stored,
+        });
+        let snapshots = match agg {
+            AggKind::Struct(snapshots) => snapshots,
+            _ => Vec::new(),
+        };
+        let binding = AggBinding {
+            slot,
+            ty: ty.clone(),
+            snapshots,
+            escaped: false,
+            object: true,
+            shell: false,
+            walk: false,
+            nested_slots: nested.slots,
+            nested_escaped: false,
+        };
+        self.release_agg_binding(&binding);
     }
 
     /// Whether a local array binding owns its 16-byte shell. Non-aggregate

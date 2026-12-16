@@ -1,0 +1,46 @@
+/// M23C seventy-second-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/discarded_object_temp_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 72nd slice: discarded fresh struct/enum constructor temporaries in\n// expression statements release their carried Map snapshots, fresh nested\n// object tree, direct array shells and the object block itself. Call results,\n// field/index projections and temporary `?` payload objects stay leak-safe.\n\nimport std::map;\n\nstruct Box {\n    pub var tag: Int,\n    pub var items: [Int],\n}\n\nstruct Words {\n    pub var tag: Int,\n    pub var names: [String],\n}\n\nstruct Inner {\n    pub var xs: [Int],\n    pub var tag: Int,\n}\n\nstruct Outer {\n    pub var inner: Inner,\n    pub var name: Int,\n}\n\nstruct Tagged {\n    pub var value: Int,\n    pub var data: Map<Int, Int>,\n}\n\nenum Leaf {\n    Items([Int]),\n    Empty,\n}\n\nenum Mixed {\n    Data(Map<Int, Int>),\n    Plain(Int),\n}\n\nfn make_map(v: Int) -> Map<Int, Int> {\n    let m: Map<Int, Int> = Map::new();\n    m.insert(v, v + 10);\n    return m;\n}\n\nfn make_box(v: Int) -> Box {\n    return Box { tag: v, items: [v, v + 1] };\n}\n\nfn main() -> Unit {\n    // Struct literals with inline arrays: the block, array shell and buffer\n    // reference are released immediately.\n    Box { tag: 1, items: [10, 11, 12] };\n    // `[String]` fields release only the 16-byte shell.\n    Words { tag: 2, names: [format(\"a{}\", 1), \"b\"] };\n    // Nested fresh constructor tree: inner block and array shell release\n    // before the outer block.\n    Outer { inner: Inner { xs: [20, 21], tag: 3 }, name: 4 };\n    // User enum unit variant, payload array variant and Option constructor.\n    Leaf::Empty;\n    Leaf::Items([30, 31]);\n    some([40, 41]);\n\n    // Map-carrying struct/enum: the borrowed map gets a balanced retain and\n    // release pair and stays usable; the fresh map is released with the\n    // temporary.\n    let m: Map<Int, Int> = Map::new();\n    m.insert(1, 7);\n    Tagged { value: 5, data: m };\n    Mixed::Data(m);\n    Mixed::Data(make_map(2));\n    Mixed::Plain(6);\n\n    // Ordinary call results, field/index projections and local bindings stay\n    // owned by their owners; the discarded call result is leak-safe.\n    make_box(6);\n    let b = make_box(7);\n    let o = some([b.tag, b.items[1]]);\n    o.unwrap();\n    print(format(\"map {} box {} {}\\n\", m.get(1).unwrap(), b.tag, o.unwrap()[1]));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
