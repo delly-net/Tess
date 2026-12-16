@@ -1110,6 +1110,13 @@ struct Lowerer<'a> {
     /// path address; a failed replacement re-marks the root in `lower_assign`
     /// (v0.5 M23C 54th slice).
     suppress_nested_escape: bool,
+    /// Capture the outer temporary `Option`/`Result` enum block while lowering
+    /// a discarded payload extraction in an expression statement (v0.5 M23C
+    /// 74th slice). Only enabled for the top-level expression of `Stmt::Expr`.
+    capture_payload_enum: bool,
+    /// The outer temporary enum block register captured by the last payload
+    /// extraction while `capture_payload_enum` is set.
+    captured_payload_enum: Option<VReg>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1169,6 +1176,8 @@ fn lower_function(
         param_shells: Vec::new(),
         mono,
         suppress_nested_escape: false,
+        capture_payload_enum: false,
+        captured_payload_enum: None,
     };
 
     // Default method bodies are checked once with `Self` as a rigid type;
@@ -1288,6 +1297,8 @@ fn lower_test(
         param_shells: Vec::new(),
         mono,
         suppress_nested_escape: false,
+        capture_payload_enum: false,
+        captured_payload_enum: None,
     };
     lowerer.emit(MirInstr::SourceLoc { span: test.span });
 
@@ -1646,6 +1657,8 @@ impl<'a> Lowerer<'a> {
             param_shells: Vec::new(),
             mono: self.mono,
             suppress_nested_escape: false,
+            capture_payload_enum: false,
+            captured_payload_enum: None,
         }
     }
 
@@ -2626,6 +2639,8 @@ impl<'a> Lowerer<'a> {
             param_shells: Vec::new(),
             mono: self.mono,
             suppress_nested_escape: false,
+            capture_payload_enum: false,
+            captured_payload_enum: None,
         };
         // Lambda array value parameters are cloned and owned like ordinary
         // function parameters (v0.5 M23C 44th/68th slices).
@@ -2926,6 +2941,16 @@ impl<'a> Lowerer<'a> {
         let lowered = self.lower_expr(inner, None);
         self.suppress_nested_escape = saved_suppress;
         let value = lowered?;
+        // Capture the outer temporary `Option`/`Result` enum block when this
+        // `?` is the discarded top-level expression statement payload
+        // extraction (v0.5 M23C 74th slice). The ok path releases it after the
+        // payload cleanups; the err path returns the enum value to the caller.
+        if self.capture_payload_enum
+            && self.is_option_result_expr(inner)
+            && self.fresh_object_expr(inner)
+        {
+            self.captured_payload_enum = Some(value);
+        }
         let value_ty = self.expr_ty(inner, None).ok_or_else(|| {
             Diagnostic::error(
                 "E4008",
@@ -3178,6 +3203,36 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Outer temporary `Option`/`Result` constructor of a discarded payload
+    /// extraction in an expression statement (v0.5 M23C 74th slice). Matches
+    /// zero-argument `unwrap`/`unwrap_err` on an `Option`/`Result` fresh
+    /// constructor receiver or `?` on a fresh constructor operand, including
+    /// parenthesized forms. The returned operand is the expression whose enum
+    /// block is allocated by `EnumNew`.
+    fn fresh_payload_enum_expr<'b>(&self, expr: &'b Expr) -> Option<&'b Expr> {
+        match &expr.kind {
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } if args.is_empty()
+                && matches!(method.name.as_str(), "unwrap" | "unwrap_err")
+                && self.is_option_result_expr(receiver)
+                && self.fresh_object_expr(receiver) =>
+            {
+                Some(receiver.as_ref())
+            }
+            ExprKind::Try(inner)
+                if self.is_option_result_expr(inner)
+                    && self.fresh_object_expr(inner) =>
+            {
+                Some(inner.as_ref())
+            }
+            ExprKind::Paren(inner) => self.fresh_payload_enum_expr(inner),
+            _ => None,
+        }
+    }
+
     /// True when `expr` extracts an array payload from an `Option`/`Result`
     /// receiver via `unwrap`/`unwrap_err` (v0.5 M23C 66th slice). Returning
     /// the extracted array aliases the enum's payload shell, which the source
@@ -3336,7 +3391,21 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             Stmt::Expr(item) => {
-                let value = self.lower_expr(&item.expr, None)?;
+                let capture_enum = self.fresh_payload_enum_expr(&item.expr).is_some();
+                if capture_enum {
+                    self.capture_payload_enum = true;
+                    self.captured_payload_enum = None;
+                }
+                let lowered = self.lower_expr(&item.expr, None);
+                if capture_enum {
+                    self.capture_payload_enum = false;
+                }
+                let captured_enum = if capture_enum {
+                    self.captured_payload_enum.take()
+                } else {
+                    None
+                };
+                let value = lowered?;
                 // A discarded owned `Map` temporary is released immediately.
                 if self.expr_is_map(&item.expr) && self.map_expr_owned(&item.expr) {
                     self.emit_map_release_value(value);
@@ -3389,6 +3458,15 @@ impl<'a> Lowerer<'a> {
                             );
                         }
                     }
+                }
+                // A discarded payload extraction from a fresh temporary
+                // `Option`/`Result` constructor frees the outer enum block
+                // itself after the payload cleanups above (v0.5 M23C 74th
+                // slice). The payload block/shell/maps are owned by their own
+                // binding or released by the preceding paths; freeing the
+                // outer block never dereferences the payload pointer.
+                if let Some(enum_reg) = captured_enum {
+                    self.call_void("tess_free", vec![enum_reg]);
                 }
                 Ok(())
             }
@@ -5861,6 +5939,17 @@ impl<'a> Lowerer<'a> {
         let lowered_receiver = self.lower_expr(receiver, None);
         self.suppress_nested_escape = saved_suppress;
         let mut receiver_reg = lowered_receiver?;
+        // Capture the outer temporary `Option`/`Result` enum block when this
+        // discarded payload extraction owns a fresh constructor receiver
+        // (v0.5 M23C 74th slice).
+        if self.capture_payload_enum
+            && args.is_empty()
+            && matches!(method, "unwrap" | "unwrap_err")
+            && self.is_option_result_expr(receiver)
+            && self.fresh_object_expr(receiver)
+        {
+            self.captured_payload_enum = Some(receiver_reg);
+        }
         let receiver_ty = self
             .expr_ty(receiver, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown receiver type", expr.span))?;

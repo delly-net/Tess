@@ -1,0 +1,103 @@
+// v0.5 M23C 74th slice: expression statements that discard a payload
+// extraction (`unwrap`/`unwrap_err` or `?`) from a fresh temporary
+// `Option`/`Result` constructor free the outer temporary enum block after the
+// payload cleanups. Non-temporary receivers, field projections and ordinary
+// call results stay leak-safe.
+
+import std::map;
+
+struct Box {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+struct Tagged {
+    pub var value: Int,
+    pub var data: Map<Int, Int>,
+}
+
+struct Holder {
+    pub var code: Int,
+}
+
+impl Holder {
+    fn unwrap_err(self: &Self) -> Int {
+        return self.code;
+    }
+}
+
+fn make_box(v: Int) -> Box {
+    return Box { tag: v, items: [v, v + 1] };
+}
+
+fn make_map(v: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 10);
+    return m;
+}
+
+fn temp_try_option(v: Int) -> Option<Int> {
+    some(Box { tag: v, items: [v + 20, v + 21] })?;
+    return some(v);
+}
+
+fn temp_try_scalar_try(v: Int) -> Option<Int> {
+    (some(v + 1))?;
+    return some(v);
+}
+
+fn temp_try_result(v: Int) -> Result<Int, Box> {
+    ok(Box { tag: v, items: [v + 22, v + 23] })?;
+    return ok(v);
+}
+
+fn main() -> Unit {
+    // Scalar and object payloads from temporary Option/Result constructors:
+    // both the payload cleanups and the outer enum block are released.
+    some(1).unwrap();
+    (some(2)).unwrap();
+    some(Box { tag: 3, items: [10, 11, 12] }).unwrap();
+    print("fresh ok\n");
+
+    // Nested temporary constructors: the inner enum block (or payload object)
+    // and the outer enum block are all released.
+    some(some(6)).unwrap();
+    some(Box { tag: 7, items: [20, 21] }).unwrap();
+    some(Box { tag: 8, items: [22, 23] }).unwrap();
+    print("nested ok\n");
+
+    // Array payloads: the extracted shell/buffer reference and the outer
+    // enum block both release; borrowed array sources stay usable.
+    let xs: [Int] = [30, 31, 32];
+    some([1, 2, 3]).unwrap();
+    some(xs).unwrap();
+    print(format("array {}\n", xs[1]));
+
+    // Borrowed object and Map payloads: outer block frees, payload owners keep
+    // their references; the local Map stays usable.
+    let o = Box { tag: 9, items: [40, 41] };
+    some(o).unwrap();
+    let m: Map<Int, Int> = Map::new();
+    m.insert(1, 7);
+    some(m).unwrap();
+    some(Tagged { value: 10, data: make_map(2) }).unwrap();
+    print(format("keep {} {}\n", o.tag, m.get(1).unwrap()));
+
+    // `?` on fresh constructors: ok paths free the outer enum block, the err
+    // path transfers the enum value to the caller without freeing it.
+    temp_try_option(11);
+    temp_try_scalar_try(12);
+    temp_try_result(13);
+    print("try ok\n");
+
+    // Non-temporary receivers, ordinary call results and user methods named
+    // `unwrap_err` stay owned by their owners.
+    let local: Option<Box> = some(Box { tag: 15, items: [50, 51] });
+    local.unwrap();
+    let called = make_box(16);
+    let holder = Holder { code: 17 };
+    holder.unwrap_err();
+    print(format("local {} {}\n", local.unwrap().tag, called.tag));
+    print("done\n");
+    return;
+}

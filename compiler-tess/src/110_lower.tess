@@ -569,6 +569,13 @@ pub struct MirLower {
     /// path address; a failed replacement re-marks the root in `lower_assign`
     /// (v0.5 M23C 54th slice).
     pub var suppress_nested_escape: Bool,
+    /// Capture the outer temporary `Option`/`Result` enum block while lowering
+    /// a discarded payload extraction in an expression statement (v0.5 M23C
+    /// 74th slice). Only enabled for the top-level expression of `SExpr`.
+    pub var capture_payload_enum: Bool,
+    /// The outer temporary enum block register captured by the last payload
+    /// extraction while `capture_payload_enum` is set (`-1` when absent).
+    pub var captured_payload_enum: Int,
 }
 
 pub struct MirLowerOutput {
@@ -2715,6 +2722,8 @@ pub fn lower_new(
         control_depths: [],
         param_end: 0,
         suppress_nested_escape: false,
+        capture_payload_enum: false,
+        captured_payload_enum: -1,
     };
 }
 
@@ -2850,6 +2859,32 @@ impl MirLower {
             default => {}
         }
         return none;
+    }
+
+    /// Outer temporary `Option`/`Result` constructor of a discarded payload
+    /// extraction in an expression statement (v0.5 M23C 74th slice). Mirrors
+    /// `compiler/src/lower.rs::fresh_payload_enum_expr`.
+    pub fn fresh_payload_enum_expr(self: &Self, expr: ast::Expr) -> Bool {
+        match (expr.kind) {
+            case EMethod(receiver, method, args) => {
+                if (args.len() == 0
+                    && (method.name == "unwrap" || method.name == "unwrap_err")
+                    && self.is_option_result_expr(receiver)
+                    && fresh_object_expr(receiver, self.enums)) {
+                    return true;
+                }
+                return false;
+            }
+            case ETry(inner) => {
+                return self.is_option_result_expr(inner)
+                    && fresh_object_expr(inner, self.enums);
+            }
+            case EParen(inner) => {
+                return self.fresh_payload_enum_expr(inner);
+            }
+            default => {}
+        }
+        return false;
     }
 
     /// True when `expr` is a `?` extracting an array payload from a fresh
@@ -8722,6 +8757,15 @@ pub fn lower_option_method(
         case some(reg) => { value = reg; }
         case none => { return none; }
     }
+    // Capture the outer temporary `Option`/`Result` enum block when this
+    // discarded payload extraction owns a fresh constructor receiver
+    // (v0.5 M23C 74th slice).
+    if (self.capture_payload_enum && args.len() == 0
+        && (method.name == "unwrap" || method.name == "unwrap_err")
+        && self.is_option_result_expr(receiver)
+        && fresh_object_expr(receiver, self.enums)) {
+        self.captured_payload_enum = value;
+    }
     if (args.len() == 0
         && (method.name == "is_some" || method.name == "is_none"
             || method.name == "is_ok" || method.name == "is_err")) {
@@ -9210,6 +9254,14 @@ pub fn lower_try(self: &var Self, expr: ast::Expr, inner: ast::Expr) -> Int? {
     }
     self.suppress_nested_escape = saved_suppress;
     if (!lowered_ok) { return none; }
+    // Capture the outer temporary `Option`/`Result` enum block when this `?`
+    // is the discarded top-level expression statement payload extraction
+    // (v0.5 M23C 74th slice). The ok path releases it after the payload
+    // cleanups; the err path returns the enum value to the caller.
+    if (self.capture_payload_enum && self.is_option_result_expr(inner)
+        && fresh_object_expr(inner, self.enums)) {
+        self.captured_payload_enum = value;
+    }
     var value_ty = mir::MirTy::MUnit;
     match (self.expr_ty(inner, none)) {
         case some(ty) => { value_ty = ty; }
@@ -12484,8 +12536,18 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
             self.lower_let(stmt, name, ty_expr, value);
         }
         case SExpr(item) => {
+            let capture_enum = self.fresh_payload_enum_expr(item);
+            if (capture_enum) {
+                self.capture_payload_enum = true;
+                self.captured_payload_enum = -1;
+            }
             match (self.lower_expr(item, none)) {
                 case some(reg) => {
+                    var captured_enum = -1;
+                    if (capture_enum) {
+                        self.capture_payload_enum = false;
+                        captured_enum = self.captured_payload_enum;
+                    }
                     // A discarded owned `Map` temporary is released at once
                     // (M23C thirty-seventh slice).
                     if (self.expr_is_map(item) && map_expr_owned(item)) {
@@ -12556,8 +12618,22 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
                         }
                         case none => {}
                     }
+                    // A discarded payload extraction from a fresh temporary
+                    // `Option`/`Result` constructor frees the outer enum block
+                    // itself after the payload cleanups above (v0.5 M23C 74th
+                    // slice). Freeing the outer block never dereferences the
+                    // payload pointer.
+                    if (captured_enum >= 0) {
+                        var enum_free_args: [Int] = [];
+                        enum_free_args.push(captured_enum);
+                        self.std_call_void("tess_free", enum_free_args);
+                    }
                 }
-                case none => {}
+                case none => {
+                    if (capture_enum) {
+                        self.capture_payload_enum = false;
+                    }
+                }
             }
         }
         case SAssign(target, op, value) => {

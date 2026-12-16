@@ -1,0 +1,14 @@
+// v0.5 M23C 74th slice memory fixture: each iteration discards two fresh
+// scalar Option/Result payload extractions. Reclaiming the outer 16-byte
+// temporary enum blocks keeps 4M iterations under the 128 MiB cap.
+
+fn main() -> Unit {
+    var i = 0;
+    while (i < 4000000) {
+        some(i).unwrap();
+        some(i + 1).unwrap();
+        i += 1;
+    }
+    print(format("sum {}\n", i));
+    return;
+}

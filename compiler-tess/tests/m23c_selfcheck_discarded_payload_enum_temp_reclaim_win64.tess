@@ -1,0 +1,46 @@
+/// M23C seventy-fourth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/discarded_payload_enum_temp_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 74th slice: expression statements that discard a payload\n// extraction (`unwrap`/`unwrap_err` or `?`) from a fresh temporary\n// `Option`/`Result` constructor free the outer temporary enum block after the\n// payload cleanups. Non-temporary receivers, field projections and ordinary\n// call results stay leak-safe.\n\nimport std::map;\n\nstruct Box {\n    pub var tag: Int,\n    pub var items: [Int],\n}\n\nstruct Tagged {\n    pub var value: Int,\n    pub var data: Map<Int, Int>,\n}\n\nstruct Holder {\n    pub var code: Int,\n}\n\nimpl Holder {\n    fn unwrap_err(self: &Self) -> Int {\n        return self.code;\n    }\n}\n\nfn make_box(v: Int) -> Box {\n    return Box { tag: v, items: [v, v + 1] };\n}\n\nfn make_map(v: Int) -> Map<Int, Int> {\n    let m: Map<Int, Int> = Map::new();\n    m.insert(v, v + 10);\n    return m;\n}\n\nfn temp_try_option(v: Int) -> Option<Int> {\n    some(Box { tag: v, items: [v + 20, v + 21] })?;\n    return some(v);\n}\n\nfn temp_try_scalar_try(v: Int) -> Option<Int> {\n    (some(v + 1))?;\n    return some(v);\n}\n\nfn temp_try_result(v: Int) -> Result<Int, Box> {\n    ok(Box { tag: v, items: [v + 22, v + 23] })?;\n    return ok(v);\n}\n\nfn main() -> Unit {\n    // Scalar and object payloads from temporary Option/Result constructors:\n    // both the payload cleanups and the outer enum block are released.\n    some(1).unwrap();\n    (some(2)).unwrap();\n    some(Box { tag: 3, items: [10, 11, 12] }).unwrap();\n    print(\"fresh ok\\n\");\n\n    // Nested temporary constructors: the inner enum block (or payload object)\n    // and the outer enum block are all released.\n    some(some(6)).unwrap();\n    some(Box { tag: 7, items: [20, 21] }).unwrap();\n    some(Box { tag: 8, items: [22, 23] }).unwrap();\n    print(\"nested ok\\n\");\n\n    // Array payloads: the extracted shell/buffer reference and the outer\n    // enum block both release; borrowed array sources stay usable.\n    let xs: [Int] = [30, 31, 32];\n    some([1, 2, 3]).unwrap();\n    some(xs).unwrap();\n    print(format(\"array {}\\n\", xs[1]));\n\n    // Borrowed object and Map payloads: outer block frees, payload owners keep\n    // their references; the local Map stays usable.\n    let o = Box { tag: 9, items: [40, 41] };\n    some(o).unwrap();\n    let m: Map<Int, Int> = Map::new();\n    m.insert(1, 7);\n    some(m).unwrap();\n    some(Tagged { value: 10, data: make_map(2) }).unwrap();\n    print(format(\"keep {} {}\\n\", o.tag, m.get(1).unwrap()));\n\n    // `?` on fresh constructors: ok paths free the outer enum block, the err\n    // path transfers the enum value to the caller without freeing it.\n    temp_try_option(11);\n    temp_try_scalar_try(12);\n    temp_try_result(13);\n    print(\"try ok\\n\");\n\n    // Non-temporary receivers, ordinary call results and user methods named\n    // `unwrap_err` stay owned by their owners.\n    let local: Option<Box> = some(Box { tag: 15, items: [50, 51] });\n    local.unwrap();\n    let called = make_box(16);\n    let holder = Holder { code: 17 };\n    holder.unwrap_err();\n    print(format(\"local {} {}\\n\", local.unwrap().tag, called.tag));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
