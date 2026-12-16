@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.128.0"),
+        stage1_version.contains("0.5.129.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -5654,5 +5654,116 @@ fn bootstrap_discarded_payload_enum_temp_reclaim_releases_under_memory_cap() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "sum 4000000\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M23C seventy-fifth slice: discarded temporary Option/Result payload
+// extractions with Map payloads release the constructor-owned Map reference
+// before the outer temporary enum block is freed
+// ---------------------------------------------------------------------------
+fn discarded_payload_map_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("discarded_payload_map_reclaim.tess")
+}
+
+fn discarded_payload_map_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("discarded_payload_map_reclaim_memory.tess")
+}
+
+const DISCARDED_PAYLOAD_MAP_RECLAIM_OUTPUT: &str =
+    "fresh ok\nkeep 7\ntry 4\nlocal 19\ndone\n";
+
+#[test]
+fn bootstrap_discarded_payload_map_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("discarded-payload-map-reclaim");
+    let source = discarded_payload_map_reclaim_fixture();
+
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the discarded payload map reclaim fixture"
+        );
+    }
+
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap discarded payload map reclaim build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap discarded payload map reclaim app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), DISCARDED_PAYLOAD_MAP_RECLAIM_OUTPUT);
+}
+
+#[test]
+fn bootstrap_discarded_payload_map_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("discarded-payload-map-reclaim-memory");
+    let source = discarded_payload_map_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap discarded payload map reclaim memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+
+    // 1M iterations each discard a fresh temporary Option<Map> extraction;
+    // releasing the Map reference and outer enum block keeps the run under the
+    // 128 MiB cap.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 1000000\n"
     );
 }

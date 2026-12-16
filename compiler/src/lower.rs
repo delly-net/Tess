@@ -3168,6 +3168,30 @@ impl<'a> Lowerer<'a> {
         self.fresh_constructor_object_payload(operand)
     }
 
+    /// Single argument of a fresh temporary constructor call (`some`/`ok`/
+    /// `err` or a known enum variant), including parenthesized forms
+    /// (v0.5 M23C 75th slice). Shared by the object and Map payload helpers.
+    fn fresh_constructor_payload<'b>(
+        &self,
+        expr: &'b Expr,
+    ) -> Option<&'b Expr> {
+        match &expr.kind {
+            ExprKind::Paren(inner) => {
+                self.fresh_constructor_payload(inner)
+            }
+            ExprKind::Call { args, .. } => {
+                if !self.fresh_object_expr(expr) {
+                    return None;
+                }
+                if args.len() != 1 {
+                    return None;
+                }
+                Some(&args[0])
+            }
+            _ => None,
+        }
+    }
+
     /// Extract the fresh object argument of a temporary constructor call
     /// (`some`/`ok`/`err` or a known enum variant) used as the source of a
     /// payload extraction (v0.5 M23C 73rd slice).
@@ -3175,32 +3199,45 @@ impl<'a> Lowerer<'a> {
         &self,
         expr: &'b Expr,
     ) -> Option<&'b Expr> {
-        match &expr.kind {
-            ExprKind::Paren(inner) => {
-                self.fresh_constructor_object_payload(inner)
-            }
-            ExprKind::Call { .. } => {
-                if !self.fresh_object_expr(expr) {
-                    return None;
-                }
-                let ExprKind::Call { args, .. } = &expr.kind else {
-                    return None;
-                };
-                if args.len() != 1 {
-                    return None;
-                }
-                let arg = &args[0];
-                if !self.fresh_object_expr(arg) {
-                    return None;
-                }
-                let ty = self.expr_ty(arg, None)?;
-                if !self.is_object_value(&ty) {
-                    return None;
-                }
-                Some(arg)
-            }
-            _ => None,
+        let arg = self.fresh_constructor_payload(expr)?;
+        if !self.fresh_object_expr(arg) {
+            return None;
         }
+        let ty = self.expr_ty(arg, None)?;
+        if !self.is_object_value(&ty) {
+            return None;
+        }
+        Some(arg)
+    }
+
+    /// Fresh Map payload of a temporary `Option`/`Result` payload extraction
+    /// (v0.5 M23C 75th slice). Returns the constructor argument when `expr` is
+    /// zero-argument `unwrap`/`unwrap_err` on an `Option`/`Result` receiver or
+    /// `?` on an `Option`/`Result` operand whose operand is a fresh temporary
+    /// constructor with a single Map argument. The constructor holds one Map
+    /// reference (owned transfer or retain); releasing the extracted payload
+    /// balances that reference.
+    fn fresh_payload_map_expr<'b>(&self, expr: &'b Expr) -> Option<&'b Expr> {
+        let operand = match &expr.kind {
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } if args.is_empty()
+                && matches!(method.name.as_str(), "unwrap" | "unwrap_err")
+                && self.is_option_result_expr(receiver) =>
+            {
+                receiver.as_ref()
+            }
+            ExprKind::Try(inner) if self.is_option_result_expr(inner) => {
+                inner.as_ref()
+            }
+            ExprKind::Paren(inner) => {
+                return self.fresh_payload_map_expr(inner)
+            }
+            _ => return None,
+        };
+        self.fresh_constructor_payload(operand)
     }
 
     /// Outer temporary `Option`/`Result` constructor of a discarded payload
@@ -3456,6 +3493,21 @@ impl<'a> Lowerer<'a> {
                                 payload,
                                 item.span,
                             );
+                        }
+                    }
+                }
+                // A discarded Map payload extracted from a fresh temporary
+                // `Option`/`Result` constructor releases the reference owned
+                // by the constructor (v0.5 M23C 75th slice). Borrowed sources
+                // were retained at construction, so a single release keeps
+                // them usable; `?` error paths jump past this point.
+                if let Some(payload) = self.fresh_payload_map_expr(&item.expr) {
+                    if let (Some(ty), Some(payload_ty)) = (
+                        self.expr_ty(&item.expr, None),
+                        self.expr_ty(payload, None),
+                    ) {
+                        if ty == payload_ty && self.is_map_value(&ty) {
+                            self.emit_map_release_value(value);
                         }
                     }
                 }

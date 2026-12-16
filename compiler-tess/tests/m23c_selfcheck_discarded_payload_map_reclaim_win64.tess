@@ -1,0 +1,46 @@
+/// M23C seventy-fifth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/discarded_payload_map_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 75th slice: expression statements that discard a Map payload\n// extracted from a fresh temporary Option/Result constructor release the Map\n// reference owned by the constructor before the outer temporary enum block is\n// freed. Borrowed Map sources were retained at construction and stay usable;\n// non-temporary receivers and user methods keep their owners' references.\n\nimport std::map;\n\nstruct Box {\n    pub var tag: Int,\n}\n\nstruct Holder {\n    pub var code: Int,\n}\n\nimpl Holder {\n    fn unwrap(self: &Self) -> Int {\n        return self.code;\n    }\n}\n\nfn make_map(v: Int) -> Map<Int, Int> {\n    let m: Map<Int, Int> = Map::new();\n    m.insert(v, v + 10);\n    return m;\n}\n\nfn temp_try_option_map(v: Int) -> Option<Int> {\n    some(make_map(v))?;\n    let m: Map<Int, Int> = Map::new();\n    m.insert(v, v + 1);\n    some(m)?;\n    return some(m.get(v).unwrap());\n}\n\nfn temp_try_result_map(v: Int) -> Result<Int, Box> {\n    ok(make_map(v))?;\n    return ok(v);\n}\n\nfn main() -> Unit {\n    // Fresh Map call payloads and parenthesized temporary constructors release\n    // the constructor-owned Map reference together with the outer enum block.\n    some(make_map(1)).unwrap();\n    (some(make_map(2))).unwrap();\n    print(\"fresh ok\\n\");\n\n    // Borrowed local Map: each constructor retains one reference and the\n    // discarded extraction releases only that reference; the local stays usable.\n    let m: Map<Int, Int> = Map::new();\n    m.insert(1, 7);\n    some(m).unwrap();\n    some(m).unwrap();\n    print(format(\"keep {}\\n\", m.get(1).unwrap()));\n\n    // `?` success paths release the extracted Map reference.\n    print(format(\"try {}\\n\", temp_try_option_map(3).unwrap()));\n    temp_try_result_map(4);\n\n    // Non-temporary receivers and user methods keep their owners' references.\n    let r: Result<Int, Map<Int, Int>> = err(make_map(9));\n    r.unwrap_err();\n    print(format(\"local {}\\n\", r.unwrap_err().get(9).unwrap()));\n    let holder = Holder { code: 11 };\n    holder.unwrap();\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

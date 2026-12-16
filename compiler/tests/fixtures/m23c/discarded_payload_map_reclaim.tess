@@ -1,0 +1,69 @@
+// v0.5 M23C 75th slice: expression statements that discard a Map payload
+// extracted from a fresh temporary Option/Result constructor release the Map
+// reference owned by the constructor before the outer temporary enum block is
+// freed. Borrowed Map sources were retained at construction and stay usable;
+// non-temporary receivers and user methods keep their owners' references.
+
+import std::map;
+
+struct Box {
+    pub var tag: Int,
+}
+
+struct Holder {
+    pub var code: Int,
+}
+
+impl Holder {
+    fn unwrap(self: &Self) -> Int {
+        return self.code;
+    }
+}
+
+fn make_map(v: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 10);
+    return m;
+}
+
+fn temp_try_option_map(v: Int) -> Option<Int> {
+    some(make_map(v))?;
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 1);
+    some(m)?;
+    return some(m.get(v).unwrap());
+}
+
+fn temp_try_result_map(v: Int) -> Result<Int, Box> {
+    ok(make_map(v))?;
+    return ok(v);
+}
+
+fn main() -> Unit {
+    // Fresh Map call payloads and parenthesized temporary constructors release
+    // the constructor-owned Map reference together with the outer enum block.
+    some(make_map(1)).unwrap();
+    (some(make_map(2))).unwrap();
+    print("fresh ok\n");
+
+    // Borrowed local Map: each constructor retains one reference and the
+    // discarded extraction releases only that reference; the local stays usable.
+    let m: Map<Int, Int> = Map::new();
+    m.insert(1, 7);
+    some(m).unwrap();
+    some(m).unwrap();
+    print(format("keep {}\n", m.get(1).unwrap()));
+
+    // `?` success paths release the extracted Map reference.
+    print(format("try {}\n", temp_try_option_map(3).unwrap()));
+    temp_try_result_map(4);
+
+    // Non-temporary receivers and user methods keep their owners' references.
+    let r: Result<Int, Map<Int, Int>> = err(make_map(9));
+    r.unwrap_err();
+    print(format("local {}\n", r.unwrap_err().get(9).unwrap()));
+    let holder = Holder { code: 11 };
+    holder.unwrap();
+    print("done\n");
+    return;
+}

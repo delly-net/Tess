@@ -1,0 +1,21 @@
+// v0.5 M23C 75th slice memory fixture: each iteration discards a fresh Map
+// payload extracted from a temporary Option constructor. Releasing the Map
+// reference (and the outer enum block) keeps the run under the 128 MiB cap.
+
+import std::map;
+
+fn make_map(v: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 10);
+    return m;
+}
+
+fn main() -> Unit {
+    var i = 0;
+    while (i < 1000000) {
+        some(make_map(i)).unwrap();
+        i += 1;
+    }
+    print(format("sum {}\n", i));
+    return;
+}

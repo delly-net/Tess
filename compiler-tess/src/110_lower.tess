@@ -2825,15 +2825,15 @@ impl MirLower {
         return none;
     }
 
-    /// Extract the fresh object argument of a temporary constructor call
-    /// (`some`/`ok`/`err` or a known enum variant) used as the source of a
-    /// payload extraction (v0.5 M23C 73rd slice). Mirrors
-    /// `compiler/src/lower.rs::fresh_constructor_object_payload`.
-    fn fresh_constructor_object_payload(self: &Self,
+    /// Single argument of a fresh temporary constructor call (`some`/`ok`/
+    /// `err` or a known enum variant), including parenthesized forms
+    /// (v0.5 M23C 75th slice). Mirrors
+    /// `compiler/src/lower.rs::fresh_constructor_payload`.
+    fn fresh_constructor_payload(self: &Self,
             expr: ast::Expr) -> ast::Expr? {
         match (expr.kind) {
             case EParen(inner) => {
-                return self.fresh_constructor_object_payload(inner);
+                return self.fresh_constructor_payload(inner);
             }
             case ECall(_, args) => {
                 if (!fresh_object_expr(expr, self.enums)) {
@@ -2842,7 +2842,21 @@ impl MirLower {
                 if (args.len() != 1) {
                     return none;
                 }
-                let arg = args[0];
+                return some(args[0]);
+            }
+            default => {}
+        }
+        return none;
+    }
+
+    /// Extract the fresh object argument of a temporary constructor call
+    /// (`some`/`ok`/`err` or a known enum variant) used as the source of a
+    /// payload extraction (v0.5 M23C 73rd slice). Mirrors
+    /// `compiler/src/lower.rs::fresh_constructor_object_payload`.
+    fn fresh_constructor_object_payload(self: &Self,
+            expr: ast::Expr) -> ast::Expr? {
+        match (self.fresh_constructor_payload(expr)) {
+            case some(arg) => {
                 if (!fresh_object_expr(arg, self.enums)) {
                     return none;
                 }
@@ -2855,6 +2869,36 @@ impl MirLower {
                     case none => {}
                 }
                 return none;
+            }
+            case none => {
+                return none;
+            }
+        }
+        return none;
+    }
+
+    /// Fresh Map payload of a temporary `Option`/`Result` payload extraction
+    /// (v0.5 M23C 75th slice). Mirrors
+    /// `compiler/src/lower.rs::fresh_payload_map_expr`.
+    pub fn fresh_payload_map_expr(self: &Self,
+            expr: ast::Expr) -> ast::Expr? {
+        match (expr.kind) {
+            case EMethod(receiver, method, args) => {
+                if (args.len() == 0
+                    && (method.name == "unwrap" || method.name == "unwrap_err")
+                    && self.is_option_result_expr(receiver)) {
+                    return self.fresh_constructor_payload(receiver);
+                }
+                return none;
+            }
+            case ETry(inner) => {
+                if (self.is_option_result_expr(inner)) {
+                    return self.fresh_constructor_payload(inner);
+                }
+                return none;
+            }
+            case EParen(inner) => {
+                return self.fresh_payload_map_expr(inner);
             }
             default => {}
         }
@@ -12610,6 +12654,37 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
                                             == mir::mir_ty_text(matched_ty)) {
                                             self.release_fresh_object_temp(reg,
                                                 matched_ty, payload);
+                                        }
+                                    }
+                                    case none => {}
+                                }
+                            }
+                        }
+                        case none => {}
+                    }
+                    // A discarded Map payload extracted from a fresh temporary
+                    // `Option`/`Result` constructor releases the reference the
+                    // constructor owns (v0.5 M23C 75th slice); borrowed sources
+                    // were retained at construction. `?` error paths skip it.
+                    match (self.fresh_payload_map_expr(item)) {
+                        case some(payload) => {
+                            var map_ty = mir::MirTy::MUnit;
+                            var map_matched = false;
+                            match (self.expr_ty(item, none)) {
+                                case some(ty) => {
+                                    if (is_map_ty(ty)) {
+                                        map_ty = ty;
+                                        map_matched = true;
+                                    }
+                                }
+                                case none => {}
+                            }
+                            if (map_matched) {
+                                match (self.expr_ty(payload, none)) {
+                                    case some(payload_ty) => {
+                                        if (mir::mir_ty_text(payload_ty)
+                                            == mir::mir_ty_text(map_ty)) {
+                                            self.emit_map_release(reg);
                                         }
                                     }
                                     case none => {}
