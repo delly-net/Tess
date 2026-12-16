@@ -2787,6 +2787,71 @@ impl MirLower {
         return false;
     }
 
+    /// Fresh object payload constructor of a temporary `Option`/`Result`
+    /// payload extraction (v0.5 M23C 73rd slice). Mirrors
+    /// `compiler/src/lower.rs::fresh_payload_object_expr`: the outer temporary
+    /// enum block stays leak-safe and only the discarded payload object block
+    /// is owned here.
+    pub fn fresh_payload_object_expr(self: &Self, expr: ast::Expr) -> ast::Expr? {
+        match (expr.kind) {
+            case EMethod(receiver, method, args) => {
+                if (args.len() == 0
+                    && (method.name == "unwrap" || method.name == "unwrap_err")
+                    && self.is_option_result_expr(receiver)) {
+                    return self.fresh_constructor_object_payload(receiver);
+                }
+                return none;
+            }
+            case ETry(inner) => {
+                if (self.is_option_result_expr(inner)) {
+                    return self.fresh_constructor_object_payload(inner);
+                }
+                return none;
+            }
+            case EParen(inner) => {
+                return self.fresh_payload_object_expr(inner);
+            }
+            default => {}
+        }
+        return none;
+    }
+
+    /// Extract the fresh object argument of a temporary constructor call
+    /// (`some`/`ok`/`err` or a known enum variant) used as the source of a
+    /// payload extraction (v0.5 M23C 73rd slice). Mirrors
+    /// `compiler/src/lower.rs::fresh_constructor_object_payload`.
+    fn fresh_constructor_object_payload(self: &Self,
+            expr: ast::Expr) -> ast::Expr? {
+        match (expr.kind) {
+            case EParen(inner) => {
+                return self.fresh_constructor_object_payload(inner);
+            }
+            case ECall(_, args) => {
+                if (!fresh_object_expr(expr, self.enums)) {
+                    return none;
+                }
+                if (args.len() != 1) {
+                    return none;
+                }
+                let arg = args[0];
+                if (!fresh_object_expr(arg, self.enums)) {
+                    return none;
+                }
+                match (self.expr_ty(arg, none)) {
+                    case some(ty) => {
+                        if (is_object_value_ty(ty)) {
+                            return some(arg);
+                        }
+                    }
+                    case none => {}
+                }
+                return none;
+            }
+            default => {}
+        }
+        return none;
+    }
+
     /// True when `expr` is a `?` extracting an array payload from a fresh
     /// temporary `Option`/`Result` constructor (v0.5 M23C 69th slice).
     pub fn owned_try_array_expr(self: &Self, expr: ast::Expr) -> Bool {
@@ -12444,8 +12509,8 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
                     // A discarded fresh struct/enum constructor temporary
                     // releases its carried Map snapshots, fresh nested object
                     // tree, direct array shells and the object block itself
-                    // (v0.5 M23C 72nd slice). Call results, projections and
-                    // temporary `?` payload objects stay leak-safe.
+                    // (v0.5 M23C 72nd slice). Call results and projections
+                    // stay leak-safe.
                     if (fresh_object_expr(item, self.enums)) {
                         match (self.expr_ty(item, none)) {
                             case some(ty) => {
@@ -12456,6 +12521,40 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
                             }
                             case none => {}
                         }
+                    }
+                    // A discarded fresh object payload extracted from a
+                    // temporary `Option`/`Result` constructor releases its
+                    // carried Map snapshots, fresh nested object tree, direct
+                    // array shells and the payload block itself (v0.5 M23C
+                    // 73rd slice). The outer temporary enum block stays
+                    // leak-safe.
+                    match (self.fresh_payload_object_expr(item)) {
+                        case some(payload) => {
+                            var matched_ty = mir::MirTy::MUnit;
+                            var matched = false;
+                            match (self.expr_ty(item, none)) {
+                                case some(ty) => {
+                                    if (is_object_value_ty(ty)) {
+                                        matched_ty = ty;
+                                        matched = true;
+                                    }
+                                }
+                                case none => {}
+                            }
+                            if (matched) {
+                                match (self.expr_ty(payload, none)) {
+                                    case some(payload_ty) => {
+                                        if (mir::mir_ty_text(payload_ty)
+                                            == mir::mir_ty_text(matched_ty)) {
+                                            self.release_fresh_object_temp(reg,
+                                                matched_ty, payload);
+                                        }
+                                    }
+                                    case none => {}
+                                }
+                            }
+                        }
+                        case none => {}
                     }
                 }
                 case none => {}

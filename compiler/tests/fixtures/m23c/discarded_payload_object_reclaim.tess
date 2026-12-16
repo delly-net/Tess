@@ -1,0 +1,104 @@
+// v0.5 M23C 73rd slice: discarded fresh object payloads extracted from a
+// temporary Option/Result constructor via `unwrap`/`unwrap_err` or `?`
+// release their carried Map snapshots, fresh nested object tree, direct array
+// shells and the payload object block itself. The outer temporary enum block
+// stays leak-safe; non-temporary receivers and call results stay owned by
+// their owners.
+
+import std::map;
+
+struct Box {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+struct Words {
+    pub var tag: Int,
+    pub var names: [String],
+}
+
+struct Inner {
+    pub var xs: [Int],
+    pub var tag: Int,
+}
+
+struct Outer {
+    pub var inner: Inner,
+    pub var name: Int,
+}
+
+struct Tagged {
+    pub var value: Int,
+    pub var data: Map<Int, Int>,
+}
+
+enum Leaf {
+    Items([Int]),
+    Empty,
+}
+
+fn make_map(v: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 10);
+    return m;
+}
+
+fn make_box(v: Int) -> Box {
+    return Box { tag: v, items: [v, v + 1] };
+}
+
+fn temp_try_option(v: Int) -> Option<Int> {
+    some(Box { tag: v, items: [v + 20, v + 21] })?;
+    return some(v);
+}
+
+fn temp_try_result(v: Int) -> Result<Int, Box> {
+    ok(Box { tag: v, items: [v + 22, v + 23] })?;
+    return ok(v);
+}
+
+fn main() -> Unit {
+    // Temporary Option/Result constructors with fresh object payloads:
+    // unwrap and `?` release the payload block and its array shell.
+    some(Box { tag: 1, items: [10, 11, 12] }).unwrap();
+    (some(Box { tag: 2, items: [13, 14] })).unwrap();
+    some(Words { tag: 3, names: [format("a{}", 1), "b"] }).unwrap();
+    some(Outer { inner: Inner { xs: [20, 21], tag: 4 }, name: 5 }).unwrap();
+    temp_try_option(6);
+    temp_try_result(7);
+    print("fresh ok\n");
+
+    // Nested fresh Option payload object: the inner enum block and its Box
+    // payload release together.
+    some(some(Box { tag: 8, items: [30, 31] })).unwrap();
+    // User enum object payload inside a temporary Option releases as well.
+    some(Leaf::Items([40, 41])).unwrap();
+    some(Leaf::Empty).unwrap();
+    print("nested ok\n");
+
+    // Borrowed Map field gets a balanced retain/release pair and stays usable;
+    // a fresh Map payload releases with the temporary.
+    let m: Map<Int, Int> = Map::new();
+    m.insert(1, 7);
+    some(Tagged { value: 6, data: m }).unwrap();
+    some(Tagged { value: 7, data: make_map(2) }).unwrap();
+    print(format("map {}\n", m.get(1).unwrap()));
+
+    // Non-temporary receivers, local bindings, field/index projections and
+    // ordinary call results stay owned by their owners.
+    let o: Option<Box> = some(Box { tag: 9, items: [50, 51] });
+    o.unwrap();
+    print(format("local {} {}\n", o.unwrap().tag, o.unwrap().items[1]));
+
+    make_box(10);
+    let b = make_box(11);
+    let r: Result<Int, Box> = err(Box { tag: 12, items: [60, 61] });
+    r.unwrap_err();
+    print(format("keep {} {}\n", b.tag, r.unwrap_err().tag));
+
+    // Local `?` receiver aliases; the local Option releases at scope exit.
+    let chain = temp_try_result(13);
+    print(format("try {}\n", chain.unwrap()));
+    print("done\n");
+    return;
+}

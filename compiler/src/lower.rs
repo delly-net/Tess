@@ -3113,6 +3113,71 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Fresh object payload constructor of a temporary `Option`/`Result`
+    /// payload extraction (v0.5 M23C 73rd slice). Returns the constructor
+    /// argument when `expr` is zero-argument `unwrap`/`unwrap_err` on an
+    /// `Option`/`Result` receiver or `?` on an `Option`/`Result` operand, the
+    /// operand is a fresh temporary constructor, and its single argument is a
+    /// fresh object constructor. The outer temporary enum block stays
+    /// leak-safe; only the discarded payload object block is owned here.
+    fn fresh_payload_object_expr<'b>(&self, expr: &'b Expr) -> Option<&'b Expr> {
+        let operand = match &expr.kind {
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } if args.is_empty()
+                && matches!(method.name.as_str(), "unwrap" | "unwrap_err")
+                && self.is_option_result_expr(receiver) =>
+            {
+                receiver.as_ref()
+            }
+            ExprKind::Try(inner) if self.is_option_result_expr(inner) => {
+                inner.as_ref()
+            }
+            ExprKind::Paren(inner) => {
+                return self.fresh_payload_object_expr(inner)
+            }
+            _ => return None,
+        };
+        self.fresh_constructor_object_payload(operand)
+    }
+
+    /// Extract the fresh object argument of a temporary constructor call
+    /// (`some`/`ok`/`err` or a known enum variant) used as the source of a
+    /// payload extraction (v0.5 M23C 73rd slice).
+    fn fresh_constructor_object_payload<'b>(
+        &self,
+        expr: &'b Expr,
+    ) -> Option<&'b Expr> {
+        match &expr.kind {
+            ExprKind::Paren(inner) => {
+                self.fresh_constructor_object_payload(inner)
+            }
+            ExprKind::Call { .. } => {
+                if !self.fresh_object_expr(expr) {
+                    return None;
+                }
+                let ExprKind::Call { args, .. } = &expr.kind else {
+                    return None;
+                };
+                if args.len() != 1 {
+                    return None;
+                }
+                let arg = &args[0];
+                if !self.fresh_object_expr(arg) {
+                    return None;
+                }
+                let ty = self.expr_ty(arg, None)?;
+                if !self.is_object_value(&ty) {
+                    return None;
+                }
+                Some(arg)
+            }
+            _ => None,
+        }
+    }
+
     /// True when `expr` extracts an array payload from an `Option`/`Result`
     /// receiver via `unwrap`/`unwrap_err` (v0.5 M23C 66th slice). Returning
     /// the extracted array aliases the enum's payload shell, which the source
@@ -3291,8 +3356,7 @@ impl<'a> Lowerer<'a> {
                 // A discarded fresh struct/enum constructor temporary releases
                 // its carried Map snapshots, fresh nested object tree, direct
                 // array shells and the object block itself (v0.5 M23C 72nd
-                // slice). Call results, projections and temporary `?` payload
-                // objects stay leak-safe.
+                // slice). Call results and projections stay leak-safe.
                 if self.fresh_object_expr(&item.expr) {
                     if let Some(ty) = self.expr_ty(&item.expr, None) {
                         if self.is_object_value(&ty) {
@@ -3300,6 +3364,27 @@ impl<'a> Lowerer<'a> {
                                 value,
                                 &ty,
                                 &item.expr,
+                                item.span,
+                            );
+                        }
+                    }
+                }
+                // A discarded fresh object payload extracted from a temporary
+                // `Option`/`Result` constructor releases its carried Map
+                // snapshots, fresh nested object tree, direct array shells and
+                // the payload block itself (v0.5 M23C 73rd slice). The outer
+                // temporary enum block stays leak-safe.
+                if let Some(payload) = self.fresh_payload_object_expr(&item.expr)
+                {
+                    if let (Some(ty), Some(payload_ty)) = (
+                        self.expr_ty(&item.expr, None),
+                        self.expr_ty(payload, None),
+                    ) {
+                        if ty == payload_ty && self.is_object_value(&ty) {
+                            self.release_fresh_object_temp(
+                                value,
+                                &ty,
+                                payload,
                                 item.span,
                             );
                         }
