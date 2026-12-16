@@ -1,0 +1,24 @@
+// v0.5 M23C 78th slice memory fixture: every iteration calls `len()` on a
+// fresh `Map` temporary receiver (returned Map calls); the
+// receiver map is released immediately after the method returns, keeping the
+// run under the 128 MiB cap.
+
+import std::map;
+
+fn make_map(v: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 10);
+    return m;
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        sum += make_map(i).len();
+        make_map(i).insert(i, i);
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

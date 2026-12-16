@@ -6039,6 +6039,15 @@ impl<'a> Lowerer<'a> {
         if let Some(value) =
             self.lower_builtin_method(receiver_reg, &receiver_actual, method, args, &ret, expr.span)?
         {
+            // Release a caller-owned temporary `Map` receiver once the
+            // built-in method returns (v0.5 M23C 78th slice). Map methods
+            // return scalars, copied `Option` values or owning `[String]`
+            // arrays (strings retained), so the result never aliases the
+            // receiver map itself. Borrowed paths/fields/index projections and
+            // non-fresh method results stay owned by their bindings.
+            if self.expr_is_map(receiver) && self.map_expr_owned(receiver) {
+                self.emit_map_release_value(receiver_reg);
+            }
             return Ok(value);
         }
         // Auto-dereference built-in method receivers: `&String` is a pointer

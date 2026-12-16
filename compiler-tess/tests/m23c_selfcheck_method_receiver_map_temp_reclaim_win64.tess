@@ -1,0 +1,46 @@
+/// M23C seventy-eighth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/method_receiver_map_temp_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 78th slice: caller-owned temporary Map method receivers are\n// released once the built-in Map method returns. Returned Map calls and fresh\n// Option/Result payload extractions passed directly as `len` / `get` /\n// `keys` / `insert` / `remove` receivers are released immediately; borrowed\n// locals, paths and field projections stay owned by their bindings.\n\nimport std::map;\n\nstruct Holder {\n    pub var map: Map<Int, Int>,\n}\n\nfn empty_map() -> Map<Int, Int> {\n    let m: Map<Int, Int> = Map::new();\n    return m;\n}\n\nfn make_map(v: Int) -> Map<Int, Int> {\n    let m: Map<Int, Int> = Map::new();\n    m.insert(v, v + 10);\n    return m;\n}\n\nfn main() -> Unit {\n    // Returned Map temporary receiver: released after `len`.\n    print(format(\"new {}\\n\", empty_map().len()));\n\n    // Function-returned Map temporary receiver.\n    print(format(\"call {}\\n\", make_map(2).len()));\n\n    // Fresh Option/Result payload extraction Map temporary receivers.\n    print(format(\"extract {} {}\\n\",\n        some(make_map(3)).unwrap().len(),\n        some(make_map(4)).unwrap().len()));\n\n    // Temporary receivers for `get`, `keys`, `insert` and `remove`.\n    let got = make_map(5).get(5);\n    match (got) {\n        case some(v) => { print(format(\"get {}\\n\", v)); }\n        case none => { print(\"get none\\n\"); }\n    }\n    print(format(\"keys {}\\n\", make_map(6).keys().len()));\n    empty_map().insert(1, 10);\n    make_map(7).remove(7);\n    print(\"mut done\\n\");\n\n    // Borrowed local and field receivers stay owned by their bindings.\n    let base = make_map(8);\n    print(format(\"borrow {} {}\\n\", base.len(), base.get(8).unwrap()));\n    let holder = Holder { map: make_map(9) };\n    holder.map.insert(10, 100);\n    print(format(\"field {} {}\\n\",\n        holder.map.len(),\n        holder.map.get(9).unwrap()));\n    print(format(\"still {}\\n\", base.get(8).unwrap()));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (!lowered.succeeded) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

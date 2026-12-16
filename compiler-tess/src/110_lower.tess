@@ -10702,6 +10702,20 @@ pub fn lower_map_new(
     return none;
 }
 
+/// Release a caller-owned temporary `Map` receiver after a built-in method
+/// returns (v0.5 M23C 78th slice). Mirrors the `lower_method_call` release
+/// in `compiler/src/lower.rs`: `Map` methods return scalars, copied `Option`
+/// values or owning `[String]` arrays, so the result never aliases the
+/// receiver map. Borrowed paths/fields/index projections and non-fresh method
+/// results are never released.
+fn release_map_method_receiver(self: &var Self, receiver: ast::Expr,
+    map: Int) -> Unit {
+    if (self.expr_is_map(receiver) && self.map_expr_owned(receiver)) {
+        self.emit_map_release(map);
+    }
+    return;
+}
+
 /// Lower a built-in `Map<K, V>` method (v0.5 M23C thirtieth slice):
 /// `insert`/`get`/`remove`/`len`/`keys`. The receiver is lowered first, then
 /// the key/value arguments, matching `lower.rs::lower_map_method` and the
@@ -10759,7 +10773,9 @@ pub fn lower_map_method(
         if (mir::mir_ty_text(value_ty) == "f64") {
             value = self.std_bitcast(value, mir::MirTy::MF64, mir::MirTy::MI64);
         }
-        return some(self.std_call_void("tess_map_insert", [map, key, value]));
+        let result = self.std_call_void("tess_map_insert", [map, key, value]);
+        self.release_map_method_receiver(receiver, map);
+        return some(result);
     }
     if (method.name == "get") {
         if (args.len() != 1) {
@@ -10771,7 +10787,9 @@ pub fn lower_map_method(
             case some(value) => { key = value; }
             case none => { return none; }
         }
-        return some(self.std_call_value("tess_map_get", [map, key], ret));
+        let result = self.std_call_value("tess_map_get", [map, key], ret);
+        self.release_map_method_receiver(receiver, map);
+        return some(result);
     }
     if (method.name == "remove") {
         if (args.len() != 1) {
@@ -10783,21 +10801,27 @@ pub fn lower_map_method(
             case some(value) => { key = value; }
             case none => { return none; }
         }
-        return some(self.std_call_void("tess_map_remove", [map, key]));
+        let result = self.std_call_void("tess_map_remove", [map, key]);
+        self.release_map_method_receiver(receiver, map);
+        return some(result);
     }
     if (method.name == "len") {
         if (args.len() != 0) {
             self.fail("`Map::len` expects no arguments", expr.span);
             return none;
         }
-        return some(self.std_call_value("tess_map_len", [map], mir::MirTy::MI64));
+        let result = self.std_call_value("tess_map_len", [map], mir::MirTy::MI64);
+        self.release_map_method_receiver(receiver, map);
+        return some(result);
     }
     if (method.name == "keys") {
         if (args.len() != 0) {
             self.fail("`Map::keys` expects no arguments", expr.span);
             return none;
         }
-        return some(self.std_call_value("tess_map_keys", [map], ret));
+        let result = self.std_call_value("tess_map_keys", [map], ret);
+        self.release_map_method_receiver(receiver, map);
+        return some(result);
     }
     self.fail("`Map::" + method.name
         + "` is not supported by the MIR backend yet", expr.span);
