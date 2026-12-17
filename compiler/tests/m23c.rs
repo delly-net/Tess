@@ -13733,3 +13733,215 @@ fn bootstrap_nested_array_element_temp_reclaim_releases_under_memory_cap() {
         "sum 1000003000000\n"
     );
 }
+
+
+// ---------------------------------------------------------------------------
+// M23C ninety-first slice: direct Map::new()/map::new() receivers of the
+// K/V-independent len() method default their unbound Map<Int, Int> type
+// arguments, check without annotation and release the temporary map receiver
+// after the call; bound receivers and unannotated bindings keep their rules
+// ---------------------------------------------------------------------------
+fn map_new_len_infer_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("map_new_len_infer_reclaim.tess")
+}
+
+fn map_new_len_infer_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("map_new_len_infer_reclaim_memory.tess")
+}
+
+const MAP_NEW_LEN_INFER_RECLAIM_OUTPUT: &str =
+    "direct 0 0\nparen 0\ntyped 2 1\nafter 0 2\n";
+
+#[test]
+fn bootstrap_map_new_len_infer_reclaim_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("map-new-len-infer-reclaim-mir");
+    let source = map_new_len_infer_reclaim_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the Map::new().len() inference fixture"
+    );
+}
+
+#[test]
+fn bootstrap_map_new_len_infer_reclaim_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("map-new-len-infer-reclaim-asm");
+    let source = map_new_len_infer_reclaim_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the Map::new().len() inference fixture"
+    );
+}
+
+#[test]
+fn bootstrap_map_new_len_infer_reclaim_win64_asm_matches_reference() {
+    let dir = temp_dir("map-new-len-infer-reclaim-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver(
+        "m23c_selfcheck_map_new_len_infer_reclaim_win64.tess",
+        &driver,
+    );
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(
+        &map_new_len_infer_reclaim_fixture(),
+        "x86_64-pc-windows-msvc",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the Map::new().len() inference fixture"
+    );
+}
+
+#[test]
+fn bootstrap_map_new_len_infer_reclaim_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("map-new-len-infer-reclaim-run");
+    let source = map_new_len_infer_reclaim_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, MAP_NEW_LEN_INFER_RECLAIM_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        MAP_NEW_LEN_INFER_RECLAIM_OUTPUT
+    );
+}
+
+#[test]
+fn bootstrap_map_new_len_infer_reclaim_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("map-new-len-infer-reclaim-deterministic");
+    let source = map_new_len_infer_reclaim_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(
+        first_mir, second_mir,
+        "bootstrap MIR is not deterministic"
+    );
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+#[test]
+fn bootstrap_map_new_len_infer_reclaim_releases_under_memory_cap() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("map-new-len-infer-reclaim-memory");
+    let source = map_new_len_infer_reclaim_memory_fixture();
+    let app = dir.join("app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 1M iterations allocate fresh Map<Int, Int> temporaries and call len();
+    // releasing each temporary receiver right after the call keeps the run
+    // under 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 1000000\n"
+    );
+}
+
+#[test]
+fn map_new_len_inference_keeps_unannotated_binding_e4003() {
+    let dir = temp_dir("map-new-len-inference-negative");
+    let source = dir.join("neg.tess");
+    fs::write(
+        &source,
+        "import std::map;\n\nfn main() -> Unit {\n\
+         \x20   let m = Map::new();\n\
+         \x20   print(format(\"{}\\n\", m.len()));\n\
+         \x20   return;\n\
+         }\n",
+    )
+    .expect("write negative Map inference fixture");
+    let reference = tessc()
+        .arg("check")
+        .arg(&source)
+        .output()
+        .expect("run reference check");
+    assert_eq!(
+        reference.status.code(),
+        Some(1),
+        "unannotated `let m = Map::new()` must still report E4003"
+    );
+    assert!(
+        String::from_utf8_lossy(&reference.stdout).contains("E4003"),
+        "missing E4003 diagnostic:\n{}",
+        String::from_utf8_lossy(&reference.stdout)
+    );
+
+    let bootstrap = bootstrap_compiler();
+    let boot = Command::new(bootstrap)
+        .arg("check")
+        .arg(&source)
+        .env("PATH", "")
+        .output()
+        .expect("run bootstrap check");
+    assert_eq!(
+        boot.status.code(),
+        Some(1),
+        "bootstrap unannotated `let m = Map::new()` must still report E4003"
+    );
+    assert!(
+        String::from_utf8_lossy(&boot.stderr).contains("E4003"),
+        "bootstrap missing E4003 diagnostic:\n{}",
+        String::from_utf8_lossy(&boot.stderr)
+    );
+}

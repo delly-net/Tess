@@ -2970,6 +2970,15 @@ impl Checker {
                 // checked directly against the key/value type arguments instead
                 // of the user `impl` table (v0.5 M23C thirtieth slice).
                 if name == "Map" && targs.len() == 2 {
+                    // `len` does not constrain K/V, so a direct fresh
+                    // `Map::new()`/`map::new()` receiver would stay uninferred
+                    // and report E4003; default its still-unbound plain K/V
+                    // to `Int` (v0.5 M23C 91st slice). Bound receivers keep
+                    // their variables so later `insert`/`get` calls and
+                    // annotations still constrain K/V.
+                    if method.name == "len" && self.is_fresh_map_new_expr(receiver) {
+                        self.default_map_len_receiver(&targs);
+                    }
                     self.map_method(&targs[0], &targs[1], &method.name, args, method.span)
                 } else {
                     self.method_on_named(&name, &recv_ty, receiver, method, args, span)
@@ -3000,6 +3009,50 @@ impl Checker {
                     method.span,
                 );
                 Ty::Error
+            }
+        }
+    }
+
+    /// True when `expr` is a direct `Map::new()` or imported
+    /// `<map>::new()` call (parentheses allowed) producing an unbound fresh
+    /// temporary map (v0.5 M23C 91st slice). A path/field receiver names a
+    /// binding whose variables may still be constrained by later calls.
+    fn is_fresh_map_new_expr(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Call { callee, args } if args.is_empty() => {
+                let ExprKind::Path(path) = &callee.kind else {
+                    return false;
+                };
+                if path.segments.len() != 2 {
+                    return false;
+                }
+                if path.segments[0].name == "Map" && path.segments[1].name == "new" {
+                    return true;
+                }
+                self.imports
+                    .get(&path.segments[0].name)
+                    .is_some_and(|module| module == "std::map")
+                    && path.segments[1].name == "new"
+            }
+            ExprKind::Paren(inner) => self.is_fresh_map_new_expr(inner),
+            _ => false,
+        }
+    }
+
+    /// Default still-unbound plain `Map<K, V>` type variables of a direct
+    /// fresh `Map::new()`/`map::new()` receiver to `Int` for the
+    /// K/V-independent `len` method (v0.5 M23C 91st slice). The call checks
+    /// as `Map<Int, Int>` and lowers to a reclaimable temporary map, while
+    /// bound receivers, annotated maps, argument-constrained calls
+    /// (`insert`/`get`/`remove`) and other unconstrained uses keep their
+    /// existing inference and E4003 diagnostics.
+    fn default_map_len_receiver(&mut self, targs: &[Ty]) {
+        for arg in targs {
+            let Ty::Var(id) = self.resolve(arg) else {
+                continue;
+            };
+            if matches!(self.infer.unresolved_kind(id), Some(VarKind::Plain)) {
+                let _ = self.infer.unify(&Ty::Var(id), &Ty::int_default());
             }
         }
     }

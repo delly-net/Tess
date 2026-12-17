@@ -4270,6 +4270,15 @@ impl Checker {
                 // checked against the key/value type arguments (v0.5 M23C
                 // thirtieth slice), not the user `impl` table.
                 if (name == "Map" && targs.len() == 2) {
+                    // `len` does not constrain K/V, so a direct fresh
+                    // `Map::new()`/`map::new()` receiver would stay uninferred
+                    // and report E4003; default its still-unbound plain K/V
+                    // to `Int` (v0.5 M23C 91st slice). Bound receivers keep
+                    // their variables so later `insert`/`get` calls and
+                    // annotations still constrain K/V.
+                    if (method.name == "len" && self.is_fresh_map_new_expr(receiver)) {
+                        self.default_map_len_receiver(targs);
+                    }
                     return self.map_method(targs[0], targs[1], method, args, span);
                 }
                 return self.method_on_named(name, recv_ty, receiver, method, args, span);
@@ -4315,6 +4324,71 @@ impl Checker {
                 return ty::Ty::TErr;
             }
         }
+    }
+
+    /// True when `expr` is a direct `Map::new()` or imported `<map>::new()`
+    /// call (parentheses allowed) producing an unbound fresh temporary map
+    /// (v0.5 M23C 91st slice). Mirrors `check.rs::is_fresh_map_new_expr`.
+    pub fn is_fresh_map_new_expr(self: &Self, expr: ast::Expr) -> Bool {
+        match (expr.kind) {
+            case EParen(inner) => {
+                return self.is_fresh_map_new_expr(inner);
+            }
+            case ECall(callee, args) => {
+                if (args.len() != 0) {
+                    return false;
+                }
+                match (callee.kind) {
+                    case EPath(path) => {
+                        if (path.segments.len() != 2) {
+                            return false;
+                        }
+                        if (path.segments[0].name == "Map" && path.segments[1].name == "new") {
+                            return true;
+                        }
+                        match (self.find_import(path.segments[0].name)) {
+                            case some(full) => {
+                                return full == "std::map" && path.segments[1].name == "new";
+                            }
+                            case none => {}
+                        }
+                        return false;
+                    }
+                    default => {
+                        return false;
+                    }
+                }
+            }
+            default => {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /// Default still-unbound plain `Map<K, V>` type variables of a direct
+    /// fresh `Map::new()`/`map::new()` receiver to `Int` for the
+    /// K/V-independent `len` method (v0.5 M23C 91st slice). Mirrors
+    /// `check.rs::default_map_len_receiver`.
+    pub fn default_map_len_receiver(self: &var Self, targs: [ty::Ty]) -> Unit {
+        var i = 0;
+        while (i < targs.len()) {
+            match (self.resolve(targs[i])) {
+                case TVar(id) => {
+                    match (self.infer.unresolved_kind(id)) {
+                        case some(kind) => {
+                            if (kind == "plain") {
+                                let _bound = self.infer.unify(ty::Ty::TVar(id), ty::Ty::TInt("Int64"));
+                            }
+                        }
+                        case none => {}
+                    }
+                }
+                default => {}
+            }
+            i = i + 1;
+        }
+        return;
     }
 
     /// Type-check the built-in `Map<K, V>` methods (v0.5 M23C thirtieth

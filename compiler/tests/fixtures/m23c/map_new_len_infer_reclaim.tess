@@ -1,0 +1,28 @@
+// v0.5 M23C 91st slice: direct `Map::new()`/`map::new()` receivers of the
+// K/V-independent `len` method default their unbound key/value type arguments
+// to `Int` (Map<Int, Int>), check without an annotation and release the
+// temporary map receiver right after the call. Annotated/bound maps keep
+// their inferred key/value types.
+
+import std::map;
+
+fn main() -> Unit {
+    // Static and module-qualified fresh temporaries default to Map<Int, Int>
+    // and are released after len().
+    print(format("direct {} {}\n", Map::new().len(), map::new().len()));
+
+    // Parenthesized fresh receivers default the same way.
+    let paren = (Map::new()).len();
+    print(format("paren {}\n", paren));
+
+    // Annotated maps keep their key/value types and are unaffected.
+    var typed: Map<String, Int> = Map::new();
+    typed.insert("a", 1);
+    typed.insert("b", 2);
+    print(format("typed {} {}\n", typed.len(), typed.get("a").unwrap()));
+
+    // Defaulted fresh receivers still work alongside populated maps.
+    let empty = map::new().len();
+    print(format("after {} {}\n", empty, typed.len()));
+    return;
+}

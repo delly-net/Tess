@@ -149,6 +149,14 @@ pub fn map_kv_ty(ty: mir::MirTy) -> [mir::MirTy]? {
     return none;
 }
 
+/// Default `Map<Int, Int>` type used for a direct fresh `Map::new()`/
+/// `map::new()` receiver of the K/V-independent `len` method (v0.5 M23C 91st
+/// slice). Mirrors the reference checker's defaulted `Map<Int, Int>` when no
+/// contextual hint or type table is available.
+pub fn default_map_len_ty() -> mir::MirTy {
+    return mir::MirTy::MPtr(mir::MirTy::MStruct("Map<i64,i64>"));
+}
+
 /// Static type of `Map<K, V>::new()` (v0.5 M23C thirtieth slice): valid only
 /// when the `Map<K, V>` contextual hint is present.
 pub fn map_new_expr_ty(hint: mir::MirTy?) -> mir::MirTy? {
@@ -2803,6 +2811,40 @@ impl MirLower {
             default => {}
         }
         return self.fresh_payload_map_owned(expr);
+    }
+
+    /// True when `expr` is a direct `Map::new()` or imported `<map>::new()`
+    /// call (parentheses allowed) producing an unbound fresh temporary map
+    /// (v0.5 M23C 91st slice). Mirrors `70_sema.tess::is_fresh_map_new_expr`.
+    pub fn fresh_map_new_expr(self: &Self, expr: ast::Expr) -> Bool {
+        match (expr.kind) {
+            case EParen(inner) => { return self.fresh_map_new_expr(inner); }
+            case ECall(callee, args) => {
+                if (args.len() != 0) {
+                    return false;
+                }
+                match (callee.kind) {
+                    case EPath(path) => {
+                        if (path.segments.len() != 2) {
+                            return false;
+                        }
+                        if (path.segments[0].name == "Map" && path.segments[1].name == "new") {
+                            return true;
+                        }
+                        match (self.std_builtin_module(path.segments[0].name)) {
+                            case some(module) => {
+                                return module == "map" && path.segments[1].name == "new";
+                            }
+                            case none => {}
+                        }
+                        return false;
+                    }
+                    default => { return false; }
+                }
+            }
+            default => { return false; }
+        }
+        return false;
     }
 
     /// True when `expr` is a fresh temporary `Option`/`Result` constructor
@@ -7294,8 +7336,16 @@ pub fn is_builtin_receiver_ty(self: &Self, ty: mir::MirTy) -> Bool {
 /// `&Result` receiver is loaded once and the pointee is used for built-in
 /// dispatch (v0.5 M23C twenty-first slice).
 pub fn method_receiver(self: &Self, receiver: ast::Expr) -> MethodReceiver? {
+    return self.method_receiver_with_hint(receiver, none);
+}
+
+/// Like `method_receiver`, with a contextual hint for receivers whose static
+/// type is derived syntactically (for example a direct fresh `Map::new()`
+/// receiver of `len`, v0.5 M23C 91st slice).
+pub fn method_receiver_with_hint(self: &Self, receiver: ast::Expr,
+    hint: mir::MirTy?) -> MethodReceiver? {
     var expression = mir::MirTy::MUnit;
-    match (self.expr_ty(receiver, none)) {
+    match (self.expr_ty(receiver, hint)) {
         case some(value) => { expression = value; }
         case none => { return none; }
     }
@@ -8225,7 +8275,11 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                 deref: false,
             };
             var known_receiver = false;
-            match (self.method_receiver(receiver)) {
+            var receiver_hint: mir::MirTy? = none;
+            if (method.name == "len" && self.fresh_map_new_expr(receiver)) {
+                receiver_hint = some(default_map_len_ty());
+            }
+            match (self.method_receiver_with_hint(receiver, receiver_hint)) {
                 case some(value) => {
                     info = value;
                     known_receiver = true;
@@ -8334,7 +8388,7 @@ pub fn lower_expr(self: &var Self, expr: ast::Expr, hint: mir::MirTy?) -> Int? {
                     return self.lower_user_method(expr, receiver, method, args);
                 }
             }
-            return self.lower_array_method(expr, receiver, method, args);
+            return self.lower_array_method(expr, receiver, method, args, receiver_hint);
         }
         case ECall(callee, args) => {
             return self.lower_call(expr, callee, args, hint);
@@ -8611,6 +8665,7 @@ pub fn lower_array_method(
     receiver: ast::Expr,
     method: ast::Ident,
     args: [ast::Expr],
+    receiver_hint: mir::MirTy?,
 ) -> Int? {
     // Mutating array methods can copy a shared buffer; the tracked source
     // escapes instead of walking elements the copy still owns (M23C 40th).
@@ -8623,7 +8678,7 @@ pub fn lower_array_method(
         dispatch_ty: mir::MirTy::MUnit,
         deref: false,
     };
-    match (self.method_receiver(receiver)) {
+    match (self.method_receiver_with_hint(receiver, receiver_hint)) {
         case some(value) => { info = value; }
         case none => {
             self.fail("unknown receiver type for array method `" + method.name + "`", expr.span);
@@ -10640,7 +10695,7 @@ pub fn lower_std_vec(
         i = i + 1;
     }
     let method = ast::ident_new(function, expr.span);
-    return self.lower_array_method(expr, args[0], method, rest);
+    return self.lower_array_method(expr, args[0], method, rest, none);
 }
 
 /// Static result type of `std::map` calls. `map::new` only has a type when a
@@ -10884,7 +10939,8 @@ pub fn lower_map_new(
 /// results are never released.
 fn release_map_method_receiver(self: &var Self, receiver: ast::Expr,
     map: Int, enum_reg: Int) -> Unit {
-    if (self.expr_is_map(receiver) && self.map_expr_owned(receiver)) {
+    if ((self.expr_is_map(receiver) || self.fresh_map_new_expr(receiver))
+        && self.map_expr_owned(receiver)) {
         self.emit_map_release(map);
         if (enum_reg >= 0) {
             self.std_call_void("tess_free", [enum_reg]);
@@ -10937,7 +10993,11 @@ pub fn lower_map_method(
         self.capture_payload_enum = true;
         self.captured_payload_enum = -1;
     }
-    let lowered_receiver = self.lower_expr(receiver, none);
+    var recv_hint: mir::MirTy? = none;
+    if (method.name == "len" && self.fresh_map_new_expr(receiver)) {
+        recv_hint = some(default_map_len_ty());
+    }
+    let lowered_receiver = self.lower_expr(receiver, recv_hint);
     self.capture_payload_enum = saved_capture;
     var chain_enum = -1;
     if (chain_capture) {

@@ -1,0 +1,17 @@
+// v0.5 M23C 91st slice memory fixture: each iteration builds a fresh
+// Map<Int, Int> temporary via Map::new()/map::new() and calls len().
+// Releasing the temporary receiver right after the call keeps 1M iterations
+// under 128 MiB.
+
+import std::map;
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        sum += Map::new().len() + map::new().len() + 1;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}
