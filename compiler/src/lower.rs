@@ -6066,9 +6066,16 @@ impl<'a> Lowerer<'a> {
         // Built-in methods on `String`, arrays, primitive scalars and
         // `Option`/`Result` map onto runtime primitives / MIR instructions
         // instead of user-defined `tess_m_*` symbols.
-        if let Some(value) =
-            self.lower_builtin_method(receiver_reg, &receiver_actual, method, args, &ret, expr.span)?
-        {
+        let fresh_receiver = self.fresh_array_shell_expr(receiver);
+        if let Some(value) = self.lower_builtin_method(
+            receiver_reg,
+            &receiver_actual,
+            method,
+            args,
+            &ret,
+            expr.span,
+            fresh_receiver,
+        )? {
             // Release a caller-owned temporary `Map` receiver once the
             // built-in method returns (v0.5 M23C 78th slice). Map methods
             // return scalars, copied `Option` values or owning `[String]`
@@ -6082,7 +6089,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
             // Release a caller-owned temporary array receiver once a built-in
-            // array method returns (v0.5 M23C 82nd/83rd/84th slices). Fresh
+            // array method returns (v0.5 M23C 82nd/83rd/84th/86th slices). Fresh
             // array literals/repeats, direct call/method results and fresh
             // temporary Option/Result payload extractions own their 16-byte
             // shell; `len`/`is_empty`/`contains` return only scalars, `push`/
@@ -6090,9 +6097,10 @@ impl<'a> Lowerer<'a> {
             // last element out and shrinks the buffer, and `slice` copies into
             // a fresh shell/buffer with retained elements, so no result aliases
             // the receiver. `get` releases only when the element is a scalar,
-            // `String`, function pointer or non-`Map` aggregate object whose
-            // payload never aliases receiver-reclaimed memory (84th/85th
-            // slices); nested arrays, `Map` and map-carrying aggregate elements
+            // `String`, function pointer, direct `Map` (retained on the hit
+            // path before the buffer release) or non-`Map` aggregate object
+            // whose payload never aliases receiver-reclaimed memory (84th/85th/
+            // 86th slices); nested arrays and map-carrying aggregate elements
             // stay leak-safe. Borrowed paths/fields/index
             // projections and non-fresh receivers stay owned by their bindings.
             if matches!(
@@ -6144,9 +6152,15 @@ impl<'a> Lowerer<'a> {
                     ty: (**inner).clone(),
                     ptr: receiver_reg,
                 });
-                if let Some(value) =
-                    self.lower_builtin_method(loaded, inner, method, args, &ret, expr.span)?
-                {
+                if let Some(value) = self.lower_builtin_method(
+                    loaded,
+                    inner,
+                    method,
+                    args,
+                    &ret,
+                    expr.span,
+                    false,
+                )? {
                     return Ok(value);
                 }
                 receiver_reg = loaded;
@@ -6980,9 +6994,11 @@ impl<'a> Lowerer<'a> {
     /// Plain struct/enum elements without `Map` leaves use buffer
     /// `elem_kind = 0`: releasing the receiver frees only the buffer and the
     /// 16-byte shell and never walks or frees element objects, so the payload
-    /// pointer stays valid (85th slice). Nested arrays, `Map` elements and
-    /// map-carrying aggregate elements may alias buffer-owned shells/maps or
-    /// release carried `Map` leaves, so those stay unreleased.
+    /// pointer stays valid (85th slice). Direct `Map` elements retain the
+    /// extracted map on the hit path before the receiver buffer drops its
+    /// element references (86th slice). Nested arrays and map-carrying
+    /// aggregate elements may alias buffer-owned shells/maps or release
+    /// carried `Map` leaves, so those stay unreleased.
     fn array_get_release_safe(&self, ty: &MirTy) -> bool {
         let Some(elem) = array_element_ty(ty) else {
             return false;
@@ -7005,6 +7021,13 @@ impl<'a> Lowerer<'a> {
                 | MirTy::String
                 | MirTy::FnPtr(..)
         ) {
+            return true;
+        }
+        // Direct `Map` elements carry one buffer-owned reference per slot;
+        // `get` retains the extracted map before the fresh receiver releases
+        // the buffer (v0.5 M23C 86th slice), so the `Option` payload stays
+        // valid while the receiver shell and buffer are reclaimed.
+        if self.is_map_value(&elem) {
             return true;
         }
         self.is_object_value(&elem) && !self.value_carries_map(&elem)
@@ -9871,6 +9894,7 @@ impl<'a> Lowerer<'a> {
         let ret = self
             .expr_ty(expr, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
+        let fresh_receiver = self.fresh_array_shell_expr(receiver);
         let value = self.lower_array_method(
             receiver_reg,
             &receiver_actual,
@@ -9878,11 +9902,12 @@ impl<'a> Lowerer<'a> {
             &args[1..],
             &ret,
             expr.span,
+            fresh_receiver,
         )?;
         // Mirror the method-call receiver release for module-qualified
-        // `std::vec` calls (v0.5 M23C 83rd/84th/85th slices); the bootstrap lowers
-        // both forms through `lower_array_method`, so the reference must
-        // release the same fresh temporary receiver here.
+        // `std::vec` calls (v0.5 M23C 83rd/84th/85th/86th slices); the
+        // bootstrap lowers both forms through `lower_array_method`, so the
+        // reference must release the same fresh temporary receiver here.
         if matches!(
             function,
             "len" | "is_empty" | "contains" | "push" | "set" | "pop" | "sort" | "slice"
@@ -10786,6 +10811,7 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         ret: &MirTy,
         span: Span,
+        receiver_fresh: bool,
     ) -> Result<Option<VReg>, Diagnostic> {
         if matches!(receiver_ty, MirTy::String) {
             return self
@@ -10802,7 +10828,15 @@ impl<'a> Lowerer<'a> {
         if let MirTy::Ptr(inner) = receiver_ty {
             if matches!(inner.as_ref(), MirTy::Array(_) | MirTy::ArrayN(_, _)) {
                 return self
-                    .lower_array_method(receiver, receiver_ty, method, args, ret, span)
+                    .lower_array_method(
+                        receiver,
+                        receiver_ty,
+                        method,
+                        args,
+                        ret,
+                        span,
+                        receiver_fresh,
+                    )
                     .map(Some);
             }
         }
@@ -10983,6 +11017,7 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         ret: &MirTy,
         span: Span,
+        receiver_fresh: bool,
     ) -> Result<VReg, Diagnostic> {
         let elem = array_element_ty(receiver_ty)
             .ok_or_else(|| Diagnostic::error("E4008", "invalid array receiver", span))?;
@@ -11177,6 +11212,14 @@ impl<'a> Lowerer<'a> {
                     array: receiver,
                     index,
                 });
+                // Releasing a fresh temporary `Map`-element receiver releases
+                // the element maps held by the buffer, so the extracted payload
+                // retains its map first (v0.5 M23C 86th slice). The `Option`
+                // payload then owns one live reference even after the receiver
+                // shell/buffer is released.
+                if receiver_fresh && self.is_map_value(&elem) {
+                    self.emit_map_retain(value);
+                }
                 let some = self.make_enum(ret, 0, vec![value]);
                 let address = self.emit_stack_addr(slot, ret.clone(), span);
                 self.emit(MirInstr::Store {

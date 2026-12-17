@@ -1,0 +1,46 @@
+/// M23C eighty-sixth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/array_get_map_receiver_temp_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 86th slice: built-in array `get` releases a caller-owned temporary\n// receiver's 16-byte shell and buffer reference once the method returns when\n// the element type is `Map<K, V>`. On the hit path the extracted map is\n// retained before the receiver buffer drops its element map references, so\n// the `Option` payload stays valid while the temporary receiver is reclaimed.\n// Nested arrays and map-carrying aggregate elements stay leak-safe; borrowed\n// locals stay owned by their bindings.\n\nimport std::map;\nimport std::vec;\n\nfn make_maps(m: Map<Int, Int>) -> [Map<Int, Int>] {\n    return [m];\n}\n\nfn main() -> Unit {\n    let m: Map<Int, Int> = Map::new();\n    m.insert(1, 11);\n    m.insert(2, 22);\n\n    // Fresh array literal receiver with Map elements.\n    let from_lit = [m].get(0).unwrap();\n    print(format(\"lit {}\\n\", from_lit.get(1).unwrap()));\n\n    // Direct call result as receiver.\n    let from_call = make_maps(m).get(0).unwrap();\n    print(format(\"call {}\\n\", from_call.get(2).unwrap()));\n\n    // Fresh temporary Option/Result payload extraction as receiver.\n    let from_extract = some([m]).unwrap().get(0).unwrap();\n    print(format(\"extract {}\\n\", from_extract.get(1).unwrap()));\n\n    // Module-qualified std::vec::get releases the fresh receiver too.\n    let from_vec = vec::get([m, m], 1).unwrap();\n    print(format(\"vec {}\\n\", from_vec.get(2).unwrap()));\n\n    // Out-of-range get still releases the fresh receiver and yields none.\n    let missing = [m].get(4);\n    print(format(\"none {}\\n\", missing.is_none()));\n\n    // Borrowed local receivers stay owned by their bindings.\n    let local = [m, m];\n    let borrowed = local.get(1).unwrap();\n    print(format(\"borrow {}\\n\", borrowed.get(1).unwrap()));\n\n    // The retained payload stays usable after the temporary receiver is gone.\n    let kept = [m].get(0);\n    print(format(\"kept {}\\n\", kept.unwrap().get(2).unwrap()));\n    print(format(\"done {}\\n\", m.get(1).unwrap()));\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

@@ -1,0 +1,51 @@
+// v0.5 M23C 86th slice: built-in array `get` releases a caller-owned temporary
+// receiver's 16-byte shell and buffer reference once the method returns when
+// the element type is `Map<K, V>`. On the hit path the extracted map is
+// retained before the receiver buffer drops its element map references, so
+// the `Option` payload stays valid while the temporary receiver is reclaimed.
+// Nested arrays and map-carrying aggregate elements stay leak-safe; borrowed
+// locals stay owned by their bindings.
+
+import std::map;
+import std::vec;
+
+fn make_maps(m: Map<Int, Int>) -> [Map<Int, Int>] {
+    return [m];
+}
+
+fn main() -> Unit {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(1, 11);
+    m.insert(2, 22);
+
+    // Fresh array literal receiver with Map elements.
+    let from_lit = [m].get(0).unwrap();
+    print(format("lit {}\n", from_lit.get(1).unwrap()));
+
+    // Direct call result as receiver.
+    let from_call = make_maps(m).get(0).unwrap();
+    print(format("call {}\n", from_call.get(2).unwrap()));
+
+    // Fresh temporary Option/Result payload extraction as receiver.
+    let from_extract = some([m]).unwrap().get(0).unwrap();
+    print(format("extract {}\n", from_extract.get(1).unwrap()));
+
+    // Module-qualified std::vec::get releases the fresh receiver too.
+    let from_vec = vec::get([m, m], 1).unwrap();
+    print(format("vec {}\n", from_vec.get(2).unwrap()));
+
+    // Out-of-range get still releases the fresh receiver and yields none.
+    let missing = [m].get(4);
+    print(format("none {}\n", missing.is_none()));
+
+    // Borrowed local receivers stay owned by their bindings.
+    let local = [m, m];
+    let borrowed = local.get(1).unwrap();
+    print(format("borrow {}\n", borrowed.get(1).unwrap()));
+
+    // The retained payload stays usable after the temporary receiver is gone.
+    let kept = [m].get(0);
+    print(format("kept {}\n", kept.unwrap().get(2).unwrap()));
+    print(format("done {}\n", m.get(1).unwrap()));
+    return;
+}

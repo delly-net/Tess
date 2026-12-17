@@ -3095,17 +3095,22 @@ impl MirLower {
     }
 
     /// Whether `get` on a temporary array of type `ty` may release the receiver
-    /// after the call (v0.5 M23C 84th/85th slices). Mirrors
+    /// after the call (v0.5 M23C 84th/85th/86th slices). Mirrors
     /// `compiler/src/lower.rs::array_get_release_safe`: scalar, `String` and
     /// function-pointer elements are copied payloads that never alias the memory
     /// reclaimed by `release_array_temp`; plain struct/enum elements without `Map`
     /// leaves use buffer `elem_kind = 0`, so releasing the receiver frees only the
-    /// buffer and 16-byte shell and leaves the payload object valid (85th slice).
-    /// Nested arrays, `Map` and map-carrying aggregate elements stay leak-safe.
+    /// buffer and 16-byte shell and leaves the payload object valid (85th slice);
+    /// direct `Map` elements retain the extracted map before the fresh receiver
+    /// releases its buffer (86th slice). Nested arrays and map-carrying aggregate
+    /// elements stay leak-safe.
     pub fn array_get_release_safe(self: &Self, ty: mir::MirTy) -> Bool {
         match (array_element_ty(ty)) {
             case some(elem) => {
                 if (is_scalar_mir_ty(elem)) {
+                    return true;
+                }
+                if (is_map_ty(elem)) {
                     return true;
                 }
                 if (is_object_value_ty(elem) && !self.value_carries_map_ty(elem)) {
@@ -8737,6 +8742,12 @@ pub fn lower_array_method(
         self.switch_to(ok_block);
         let element = self.temp();
         self.emit(mir::MirInstr::IArrayGet(element, elem, value, index));
+        // Releasing a fresh temporary `Map`-element receiver releases the
+        // element maps held by the buffer, so the extracted payload retains
+        // its map first (v0.5 M23C 86th slice).
+        if (self.fresh_array_shell_expr(receiver) && is_map_ty(elem)) {
+            self.emit_map_retain(element);
+        }
         var some_payload: [Int] = [];
         some_payload.push(element);
         let some_value = self.temp();
