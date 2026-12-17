@@ -7247,3 +7247,109 @@ fn bootstrap_array_get_json_receiver_temp_reclaim_releases_under_memory_cap() {
         "sum 1000000\nkept {\"n\":7}\n"
     );
 }
+
+
+// ---------------------------------------------------------------------------
+// M23C ninetieth slice: nested array element expressions that own a fresh shell
+// (direct calls/methods and fresh temporary Option/Result payload extractions)
+// transfer that shell into the outer buffer instead of cloning it and leaking
+// the original temporary shell/buffer reference; borrowed reads stay cloned
+// ---------------------------------------------------------------------------
+fn nested_array_element_temp_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_array_element_temp_reclaim.tess")
+}
+fn nested_array_element_temp_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("nested_array_element_temp_reclaim_memory.tess")
+}
+const NESTED_ARRAY_ELEMENT_TEMP_RECLAIM_OUTPUT: &str =
+    "calls 2 2 2\nmethod 2 20 30\nextract 2 5 8\npush 2 12 9 3\nborrow 1 9 10\nfield 2 31 40\nrepeat 2 50 51\ndone\n";
+#[test]
+fn bootstrap_nested_array_element_temp_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("nested-array-element-temp-reclaim");
+    let source = nested_array_element_temp_reclaim_fixture();
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the nested array element temp reclaim fixture"
+        );
+    }
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap nested array element temp reclaim build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap nested array element temp reclaim app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), NESTED_ARRAY_ELEMENT_TEMP_RECLAIM_OUTPUT);
+}
+#[test]
+fn bootstrap_nested_array_element_temp_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("nested-array-element-temp-reclaim-memory");
+    let source = nested_array_element_temp_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap nested array element temp reclaim memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    // 1M iterations build nested array literals from call-result rows;
+    // transferring each fresh call-result shell into the outer buffer lets the
+    // binding release the outer/inner shells and buffers under 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 1000003000000\n"
+    );
+}

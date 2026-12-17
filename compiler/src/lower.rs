@@ -6643,10 +6643,11 @@ impl<'a> Lowerer<'a> {
         } else if self.is_map_array(ty) {
             self.array_expr_owned(expr)
         } else if self.is_nested_array(ty) {
-            // Only a directly constructed array literal transfers its shell to
-            // a nested container; calls and element reads may alias a source
-            // shell that this container must not free (v0.5 M23C 47th slice).
-            self.fresh_array_expr(expr)
+            // A directly constructed array literal, direct call/method result or
+            // fresh temporary payload extraction owns its shell and transfers
+            // it to a nested container; element reads still alias a source
+            // shell and stay cloned (v0.5 M23C 47th/90th slices).
+            self.fresh_array_shell_expr(expr)
         } else {
             self.agg_expr_owned(expr)
         }
@@ -6667,13 +6668,15 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Ownership of a value stored into an array buffer (v0.5 M23C 47th slice).
-    /// An array-valued element only transfers when directly constructed by a
-    /// literal; every other source is cloned because the buffer frees element
-    /// shells on release. Other kinds keep the existing carried-value rule.
+    /// Ownership of a value stored into an array buffer (v0.5 M23C 47th/90th
+    /// slices). An array-valued element transfers when it owns a fresh shell:
+    /// directly constructed literal/repeat, direct call/method result or fresh
+    /// temporary payload extraction. Element reads and other borrowed sources
+    /// are cloned because the buffer frees element shells on release. Other
+    /// kinds keep the existing carried-value rule.
     fn element_owned(&self, expr: &Expr, elem: &MirTy) -> bool {
         if array_element_ty(elem).is_some() {
-            self.fresh_array_expr(expr)
+            self.fresh_array_shell_expr(expr)
         } else {
             self.value_expr_owned(expr, elem)
         }

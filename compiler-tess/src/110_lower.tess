@@ -3112,21 +3112,24 @@ impl MirLower {
             return self.array_expr_owned(expr);
         }
         if (nested_array_ty(ty)) {
-            // Only a directly constructed array literal transfers its shell to
-            // a nested container (v0.5 M23C 47th slice).
-            return fresh_array_expr(expr);
+            // A directly constructed array literal, direct call/method result
+            // or fresh temporary payload extraction owns its shell and
+            // transfers it to a nested container; element reads stay cloned
+            // (v0.5 M23C 47th/90th slices).
+            return self.fresh_array_shell_expr(expr);
         }
         return agg_expr_owned(expr);
     }
 
-    /// Ownership of a value stored into an array buffer (v0.5 M23C 47th
-    /// slice). An array-valued element only transfers when directly
-    /// constructed by a literal; every other source is cloned because the
-    /// buffer frees element shells on release.
+    /// Ownership of a value stored into an array buffer (v0.5 M23C 47th/90th
+    /// slices). An array-valued element transfers when it owns a fresh shell:
+    /// directly constructed literal/repeat, direct call/method result or fresh
+    /// temporary payload extraction. Element reads and other borrowed sources
+    /// are cloned because the buffer frees element shells on release.
     pub fn element_owned(self: &Self, expr: ast::Expr,
         elem: mir::MirTy) -> Bool {
         if (is_array_value_ty(elem)) {
-            return fresh_array_expr(expr);
+            return self.fresh_array_shell_expr(expr);
         }
         return self.value_expr_owned(expr, elem);
     }

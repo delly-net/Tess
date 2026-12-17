@@ -1,0 +1,46 @@
+/// M23C ninetieth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/nested_array_element_temp_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 90th slice: nested array element expressions that own a fresh\n// shell (direct calls/methods and fresh temporary Option/Result payload\n// extractions) transfer that shell into the outer buffer instead of cloning\n// it and leaking the original temporary shell/buffer reference. Borrowed\n// element reads stay cloned.\n\nstruct Grid {\n    rows: [[Int]]\n}\n\nfn row(v: Int) -> [Int] {\n    return [v, v + 1];\n}\n\nfn make_rows(base: Int) -> [[Int]] {\n    return [row(base), row(base + 10)];\n}\n\nfn main() -> Unit {\n    // Direct call results as nested literal elements transfer their shells.\n    let from_calls = [row(1), row(2)];\n    print(format(\"calls {} {} {}\\n\", from_calls.len(), from_calls[0][1], from_calls[1][0]));\n\n    // Built-in method results (slice) transfer their fresh shells too.\n    let base = [10, 20, 30, 40];\n    let from_method = [base.slice(0, 2), base.slice(2, 4)];\n    print(format(\"method {} {} {}\\n\", from_method.len(), from_method[0][1], from_method[1][0]));\n\n    // Fresh temporary Option/Result payload extraction transfers its shell.\n    let from_extract = [some([5, 6]).unwrap(), some([7, 8]).unwrap()];\n    print(format(\"extract {} {} {}\\n\", from_extract.len(), from_extract[0][0], from_extract[1][1]));\n\n    // `push` transfers fresh call-result shells and still clones borrowed locals.\n    let pushed: [[Int]] = [];\n    pushed.push(row(11));\n    let local = [9, 10];\n    pushed.push(local);\n    local.push(11);\n    print(format(\"push {} {} {} {}\\n\", pushed.len(), pushed[0][1], pushed[1][0], local.len()));\n\n    // Borrowed element reads stay cloned; the source binding keeps ownership.\n    let wrapped = [local];\n    print(format(\"borrow {} {} {}\\n\", wrapped.len(), wrapped[0][0], local[1]));\n\n    // A struct field receiving a call result of nested array type transfers\n    // the fresh shell instead of cloning and leaking the temporary.\n    let grid = Grid { rows: make_rows(30) };\n    print(format(\"field {} {} {}\\n\", grid.rows.len(), grid.rows[0][1], grid.rows[1][0]));\n\n    // Repeat elements already transfer the first fresh call result and clone\n    // the remaining slots.\n    let repeated = [row(50); 2];\n    print(format(\"repeat {} {} {}\\n\", repeated.len(), repeated[0][0], repeated[1][1]));\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

@@ -1,0 +1,20 @@
+// v0.5 M23C 90th slice memory fixture: each iteration builds a nested array
+// literal from call-result row elements. Transferring each fresh call-result
+// shell into the outer buffer lets the binding release the outer shell,
+// buffer, inner shells and inner buffers, keeping 1M iterations under 128 MiB.
+
+fn row(v: Int) -> [Int] {
+    return [v, v + 1];
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let rows = [row(i), row(i + 1), row(i + 2), row(i + 3)];
+        sum += rows[0][0] + rows[3][1];
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

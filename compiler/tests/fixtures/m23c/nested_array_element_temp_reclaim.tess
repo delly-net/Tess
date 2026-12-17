@@ -1,0 +1,57 @@
+// v0.5 M23C 90th slice: nested array element expressions that own a fresh
+// shell (direct calls/methods and fresh temporary Option/Result payload
+// extractions) transfer that shell into the outer buffer instead of cloning
+// it and leaking the original temporary shell/buffer reference. Borrowed
+// element reads stay cloned.
+
+struct Grid {
+    rows: [[Int]]
+}
+
+fn row(v: Int) -> [Int] {
+    return [v, v + 1];
+}
+
+fn make_rows(base: Int) -> [[Int]] {
+    return [row(base), row(base + 10)];
+}
+
+fn main() -> Unit {
+    // Direct call results as nested literal elements transfer their shells.
+    let from_calls = [row(1), row(2)];
+    print(format("calls {} {} {}\n", from_calls.len(), from_calls[0][1], from_calls[1][0]));
+
+    // Built-in method results (slice) transfer their fresh shells too.
+    let base = [10, 20, 30, 40];
+    let from_method = [base.slice(0, 2), base.slice(2, 4)];
+    print(format("method {} {} {}\n", from_method.len(), from_method[0][1], from_method[1][0]));
+
+    // Fresh temporary Option/Result payload extraction transfers its shell.
+    let from_extract = [some([5, 6]).unwrap(), some([7, 8]).unwrap()];
+    print(format("extract {} {} {}\n", from_extract.len(), from_extract[0][0], from_extract[1][1]));
+
+    // `push` transfers fresh call-result shells and still clones borrowed locals.
+    let pushed: [[Int]] = [];
+    pushed.push(row(11));
+    let local = [9, 10];
+    pushed.push(local);
+    local.push(11);
+    print(format("push {} {} {} {}\n", pushed.len(), pushed[0][1], pushed[1][0], local.len()));
+
+    // Borrowed element reads stay cloned; the source binding keeps ownership.
+    let wrapped = [local];
+    print(format("borrow {} {} {}\n", wrapped.len(), wrapped[0][0], local[1]));
+
+    // A struct field receiving a call result of nested array type transfers
+    // the fresh shell instead of cloning and leaking the temporary.
+    let grid = Grid { rows: make_rows(30) };
+    print(format("field {} {} {}\n", grid.rows.len(), grid.rows[0][1], grid.rows[1][0]));
+
+    // Repeat elements already transfer the first fresh call result and clone
+    // the remaining slots.
+    let repeated = [row(50); 2];
+    print(format("repeat {} {} {}\n", repeated.len(), repeated[0][0], repeated[1][1]));
+
+    print("done\n");
+    return;
+}
