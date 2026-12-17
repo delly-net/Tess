@@ -2827,7 +2827,8 @@ impl MirLower {
                     if (!self.is_option_result_expr(receiver)) {
                         return true;
                     }
-                    return fresh_object_expr(receiver, self.enums);
+                    return fresh_object_expr(receiver, self.enums)
+                        || self.fresh_array_get_option_expr(receiver);
                 }
                 return false;
             }
@@ -2837,6 +2838,45 @@ impl MirLower {
             }
             case EParen(inner) => {
                 return self.fresh_payload_extract_owned(inner);
+            }
+            default => {}
+        }
+        return false;
+    }
+
+    /// True when `expr` is a built-in array `get` call on a fresh temporary
+    /// array receiver whose `Option` payload shell is caller-owned (v0.5 M23C
+    /// 88th slice). Mirrors `compiler/src/lower.rs::fresh_array_get_option_expr`:
+    /// `get` clones a nested array payload's inner shell before releasing the
+    /// receiver, so `unwrap`/`unwrap_err` transfers that shell without a
+    /// second clone. Borrowed receivers keep their payload alias and stay
+    /// unowned.
+    pub fn fresh_array_get_option_expr(self: &Self, expr: ast::Expr) -> Bool {
+        match (expr.kind) {
+            case EMethod(receiver, method, args) => {
+                if (method.name == "get" && args.len() == 1) {
+                    return self.fresh_array_shell_expr(receiver);
+                }
+                return false;
+            }
+            case ECall(callee, args) => {
+                if (args.len() == 2) {
+                    match (callee.kind) {
+                        case EPath(path) => {
+                            if (path.segments.len() == 2
+                                && path.segments[0].name == "vec"
+                                && path.segments[1].name == "get") {
+                                return self.fresh_array_shell_expr(args[0]);
+                            }
+                            return false;
+                        }
+                        default => { return false; }
+                    }
+                }
+                return false;
+            }
+            case EParen(inner) => {
+                return self.fresh_array_get_option_expr(inner);
             }
             default => {}
         }
@@ -3095,7 +3135,7 @@ impl MirLower {
     }
 
     /// Whether `get` on a temporary array of type `ty` may release the receiver
-    /// after the call (v0.5 M23C 84th/85th/86th/87th slices). Mirrors
+    /// after the call (v0.5 M23C 84th/85th/86th/87th/88th slices). Mirrors
     /// `compiler/src/lower.rs::array_get_release_safe`: scalar, `String` and
     /// function-pointer elements are copied payloads that never alias the memory
     /// reclaimed by `release_array_temp`; struct/enum elements without `Map`
@@ -3103,8 +3143,9 @@ impl MirLower {
     /// buffer and 16-byte shell and leaves the payload object valid (85th slice);
     /// direct `Map` elements retain the extracted map before the fresh receiver
     /// releases its buffer (86th slice); map-carrying aggregate elements retain
-    /// their carried maps/array references first (87th slice). Nested arrays stay
-    /// leak-safe.
+    /// their carried maps/array references first (87th slice); nested array
+    /// elements clone the extracted inner shell before the receiver buffer frees
+    /// its element shells (88th slice).
     pub fn array_get_release_safe(self: &Self, ty: mir::MirTy) -> Bool {
         match (array_element_ty(ty)) {
             case some(elem) => {
@@ -3115,6 +3156,9 @@ impl MirLower {
                     return true;
                 }
                 if (is_object_value_ty(elem)) {
+                    return true;
+                }
+                if (is_array_value_ty(elem)) {
                     return true;
                 }
                 return false;
@@ -8747,9 +8791,11 @@ pub fn lower_array_method(
         // element maps held by the buffer, so the extracted payload retains
         // its map first (v0.5 M23C 86th slice). Map-carrying aggregate elements
         // likewise retain their carried maps/array references first (v0.5 M23C
-        // 87th slice).
+        // 87th slice); nested array elements clone the extracted inner shell
+        // first (v0.5 M23C 88th slice).
         if (self.fresh_array_shell_expr(receiver)
-            && (is_map_ty(elem) || self.value_carries_map_ty(elem))) {
+            && (is_map_ty(elem) || self.value_carries_map_ty(elem)
+                || is_array_value_ty(elem))) {
             element = self.retain_carried_value(element, elem);
         }
         var some_payload: [Int] = [];

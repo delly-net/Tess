@@ -1,0 +1,17 @@
+// v0.5 M23C 88th slice memory fixture: each iteration reads an inner row from a
+// fresh nested array literal with `get`. Cloning the extracted inner shell and
+// releasing the temporary receiver shells, buffers and their element shells
+// keeps 1M iterations under the 128 MiB cap.
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let got = [[1, 2], [3, 4], [5, 6], [7, 8], [9, 10],
+            [11, 12], [13, 14], [15, 16]].get(3).unwrap();
+        sum += got[0] + got[1];
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

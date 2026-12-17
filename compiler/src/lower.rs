@@ -3099,6 +3099,7 @@ impl<'a> Lowerer<'a> {
                     return true;
                 }
                 self.fresh_object_expr(receiver)
+                    || self.fresh_array_get_option_expr(receiver)
             }
             ExprKind::Try(inner) => {
                 self.is_option_result_expr(inner)
@@ -3106,6 +3107,38 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Paren(inner) => {
                 self.fresh_payload_extract_owned(inner)
+            }
+            _ => false,
+        }
+    }
+
+    /// True when `expr` is a built-in array `get` call on a fresh temporary
+    /// array receiver whose `Option` payload shell is caller-owned (v0.5 M23C
+    /// 88th slice). `get` clones a nested array payload's inner shell before
+    /// releasing the receiver, so `unwrap`/`unwrap_err` transfers that shell
+    /// to the enclosing binding without cloning it a second time. Borrowed
+    /// receivers keep their payload alias and stay unowned.
+    fn fresh_array_get_option_expr(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } if method.name == "get" && args.len() == 1 => {
+                self.fresh_array_shell_expr(receiver)
+            }
+            ExprKind::Call { callee, args } if args.len() == 2 => {
+                match &callee.kind {
+                    ExprKind::Path(path) if path.segments.len() == 2 => {
+                        path.segments[0].name == "vec"
+                            && path.segments[1].name == "get"
+                            && self.fresh_array_shell_expr(&args[0])
+                    }
+                    _ => false,
+                }
+            }
+            ExprKind::Paren(inner) => {
+                self.fresh_array_get_option_expr(inner)
             }
             _ => false,
         }
@@ -6089,7 +6122,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
             // Release a caller-owned temporary array receiver once a built-in
-            // array method returns (v0.5 M23C 82nd/83rd/84th/86th/87th slices).
+            // array method returns (v0.5 M23C 82nd/83rd/84th/86th/87th/88th slices).
             // Fresh array literals/repeats, direct call/method results and
             // fresh temporary Option/Result payload extractions own their
             // 16-byte shell; `len`/`is_empty`/`contains` return only scalars,
@@ -6101,9 +6134,10 @@ impl<'a> Lowerer<'a> {
             // aggregate (both retain carried values on the hit path before the
             // buffer release) or aggregate object without `Map` leaves whose
             // payload never aliases receiver-reclaimed memory (84th/85th/86th/
-            // 87th slices); nested arrays stay leak-safe. Borrowed
-            // paths/fields/index projections and non-fresh receivers stay owned
-            // by their bindings.
+            // 87th slices), or nested array whose extracted inner shell is
+            // cloned on the hit path before the receiver frees its element
+            // shells (88th slice). Borrowed paths/fields/index projections and
+            // non-fresh receivers stay owned by their bindings.
             if matches!(
                 method,
                 "len" | "is_empty" | "contains" | "push" | "set" | "pop" | "sort" | "slice"
@@ -6988,10 +7022,10 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Whether `get` on a temporary array of type `ty` may release the
-    /// receiver after the call (v0.5 M23C 84th/85th/86th/87th slices). Scalar
-    /// and `String` elements are read as value copies or string handles that
-    /// never alias the memory reclaimed by `release_array_temp` (`[String]`
-    /// only frees the 16-byte shell; its buffer and strings stay
+    /// receiver after the call (v0.5 M23C 84th/85th/86th/87th/88th slices).
+    /// Scalar and `String` elements are read as value copies or string handles
+    /// that never alias the memory reclaimed by `release_array_temp`
+    /// (`[String]` only frees the 16-byte shell; its buffer and strings stay
     /// process-lifetime). Struct/enum elements without `Map` leaves use buffer
     /// `elem_kind = 0`: releasing the receiver frees only the buffer and the
     /// 16-byte shell and never walks or frees element objects, so the payload
@@ -7000,7 +7034,9 @@ impl<'a> Lowerer<'a> {
     /// element references (86th slice); map-carrying aggregate elements retain
     /// their carried maps/array references on the hit path before the
     /// receiver walks and releases buffer element leaves (87th slice). Nested
-    /// arrays may alias buffer-owned inner shells, so those stay unreleased.
+    /// array elements clone the extracted inner shell on the hit path before
+    /// the receiver buffer frees its element shells and drops their buffer
+    /// references (88th slice).
     fn array_get_release_safe(&self, ty: &MirTy) -> bool {
         let Some(elem) = array_element_ty(ty) else {
             return false;
@@ -7036,7 +7072,14 @@ impl<'a> Lowerer<'a> {
         // leaves/array references when the fresh receiver walks the buffer;
         // `get` retains the extracted payload's carried values first
         // (v0.5 M23C 87th slice), so the payload stays valid.
-        self.is_object_value(&elem)
+        if self.is_object_value(&elem) {
+            return true;
+        }
+        // Nested array elements are buffer-owned 16-byte inner shells that
+        // `tess_array_release` frees at last owner; `get` clones the extracted
+        // inner shell first (v0.5 M23C 88th slice), so the payload keeps its
+        // own shell and shared inner buffer reference.
+        self.is_array_value(&elem)
     }
 
     /// Release one caller-owned array value (v0.5 M23C 46th slice). Mirrors
@@ -9911,7 +9954,7 @@ impl<'a> Lowerer<'a> {
             fresh_receiver,
         )?;
         // Mirror the method-call receiver release for module-qualified
-        // `std::vec` calls (v0.5 M23C 83rd/84th/85th/86th/87th slices); the
+        // `std::vec` calls (v0.5 M23C 83rd/84th/85th/86th/87th/88th slices); the
         // bootstrap lowers both forms through `lower_array_method`, so the
         // reference must release the same fresh temporary receiver here.
         if matches!(
@@ -11222,11 +11265,14 @@ impl<'a> Lowerer<'a> {
                 // the element maps held by the buffer, so the extracted payload
                 // retains its map first (v0.5 M23C 86th slice). Map-carrying
                 // aggregate elements likewise retain their carried maps/array
-                // references first (v0.5 M23C 87th slice). The `Option` payload
-                // then owns live references even after the receiver
-                // shell/buffer is released.
+                // references first (v0.5 M23C 87th slice); nested array
+                // elements clone the extracted inner shell first (v0.5 M23C
+                // 88th slice). The `Option` payload then owns live references
+                // even after the receiver shell/buffer is released.
                 let value = if receiver_fresh
-                    && (self.is_map_value(&elem) || self.value_carries_map(&elem))
+                    && (self.is_map_value(&elem)
+                        || self.value_carries_map(&elem)
+                        || self.is_array_value(&elem))
                 {
                     self.borrow_carried_value(value, &elem)
                 } else {
