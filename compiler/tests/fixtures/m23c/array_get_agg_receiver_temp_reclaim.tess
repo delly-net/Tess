@@ -1,0 +1,74 @@
+// v0.5 M23C 85th slice: built-in array `get` releases a caller-owned temporary
+// receiver's 16-byte shell and buffer reference once the method returns when
+// the element type is a plain struct/enum object without `Map` leaves (buffer
+// `elem_kind = 0` frees only the buffer and shell, never element objects, so
+// the `Option` payload pointer stays valid). Nested arrays, `Map` elements and
+// map-carrying aggregate elements stay leak-safe; borrowed locals stay owned by
+// their bindings.
+
+import std::map;
+import std::vec;
+
+struct Point {
+    pub var x: Int,
+    pub var y: Int,
+}
+
+struct Boxed {
+    pub var m: Map<Int, Int>,
+    pub var tag: Int,
+}
+
+fn make_points() -> [Point] {
+    return [Point { x: 5, y: 6 }, Point { x: 7, y: 8 }];
+}
+
+fn make_rows() -> [[Int]] {
+    return [[1, 2], [3, 4]];
+}
+
+fn main() -> Unit {
+    let p = Point { x: 1, y: 2 };
+
+    // Fresh array literal receiver with plain aggregate elements.
+    let from_lit = [p].get(0).unwrap();
+    print(format("lit {} {}\n", from_lit.x, from_lit.y));
+
+    // Direct call result as receiver.
+    let from_call = make_points().get(1).unwrap();
+    print(format("call {} {}\n", from_call.x, from_call.y));
+
+    // Fresh temporary Option/Result payload extraction as receiver.
+    let from_extract = some([p]).unwrap().get(0).unwrap();
+    print(format("extract {} {}\n", from_extract.x, from_extract.y));
+
+    // Module-qualified std::vec::get releases the fresh receiver too.
+    let from_vec = vec::get([p, p], 1).unwrap();
+    print(format("vec {} {}\n", from_vec.x, from_vec.y));
+
+    // Borrowed local receivers stay owned by their bindings.
+    let local = [Point { x: 3, y: 4 }, Point { x: 9, y: 10 }];
+    let borrowed = local.get(1).unwrap();
+    print(format("borrow {} {}\n", borrowed.x, borrowed.y));
+
+    // Nested array elements may alias buffer-owned shells, so the temporary
+    // receiver is not released and the payload stays usable.
+    let row = make_rows().get(1).unwrap();
+    let literal_row = [[1, 2], [3, 4]].get(0).unwrap();
+    print(format("nested {} {} {}\n", row.len(), row[0], literal_row.len()));
+
+    // Map elements may alias the element map released with the buffer, so the
+    // temporary receiver is not released and the borrowed map stays valid.
+    let m: Map<Int, Int> = Map::new();
+    m.insert(1, 11);
+    let got = [m].get(0).unwrap();
+    print(format("map {}\n", got.get(1).unwrap()));
+
+    // Map-carrying aggregate elements release carried maps with the buffer,
+    // so the temporary receiver is not released and the map stays valid.
+    let box = Boxed { m: m, tag: 9 };
+    let got_box = [box].get(0).unwrap();
+    print(format("boxed {} {}\n", got_box.m.get(1).unwrap(), got_box.tag));
+    print(format("done {} {}\n", m.get(1).unwrap(), box.tag));
+    return;
+}

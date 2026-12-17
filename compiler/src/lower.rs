@@ -6090,9 +6090,10 @@ impl<'a> Lowerer<'a> {
             // last element out and shrinks the buffer, and `slice` copies into
             // a fresh shell/buffer with retained elements, so no result aliases
             // the receiver. `get` releases only when the element is a scalar,
-            // `String` or function pointer whose payload copy never aliases
-            // receiver-reclaimed memory (84th slice); nested arrays, `Map` and
-            // aggregate elements stay leak-safe. Borrowed paths/fields/index
+            // `String`, function pointer or non-`Map` aggregate object whose
+            // payload never aliases receiver-reclaimed memory (84th/85th
+            // slices); nested arrays, `Map` and map-carrying aggregate elements
+            // stay leak-safe. Borrowed paths/fields/index
             // projections and non-fresh receivers stay owned by their bindings.
             if matches!(
                 method,
@@ -6972,17 +6973,21 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Whether `get` on a temporary array of type `ty` may release the
-    /// receiver after the call (v0.5 M23C 84th slice). Scalar and `String`
-    /// elements are read as value copies or string handles that never alias
-    /// the memory reclaimed by `release_array_temp` (`[String]` only frees the
-    /// 16-byte shell; its buffer and strings stay process-lifetime). Nested
-    /// arrays, `Map` elements and aggregate elements may alias buffer-owned
-    /// shells/maps or carry `Map` leaves, so those stay unreleased.
+    /// receiver after the call (v0.5 M23C 84th/85th slices). Scalar and
+    /// `String` elements are read as value copies or string handles that never
+    /// alias the memory reclaimed by `release_array_temp` (`[String]` only
+    /// frees the 16-byte shell; its buffer and strings stay process-lifetime).
+    /// Plain struct/enum elements without `Map` leaves use buffer
+    /// `elem_kind = 0`: releasing the receiver frees only the buffer and the
+    /// 16-byte shell and never walks or frees element objects, so the payload
+    /// pointer stays valid (85th slice). Nested arrays, `Map` elements and
+    /// map-carrying aggregate elements may alias buffer-owned shells/maps or
+    /// release carried `Map` leaves, so those stay unreleased.
     fn array_get_release_safe(&self, ty: &MirTy) -> bool {
         let Some(elem) = array_element_ty(ty) else {
             return false;
         };
-        matches!(
+        if matches!(
             elem,
             MirTy::Unit
                 | MirTy::Bool
@@ -6999,7 +7004,10 @@ impl<'a> Lowerer<'a> {
                 | MirTy::F64
                 | MirTy::String
                 | MirTy::FnPtr(..)
-        )
+        ) {
+            return true;
+        }
+        self.is_object_value(&elem) && !self.value_carries_map(&elem)
     }
 
     /// Release one caller-owned array value (v0.5 M23C 46th slice). Mirrors
@@ -9872,7 +9880,7 @@ impl<'a> Lowerer<'a> {
             expr.span,
         )?;
         // Mirror the method-call receiver release for module-qualified
-        // `std::vec` calls (v0.5 M23C 83rd/84th slices); the bootstrap lowers
+        // `std::vec` calls (v0.5 M23C 83rd/84th/85th slices); the bootstrap lowers
         // both forms through `lower_array_method`, so the reference must
         // release the same fresh temporary receiver here.
         if matches!(

@@ -1,0 +1,46 @@
+/// M23C eighty-fifth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/array_get_agg_receiver_temp_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 85th slice: built-in array `get` releases a caller-owned temporary\n// receiver's 16-byte shell and buffer reference once the method returns when\n// the element type is a plain struct/enum object without `Map` leaves (buffer\n// `elem_kind = 0` frees only the buffer and shell, never element objects, so\n// the `Option` payload pointer stays valid). Nested arrays, `Map` elements and\n// map-carrying aggregate elements stay leak-safe; borrowed locals stay owned by\n// their bindings.\n\nimport std::map;\nimport std::vec;\n\nstruct Point {\n    pub var x: Int,\n    pub var y: Int,\n}\n\nstruct Boxed {\n    pub var m: Map<Int, Int>,\n    pub var tag: Int,\n}\n\nfn make_points() -> [Point] {\n    return [Point { x: 5, y: 6 }, Point { x: 7, y: 8 }];\n}\n\nfn make_rows() -> [[Int]] {\n    return [[1, 2], [3, 4]];\n}\n\nfn main() -> Unit {\n    let p = Point { x: 1, y: 2 };\n\n    // Fresh array literal receiver with plain aggregate elements.\n    let from_lit = [p].get(0).unwrap();\n    print(format(\"lit {} {}\\n\", from_lit.x, from_lit.y));\n\n    // Direct call result as receiver.\n    let from_call = make_points().get(1).unwrap();\n    print(format(\"call {} {}\\n\", from_call.x, from_call.y));\n\n    // Fresh temporary Option/Result payload extraction as receiver.\n    let from_extract = some([p]).unwrap().get(0).unwrap();\n    print(format(\"extract {} {}\\n\", from_extract.x, from_extract.y));\n\n    // Module-qualified std::vec::get releases the fresh receiver too.\n    let from_vec = vec::get([p, p], 1).unwrap();\n    print(format(\"vec {} {}\\n\", from_vec.x, from_vec.y));\n\n    // Borrowed local receivers stay owned by their bindings.\n    let local = [Point { x: 3, y: 4 }, Point { x: 9, y: 10 }];\n    let borrowed = local.get(1).unwrap();\n    print(format(\"borrow {} {}\\n\", borrowed.x, borrowed.y));\n\n    // Nested array elements may alias buffer-owned shells, so the temporary\n    // receiver is not released and the payload stays usable.\n    let row = make_rows().get(1).unwrap();\n    let literal_row = [[1, 2], [3, 4]].get(0).unwrap();\n    print(format(\"nested {} {} {}\\n\", row.len(), row[0], literal_row.len()));\n\n    // Map elements may alias the element map released with the buffer, so the\n    // temporary receiver is not released and the borrowed map stays valid.\n    let m: Map<Int, Int> = Map::new();\n    m.insert(1, 11);\n    let got = [m].get(0).unwrap();\n    print(format(\"map {}\\n\", got.get(1).unwrap()));\n\n    // Map-carrying aggregate elements release carried maps with the buffer,\n    // so the temporary receiver is not released and the map stays valid.\n    let box = Boxed { m: m, tag: 9 };\n    let got_box = [box].get(0).unwrap();\n    print(format(\"boxed {} {}\\n\", got_box.m.get(1).unwrap(), got_box.tag));\n    print(format(\"done {} {}\\n\", m.get(1).unwrap(), box.tag));\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

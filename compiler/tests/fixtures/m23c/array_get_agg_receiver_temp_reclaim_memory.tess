@@ -1,0 +1,22 @@
+// v0.5 M23C 85th slice memory fixture: each iteration reads a plain aggregate
+// element from a fresh array literal with `get`. Releasing the temporary
+// receiver shells and buffers keeps 1M iterations under the 128 MiB cap (the
+// element object `p` is borrowed and allocated once, not per iteration).
+
+struct Point {
+    pub var x: Int,
+    pub var y: Int,
+}
+
+fn main() -> Unit {
+    let p = Point { x: 1, y: 2 };
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let v = [p, p, p, p, p, p, p, p].get(3).unwrap();
+        sum += v.x + v.y;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

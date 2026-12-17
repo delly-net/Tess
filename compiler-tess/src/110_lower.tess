@@ -102,19 +102,6 @@ pub fn releases_array_buffer_ty(ty: mir::MirTy) -> Bool {
     }
 }
 
-/// Whether `get` on a temporary array of type `ty` may release the receiver
-/// after the call (v0.5 M23C 84th slice). Mirrors
-/// `compiler/src/lower.rs::array_get_release_safe`: scalar, `String` and
-/// function-pointer elements are copied payloads that never alias the memory
-/// reclaimed by `release_array_temp`; nested arrays, `Map` and aggregate
-/// elements stay leak-safe.
-pub fn array_get_release_safe(ty: mir::MirTy) -> Bool {
-    match (array_element_ty(ty)) {
-        case some(elem) => { return is_scalar_mir_ty(elem); }
-        case none => { return false; }
-    }
-}
-
 /// True when `expr` directly constructs a fresh array literal whose 16-byte
 /// shell the binding can take over without cloning (v0.5 M23C 43rd slice).
 /// Direct call results are handled by `owned_call_array_expr` /
@@ -3105,6 +3092,29 @@ impl MirLower {
     pub fn fresh_array_shell_expr(self: &Self, expr: ast::Expr) -> Bool {
         return fresh_array_expr(expr) || self.owned_call_array_expr(expr)
             || self.owned_try_array_expr(expr);
+    }
+
+    /// Whether `get` on a temporary array of type `ty` may release the receiver
+    /// after the call (v0.5 M23C 84th/85th slices). Mirrors
+    /// `compiler/src/lower.rs::array_get_release_safe`: scalar, `String` and
+    /// function-pointer elements are copied payloads that never alias the memory
+    /// reclaimed by `release_array_temp`; plain struct/enum elements without `Map`
+    /// leaves use buffer `elem_kind = 0`, so releasing the receiver frees only the
+    /// buffer and 16-byte shell and leaves the payload object valid (85th slice).
+    /// Nested arrays, `Map` and map-carrying aggregate elements stay leak-safe.
+    pub fn array_get_release_safe(self: &Self, ty: mir::MirTy) -> Bool {
+        match (array_element_ty(ty)) {
+            case some(elem) => {
+                if (is_scalar_mir_ty(elem)) {
+                    return true;
+                }
+                if (is_object_value_ty(elem) && !self.value_carries_map_ty(elem)) {
+                    return true;
+                }
+                return false;
+            }
+            case none => { return false; }
+        }
     }
 
     /// Whether a local array binding owns its 16-byte shell, mirroring
@@ -8746,7 +8756,7 @@ pub fn lower_array_method(
         let dst = self.temp();
         self.emit(mir::MirInstr::ILoad(dst, ret, load_addr));
         if (self.fresh_array_shell_expr(receiver)
-            && array_get_release_safe(info.dispatch_ty)) {
+            && self.array_get_release_safe(info.dispatch_ty)) {
             self.release_array_temp(value, info.dispatch_ty);
         }
         return some(dst);
