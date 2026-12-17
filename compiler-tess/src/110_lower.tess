@@ -8967,6 +8967,15 @@ pub fn lower_option_method(
         let final_address = self.emit_stack_addr(slot, ret);
         let dst = self.temp();
         self.emit(mir::MirInstr::ILoad(dst, ret, final_address));
+        // Release the outer temporary `Option`/`Result` enum block of a fresh
+        // constructor payload extraction outside a capture context (v0.5 M23C
+        // 81st slice). The payload word was already extracted; discarded
+        // statements and chained receivers keep their capture path unchanged.
+        if (!self.capture_payload_enum && args.len() == 0
+            && self.is_option_result_expr(receiver)
+            && fresh_object_expr(receiver, self.enums)) {
+            self.std_call_void("tess_free", [value]);
+        }
         return some(dst);
     }
     self.fail("`" + base + "` method `" + method.name
@@ -9441,6 +9450,14 @@ pub fn lower_try(self: &var Self, expr: ast::Expr, inner: ast::Expr) -> Int? {
     self.switch_to(ok_block);
     let payload = self.temp();
     self.emit(mir::MirInstr::IEnumPayload(payload, payload_ty, value, 0));
+    // Release the outer temporary `Option`/`Result` enum block of a fresh
+    // constructor operand on the ok path outside a capture context (v0.5 M23C
+    // 81st slice). The error path transfers the enum value to the caller and
+    // must not release it.
+    if (!self.capture_payload_enum && self.is_option_result_expr(inner)
+        && fresh_object_expr(inner, self.enums)) {
+        self.std_call_void("tess_free", [value]);
+    }
     return some(payload);
 }
 

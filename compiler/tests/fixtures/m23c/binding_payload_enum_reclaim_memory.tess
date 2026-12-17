@@ -1,0 +1,26 @@
+// v0.5 M23C 81st slice memory fixture: each iteration binds two fresh Maps
+// extracted from temporary Option constructors via `unwrap`. Releasing the
+// outer temporary enum blocks keeps 4M iterations under the 128 MiB cap.
+
+import std::map;
+
+fn make_map(v: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 10);
+    return m;
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 4000000) {
+        let m = some(make_map(i)).unwrap();
+        m.insert(i + 1, i);
+        let n = some(make_map(i)).unwrap();
+        n.insert(i + 2, i);
+        sum += m.len() + n.len();
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

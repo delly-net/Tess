@@ -3051,6 +3051,16 @@ impl<'a> Lowerer<'a> {
             value,
             index: 0,
         });
+        // Release the outer temporary `Option`/`Result` enum block of a fresh
+        // constructor operand on the ok path outside a capture context (v0.5
+        // M23C 81st slice). The error path transfers the enum value to the
+        // caller and must not release it.
+        if !self.capture_payload_enum
+            && self.is_option_result_expr(inner)
+            && self.fresh_object_expr(inner)
+        {
+            self.call_void("tess_free", vec![value]);
+        }
         Ok(payload)
     }
 
@@ -6070,6 +6080,19 @@ impl<'a> Lowerer<'a> {
                 if let Some(enum_reg) = chain_enum {
                     self.call_void("tess_free", vec![enum_reg]);
                 }
+            }
+            // Release the outer temporary `Option`/`Result` enum block of a
+            // fresh constructor payload extraction outside a capture context
+            // (v0.5 M23C 81st slice). The payload word was already extracted;
+            // discarded statements and chained receivers keep their capture
+            // path unchanged.
+            if !self.capture_payload_enum
+                && args.is_empty()
+                && matches!(method, "unwrap" | "unwrap_err")
+                && self.is_option_result_expr(receiver)
+                && self.fresh_object_expr(receiver)
+            {
+                self.call_void("tess_free", vec![receiver_reg]);
             }
             return Ok(value);
         }

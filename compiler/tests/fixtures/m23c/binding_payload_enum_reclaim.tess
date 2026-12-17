@@ -1,0 +1,93 @@
+// v0.5 M23C 81st slice: a fresh temporary Option/Result constructor whose
+// payload is extracted by zero-argument unwrap/unwrap_err or `?` outside a
+// discarded expression statement releases its outer temporary enum block once
+// the payload word has been extracted. Bindings, assignments, call arguments,
+// aggregate fields and returns cover the non-capture paths; discarded
+// statements and chained receivers keep their capture path; borrowed locals,
+// fields and user methods stay leak-safe.
+
+import std::map;
+
+struct Holder {
+    pub var map: Map<Int, Int>,
+}
+
+impl Holder {
+    fn unwrap(self: &Self) -> Int {
+        return self.map.len();
+    }
+}
+
+fn make_map(v: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 10);
+    return m;
+}
+
+fn take_map(m: Map<Int, Int>) -> Int {
+    return m.len();
+}
+
+fn extract_option(v: Int) -> Option<Map<Int, Int>> {
+    let m = some(make_map(v)).unwrap();
+    m.insert(v + 100, v);
+    return some(m);
+}
+
+fn extract_result(v: Int) -> Result<Map<Int, Int>, Int> {
+    let m = ok(make_map(v))?;
+    m.insert(v + 200, v);
+    return ok(m);
+}
+
+fn try_option(v: Int) -> Option<Map<Int, Int>> {
+    let m = some(make_map(v))?;
+    m.insert(v + 300, v);
+    return some(m);
+}
+
+fn early(v: Int) -> Option<Int> {
+    let m = some(make_map(v))?;
+    return some(m.get(v).unwrap());
+}
+
+fn main() -> Unit {
+    // `let` binding fresh temporary Option constructor payload extraction.
+    let bound = some(make_map(1)).unwrap();
+    print(format("let {}\n", bound.get(1).unwrap()));
+
+    // Result payload extraction and `?` ok paths.
+    let r = extract_option(2).unwrap();
+    let q = extract_result(3).unwrap();
+    let t = try_option(4).unwrap();
+    print(format("try {} {} {}\n", r.get(102).unwrap(), q.get(203).unwrap(), t.get(304).unwrap()));
+
+    // Call argument fresh temporary extraction.
+    print(format("arg {}\n", take_map(some(make_map(5)).unwrap())));
+
+    // Aggregate field storage takes over the extracted Map reference.
+    let holder = Holder { map: some(make_map(6)).unwrap() };
+    print(format("field {}\n", holder.map.get(6).unwrap()));
+
+    // Assignment replaces the old owned Map and takes over the new reference.
+    var slot: Map<Int, Int> = Map::new();
+    slot.insert(1, 1);
+    slot = some(make_map(7)).unwrap();
+    print(format("assign {}\n", slot.get(7).unwrap()));
+
+    // `return` of a fresh temporary extraction.
+    print(format("return {}\n", early(8).unwrap()));
+
+    // Discarded statement and chained receiver keep their capture paths.
+    some(make_map(9)).unwrap();
+    print(format("chain {}\n", some(make_map(10)).unwrap().len()));
+
+    // Borrowed local/field receivers stay owned by their bindings.
+    let local: Option<Map<Int, Int>> = some(make_map(11));
+    let borrowed = local.unwrap();
+    print(format("borrow {} {}\n", borrowed.get(11).unwrap(), local.unwrap().get(11).unwrap()));
+    let holder2 = Holder { map: make_map(12) };
+    print(format("user {}\n", holder2.unwrap()));
+    print("done\n");
+    return;
+}
