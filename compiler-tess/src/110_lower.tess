@@ -8559,6 +8559,12 @@ pub fn lower_array_method(
     if (method.name == "len" && args.len() == 0) {
         let dst = self.temp();
         self.emit(mir::MirInstr::IArrayLen(dst, mir::MirTy::MI64, value));
+        // Release a caller-owned temporary array receiver once a read-only
+        // scalar-returning built-in array method returns (v0.5 M23C 82nd
+        // slice). Mirrors `compiler/src/lower.rs::lower_method_call`.
+        if (self.fresh_array_shell_expr(receiver)) {
+            self.release_array_temp(value, info.dispatch_ty);
+        }
         return some(dst);
     }
     if (method.name == "is_empty" && args.len() == 0) {
@@ -8568,6 +8574,9 @@ pub fn lower_array_method(
         self.emit(mir::MirInstr::IConst(zero, mir::MirTy::MI64, mir::Const::CInt(0)));
         let dst = self.temp();
         self.emit(mir::MirInstr::ICompare(dst, mir::MirTy::MI64, mir::CmpPred::CEq, len, zero));
+        if (self.fresh_array_shell_expr(receiver)) {
+            self.release_array_temp(value, info.dispatch_ty);
+        }
         return some(dst);
     }
     // `arr.push(value)`: lower the element with the array's element hint,
@@ -8791,6 +8800,9 @@ pub fn lower_array_method(
         let dst = self.temp();
         self.emit(mir::MirInstr::ICall(some(dst), symbol, call_args,
             mir::MirTy::MBool));
+        if (self.fresh_array_shell_expr(receiver)) {
+            self.release_array_temp(value, info.dispatch_ty);
+        }
         return some(dst);
     }
     // `arr.slice(start, end)`: element size 8; `String` payloads are

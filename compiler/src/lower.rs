@@ -6081,6 +6081,20 @@ impl<'a> Lowerer<'a> {
                     self.call_void("tess_free", vec![enum_reg]);
                 }
             }
+            // Release a caller-owned temporary array receiver once a read-only
+            // scalar-returning built-in array method returns (v0.5 M23C 82nd
+            // slice). Fresh array literals/repeats, direct call/method results
+            // and fresh temporary Option/Result payload extractions own their
+            // 16-byte shell; `len`/`is_empty`/`contains` return only scalars,
+            // so the result never aliases the receiver. Borrowed paths/fields/
+            // index projections and non-fresh receivers stay owned by their
+            // bindings.
+            if matches!(method, "len" | "is_empty" | "contains")
+                && self.is_array_value(&receiver_actual)
+                && self.fresh_array_shell_expr(receiver)
+            {
+                self.release_array_temp(receiver_reg, &receiver_actual);
+            }
             // Release the outer temporary `Option`/`Result` enum block of a
             // fresh constructor payload extraction outside a capture context
             // (v0.5 M23C 81st slice). The payload word was already extracted;

@@ -1,0 +1,20 @@
+// v0.5 M23C 82nd slice memory fixture: each iteration asks fresh array
+// literals for their length and membership. Releasing the temporary receiver
+// shells and buffers keeps 4M iterations under the 128 MiB cap.
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 4000000) {
+        let n = [1, 2, 3, 4].len();
+        let has = [1, 2, 3, 4].contains(3);
+        if (has) {
+            sum += n + 1;
+        } else {
+            sum += n;
+        }
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

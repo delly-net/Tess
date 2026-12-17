@@ -1,0 +1,46 @@
+/// M23C eighty-second-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/array_receiver_temp_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 82nd slice: read-only scalar-returning built-in array methods\n// (`len`/`is_empty`/`contains`) release a caller-owned temporary receiver's\n// 16-byte shell and buffer reference once the method returns. Fresh array\n// literals/repeats, direct call/method results and fresh temporary\n// Option/Result payload extractions own their receiver shell; borrowed locals\n// stay owned by their bindings.\n\nimport std::map;\n\nfn make_ints() -> [Int] {\n    return [5, 6, 7];\n}\n\nfn make_rows() -> [[Int]] {\n    return [[1, 2], [3, 4]];\n}\n\nfn try_len() -> Option<Int> {\n    let n = (some([7, 8, 9])?).len();\n    return some(n);\n}\n\nfn main() -> Unit {\n    // Fresh array literal receivers.\n    let n = [1, 2, 3, 4].len();\n    let empty = [9].is_empty();\n    let has = [1, 2, 3, 4].contains(3);\n    let missing = [1, 2, 3, 4].contains(9);\n    print(format(\"literal {} {} {} {}\\n\", n, empty, has, missing));\n\n    // Nested array literal receiver releases its outer shell and inner shells.\n    let rows = [[1, 2], [3, 4]].len();\n    print(format(\"nested {}\\n\", rows));\n\n    // Direct call results and method results as receivers.\n    let called = make_ints().len();\n    let found = make_ints().contains(6);\n    let method_result = [10, 20, 30].slice(0, 2).len();\n    print(format(\"call {} {} {}\\n\", called, found, method_result));\n\n    // Fresh temporary Option/Result payload extraction receivers.\n    let extracted = some([1, 2, 3]).unwrap().len();\n    let extracted_found = some([4, 5]).unwrap().contains(4);\n    let tried = try_len().unwrap();\n    print(format(\"extract {} {} {}\\n\", extracted, extracted_found, tried));\n\n    // Borrowed local/path receivers stay owned by their bindings.\n    let local = [11, 12, 13];\n    let borrowed = local.len();\n    let borrowed_found = local.contains(13);\n    print(format(\"borrow {} {} {}\\n\", borrowed, borrowed_found, local[2]));\n\n    // Nested call-returned receiver with `[Map]` element buffers keeps maps\n    // owned by their bindings while the temporary receiver shell is released.\n    let m1: Map<Int, Int> = Map::new();\n    m1.insert(1, 11);\n    let m2: Map<Int, Int> = Map::new();\n    m2.insert(2, 22);\n    let grid: [[Map<Int, Int>]] = [[m1], [m2]];\n    let grid_len = [[m1], [m2]].len();\n    print(format(\"grid {} {} {}\\n\", grid_len, grid[0][0].get(1).unwrap(),\n        grid[1][0].get(2).unwrap()));\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
