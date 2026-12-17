@@ -716,11 +716,53 @@ impl DeclInfo {
         })
     }
 
+    /// Single argument of a fresh temporary `Option`/`Result` constructor call
+    /// (`some`/`ok`/`err` or a declared enum variant), including parenthesized
+    /// forms (v0.5 M23C 94th slice). Used by the fresh-return proof so payload
+    /// extraction expressions inspect the in-progress fresh sets.
+    fn fresh_constructor_arg<'b>(&self, expr: &'b Expr) -> Option<&'b Expr> {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.fresh_constructor_arg(inner),
+            ExprKind::Call { callee, args } if args.len() == 1 => {
+                let ExprKind::Path(path) = &callee.kind else {
+                    return None;
+                };
+                if path.segments.len() == 1 {
+                    if matches!(
+                        path.segments[0].name.as_str(),
+                        "some" | "ok" | "err"
+                    ) {
+                        return Some(&args[0]);
+                    }
+                    return None;
+                }
+                if path.segments.len() >= 2 {
+                    let enum_name =
+                        path.segments[path.segments.len() - 2].name.clone();
+                    let variant =
+                        path.segments.last().map(|ident| ident.name.clone());
+                    if variant
+                        .map(|variant| {
+                            self.enum_tag(&enum_name, &variant).is_some()
+                        })
+                        .unwrap_or(false)
+                    {
+                        return Some(&args[0]);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Whether one return expression is a proven fresh object constructor or
-    /// fresh-returning call (v0.5 M23C 92nd/93rd slices). Paths, fields,
+    /// fresh-returning call (v0.5 M23C 92nd/93rd/94th slices). Paths, fields,
     /// indexes and other aliasing expressions stay conservative. Also reused
     /// for `?` operands: a proven fresh operand transfers its fresh enum block
-    /// to the caller on the error path.
+    /// to the caller on the error path. A payload extraction from a fresh
+    /// temporary constructor transfers the payload object when that payload is
+    /// itself proven fresh.
     fn fresh_return_expr(
         &self,
         expr: &Expr,
@@ -789,13 +831,40 @@ impl DeclInfo {
                 false
             }
             ExprKind::MethodCall {
-                receiver, method, ..
+                receiver,
+                method,
+                args,
             } => {
+                if args.is_empty()
+                    && matches!(method.name.as_str(), "unwrap" | "unwrap_err")
+                {
+                    if let Some(payload) = self.fresh_constructor_arg(receiver) {
+                        if self.fresh_return_expr(
+                            payload,
+                            self_type,
+                            fresh_fns,
+                            fresh_methods,
+                        ) {
+                            return true;
+                        }
+                    }
+                }
                 if matches!(&receiver.kind, ExprKind::SelfExpr) {
                     if let Some(self_type) = self_type {
                         return fresh_methods
                             .contains(&format!("{self_type}::{}", method.name));
                     }
+                }
+                false
+            }
+            ExprKind::Try(inner) => {
+                if let Some(payload) = self.fresh_constructor_arg(inner) {
+                    return self.fresh_return_expr(
+                        payload,
+                        self_type,
+                        fresh_fns,
+                        fresh_methods,
+                    );
                 }
                 false
             }
@@ -3594,6 +3663,25 @@ impl<'a> Lowerer<'a> {
         self.fresh_constructor_object_payload(operand)
     }
 
+    /// True when `expr` extracts an object payload from a fresh temporary
+    /// `Option`/`Result` constructor and the payload itself is a fresh object
+    /// value (v0.5 M23C 94th slice). The extracted payload type must match the
+    /// constructor argument type so heterogeneous `Result` payloads are never
+    /// misclassified. The outer temporary enum block is released separately;
+    /// the payload object block transfers to the caller.
+    fn fresh_payload_object_owned(&self, expr: &Expr) -> bool {
+        let Some(payload) = self.fresh_payload_object_expr(expr) else {
+            return false;
+        };
+        let (Some(ty), Some(payload_ty)) = (
+            self.expr_ty(expr, None),
+            self.expr_ty(payload, None),
+        ) else {
+            return false;
+        };
+        ty == payload_ty && self.is_object_value(&ty)
+    }
+
     /// Single argument of a fresh temporary constructor call (`some`/`ok`/
     /// `err` or a known enum variant), including parenthesized forms
     /// (v0.5 M23C 75th slice). Shared by the object and Map payload helpers.
@@ -3891,7 +3979,9 @@ impl<'a> Lowerer<'a> {
                 // its carried Map snapshots, fresh nested object tree, direct
                 // array shells and the object block itself (v0.5 M23C 72nd
                 // slice). Call results and projections stay leak-safe.
-                if self.fresh_object_expr(&item.expr) {
+                if self.fresh_object_expr(&item.expr)
+                    && !self.fresh_payload_object_owned(&item.expr)
+                {
                     if let Some(ty) = self.expr_ty(&item.expr, None) {
                         if self.is_object_value(&ty) {
                             self.release_fresh_object_temp(
@@ -7867,9 +7957,13 @@ impl<'a> Lowerer<'a> {
     }
 
     /// True when `expr` directly constructs a fresh struct/enum object that
-    /// the binding can own. Calls/method results are excluded because a user
-    /// function may return a parameter alias (v0.5 M23C 41st slice).
+    /// the binding can own. Calls/method results are excluded unless proven
+    /// fresh (92nd slice); a fresh temporary `Option`/`Result` payload
+    /// extraction yielding a fresh object is owned from the 94th slice on.
     fn fresh_object_expr(&self, expr: &Expr) -> bool {
+        if self.fresh_payload_object_owned(expr) {
+            return true;
+        }
         match &expr.kind {
             ExprKind::StructLiteral { .. } | ExprKind::None => true,
             ExprKind::Path(path) => {
@@ -8044,6 +8138,15 @@ impl<'a> Lowerer<'a> {
         parent: i32,
         out: &mut Vec<OwnedNestedSlot>,
     ) {
+        // A fresh payload extraction owns the payload object itself; register
+        // the nested object slots inside that payload under the same parent
+        // (v0.5 M23C 94th slice).
+        if self.fresh_payload_object_owned(expr) {
+            if let Some(payload) = self.fresh_payload_object_expr(expr) {
+                self.collect_owned_nested(payload, ty, parent, out);
+                return;
+            }
+        }
         match &expr.kind {
             ExprKind::Paren(inner) => {
                 self.collect_owned_nested(inner, ty, parent, out);
@@ -9362,6 +9465,12 @@ impl<'a> Lowerer<'a> {
             | ExprKind::Array(_)
             | ExprKind::ArrayRepeat { .. }
             | ExprKind::Try(_) => true,
+            // A fresh temporary Option/Result payload extraction transfers the
+            // payload's carried Map references rather than adding a retain
+            // (v0.5 M23C 94th slice).
+            ExprKind::MethodCall { .. } => {
+                self.fresh_payload_object_owned(expr)
+            }
             ExprKind::Paren(inner) => self.agg_expr_owned(inner),
             _ => false,
         }

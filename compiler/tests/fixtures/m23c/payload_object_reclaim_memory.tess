@@ -1,0 +1,22 @@
+// v0.5 M23C 94th slice memory fixture: each iteration binds and discards a
+// fresh payload object extracted from a temporary Option constructor carrying
+// a 32-element array. Releasing the payload object block, nested object tree,
+// array shell and buffer reference keeps 1M iterations under 128 MiB.
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let p = some(Payload { tag: i, items: [i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7, i + 8, i + 9, i + 10, i + 11, i + 12, i + 13, i + 14, i + 15, i + 16, i + 17, i + 18, i + 19, i + 20, i + 21, i + 22, i + 23, i + 24, i + 25, i + 26, i + 27, i + 28, i + 29, i + 30, i + 31] }).unwrap();
+        sum += p.tag;
+        some(Payload { tag: 1, items: [i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7, i + 8, i + 9, i + 10, i + 11, i + 12, i + 13, i + 14, i + 15, i + 16, i + 17, i + 18, i + 19, i + 20, i + 21, i + 22, i + 23, i + 24, i + 25, i + 26, i + 27, i + 28, i + 29, i + 30, i + 31] }).unwrap();
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

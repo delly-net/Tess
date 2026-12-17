@@ -1,0 +1,118 @@
+// v0.5 M23C 94th slice: fresh temporary Option/Result constructor payload
+// extractions yielding an object own the payload block in non-discarded
+// contexts (bindings, reassignment, nested object slots, returns), and
+// functions or methods whose returns are such extractions are proven fresh.
+// Borrowed payloads, non-fresh receivers and unproven calls keep the
+// leak-safe boundary.
+
+import std::map;
+
+struct Point {
+    pub var x: Int,
+    pub var y: Int,
+}
+
+struct Inner {
+    pub var p: Point,
+    pub var tag: Int,
+}
+
+struct Outer {
+    pub var inner: Inner,
+    pub var name: Int,
+}
+
+struct Tagged {
+    pub var value: Int,
+    pub var data: Map<Int, Int>,
+}
+
+enum Shape {
+    Dot(Point),
+    Empty,
+}
+
+fn make_map(v: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v + 10);
+    return m;
+}
+
+fn extract_point(v: Int) -> Point {
+    return some(Point { x: v, y: v + 1 }).unwrap();
+}
+
+fn wrap_point(v: Int) -> Point {
+    return some(extract_point(v)).unwrap();
+}
+
+fn try_point(v: Int) -> Option<Point> {
+    let p = some(Point { x: v, y: v + 3 })?;
+    return some(Point { x: p.x + 1, y: p.y + 1 });
+}
+
+fn alias_payload(v: Int) -> Point {
+    let p = Point { x: v, y: v + 4 };
+    return some(p).unwrap();
+}
+
+impl Point {
+    fn shifted(self: &Self, d: Int) -> Point {
+        return some(Point { x: self.x + d, y: self.y + d }).unwrap();
+    }
+}
+
+fn main() -> Unit {
+    // Bindings own the fresh payload object and release it at scope exit.
+    {
+        let p = some(Point { x: 1, y: 2 }).unwrap();
+        let q = some(Point { x: 3, y: 4 }).unwrap();
+        print(format("bind {} {}\n", p.x, q.y));
+    }
+    // Parenthesized extraction.
+    {
+        let r = (some(Point { x: 5, y: 6 })).unwrap();
+        print(format("paren {}\n", r.x));
+    }
+    // `?` payload extraction in a non-discarded binding owns the payload.
+    match (try_point(9)) {
+        case some(p) => { print(format("try {} {}\n", p.x, p.y)); }
+        case none => {}
+    }
+    // Proven-fresh functions returning payload extractions, including wrapper
+    // fixed-point delegation and `self` methods.
+    extract_point(10);
+    let ep = extract_point(11);
+    let wp = wrap_point(13);
+    let p0 = Point { x: 20, y: 21 };
+    let sh = p0.shifted(5);
+    p0.shifted(1);
+    print(format("fresh {} {} {} {} {}\n", ep.y, wp.y, sh.x, p0.x, p0.y));
+    // Nested object payload fields and enum object payloads.
+    {
+        let o = some(Outer { inner: Inner { p: Point { x: 30, y: 31 }, tag: 32 }, name: 33 }).unwrap();
+        let s = some(Shape::Dot(Point { x: 34, y: 35 })).unwrap();
+        match (s) {
+            case Dot(pt) => { print(format("nested {} {} {}\n", o.inner.p.y, o.name, pt.x)); }
+            case Empty => {}
+        }
+    }
+    // Map-carrying payload object transfers and releases its Map reference.
+    {
+        let t = some(Tagged { value: 40, data: make_map(41) }).unwrap();
+        print(format("map {}\n", t.data.get(41).unwrap()));
+    }
+    // Assignment target takes over a new fresh payload object.
+    var slot = Point { x: 50, y: 51 };
+    slot = some(Point { x: 52, y: 53 }).unwrap();
+    print(format("assign {} {}\n", slot.x, slot.y));
+    // Non-fresh receiver and borrowed payload stay leak-safe and usable.
+    {
+        let local: Option<Point> = some(Point { x: 60, y: 61 });
+        let borrowed = local.unwrap();
+        let ap = alias_payload(62);
+        print(format("borrow {} {} {}\n", borrowed.y, ap.y, local.unwrap().x));
+    }
+    print("done\n");
+    return;
+}

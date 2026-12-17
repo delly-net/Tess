@@ -1,0 +1,46 @@
+/// M23C ninety-fourth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/payload_object_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 94th slice: fresh temporary Option/Result constructor payload\n// extractions yielding an object own the payload block in non-discarded\n// contexts (bindings, reassignment, nested object slots, returns), and\n// functions or methods whose returns are such extractions are proven fresh.\n// Borrowed payloads, non-fresh receivers and unproven calls keep the\n// leak-safe boundary.\n\nimport std::map;\n\nstruct Point {\n    pub var x: Int,\n    pub var y: Int,\n}\n\nstruct Inner {\n    pub var p: Point,\n    pub var tag: Int,\n}\n\nstruct Outer {\n    pub var inner: Inner,\n    pub var name: Int,\n}\n\nstruct Tagged {\n    pub var value: Int,\n    pub var data: Map<Int, Int>,\n}\n\nenum Shape {\n    Dot(Point),\n    Empty,\n}\n\nfn make_map(v: Int) -> Map<Int, Int> {\n    let m: Map<Int, Int> = Map::new();\n    m.insert(v, v + 10);\n    return m;\n}\n\nfn extract_point(v: Int) -> Point {\n    return some(Point { x: v, y: v + 1 }).unwrap();\n}\n\nfn wrap_point(v: Int) -> Point {\n    return some(extract_point(v)).unwrap();\n}\n\nfn try_point(v: Int) -> Option<Point> {\n    let p = some(Point { x: v, y: v + 3 })?;\n    return some(Point { x: p.x + 1, y: p.y + 1 });\n}\n\nfn alias_payload(v: Int) -> Point {\n    let p = Point { x: v, y: v + 4 };\n    return some(p).unwrap();\n}\n\nimpl Point {\n    fn shifted(self: &Self, d: Int) -> Point {\n        return some(Point { x: self.x + d, y: self.y + d }).unwrap();\n    }\n}\n\nfn main() -> Unit {\n    // Bindings own the fresh payload object and release it at scope exit.\n    {\n        let p = some(Point { x: 1, y: 2 }).unwrap();\n        let q = some(Point { x: 3, y: 4 }).unwrap();\n        print(format(\"bind {} {}\\n\", p.x, q.y));\n    }\n    // Parenthesized extraction.\n    {\n        let r = (some(Point { x: 5, y: 6 })).unwrap();\n        print(format(\"paren {}\\n\", r.x));\n    }\n    // `?` payload extraction in a non-discarded binding owns the payload.\n    match (try_point(9)) {\n        case some(p) => { print(format(\"try {} {}\\n\", p.x, p.y)); }\n        case none => {}\n    }\n    // Proven-fresh functions returning payload extractions, including wrapper\n    // fixed-point delegation and `self` methods.\n    extract_point(10);\n    let ep = extract_point(11);\n    let wp = wrap_point(13);\n    let p0 = Point { x: 20, y: 21 };\n    let sh = p0.shifted(5);\n    p0.shifted(1);\n    print(format(\"fresh {} {} {} {} {}\\n\", ep.y, wp.y, sh.x, p0.x, p0.y));\n    // Nested object payload fields and enum object payloads.\n    {\n        let o = some(Outer { inner: Inner { p: Point { x: 30, y: 31 }, tag: 32 }, name: 33 }).unwrap();\n        let s = some(Shape::Dot(Point { x: 34, y: 35 })).unwrap();\n        match (s) {\n            case Dot(pt) => { print(format(\"nested {} {} {}\\n\", o.inner.p.y, o.name, pt.x)); }\n            case Empty => {}\n        }\n    }\n    // Map-carrying payload object transfers and releases its Map reference.\n    {\n        let t = some(Tagged { value: 40, data: make_map(41) }).unwrap();\n        print(format(\"map {}\\n\", t.data.get(41).unwrap()));\n    }\n    // Assignment target takes over a new fresh payload object.\n    var slot = Point { x: 50, y: 51 };\n    slot = some(Point { x: 52, y: 53 }).unwrap();\n    print(format(\"assign {} {}\\n\", slot.x, slot.y));\n    // Non-fresh receiver and borrowed payload stay leak-safe and usable.\n    {\n        let local: Option<Point> = some(Point { x: 60, y: 61 });\n        let borrowed = local.unwrap();\n        let ap = alias_payload(62);\n        print(format(\"borrow {} {} {}\\n\", borrowed.y, ap.y, local.unwrap().x));\n    }\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

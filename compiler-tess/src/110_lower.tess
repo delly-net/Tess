@@ -2986,6 +2986,37 @@ impl MirLower {
         return none;
     }
 
+    /// True when `expr` extracts an object payload from a fresh temporary
+    /// `Option`/`Result` constructor and the payload itself is a fresh object
+    /// value (v0.5 M23C 94th slice). Mirrors
+    /// `compiler/src/lower.rs::fresh_payload_object_owned`.
+    pub fn fresh_payload_object_owned(self: &Self, expr: ast::Expr) -> Bool {
+        match (self.fresh_payload_object_expr(expr)) {
+            case some(payload) => {
+                match (self.expr_ty(expr, none)) {
+                    case some(ty) => {
+                        if (!is_object_value_ty(ty)) {
+                            return false;
+                        }
+                        match (self.expr_ty(payload, none)) {
+                            case some(payload_ty) => {
+                                return mir::mir_ty_text(ty)
+                                    == mir::mir_ty_text(payload_ty);
+                            }
+                            case none => {}
+                        }
+                    }
+                    case none => {}
+                }
+                return false;
+            }
+            case none => {
+                return false;
+            }
+        }
+        return false;
+    }
+
     /// Single argument of a fresh temporary constructor call (`some`/`ok`/
     /// `err` or a known enum variant), including parenthesized forms
     /// (v0.5 M23C 75th slice). Mirrors
@@ -3152,6 +3183,26 @@ impl MirLower {
         return false;
     }
 
+    /// A composite value produced by a constructor/literal/`?` owns its
+    /// carried map references; a path/field/index read is borrowed. A fresh
+    /// temporary Option/Result payload extraction transfers its carried
+    /// references (v0.5 M23C 94th slice).
+    pub fn agg_expr_owned(self: &Self, expr: ast::Expr) -> Bool {
+        match (expr.kind) {
+            case ECall(_, _) => { return true; }
+            case EStruct(_, _) => { return true; }
+            case EArray(_) => { return true; }
+            case EArrayRepeat(_, _) => { return true; }
+            case ETry(_) => { return true; }
+            case EMethod(_, _, _) => {
+                return self.fresh_payload_object_owned(expr);
+            }
+            case EParen(inner) => { return self.agg_expr_owned(inner); }
+            default => {}
+        }
+        return false;
+    }
+
     /// Whether the source expression transfers (owns) the value being stored.
     pub fn value_expr_owned(self: &Self, expr: ast::Expr,
         ty: mir::MirTy) -> Bool {
@@ -3168,7 +3219,7 @@ impl MirLower {
             // (v0.5 M23C 47th/90th slices).
             return self.fresh_array_shell_expr(expr);
         }
-        return agg_expr_owned(expr);
+        return self.agg_expr_owned(expr);
     }
 
     /// Ownership of a value stored into an array buffer (v0.5 M23C 47th/90th
@@ -3853,6 +3904,18 @@ pub fn owned_nested_slots(self: &Self, expr: ast::Expr,
 /// children, and borrowed sources / call results stay shared.
 fn collect_owned_nested(self: &Self, expr: ast::Expr, ty: mir::MirTy,
         parent: Int, out: &var MirOwnedNested) -> Unit {
+    // A fresh payload extraction owns the payload object itself; register the
+    // nested object slots inside that payload under the same parent (v0.5 M23C
+    // 94th slice).
+    if (self.fresh_payload_object_owned(expr)) {
+        match (self.fresh_payload_object_expr(expr)) {
+            case some(payload) => {
+                self.collect_owned_nested(payload, ty, parent, out);
+                return;
+            }
+            case none => {}
+        }
+    }
     match (expr.kind) {
         case EParen(inner) => {
             self.collect_owned_nested(inner, ty, parent, out);
@@ -6264,20 +6327,6 @@ pub fn is_map_array_ty(ty: mir::MirTy) -> Bool {
     return false;
 }
 
-/// A composite value produced by a constructor/literal/`?` owns its carried
-/// map references; a path/field/index read is borrowed.
-pub fn agg_expr_owned(expr: ast::Expr) -> Bool {
-    match (expr.kind) {
-        case ECall(_, _) => { return true; }
-        case EStruct(_, _) => { return true; }
-        case EArray(_) => { return true; }
-        case EArrayRepeat(_, _) => { return true; }
-        case ETry(_) => { return true; }
-        case EParen(inner) => { return agg_expr_owned(inner); }
-        default => {}
-    }
-    return false;
-}
 /// Name of a direct local binding (`x`, `(x)`); field and index projections
 /// name only an element, never the whole aggregate array binding (M23C 40th).
 fn direct_path_name(expr: ast::Expr) -> String? {
@@ -6589,9 +6638,50 @@ fn fresh_expr_has_blocker(expr: ast::Expr, enums: [MirEnumInfo],
     return false;
 }
 
+/// Single argument of a fresh temporary `Option`/`Result` constructor call
+/// (`some`/`ok`/`err` or a declared enum variant), including parenthesized
+/// forms (v0.5 M23C 94th slice). Mirrors
+/// `compiler/src/lower.rs::DeclInfo::fresh_constructor_arg`.
+fn fresh_constructor_arg_at(expr: ast::Expr,
+        enums: [MirEnumInfo]) -> ast::Expr? {
+    match (expr.kind) {
+        case EParen(inner) => {
+            return fresh_constructor_arg_at(inner, enums);
+        }
+        case ECall(callee, args) => {
+            if (args.len() != 1) {
+                return none;
+            }
+            match (callee.kind) {
+                case EPath(path) => {
+                    if (path.segments.len() == 1) {
+                        let name = path.segments[0].name;
+                        if (name == "some" || name == "ok"
+                            || name == "err") {
+                            return some(args[0]);
+                        }
+                        return none;
+                    }
+                    if (path.segments.len() >= 2
+                        && fresh_enum_variant_path(path, enums)) {
+                        return some(args[0]);
+                    }
+                    return none;
+                }
+                default => {}
+            }
+            return none;
+        }
+        default => {}
+    }
+    return none;
+}
+
 /// Whether one return expression is a proven fresh object constructor or
-/// fresh-returning call (v0.5 M23C 92nd slice). Paths, fields, indexes and
-/// other aliasing expressions stay conservative.
+/// fresh-returning call (v0.5 M23C 92nd/93rd/94th slices). Paths, fields,
+/// indexes and other aliasing expressions stay conservative. A payload
+/// extraction from a fresh temporary constructor transfers the payload object
+/// when that payload is itself proven fresh.
 fn fresh_return_expr_at(expr: ast::Expr, enums: [MirEnumInfo],
         sigs: [MirFnSig], methods: [MirMethodSig], current_self: String,
         fresh_fns: [String], fresh_methods: [String]) -> Bool {
@@ -6653,7 +6743,20 @@ fn fresh_return_expr_at(expr: ast::Expr, enums: [MirEnumInfo],
             }
             return false;
         }
-        case EMethod(receiver, method, _) => {
+        case EMethod(receiver, method, args) => {
+            if (args.len() == 0
+                && (method.name == "unwrap" || method.name == "unwrap_err")) {
+                match (fresh_constructor_arg_at(receiver, enums)) {
+                    case some(payload) => {
+                        if (fresh_return_expr_at(payload, enums, sigs,
+                                methods, current_self, fresh_fns,
+                                fresh_methods)) {
+                            return true;
+                        }
+                    }
+                    case none => {}
+                }
+            }
             match (receiver.kind) {
                 case ESelf => {
                     if (current_self != "") {
@@ -6662,6 +6765,16 @@ fn fresh_return_expr_at(expr: ast::Expr, enums: [MirEnumInfo],
                     }
                 }
                 default => {}
+            }
+            return false;
+        }
+        case ETry(inner) => {
+            match (fresh_constructor_arg_at(inner, enums)) {
+                case some(payload) => {
+                    return fresh_return_expr_at(payload, enums, sigs,
+                        methods, current_self, fresh_fns, fresh_methods);
+                }
+                case none => {}
             }
             return false;
         }
@@ -6950,6 +7063,9 @@ impl MirLower {
 /// Unproven user calls and method results stay excluded because they may
 /// return a parameter alias.
 pub fn fresh_object_expr(self: &Self, expr: ast::Expr) -> Bool {
+    if (self.fresh_payload_object_owned(expr)) {
+        return true;
+    }
     match (expr.kind) {
         case EStruct(_, _) => { return true; }
         case ENone => { return true; }
@@ -13460,7 +13576,8 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
                     // tree, direct array shells and the object block itself
                     // (v0.5 M23C 72nd slice). Call results and projections
                     // stay leak-safe.
-                    if (self.fresh_object_expr(item)) {
+                    if (self.fresh_object_expr(item)
+                        && !self.fresh_payload_object_owned(item)) {
                         match (self.expr_ty(item, none)) {
                             case some(ty) => {
                                 if (is_object_value_ty(ty)) {
