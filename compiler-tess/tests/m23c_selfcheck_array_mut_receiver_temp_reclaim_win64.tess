@@ -1,0 +1,46 @@
+/// M23C eighty-third-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/array_mut_receiver_temp_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 83rd slice: mutable and result-returning built-in array methods\n// (`push`/`set`/`pop`/`sort`/`slice`) release a caller-owned temporary\n// receiver's 16-byte shell and buffer reference once the method returns.\n// Fresh array literals/repeats, direct call/method results and fresh temporary\n// Option/Result payload extractions own their receiver shell; borrowed locals\n// stay owned by their bindings.\n\nimport std::map;\nimport std::vec;\n\nfn make_ints() -> [Int] {\n    return [5, 6, 7];\n}\n\nfn make_rows() -> [[Int]] {\n    return [[1, 2], [3, 4]];\n}\n\nfn main() -> Unit {\n    // Fresh array literal receivers.\n    [1, 2].push(3);\n    [1, 2].set(0, 9);\n    [3, 1, 2].sort();\n    print(\"literal ok\\n\");\n\n    // pop moves the last element out before the receiver is released.\n    let popped = [7, 8, 9].pop().unwrap();\n    print(format(\"pop {}\\n\", popped));\n\n    // slice copies into a fresh shell; the temporary receiver is released.\n    let sliced = [10, 20, 30].slice(1, 3);\n    print(format(\"slice {} {}\\n\", sliced.len(), sliced[0]));\n\n    // Direct call results as receivers.\n    make_ints().push(8);\n    let called_pop = make_ints().pop().unwrap();\n    let called_slice = make_ints().slice(0, 2);\n    print(format(\"call {} {}\\n\", called_pop, called_slice.len()));\n\n    // Nested array receiver through slice.\n    let row = make_rows().slice(0, 1);\n    print(format(\"row {}\\n\", row.len()));\n\n    // Fresh temporary Option/Result payload extraction receiver.\n    some([4, 5]).unwrap().push(6);\n    let extracted = some([4, 5]).unwrap().slice(0, 2);\n    print(format(\"extract {}\\n\", extracted.len()));\n\n    // Module-qualified std::vec calls release fresh temporary receivers too.\n    vec::push([1, 2], 3);\n    let vec_slice = vec::slice([4, 5, 6], 1, 3);\n    let vec_pop = vec::pop([7, 8]).unwrap();\n    print(format(\"vec {} {} {}\\n\", vec_slice[0], vec_slice.len(), vec_pop));\n\n    // Aggregate array temporary receiver with Map elements releases its\n    // carried map reference while the borrowed map binding stays valid.\n    let m1: Map<Int, Int> = Map::new();\n    m1.insert(1, 11);\n    [m1].push(m1);\n    let m_slice = [m1].slice(0, 1);\n    print(format(\"map {} {}\\n\", m_slice[0].get(1).unwrap(), m1.get(1).unwrap()));\n\n    // Borrowed local receivers stay owned by their bindings.\n    var local: [Int] = [3, 1, 2];\n    local.push(9);\n    local.sort();\n    local.set(0, 4);\n    let local_pop = local.pop().unwrap();\n    let local_slice = local.slice(0, 2);\n    print(format(\"borrow {} {} {} {}\\n\", local[1], local_pop, local_slice.len(), local[0]));\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

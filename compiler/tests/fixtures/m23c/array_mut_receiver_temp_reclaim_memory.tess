@@ -1,0 +1,19 @@
+// v0.5 M23C 83rd slice memory fixture: each iteration mutates and slices
+// fresh array literals. Releasing the temporary receiver shells and buffers
+// keeps 1M iterations under the 128 MiB cap.
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        [1, 2, 3].push(4);
+        [3, 1, 2].sort();
+        [5, 6].set(0, 7);
+        let part = [1, 2, 3].slice(0, 2);
+        let popped = [9, 10].pop().unwrap();
+        sum += part.len() + popped;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

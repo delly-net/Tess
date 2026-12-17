@@ -6081,16 +6081,20 @@ impl<'a> Lowerer<'a> {
                     self.call_void("tess_free", vec![enum_reg]);
                 }
             }
-            // Release a caller-owned temporary array receiver once a read-only
-            // scalar-returning built-in array method returns (v0.5 M23C 82nd
-            // slice). Fresh array literals/repeats, direct call/method results
-            // and fresh temporary Option/Result payload extractions own their
-            // 16-byte shell; `len`/`is_empty`/`contains` return only scalars,
-            // so the result never aliases the receiver. Borrowed paths/fields/
-            // index projections and non-fresh receivers stay owned by their
-            // bindings.
-            if matches!(method, "len" | "is_empty" | "contains")
-                && self.is_array_value(&receiver_actual)
+            // Release a caller-owned temporary array receiver once a built-in
+            // array method returns (v0.5 M23C 82nd/83rd slices). Fresh array
+            // literals/repeats, direct call/method results and fresh temporary
+            // Option/Result payload extractions own their 16-byte shell;
+            // `len`/`is_empty`/`contains` return only scalars, `push`/`set`/
+            // `sort` mutate in place and return Unit, `pop` moves the last
+            // element out and shrinks the buffer, and `slice` copies into a
+            // fresh shell/buffer with retained elements, so no result aliases
+            // the receiver. Borrowed paths/fields/index projections and
+            // non-fresh receivers stay owned by their bindings.
+            if matches!(
+                method,
+                "len" | "is_empty" | "contains" | "push" | "set" | "pop" | "sort" | "slice"
+            ) && self.is_array_value(&receiver_actual)
                 && self.fresh_array_shell_expr(receiver)
             {
                 self.release_array_temp(receiver_reg, &receiver_actual);
@@ -9819,14 +9823,27 @@ impl<'a> Lowerer<'a> {
         let ret = self
             .expr_ty(expr, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
-        Ok(Some(self.lower_array_method(
+        let value = self.lower_array_method(
             receiver_reg,
             &receiver_actual,
             function,
             &args[1..],
             &ret,
             expr.span,
-        )?))
+        )?;
+        // Mirror the method-call receiver release for module-qualified
+        // `std::vec` calls (v0.5 M23C 83rd slice); the bootstrap lowers both
+        // forms through `lower_array_method`, so the reference must release
+        // the same fresh temporary receiver here.
+        if matches!(
+            function,
+            "len" | "is_empty" | "contains" | "push" | "set" | "pop" | "sort" | "slice"
+        ) && self.is_array_value(&receiver_actual)
+            && self.fresh_array_shell_expr(receiver)
+        {
+            self.release_array_temp(receiver_reg, &receiver_actual);
+        }
+        Ok(Some(value))
     }
 
     /// `std::map` module-qualified calls (v0.5 M23C twenty-ninth slice).

@@ -8604,6 +8604,9 @@ pub fn lower_array_method(
             mir::MirTy::MUnit));
         let unit = self.temp();
         self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
+        if (self.fresh_array_shell_expr(receiver)) {
+            self.release_array_temp(value, info.dispatch_ty);
+        }
         return some(unit);
     }
     // `arr.set(index, value)`: index (i64) then value (element), then
@@ -8627,6 +8630,9 @@ pub fn lower_array_method(
         self.emit(mir::MirInstr::IArraySet(elem, value, index, stored));
         let unit = self.temp();
         self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
+        if (self.fresh_array_shell_expr(receiver)) {
+            self.release_array_temp(value, info.dispatch_ty);
+        }
         return some(unit);
     }
     // `arr.pop()` -> `Option<T>`: mirror the reference slot/block order
@@ -8670,6 +8676,9 @@ pub fn lower_array_method(
         let load_addr = self.emit_stack_addr(slot, ret);
         let dst = self.temp();
         self.emit(mir::MirInstr::ILoad(dst, ret, load_addr));
+        if (self.fresh_array_shell_expr(receiver)) {
+            self.release_array_temp(value, info.dispatch_ty);
+        }
         return some(dst);
     }
     // `arr.get(index)` -> `Option<T>` (M23C twenty-third slice): safe
@@ -8752,6 +8761,9 @@ pub fn lower_array_method(
             mir::MirTy::MUnit));
         let unit = self.temp();
         self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
+        if (self.fresh_array_shell_expr(receiver)) {
+            self.release_array_temp(value, info.dispatch_ty);
+        }
         return some(unit);
     }
     // `arr.contains(value)`: pick the runtime helper by element type,
@@ -8833,6 +8845,9 @@ pub fn lower_array_method(
         let ret = mir::MirTy::MPtr(mir::MirTy::MArray(elem));
         let dst = self.temp();
         self.emit(mir::MirInstr::ICall(some(dst), "tess_array_slice", call_args, ret));
+        if (self.fresh_array_shell_expr(receiver)) {
+            self.release_array_temp(value, info.dispatch_ty);
+        }
         return some(dst);
     }
     self.fail("array method `" + method.name + "` is not supported by the bootstrap M23C slice",
