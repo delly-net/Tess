@@ -7141,3 +7141,109 @@ fn bootstrap_array_get_nested_receiver_temp_reclaim_releases_under_memory_cap() 
         "sum 15000000\n"
     );
 }
+
+
+// ---------------------------------------------------------------------------
+// M23C eighty-ninth slice: built-in array `get` releases a caller-owned
+// temporary receiver's 16-byte shell and buffer reference once the method
+// returns when the element type is the opaque `std::json` handle `Json`
+// (`elem_kind = 0`, handles never walked or freed; nodes stay process-lifetime)
+// ---------------------------------------------------------------------------
+fn array_get_json_receiver_temp_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("array_get_json_receiver_temp_reclaim.tess")
+}
+fn array_get_json_receiver_temp_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("array_get_json_receiver_temp_reclaim_memory.tess")
+}
+const ARRAY_GET_JSON_RECEIVER_TEMP_RECLAIM_OUTPUT: &str =
+    "lit {\"a\":[1,2],\"b\":\"x\"}\ncall {\"a\":[1,2],\"b\":\"x\"}\nextract {\"a\":[1,2],\"b\":\"x\"}\nvec {\"a\":[1,2],\"b\":\"x\"}\nnone true\nborrow {\"a\":[1,2],\"b\":\"x\"}\nkept {\"a\":[1,2],\"b\":\"x\"}\n";
+#[test]
+fn bootstrap_array_get_json_receiver_temp_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("array-get-json-receiver-temp-reclaim");
+    let source = array_get_json_receiver_temp_reclaim_fixture();
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the array get JSON receiver temp reclaim fixture"
+        );
+    }
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap array get JSON receiver temp reclaim build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap array get JSON receiver temp reclaim app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), ARRAY_GET_JSON_RECEIVER_TEMP_RECLAIM_OUTPUT);
+}
+#[test]
+fn bootstrap_array_get_json_receiver_temp_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("array-get-json-receiver-temp-reclaim-memory");
+    let source = array_get_json_receiver_temp_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap array get JSON receiver temp reclaim memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    // 1M iterations read Json handles from fresh temporary `[Json]` array
+    // literals; releasing the receiver shell and buffer (elem_kind = 0, handles
+    // never walked/freed) keeps the run under 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 1000000\nkept {\"n\":7}\n"
+    );
+}

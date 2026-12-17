@@ -1,0 +1,46 @@
+/// M23C eighty-ninth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/array_get_json_receiver_temp_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 89th slice: built-in array `get` releases a caller-owned temporary\n// receiver's 16-byte shell and buffer reference once the method returns when\n// the element type is the opaque `std::json` handle `Json` (buffer\n// `elem_kind = 0`). `Json` nodes and decoded strings stay process-lifetime;\n// releasing the receiver buffer never walks or frees element handles, and the\n// extracted handle copy stays valid. Borrowed locals stay owned by their\n// bindings.\n\nimport std::json;\nimport std::vec;\n\nfn make_docs(doc: Json) -> [Json] {\n    return [doc, doc];\n}\n\nfn main() -> Unit {\n    match (json::parse(\"{\\\"a\\\": [1, 2], \\\"b\\\": \\\"x\\\"}\")) {\n        case ok(doc) => {\n            // Fresh array literal receiver (elem_kind = 0).\n            let from_lit = [doc, doc].get(0).unwrap();\n            print(\"lit \" + json::stringify(from_lit) + \"\\n\");\n\n            // Direct call result as receiver.\n            let from_call = make_docs(doc).get(1).unwrap();\n            print(\"call \" + json::stringify(from_call) + \"\\n\");\n\n            // Fresh temporary Option/Result payload extraction as receiver.\n            let from_extract = some([doc, doc]).unwrap().get(0).unwrap();\n            print(\"extract \" + json::stringify(from_extract) + \"\\n\");\n\n            // Module-qualified std::vec::get releases the fresh receiver too.\n            let from_vec = vec::get([doc, doc], 1).unwrap();\n            print(\"vec \" + json::stringify(from_vec) + \"\\n\");\n\n            // Out-of-range get still releases the fresh receiver and yields none.\n            let missing = [doc].get(4);\n            print(format(\"none {}\\n\", missing.is_none()));\n\n            // Borrowed local receivers stay owned by their bindings.\n            let local = [doc, doc];\n            let borrowed = local.get(1).unwrap();\n            print(\"borrow \" + json::stringify(borrowed) + \"\\n\");\n\n            // The extracted handle stays valid after the temporary receiver is gone.\n            let kept = [doc].get(0);\n            let kept_doc = kept.unwrap();\n            print(\"kept \" + json::stringify(kept_doc) + \"\\n\");\n        }\n        case err(error) => {\n            print(\"parse failed: \" + error.message + \"\\n\");\n        }\n    }\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

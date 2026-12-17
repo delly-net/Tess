@@ -1,0 +1,54 @@
+// v0.5 M23C 89th slice: built-in array `get` releases a caller-owned temporary
+// receiver's 16-byte shell and buffer reference once the method returns when
+// the element type is the opaque `std::json` handle `Json` (buffer
+// `elem_kind = 0`). `Json` nodes and decoded strings stay process-lifetime;
+// releasing the receiver buffer never walks or frees element handles, and the
+// extracted handle copy stays valid. Borrowed locals stay owned by their
+// bindings.
+
+import std::json;
+import std::vec;
+
+fn make_docs(doc: Json) -> [Json] {
+    return [doc, doc];
+}
+
+fn main() -> Unit {
+    match (json::parse("{\"a\": [1, 2], \"b\": \"x\"}")) {
+        case ok(doc) => {
+            // Fresh array literal receiver (elem_kind = 0).
+            let from_lit = [doc, doc].get(0).unwrap();
+            print("lit " + json::stringify(from_lit) + "\n");
+
+            // Direct call result as receiver.
+            let from_call = make_docs(doc).get(1).unwrap();
+            print("call " + json::stringify(from_call) + "\n");
+
+            // Fresh temporary Option/Result payload extraction as receiver.
+            let from_extract = some([doc, doc]).unwrap().get(0).unwrap();
+            print("extract " + json::stringify(from_extract) + "\n");
+
+            // Module-qualified std::vec::get releases the fresh receiver too.
+            let from_vec = vec::get([doc, doc], 1).unwrap();
+            print("vec " + json::stringify(from_vec) + "\n");
+
+            // Out-of-range get still releases the fresh receiver and yields none.
+            let missing = [doc].get(4);
+            print(format("none {}\n", missing.is_none()));
+
+            // Borrowed local receivers stay owned by their bindings.
+            let local = [doc, doc];
+            let borrowed = local.get(1).unwrap();
+            print("borrow " + json::stringify(borrowed) + "\n");
+
+            // The extracted handle stays valid after the temporary receiver is gone.
+            let kept = [doc].get(0);
+            let kept_doc = kept.unwrap();
+            print("kept " + json::stringify(kept_doc) + "\n");
+        }
+        case err(error) => {
+            print("parse failed: " + error.message + "\n");
+        }
+    }
+    return;
+}

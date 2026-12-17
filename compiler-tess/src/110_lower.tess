@@ -179,6 +179,22 @@ pub fn is_map_ty(ty: mir::MirTy) -> Bool {
     return is_map_method_receiver(ty);
 }
 
+/// `true` when `ty` is the opaque `std::json` document handle
+/// (`ptr<struct<Json>>`). Nodes and decoded strings are process-lifetime and
+/// the handle is copied by value (v0.5 M23C 89th slice).
+pub fn is_json_ty(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MStruct(name) => { return name == "Json"; }
+                default => {}
+            }
+        }
+        default => {}
+    }
+    return false;
+}
+
 /// Static result type of a built-in `Map<K, V>` method (v0.5 M23C thirtieth
 /// slice). Mirrors `check.rs::map_method`; `len` is handled by the generic
 /// scalar branch before this helper is consulted.
@@ -733,6 +749,14 @@ pub fn lower_type_expr_subst(
             // `ptr<struct<Error>>` in `Result` payloads.
             if (name == "Error") {
                 return some(mir::MirTy::MPtr(mir::MirTy::MStruct("Error")));
+            }
+            // Opaque `std::json` document handle (v0.5 M23C 89th slice): the
+            // reference lowering resolves `Json` to `ptr<struct<Json>>`.
+            if (name == "Json") {
+                if (args.len() != 0) {
+                    return none;
+                }
+                return some(mir::MirTy::MPtr(mir::MirTy::MStruct("Json")));
             }
             // `Map<K, V>` is an opaque heap value with a canonical struct
             // name, mirroring the reference `resolve_type_expr` fallthrough
@@ -3135,7 +3159,7 @@ impl MirLower {
     }
 
     /// Whether `get` on a temporary array of type `ty` may release the receiver
-    /// after the call (v0.5 M23C 84th/85th/86th/87th/88th slices). Mirrors
+    /// after the call (v0.5 M23C 84th/85th/86th/87th/88th/89th slices). Mirrors
     /// `compiler/src/lower.rs::array_get_release_safe`: scalar, `String` and
     /// function-pointer elements are copied payloads that never alias the memory
     /// reclaimed by `release_array_temp`; struct/enum elements without `Map`
@@ -3145,7 +3169,9 @@ impl MirLower {
     /// releases its buffer (86th slice); map-carrying aggregate elements retain
     /// their carried maps/array references first (87th slice); nested array
     /// elements clone the extracted inner shell before the receiver buffer frees
-    /// its element shells (88th slice).
+    /// its element shells (88th slice); `Json` elements are copied opaque handles
+    /// whose process-lifetime nodes never alias the receiver buffer or shell
+    /// (89th slice).
     pub fn array_get_release_safe(self: &Self, ty: mir::MirTy) -> Bool {
         match (array_element_ty(ty)) {
             case some(elem) => {
@@ -3159,6 +3185,9 @@ impl MirLower {
                     return true;
                 }
                 if (is_array_value_ty(elem)) {
+                    return true;
+                }
+                if (is_json_ty(elem)) {
                     return true;
                 }
                 return false;

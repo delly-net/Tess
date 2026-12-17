@@ -1,0 +1,25 @@
+// v0.5 M23C 89th slice memory fixture: each iteration reads a Json handle from
+// a fresh temporary `[Json]` array receiver with `get`. Releasing the
+// receiver's 16-byte shell and buffer reference (elem_kind = 0, handles never
+// walked or freed) keeps 1M iterations under the 128 MiB cap while the parsed
+// document stays alive.
+
+import std::json;
+
+fn main() -> Unit {
+    match (json::parse("{\"n\": 7}")) {
+        case ok(doc) => {
+            var i = 0;
+            var last: Json = doc;
+            while (i < 1000000) {
+                last = [doc, doc, doc, doc, doc, doc, doc, doc].get(3).unwrap();
+                i += 1;
+            }
+            print(format("sum {}\n", i) + "kept " + json::stringify(last) + "\n");
+        }
+        case err(error) => {
+            print("parse failed: " + error.message + "\n");
+        }
+    }
+    return;
+}
