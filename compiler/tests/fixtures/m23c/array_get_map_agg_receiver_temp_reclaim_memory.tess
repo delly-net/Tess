@@ -1,0 +1,27 @@
+// v0.5 M23C 87th slice memory fixture: each iteration reads a map-carrying
+// struct element from a fresh array literal with `get`. Releasing the temporary
+// receiver shells, buffers and carried maps keeps 1M iterations under the
+// 128 MiB cap; the shared map is retained once per `get` (reference count only,
+// no per-iteration map).
+
+import std::map;
+
+struct Boxed {
+    pub var m: Map<Int, Int>,
+    pub var tag: Int,
+}
+
+fn main() -> Unit {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(1, 7);
+    let box = Boxed { m: m, tag: 2 };
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let got = [box, box, box, box, box, box, box, box].get(3).unwrap();
+        sum += got.m.len() + got.tag;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

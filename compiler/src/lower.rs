@@ -6089,20 +6089,21 @@ impl<'a> Lowerer<'a> {
                 }
             }
             // Release a caller-owned temporary array receiver once a built-in
-            // array method returns (v0.5 M23C 82nd/83rd/84th/86th slices). Fresh
-            // array literals/repeats, direct call/method results and fresh
-            // temporary Option/Result payload extractions own their 16-byte
-            // shell; `len`/`is_empty`/`contains` return only scalars, `push`/
-            // `set`/`sort` mutate in place and return Unit, `pop` moves the
-            // last element out and shrinks the buffer, and `slice` copies into
-            // a fresh shell/buffer with retained elements, so no result aliases
-            // the receiver. `get` releases only when the element is a scalar,
-            // `String`, function pointer, direct `Map` (retained on the hit
-            // path before the buffer release) or non-`Map` aggregate object
-            // whose payload never aliases receiver-reclaimed memory (84th/85th/
-            // 86th slices); nested arrays and map-carrying aggregate elements
-            // stay leak-safe. Borrowed paths/fields/index
-            // projections and non-fresh receivers stay owned by their bindings.
+            // array method returns (v0.5 M23C 82nd/83rd/84th/86th/87th slices).
+            // Fresh array literals/repeats, direct call/method results and
+            // fresh temporary Option/Result payload extractions own their
+            // 16-byte shell; `len`/`is_empty`/`contains` return only scalars,
+            // `push`/`set`/`sort` mutate in place and return Unit, `pop` moves
+            // the last element out and shrinks the buffer, and `slice` copies
+            // into a fresh shell/buffer with retained elements, so no result
+            // aliases the receiver. `get` releases only when the element is a
+            // scalar, `String`, function pointer, direct `Map` or map-carrying
+            // aggregate (both retain carried values on the hit path before the
+            // buffer release) or aggregate object without `Map` leaves whose
+            // payload never aliases receiver-reclaimed memory (84th/85th/86th/
+            // 87th slices); nested arrays stay leak-safe. Borrowed
+            // paths/fields/index projections and non-fresh receivers stay owned
+            // by their bindings.
             if matches!(
                 method,
                 "len" | "is_empty" | "contains" | "push" | "set" | "pop" | "sort" | "slice"
@@ -6987,18 +6988,19 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Whether `get` on a temporary array of type `ty` may release the
-    /// receiver after the call (v0.5 M23C 84th/85th slices). Scalar and
-    /// `String` elements are read as value copies or string handles that never
-    /// alias the memory reclaimed by `release_array_temp` (`[String]` only
-    /// frees the 16-byte shell; its buffer and strings stay process-lifetime).
-    /// Plain struct/enum elements without `Map` leaves use buffer
+    /// receiver after the call (v0.5 M23C 84th/85th/86th/87th slices). Scalar
+    /// and `String` elements are read as value copies or string handles that
+    /// never alias the memory reclaimed by `release_array_temp` (`[String]`
+    /// only frees the 16-byte shell; its buffer and strings stay
+    /// process-lifetime). Struct/enum elements without `Map` leaves use buffer
     /// `elem_kind = 0`: releasing the receiver frees only the buffer and the
     /// 16-byte shell and never walks or frees element objects, so the payload
     /// pointer stays valid (85th slice). Direct `Map` elements retain the
     /// extracted map on the hit path before the receiver buffer drops its
-    /// element references (86th slice). Nested arrays and map-carrying
-    /// aggregate elements may alias buffer-owned shells/maps or release
-    /// carried `Map` leaves, so those stay unreleased.
+    /// element references (86th slice); map-carrying aggregate elements retain
+    /// their carried maps/array references on the hit path before the
+    /// receiver walks and releases buffer element leaves (87th slice). Nested
+    /// arrays may alias buffer-owned inner shells, so those stay unreleased.
     fn array_get_release_safe(&self, ty: &MirTy) -> bool {
         let Some(elem) = array_element_ty(ty) else {
             return false;
@@ -7030,7 +7032,11 @@ impl<'a> Lowerer<'a> {
         if self.is_map_value(&elem) {
             return true;
         }
-        self.is_object_value(&elem) && !self.value_carries_map(&elem)
+        // Map-carrying aggregate elements release their carried `Map`
+        // leaves/array references when the fresh receiver walks the buffer;
+        // `get` retains the extracted payload's carried values first
+        // (v0.5 M23C 87th slice), so the payload stays valid.
+        self.is_object_value(&elem)
     }
 
     /// Release one caller-owned array value (v0.5 M23C 46th slice). Mirrors
@@ -9905,7 +9911,7 @@ impl<'a> Lowerer<'a> {
             fresh_receiver,
         )?;
         // Mirror the method-call receiver release for module-qualified
-        // `std::vec` calls (v0.5 M23C 83rd/84th/85th/86th slices); the
+        // `std::vec` calls (v0.5 M23C 83rd/84th/85th/86th/87th slices); the
         // bootstrap lowers both forms through `lower_array_method`, so the
         // reference must release the same fresh temporary receiver here.
         if matches!(
@@ -11214,12 +11220,18 @@ impl<'a> Lowerer<'a> {
                 });
                 // Releasing a fresh temporary `Map`-element receiver releases
                 // the element maps held by the buffer, so the extracted payload
-                // retains its map first (v0.5 M23C 86th slice). The `Option`
-                // payload then owns one live reference even after the receiver
+                // retains its map first (v0.5 M23C 86th slice). Map-carrying
+                // aggregate elements likewise retain their carried maps/array
+                // references first (v0.5 M23C 87th slice). The `Option` payload
+                // then owns live references even after the receiver
                 // shell/buffer is released.
-                if receiver_fresh && self.is_map_value(&elem) {
-                    self.emit_map_retain(value);
-                }
+                let value = if receiver_fresh
+                    && (self.is_map_value(&elem) || self.value_carries_map(&elem))
+                {
+                    self.borrow_carried_value(value, &elem)
+                } else {
+                    value
+                };
                 let some = self.make_enum(ret, 0, vec![value]);
                 let address = self.emit_stack_addr(slot, ret.clone(), span);
                 self.emit(MirInstr::Store {

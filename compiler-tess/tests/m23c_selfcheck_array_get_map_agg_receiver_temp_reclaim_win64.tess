@@ -1,0 +1,46 @@
+/// M23C eighty-seventh-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/array_get_map_agg_receiver_temp_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 87th slice: built-in array `get` releases a caller-owned temporary\n// receiver's 16-byte shell and buffer reference once the method returns when\n// the element type is a struct/enum carrying `Map` leaves. On the hit path the\n// extracted aggregate retains its carried maps/array references before the\n// receiver buffer releases element leaves, so the `Option` payload stays valid.\n// Nested arrays stay leak-safe; borrowed locals stay owned by their bindings.\n\nimport std::map;\nimport std::vec;\n\nstruct Boxed {\n    pub var m: Map<Int, Int>,\n    pub var tag: Int,\n}\n\nenum Cell {\n    Has(Map<Int, Int>),\n    Empty,\n}\n\nfn make_map(v: Int) -> Map<Int, Int> {\n    let m: Map<Int, Int> = Map::new();\n    m.insert(v, v * 10);\n    return m;\n}\n\nfn make_boxes() -> [Boxed] {\n    return [Boxed { m: make_map(5), tag: 6 }, Boxed { m: make_map(7), tag: 8 }];\n}\n\nfn main() -> Unit {\n    // Fresh array literal receiver with map-carrying struct elements; each\n    // element map is buffer-owned, so the payload retain keeps it alive.\n    let from_lit = [Boxed { m: make_map(1), tag: 2 }].get(0).unwrap();\n    print(format(\"lit {} {}\\n\", from_lit.m.get(1).unwrap(), from_lit.tag));\n\n    // Direct call result as receiver.\n    let from_call = make_boxes().get(1).unwrap();\n    print(format(\"call {} {}\\n\", from_call.m.get(7).unwrap(), from_call.tag));\n\n    // Fresh temporary Option/Result payload extraction as receiver.\n    let from_extract = some([Boxed { m: make_map(3), tag: 4 }]).unwrap().get(0).unwrap();\n    print(format(\"extract {} {}\\n\", from_extract.m.get(3).unwrap(), from_extract.tag));\n\n    // Module-qualified std::vec::get releases the fresh receiver too.\n    let from_vec = vec::get([Boxed { m: make_map(9), tag: 10 }], 0).unwrap();\n    print(format(\"vec {} {}\\n\", from_vec.m.get(9).unwrap(), from_vec.tag));\n\n    // Out-of-range get still releases the fresh receiver and yields none.\n    let missing = [Boxed { m: make_map(11), tag: 12 }].get(4);\n    print(format(\"none {}\\n\", missing.is_none()));\n\n    // Borrowed local receivers stay owned by their bindings.\n    let local = [Boxed { m: make_map(13), tag: 14 },\n        Boxed { m: make_map(15), tag: 16 }];\n    let borrowed = local.get(1).unwrap();\n    print(format(\"borrow {} {}\\n\", borrowed.m.get(15).unwrap(), borrowed.tag));\n\n    // User enum with a Map payload: the hit path retains the carried map by tag.\n    let from_enum = [Cell::Has(make_map(17)), Cell::Empty].get(0).unwrap();\n    match (from_enum) {\n        case Has(m) => {\n            print(format(\"enum {}\\n\", m.get(17).unwrap()));\n        }\n        case Empty => {\n            print(\"enum empty\\n\");\n        }\n    }\n\n    // Nested array elements may alias buffer-owned inner shells, so the\n    // temporary receiver is not released and the payload stays usable.\n    let row = [[1, 2], [3, 4]].get(0).unwrap();\n    print(format(\"nested {} {}\\n\", row.len(), row[0]));\n\n    // The retained payload stays usable after the temporary receiver is gone.\n    let kept = [Boxed { m: make_map(19), tag: 20 }].get(0);\n    let kept_box = kept.unwrap();\n    print(format(\"kept {} {}\\n\", kept_box.m.get(19).unwrap(), kept_box.tag));\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

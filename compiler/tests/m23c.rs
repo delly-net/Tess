@@ -13076,3 +13076,167 @@ fn bootstrap_array_get_map_receiver_temp_reclaim_releases_under_memory_cap() {
         "sum 1000000\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// M23C eighty-seventh slice: built-in array `get` releases a caller-owned
+// temporary receiver's 16-byte shell and buffer reference once the method
+// returns when the element type is a struct/enum carrying `Map` leaves; the hit
+// payload retains its carried maps/array references before the receiver buffer
+// releases element leaves
+// ---------------------------------------------------------------------------
+fn array_get_map_agg_receiver_temp_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("array_get_map_agg_receiver_temp_reclaim.tess")
+}
+
+fn array_get_map_agg_receiver_temp_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("array_get_map_agg_receiver_temp_reclaim_memory.tess")
+}
+
+const ARRAY_GET_MAP_AGG_RECEIVER_TEMP_RECLAIM_OUTPUT: &str =
+    "lit 10 2\ncall 70 8\nextract 30 4\nvec 90 10\nnone true\nborrow 150 16\nenum 170\nnested 2 1\nkept 190 20\n";
+
+#[test]
+fn bootstrap_array_get_map_agg_receiver_temp_reclaim_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-get-map-agg-receiver-temp-reclaim-mir");
+    let source = array_get_map_agg_receiver_temp_reclaim_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the array get map agg receiver temp reclaim fixture"
+    );
+}
+
+#[test]
+fn bootstrap_array_get_map_agg_receiver_temp_reclaim_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-get-map-agg-receiver-temp-reclaim-asm");
+    let source = array_get_map_agg_receiver_temp_reclaim_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the array get map agg receiver temp reclaim fixture"
+    );
+}
+
+#[test]
+fn bootstrap_array_get_map_agg_receiver_temp_reclaim_win64_asm_matches_reference() {
+    let dir = temp_dir("array-get-map-agg-receiver-temp-reclaim-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver(
+        "m23c_selfcheck_array_get_map_agg_receiver_temp_reclaim_win64.tess",
+        &driver,
+    );
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(
+        &array_get_map_agg_receiver_temp_reclaim_fixture(),
+        "x86_64-pc-windows-msvc",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the array get map agg receiver temp reclaim fixture"
+    );
+}
+
+#[test]
+fn bootstrap_array_get_map_agg_receiver_temp_reclaim_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-get-map-agg-receiver-temp-reclaim-run");
+    let source = array_get_map_agg_receiver_temp_reclaim_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, ARRAY_GET_MAP_AGG_RECEIVER_TEMP_RECLAIM_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        ARRAY_GET_MAP_AGG_RECEIVER_TEMP_RECLAIM_OUTPUT
+    );
+}
+
+#[test]
+fn bootstrap_array_get_map_agg_receiver_temp_reclaim_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-get-map-agg-receiver-temp-reclaim-deterministic");
+    let source = array_get_map_agg_receiver_temp_reclaim_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(
+        first_mir, second_mir,
+        "bootstrap MIR is not deterministic"
+    );
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+#[test]
+fn bootstrap_array_get_map_agg_receiver_temp_reclaim_releases_under_memory_cap() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("array-get-map-agg-receiver-temp-reclaim-memory");
+    let source = array_get_map_agg_receiver_temp_reclaim_memory_fixture();
+    let app = dir.join("app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 1M iterations read map-carrying struct elements from fresh array
+    // literals; releasing the temporary receiver shells, buffers and carried
+    // maps keeps the run under 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 3000000\n"
+    );
+}

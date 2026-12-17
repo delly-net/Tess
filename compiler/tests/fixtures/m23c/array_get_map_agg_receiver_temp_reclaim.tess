@@ -1,0 +1,80 @@
+// v0.5 M23C 87th slice: built-in array `get` releases a caller-owned temporary
+// receiver's 16-byte shell and buffer reference once the method returns when
+// the element type is a struct/enum carrying `Map` leaves. On the hit path the
+// extracted aggregate retains its carried maps/array references before the
+// receiver buffer releases element leaves, so the `Option` payload stays valid.
+// Nested arrays stay leak-safe; borrowed locals stay owned by their bindings.
+
+import std::map;
+import std::vec;
+
+struct Boxed {
+    pub var m: Map<Int, Int>,
+    pub var tag: Int,
+}
+
+enum Cell {
+    Has(Map<Int, Int>),
+    Empty,
+}
+
+fn make_map(v: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(v, v * 10);
+    return m;
+}
+
+fn make_boxes() -> [Boxed] {
+    return [Boxed { m: make_map(5), tag: 6 }, Boxed { m: make_map(7), tag: 8 }];
+}
+
+fn main() -> Unit {
+    // Fresh array literal receiver with map-carrying struct elements; each
+    // element map is buffer-owned, so the payload retain keeps it alive.
+    let from_lit = [Boxed { m: make_map(1), tag: 2 }].get(0).unwrap();
+    print(format("lit {} {}\n", from_lit.m.get(1).unwrap(), from_lit.tag));
+
+    // Direct call result as receiver.
+    let from_call = make_boxes().get(1).unwrap();
+    print(format("call {} {}\n", from_call.m.get(7).unwrap(), from_call.tag));
+
+    // Fresh temporary Option/Result payload extraction as receiver.
+    let from_extract = some([Boxed { m: make_map(3), tag: 4 }]).unwrap().get(0).unwrap();
+    print(format("extract {} {}\n", from_extract.m.get(3).unwrap(), from_extract.tag));
+
+    // Module-qualified std::vec::get releases the fresh receiver too.
+    let from_vec = vec::get([Boxed { m: make_map(9), tag: 10 }], 0).unwrap();
+    print(format("vec {} {}\n", from_vec.m.get(9).unwrap(), from_vec.tag));
+
+    // Out-of-range get still releases the fresh receiver and yields none.
+    let missing = [Boxed { m: make_map(11), tag: 12 }].get(4);
+    print(format("none {}\n", missing.is_none()));
+
+    // Borrowed local receivers stay owned by their bindings.
+    let local = [Boxed { m: make_map(13), tag: 14 },
+        Boxed { m: make_map(15), tag: 16 }];
+    let borrowed = local.get(1).unwrap();
+    print(format("borrow {} {}\n", borrowed.m.get(15).unwrap(), borrowed.tag));
+
+    // User enum with a Map payload: the hit path retains the carried map by tag.
+    let from_enum = [Cell::Has(make_map(17)), Cell::Empty].get(0).unwrap();
+    match (from_enum) {
+        case Has(m) => {
+            print(format("enum {}\n", m.get(17).unwrap()));
+        }
+        case Empty => {
+            print("enum empty\n");
+        }
+    }
+
+    // Nested array elements may alias buffer-owned inner shells, so the
+    // temporary receiver is not released and the payload stays usable.
+    let row = [[1, 2], [3, 4]].get(0).unwrap();
+    print(format("nested {} {}\n", row.len(), row[0]));
+
+    // The retained payload stays usable after the temporary receiver is gone.
+    let kept = [Boxed { m: make_map(19), tag: 20 }].get(0);
+    let kept_box = kept.unwrap();
+    print(format("kept {} {}\n", kept_box.m.get(19).unwrap(), kept_box.tag));
+    return;
+}
