@@ -1,0 +1,75 @@
+// v0.5 M23C 80th slice: a user-defined instance method returning `Map`
+// produces a caller-owned reference (its return path transfers or retains one
+// reference), so discarded method-result Map temporaries, built-in Map method
+// receivers, call arguments, local bindings, assignments and returns release
+// their reference exactly once. Borrowed locals/fields and non-fresh
+// Option/Result payload extractions stay leak-safe.
+
+import std::map;
+
+struct Holder {
+    pub var map: Map<Int, Int>,
+}
+
+impl Holder {
+    fn make(self: &Self, v: Int) -> Map<Int, Int> {
+        let m: Map<Int, Int> = Map::new();
+        m.insert(v, self.map.len() + 10);
+        return m;
+    }
+
+    fn borrowed(self: &Self) -> Map<Int, Int> {
+        return self.map;
+    }
+
+    fn relay(self: &Self, v: Int) -> Map<Int, Int> {
+        return self.make(v);
+    }
+}
+
+fn count_map(m: Map<Int, Int>) -> Int {
+    return m.len();
+}
+
+fn main() -> Unit {
+    let base: Map<Int, Int> = Map::new();
+    base.insert(1, 11);
+    let holder = Holder { map: base };
+
+    // Discarded method-returned Map temporary is released immediately.
+    holder.make(1);
+    print("discard\n");
+
+    // Built-in Map method receiver that is a method-returned temporary.
+    print(format("receiver {}\n", holder.make(2).len()));
+
+    // Call argument that is a method-returned temporary.
+    print(format("arg {}\n", count_map(holder.make(3))));
+
+    // Method-returned Map bound to a local (no extra retain).
+    let local = holder.make(4);
+    print(format("local {}\n", local.len()));
+    let passed = holder.relay(5);
+    print(format("passed {}\n", passed.len()));
+
+    // Method-returned Map assigned and replacing an owned map.
+    var slot = holder.make(6);
+    slot = holder.make(7);
+    print(format("assign {}\n", slot.len()));
+
+    // Returning the field map adds one owner; releasing the binding keeps the
+    // field usable.
+    let alias = holder.borrowed();
+    print(format("alias {} {}\n", alias.len(), holder.map.len()));
+
+    // Conservative: non-fresh Option payload extraction stays borrowed.
+    let wrapped = Holder { map: holder.make(8) };
+    let opt: Option<Map<Int, Int>> = some(wrapped.map);
+    let extracted = opt.unwrap();
+    print(format("opt {} {}\n", extracted.len(), wrapped.map.len()));
+
+    // Borrowed field receiver stays owned by its binding.
+    print(format("field {}\n", holder.map.len()));
+    print("done\n");
+    return;
+}

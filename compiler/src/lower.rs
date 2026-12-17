@@ -6398,14 +6398,30 @@ impl<'a> Lowerer<'a> {
     }
 
     /// A `Map` value produced by a call owns a fresh reference (`Map::new`,
-    /// user functions/static methods returning `Map`), and so does a fresh
-    /// temporary `Option`/`Result` constructor payload extraction whose
-    /// constructor transferred or retained one reference (v0.5 M23C 76th
-    /// slice). A path read or any other instance-method result (for example
-    /// `unwrap` on a local binding) is borrowed.
+    /// user functions/static methods returning `Map`, and user instance
+    /// methods returning `Map`, whose return path transfers or retains one
+    /// reference, v0.5 M23C 80th slice), and so does a fresh temporary
+    /// `Option`/`Result` constructor payload extraction whose constructor
+    /// transferred or retained one reference (v0.5 M23C 76th slice). A path
+    /// read or an `Option`/`Result` payload extraction from a non-fresh
+    /// receiver (for example `unwrap` on a local binding) is borrowed.
     fn map_expr_owned(&self, expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Call { .. } => true,
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                if args.is_empty()
+                    && matches!(method.name.as_str(), "unwrap" | "unwrap_err")
+                    && self.is_option_result_expr(receiver)
+                {
+                    self.fresh_payload_map_owned(expr)
+                } else {
+                    true
+                }
+            }
             ExprKind::Paren(inner) => self.map_expr_owned(inner),
             _ => self.fresh_payload_map_owned(expr),
         }

@@ -1,0 +1,46 @@
+/// M23C eightieth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/method_result_map_temp_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 80th slice: a user-defined instance method returning `Map`\n// produces a caller-owned reference (its return path transfers or retains one\n// reference), so discarded method-result Map temporaries, built-in Map method\n// receivers, call arguments, local bindings, assignments and returns release\n// their reference exactly once. Borrowed locals/fields and non-fresh\n// Option/Result payload extractions stay leak-safe.\n\nimport std::map;\n\nstruct Holder {\n    pub var map: Map<Int, Int>,\n}\n\nimpl Holder {\n    fn make(self: &Self, v: Int) -> Map<Int, Int> {\n        let m: Map<Int, Int> = Map::new();\n        m.insert(v, self.map.len() + 10);\n        return m;\n    }\n\n    fn borrowed(self: &Self) -> Map<Int, Int> {\n        return self.map;\n    }\n\n    fn relay(self: &Self, v: Int) -> Map<Int, Int> {\n        return self.make(v);\n    }\n}\n\nfn count_map(m: Map<Int, Int>) -> Int {\n    return m.len();\n}\n\nfn main() -> Unit {\n    let base: Map<Int, Int> = Map::new();\n    base.insert(1, 11);\n    let holder = Holder { map: base };\n\n    // Discarded method-returned Map temporary is released immediately.\n    holder.make(1);\n    print(\"discard\\n\");\n\n    // Built-in Map method receiver that is a method-returned temporary.\n    print(format(\"receiver {}\\n\", holder.make(2).len()));\n\n    // Call argument that is a method-returned temporary.\n    print(format(\"arg {}\\n\", count_map(holder.make(3))));\n\n    // Method-returned Map bound to a local (no extra retain).\n    let local = holder.make(4);\n    print(format(\"local {}\\n\", local.len()));\n    let passed = holder.relay(5);\n    print(format(\"passed {}\\n\", passed.len()));\n\n    // Method-returned Map assigned and replacing an owned map.\n    var slot = holder.make(6);\n    slot = holder.make(7);\n    print(format(\"assign {}\\n\", slot.len()));\n\n    // Returning the field map adds one owner; releasing the binding keeps the\n    // field usable.\n    let alias = holder.borrowed();\n    print(format(\"alias {} {}\\n\", alias.len(), holder.map.len()));\n\n    // Conservative: non-fresh Option payload extraction stays borrowed.\n    let wrapped = Holder { map: holder.make(8) };\n    let opt: Option<Map<Int, Int>> = some(wrapped.map);\n    let extracted = opt.unwrap();\n    print(format(\"opt {} {}\\n\", extracted.len(), wrapped.map.len()));\n\n    // Borrowed field receiver stays owned by its binding.\n    print(format(\"field {}\\n\", holder.map.len()));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

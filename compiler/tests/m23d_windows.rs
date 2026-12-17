@@ -617,7 +617,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.133.0"),
+        stage1_version.contains("0.5.134.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -6192,6 +6192,110 @@ fn bootstrap_chained_payload_receiver_enum_reclaim_releases_under_memory_cap() {
     );
     // 4M iterations run two chained payload extraction receivers; freeing each
     // outer enum block after the payload release keeps the run under 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 8000000\n"
+    );
+}
+// ---------------------------------------------------------------------------
+// M23C eightieth slice: user-defined method calls returning Map produce
+// caller-owned references; discarded temporaries, built-in Map method
+// receivers and call arguments release exactly once; borrowed sources and
+// non-fresh Option/Result payload extractions stay leak-safe
+// ---------------------------------------------------------------------------
+fn method_result_map_temp_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("method_result_map_temp_reclaim.tess")
+}
+fn method_result_map_temp_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("method_result_map_temp_reclaim_memory.tess")
+}
+const METHOD_RESULT_MAP_TEMP_RECLAIM_OUTPUT: &str =
+    "discard\nreceiver 1\narg 1\nlocal 1\npassed 1\nassign 1\nalias 1 1\nopt 1 1\nfield 1\ndone\n";
+#[test]
+fn bootstrap_method_result_map_temp_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("method-result-map-temp-reclaim");
+    let source = method_result_map_temp_reclaim_fixture();
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the method result map temp reclaim fixture"
+        );
+    }
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap method result map temp reclaim build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap method result map temp reclaim app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), METHOD_RESULT_MAP_TEMP_RECLAIM_OUTPUT);
+}
+#[test]
+fn bootstrap_method_result_map_temp_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("method-result-map-temp-reclaim-memory");
+    let source = method_result_map_temp_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap method result map temp reclaim memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    // 4M iterations use two method-returned Map receivers and one discarded
+    // method result; releasing each caller-owned reference keeps the run under
+    // 128 MiB.
     let mut command = Command::new(&app);
     let output = memguard::output_limited(&mut command, 128).expect("run limited app");
     assert!(

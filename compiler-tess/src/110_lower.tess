@@ -2756,15 +2756,25 @@ impl MirLower {
         return false;
     }
 
-    /// A `Map` value produced by a call owns a fresh reference, and so does a
-    /// fresh temporary `Option`/`Result` constructor payload extraction whose
+    /// A `Map` value produced by a call owns a fresh reference (including
+    /// user instance methods returning `Map`, whose return path transfers or
+    /// retains one reference, v0.5 M23C 80th slice), and so does a fresh
+    /// temporary `Option`/`Result` constructor payload extraction whose
     /// constructor transferred or retained one reference (v0.5 M23C 76th
-    /// slice); a path read or any other instance-method result (for example
-    /// `unwrap` on a local binding) is borrowed. Mirrors
-    /// `lower.rs::map_expr_owned`.
+    /// slice); a path read or an `Option`/`Result` payload extraction from a
+    /// non-fresh receiver (for example `unwrap` on a local binding) is
+    /// borrowed. Mirrors `lower.rs::map_expr_owned`.
     pub fn map_expr_owned(self: &Self, expr: ast::Expr) -> Bool {
         match (expr.kind) {
             case ECall(_, _) => { return true; }
+            case EMethod(receiver, method, args) => {
+                if (args.len() == 0
+                    && (method.name == "unwrap" || method.name == "unwrap_err")
+                    && self.is_option_result_expr(receiver)) {
+                    return self.fresh_payload_map_owned(expr);
+                }
+                return true;
+            }
             case EParen(inner) => { return self.map_expr_owned(inner); }
             default => {}
         }
