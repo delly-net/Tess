@@ -253,6 +253,9 @@ pub struct MirFnSig {
     pub var name: String,
     pub var params: [mir::MirTy],
     pub var ret: mir::MirTy,
+    /// True when the function body always returns a freshly constructed
+    /// object (v0.5 M23C 92nd slice).
+    pub var fresh: Bool,
 }
 
 /// One rigid generic parameter substitution (`T` -> concrete MIR type),
@@ -278,6 +281,9 @@ pub struct MirMethodSig {
     /// (v0.5 M23C twenty-first slice).
     pub var params: [mir::MirTy],
     pub var ret: mir::MirTy,
+    /// True when the method body always returns a freshly constructed object
+    /// (v0.5 M23C 92nd slice).
+    pub var fresh: Bool,
 }
 
 /// One generic `impl` method declaration (v0.5 M23C thirty-third slice).
@@ -1332,6 +1338,7 @@ pub fn collect_methods(
                                         + "_" + method.name.name,
                                     params: param_tys,
                                     ret: ret,
+                                    fresh: false,
                                 });
                             }
                             case none => {}
@@ -1392,6 +1399,7 @@ pub fn collect_methods(
                                                             + "_" + default_method.sig.name.name,
                                                         params: param_tys,
                                                         ret: ret,
+                                                        fresh: false,
                                                     });
                                                 }
                                                 case none => {}
@@ -2893,14 +2901,14 @@ impl MirLower {
                     if (!self.is_option_result_expr(receiver)) {
                         return true;
                     }
-                    return fresh_object_expr(receiver, self.enums)
+                    return self.fresh_object_expr(receiver)
                         || self.fresh_array_get_option_expr(receiver);
                 }
                 return false;
             }
             case ETry(inner) => {
                 return self.is_option_result_expr(inner)
-                    && fresh_object_expr(inner, self.enums);
+                    && self.fresh_object_expr(inner);
             }
             case EParen(inner) => {
                 return self.fresh_payload_extract_owned(inner);
@@ -2989,7 +2997,7 @@ impl MirLower {
                 return self.fresh_constructor_payload(inner);
             }
             case ECall(_, args) => {
-                if (!fresh_object_expr(expr, self.enums)) {
+                if (!self.fresh_object_expr(expr)) {
                     return none;
                 }
                 if (args.len() != 1) {
@@ -3010,7 +3018,7 @@ impl MirLower {
             expr: ast::Expr) -> ast::Expr? {
         match (self.fresh_constructor_payload(expr)) {
             case some(arg) => {
-                if (!fresh_object_expr(arg, self.enums)) {
+                if (!self.fresh_object_expr(arg)) {
                     return none;
                 }
                 match (self.expr_ty(arg, none)) {
@@ -3067,14 +3075,14 @@ impl MirLower {
                 if (args.len() == 0
                     && (method.name == "unwrap" || method.name == "unwrap_err")
                     && self.is_option_result_expr(receiver)
-                    && fresh_object_expr(receiver, self.enums)) {
+                    && self.fresh_object_expr(receiver)) {
                     return true;
                 }
                 return false;
             }
             case ETry(inner) => {
                 return self.is_option_result_expr(inner)
-                    && fresh_object_expr(inner, self.enums);
+                    && self.fresh_object_expr(inner);
             }
             case EParen(inner) => {
                 return self.fresh_payload_enum_expr(inner);
@@ -3090,7 +3098,7 @@ impl MirLower {
         match (expr.kind) {
             case ETry(inner) => {
                 return self.is_option_result_expr(inner)
-                    && fresh_object_expr(inner, self.enums);
+                    && self.fresh_object_expr(inner);
             }
             case EParen(inner) => {
                 return self.owned_try_array_expr(inner);
@@ -3896,8 +3904,7 @@ fn collect_owned_nested(self: &Self, expr: ast::Expr, ty: mir::MirTy,
                                     }
                                     match (init) {
                                         case some(init_expr) => {
-                                            if (fresh_object_expr(init_expr,
-                                                    self.enums)) {
+                                            if (self.fresh_object_expr(init_expr)) {
                                                 let slot_index =
                                                     out.parents.len();
                                                 out.parents.push(parent);
@@ -3953,7 +3960,7 @@ fn collect_owned_nested(self: &Self, expr: ast::Expr, ty: mir::MirTy,
                     }
                     var i = 0;
                     while (i < args.len()) {
-                        if (fresh_object_expr(args[i], self.enums)) {
+                        if (self.fresh_object_expr(args[i])) {
                             match (self.expr_ty(args[i], none)) {
                                 case some(arg_ty) => {
                                     if (is_object_value_ty(arg_ty)) {
@@ -4979,7 +4986,7 @@ fn resolve_struct_field_path(self: &Self, root_ty: mir::MirTy,
 fn replace_nested_field_slots(self: &var Self, receiver: ast::Expr,
         field_name: String, field_ty: mir::MirTy, address: Int,
         init: ast::Expr) -> Bool {
-    if (!fresh_object_expr(init, self.enums) || !is_object_value_ty(field_ty)) {
+    if (!self.fresh_object_expr(init) || !is_object_value_ty(field_ty)) {
         return false;
     }
     var name = "";
@@ -6337,59 +6344,376 @@ fn is_option_result_ty(ty: mir::MirTy) -> Bool {
     return false;
 }
 
-/// True when `expr` directly constructs a fresh struct/enum object that a
-/// binding can own. User calls/method results are excluded because they may
-/// return a parameter alias (v0.5 M23C 41st slice).
-pub fn fresh_object_expr(expr: ast::Expr, enums: [MirEnumInfo]) -> Bool {
-    match (expr.kind) {
-        case EStruct(_, _) => { return true; }
-        case ENone => { return true; }
-        case EPath(path) => {
-            if (path.segments.len() >= 2) {
-                let enum_name = path.segments[path.segments.len() - 2].name;
-                let variant = path.segments[path.segments.len() - 1].name;
-                match (find_enum(enums, enum_name)) {
-                    case some(info) => {
-                        match (enum_variant(info, variant)) {
-                            case some(_) => { return true; }
-                            case none => {}
+/// True when a `Type::Variant`/`Option` path names a declared enum variant
+/// (v0.5 M23C 92nd slice).
+pub fn fresh_enum_variant_path(path: ast::Path, enums: [MirEnumInfo]) -> Bool {
+    if (path.segments.len() >= 2) {
+        let enum_name = path.segments[path.segments.len() - 2].name;
+        let variant = path.segments[path.segments.len() - 1].name;
+        match (find_enum(enums, enum_name)) {
+            case some(info) => {
+                match (enum_variant(info, variant)) {
+                    case some(_) => { return true; }
+                    case none => {}
+                }
+            }
+            case none => {}
+        }
+    }
+    return false;
+}
+
+/// Accumulator for the conservative fresh-return scan (v0.5 M23C 92nd slice).
+pub struct FreshReturnScan {
+    pub var returns: [ast::Expr],
+    pub var blocker: Bool,
+    pub var bad_return: Bool,
+}
+
+/// Collect explicit returns from a statement block plus blocker/bad-return
+/// flags (v0.5 M23C 92nd slice). Mirrors `collect_fn_returns`.
+fn fresh_scan_block(block: ast::Block, out: &var FreshReturnScan) -> Unit {
+    var i = 0;
+    while (i < block.stmts.len()) {
+        let stmt = block.stmts[i];
+        match (stmt.kind) {
+            case SLet(_, _, _, value) => {
+                if (fresh_expr_has_blocker(value)) {
+                    out.blocker = true;
+                }
+            }
+            case SExpr(expr) => {
+                if (fresh_expr_has_blocker(expr)) {
+                    out.blocker = true;
+                }
+            }
+            case SAssign(target, _, value) => {
+                if (fresh_expr_has_blocker(target)
+                    || fresh_expr_has_blocker(value)) {
+                    out.blocker = true;
+                }
+            }
+            case SIf(item) => { fresh_scan_if(item, out); }
+            case SWhile(cond, body) => {
+                if (fresh_expr_has_blocker(cond)) {
+                    out.blocker = true;
+                }
+                fresh_scan_block(body, out);
+            }
+            case SFor(_, iter, range_end, body) => {
+                if (fresh_expr_has_blocker(iter)) {
+                    out.blocker = true;
+                }
+                match (range_end) {
+                    case some(end) => {
+                        if (fresh_expr_has_blocker(end)) {
+                            out.blocker = true;
                         }
                     }
                     case none => {}
                 }
+                fresh_scan_block(body, out);
             }
+            case SMatch(scrutinee, arms) => {
+                if (fresh_expr_has_blocker(scrutinee)) {
+                    out.blocker = true;
+                }
+                var a = 0;
+                while (a < arms.len()) {
+                    fresh_scan_block(arms[a].body, out);
+                    a = a + 1;
+                }
+            }
+            case SReturn(value) => {
+                match (value) {
+                    case some(expr) => {
+                        if (fresh_expr_has_blocker(expr)) {
+                            out.blocker = true;
+                        }
+                        out.returns.push(expr);
+                    }
+                    case none => { out.bad_return = true; }
+                }
+            }
+            case SBreak => {}
+            case SContinue => {}
+            case SBlock(inner) => { fresh_scan_block(inner, out); }
+            default => { out.bad_return = true; }
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+fn fresh_scan_if(item: ast::IfStmt, out: &var FreshReturnScan) -> Unit {
+    if (fresh_expr_has_blocker(item.cond)) {
+        out.blocker = true;
+    }
+    fresh_scan_block(item.then_block, out);
+    match (item.else_branch) {
+        case some(branch) => {
+            match (branch) {
+                case EElseIf(nested) => { fresh_scan_if(nested, out); }
+                case EElse(block) => { fresh_scan_block(block, out); }
+            }
+        }
+        case none => {}
+    }
+    return;
+}
+
+fn fresh_expr_list_has_blocker(exprs: [ast::Expr]) -> Bool {
+    var i = 0;
+    while (i < exprs.len()) {
+        if (fresh_expr_has_blocker(exprs[i])) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// True when an expression contains `?` or an unsafe block whose control
+/// flow is not modelled by the fresh-return scan (v0.5 M23C 92nd slice).
+/// Lambda bodies lower to separate functions and are skipped.
+fn fresh_expr_has_blocker(expr: ast::Expr) -> Bool {
+    match (expr.kind) {
+        case ETry(_) => { return true; }
+        case EUnsafe(_) => { return true; }
+        case ECall(callee, args) => {
+            if (fresh_expr_has_blocker(callee)) { return true; }
+            return fresh_expr_list_has_blocker(args);
+        }
+        case EMethod(receiver, _, args) => {
+            if (fresh_expr_has_blocker(receiver)) { return true; }
+            return fresh_expr_list_has_blocker(args);
+        }
+        case EField(receiver, _) => {
+            return fresh_expr_has_blocker(receiver);
+        }
+        case EIndex(target, index) => {
+            return fresh_expr_has_blocker(target)
+                || fresh_expr_has_blocker(index);
+        }
+        case EUnary(_, operand) => {
+            return fresh_expr_has_blocker(operand);
+        }
+        case EBinary(_, left, right) => {
+            return fresh_expr_has_blocker(left)
+                || fresh_expr_has_blocker(right);
+        }
+        case ECast(inner, _, _) => {
+            return fresh_expr_has_blocker(inner);
+        }
+        case EArray(items) => {
+            return fresh_expr_list_has_blocker(items);
+        }
+        case EArrayRepeat(elem, len) => {
+            return fresh_expr_has_blocker(elem)
+                || fresh_expr_has_blocker(len);
+        }
+        case EStruct(_, fields) => {
+            var i = 0;
+            while (i < fields.len()) {
+                if (fresh_expr_has_blocker(fields[i].value)) {
+                    return true;
+                }
+                i = i + 1;
+            }
+            return false;
+        }
+        case EParen(inner) => {
+            return fresh_expr_has_blocker(inner);
+        }
+        default => {}
+    }
+    return false;
+}
+
+/// Whether one return expression is a proven fresh object constructor or
+/// fresh-returning call (v0.5 M23C 92nd slice). Paths, fields, indexes and
+/// other aliasing expressions stay conservative.
+fn fresh_return_expr_at(expr: ast::Expr, enums: [MirEnumInfo],
+        sigs: [MirFnSig], methods: [MirMethodSig], current_self: String,
+        fresh_fns: [String], fresh_methods: [String]) -> Bool {
+    match (expr.kind) {
+        case EStruct(_, _) => { return true; }
+        case ENone => { return true; }
+        case EPath(path) => {
+            return fresh_enum_variant_path(path, enums);
         }
         case ECall(callee, _) => {
             match (callee.kind) {
                 case EPath(path) => {
                     if (path.segments.len() == 1) {
                         let name = path.segments[0].name;
-                        return name == "some" || name == "ok"
-                            || name == "err";
+                        if (name == "some" || name == "ok"
+                            || name == "err") {
+                            return true;
+                        }
+                        match (find_sig(sigs, name)) {
+                            case some(_) => {
+                                return find_symbol_index(fresh_fns, name)
+                                    >= 0;
+                            }
+                            case none => { return false; }
+                        }
                     }
                     if (path.segments.len() >= 2) {
-                        let enum_name =
-                            path.segments[path.segments.len() - 2].name;
-                        let variant =
-                            path.segments[path.segments.len() - 1].name;
-                        match (find_enum(enums, enum_name)) {
-                            case some(info) => {
-                                match (enum_variant(info, variant)) {
-                                    case some(_) => { return true; }
-                                    case none => {}
-                                }
+                        if (fresh_enum_variant_path(path, enums)) {
+                            return true;
+                        }
+                        var joined = "";
+                        var j = 0;
+                        while (j < path.segments.len()) {
+                            if (j > 0) { joined = joined + "::"; }
+                            joined = joined + path.segments[j].name;
+                            j = j + 1;
+                        }
+                        match (find_method_by_joined(methods, joined)) {
+                            case some(_) => {
+                                return find_symbol_index(fresh_methods,
+                                    joined) >= 0;
                             }
                             case none => {}
+                        }
+                        let last =
+                            path.segments[path.segments.len() - 1].name;
+                        match (find_sig(sigs, last)) {
+                            case some(_) => {
+                                return find_symbol_index(fresh_fns, last)
+                                    >= 0;
+                            }
+                            case none => {}
+                        }
+                        return false;
+                    }
+                    return false;
+                }
+                default => {}
+            }
+            return false;
+        }
+        case EMethod(receiver, method, _) => {
+            match (receiver.kind) {
+                case ESelf => {
+                    if (current_self != "") {
+                        return find_symbol_index(fresh_methods,
+                            current_self + "::" + method.name) >= 0;
+                    }
+                }
+                default => {}
+            }
+            return false;
+        }
+        case EParen(inner) => {
+            return fresh_return_expr_at(inner, enums, sigs, methods,
+                current_self, fresh_fns, fresh_methods);
+        }
+        default => {}
+    }
+    return false;
+}
+
+/// True when `body` has at least one return, no blocker and every return
+/// expression is proven fresh (v0.5 M23C 92nd slice).
+fn fresh_body_returns_fresh(body: ast::Block, enums: [MirEnumInfo],
+        sigs: [MirFnSig], methods: [MirMethodSig], current_self: String,
+        fresh_fns: [String], fresh_methods: [String]) -> Bool {
+    var out = FreshReturnScan {
+        returns: [],
+        blocker: false,
+        bad_return: false,
+    };
+    fresh_scan_block(body, &var out);
+    if (out.bad_return || out.blocker || out.returns.len() == 0) {
+        return false;
+    }
+    var i = 0;
+    while (i < out.returns.len()) {
+        if (!fresh_return_expr_at(out.returns[i], enums, sigs, methods,
+                current_self, fresh_fns, fresh_methods)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+pub struct FreshReturnFlags {
+    pub var functions: [String],
+    pub var methods: [String],
+}
+
+/// Conservatively prove which non-generic free functions and concrete impl
+/// methods always return a freshly constructed object (v0.5 M23C 92nd
+/// slice). Mirrors `DeclInfo::compute_fresh_returns`.
+pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
+        sigs: [MirFnSig], methods: [MirMethodSig]) -> FreshReturnFlags {
+    var fresh_fns: [String] = [];
+    var fresh_methods: [String] = [];
+    var changed = true;
+    while (changed) {
+        changed = false;
+        var i = 0;
+        while (i < program.decls.len()) {
+            match (program.decls[i].kind) {
+                case DFn(function) => {
+                    if (function.generics.len() == 0
+                        && find_symbol_index(fresh_fns,
+                            function.name.name) < 0) {
+                        var has_sig = false;
+                        match (find_sig(sigs, function.name.name)) {
+                            case some(_) => { has_sig = true; }
+                            case none => {}
+                        }
+                        if (has_sig && fresh_body_returns_fresh(
+                                function.body, enums, sigs, methods, "",
+                                fresh_fns, fresh_methods)) {
+                            fresh_fns.push(function.name.name);
+                            changed = true;
+                        }
+                    }
+                }
+                case DImpl(impl_params, _, self_ty, decls) => {
+                    if (generic_param_names(impl_params).len() == 0) {
+                        let type_name =
+                            type_expr_canonical_name(self_ty);
+                        if (type_name != "") {
+                            var m = 0;
+                            while (m < decls.len()) {
+                                let method = decls[m];
+                                let key = type_name + "::"
+                                    + method.name.name;
+                                if (method.generics.len() == 0
+                                    && find_symbol_index(fresh_methods,
+                                        key) < 0) {
+                                    var has_sig = false;
+                                    match (find_method_sig(methods,
+                                        type_name, method.name.name)) {
+                                        case some(_) => { has_sig = true; }
+                                        case none => {}
+                                    }
+                                    if (has_sig && fresh_body_returns_fresh(
+                                            method.body, enums, sigs,
+                                            methods, type_name, fresh_fns,
+                                            fresh_methods)) {
+                                        fresh_methods.push(key);
+                                        changed = true;
+                                    }
+                                }
+                                m = m + 1;
+                            }
                         }
                     }
                 }
                 default => {}
             }
+            i = i + 1;
         }
-        case EParen(inner) => { return fresh_object_expr(inner, enums); }
-        default => {}
     }
-    return false;
+    return FreshReturnFlags {
+        functions: fresh_fns,
+        methods: fresh_methods,
+    };
 }
 
 pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig],
@@ -6557,6 +6881,103 @@ pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig],
 }
 
 impl MirLower {
+
+/// True when `expr` directly constructs a fresh struct/enum object that a
+/// binding can own (v0.5 M23C 41st slice), or calls a same-module function or
+/// method proven to always return a fresh object (v0.5 M23C 92nd slice).
+/// Unproven user calls and method results stay excluded because they may
+/// return a parameter alias.
+pub fn fresh_object_expr(self: &Self, expr: ast::Expr) -> Bool {
+    match (expr.kind) {
+        case EStruct(_, _) => { return true; }
+        case ENone => { return true; }
+        case EPath(path) => {
+            return fresh_enum_variant_path(path, self.enums);
+        }
+        case ECall(callee, _) => {
+            match (callee.kind) {
+                case EPath(path) => {
+                    if (path.segments.len() == 1) {
+                        let name = path.segments[0].name;
+                        if (name == "some" || name == "ok"
+                            || name == "err") {
+                            return true;
+                        }
+                        if (self.find_var_index(name) >= 0) {
+                            return false;
+                        }
+                        match (find_sig(self.sigs, name)) {
+                            case some(sig) => { return sig.fresh; }
+                            case none => {}
+                        }
+                        return false;
+                    }
+                    if (path.segments.len() >= 2) {
+                        if (fresh_enum_variant_path(path, self.enums)) {
+                            return true;
+                        }
+                        var joined = "";
+                        var j = 0;
+                        while (j < path.segments.len()) {
+                            if (j > 0) { joined = joined + "::"; }
+                            joined = joined + path.segments[j].name;
+                            j = j + 1;
+                        }
+                        match (find_method_by_joined(self.methods, joined)) {
+                            case some(sig) => { return sig.fresh; }
+                            case none => {}
+                        }
+                        let last =
+                            path.segments[path.segments.len() - 1].name;
+                        if (self.find_var_index(last) >= 0) {
+                            return false;
+                        }
+                        match (find_sig(self.sigs, last)) {
+                            case some(sig) => { return sig.fresh; }
+                            case none => {}
+                        }
+                        return false;
+                    }
+                    return false;
+                }
+                default => {}
+            }
+            return false;
+        }
+        case EMethod(receiver, method, _) => {
+            match (self.expr_ty(receiver, none)) {
+                case some(ty) => {
+                    let ty_name = render_mir_ty_name(ty);
+                    match (find_method_sig(self.methods, ty_name,
+                            method.name)) {
+                        case some(sig) => { return sig.fresh; }
+                        case none => {}
+                    }
+                }
+                case none => {}
+            }
+            match (receiver.kind) {
+                case ESelf => {
+                    if (self.self_type != "") {
+                        match (find_method_sig(self.methods,
+                                self.self_type, method.name)) {
+                            case some(sig) => { return sig.fresh; }
+                            case none => {}
+                        }
+                    }
+                }
+                default => {}
+            }
+            return false;
+        }
+        case EParen(inner) => {
+            return self.fresh_object_expr(inner);
+        }
+        default => {}
+    }
+    return false;
+}
+
 
 pub fn expr_ty(self: &Self, expr: ast::Expr, hint: mir::MirTy?) -> mir::MirTy? {
     match (expr.kind) {
@@ -9083,7 +9504,7 @@ pub fn lower_option_method(
     if (self.capture_payload_enum && args.len() == 0
         && (method.name == "unwrap" || method.name == "unwrap_err")
         && self.is_option_result_expr(receiver)
-        && fresh_object_expr(receiver, self.enums)) {
+        && self.fresh_object_expr(receiver)) {
         self.captured_payload_enum = value;
     }
     if (args.len() == 0
@@ -9175,7 +9596,7 @@ pub fn lower_option_method(
         // statements and chained receivers keep their capture path unchanged.
         if (!self.capture_payload_enum && args.len() == 0
             && self.is_option_result_expr(receiver)
-            && fresh_object_expr(receiver, self.enums)) {
+            && self.fresh_object_expr(receiver)) {
             self.std_call_void("tess_free", [value]);
         }
         return some(dst);
@@ -9530,6 +9951,7 @@ pub fn lower_user_method(
         symbol: "",
         params: [],
         ret: mir::MirTy::MUnit,
+        fresh: false,
     };
     var found = false;
     match (find_method_sig(self.methods, render_mir_ty_name(receiver_ty),
@@ -9594,7 +10016,7 @@ pub fn lower_try(self: &var Self, expr: ast::Expr, inner: ast::Expr) -> Int? {
     // (v0.5 M23C 74th slice). The ok path releases it after the payload
     // cleanups; the err path returns the enum value to the caller.
     if (self.capture_payload_enum && self.is_option_result_expr(inner)
-        && fresh_object_expr(inner, self.enums)) {
+        && self.fresh_object_expr(inner)) {
         self.captured_payload_enum = value;
     }
     var value_ty = mir::MirTy::MUnit;
@@ -9657,7 +10079,7 @@ pub fn lower_try(self: &var Self, expr: ast::Expr, inner: ast::Expr) -> Int? {
     // 81st slice). The error path transfers the enum value to the caller and
     // must not release it.
     if (!self.capture_payload_enum && self.is_option_result_expr(inner)
-        && fresh_object_expr(inner, self.enums)) {
+        && self.fresh_object_expr(inner)) {
         self.std_call_void("tess_free", [value]);
     }
     return some(payload);
@@ -12976,7 +13398,7 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
                     // tree, direct array shells and the object block itself
                     // (v0.5 M23C 72nd slice). Call results and projections
                     // stay leak-safe.
-                    if (fresh_object_expr(item, self.enums)) {
+                    if (self.fresh_object_expr(item)) {
                         match (self.expr_ty(item, none)) {
                             case some(ty) => {
                                 if (is_object_value_ty(ty)) {
@@ -13145,7 +13567,7 @@ pub fn lower_let(
                     // A fresh constructor block is owned by this binding; a
                     // borrowed alias never frees its source (v0.5 M23C 41st
                     // slice).
-                    let owned_obj = fresh_object_expr(value, self.enums)
+                    let owned_obj = self.fresh_object_expr(value)
                         && is_object_value_ty(actual);
                     if (is_object_value_ty(actual) && !owned_obj) {
                         match (direct_path_name(value)) {
@@ -13448,7 +13870,7 @@ pub fn lower_assign(
                         } else if (target_name != "") {
                             let index = self.find_var_index(target_name);
                             if (index >= 0) {
-                                let owned_obj = fresh_object_expr(value, self.enums)
+                                let owned_obj = self.fresh_object_expr(value)
                                     && is_object_value_ty(place.ty);
                                 if (is_object_value_ty(place.ty) && !owned_obj) {
                                     match (direct_path_name(value)) {
@@ -16019,6 +16441,7 @@ pub fn collect_sigs(program: ast::Program) -> [MirFnSig] {
                                 name: function.name.name,
                                 params: params,
                                 ret: ret,
+                                fresh: false,
                             });
                         }
                     }
@@ -16262,8 +16685,26 @@ pub fn lower_program_impl_ex(
     let structs = collect_structs(program);
     let enums = collect_enums(program);
     let consts = collect_consts(program);
-    let sigs = collect_sigs(program);
-    let methods = collect_methods(program, structs, enums);
+    var sigs = collect_sigs(program);
+    var methods = collect_methods(program, structs, enums);
+    let fresh_flags = compute_fresh_returns(program, enums, sigs, methods);
+    var fresh_sig_i = 0;
+    while (fresh_sig_i < sigs.len()) {
+        if (find_symbol_index(fresh_flags.functions, sigs[fresh_sig_i].name)
+                >= 0) {
+            sigs[fresh_sig_i].fresh = true;
+        }
+        fresh_sig_i = fresh_sig_i + 1;
+    }
+    var fresh_method_i = 0;
+    while (fresh_method_i < methods.len()) {
+        let fresh_key = methods[fresh_method_i].type_name + "::"
+            + methods[fresh_method_i].name;
+        if (find_symbol_index(fresh_flags.methods, fresh_key) >= 0) {
+            methods[fresh_method_i].fresh = true;
+        }
+        fresh_method_i = fresh_method_i + 1;
+    }
     let generic_fns = collect_generic_fns(program);
     let generic_methods = collect_generic_methods(program);
     let trait_defaults = collect_trait_defaults(program);

@@ -1,0 +1,60 @@
+// v0.5 M23C 92nd slice memory fixture: each iteration discards a large
+// freshly constructed object returned by a proven-fresh function. Releasing
+// the returned object block after the discarded call keeps 1M iterations
+// under 128 MiB.
+
+struct Blob {
+    a0: Int,
+    a1: Int,
+    a2: Int,
+    a3: Int,
+    a4: Int,
+    a5: Int,
+    a6: Int,
+    a7: Int,
+    a8: Int,
+    a9: Int,
+    a10: Int,
+    a11: Int,
+    a12: Int,
+    a13: Int,
+    a14: Int,
+    a15: Int,
+    a16: Int,
+    a17: Int,
+    a18: Int,
+    a19: Int,
+    a20: Int,
+    a21: Int,
+    a22: Int,
+    a23: Int,
+    a24: Int,
+    a25: Int,
+    a26: Int,
+    a27: Int,
+    a28: Int,
+    a29: Int,
+    a30: Int,
+    a31: Int
+}
+
+fn blob(v: Int) -> Blob {
+    return Blob {
+        a0: v, a1: v, a2: v, a3: v, a4: v, a5: v, a6: v, a7: v,
+        a8: v, a9: v, a10: v, a11: v, a12: v, a13: v, a14: v, a15: v,
+        a16: v, a17: v, a18: v, a19: v, a20: v, a21: v, a22: v, a23: v,
+        a24: v, a25: v, a26: v, a27: v, a28: v, a29: v, a30: v, a31: v
+    };
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        blob(i);
+        sum += i;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

@@ -356,6 +356,13 @@ struct DeclInfo {
     aliases: BTreeMap<String, TypeExpr>,
     /// Trait declarations with default method bodies (v0.5 M23C 35th slice).
     traits: BTreeMap<String, TraitDef>,
+    /// Non-generic free functions whose every return expression produces a
+    /// freshly constructed object (v0.5 M23C 92nd slice).
+    fresh_functions: HashSet<String>,
+    /// Concrete `impl` methods (`Type::method` keys) whose every return
+    /// expression produces a freshly constructed object (v0.5 M23C 92nd
+    /// slice).
+    fresh_methods: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -603,7 +610,186 @@ impl DeclInfo {
                 _ => {}
             }
         }
+        info.compute_fresh_returns(program);
         info
+    }
+
+    /// Conservatively prove which non-generic free functions and concrete
+    /// `impl` methods always return a freshly constructed object (v0.5 M23C
+    /// 92nd slice). A function qualifies only when it has at least one
+    /// explicit `return`, every return expression is a fresh constructor,
+    /// fresh-returning call or `self` method call, and the body contains no
+    /// `?`/unsafe block that could return an aliased or non-local value. The
+    /// fixed point lets wrapper functions delegate to already-proven
+    /// callees; alias/projection/`?` returns stay leak-safe.
+    fn compute_fresh_returns(&mut self, program: &Program) {
+        let mut fresh_fns: HashSet<String> = HashSet::new();
+        let mut fresh_methods: HashSet<String> = HashSet::new();
+        loop {
+            let mut changed = false;
+            for decl in &program.decls {
+                match decl {
+                    Decl::Fn(function) if function.generics.is_none() => {
+                        let name = function.name.name.clone();
+                        if self.functions.get(&name) != Some(&false)
+                            || fresh_fns.contains(&name)
+                        {
+                            continue;
+                        }
+                        if self.fn_body_returns_fresh(
+                            &function.body,
+                            None,
+                            &fresh_fns,
+                            &fresh_methods,
+                        ) {
+                            fresh_fns.insert(name);
+                            changed = true;
+                        }
+                    }
+                    Decl::Impl(implementation) if implementation.generics.is_none() => {
+                        let Some(self_name) = type_expr_name(&implementation.self_ty)
+                        else {
+                            continue;
+                        };
+                        for method in &implementation.methods {
+                            if method.generics.is_some() {
+                                continue;
+                            }
+                            let key = format!("{self_name}::{}", method.name.name);
+                            if !self.methods.contains_key(&key)
+                                || fresh_methods.contains(&key)
+                            {
+                                continue;
+                            }
+                            if self.fn_body_returns_fresh(
+                                &method.body,
+                                Some(&self_name),
+                                &fresh_fns,
+                                &fresh_methods,
+                            ) {
+                                fresh_methods.insert(key);
+                                changed = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.fresh_functions = fresh_fns;
+        self.fresh_methods = fresh_methods;
+    }
+
+    /// True when `body` has at least one return, no blocker and every return
+    /// expression is proven fresh (v0.5 M23C 92nd slice).
+    fn fn_body_returns_fresh(
+        &self,
+        body: &Block,
+        self_type: Option<&str>,
+        fresh_fns: &HashSet<String>,
+        fresh_methods: &HashSet<String>,
+    ) -> bool {
+        let mut returns = Vec::new();
+        let mut bad_return = false;
+        let mut blocker = false;
+        collect_fn_returns(body, &mut returns, &mut bad_return, &mut blocker);
+        if bad_return || blocker || returns.is_empty() {
+            return false;
+        }
+        returns.iter().all(|expr| {
+            self.fresh_return_expr(expr, self_type, fresh_fns, fresh_methods)
+        })
+    }
+
+    /// Whether one return expression is a proven fresh object constructor or
+    /// fresh-returning call (v0.5 M23C 92nd slice). Paths, fields, indexes and
+    /// other aliasing expressions stay conservative.
+    fn fresh_return_expr(
+        &self,
+        expr: &Expr,
+        self_type: Option<&str>,
+        fresh_fns: &HashSet<String>,
+        fresh_methods: &HashSet<String>,
+    ) -> bool {
+        match &expr.kind {
+            ExprKind::StructLiteral { .. } | ExprKind::None => true,
+            ExprKind::Path(path) => {
+                if path.segments.len() < 2 {
+                    return false;
+                }
+                let enum_name =
+                    path.segments[path.segments.len() - 2].name.clone();
+                let variant =
+                    path.segments.last().map(|ident| ident.name.clone());
+                variant
+                    .map(|variant| {
+                        self.enum_tag(&enum_name, &variant).is_some()
+                    })
+                    .unwrap_or(false)
+            }
+            ExprKind::Call { callee, .. } => {
+                let ExprKind::Path(path) = &callee.kind else {
+                    return false;
+                };
+                if path.segments.len() == 1 {
+                    let name = path.segments[0].name.as_str();
+                    if matches!(name, "some" | "ok" | "err") {
+                        return true;
+                    }
+                    return self.functions.get(name) == Some(&false)
+                        && fresh_fns.contains(name);
+                }
+                if path.segments.len() >= 2 {
+                    let enum_name =
+                        path.segments[path.segments.len() - 2].name.clone();
+                    let variant =
+                        path.segments.last().map(|ident| ident.name.clone());
+                    if variant
+                        .map(|variant| {
+                            self.enum_tag(&enum_name, &variant).is_some()
+                        })
+                        .unwrap_or(false)
+                    {
+                        return true;
+                    }
+                    let joined = path
+                        .segments
+                        .iter()
+                        .map(|segment| segment.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    if self.methods.contains_key(&joined) {
+                        return fresh_methods.contains(&joined);
+                    }
+                    let last = path
+                        .segments
+                        .last()
+                        .map(|segment| segment.name.as_str())
+                        .unwrap_or_default();
+                    return self.functions.get(last) == Some(&false)
+                        && fresh_fns.contains(last);
+                }
+                false
+            }
+            ExprKind::MethodCall {
+                receiver, method, ..
+            } => {
+                if matches!(&receiver.kind, ExprKind::SelfExpr) {
+                    if let Some(self_type) = self_type {
+                        return fresh_methods
+                            .contains(&format!("{self_type}::{}", method.name));
+                    }
+                }
+                false
+            }
+            ExprKind::Paren(inner) => {
+                self.fresh_return_expr(inner, self_type, fresh_fns, fresh_methods)
+            }
+            _ => false,
+        }
     }
 
     /// Look up a struct declaration by canonical type name, stripping both
@@ -655,6 +841,140 @@ impl DeclInfo {
             ("Result", "Err" | "err") => Some(1),
             _ => None,
         }
+    }
+}
+
+/// Collect explicit `return` expressions from a function body plus whether
+/// the body contains a blocker (`?`/unsafe/lambda-adjacent escapes) that
+/// prevents proving a fresh return (v0.5 M23C 92nd slice).
+fn collect_fn_returns<'a>(
+    block: &'a Block,
+    returns: &mut Vec<&'a Expr>,
+    bad_return: &mut bool,
+    blocker: &mut bool,
+) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let(item) => {
+                if expr_has_blocker(&item.value) {
+                    *blocker = true;
+                }
+            }
+            Stmt::Expr(item) => {
+                if expr_has_blocker(&item.expr) {
+                    *blocker = true;
+                }
+            }
+            Stmt::Assign(item) => {
+                if expr_has_blocker(&item.target) || expr_has_blocker(&item.value) {
+                    *blocker = true;
+                }
+            }
+            Stmt::If(item) => collect_if_returns(item, returns, bad_return, blocker),
+            Stmt::While(item) => {
+                if expr_has_blocker(&item.cond) {
+                    *blocker = true;
+                }
+                collect_fn_returns(&item.body, returns, bad_return, blocker);
+            }
+            Stmt::For(item) => {
+                if expr_has_blocker(&item.iter) {
+                    *blocker = true;
+                }
+                if let Some(end) = &item.range_end {
+                    if expr_has_blocker(end) {
+                        *blocker = true;
+                    }
+                }
+                collect_fn_returns(&item.body, returns, bad_return, blocker);
+            }
+            Stmt::Match(item) => {
+                if expr_has_blocker(&item.scrutinee) {
+                    *blocker = true;
+                }
+                for arm in &item.arms {
+                    collect_fn_returns(&arm.body, returns, bad_return, blocker);
+                }
+            }
+            Stmt::Return(item) => match &item.value {
+                Some(value) => {
+                    if expr_has_blocker(value) {
+                        *blocker = true;
+                    }
+                    returns.push(value);
+                }
+                None => *bad_return = true,
+            },
+            Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::Block(block) => {
+                collect_fn_returns(block, returns, bad_return, blocker);
+            }
+        }
+    }
+}
+
+fn collect_if_returns<'a>(
+    item: &'a IfStmt,
+    returns: &mut Vec<&'a Expr>,
+    bad_return: &mut bool,
+    blocker: &mut bool,
+) {
+    if expr_has_blocker(&item.cond) {
+        *blocker = true;
+    }
+    collect_fn_returns(&item.then_block, returns, bad_return, blocker);
+    match &item.else_branch {
+        Some(ElseBranch::ElseIf(nested)) => {
+            collect_if_returns(nested, returns, bad_return, blocker);
+        }
+        Some(ElseBranch::Else(block)) => {
+            collect_fn_returns(block, returns, bad_return, blocker);
+        }
+        None => {}
+    }
+}
+
+/// True when an expression contains `?` or an unsafe block whose control
+/// flow is not modelled by the fresh-return scan (v0.5 M23C 92nd slice).
+fn expr_has_blocker(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Try(_) | ExprKind::UnsafeBlock(_) => true,
+        ExprKind::Call { callee, args } => {
+            expr_has_blocker(callee) || args.iter().any(expr_has_blocker)
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_has_blocker(receiver) || args.iter().any(expr_has_blocker)
+        }
+        ExprKind::Field { receiver, .. } => expr_has_blocker(receiver),
+        ExprKind::Index { target, index } => {
+            expr_has_blocker(target) || expr_has_blocker(index)
+        }
+        ExprKind::Unary { operand, .. } => expr_has_blocker(operand),
+        ExprKind::Binary { left, right, .. } => {
+            expr_has_blocker(left) || expr_has_blocker(right)
+        }
+        ExprKind::Cast { expr, .. } => expr_has_blocker(expr),
+        ExprKind::Array(items) => items.iter().any(expr_has_blocker),
+        ExprKind::ArrayRepeat { elem, len } => {
+            expr_has_blocker(elem) || expr_has_blocker(len)
+        }
+        ExprKind::StructLiteral { fields, .. } => {
+            fields.iter().any(|field| expr_has_blocker(&field.value))
+        }
+        ExprKind::Paren(inner) => expr_has_blocker(inner),
+        // Lambda bodies lower to separate functions; their `?`/returns do not
+        // affect the enclosing function.
+        ExprKind::Lambda { .. }
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Char(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Unit
+        | ExprKind::None
+        | ExprKind::SelfExpr
+        | ExprKind::Path(_)
+        | ExprKind::Error => false,
     }
 }
 
@@ -7508,10 +7828,17 @@ impl<'a> Lowerer<'a> {
                     return false;
                 };
                 if path.segments.len() == 1 {
-                    return matches!(
-                        path.segments[0].name.as_str(),
-                        "some" | "ok" | "err"
-                    );
+                    let name = path.segments[0].name.as_str();
+                    if matches!(name, "some" | "ok" | "err") {
+                        return true;
+                    }
+                    // A same-module function proven to always return a fresh
+                    // object transfers ownership to the caller (v0.5 M23C
+                    // 92nd slice); a local binding shadowing the name stays
+                    // borrowed.
+                    return self.lookup_var(name).is_none()
+                        && self.decls.functions.get(name) == Some(&false)
+                        && self.decls.fresh_functions.contains(name);
                 }
                 if path.segments.len() >= 2 {
                     let enum_name =
@@ -7520,11 +7847,60 @@ impl<'a> Lowerer<'a> {
                         .segments
                         .last()
                         .map(|ident| ident.name.clone());
-                    return variant
+                    if variant
                         .map(|variant| {
                             self.decls.enum_tag(&enum_name, &variant).is_some()
                         })
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                    {
+                        return true;
+                    }
+                    let joined = path
+                        .segments
+                        .iter()
+                        .map(|segment| segment.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    if self.decls.methods.contains_key(&joined) {
+                        return self.decls.fresh_methods.contains(&joined);
+                    }
+                    let last = path
+                        .segments
+                        .last()
+                        .map(|segment| segment.name.as_str())
+                        .unwrap_or_default();
+                    return self.lookup_var(last).is_none()
+                        && self.decls.functions.get(last) == Some(&false)
+                        && self.decls.fresh_functions.contains(last);
+                }
+                false
+            }
+            ExprKind::MethodCall {
+                receiver, method, ..
+            } => {
+                // A user method proven to always return a fresh object hands
+                // ownership to the caller (v0.5 M23C 92nd slice); built-in and
+                // unproven methods stay leak-safe.
+                if let Some(ty) = self.expr_ty(receiver, None) {
+                    let symbol_ty = render_mir_ty_name(&ty);
+                    if self
+                        .decls
+                        .fresh_methods
+                        .contains(&format!("{symbol_ty}::{}", method.name))
+                    {
+                        return true;
+                    }
+                }
+                if matches!(&receiver.kind, ExprKind::SelfExpr) {
+                    if let Some(self_type) = &self.self_type {
+                        if self
+                            .decls
+                            .fresh_methods
+                            .contains(&format!("{self_type}::{}", method.name))
+                        {
+                            return true;
+                        }
+                    }
                 }
                 false
             }

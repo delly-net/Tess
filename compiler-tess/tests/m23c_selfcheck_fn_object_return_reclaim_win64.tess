@@ -1,0 +1,46 @@
+/// M23C ninety-second-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/fn_object_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 92nd slice: same-module functions and methods proven to always\n// return a freshly constructed object transfer ownership to the caller, so\n// discarded calls release the object block and bindings release it at scope\n// exit. Alias/borrowed returns keep their leak-safe boundary.\n\nstruct Point {\n    x: Int,\n    y: Int\n}\n\nstruct Boxed {\n    inner: Point\n}\n\nfn make(v: Int) -> Point {\n    return Point { x: v, y: v + 1 };\n}\n\nfn forward(v: Int) -> Point {\n    return make(v + 10);\n}\n\nfn wrap(v: Int) -> Boxed {\n    return Boxed { inner: make(v) };\n}\n\nfn alias(p: Point) -> Point {\n    return p;\n}\n\nfn maybe(v: Int) -> Option<Point> {\n    return some(Point { x: v, y: v + 2 });\n}\n\nimpl Point {\n    fn shifted(self: &Self, d: Int) -> Point {\n        return Point { x: self.x + d, y: self.y + d };\n    }\n\n    fn via_self(self: &Self, d: Int) -> Point {\n        return self.shifted(d);\n    }\n}\n\nfn main() -> Unit {\n    // Discarded fresh call result is freed; construction still works.\n    make(1);\n    print(format(\"discard {}\\n\", make(2).x));\n\n    // A binding initialized from a proven fresh call owns and releases it.\n    let p = make(3);\n    print(format(\"bind {} {}\\n\", p.x, p.y));\n\n    // Wrapper delegation through the fixed point.\n    let f = forward(4);\n    print(format(\"forward {} {}\\n\", f.x, f.y));\n\n    // Nested fresh object stored in a struct literal is released with the\n    // owning binding.\n    let b = wrap(5);\n    print(format(\"wrap {} {}\\n\", b.inner.x, b.inner.y));\n\n    // Fresh-returning methods and self-delegation.\n    let s = p.shifted(10);\n    let v = p.via_self(20);\n    print(format(\"method {} {} {} {}\\n\", s.x, s.y, v.x, v.y));\n\n    // Discarded method results are freed; the borrowed receiver stays valid.\n    p.shifted(1);\n    p.via_self(2);\n    print(format(\"receiver {} {}\\n\", p.x, p.y));\n\n    // Fresh Option return with an object payload.\n    let o = maybe(7);\n    print(format(\"option {}\\n\", o.unwrap().x));\n    maybe(8);\n    print(format(\"option_discard {}\\n\", maybe(9).unwrap().x));\n\n    // Alias-returning functions stay unowned: discarding or binding the\n    // result must never free the caller's source object.\n    alias(p);\n    let q = alias(p);\n    print(format(\"alias {} {}\\n\", q.x, p.y));\n\n    // Fresh literals keep their existing ownership path.\n    let lit = Point { x: 30, y: 40 };\n    print(format(\"lit {} {}\\n\", lit.x, lit.y));\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

@@ -1,0 +1,91 @@
+// v0.5 M23C 92nd slice: same-module functions and methods proven to always
+// return a freshly constructed object transfer ownership to the caller, so
+// discarded calls release the object block and bindings release it at scope
+// exit. Alias/borrowed returns keep their leak-safe boundary.
+
+struct Point {
+    x: Int,
+    y: Int
+}
+
+struct Boxed {
+    inner: Point
+}
+
+fn make(v: Int) -> Point {
+    return Point { x: v, y: v + 1 };
+}
+
+fn forward(v: Int) -> Point {
+    return make(v + 10);
+}
+
+fn wrap(v: Int) -> Boxed {
+    return Boxed { inner: make(v) };
+}
+
+fn alias(p: Point) -> Point {
+    return p;
+}
+
+fn maybe(v: Int) -> Option<Point> {
+    return some(Point { x: v, y: v + 2 });
+}
+
+impl Point {
+    fn shifted(self: &Self, d: Int) -> Point {
+        return Point { x: self.x + d, y: self.y + d };
+    }
+
+    fn via_self(self: &Self, d: Int) -> Point {
+        return self.shifted(d);
+    }
+}
+
+fn main() -> Unit {
+    // Discarded fresh call result is freed; construction still works.
+    make(1);
+    print(format("discard {}\n", make(2).x));
+
+    // A binding initialized from a proven fresh call owns and releases it.
+    let p = make(3);
+    print(format("bind {} {}\n", p.x, p.y));
+
+    // Wrapper delegation through the fixed point.
+    let f = forward(4);
+    print(format("forward {} {}\n", f.x, f.y));
+
+    // Nested fresh object stored in a struct literal is released with the
+    // owning binding.
+    let b = wrap(5);
+    print(format("wrap {} {}\n", b.inner.x, b.inner.y));
+
+    // Fresh-returning methods and self-delegation.
+    let s = p.shifted(10);
+    let v = p.via_self(20);
+    print(format("method {} {} {} {}\n", s.x, s.y, v.x, v.y));
+
+    // Discarded method results are freed; the borrowed receiver stays valid.
+    p.shifted(1);
+    p.via_self(2);
+    print(format("receiver {} {}\n", p.x, p.y));
+
+    // Fresh Option return with an object payload.
+    let o = maybe(7);
+    print(format("option {}\n", o.unwrap().x));
+    maybe(8);
+    print(format("option_discard {}\n", maybe(9).unwrap().x));
+
+    // Alias-returning functions stay unowned: discarding or binding the
+    // result must never free the caller's source object.
+    alias(p);
+    let q = alias(p);
+    print(format("alias {} {}\n", q.x, p.y));
+
+    // Fresh literals keep their existing ownership path.
+    let lit = Point { x: 30, y: 40 };
+    print(format("lit {} {}\n", lit.x, lit.y));
+
+    print("done\n");
+    return;
+}
