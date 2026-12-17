@@ -1,0 +1,16 @@
+// v0.5 M23C 84th slice memory fixture: each iteration reads scalar elements
+// from fresh array literals with `get`. Releasing the temporary receiver
+// shells and buffers keeps 1M iterations under the 128 MiB cap.
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = [1, 2, 3].get(1).unwrap();
+        let b = [4, 5].get(0).unwrap();
+        sum += a + b;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

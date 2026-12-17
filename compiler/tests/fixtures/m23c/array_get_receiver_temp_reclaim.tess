@@ -1,0 +1,68 @@
+// v0.5 M23C 84th slice: built-in array `get` releases a caller-owned temporary
+// receiver's 16-byte shell and buffer reference once the method returns when
+// the element type is a scalar, `String` or function pointer (the `Option`
+// payload is a copied value/handle, never an alias into receiver-reclaimed
+// memory). Nested arrays, `Map` and aggregate elements stay leak-safe; borrowed
+// locals stay owned by their bindings.
+
+import std::map;
+import std::vec;
+
+fn make_ints() -> [Int] {
+    return [5, 6, 7];
+}
+
+fn make_rows() -> [[Int]] {
+    return [[1, 2], [3, 4]];
+}
+
+fn make_strings() -> [String] {
+    return ["ab", "cde"];
+}
+
+fn main() -> Unit {
+    // Fresh array literal receiver with scalar elements.
+    let literal = [10, 20, 30].get(1).unwrap();
+    let missing = [10, 20].get(5).is_none();
+    print(format("literal {} {}\n", literal, missing));
+
+    // Direct call result as receiver.
+    let called = make_ints().get(2).unwrap();
+    print(format("call {}\n", called));
+
+    // Fresh temporary Option/Result payload extraction as receiver.
+    let extracted = some([4, 5]).unwrap().get(0).unwrap();
+    print(format("extract {}\n", extracted));
+
+    // String elements: only the 16-byte shell is freed; the process-lifetime
+    // buffer keeps the string handles valid.
+    let text = ["ab", "cde"].get(1).unwrap();
+    let called_text = make_strings().get(0).unwrap();
+    let inline_text = ["x", "yz"].get(0).unwrap();
+    print(format("string {} {} {}\n", text, called_text, inline_text));
+
+    // Module-qualified std::vec::get releases the fresh receiver too.
+    let from_vec = vec::get([4, 5, 6], 1).unwrap();
+    print(format("vec {}\n", from_vec));
+
+    // Borrowed local receivers stay owned by their bindings.
+    let local = [7, 8, 9];
+    let borrowed = local.get(2).unwrap();
+    print(format("borrow {} {}\n", borrowed, local[0]));
+
+    // Nested array elements may alias buffer-owned shells, so the temporary
+    // receiver is not released and the payload stays usable.
+    let row = make_rows().get(1).unwrap();
+    let literal_row = [[1, 2], [3, 4]].get(0).unwrap();
+    print(format("nested {} {} {}\n", row.len(), row[0], literal_row.len()));
+
+    // Map elements may alias the element map released with the buffer, so the
+    // temporary receiver is not released and the borrowed map stays valid.
+    let m: Map<Int, Int> = Map::new();
+    m.insert(1, 11);
+    let got = [m].get(0).unwrap();
+    print(format("map {} {}\n", got.get(1).unwrap(), m.get(1).unwrap()));
+
+    print("done\n");
+    return;
+}

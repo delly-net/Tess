@@ -102,6 +102,19 @@ pub fn releases_array_buffer_ty(ty: mir::MirTy) -> Bool {
     }
 }
 
+/// Whether `get` on a temporary array of type `ty` may release the receiver
+/// after the call (v0.5 M23C 84th slice). Mirrors
+/// `compiler/src/lower.rs::array_get_release_safe`: scalar, `String` and
+/// function-pointer elements are copied payloads that never alias the memory
+/// reclaimed by `release_array_temp`; nested arrays, `Map` and aggregate
+/// elements stay leak-safe.
+pub fn array_get_release_safe(ty: mir::MirTy) -> Bool {
+    match (array_element_ty(ty)) {
+        case some(elem) => { return is_scalar_mir_ty(elem); }
+        case none => { return false; }
+    }
+}
+
 /// True when `expr` directly constructs a fresh array literal whose 16-byte
 /// shell the binding can take over without cloning (v0.5 M23C 43rd slice).
 /// Direct call results are handled by `owned_call_array_expr` /
@@ -8732,6 +8745,10 @@ pub fn lower_array_method(
         let load_addr = self.emit_stack_addr(slot, ret);
         let dst = self.temp();
         self.emit(mir::MirInstr::ILoad(dst, ret, load_addr));
+        if (self.fresh_array_shell_expr(receiver)
+            && array_get_release_safe(info.dispatch_ty)) {
+            self.release_array_temp(value, info.dispatch_ty);
+        }
         return some(dst);
     }
     // `arr.sort()`: kind is fixed by the element type (String=2,

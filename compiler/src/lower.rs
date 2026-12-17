@@ -6082,20 +6082,29 @@ impl<'a> Lowerer<'a> {
                 }
             }
             // Release a caller-owned temporary array receiver once a built-in
-            // array method returns (v0.5 M23C 82nd/83rd slices). Fresh array
-            // literals/repeats, direct call/method results and fresh temporary
-            // Option/Result payload extractions own their 16-byte shell;
-            // `len`/`is_empty`/`contains` return only scalars, `push`/`set`/
-            // `sort` mutate in place and return Unit, `pop` moves the last
-            // element out and shrinks the buffer, and `slice` copies into a
-            // fresh shell/buffer with retained elements, so no result aliases
-            // the receiver. Borrowed paths/fields/index projections and
-            // non-fresh receivers stay owned by their bindings.
+            // array method returns (v0.5 M23C 82nd/83rd/84th slices). Fresh
+            // array literals/repeats, direct call/method results and fresh
+            // temporary Option/Result payload extractions own their 16-byte
+            // shell; `len`/`is_empty`/`contains` return only scalars, `push`/
+            // `set`/`sort` mutate in place and return Unit, `pop` moves the
+            // last element out and shrinks the buffer, and `slice` copies into
+            // a fresh shell/buffer with retained elements, so no result aliases
+            // the receiver. `get` releases only when the element is a scalar,
+            // `String` or function pointer whose payload copy never aliases
+            // receiver-reclaimed memory (84th slice); nested arrays, `Map` and
+            // aggregate elements stay leak-safe. Borrowed paths/fields/index
+            // projections and non-fresh receivers stay owned by their bindings.
             if matches!(
                 method,
                 "len" | "is_empty" | "contains" | "push" | "set" | "pop" | "sort" | "slice"
             ) && self.is_array_value(&receiver_actual)
                 && self.fresh_array_shell_expr(receiver)
+            {
+                self.release_array_temp(receiver_reg, &receiver_actual);
+            } else if method == "get"
+                && self.is_array_value(&receiver_actual)
+                && self.fresh_array_shell_expr(receiver)
+                && self.array_get_release_safe(&receiver_actual)
             {
                 self.release_array_temp(receiver_reg, &receiver_actual);
             }
@@ -6960,6 +6969,37 @@ impl<'a> Lowerer<'a> {
         for value in maps {
             self.emit_map_release_value(value);
         }
+    }
+
+    /// Whether `get` on a temporary array of type `ty` may release the
+    /// receiver after the call (v0.5 M23C 84th slice). Scalar and `String`
+    /// elements are read as value copies or string handles that never alias
+    /// the memory reclaimed by `release_array_temp` (`[String]` only frees the
+    /// 16-byte shell; its buffer and strings stay process-lifetime). Nested
+    /// arrays, `Map` elements and aggregate elements may alias buffer-owned
+    /// shells/maps or carry `Map` leaves, so those stay unreleased.
+    fn array_get_release_safe(&self, ty: &MirTy) -> bool {
+        let Some(elem) = array_element_ty(ty) else {
+            return false;
+        };
+        matches!(
+            elem,
+            MirTy::Unit
+                | MirTy::Bool
+                | MirTy::Char
+                | MirTy::I8
+                | MirTy::I16
+                | MirTy::I32
+                | MirTy::I64
+                | MirTy::U8
+                | MirTy::U16
+                | MirTy::U32
+                | MirTy::U64
+                | MirTy::F32
+                | MirTy::F64
+                | MirTy::String
+                | MirTy::FnPtr(..)
+        )
     }
 
     /// Release one caller-owned array value (v0.5 M23C 46th slice). Mirrors
@@ -9832,14 +9872,20 @@ impl<'a> Lowerer<'a> {
             expr.span,
         )?;
         // Mirror the method-call receiver release for module-qualified
-        // `std::vec` calls (v0.5 M23C 83rd slice); the bootstrap lowers both
-        // forms through `lower_array_method`, so the reference must release
-        // the same fresh temporary receiver here.
+        // `std::vec` calls (v0.5 M23C 83rd/84th slices); the bootstrap lowers
+        // both forms through `lower_array_method`, so the reference must
+        // release the same fresh temporary receiver here.
         if matches!(
             function,
             "len" | "is_empty" | "contains" | "push" | "set" | "pop" | "sort" | "slice"
         ) && self.is_array_value(&receiver_actual)
             && self.fresh_array_shell_expr(receiver)
+        {
+            self.release_array_temp(receiver_reg, &receiver_actual);
+        } else if function == "get"
+            && self.is_array_value(&receiver_actual)
+            && self.fresh_array_shell_expr(receiver)
+            && self.array_get_release_safe(&receiver_actual)
         {
             self.release_array_temp(receiver_reg, &receiver_actual);
         }
