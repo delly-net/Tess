@@ -1,0 +1,23 @@
+// v0.5 M23C 93rd slice memory fixture: each iteration discards four fresh
+// Result enum blocks returned by functions containing a fresh `?` operand.
+// Releasing the returned enum root block keeps 2.5M iterations under 128 MiB.
+
+fn try_pair(v: Int) -> Result<Int, Int> {
+    let n = ok(v)?;
+    return ok(n + 1);
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 2500000) {
+        try_pair(i);
+        try_pair(i + 1);
+        try_pair(i + 2);
+        try_pair(i + 3);
+        sum += i;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

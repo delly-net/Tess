@@ -1,0 +1,46 @@
+/// M23C ninety-third-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/try_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 93rd slice: `?` on a proven-fresh Option/Result operand transfers\n// that fresh enum block to the caller on the error path, so functions and\n// methods containing such `?` are proven fresh. Discarded and bound call\n// results release their enum root block; non-fresh `?` operands stay\n// leak-safe and block the proof.\n\nstruct Point {\n    x: Int,\n    y: Int\n}\n\nfn make_opt(v: Int) -> Option<Point> {\n    return some(Point { x: v, y: v + 1 });\n}\n\nfn try_opt(v: Int) -> Option<Point> {\n    let n = some(v)?;\n    return some(Point { x: n, y: n + 2 });\n}\n\nfn try_res(v: Int) -> Result<Int, Int> {\n    let n = ok(v)?;\n    return ok(n + 3);\n}\n\nfn fail_res(v: Int) -> Result<Int, Int> {\n    let n: Int = err(v)?;\n    return ok(n);\n}\n\nfn forward_opt(v: Int) -> Option<Point> {\n    let p = make_opt(v)?;\n    return some(Point { x: p.x + 1, y: p.y + 1 });\n}\n\nfn alias_try(p: Point) -> Result<Point, Int> {\n    let r = ok(p);\n    let q = r?;\n    return ok(q);\n}\n\nimpl Point {\n    fn bumped(self: &Self, d: Int) -> Result<Point, Int> {\n        let n = ok(d)?;\n        return ok(Point { x: self.x + n, y: self.y + n });\n    }\n}\n\nfn main() -> Unit {\n    // Option/Result fresh `?` paths: discarded and bound call results.\n    try_opt(2);\n    let o = try_opt(3);\n    print(format(\"opt {}\\n\", o.unwrap().y));\n\n    try_res(6);\n    let tr = try_res(7);\n    print(format(\"res {}\\n\", tr.unwrap()));\n\n    // `?` on a fresh `err` constructor returns early on the error path.\n    fail_res(4);\n    let fr = fail_res(5);\n    print(format(\"fail {}\\n\", fr.unwrap_err()));\n\n    // `?` on a call to an already-proven-fresh function.\n    forward_opt(9);\n    let f = forward_opt(8);\n    print(format(\"forward {}\\n\", f.unwrap().x));\n\n    // Methods with fresh `?` operands are proven fresh as well.\n    let p = Point { x: 1, y: 2 };\n    p.bumped(10);\n    let b = p.bumped(20);\n    print(format(\"method {} {}\\n\", b.unwrap().x, b.unwrap().y));\n    print(format(\"chain {}\\n\", p.bumped(30).unwrap().x));\n\n    // Borrowed local `?` operands keep the leak-safe boundary: discarding or\n    // binding the call must never free the caller's source object.\n    alias_try(p);\n    let ar = alias_try(p);\n    print(format(\"alias {} {}\\n\", p.x, ar.unwrap().x));\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

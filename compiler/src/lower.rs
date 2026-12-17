@@ -684,7 +684,7 @@ impl DeclInfo {
     }
 
     /// True when `body` has at least one return, no blocker and every return
-    /// expression is proven fresh (v0.5 M23C 92nd slice).
+    /// expression is proven fresh (v0.5 M23C 92nd/93rd slices).
     fn fn_body_returns_fresh(
         &self,
         body: &Block,
@@ -695,7 +695,19 @@ impl DeclInfo {
         let mut returns = Vec::new();
         let mut bad_return = false;
         let mut blocker = false;
-        collect_fn_returns(body, &mut returns, &mut bad_return, &mut blocker);
+        let ctx = FreshReturnCtx {
+            decls: self,
+            self_type,
+            fresh_fns,
+            fresh_methods,
+        };
+        collect_fn_returns(
+            body,
+            &mut returns,
+            &mut bad_return,
+            &mut blocker,
+            &ctx,
+        );
         if bad_return || blocker || returns.is_empty() {
             return false;
         }
@@ -705,8 +717,10 @@ impl DeclInfo {
     }
 
     /// Whether one return expression is a proven fresh object constructor or
-    /// fresh-returning call (v0.5 M23C 92nd slice). Paths, fields, indexes and
-    /// other aliasing expressions stay conservative.
+    /// fresh-returning call (v0.5 M23C 92nd/93rd slices). Paths, fields,
+    /// indexes and other aliasing expressions stay conservative. Also reused
+    /// for `?` operands: a proven fresh operand transfers its fresh enum block
+    /// to the caller on the error path.
     fn fresh_return_expr(
         &self,
         expr: &Expr,
@@ -844,61 +858,94 @@ impl DeclInfo {
     }
 }
 
+/// Context shared by the conservative fresh-return scan (v0.5 M23C 92nd/93rd
+/// slices): the declaration tables and the in-progress fresh-return sets used
+/// to classify `?` operands.
+struct FreshReturnCtx<'a> {
+    decls: &'a DeclInfo,
+    self_type: Option<&'a str>,
+    fresh_fns: &'a HashSet<String>,
+    fresh_methods: &'a HashSet<String>,
+}
+
 /// Collect explicit `return` expressions from a function body plus whether
-/// the body contains a blocker (`?`/unsafe/lambda-adjacent escapes) that
-/// prevents proving a fresh return (v0.5 M23C 92nd slice).
+/// the body contains a blocker (unsafe, or `?` on a non-fresh operand) that
+/// prevents proving a fresh return (v0.5 M23C 92nd/93rd slices).
 fn collect_fn_returns<'a>(
     block: &'a Block,
     returns: &mut Vec<&'a Expr>,
     bad_return: &mut bool,
     blocker: &mut bool,
+    ctx: &FreshReturnCtx<'_>,
 ) {
     for stmt in &block.stmts {
         match stmt {
             Stmt::Let(item) => {
-                if expr_has_blocker(&item.value) {
+                if expr_has_blocker(&item.value, ctx) {
                     *blocker = true;
                 }
             }
             Stmt::Expr(item) => {
-                if expr_has_blocker(&item.expr) {
+                if expr_has_blocker(&item.expr, ctx) {
                     *blocker = true;
                 }
             }
             Stmt::Assign(item) => {
-                if expr_has_blocker(&item.target) || expr_has_blocker(&item.value) {
+                if expr_has_blocker(&item.target, ctx)
+                    || expr_has_blocker(&item.value, ctx)
+                {
                     *blocker = true;
                 }
             }
-            Stmt::If(item) => collect_if_returns(item, returns, bad_return, blocker),
+            Stmt::If(item) => {
+                collect_if_returns(item, returns, bad_return, blocker, ctx)
+            }
             Stmt::While(item) => {
-                if expr_has_blocker(&item.cond) {
+                if expr_has_blocker(&item.cond, ctx) {
                     *blocker = true;
                 }
-                collect_fn_returns(&item.body, returns, bad_return, blocker);
+                collect_fn_returns(
+                    &item.body,
+                    returns,
+                    bad_return,
+                    blocker,
+                    ctx,
+                );
             }
             Stmt::For(item) => {
-                if expr_has_blocker(&item.iter) {
+                if expr_has_blocker(&item.iter, ctx) {
                     *blocker = true;
                 }
                 if let Some(end) = &item.range_end {
-                    if expr_has_blocker(end) {
+                    if expr_has_blocker(end, ctx) {
                         *blocker = true;
                     }
                 }
-                collect_fn_returns(&item.body, returns, bad_return, blocker);
+                collect_fn_returns(
+                    &item.body,
+                    returns,
+                    bad_return,
+                    blocker,
+                    ctx,
+                );
             }
             Stmt::Match(item) => {
-                if expr_has_blocker(&item.scrutinee) {
+                if expr_has_blocker(&item.scrutinee, ctx) {
                     *blocker = true;
                 }
                 for arm in &item.arms {
-                    collect_fn_returns(&arm.body, returns, bad_return, blocker);
+                    collect_fn_returns(
+                        &arm.body,
+                        returns,
+                        bad_return,
+                        blocker,
+                        ctx,
+                    );
                 }
             }
             Stmt::Return(item) => match &item.value {
                 Some(value) => {
-                    if expr_has_blocker(value) {
+                    if expr_has_blocker(value, ctx) {
                         *blocker = true;
                     }
                     returns.push(value);
@@ -907,7 +954,7 @@ fn collect_fn_returns<'a>(
             },
             Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::Block(block) => {
-                collect_fn_returns(block, returns, bad_return, blocker);
+                collect_fn_returns(block, returns, bad_return, blocker, ctx);
             }
         }
     }
@@ -918,50 +965,66 @@ fn collect_if_returns<'a>(
     returns: &mut Vec<&'a Expr>,
     bad_return: &mut bool,
     blocker: &mut bool,
+    ctx: &FreshReturnCtx<'_>,
 ) {
-    if expr_has_blocker(&item.cond) {
+    if expr_has_blocker(&item.cond, ctx) {
         *blocker = true;
     }
-    collect_fn_returns(&item.then_block, returns, bad_return, blocker);
+    collect_fn_returns(&item.then_block, returns, bad_return, blocker, ctx);
     match &item.else_branch {
         Some(ElseBranch::ElseIf(nested)) => {
-            collect_if_returns(nested, returns, bad_return, blocker);
+            collect_if_returns(nested, returns, bad_return, blocker, ctx);
         }
         Some(ElseBranch::Else(block)) => {
-            collect_fn_returns(block, returns, bad_return, blocker);
+            collect_fn_returns(block, returns, bad_return, blocker, ctx);
         }
         None => {}
     }
 }
 
-/// True when an expression contains `?` or an unsafe block whose control
-/// flow is not modelled by the fresh-return scan (v0.5 M23C 92nd slice).
-fn expr_has_blocker(expr: &Expr) -> bool {
+/// True when an expression contains an unsafe block or a `?` whose operand
+/// is not proven fresh (v0.5 M23C 92nd/93rd slices). A `?` on a proven-fresh
+/// `Option`/`Result` operand returns that fresh enum block on the error path,
+/// so it is a fresh return path like an explicit `return`.
+fn expr_has_blocker(expr: &Expr, ctx: &FreshReturnCtx<'_>) -> bool {
     match &expr.kind {
-        ExprKind::Try(_) | ExprKind::UnsafeBlock(_) => true,
+        ExprKind::Try(inner) => {
+            expr_has_blocker(inner, ctx)
+                || !ctx.decls.fresh_return_expr(
+                    inner,
+                    ctx.self_type,
+                    ctx.fresh_fns,
+                    ctx.fresh_methods,
+                )
+        }
+        ExprKind::UnsafeBlock(_) => true,
         ExprKind::Call { callee, args } => {
-            expr_has_blocker(callee) || args.iter().any(expr_has_blocker)
+            expr_has_blocker(callee, ctx)
+                || args.iter().any(|arg| expr_has_blocker(arg, ctx))
         }
         ExprKind::MethodCall { receiver, args, .. } => {
-            expr_has_blocker(receiver) || args.iter().any(expr_has_blocker)
+            expr_has_blocker(receiver, ctx)
+                || args.iter().any(|arg| expr_has_blocker(arg, ctx))
         }
-        ExprKind::Field { receiver, .. } => expr_has_blocker(receiver),
+        ExprKind::Field { receiver, .. } => expr_has_blocker(receiver, ctx),
         ExprKind::Index { target, index } => {
-            expr_has_blocker(target) || expr_has_blocker(index)
+            expr_has_blocker(target, ctx) || expr_has_blocker(index, ctx)
         }
-        ExprKind::Unary { operand, .. } => expr_has_blocker(operand),
+        ExprKind::Unary { operand, .. } => expr_has_blocker(operand, ctx),
         ExprKind::Binary { left, right, .. } => {
-            expr_has_blocker(left) || expr_has_blocker(right)
+            expr_has_blocker(left, ctx) || expr_has_blocker(right, ctx)
         }
-        ExprKind::Cast { expr, .. } => expr_has_blocker(expr),
-        ExprKind::Array(items) => items.iter().any(expr_has_blocker),
+        ExprKind::Cast { expr, .. } => expr_has_blocker(expr, ctx),
+        ExprKind::Array(items) => {
+            items.iter().any(|item| expr_has_blocker(item, ctx))
+        }
         ExprKind::ArrayRepeat { elem, len } => {
-            expr_has_blocker(elem) || expr_has_blocker(len)
+            expr_has_blocker(elem, ctx) || expr_has_blocker(len, ctx)
         }
-        ExprKind::StructLiteral { fields, .. } => {
-            fields.iter().any(|field| expr_has_blocker(&field.value))
-        }
-        ExprKind::Paren(inner) => expr_has_blocker(inner),
+        ExprKind::StructLiteral { fields, .. } => fields
+            .iter()
+            .any(|field| expr_has_blocker(&field.value, ctx)),
+        ExprKind::Paren(inner) => expr_has_blocker(inner, ctx),
         // Lambda bodies lower to separate functions; their `?`/returns do not
         // affect the enclosing function.
         ExprKind::Lambda { .. }

@@ -1,0 +1,84 @@
+// v0.5 M23C 93rd slice: `?` on a proven-fresh Option/Result operand transfers
+// that fresh enum block to the caller on the error path, so functions and
+// methods containing such `?` are proven fresh. Discarded and bound call
+// results release their enum root block; non-fresh `?` operands stay
+// leak-safe and block the proof.
+
+struct Point {
+    x: Int,
+    y: Int
+}
+
+fn make_opt(v: Int) -> Option<Point> {
+    return some(Point { x: v, y: v + 1 });
+}
+
+fn try_opt(v: Int) -> Option<Point> {
+    let n = some(v)?;
+    return some(Point { x: n, y: n + 2 });
+}
+
+fn try_res(v: Int) -> Result<Int, Int> {
+    let n = ok(v)?;
+    return ok(n + 3);
+}
+
+fn fail_res(v: Int) -> Result<Int, Int> {
+    let n: Int = err(v)?;
+    return ok(n);
+}
+
+fn forward_opt(v: Int) -> Option<Point> {
+    let p = make_opt(v)?;
+    return some(Point { x: p.x + 1, y: p.y + 1 });
+}
+
+fn alias_try(p: Point) -> Result<Point, Int> {
+    let r = ok(p);
+    let q = r?;
+    return ok(q);
+}
+
+impl Point {
+    fn bumped(self: &Self, d: Int) -> Result<Point, Int> {
+        let n = ok(d)?;
+        return ok(Point { x: self.x + n, y: self.y + n });
+    }
+}
+
+fn main() -> Unit {
+    // Option/Result fresh `?` paths: discarded and bound call results.
+    try_opt(2);
+    let o = try_opt(3);
+    print(format("opt {}\n", o.unwrap().y));
+
+    try_res(6);
+    let tr = try_res(7);
+    print(format("res {}\n", tr.unwrap()));
+
+    // `?` on a fresh `err` constructor returns early on the error path.
+    fail_res(4);
+    let fr = fail_res(5);
+    print(format("fail {}\n", fr.unwrap_err()));
+
+    // `?` on a call to an already-proven-fresh function.
+    forward_opt(9);
+    let f = forward_opt(8);
+    print(format("forward {}\n", f.unwrap().x));
+
+    // Methods with fresh `?` operands are proven fresh as well.
+    let p = Point { x: 1, y: 2 };
+    p.bumped(10);
+    let b = p.bumped(20);
+    print(format("method {} {}\n", b.unwrap().x, b.unwrap().y));
+    print(format("chain {}\n", p.bumped(30).unwrap().x));
+
+    // Borrowed local `?` operands keep the leak-safe boundary: discarding or
+    // binding the call must never free the caller's source object.
+    alias_try(p);
+    let ar = alias_try(p);
+    print(format("alias {} {}\n", p.x, ar.unwrap().x));
+
+    print("done\n");
+    return;
+}

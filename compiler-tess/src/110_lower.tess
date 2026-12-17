@@ -6371,63 +6371,81 @@ pub struct FreshReturnScan {
 }
 
 /// Collect explicit returns from a statement block plus blocker/bad-return
-/// flags (v0.5 M23C 92nd slice). Mirrors `collect_fn_returns`.
-fn fresh_scan_block(block: ast::Block, out: &var FreshReturnScan) -> Unit {
+/// flags (v0.5 M23C 92nd/93rd slices). Mirrors `collect_fn_returns`.
+fn fresh_scan_block(block: ast::Block, out: &var FreshReturnScan,
+        enums: [MirEnumInfo], sigs: [MirFnSig], methods: [MirMethodSig],
+        current_self: String, fresh_fns: [String],
+        fresh_methods: [String]) -> Unit {
     var i = 0;
     while (i < block.stmts.len()) {
         let stmt = block.stmts[i];
         match (stmt.kind) {
             case SLet(_, _, _, value) => {
-                if (fresh_expr_has_blocker(value)) {
+                if (fresh_expr_has_blocker(value, enums, sigs, methods,
+                        current_self, fresh_fns, fresh_methods)) {
                     out.blocker = true;
                 }
             }
             case SExpr(expr) => {
-                if (fresh_expr_has_blocker(expr)) {
+                if (fresh_expr_has_blocker(expr, enums, sigs, methods,
+                        current_self, fresh_fns, fresh_methods)) {
                     out.blocker = true;
                 }
             }
             case SAssign(target, _, value) => {
-                if (fresh_expr_has_blocker(target)
-                    || fresh_expr_has_blocker(value)) {
+                if (fresh_expr_has_blocker(target, enums, sigs, methods,
+                        current_self, fresh_fns, fresh_methods)
+                    || fresh_expr_has_blocker(value, enums, sigs, methods,
+                        current_self, fresh_fns, fresh_methods)) {
                     out.blocker = true;
                 }
             }
-            case SIf(item) => { fresh_scan_if(item, out); }
+            case SIf(item) => {
+                fresh_scan_if(item, out, enums, sigs, methods,
+                    current_self, fresh_fns, fresh_methods);
+            }
             case SWhile(cond, body) => {
-                if (fresh_expr_has_blocker(cond)) {
+                if (fresh_expr_has_blocker(cond, enums, sigs, methods,
+                        current_self, fresh_fns, fresh_methods)) {
                     out.blocker = true;
                 }
-                fresh_scan_block(body, out);
+                fresh_scan_block(body, out, enums, sigs, methods,
+                    current_self, fresh_fns, fresh_methods);
             }
             case SFor(_, iter, range_end, body) => {
-                if (fresh_expr_has_blocker(iter)) {
+                if (fresh_expr_has_blocker(iter, enums, sigs, methods,
+                        current_self, fresh_fns, fresh_methods)) {
                     out.blocker = true;
                 }
                 match (range_end) {
                     case some(end) => {
-                        if (fresh_expr_has_blocker(end)) {
+                        if (fresh_expr_has_blocker(end, enums, sigs, methods,
+                                current_self, fresh_fns, fresh_methods)) {
                             out.blocker = true;
                         }
                     }
                     case none => {}
                 }
-                fresh_scan_block(body, out);
+                fresh_scan_block(body, out, enums, sigs, methods,
+                    current_self, fresh_fns, fresh_methods);
             }
             case SMatch(scrutinee, arms) => {
-                if (fresh_expr_has_blocker(scrutinee)) {
+                if (fresh_expr_has_blocker(scrutinee, enums, sigs, methods,
+                        current_self, fresh_fns, fresh_methods)) {
                     out.blocker = true;
                 }
                 var a = 0;
                 while (a < arms.len()) {
-                    fresh_scan_block(arms[a].body, out);
+                    fresh_scan_block(arms[a].body, out, enums, sigs, methods,
+                        current_self, fresh_fns, fresh_methods);
                     a = a + 1;
                 }
             }
             case SReturn(value) => {
                 match (value) {
                     case some(expr) => {
-                        if (fresh_expr_has_blocker(expr)) {
+                        if (fresh_expr_has_blocker(expr, enums, sigs, methods,
+                                current_self, fresh_fns, fresh_methods)) {
                             out.blocker = true;
                         }
                         out.returns.push(expr);
@@ -6437,7 +6455,10 @@ fn fresh_scan_block(block: ast::Block, out: &var FreshReturnScan) -> Unit {
             }
             case SBreak => {}
             case SContinue => {}
-            case SBlock(inner) => { fresh_scan_block(inner, out); }
+            case SBlock(inner) => {
+                fresh_scan_block(inner, out, enums, sigs, methods,
+                    current_self, fresh_fns, fresh_methods);
+            }
             default => { out.bad_return = true; }
         }
         i = i + 1;
@@ -6445,16 +6466,27 @@ fn fresh_scan_block(block: ast::Block, out: &var FreshReturnScan) -> Unit {
     return;
 }
 
-fn fresh_scan_if(item: ast::IfStmt, out: &var FreshReturnScan) -> Unit {
-    if (fresh_expr_has_blocker(item.cond)) {
+fn fresh_scan_if(item: ast::IfStmt, out: &var FreshReturnScan,
+        enums: [MirEnumInfo], sigs: [MirFnSig], methods: [MirMethodSig],
+        current_self: String, fresh_fns: [String],
+        fresh_methods: [String]) -> Unit {
+    if (fresh_expr_has_blocker(item.cond, enums, sigs, methods,
+            current_self, fresh_fns, fresh_methods)) {
         out.blocker = true;
     }
-    fresh_scan_block(item.then_block, out);
+    fresh_scan_block(item.then_block, out, enums, sigs, methods,
+        current_self, fresh_fns, fresh_methods);
     match (item.else_branch) {
         case some(branch) => {
             match (branch) {
-                case EElseIf(nested) => { fresh_scan_if(nested, out); }
-                case EElse(block) => { fresh_scan_block(block, out); }
+                case EElseIf(nested) => {
+                    fresh_scan_if(nested, out, enums, sigs, methods,
+                        current_self, fresh_fns, fresh_methods);
+                }
+                case EElse(block) => {
+                    fresh_scan_block(block, out, enums, sigs, methods,
+                        current_self, fresh_fns, fresh_methods);
+                }
             }
         }
         case none => {}
@@ -6462,58 +6494,86 @@ fn fresh_scan_if(item: ast::IfStmt, out: &var FreshReturnScan) -> Unit {
     return;
 }
 
-fn fresh_expr_list_has_blocker(exprs: [ast::Expr]) -> Bool {
+fn fresh_expr_list_has_blocker(exprs: [ast::Expr], enums: [MirEnumInfo],
+        sigs: [MirFnSig], methods: [MirMethodSig], current_self: String,
+        fresh_fns: [String], fresh_methods: [String]) -> Bool {
     var i = 0;
     while (i < exprs.len()) {
-        if (fresh_expr_has_blocker(exprs[i])) { return true; }
+        if (fresh_expr_has_blocker(exprs[i], enums, sigs, methods,
+                current_self, fresh_fns, fresh_methods)) { return true; }
         i = i + 1;
     }
     return false;
 }
 
-/// True when an expression contains `?` or an unsafe block whose control
-/// flow is not modelled by the fresh-return scan (v0.5 M23C 92nd slice).
+/// True when an expression contains an unsafe block or a `?` whose operand
+/// is not proven fresh (v0.5 M23C 92nd/93rd slices). A `?` on a proven-fresh
+/// Option/Result operand transfers that fresh enum block on the error path.
 /// Lambda bodies lower to separate functions and are skipped.
-fn fresh_expr_has_blocker(expr: ast::Expr) -> Bool {
+fn fresh_expr_has_blocker(expr: ast::Expr, enums: [MirEnumInfo],
+        sigs: [MirFnSig], methods: [MirMethodSig], current_self: String,
+        fresh_fns: [String], fresh_methods: [String]) -> Bool {
     match (expr.kind) {
-        case ETry(_) => { return true; }
+        case ETry(inner) => {
+            if (fresh_expr_has_blocker(inner, enums, sigs, methods,
+                    current_self, fresh_fns, fresh_methods)) {
+                return true;
+            }
+            return !fresh_return_expr_at(inner, enums, sigs, methods,
+                current_self, fresh_fns, fresh_methods);
+        }
         case EUnsafe(_) => { return true; }
         case ECall(callee, args) => {
-            if (fresh_expr_has_blocker(callee)) { return true; }
-            return fresh_expr_list_has_blocker(args);
+            if (fresh_expr_has_blocker(callee, enums, sigs, methods,
+                    current_self, fresh_fns, fresh_methods)) { return true; }
+            return fresh_expr_list_has_blocker(args, enums, sigs, methods,
+                current_self, fresh_fns, fresh_methods);
         }
         case EMethod(receiver, _, args) => {
-            if (fresh_expr_has_blocker(receiver)) { return true; }
-            return fresh_expr_list_has_blocker(args);
+            if (fresh_expr_has_blocker(receiver, enums, sigs, methods,
+                    current_self, fresh_fns, fresh_methods)) { return true; }
+            return fresh_expr_list_has_blocker(args, enums, sigs, methods,
+                current_self, fresh_fns, fresh_methods);
         }
         case EField(receiver, _) => {
-            return fresh_expr_has_blocker(receiver);
+            return fresh_expr_has_blocker(receiver, enums, sigs, methods,
+                current_self, fresh_fns, fresh_methods);
         }
         case EIndex(target, index) => {
-            return fresh_expr_has_blocker(target)
-                || fresh_expr_has_blocker(index);
+            return fresh_expr_has_blocker(target, enums, sigs, methods,
+                    current_self, fresh_fns, fresh_methods)
+                || fresh_expr_has_blocker(index, enums, sigs, methods,
+                    current_self, fresh_fns, fresh_methods);
         }
         case EUnary(_, operand) => {
-            return fresh_expr_has_blocker(operand);
+            return fresh_expr_has_blocker(operand, enums, sigs, methods,
+                current_self, fresh_fns, fresh_methods);
         }
         case EBinary(_, left, right) => {
-            return fresh_expr_has_blocker(left)
-                || fresh_expr_has_blocker(right);
+            return fresh_expr_has_blocker(left, enums, sigs, methods,
+                    current_self, fresh_fns, fresh_methods)
+                || fresh_expr_has_blocker(right, enums, sigs, methods,
+                    current_self, fresh_fns, fresh_methods);
         }
         case ECast(inner, _, _) => {
-            return fresh_expr_has_blocker(inner);
+            return fresh_expr_has_blocker(inner, enums, sigs, methods,
+                current_self, fresh_fns, fresh_methods);
         }
         case EArray(items) => {
-            return fresh_expr_list_has_blocker(items);
+            return fresh_expr_list_has_blocker(items, enums, sigs, methods,
+                current_self, fresh_fns, fresh_methods);
         }
         case EArrayRepeat(elem, len) => {
-            return fresh_expr_has_blocker(elem)
-                || fresh_expr_has_blocker(len);
+            return fresh_expr_has_blocker(elem, enums, sigs, methods,
+                    current_self, fresh_fns, fresh_methods)
+                || fresh_expr_has_blocker(len, enums, sigs, methods,
+                    current_self, fresh_fns, fresh_methods);
         }
         case EStruct(_, fields) => {
             var i = 0;
             while (i < fields.len()) {
-                if (fresh_expr_has_blocker(fields[i].value)) {
+                if (fresh_expr_has_blocker(fields[i].value, enums, sigs,
+                        methods, current_self, fresh_fns, fresh_methods)) {
                     return true;
                 }
                 i = i + 1;
@@ -6521,7 +6581,8 @@ fn fresh_expr_has_blocker(expr: ast::Expr) -> Bool {
             return false;
         }
         case EParen(inner) => {
-            return fresh_expr_has_blocker(inner);
+            return fresh_expr_has_blocker(inner, enums, sigs, methods,
+                current_self, fresh_fns, fresh_methods);
         }
         default => {}
     }
@@ -6623,7 +6684,8 @@ fn fresh_body_returns_fresh(body: ast::Block, enums: [MirEnumInfo],
         blocker: false,
         bad_return: false,
     };
-    fresh_scan_block(body, &var out);
+    fresh_scan_block(body, &var out, enums, sigs, methods, current_self,
+        fresh_fns, fresh_methods);
     if (out.bad_return || out.blocker || out.returns.len() == 0) {
         return false;
     }
