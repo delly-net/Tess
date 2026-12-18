@@ -1,0 +1,197 @@
+// v0.5 M23C 105th/106th slices: proven fresh method calls whose receiver is a
+// `for (x in xs)` loop variable (array element type from the iterable's known
+// receiver type) or a `match` pattern binding (Option/Result some/ok/err
+// payloads and declared enum variant payloads) join the fresh-return fixed
+// point, so callers reclaim the returned temporary object. Unknown/conflicting
+// binding types, unproven methods and alias returns keep the leak-safe
+// boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+enum Wrap {
+    Full(Inner),
+    Pair(Inner, Inner),
+    Empty,
+}
+
+struct Holder {
+    pub var inner: Inner,
+    pub var items: [Inner],
+    pub var opt: Option<Inner>,
+    pub var res: Result<Inner, Inner>,
+    pub var wrap: Wrap,
+}
+
+impl Inner {
+    pub fn make(value: Int, tag: Int) -> Inner {
+        return Inner { value: value, tag: tag };
+    }
+
+    pub fn with_tag(self: &Self, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn passthrough(self: &Self, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+impl Holder {
+    pub fn make(v: Int) -> Holder {
+        return Holder {
+            inner: Inner::make(v, 1),
+            items: [Inner::make(v, 2), Inner::make(v, 3)],
+            opt: some(Inner::make(v, 4)),
+            res: err(Inner::make(v, 5)),
+            wrap: Wrap::Full(Inner::make(v, 6)),
+        };
+    }
+}
+
+fn make_items(v: Int) -> [Inner] {
+    return [Inner::make(v, 7)];
+}
+
+fn via_for_param(xs: [Inner], v: Int) -> Inner {
+    for (x in xs) {
+        return x.with_tag(v);
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_for_field(h: Holder, v: Int) -> Inner {
+    for (x in h.items) {
+        return x.with_tag(v);
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_for_literal(v: Int) -> Inner {
+    for (x in [Inner::make(v, 8), Inner::make(v, 9)]) {
+        return x.with_tag(v);
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_for_call(v: Int) -> Inner {
+    for (x in make_items(v)) {
+        return x.with_tag(v);
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_match_some(o: Option<Inner>, v: Int) -> Inner {
+    match (o) {
+        case some(x) => { return x.with_tag(v); }
+        case none => { return Inner { value: 0, tag: 0 }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_match_ok(r: Result<Inner, Int>, v: Int) -> Inner {
+    match (r) {
+        case ok(x) => { return x.with_tag(v); }
+        case err(e) => { return Inner { value: e, tag: v }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_match_err(r: Result<Int, Inner>, v: Int) -> Inner {
+    match (r) {
+        case ok(n) => { return Inner { value: n, tag: v }; }
+        case err(e) => { return e.with_tag(v); }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_match_inferred(v: Int) -> Inner {
+    let o = some(Inner::make(v, 10));
+    match (o) {
+        case some(x) => { return x.with_tag(v); }
+        case none => { return Inner { value: 0, tag: 0 }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_match_field(h: Holder, v: Int) -> Inner {
+    match (h.opt) {
+        case some(x) => { return x.with_tag(v); }
+        case none => { return Inner { value: 0, tag: 0 }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_match_enum(w: Wrap, v: Int) -> Inner {
+    match (w) {
+        case Full(x) => { return x.with_tag(v); }
+        case Pair(a, b) => { return a.with_tag(v); }
+        case Empty => { return Inner { value: 0, tag: 0 }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_match_unproven(o: Option<Inner>, v: Int) -> Inner {
+    match (o) {
+        case some(x) => { return x.passthrough(Inner::make(v, 12)); }
+        case none => { return Inner { value: 0, tag: 0 }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_match_alias(o: Option<Inner>) -> Inner {
+    match (o) {
+        case some(x) => { return x; }
+        case none => { return Inner { value: 0, tag: 0 }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_for_conflict(xs: [Inner], h: Holder, v: Int) -> Inner {
+    let x = h;
+    for (x in xs) {
+        return x.with_tag(v);
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn main() -> Unit {
+    let h = Holder::make(10);
+    let xs: [Inner] = [Inner::make(1, 0)];
+
+    // Loop-variable receivers (array parameters, fields, literals and call
+    // results) join the proof: returned objects are bound and released.
+    let a = via_for_param(xs, 1);
+    let b = via_for_field(h, 2);
+    let c = via_for_literal(3);
+    let d = via_for_call(4);
+
+    // Match pattern-binding receivers (Option/Result payloads and declared
+    // enum variant payloads) join the proof.
+    let e = via_match_some(some(Inner::make(5, 0)), 5);
+    let f = via_match_ok(ok(Inner::make(6, 0)), 6);
+    let g = via_match_err(err(Inner::make(7, 0)), 7);
+    let i = via_match_inferred(8);
+    let j = via_match_field(h, 9);
+    let k = via_match_enum(
+        Wrap::Pair(Inner::make(10, 0), Inner::make(11, 0)), 10);
+    print(format("fresh {} {} {} {} {} {} {} {} {} {}\n", a.tag, b.tag, c.tag,
+        d.tag, e.tag, f.tag, g.tag, i.tag, j.tag, k.tag));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_for_param(xs, 20);
+    via_match_field(h, 21);
+    via_match_enum(h.wrap, 22);
+
+    // Unproven methods, alias returns and conflicting binding-type names keep
+    // the leak-safe boundary.
+    let s1 = via_match_unproven(some(Inner::make(24, 0)), 1);
+    let s2 = via_match_alias(some(Inner::make(25, 0)));
+    let s3 = via_for_conflict(xs, h, 2);
+    print(format("safe {} {} {} {} {} {}\n", s1.value, s1.tag, s2.value,
+        s2.tag, s3.value, s3.tag));
+    print("done\n");
+    return;
+}

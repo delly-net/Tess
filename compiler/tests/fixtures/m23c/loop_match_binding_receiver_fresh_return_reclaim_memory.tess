@@ -1,0 +1,107 @@
+// v0.5 M23C 105th/106th slice memory fixture: each iteration binds and
+// discards objects returned by wrappers whose receiver is a `for` loop
+// variable or a `match` pattern binding, carrying a 32-element array.
+// Releasing the object blocks, array shells and buffer references keeps 1M
+// iterations under 128 MiB.
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+enum Wrap {
+    Full(Payload),
+    Empty,
+}
+
+struct Holder {
+    pub var items: [Payload],
+    pub var opt: Option<Payload>,
+    pub var res: Result<Payload, Int>,
+    pub var wrap: Wrap,
+}
+
+impl Payload {
+    pub fn make(v: Int, tag: Int) -> Payload {
+        return Payload { tag: tag, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+
+    pub fn with_items(self: &Self, v: Int) -> Payload {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+}
+
+impl Holder {
+    pub fn make(v: Int) -> Holder {
+        return Holder {
+            items: [Payload::make(v, 1)],
+            opt: some(Payload::make(v, 2)),
+            res: ok(Payload::make(v, 3)),
+            wrap: Wrap::Full(Payload::make(v, 4)),
+        };
+    }
+}
+
+fn loop_param(xs: [Payload], v: Int) -> Payload {
+    for (x in xs) {
+        return x.with_items(v);
+    }
+    return Payload::make(v, 0);
+}
+
+fn loop_field(h: Holder, v: Int) -> Payload {
+    for (x in h.items) {
+        return x.with_items(v);
+    }
+    return Payload::make(v, 0);
+}
+
+fn match_opt(o: Option<Payload>, v: Int) -> Payload {
+    match (o) {
+        case some(x) => { return x.with_items(v); }
+        case none => { return Payload::make(v, 0); }
+    }
+    return Payload::make(v, 0);
+}
+
+fn match_res(r: Result<Payload, Int>, v: Int) -> Payload {
+    match (r) {
+        case ok(x) => { return x.with_items(v); }
+        case err(e) => { return Payload::make(v, e); }
+    }
+    return Payload::make(v, 0);
+}
+
+fn match_enum(w: Wrap, v: Int) -> Payload {
+    match (w) {
+        case Full(x) => { return x.with_items(v); }
+        case Empty => { return Payload::make(v, 0); }
+    }
+    return Payload::make(v, 0);
+}
+
+fn main() -> Unit {
+    let seed = Holder::make(0);
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = loop_param(seed.items, i);
+        sum += a.tag;
+        loop_param(seed.items, i);
+        let b = loop_field(seed, i);
+        sum += b.tag;
+        loop_field(seed, i);
+        let c = match_opt(seed.opt, i);
+        sum += c.tag;
+        match_opt(seed.opt, i);
+        let d = match_res(seed.res, i);
+        sum += d.tag;
+        match_res(seed.res, i);
+        let e = match_enum(seed.wrap, i);
+        sum += e.tag;
+        match_enum(seed.wrap, i);
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

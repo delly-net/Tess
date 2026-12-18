@@ -1,0 +1,50 @@
+/// M23C hundred-and-fifth/sixth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/loop_match_binding_receiver_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 105th/106th slices: proven fresh method calls whose receiver is a\n// `for (x in xs)` loop variable (array element type from the iterable's known\n// receiver type) or a `match` pattern binding (Option/Result some/ok/err\n// payloads and declared enum variant payloads) join the fresh-return fixed\n// point, so callers reclaim the returned temporary object. Unknown/conflicting\n// binding types, unproven methods and alias returns keep the leak-safe\n// boundary.\n\nstruct Inner {\n    pub var value: Int,\n    pub var tag: Int,\n}\n\nenum Wrap {\n    Full(Inner),\n    Pair(Inner, Inner),\n    Empty,\n}\n\nstruct Holder {\n    pub var inner: Inner,\n    pub var items: [Inner],\n    pub var opt: Option<Inner>,\n    pub var res: Result<Inner, Inner>,\n    pub var wrap: Wrap,\n}\n\nimpl Inner {\n    pub fn make(value: Int, tag: Int) -> Inner {\n        return Inner { value: value, tag: tag };\n    }\n\n    pub fn with_tag(self: &Self, tag: Int) -> Inner {\n        return Inner { value: self.value, tag: tag };\n    }\n\n    pub fn passthrough(self: &Self, other: Inner) -> Inner {\n        return other;\n    }\n}\n\nimpl Holder {\n    pub fn make(v: Int) -> Holder {\n        return Holder {\n            inner: Inner::make(v, 1),\n            items: [Inner::make(v, 2), Inner::make(v, 3)],\n            opt: some(Inner::make(v, 4)),\n            res: err(Inner::make(v, 5)),\n            wrap: Wrap::Full(Inner::make(v, 6)),\n        };\n    }\n}\n\nfn make_items(v: Int) -> [Inner] {\n    return [Inner::make(v, 7)];\n}\n\nfn via_for_param(xs: [Inner], v: Int) -> Inner {\n    for (x in xs) {\n        return x.with_tag(v);\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_for_field(h: Holder, v: Int) -> Inner {\n    for (x in h.items) {\n        return x.with_tag(v);\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_for_literal(v: Int) -> Inner {\n    for (x in [Inner::make(v, 8), Inner::make(v, 9)]) {\n        return x.with_tag(v);\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_for_call(v: Int) -> Inner {\n    for (x in make_items(v)) {\n        return x.with_tag(v);\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_match_some(o: Option<Inner>, v: Int) -> Inner {\n    match (o) {\n        case some(x) => { return x.with_tag(v); }\n        case none => { return Inner { value: 0, tag: 0 }; }\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_match_ok(r: Result<Inner, Int>, v: Int) -> Inner {\n    match (r) {\n        case ok(x) => { return x.with_tag(v); }\n        case err(e) => { return Inner { value: e, tag: v }; }\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_match_err(r: Result<Int, Inner>, v: Int) -> Inner {\n    match (r) {\n        case ok(n) => { return Inner { value: n, tag: v }; }\n        case err(e) => { return e.with_tag(v); }\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_match_inferred(v: Int) -> Inner {\n    let o = some(Inner::make(v, 10));\n    match (o) {\n        case some(x) => { return x.with_tag(v); }\n        case none => { return Inner { value: 0, tag: 0 }; }\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_match_field(h: Holder, v: Int) -> Inner {\n    match (h.opt) {\n        case some(x) => { return x.with_tag(v); }\n        case none => { return Inner { value: 0, tag: 0 }; }\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_match_enum(w: Wrap, v: Int) -> Inner {\n    match (w) {\n        case Full(x) => { return x.with_tag(v); }\n        case Pair(a, b) => { return a.with_tag(v); }\n        case Empty => { return Inner { value: 0, tag: 0 }; }\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_match_unproven(o: Option<Inner>, v: Int) -> Inner {\n    match (o) {\n        case some(x) => { return x.passthrough(Inner::make(v, 12)); }\n        case none => { return Inner { value: 0, tag: 0 }; }\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_match_alias(o: Option<Inner>) -> Inner {\n    match (o) {\n        case some(x) => { return x; }\n        case none => { return Inner { value: 0, tag: 0 }; }\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_for_conflict(xs: [Inner], h: Holder, v: Int) -> Inner {\n    let x = h;\n    for (x in xs) {\n        return x.with_tag(v);\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn main() -> Unit {\n    let h = Holder::make(10);\n    let xs: [Inner] = [Inner::make(1, 0)];\n\n    // Loop-variable receivers (array parameters, fields, literals and call\n    // results) join the proof: returned objects are bound and released.\n    let a = via_for_param(xs, 1);\n    let b = via_for_field(h, 2);\n    let c = via_for_literal(3);\n    let d = via_for_call(4);\n\n    // Match pattern-binding receivers (Option/Result payloads and declared\n    // enum variant payloads) join the proof.\n    let e = via_match_some(some(Inner::make(5, 0)), 5);\n    let f = via_match_ok(ok(Inner::make(6, 0)), 6);\n    let g = via_match_err(err(Inner::make(7, 0)), 7);\n    let i = via_match_inferred(8);\n    let j = via_match_field(h, 9);\n    let k = via_match_enum(\n        Wrap::Pair(Inner::make(10, 0), Inner::make(11, 0)), 10);\n    print(format(\"fresh {} {} {} {} {} {} {} {} {} {}\\n\", a.tag, b.tag, c.tag,\n        d.tag, e.tag, f.tag, g.tag, i.tag, j.tag, k.tag));\n\n    // Discarded wrapper results release their temporary object blocks too.\n    via_for_param(xs, 20);\n    via_match_field(h, 21);\n    via_match_enum(h.wrap, 22);\n\n    // Unproven methods, alias returns and conflicting binding-type names keep\n    // the leak-safe boundary.\n    let s1 = via_match_unproven(some(Inner::make(24, 0)), 1);\n    let s2 = via_match_alias(some(Inner::make(25, 0)));\n    let s3 = via_for_conflict(xs, h, 2);\n    print(format(\"safe {} {} {} {} {} {}\\n\", s1.value, s1.tag, s2.value,\n        s2.tag, s3.value, s3.tag));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

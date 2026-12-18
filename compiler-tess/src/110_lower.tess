@@ -7242,6 +7242,135 @@ fn fresh_collect_params(params: [ast::Param],
     return;
 }
 
+/// Payload binding types of a `match` pattern against a known receiver
+/// type spelling: `Option<T>` `some` -> `[T]`, `Result<T, E>` `ok`/`err` ->
+/// `[T]`/`[E]`, and declared non-generic enum variants mapped from their
+/// declared payload types; unit variants yield an empty list. Unknown
+/// spellings, built-in mismatches and generic enums yield `none` and stay
+/// unproven (v0.5 M23C 106th slice). Mirrors
+/// `pattern_variant_payload_types`.
+fn fresh_pattern_variant_payload_names(enums: [MirEnumInfo],
+        ty_name: String, variant: String) -> [String]? {
+    let ty = ty_name.trim();
+    if (ty == "") {
+        return none;
+    }
+    if (variant == "some" || variant == "ok"
+        || variant == "err" || variant == "none") {
+        let base = base_type_name(ty);
+        if (base == ty) {
+            return none;
+        }
+        let args = split_top_level(generic_body(ty), ",");
+        if (base == "Option") {
+            if (args.len() == 1) {
+                if (variant == "some") {
+                    var out: [String] = [];
+                    out.push(args[0]);
+                    return some(out);
+                }
+                if (variant == "none") {
+                    var empty: [String] = [];
+                    return some(empty);
+                }
+            }
+            return none;
+        }
+        if (base == "Result") {
+            if (args.len() == 2) {
+                if (variant == "ok") {
+                    var out: [String] = [];
+                    out.push(args[0]);
+                    return some(out);
+                }
+                if (variant == "err") {
+                    var out: [String] = [];
+                    out.push(args[1]);
+                    return some(out);
+                }
+            }
+            return none;
+        }
+        return none;
+    }
+    if (base_type_name(ty) != ty) {
+        return none;
+    }
+    var found = false;
+    var out: [String] = [];
+    match (find_enum(enums, ty)) {
+        case some(info) => {
+            if (info.generics.len() == 0) {
+                var i = 0;
+                while (i < info.variants.len()) {
+                    if (info.variants[i].name == variant) {
+                        found = true;
+                        var j = 0;
+                        while (j < info.variants[i].payload.len()) {
+                            out.push(fresh_receiver_type_name(
+                                info.variants[i].payload[j]));
+                            j = j + 1;
+                        }
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+        case none => {}
+    }
+    if (!found) {
+        return none;
+    }
+    return some(out);
+}
+
+/// Record conservative receiver types for a `match` pattern against the
+/// scrutinee's known type: recursive variant payload bindings plus bare
+/// identifier value-binding patterns (v0.5 M23C 106th slice). Constructor
+/// names and unit variants bind nothing; unknown expected types and
+/// conflicting names stay unproven. Mirrors `bind_pattern_types`.
+fn fresh_bind_pattern_types(pattern: ast::Pattern, expected_ty: String,
+        out: &var FreshLocalScan, enums: [MirEnumInfo]) -> Unit {
+    match (pattern.kind) {
+        case PVariant(name, args) => {
+            match (fresh_pattern_variant_payload_names(enums, expected_ty,
+                    name.name)) {
+                case some(payloads) => {
+                    match (args) {
+                        case some(pats) => {
+                            var i = 0;
+                            while (i < pats.len()
+                                && i < payloads.len()) {
+                                if (payloads[i] != "") {
+                                    fresh_bind_pattern_types(pats[i],
+                                        payloads[i], out, enums);
+                                }
+                                i = i + 1;
+                            }
+                        }
+                        case none => {}
+                    }
+                    return;
+                }
+                case none => {}
+            }
+            match (args) {
+                case none => {
+                    if (name.name != "some" && name.name != "ok"
+                        && name.name != "err" && name.name != "none"
+                        && expected_ty != "") {
+                        fresh_local_type_set(out, name.name, expected_ty);
+                    }
+                }
+                case some(_) => {}
+            }
+            return;
+        }
+        default => {}
+    }
+    return;
+}
+
 /// Taint every pattern binding name conservatively (v0.5 M23C 98th slice).
 fn fresh_taint_pattern(pattern: ast::Pattern,
         out: &var FreshLocalScan) -> Unit {
@@ -7330,17 +7459,41 @@ fn fresh_collect_locals(block: ast::Block, out: &var FreshLocalScan,
                 fresh_collect_locals(body, out, enums, sigs, methods,
                     current_self, fresh_fns, fresh_methods, structs, tables);
             }
-            case SFor(loop_var, _, _, body) => {
+            case SFor(loop_var, iter, range_end, body) => {
                 fresh_local_taint(out, loop_var.name);
+                // Array iteration binds the loop variable to the element
+                // type of the iterable receiver (v0.5 M23C 105th slice);
+                // range loops bind `Int` and stay untyped.
+                match (range_end) {
+                    case some(_) => {}
+                    case none => {
+                        let iter_ty = fresh_expr_receiver_type_name(iter,
+                            out.type_names, out.type_types, out.bad_types,
+                            structs, tables, enums);
+                        let elem_ty = fresh_array_elem_type_name(iter_ty);
+                        if (elem_ty != "") {
+                            fresh_local_type_set(out, loop_var.name,
+                                elem_ty);
+                        }
+                    }
+                }
                 fresh_collect_locals(body, out, enums, sigs, methods,
                     current_self, fresh_fns, fresh_methods, structs, tables);
             }
-            case SMatch(_, arms) => {
+            case SMatch(scrutinee, arms) => {
+                // Pattern bindings inherit the scrutinee's known type
+                // (Option/Result payloads, declared enum variant payloads
+                // and value-binding patterns) (v0.5 M23C 106th slice).
+                let scrutinee_ty = fresh_expr_receiver_type_name(scrutinee,
+                    out.type_names, out.type_types, out.bad_types,
+                    structs, tables, enums);
                 var a = 0;
                 while (a < arms.len()) {
                     match (arms[a].pattern) {
                         case some(pat) => {
                             fresh_taint_pattern(pat, out);
+                            fresh_bind_pattern_types(pat, scrutinee_ty,
+                                out, enums);
                         }
                         case none => {}
                     }

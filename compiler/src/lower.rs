@@ -910,7 +910,9 @@ impl DeclInfo {
     /// Scan a function body for local `let` bindings that are initialized
     /// from a proven fresh expression and never reassigned or shadowed by a
     /// non-fresh binding (v0.5 M23C 98th slice), plus a conservative name ->
-    /// receiver type map for method-call proof (99th slice).
+    /// receiver type map for method-call proof (99th slice), including `for`
+    /// loop variables (105th slice) and `match` pattern bindings (106th
+    /// slice).
     fn collect_fresh_locals(
         &self,
         block: &Block,
@@ -994,6 +996,21 @@ impl DeclInfo {
                 }
                 Stmt::For(item) => {
                     locals.tainted.insert(item.var.name.clone());
+                    // Array iteration binds the loop variable to the element
+                    // type of the iterable receiver (v0.5 M23C 105th slice);
+                    // range loops bind `Int` and stay untyped.
+                    if item.range_end.is_none() {
+                        let iter_ty = self
+                            .expr_receiver_type_name(&item.iter, &locals.var_types);
+                        let elem_ty = array_element_type_name(&iter_ty);
+                        if !elem_ty.is_empty() {
+                            record_fresh_local_type(
+                                locals,
+                                &item.var.name,
+                                &elem_ty,
+                            );
+                        }
+                    }
                     self.collect_fresh_locals(
                         &item.body,
                         locals,
@@ -1003,9 +1020,21 @@ impl DeclInfo {
                     );
                 }
                 Stmt::Match(item) => {
+                    // Pattern bindings inherit the scrutinee's known type
+                    // (Option/Result payloads, declared enum variant payloads
+                    // and value-binding patterns) (v0.5 M23C 106th slice).
+                    let scrutinee_ty = self.expr_receiver_type_name(
+                        &item.scrutinee,
+                        &locals.var_types,
+                    );
                     for arm in &item.arms {
                         if let Some(pattern) = &arm.pattern {
                             taint_pattern_names(pattern, locals);
+                            self.bind_pattern_types(
+                                pattern,
+                                &scrutinee_ty,
+                                locals,
+                            );
                         }
                         self.collect_fresh_locals(
                             &arm.body,
@@ -1270,6 +1299,92 @@ impl DeclInfo {
         }
         let name = &path.segments[0].name;
         locals.fresh.contains(name) && !locals.tainted.contains(name)
+    }
+
+    /// Payload binding types of a `match` pattern against a known receiver
+    /// type spelling: `Option<T>` `some` -> `[T]`, `Result<T, E>` `ok`/`err`
+    /// -> `[T]`/`[E]`, and declared non-generic enum variants mapped from
+    /// their declared payload types; unit variants yield an empty list.
+    /// Unknown spellings, built-in mismatches and generic enums yield `None`
+    /// and stay unproven (v0.5 M23C 106th slice).
+    fn pattern_variant_payload_types(
+        &self,
+        ty_name: &str,
+        variant: &str,
+    ) -> Option<Vec<String>> {
+        let trimmed = ty_name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if matches!(variant, "some" | "ok" | "err" | "none") {
+            let open = trimmed.find('<')?;
+            if !trimmed.ends_with('>') || open + 1 >= trimmed.len() {
+                return None;
+            }
+            let base = trimmed[..open].trim();
+            let body = &trimmed[open + 1..trimmed.len() - 1];
+            let args = split_top_level_generic_args(body);
+            return match (base, variant) {
+                ("Option", "some") if args.len() == 1 => {
+                    Some(vec![args[0].to_string()])
+                }
+                ("Option", "none") if args.len() == 1 => Some(Vec::new()),
+                ("Result", "ok") if args.len() == 2 => {
+                    Some(vec![args[0].to_string()])
+                }
+                ("Result", "err") if args.len() == 2 => {
+                    Some(vec![args[1].to_string()])
+                }
+                _ => None,
+            };
+        }
+        if trimmed.contains('<') {
+            return None;
+        }
+        let base = trimmed.rsplit("::").next().unwrap_or(trimmed);
+        let definition = self.enums.get(base)?;
+        if !definition.generics.is_empty() {
+            return None;
+        }
+        let (_, payload) =
+            definition.variants.iter().find(|(name, _)| name == variant)?;
+        Some(payload.iter().map(receiver_type_name).collect())
+    }
+
+    /// Record conservative receiver types for a `match` pattern against the
+    /// scrutinee's known type: recursive variant payload bindings plus bare
+    /// identifier value-binding patterns (v0.5 M23C 106th slice). Constructor
+    /// names and unit variants bind nothing; unknown expected types and
+    /// conflicting names stay unproven.
+    fn bind_pattern_types(
+        &self,
+        pattern: &Pattern,
+        expected: &str,
+        locals: &mut FreshLocals,
+    ) {
+        match &pattern.kind {
+            PatternKind::Variant { name, args } => {
+                let variant = name.name.as_str();
+                if let Some(payloads) =
+                    self.pattern_variant_payload_types(expected, variant)
+                {
+                    if let Some(pats) = args {
+                        for (pat, ty) in pats.iter().zip(payloads.iter()) {
+                            if !ty.is_empty() {
+                                self.bind_pattern_types(pat, ty, locals);
+                            }
+                        }
+                    }
+                    return;
+                }
+                if args.is_none()
+                    && !matches!(variant, "some" | "ok" | "err" | "none")
+                {
+                    record_fresh_local_type(locals, variant, expected);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Whether a fresh-returning method call on a known receiver type joins
@@ -1584,6 +1699,25 @@ struct FreshLocals {
     tainted: HashSet<String>,
     var_types: HashMap<String, String>,
     bad_var_types: HashSet<String>,
+}
+
+/// Record a conservative receiver type for a local name, marking the name
+/// unusable when a conflicting type is already known (v0.5 M23C 105th/106th
+/// slices). Unknown empty types and already-bad names stay unproven.
+fn record_fresh_local_type(locals: &mut FreshLocals, name: &str, ty_name: &str) {
+    if ty_name.is_empty() || locals.bad_var_types.contains(name) {
+        return;
+    }
+    match locals.var_types.get(name) {
+        Some(old) if old != ty_name => {
+            locals.var_types.remove(name);
+            locals.bad_var_types.insert(name.to_string());
+        }
+        Some(_) => {}
+        None => {
+            locals.var_types.insert(name.to_string(), ty_name.to_string());
+        }
+    }
 }
 
 /// Taint every pattern binding name conservatively (v0.5 M23C 98th slice).
