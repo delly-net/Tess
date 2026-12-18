@@ -1,0 +1,50 @@
+/// M23C hundred-and-first-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/index_receiver_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 101st slice: proven fresh method calls whose receiver is an\n// index projection (`xs[i]`, nested `rows[i][j]`, field arrays, array\n// literal/repeat receivers and locals inferred from an index) join the\n// fresh-return fixed point, so callers reclaim the returned temporary\n// object. Alias returns, unproven methods and non-array indices keep the\n// leak-safe boundary.\n\nstruct Inner {\n    pub var value: Int,\n    pub var tag: Int,\n}\n\nimpl Inner {\n    pub fn make(value: Int, tag: Int) -> Inner {\n        return Inner { value: value, tag: tag };\n    }\n\n    pub fn with_tag(self: &Self, tag: Int) -> Inner {\n        return Inner { value: self.value, tag: tag };\n    }\n\n    pub fn passthrough(self: &Self, other: Inner) -> Inner {\n        return other;\n    }\n}\n\nstruct Pack {\n    pub var items: [Inner],\n}\n\nimpl Pack {\n    pub fn make(v: Int) -> Pack {\n        return Pack {\n            items: [\n                Inner { value: v, tag: 1 },\n                Inner { value: v + 1, tag: 2 },\n            ],\n        };\n    }\n\n    pub fn rebuild(self: &Self, i: Int, tag: Int) -> Inner {\n        return self.items[i].with_tag(tag);\n    }\n\n    pub fn rebuild_local(self: &Self, tag: Int) -> Inner {\n        let x = self.items[1];\n        return x.with_tag(tag);\n    }\n\n    pub fn rebuild_alias(self: &Self) -> Inner {\n        return self.items[0].passthrough(self.items[1]);\n    }\n}\n\nfn via_index(xs: [Inner], i: Int, tag: Int) -> Inner {\n    return xs[i].with_tag(tag);\n}\n\nfn via_index_annotated(xs: [Inner], i: Int, tag: Int) -> Inner {\n    let ys: [Inner] = xs;\n    return ys[i].with_tag(tag);\n}\n\nfn via_index_local(xs: [Inner], tag: Int) -> Inner {\n    let x = xs[0];\n    return x.with_tag(tag);\n}\n\nfn via_field_index(p: Pack, i: Int, tag: Int) -> Inner {\n    return p.items[i].with_tag(tag);\n}\n\nfn via_field_index_local(p: Pack, tag: Int) -> Inner {\n    let x = p.items[1];\n    return x.with_tag(tag);\n}\n\nfn via_literal_index(tag: Int) -> Inner {\n    let xs = [Inner { value: 7, tag: 1 }, Inner { value: 8, tag: 2 }];\n    return xs[1].with_tag(tag);\n}\n\nfn via_repeat_index(seed: Inner, tag: Int) -> Inner {\n    let xs = [seed; 2];\n    return xs[0].with_tag(tag);\n}\n\nfn via_nested_index(rows: [[Inner]], i: Int, j: Int, tag: Int) -> Inner {\n    return rows[i][j].with_tag(tag);\n}\n\nfn via_nested_index_local(rows: [[Inner]], tag: Int) -> Inner {\n    let x = rows[1][0];\n    return x.with_tag(tag);\n}\n\nfn via_index_alias(xs: [Inner]) -> Inner {\n    return xs[0];\n}\n\nfn via_index_unproven(xs: [Inner]) -> Inner {\n    return xs[0].passthrough(xs[1]);\n}\n\nfn main() -> Unit {\n    let xs: [Inner] = [\n        Inner { value: 10, tag: 1 },\n        Inner { value: 20, tag: 2 },\n    ];\n\n    // Discarded fresh-returning wrappers release the returned object blocks.\n    via_index(xs, 0, 11);\n    via_index_annotated(xs, 1, 12);\n    via_index_local(xs, 13);\n    let p: Pack = Pack::make(30);\n    p.rebuild(1, 14);\n    p.rebuild_local(15);\n    via_field_index(p, 0, 16);\n    via_field_index_local(p, 17);\n    via_literal_index(18);\n    via_repeat_index(Inner { value: 40, tag: 4 }, 19);\n    let rows: [[Inner]] = [\n        [Inner { value: 50, tag: 5 }, Inner { value: 51, tag: 6 }],\n        [Inner { value: 52, tag: 7 }, Inner { value: 53, tag: 8 }],\n    ];\n    via_nested_index(rows, 1, 0, 20);\n    via_nested_index_local(rows, 21);\n\n    // Bindings own the returned objects and release at scope exit.\n    let a = via_index(xs, 0, 31);\n    let b = via_index_local(xs, 32);\n    let c = via_field_index(p, 1, 33);\n    let d = via_literal_index(34);\n    let e = via_nested_index(rows, 0, 1, 35);\n    let f = via_nested_index_local(rows, 36);\n    print(format(\"index {} {} {} {}\\n\", a.value, a.tag, b.value, b.tag));\n    print(format(\n        \"values {} {} {} {} {} {}\\n\",\n        c.value,\n        c.tag,\n        d.value,\n        d.tag,\n        e.tag,\n        f.tag\n    ));\n\n    // Alias returns and unproven index methods stay leak-safe.\n    let alias = via_index_alias(xs);\n    let unproven = via_index_unproven(xs);\n    via_index_alias(xs);\n    via_index_unproven(xs);\n    p.rebuild_alias();\n    print(format(\"safe {} {} {} {}\\n\", alias.value, alias.tag, unproven.value, unproven.tag));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

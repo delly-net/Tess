@@ -337,6 +337,16 @@ struct DeclInfo {
     /// Generic free functions, kept as declarations so call sites can
     /// instantiate them on demand (M23C 27th slice).
     generic_functions: BTreeMap<String, FnDecl>,
+    /// Declared return types of free functions (generic and non-generic),
+    /// used by the conservative receiver-type resolver (v0.5 M23C 102nd
+    /// slice).
+    function_returns: BTreeMap<String, TypeExpr>,
+    /// Declared return types of methods keyed `Type::method` (concrete,
+    /// method-level generic, impl-level generic base keys and trait defaults),
+    /// used by the conservative receiver-type resolver (v0.5 M23C 102nd
+    /// slice). Generic type parameters are kept unsubstituted, so a return
+    /// type that stays a bare type parameter resolves to an unknown receiver.
+    method_returns: BTreeMap<String, TypeExpr>,
     /// Rewritten `Type::method` call path -> lowered function symbol (M23A
     /// bootstrap static methods such as `Lexer::new`).
     methods: BTreeMap<String, String>,
@@ -477,6 +487,8 @@ impl DeclInfo {
                 Decl::Fn(item) => {
                     info.functions
                         .insert(item.name.name.clone(), item.generics.is_some());
+                    info.function_returns
+                        .insert(item.name.name.clone(), item.ret.clone());
                     if item.generics.is_some() {
                         info.generic_functions
                             .insert(item.name.name.clone(), item.clone());
@@ -541,9 +553,13 @@ impl DeclInfo {
                             }
                             let entry = info
                                 .impl_generic_methods
-                                .entry(base)
+                                .entry(base.clone())
                                 .or_default();
                             for method in &implementation.methods {
+                                info.method_returns.insert(
+                                    format!("{base}::{}", method.name.name),
+                                    method.ret.clone(),
+                                );
                                 entry.push(ImplGenericMethod {
                                     self_ty: implementation.self_ty.clone(),
                                     impl_generics: impl_generics.clone(),
@@ -552,6 +568,10 @@ impl DeclInfo {
                                 });
                             }
                             for (method, trait_subst) in defaults {
+                                info.method_returns.insert(
+                                    format!("{base}::{}", method.name.name),
+                                    method.ret.clone(),
+                                );
                                 entry.push(ImplGenericMethod {
                                     self_ty: implementation.self_ty.clone(),
                                     impl_generics: impl_generics.clone(),
@@ -563,6 +583,8 @@ impl DeclInfo {
                         }
                         for method in &implementation.methods {
                             let key = format!("{self_name}::{}", method.name.name);
+                            info.method_returns
+                                .insert(key.clone(), method.ret.clone());
                             if method.generics.is_some() {
                                 // Generic methods are lowered on demand at
                                 // their call sites (M23C 33rd slice).
@@ -582,26 +604,43 @@ impl DeclInfo {
                         // Omitted trait default methods resolve to the same
                         // `tess_m_<Type>_<method>` symbol as provided methods
                         // (v0.5 M23C 35th slice).
-                        if let Some(trait_name) =
-                            implementation.trait_ty.as_ref().and_then(type_expr_path_name)
-                        {
-                            if let Some(trait_def) = info.traits.get(&trait_name).cloned() {
-                                for default in &trait_def.defaults {
-                                    if implementation
-                                        .methods
-                                        .iter()
-                                        .any(|method| method.name.name == default.sig.name.name)
-                                    {
-                                        continue;
-                                    }
-                                    info.methods.insert(
-                                        format!("{self_name}::{}", default.sig.name.name),
-                                        format!(
-                                            "tess_m_{}_{}",
-                                            sanitize(&self_name),
+                        if let Some(trait_ty) = implementation.trait_ty.as_ref() {
+                            if let Some(trait_name) = type_expr_path_name(trait_ty) {
+                                if let Some(trait_def) = info.traits.get(&trait_name).cloned() {
+                                    let trait_subst: Vec<(String, TypeExpr)> =
+                                        trait_def
+                                            .generics
+                                            .iter()
+                                            .cloned()
+                                            .zip(type_expr_args(trait_ty).iter().cloned())
+                                            .collect();
+                                    for default in &trait_def.defaults {
+                                        if implementation
+                                            .methods
+                                            .iter()
+                                            .any(|method| {
+                                                method.name.name == default.sig.name.name
+                                            })
+                                        {
+                                            continue;
+                                        }
+                                        let key = format!(
+                                            "{self_name}::{}",
                                             default.sig.name.name
-                                        ),
-                                    );
+                                        );
+                                        info.method_returns.insert(
+                                            key.clone(),
+                                            subst_type_expr(&default.sig.ret, &trait_subst),
+                                        );
+                                        info.methods.insert(
+                                            key,
+                                            format!(
+                                                "tess_m_{}_{}",
+                                                sanitize(&self_name),
+                                                default.sig.name.name
+                                            ),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -617,7 +656,7 @@ impl DeclInfo {
     /// Conservatively prove which free functions (including generic ones),
     /// concrete `impl` methods (including method-level generics), impl-level
     /// generic block methods and omitted trait default methods always return a
-    /// freshly constructed object (v0.5 M23C 92nd/95th/96th/97th/98th/99th
+    /// freshly constructed object (v0.5 M23C 92nd/95th/96th/97th/98th/99th/101st/102nd
     /// slices). A function qualifies only when it has at least one explicit
     /// `return`, every return expression is a fresh constructor, fresh-returning
     /// call, proven fresh local binding, known-receiver proven fresh method
@@ -792,12 +831,14 @@ impl DeclInfo {
     }
 
     /// True when `body` has at least one return, no blocker and every return
-    /// expression is proven fresh (v0.5 M23C 92nd/93rd/98th/99th slices). A
-    /// direct return of a local `let` binding initialized from a proven fresh
-    /// expression transfers the binding to the caller like the lowering
-    /// `skip_slot` path (98th slice). A method call on a receiver whose type
-    /// is known from a parameter, an annotated `let`, a struct literal or a
-    /// path copy joins the proof when the method is proven fresh (99th slice).
+    /// expression is proven fresh (v0.5 M23C 92nd/93rd/98th/99th/100th/101st/
+    /// 102nd slices). A direct return of a local `let` binding initialized
+    /// from a proven fresh expression transfers the binding to the caller
+    /// like the lowering `skip_slot` path (98th slice). A method call on a
+    /// receiver whose type is known from parameters/locals, `self`, fields,
+    /// indices, array literals/repeats, calls with declared return types,
+    /// struct literals or path copies joins the proof when the method is
+    /// proven fresh (99th–102nd slices).
     fn fn_body_returns_fresh(
         &self,
         body: &Block,
@@ -1028,10 +1069,13 @@ impl DeclInfo {
     }
 
     /// Conservative receiver type for a path/local copy, `self`, field
-    /// projection, parenthesized expression or struct literal (v0.5 M23C
-    /// 99th/100th slices). Field projections resolve the base receiver type
-    /// first and then look up the declared field type; unknown fields and
-    /// generic type-parameter fields yield an empty name and stay unproven.
+    /// projection, index projection, array literal/repeat, call result,
+    /// method-call result, parenthesized expression or struct literal (v0.5
+    /// M23C 99th/100th/101st/102nd slices). Field projections resolve the
+    /// base receiver type first and then look up the declared field type;
+    /// index projections strip one array layer; calls look up the declared
+    /// return type. Unknown fields, generic type-parameter fields, unknown
+    /// return types and unproven calls yield an empty name and stay unproven.
     fn expr_receiver_type_name(
         &self,
         expr: &Expr,
@@ -1063,6 +1107,79 @@ impl DeclInfo {
                     .map(receiver_type_name)
                     .unwrap_or_default()
             }
+            ExprKind::Index { target, .. } => {
+                let base = self.expr_receiver_type_name(target, var_types);
+                if base.is_empty() {
+                    return String::new();
+                }
+                array_element_type_name(&base)
+            }
+            ExprKind::Array(items) => {
+                let Some(first) = items.first() else {
+                    return String::new();
+                };
+                let elem = self.expr_receiver_type_name(first, var_types);
+                if elem.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{elem}]")
+                }
+            }
+            ExprKind::ArrayRepeat { elem, .. } => {
+                let elem_ty = self.expr_receiver_type_name(elem, var_types);
+                if elem_ty.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{elem_ty}]")
+                }
+            }
+            ExprKind::Call { callee, .. } => {
+                let ExprKind::Path(path) = &callee.kind else {
+                    return String::new();
+                };
+                if path.segments.len() == 1 {
+                    return self
+                        .function_returns
+                        .get(&path.segments[0].name)
+                        .map(receiver_type_name)
+                        .unwrap_or_default();
+                }
+                if path.segments.len() >= 2 {
+                    let joined = path
+                        .segments
+                        .iter()
+                        .map(|segment| segment.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    if let Some(ret) = self.function_returns.get(&joined) {
+                        return receiver_type_name(ret);
+                    }
+                    if let Some(ret) = self.method_returns.get(&joined) {
+                        return receiver_type_name(ret);
+                    }
+                    let qualifier =
+                        path.segments[path.segments.len() - 2].name.as_str();
+                    let last = path.segments[path.segments.len() - 1]
+                        .name
+                        .as_str();
+                    return self
+                        .method_return_type(qualifier, last)
+                        .map(receiver_type_name)
+                        .unwrap_or_default();
+                }
+                String::new()
+            }
+            ExprKind::MethodCall {
+                receiver, method, ..
+            } => {
+                let base = self.expr_receiver_type_name(receiver, var_types);
+                if base.is_empty() {
+                    return String::new();
+                }
+                self.method_return_type(&base, &method.name)
+                    .map(receiver_type_name)
+                    .unwrap_or_default()
+            }
             ExprKind::StructLiteral { ty, .. } => ty
                 .segments
                 .last()
@@ -1070,6 +1187,30 @@ impl DeclInfo {
                 .unwrap_or_default(),
             _ => String::new(),
         }
+    }
+
+    /// Declared return type of `ty_name::method`. Exact concrete/generic
+    /// method keys keep precedence; impl-level generic blocks fall back to
+    /// their base type name key (v0.5 M23C 102nd slice).
+    fn method_return_type(
+        &self,
+        ty_name: &str,
+        method: &str,
+    ) -> Option<&TypeExpr> {
+        let exact = format!("{ty_name}::{method}");
+        if let Some(ret) = self.method_returns.get(&exact) {
+            return Some(ret);
+        }
+        if self.methods.contains_key(&exact)
+            || self.generic_methods.contains_key(&exact)
+        {
+            return None;
+        }
+        let base = base_type_name(ty_name);
+        if base == ty_name {
+            return None;
+        }
+        self.method_returns.get(&format!("{base}::{method}"))
     }
 
     /// True when a direct `return` expression is a single-segment `Path`
@@ -1092,9 +1233,11 @@ impl DeclInfo {
     }
 
     /// Whether a fresh-returning method call on a known receiver type joins
-    /// the proof (v0.5 M23C 99th/100th slices). Receivers may be locals,
-    /// parameters, `self`, field projections (`self.inner`, `holder.inner`,
-    /// chained fields), parenthesized forms or struct literals.
+    /// the proof (v0.5 M23C 99th/100th/101st/102nd slices). Receivers may be
+    /// locals, parameters, `self`, field projections (`self.inner`,
+    /// `holder.inner`, chained fields), index projections (`xs[i]`, nested
+    /// indices), array literals/repeats, call/method-call results with known
+    /// declared return types, parenthesized forms or struct literals.
     fn fresh_return_receiver_method(
         &self,
         expr: &Expr,
@@ -1732,13 +1875,37 @@ fn base_type_name(name: &str) -> &str {
 }
 
 /// Canonical receiver type name from a parameter/annotated local type,
-/// stripping reference layers (`&Box` -> `Box`) (v0.5 M23C 99th slice).
+/// stripping reference layers (`&Box` -> `Box`) and spelling array types as
+/// `[Elem]` so index-projection receivers can recover the element type
+/// (v0.5 M23C 99th/101st slices).
 fn receiver_type_name(ty: &TypeExpr) -> String {
     match &ty.kind {
         TypeExprKind::Ref { ty, .. } => receiver_type_name(ty),
+        TypeExprKind::Array { elem, .. } => {
+            let inner = receiver_type_name(elem);
+            if inner.is_empty() {
+                String::new()
+            } else {
+                format!("[{inner}]")
+            }
+        }
         TypeExprKind::Path { .. } => type_expr_name(ty).unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+/// Element type name of an array receiver type spelling (`[Inner]` ->
+/// `Inner`, `[[Inner]]` -> `[Inner]`); non-array spellings yield an empty
+/// name and stay unproven (v0.5 M23C 101st slice).
+fn array_element_type_name(name: &str) -> String {
+    let trimmed = name.trim();
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return String::new();
+    };
+    let Some(inner) = rest.strip_suffix(']') else {
+        return String::new();
+    };
+    inner.trim().to_string()
 }
 
 /// `"Option"`/`"Result"` base name for an enum value or reference to one

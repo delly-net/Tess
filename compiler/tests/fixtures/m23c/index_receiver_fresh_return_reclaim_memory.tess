@@ -1,0 +1,41 @@
+// v0.5 M23C 101st slice memory fixture: each iteration binds and discards
+// objects returned by wrappers that return a proven fresh method call on an
+// index-projection receiver, carrying a 32-element array. Releasing the
+// object blocks, array shells and buffer references keeps 1M iterations
+// under 128 MiB.
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+impl Payload {
+    pub fn make(v: Int) -> Payload {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+
+    pub fn with_items(self: &Self, v: Int) -> Payload {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+}
+
+fn via_index(xs: [Payload], i: Int, v: Int) -> Payload {
+    return xs[i].with_items(v);
+}
+
+fn main() -> Unit {
+    let seed: [Payload] = [Payload::make(0), Payload::make(1)];
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let p = via_index(seed, 0, i);
+        sum += p.tag;
+        via_index(seed, 1, i);
+        let q = via_index(seed, 0, i);
+        sum += q.tag;
+        via_index(seed, 1, i);
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

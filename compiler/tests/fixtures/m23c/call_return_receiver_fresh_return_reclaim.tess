@@ -1,0 +1,171 @@
+// v0.5 M23C 102nd slice: proven fresh method calls whose receiver is a
+// function/method call result with a known declared return type
+// (`make_inner().with_tag()`, `h.pick(h.inner).with_tag()`,
+// `Inner::make().with_tag()`, `GWrap::make().wrap_self()` and locals
+// inferred from call results) join the fresh-return fixed point, so callers
+// reclaim the returned temporary object. Alias returns, unknown return types
+// and unproven methods keep the leak-safe boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+struct Holder {
+    pub var inner: Inner,
+}
+
+struct GWrap<T> {
+    pub var inner: Inner,
+    pub var value: T,
+}
+
+impl Inner {
+    pub fn make(value: Int, tag: Int) -> Inner {
+        return Inner { value: value, tag: tag };
+    }
+
+    pub fn with_tag(self: &Self, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn passthrough(self: &Self, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+impl Holder {
+    pub fn make(v: Int) -> Holder {
+        return Holder { inner: Inner { value: v, tag: 1 } };
+    }
+
+    pub fn get_inner(self: &Self) -> Inner {
+        return Inner { value: self.inner.value, tag: self.inner.tag };
+    }
+
+    pub fn pick(self: &Self, other: Inner) -> Inner {
+        return other;
+    }
+
+    pub fn rebuild(self: &Self, tag: Int) -> Inner {
+        return self.get_inner().with_tag(tag);
+    }
+
+    pub fn rebuild_pick(self: &Self, tag: Int) -> Inner {
+        return self.pick(self.inner).with_tag(tag);
+    }
+
+    pub fn rebuild_alias(self: &Self) -> Inner {
+        return self.pick(self.inner).passthrough(self.inner);
+    }
+}
+
+impl<T> GWrap<T> {
+    pub fn make(value: T, seed: Int) -> GWrap<T> {
+        return GWrap {
+            inner: Inner { value: seed, tag: 5 },
+            value: value,
+        };
+    }
+
+    pub fn wrap_self(self: &Self, tag: Int) -> Inner {
+        return self.inner.with_tag(tag);
+    }
+}
+
+fn make_inner(v: Int, tag: Int) -> Inner {
+    return Inner { value: v, tag: tag };
+}
+
+fn alias_inner(x: Inner) -> Inner {
+    return x;
+}
+
+fn make_holder(v: Int) -> Holder {
+    return Holder { inner: Inner { value: v, tag: 1 } };
+}
+
+fn wrap_generic_fn<T>(x: T, tag: Int) -> Inner {
+    return Inner { value: 9, tag: tag };
+}
+
+fn via_fn_call(v: Int, tag: Int) -> Inner {
+    return make_inner(v, 0).with_tag(tag);
+}
+
+fn via_fn_alias_call(x: Inner, tag: Int) -> Inner {
+    return alias_inner(x).with_tag(tag);
+}
+
+fn via_generic_fn_call(v: Int, tag: Int) -> Inner {
+    return wrap_generic_fn(v, 0).with_tag(tag);
+}
+
+fn via_static_call(v: Int, tag: Int) -> Inner {
+    return Inner::make(v, 0).with_tag(tag);
+}
+
+fn via_method_call(h: Holder, tag: Int) -> Inner {
+    return h.get_inner().with_tag(tag);
+}
+
+fn via_pick_method_call(h: Holder, tag: Int) -> Inner {
+    return h.pick(h.inner).with_tag(tag);
+}
+
+fn via_chain_call(v: Int, tag: Int) -> Inner {
+    return make_holder(v).get_inner().with_tag(tag);
+}
+
+fn via_let_call(h: Holder, tag: Int) -> Inner {
+    let x = h.pick(h.inner);
+    return x.with_tag(tag);
+}
+
+fn via_impl_generic_static(v: Int, tag: Int) -> Inner {
+    return GWrap::make(v, 6).wrap_self(tag);
+}
+
+fn via_unproven_call(h: Holder) -> Inner {
+    return h.pick(h.inner).passthrough(h.inner);
+}
+
+fn via_call_alias(h: Holder) -> Inner {
+    return h.pick(h.inner);
+}
+
+fn main() -> Unit {
+    // Discarded fresh-returning wrappers release the returned object blocks.
+    via_fn_call(1, 10);
+    via_generic_fn_call(2, 11);
+    via_static_call(3, 12);
+    let h: Holder = Holder::make(20);
+    h.rebuild(13);
+    h.rebuild_pick(14);
+    via_method_call(h, 15);
+    via_pick_method_call(h, 16);
+    via_chain_call(21, 17);
+    via_let_call(h, 18);
+    via_impl_generic_static(4, 19);
+    let seed: Inner = Inner { value: 30, tag: 3 };
+    via_fn_alias_call(seed, 20);
+
+    // Bindings own the returned objects and release at scope exit.
+    let a = via_fn_call(40, 31);
+    let b = via_fn_alias_call(seed, 32);
+    let c = via_method_call(h, 33);
+    let d = via_chain_call(41, 34);
+    let e = via_impl_generic_static(5, 35);
+    print(format("call {} {} {} {}\n", a.value, a.tag, b.value, b.tag));
+    print(format("chain {} {} {} {} {} {}\n", c.value, c.tag, d.value, d.tag, e.value, e.tag));
+
+    // Alias returns and unproven call-receiver methods stay leak-safe.
+    let alias = via_call_alias(h);
+    let unproven = via_unproven_call(h);
+    via_call_alias(h);
+    via_unproven_call(h);
+    h.rebuild_alias();
+    print(format("safe {} {} {} {}\n", alias.value, alias.tag, unproven.value, unproven.tag));
+    print("done\n");
+    return;
+}

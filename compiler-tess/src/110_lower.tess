@@ -6791,12 +6791,41 @@ pub struct FreshLocalScan {
     pub var bad_types: [String],
 }
 
+/// Declared receiver type name for a free function or method key, used by
+/// the conservative receiver-type resolver (v0.5 M23C 102nd slice). Mirrors
+/// `DeclInfo::function_returns` / `DeclInfo::method_returns`.
+pub struct FreshTypeEntry {
+    pub var key: String,
+    pub var ty_name: String,
+}
+
+pub struct FreshTypeTables {
+    pub var fn_returns: [FreshTypeEntry],
+    pub var method_returns: [FreshTypeEntry],
+}
+
 /// Canonical receiver type name from a parameter/annotated local type,
-/// stripping reference layers (`&Box` -> `Box`) (v0.5 M23C 99th slice).
+/// stripping reference layers (`&Box` -> `Box`) and spelling array types as
+/// `[Elem]` so index-projection receivers can recover the element type
+/// (v0.5 M23C 99th/101st slices).
 fn fresh_receiver_type_name(ty: ast::TypeExpr) -> String {
     match (ty.kind) {
         case TRef(_, inner) => {
             return fresh_receiver_type_name(inner);
+        }
+        case TArray(elem) => {
+            let inner = fresh_receiver_type_name(elem);
+            if (inner == "") {
+                return "";
+            }
+            return "[" + inner + "]";
+        }
+        case TArrayN(elem, _) => {
+            let inner = fresh_receiver_type_name(elem);
+            if (inner == "") {
+                return "";
+            }
+            return "[" + inner + "]";
         }
         case TPath(_, _) => {
             return type_expr_canonical_name(ty);
@@ -6804,6 +6833,17 @@ fn fresh_receiver_type_name(ty: ast::TypeExpr) -> String {
         default => {}
     }
     return "";
+}
+
+/// Element type name of an array receiver type spelling (`[Inner]` ->
+/// `Inner`, `[[Inner]]` -> `[Inner]`); non-array spellings yield an empty
+/// name and stay unproven (v0.5 M23C 101st slice).
+fn fresh_array_elem_type_name(name: String) -> String {
+    let t = name.trim();
+    if (!(t.starts_with("[") && t.ends_with("]"))) {
+        return "";
+    }
+    return drop_first_chars(drop_last_char(t), 1).trim();
 }
 
 fn fresh_local_listed(items: [String], value: String) -> Bool {
@@ -6868,10 +6908,13 @@ fn fresh_local_type_lookup(names: [String], types: [String],
 }
 
 /// Conservative receiver type for a path/local copy, `self`, field
-/// projection, parenthesized expression or struct literal (v0.5 M23C
-/// 99th/100th slices). Field projections resolve the base receiver type
-/// first and then look up the declared field type; unknown fields and
-/// generic type-parameter fields yield an empty name and stay unproven.
+/// projection, index projection, array literal/repeat, call result,
+/// method-call result, parenthesized expression or struct literal (v0.5 M23C
+/// 99th/100th/101st/102nd slices). Field projections resolve the base
+/// receiver type first and then look up the declared field type; index
+/// projections strip one array layer; calls look up the declared return
+/// type. Unknown fields, generic type-parameter fields, unknown return types
+/// and unproven calls yield an empty name and stay unproven.
 fn fresh_struct_field_type_name(structs: [MirStructInfo], base: String,
         field_name: String) -> String {
     match (find_struct(structs, base)) {
@@ -6888,8 +6931,41 @@ fn fresh_struct_field_type_name(structs: [MirStructInfo], base: String,
     return "";
 }
 
+fn fresh_type_lookup_exact(entries: [FreshTypeEntry],
+        key: String) -> String? {
+    var i = 0;
+    while (i < entries.len()) {
+        if (entries[i].key == key) {
+            return some(entries[i].ty_name);
+        }
+        i = i + 1;
+    }
+    return none;
+}
+
+/// Declared return type of `ty_name::method`. Exact concrete/generic method
+/// keys keep precedence; impl-level generic blocks fall back to their base
+/// type name key (v0.5 M23C 102nd slice). Mirrors `method_return_type`.
+fn fresh_method_return_type(entries: [FreshTypeEntry], ty_name: String,
+        method_name: String) -> String {
+    let exact = ty_name + "::" + method_name;
+    match (fresh_type_lookup_exact(entries, exact)) {
+        case some(ret) => { return ret; }
+        case none => {}
+    }
+    let base = base_type_name(ty_name);
+    if (base != ty_name) {
+        match (fresh_type_lookup_exact(entries, base + "::" + method_name)) {
+            case some(ret) => { return ret; }
+            case none => {}
+        }
+    }
+    return "";
+}
+
 fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
-        types: [String], bad: [String], structs: [MirStructInfo]) -> String {
+        types: [String], bad: [String], structs: [MirStructInfo],
+        tables: FreshTypeTables) -> String {
     match (expr.kind) {
         case ESelf => {
             return fresh_local_type_lookup(names, types, bad, "self");
@@ -6903,11 +6979,89 @@ fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
         }
         case EField(receiver, field) => {
             let base = fresh_expr_receiver_type_name(receiver, names,
-                types, bad, structs);
+                types, bad, structs, tables);
             if (base == "") {
                 return "";
             }
             return fresh_struct_field_type_name(structs, base, field.name);
+        }
+        case EIndex(target, _) => {
+            let base = fresh_expr_receiver_type_name(target, names,
+                types, bad, structs, tables);
+            if (base == "") {
+                return "";
+            }
+            return fresh_array_elem_type_name(base);
+        }
+        case EArray(items) => {
+            if (items.len() == 0) {
+                return "";
+            }
+            let elem = fresh_expr_receiver_type_name(items[0], names,
+                types, bad, structs, tables);
+            if (elem == "") {
+                return "";
+            }
+            return "[" + elem + "]";
+        }
+        case EArrayRepeat(elem, _) => {
+            let elem_ty = fresh_expr_receiver_type_name(elem, names,
+                types, bad, structs, tables);
+            if (elem_ty == "") {
+                return "";
+            }
+            return "[" + elem_ty + "]";
+        }
+        case ECall(callee, _) => {
+            match (callee.kind) {
+                case EPath(path) => {
+                    if (path.segments.len() == 1) {
+                        match (fresh_type_lookup_exact(tables.fn_returns,
+                                path.segments[0].name)) {
+                            case some(ret) => { return ret; }
+                            case none => {}
+                        }
+                        return "";
+                    }
+                    if (path.segments.len() >= 2) {
+                        var joined = "";
+                        var j = 0;
+                        while (j < path.segments.len()) {
+                            if (j > 0) { joined = joined + "::"; }
+                            joined = joined + path.segments[j].name;
+                            j = j + 1;
+                        }
+                        match (fresh_type_lookup_exact(tables.fn_returns,
+                                joined)) {
+                            case some(ret) => { return ret; }
+                            case none => {}
+                        }
+                        match (fresh_type_lookup_exact(tables.method_returns,
+                                joined)) {
+                            case some(ret) => { return ret; }
+                            case none => {}
+                        }
+                        let qualifier =
+                            path.segments[path.segments.len() - 2].name;
+                        let last =
+                            path.segments[path.segments.len() - 1].name;
+                        return fresh_method_return_type(tables.method_returns,
+                            qualifier, last);
+                    }
+                    return "";
+                }
+                default => {}
+            }
+            return "";
+        }
+        case EMethod(receiver, method, _) => {
+            let base = fresh_expr_receiver_type_name(receiver, names,
+                types, bad, structs, tables);
+            if (base == "") {
+                return "";
+            }
+            return fresh_method_return_type(tables.method_returns, base,
+                method.name);
         }
         case EStruct(path, _) => {
             if (path.segments.len() == 0) {
@@ -6917,7 +7071,7 @@ fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
         }
         case EParen(inner) => {
             return fresh_expr_receiver_type_name(inner, names, types, bad,
-                structs);
+                structs, tables);
         }
         default => {}
     }
@@ -6949,20 +7103,23 @@ fn fresh_receiver_method_proven(methods: [MirMethodSig],
 }
 
 /// Whether a fresh-returning method call on a known receiver type joins
-/// the proof (v0.5 M23C 99th/100th slices). Receivers may be locals,
-/// parameters, `self`, field projections (`self.inner`, `holder.inner`,
-/// chained fields), parenthesized forms or struct literals.
+/// the proof (v0.5 M23C 99th/100th/101st/102nd slices). Receivers may be
+/// locals, parameters, `self`, field projections (`self.inner`,
+/// `holder.inner`, chained fields), index projections (`xs[i]`, nested
+/// indices), array literals/repeats, call/method-call results with known
+/// declared return types, parenthesized forms or struct literals.
 fn fresh_receiver_method_expr(expr: ast::Expr, methods: [MirMethodSig],
         fresh_methods: [String], names: [String], types: [String],
-        bad: [String], structs: [MirStructInfo]) -> Bool {
+        bad: [String], structs: [MirStructInfo],
+        tables: FreshTypeTables) -> Bool {
     match (expr.kind) {
         case EParen(inner) => {
             return fresh_receiver_method_expr(inner, methods, fresh_methods,
-                names, types, bad, structs);
+                names, types, bad, structs, tables);
         }
         case EMethod(receiver, method, _) => {
             let ty_name = fresh_expr_receiver_type_name(receiver, names,
-                types, bad, structs);
+                types, bad, structs, tables);
             if (ty_name != "") {
                 return fresh_receiver_method_proven(methods,
                     fresh_methods, ty_name, method.name);
@@ -7043,7 +7200,8 @@ fn fresh_taint_pattern(pattern: ast::Pattern,
 fn fresh_collect_locals(block: ast::Block, out: &var FreshLocalScan,
         enums: [MirEnumInfo], sigs: [MirFnSig], methods: [MirMethodSig],
         current_self: String, fresh_fns: [String],
-        fresh_methods: [String], structs: [MirStructInfo]) -> Unit {
+        fresh_methods: [String], structs: [MirStructInfo],
+        tables: FreshTypeTables) -> Unit {
     var i = 0;
     while (i < block.stmts.len()) {
         let stmt = block.stmts[i];
@@ -7054,7 +7212,7 @@ fn fresh_collect_locals(block: ast::Block, out: &var FreshLocalScan,
                 if (!is_fresh) {
                     is_fresh = fresh_receiver_method_expr(value, methods,
                         fresh_methods, out.type_names, out.type_types,
-                        out.bad_types, structs);
+                        out.bad_types, structs, tables);
                 }
                 if (is_fresh) {
                     fresh_local_mark_fresh(out, name.name);
@@ -7071,7 +7229,7 @@ fn fresh_collect_locals(block: ast::Block, out: &var FreshLocalScan,
                 if (ty_name == "") {
                     ty_name = fresh_expr_receiver_type_name(value,
                         out.type_names, out.type_types, out.bad_types,
-                        structs);
+                        structs, tables);
                 }
                 if (ty_name == "") {
                     if (fresh_local_listed(out.type_names, name.name)
@@ -7095,16 +7253,16 @@ fn fresh_collect_locals(block: ast::Block, out: &var FreshLocalScan,
             }
             case SIf(item) => {
                 fresh_collect_locals_if(item, out, enums, sigs, methods,
-                    current_self, fresh_fns, fresh_methods, structs);
+                    current_self, fresh_fns, fresh_methods, structs, tables);
             }
             case SWhile(_, body) => {
                 fresh_collect_locals(body, out, enums, sigs, methods,
-                    current_self, fresh_fns, fresh_methods, structs);
+                    current_self, fresh_fns, fresh_methods, structs, tables);
             }
             case SFor(loop_var, _, _, body) => {
                 fresh_local_taint(out, loop_var.name);
                 fresh_collect_locals(body, out, enums, sigs, methods,
-                    current_self, fresh_fns, fresh_methods, structs);
+                    current_self, fresh_fns, fresh_methods, structs, tables);
             }
             case SMatch(_, arms) => {
                 var a = 0;
@@ -7117,13 +7275,13 @@ fn fresh_collect_locals(block: ast::Block, out: &var FreshLocalScan,
                     }
                     fresh_collect_locals(arms[a].body, out, enums, sigs,
                         methods, current_self, fresh_fns, fresh_methods,
-                        structs);
+                        structs, tables);
                     a = a + 1;
                 }
             }
             case SBlock(inner) => {
                 fresh_collect_locals(inner, out, enums, sigs, methods,
-                    current_self, fresh_fns, fresh_methods, structs);
+                    current_self, fresh_fns, fresh_methods, structs, tables);
             }
             default => {}
         }
@@ -7135,20 +7293,22 @@ fn fresh_collect_locals(block: ast::Block, out: &var FreshLocalScan,
 fn fresh_collect_locals_if(item: ast::IfStmt, out: &var FreshLocalScan,
         enums: [MirEnumInfo], sigs: [MirFnSig], methods: [MirMethodSig],
         current_self: String, fresh_fns: [String],
-        fresh_methods: [String], structs: [MirStructInfo]) -> Unit {
+        fresh_methods: [String], structs: [MirStructInfo],
+        tables: FreshTypeTables) -> Unit {
     fresh_collect_locals(item.then_block, out, enums, sigs, methods,
-        current_self, fresh_fns, fresh_methods, structs);
+        current_self, fresh_fns, fresh_methods, structs, tables);
     match (item.else_branch) {
         case some(branch) => {
             match (branch) {
                 case EElseIf(nested) => {
                     fresh_collect_locals_if(nested, out, enums, sigs,
                         methods, current_self, fresh_fns, fresh_methods,
-                        structs);
+                        structs, tables);
                 }
                 case EElse(block) => {
                     fresh_collect_locals(block, out, enums, sigs, methods,
-                        current_self, fresh_fns, fresh_methods, structs);
+                        current_self, fresh_fns, fresh_methods, structs,
+                        tables);
                 }
             }
         }
@@ -7158,11 +7318,12 @@ fn fresh_collect_locals_if(item: ast::IfStmt, out: &var FreshLocalScan,
 }
 
 /// True when `body` has at least one return, no blocker and every return
-/// expression is proven fresh (v0.5 M23C 92nd/98th/99th slices).
+/// expression is proven fresh (v0.5 M23C 92nd/98th/99th/101st/102nd slices).
 fn fresh_body_returns_fresh(body: ast::Block, params: [ast::Param],
         enums: [MirEnumInfo], sigs: [MirFnSig], methods: [MirMethodSig],
         current_self: String, fresh_fns: [String],
-        fresh_methods: [String], structs: [MirStructInfo]) -> Bool {
+        fresh_methods: [String], structs: [MirStructInfo],
+        tables: FreshTypeTables) -> Bool {
     var locals = FreshLocalScan {
         fresh: [],
         tainted: [],
@@ -7175,7 +7336,7 @@ fn fresh_body_returns_fresh(body: ast::Block, params: [ast::Param],
         fresh_local_type_set(&var locals, "self", current_self);
     }
     fresh_collect_locals(body, &var locals, enums, sigs, methods,
-        current_self, fresh_fns, fresh_methods, structs);
+        current_self, fresh_fns, fresh_methods, structs, tables);
     var out = FreshReturnScan {
         returns: [],
         blocker: false,
@@ -7197,7 +7358,7 @@ fn fresh_body_returns_fresh(body: ast::Block, params: [ast::Param],
         if (!proven) {
             proven = fresh_receiver_method_expr(out.returns[i], methods,
                 fresh_methods, locals.type_names, locals.type_types,
-                locals.bad_types, structs);
+                locals.bad_types, structs, tables);
         }
         if (!proven) {
             return false;
@@ -7212,10 +7373,112 @@ pub struct FreshReturnFlags {
     pub var methods: [String],
 }
 
+fn fresh_type_entry_put(out: &var [FreshTypeEntry], key: String,
+        ty_name: String) -> Unit {
+    var i = 0;
+    while (i < out.len()) {
+        if (out[i].key == key) {
+            out.set(i, FreshTypeEntry { key: key, ty_name: ty_name });
+            return;
+        }
+        i = i + 1;
+    }
+    out.push(FreshTypeEntry { key: key, ty_name: ty_name });
+    return;
+}
+
+/// Collect declared free-function return receiver type names (generic and
+/// non-generic), mirroring `DeclInfo::function_returns` (v0.5 M23C 102nd
+/// slice).
+pub fn collect_fresh_fn_returns(program: ast::Program) -> [FreshTypeEntry] {
+    var out: [FreshTypeEntry] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DFn(function) => {
+                fresh_type_entry_put(&var out, function.name.name,
+                    fresh_receiver_type_name(function.ret));
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Collect declared method return receiver type names keyed `Type::method`
+/// (concrete, method-level generic, impl-level generic base keys and trait
+/// defaults), mirroring `DeclInfo::method_returns` (v0.5 M23C 102nd slice).
+pub fn collect_fresh_method_returns(program: ast::Program,
+        trait_defaults: [MirTraitDefault]) -> [FreshTypeEntry] {
+    var out: [FreshTypeEntry] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DImpl(impl_params, trait_ty, self_ty, decls) => {
+                let canonical = type_expr_canonical_name(self_ty);
+                if (canonical != "") {
+                    let impl_generics = generic_param_names(impl_params);
+                    var type_name = canonical;
+                    if (impl_generics.len() > 0) {
+                        type_name = base_type_name(type_name);
+                    }
+                    var m = 0;
+                    while (m < decls.len()) {
+                        let method = decls[m];
+                        fresh_type_entry_put(&var out,
+                            type_name + "::" + method.name.name,
+                            fresh_receiver_type_name(method.ret));
+                        m = m + 1;
+                    }
+                    match (trait_ty) {
+                        case some(ty) => {
+                            let trait_name = type_expr_path_name(ty);
+                            if (trait_name != "") {
+                                let defaults = find_trait_defaults(
+                                    trait_defaults, trait_name);
+                                let trait_args = sema::type_expr_args(ty);
+                                var d = 0;
+                                while (d < defaults.len()) {
+                                    let default_method = defaults[d];
+                                    var provided = false;
+                                    var q = 0;
+                                    while (q < decls.len()) {
+                                        if (decls[q].name.name
+                                            == default_method.sig.name.name) {
+                                            provided = true;
+                                        }
+                                        q = q + 1;
+                                    }
+                                    if (!provided) {
+                                        let ret_ty = subst_type_expr(
+                                            default_method.sig.ret,
+                                            default_method.generics,
+                                            trait_args);
+                                        fresh_type_entry_put(&var out,
+                                            type_name + "::"
+                                                + default_method.sig.name.name,
+                                            fresh_receiver_type_name(ret_ty));
+                                    }
+                                    d = d + 1;
+                                }
+                            }
+                        }
+                        case none => {}
+                    }
+                }
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
 /// Conservatively prove which free functions (including generic ones),
 /// concrete impl methods (including method-level generics), impl-level
 /// generic block methods and omitted trait default methods always return a
-/// freshly constructed object (v0.5 M23C 92nd/95th/96th/97th slices).
+/// freshly constructed object (v0.5 M23C 92nd/95th/96th/97th/101st/102nd slices).
 /// Impl-level generic block methods are keyed by their base type name
 /// (`Box::make`, 97th slice). Mirrors `DeclInfo::compute_fresh_returns`.
 pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
@@ -7224,6 +7487,11 @@ pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
     var fresh_fns: [String] = [];
     var fresh_methods: [String] = [];
     let trait_defaults = collect_trait_defaults(program);
+    let tables = FreshTypeTables {
+        fn_returns: collect_fresh_fn_returns(program),
+        method_returns: collect_fresh_method_returns(program,
+            trait_defaults),
+    };
     var changed = true;
     while (changed) {
         changed = false;
@@ -7241,7 +7509,7 @@ pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
                         if (has_sig && fresh_body_returns_fresh(
                                 function.body, function.params, enums,
                                 sigs, methods, "", fresh_fns,
-                                fresh_methods, structs)) {
+                                fresh_methods, structs, tables)) {
                             fresh_fns.push(function.name.name);
                             changed = true;
                         }
@@ -7265,7 +7533,7 @@ pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
                                     && fresh_body_returns_fresh(
                                         method.body, method.params, enums,
                                         sigs, methods, base, fresh_fns,
-                                        fresh_methods, structs)) {
+                                        fresh_methods, structs, tables)) {
                                     fresh_methods.push(key);
                                     changed = true;
                                 }
@@ -7299,7 +7567,7 @@ pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
                                                     default_method.sig.params,
                                                     enums, sigs, methods, base,
                                                     fresh_fns, fresh_methods,
-                                                    structs)) {
+                                                    structs, tables)) {
                                                 fresh_methods.push(key);
                                                 changed = true;
                                             }
@@ -7331,7 +7599,7 @@ pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
                                             method.body, method.params, enums,
                                             sigs, methods, type_name,
                                             fresh_fns, fresh_methods,
-                                            structs)) {
+                                            structs, tables)) {
                                         fresh_methods.push(key);
                                         changed = true;
                                     }
@@ -7378,7 +7646,7 @@ pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
                                                         enums, sigs, methods,
                                                         type_name, fresh_fns,
                                                         fresh_methods,
-                                                        structs)) {
+                                                        structs, tables)) {
                                                     fresh_methods.push(key);
                                                     changed = true;
                                                 }

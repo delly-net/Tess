@@ -1,0 +1,156 @@
+// v0.5 M23C 101st slice: proven fresh method calls whose receiver is an
+// index projection (`xs[i]`, nested `rows[i][j]`, field arrays, array
+// literal/repeat receivers and locals inferred from an index) join the
+// fresh-return fixed point, so callers reclaim the returned temporary
+// object. Alias returns, unproven methods and non-array indices keep the
+// leak-safe boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+impl Inner {
+    pub fn make(value: Int, tag: Int) -> Inner {
+        return Inner { value: value, tag: tag };
+    }
+
+    pub fn with_tag(self: &Self, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn passthrough(self: &Self, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+struct Pack {
+    pub var items: [Inner],
+}
+
+impl Pack {
+    pub fn make(v: Int) -> Pack {
+        return Pack {
+            items: [
+                Inner { value: v, tag: 1 },
+                Inner { value: v + 1, tag: 2 },
+            ],
+        };
+    }
+
+    pub fn rebuild(self: &Self, i: Int, tag: Int) -> Inner {
+        return self.items[i].with_tag(tag);
+    }
+
+    pub fn rebuild_local(self: &Self, tag: Int) -> Inner {
+        let x = self.items[1];
+        return x.with_tag(tag);
+    }
+
+    pub fn rebuild_alias(self: &Self) -> Inner {
+        return self.items[0].passthrough(self.items[1]);
+    }
+}
+
+fn via_index(xs: [Inner], i: Int, tag: Int) -> Inner {
+    return xs[i].with_tag(tag);
+}
+
+fn via_index_annotated(xs: [Inner], i: Int, tag: Int) -> Inner {
+    let ys: [Inner] = xs;
+    return ys[i].with_tag(tag);
+}
+
+fn via_index_local(xs: [Inner], tag: Int) -> Inner {
+    let x = xs[0];
+    return x.with_tag(tag);
+}
+
+fn via_field_index(p: Pack, i: Int, tag: Int) -> Inner {
+    return p.items[i].with_tag(tag);
+}
+
+fn via_field_index_local(p: Pack, tag: Int) -> Inner {
+    let x = p.items[1];
+    return x.with_tag(tag);
+}
+
+fn via_literal_index(tag: Int) -> Inner {
+    let xs = [Inner { value: 7, tag: 1 }, Inner { value: 8, tag: 2 }];
+    return xs[1].with_tag(tag);
+}
+
+fn via_repeat_index(seed: Inner, tag: Int) -> Inner {
+    let xs = [seed; 2];
+    return xs[0].with_tag(tag);
+}
+
+fn via_nested_index(rows: [[Inner]], i: Int, j: Int, tag: Int) -> Inner {
+    return rows[i][j].with_tag(tag);
+}
+
+fn via_nested_index_local(rows: [[Inner]], tag: Int) -> Inner {
+    let x = rows[1][0];
+    return x.with_tag(tag);
+}
+
+fn via_index_alias(xs: [Inner]) -> Inner {
+    return xs[0];
+}
+
+fn via_index_unproven(xs: [Inner]) -> Inner {
+    return xs[0].passthrough(xs[1]);
+}
+
+fn main() -> Unit {
+    let xs: [Inner] = [
+        Inner { value: 10, tag: 1 },
+        Inner { value: 20, tag: 2 },
+    ];
+
+    // Discarded fresh-returning wrappers release the returned object blocks.
+    via_index(xs, 0, 11);
+    via_index_annotated(xs, 1, 12);
+    via_index_local(xs, 13);
+    let p: Pack = Pack::make(30);
+    p.rebuild(1, 14);
+    p.rebuild_local(15);
+    via_field_index(p, 0, 16);
+    via_field_index_local(p, 17);
+    via_literal_index(18);
+    via_repeat_index(Inner { value: 40, tag: 4 }, 19);
+    let rows: [[Inner]] = [
+        [Inner { value: 50, tag: 5 }, Inner { value: 51, tag: 6 }],
+        [Inner { value: 52, tag: 7 }, Inner { value: 53, tag: 8 }],
+    ];
+    via_nested_index(rows, 1, 0, 20);
+    via_nested_index_local(rows, 21);
+
+    // Bindings own the returned objects and release at scope exit.
+    let a = via_index(xs, 0, 31);
+    let b = via_index_local(xs, 32);
+    let c = via_field_index(p, 1, 33);
+    let d = via_literal_index(34);
+    let e = via_nested_index(rows, 0, 1, 35);
+    let f = via_nested_index_local(rows, 36);
+    print(format("index {} {} {} {}\n", a.value, a.tag, b.value, b.tag));
+    print(format(
+        "values {} {} {} {} {} {}\n",
+        c.value,
+        c.tag,
+        d.value,
+        d.tag,
+        e.tag,
+        f.tag
+    ));
+
+    // Alias returns and unproven index methods stay leak-safe.
+    let alias = via_index_alias(xs);
+    let unproven = via_index_unproven(xs);
+    via_index_alias(xs);
+    via_index_unproven(xs);
+    p.rebuild_alias();
+    print(format("safe {} {} {} {}\n", alias.value, alias.tag, unproven.value, unproven.tag));
+    print("done\n");
+    return;
+}
