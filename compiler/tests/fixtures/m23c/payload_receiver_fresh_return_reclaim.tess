@@ -1,0 +1,188 @@
+// v0.5 M23C 103rd/104th slices: proven fresh method calls whose receiver is a
+// payload extraction from a fresh temporary Option/Result constructor
+// (`some(h).unwrap()`, `ok(h).unwrap()`, `err(h).unwrap_err()`, parentheses,
+// chained field/index projections) or from a known `Option`/`Result` receiver
+// type (parameters, annotated/inferred locals, fields, call results) join the
+// fresh-return fixed point, so callers reclaim the returned temporary object.
+// Unknown extractors, unproven methods and alias returns keep the leak-safe
+// boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+struct Holder {
+    pub var inner: Inner,
+    pub var items: [Inner],
+    pub var opt: Option<Inner>,
+    pub var res: Result<Inner, Inner>,
+}
+
+impl Inner {
+    pub fn make(value: Int, tag: Int) -> Inner {
+        return Inner { value: value, tag: tag };
+    }
+
+    pub fn with_tag(self: &Self, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn passthrough(self: &Self, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+impl Holder {
+    pub fn make(value: Int) -> Holder {
+        return Holder {
+            inner: Inner { value: value, tag: 1 },
+            items: [Inner { value: value, tag: 2 }],
+            opt: some(Inner { value: value, tag: 3 }),
+            res: err(Inner { value: value, tag: 4 }),
+        };
+    }
+
+    pub fn pick(self: &Self) -> Option<Inner> {
+        return self.opt;
+    }
+}
+
+fn make_opt(value: Int) -> Option<Inner> {
+    return some(Inner::make(value, 5));
+}
+
+fn via_some_unwrap(v: Int) -> Inner {
+    return some(Inner::make(v, 1)).unwrap().with_tag(v + 1);
+}
+
+fn via_ok_unwrap(v: Int) -> Inner {
+    let r: Result<Inner, Int> = ok(Inner::make(v, 2));
+    return r.unwrap().with_tag(v + 2);
+}
+
+fn via_err_unwrap_err(v: Int) -> Inner {
+    let r: Result<Int, Inner> = err(Inner::make(v, 3));
+    return r.unwrap_err().with_tag(v + 3);
+}
+
+fn via_paren(v: Int) -> Inner {
+    return (some(Inner::make(v, 4)).unwrap()).with_tag(v + 4);
+}
+
+fn via_chained_field(v: Int) -> Inner {
+    return some(Holder::make(v)).unwrap().inner.with_tag(v + 5);
+}
+
+fn via_chained_index(v: Int) -> Inner {
+    return some(Holder::make(v)).unwrap().items[0].with_tag(v + 6);
+}
+
+fn via_nested_payload(v: Int) -> Inner {
+    return some(some(Inner::make(v, 7)).unwrap()).unwrap().with_tag(v + 7);
+}
+
+fn via_opt_param(o: Option<Inner>, v: Int) -> Inner {
+    return o.unwrap().with_tag(v + 8);
+}
+
+fn via_res_param_err(r: Result<Inner, Inner>, v: Int) -> Inner {
+    return r.unwrap_err().with_tag(v + 9);
+}
+
+fn via_opt_annotated_local(o: Option<Inner>, v: Int) -> Inner {
+    let opt: Option<Inner> = o;
+    return opt.unwrap().with_tag(v + 10);
+}
+
+fn via_opt_inferred_local(v: Int) -> Inner {
+    let o = some(Inner::make(v, 11));
+    return o.unwrap().with_tag(v + 12);
+}
+
+fn via_unwrap_local_type(o: Option<Inner>, v: Int) -> Inner {
+    let x = o.unwrap();
+    return x.with_tag(v + 13);
+}
+
+fn via_field_opt(h: Holder, v: Int) -> Inner {
+    return h.opt.unwrap().with_tag(v + 14);
+}
+
+fn via_field_res(h: Holder, v: Int) -> Inner {
+    return h.res.unwrap_err().with_tag(v + 15);
+}
+
+fn via_call_opt(v: Int) -> Inner {
+    return make_opt(v).unwrap().with_tag(v + 16);
+}
+
+fn via_field_of_opt(v: Int) -> Inner {
+    return some(Holder::make(v)).unwrap().opt.unwrap().with_tag(v + 17);
+}
+
+fn via_method_return_opt(h: Holder, v: Int) -> Inner {
+    return h.pick().unwrap().with_tag(v + 18);
+}
+
+fn via_some_alias(v: Int) -> Inner {
+    return some(Inner::make(v, 19)).unwrap();
+}
+
+fn via_unproven(v: Int) -> Inner {
+    return some(Inner::make(v, 20))
+        .unwrap()
+        .passthrough(Inner::make(v, 21));
+}
+
+fn via_opt_param_alias(o: Option<Inner>) -> Inner {
+    return o.unwrap();
+}
+
+fn main() -> Unit {
+    let h = Holder::make(10);
+
+    // Fresh temporary constructor payload-extraction receivers join the
+    // proof: the returned objects are bound and released at scope exit.
+    let a = via_some_unwrap(1);
+    let b = via_ok_unwrap(2);
+    let c = via_err_unwrap_err(3);
+    let d = via_paren(4);
+    let e = via_chained_field(5);
+    let f = via_chained_index(6);
+    let g = via_nested_payload(7);
+    print(format("fresh {} {} {} {} {} {} {}\n", a.tag, b.tag, c.tag, d.tag,
+        e.tag, f.tag, g.tag));
+
+    // Known Option/Result receiver types (parameters, annotated/inferred
+    // locals, fields, call results) resolve through unwrap/unwrap_err.
+    let p1 = via_opt_param(some(Inner::make(8, 0)), 8);
+    let p2 = via_res_param_err(err(Inner::make(9, 0)), 9);
+    let opt: Option<Inner> = some(Inner::make(10, 0));
+    let p3 = via_opt_annotated_local(opt, 10);
+    let p4 = via_opt_inferred_local(11);
+    let p5 = via_unwrap_local_type(opt, 12);
+    let p6 = via_field_opt(h, 13);
+    let p7 = via_field_res(h, 14);
+    let p8 = via_call_opt(15);
+    let p9 = via_field_of_opt(16);
+    let p10 = via_method_return_opt(h, 17);
+    print(format("known {} {} {} {} {} {} {} {} {} {}\n", p1.tag, p2.tag,
+        p3.tag, p4.tag, p5.tag, p6.tag, p7.tag, p8.tag, p9.tag, p10.tag));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_some_unwrap(20);
+    via_opt_inferred_local(21);
+    via_field_opt(h, 22);
+    via_call_opt(23);
+
+    // Fresh payload alias returns stay owned (94th slice); unproven methods
+    // and borrowed payload alias returns keep the leak-safe boundary.
+    let s1 = via_some_alias(24);
+    let s2 = via_unproven(1);
+    let s3 = via_opt_param_alias(opt);
+    print(format("safe {} {} {} {} {} {}\n", s1.value, s1.tag, s2.value,
+        s2.tag, s3.value, s3.tag));
+    print("done\n");
+    return;
+}

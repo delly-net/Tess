@@ -6963,9 +6963,40 @@ fn fresh_method_return_type(entries: [FreshTypeEntry], ty_name: String,
     return "";
 }
 
+/// Payload type name of a zero-argument `unwrap`/`unwrap_err` on a known
+/// `Option<T>`/`Result<T, E>` receiver type spelling (`Option<Inner>` +
+/// `unwrap` -> `Inner`, `Result<Inner, Box>` + `unwrap_err` -> `Box`).
+/// Non-`Option`/`Result` spellings, missing type arguments and mismatched
+/// extractors yield an empty name and stay unproven (v0.5 M23C 104th slice).
+/// Mirrors `option_result_payload_type_name`.
+fn fresh_option_result_payload_type_name(name: String,
+        method_name: String) -> String {
+    let base = base_type_name(name);
+    if (base == name) {
+        return "";
+    }
+    let args = split_top_level(generic_body(name), ",");
+    if (base == "Option") {
+        if (method_name == "unwrap" && args.len() == 1) {
+            return args[0];
+        }
+        return "";
+    }
+    if (base == "Result") {
+        if (method_name == "unwrap" && args.len() == 2) {
+            return args[0];
+        }
+        if (method_name == "unwrap_err" && args.len() == 2) {
+            return args[1];
+        }
+        return "";
+    }
+    return "";
+}
+
 fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
         types: [String], bad: [String], structs: [MirStructInfo],
-        tables: FreshTypeTables) -> String {
+        tables: FreshTypeTables, enums: [MirEnumInfo]) -> String {
     match (expr.kind) {
         case ESelf => {
             return fresh_local_type_lookup(names, types, bad, "self");
@@ -6979,7 +7010,7 @@ fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
         }
         case EField(receiver, field) => {
             let base = fresh_expr_receiver_type_name(receiver, names,
-                types, bad, structs, tables);
+                types, bad, structs, tables, enums);
             if (base == "") {
                 return "";
             }
@@ -6987,7 +7018,7 @@ fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
         }
         case EIndex(target, _) => {
             let base = fresh_expr_receiver_type_name(target, names,
-                types, bad, structs, tables);
+                types, bad, structs, tables, enums);
             if (base == "") {
                 return "";
             }
@@ -6998,7 +7029,7 @@ fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
                 return "";
             }
             let elem = fresh_expr_receiver_type_name(items[0], names,
-                types, bad, structs, tables);
+                types, bad, structs, tables, enums);
             if (elem == "") {
                 return "";
             }
@@ -7006,20 +7037,33 @@ fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
         }
         case EArrayRepeat(elem, _) => {
             let elem_ty = fresh_expr_receiver_type_name(elem, names,
-                types, bad, structs, tables);
+                types, bad, structs, tables, enums);
             if (elem_ty == "") {
                 return "";
             }
             return "[" + elem_ty + "]";
         }
-        case ECall(callee, _) => {
+        case ECall(callee, args) => {
             match (callee.kind) {
                 case EPath(path) => {
                     if (path.segments.len() == 1) {
+                        let name = path.segments[0].name;
                         match (fresh_type_lookup_exact(tables.fn_returns,
-                                path.segments[0].name)) {
+                                name)) {
                             case some(ret) => { return ret; }
                             case none => {}
+                        }
+                        // `let o = some(payload);` infers
+                        // `Option<Payload>` so a later
+                        // `o.unwrap().method()` can resolve its receiver
+                        // type (v0.5 M23C 104th slice).
+                        if (name == "some" && args.len() == 1) {
+                            let payload = fresh_expr_receiver_type_name(
+                                args[0], names, types, bad, structs,
+                                tables, enums);
+                            if (payload != "") {
+                                return "Option<" + payload + ">";
+                            }
                         }
                         return "";
                     }
@@ -7054,14 +7098,39 @@ fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
             }
             return "";
         }
-        case EMethod(receiver, method, _) => {
+        case EMethod(receiver, method, args) => {
             let base = fresh_expr_receiver_type_name(receiver, names,
-                types, bad, structs, tables);
-            if (base == "") {
-                return "";
+                types, bad, structs, tables, enums);
+            if (base != "") {
+                let ret = fresh_method_return_type(tables.method_returns,
+                    base, method.name);
+                if (ret != "") {
+                    return ret;
+                }
             }
-            return fresh_method_return_type(tables.method_returns, base,
-                method.name);
+            // Zero-argument `unwrap`/`unwrap_err` yield the payload type of
+            // a known `Option`/`Result` receiver type or of a fresh
+            // temporary constructor payload expression (v0.5 M23C
+            // 103rd/104th slices).
+            if (args.len() == 0
+                && (method.name == "unwrap"
+                    || method.name == "unwrap_err")) {
+                let payload_ty = fresh_option_result_payload_type_name(
+                    base, method.name);
+                if (payload_ty != "") {
+                    return payload_ty;
+                }
+                if (base == "") {
+                    match (fresh_constructor_arg_at(receiver, enums)) {
+                        case some(payload) => {
+                            return fresh_expr_receiver_type_name(payload,
+                                names, types, bad, structs, tables, enums);
+                        }
+                        case none => {}
+                    }
+                }
+            }
+            return "";
         }
         case EStruct(path, _) => {
             if (path.segments.len() == 0) {
@@ -7071,7 +7140,7 @@ fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
         }
         case EParen(inner) => {
             return fresh_expr_receiver_type_name(inner, names, types, bad,
-                structs, tables);
+                structs, tables, enums);
         }
         default => {}
     }
@@ -7103,23 +7172,25 @@ fn fresh_receiver_method_proven(methods: [MirMethodSig],
 }
 
 /// Whether a fresh-returning method call on a known receiver type joins
-/// the proof (v0.5 M23C 99th/100th/101st/102nd slices). Receivers may be
-/// locals, parameters, `self`, field projections (`self.inner`,
-/// `holder.inner`, chained fields), index projections (`xs[i]`, nested
-/// indices), array literals/repeats, call/method-call results with known
-/// declared return types, parenthesized forms or struct literals.
+/// the proof (v0.5 M23C 99th/100th/101st/102nd/103rd/104th slices).
+/// Receivers may be locals, parameters, `self`, field projections
+/// (`self.inner`, `holder.inner`, chained fields), index projections
+/// (`xs[i]`, nested indices), array literals/repeats, call/method-call
+/// results with known declared return types, payload extractions
+/// (`unwrap`/`unwrap_err` on a fresh constructor or known `Option`/`Result`
+/// type), parenthesized forms or struct literals.
 fn fresh_receiver_method_expr(expr: ast::Expr, methods: [MirMethodSig],
         fresh_methods: [String], names: [String], types: [String],
         bad: [String], structs: [MirStructInfo],
-        tables: FreshTypeTables) -> Bool {
+        tables: FreshTypeTables, enums: [MirEnumInfo]) -> Bool {
     match (expr.kind) {
         case EParen(inner) => {
             return fresh_receiver_method_expr(inner, methods, fresh_methods,
-                names, types, bad, structs, tables);
+                names, types, bad, structs, tables, enums);
         }
         case EMethod(receiver, method, _) => {
             let ty_name = fresh_expr_receiver_type_name(receiver, names,
-                types, bad, structs, tables);
+                types, bad, structs, tables, enums);
             if (ty_name != "") {
                 return fresh_receiver_method_proven(methods,
                     fresh_methods, ty_name, method.name);
@@ -7212,7 +7283,7 @@ fn fresh_collect_locals(block: ast::Block, out: &var FreshLocalScan,
                 if (!is_fresh) {
                     is_fresh = fresh_receiver_method_expr(value, methods,
                         fresh_methods, out.type_names, out.type_types,
-                        out.bad_types, structs, tables);
+                        out.bad_types, structs, tables, enums);
                 }
                 if (is_fresh) {
                     fresh_local_mark_fresh(out, name.name);
@@ -7229,7 +7300,7 @@ fn fresh_collect_locals(block: ast::Block, out: &var FreshLocalScan,
                 if (ty_name == "") {
                     ty_name = fresh_expr_receiver_type_name(value,
                         out.type_names, out.type_types, out.bad_types,
-                        structs, tables);
+                        structs, tables, enums);
                 }
                 if (ty_name == "") {
                     if (fresh_local_listed(out.type_names, name.name)
@@ -7358,7 +7429,7 @@ fn fresh_body_returns_fresh(body: ast::Block, params: [ast::Param],
         if (!proven) {
             proven = fresh_receiver_method_expr(out.returns[i], methods,
                 fresh_methods, locals.type_names, locals.type_types,
-                locals.bad_types, structs, tables);
+                locals.bad_types, structs, tables, enums);
         }
         if (!proven) {
             return false;

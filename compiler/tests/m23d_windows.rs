@@ -8509,3 +8509,109 @@ fn bootstrap_call_return_receiver_fresh_return_reclaim_releases_under_memory_cap
         "sum 3000000\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// M23C hundred-and-third/fourth slices: returning a proven fresh method call
+// on a payload_receiver receiver (fresh temporary Option/Result constructor
+// payload extraction or known Option/Result receiver type via
+// unwrap/unwrap_err) joins the fresh-return fixed point; alias returns and
+// unproven methods keep the leak-safe boundary
+// ---------------------------------------------------------------------------
+fn payload_receiver_fresh_return_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("payload_receiver_fresh_return_reclaim.tess")
+}
+fn payload_receiver_fresh_return_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("payload_receiver_fresh_return_reclaim_memory.tess")
+}
+const PAYLOAD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT: &str =
+    "fresh 2 4 6 8 10 12 14\nknown 16 18 20 23 25 27 29 31 33 35\nsafe 24 19 1 21 10 0\ndone\n";
+#[test]
+fn bootstrap_payload_receiver_fresh_return_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("payload-receiver-fresh-return-reclaim");
+    let source = payload_receiver_fresh_return_reclaim_fixture();
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the payload receiver fresh return reclaim fixture"
+        );
+    }
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap payload receiver fresh return reclaim build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap payload receiver fresh return reclaim app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), PAYLOAD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
+}
+#[test]
+fn bootstrap_payload_receiver_fresh_return_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("payload-receiver-fresh-return-reclaim-memory");
+    let source = payload_receiver_fresh_return_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap payload receiver fresh return reclaim memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    // 1M iterations bind and discard wrapper results carrying a 32-element
+    // array through payload-extraction receivers; releasing the object blocks
+    // keeps the run under 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 4000000\n"
+    );
+}

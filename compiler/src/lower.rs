@@ -1070,12 +1070,17 @@ impl DeclInfo {
 
     /// Conservative receiver type for a path/local copy, `self`, field
     /// projection, index projection, array literal/repeat, call result,
-    /// method-call result, parenthesized expression or struct literal (v0.5
-    /// M23C 99th/100th/101st/102nd slices). Field projections resolve the
-    /// base receiver type first and then look up the declared field type;
+    /// method-call result, payload extraction (`unwrap`/`unwrap_err`),
+    /// parenthesized expression or struct literal (v0.5 M23C
+    /// 99th/100th/101st/102nd/103rd/104th slices). Field projections resolve
+    /// the base receiver type first and then look up the declared field type;
     /// index projections strip one array layer; calls look up the declared
-    /// return type. Unknown fields, generic type-parameter fields, unknown
-    /// return types and unproven calls yield an empty name and stay unproven.
+    /// return type (and `some(payload)` infers `Option<Payload>`); method
+    /// calls look up the declared return type first, then zero-argument
+    /// `unwrap`/`unwrap_err` strip the payload from a known `Option`/`Result`
+    /// receiver type or from a fresh temporary constructor payload expression.
+    /// Unknown fields, generic type-parameter fields, unknown return types
+    /// and unproven calls yield an empty name and stay unproven.
     fn expr_receiver_type_name(
         &self,
         expr: &Expr,
@@ -1133,16 +1138,26 @@ impl DeclInfo {
                     format!("[{elem_ty}]")
                 }
             }
-            ExprKind::Call { callee, .. } => {
+            ExprKind::Call { callee, args } => {
                 let ExprKind::Path(path) = &callee.kind else {
                     return String::new();
                 };
                 if path.segments.len() == 1 {
-                    return self
-                        .function_returns
-                        .get(&path.segments[0].name)
-                        .map(receiver_type_name)
-                        .unwrap_or_default();
+                    let name = path.segments[0].name.as_str();
+                    if let Some(ret) = self.function_returns.get(name) {
+                        return receiver_type_name(ret);
+                    }
+                    // `let o = some(payload);` infers `Option<Payload>` so a
+                    // later `o.unwrap().method()` can resolve its receiver
+                    // type (v0.5 M23C 104th slice).
+                    if name == "some" && args.len() == 1 {
+                        let payload =
+                            self.expr_receiver_type_name(&args[0], var_types);
+                        if !payload.is_empty() {
+                            return format!("Option<{payload}>");
+                        }
+                    }
+                    return String::new();
                 }
                 if path.segments.len() >= 2 {
                     let joined = path
@@ -1170,15 +1185,40 @@ impl DeclInfo {
                 String::new()
             }
             ExprKind::MethodCall {
-                receiver, method, ..
+                receiver,
+                method,
+                args,
             } => {
                 let base = self.expr_receiver_type_name(receiver, var_types);
-                if base.is_empty() {
-                    return String::new();
+                if !base.is_empty() {
+                    if let Some(ret) =
+                        self.method_return_type(&base, &method.name)
+                    {
+                        return receiver_type_name(ret);
+                    }
                 }
-                self.method_return_type(&base, &method.name)
-                    .map(receiver_type_name)
-                    .unwrap_or_default()
+                // Zero-argument `unwrap`/`unwrap_err` yield the payload type
+                // of a known `Option`/`Result` receiver type or of a fresh
+                // temporary constructor payload expression (v0.5 M23C
+                // 103rd/104th slices).
+                if args.is_empty()
+                    && matches!(method.name.as_str(), "unwrap" | "unwrap_err")
+                {
+                    let payload_ty =
+                        option_result_payload_type_name(&base, &method.name);
+                    if !payload_ty.is_empty() {
+                        return payload_ty;
+                    }
+                    if base.is_empty() {
+                        if let Some(payload) = self.fresh_constructor_arg(receiver)
+                        {
+                            return self.expr_receiver_type_name(
+                                payload, var_types,
+                            );
+                        }
+                    }
+                }
+                String::new()
             }
             ExprKind::StructLiteral { ty, .. } => ty
                 .segments
@@ -1892,6 +1932,54 @@ fn receiver_type_name(ty: &TypeExpr) -> String {
         TypeExprKind::Path { .. } => type_expr_name(ty).unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+/// Payload type name of a zero-argument `unwrap`/`unwrap_err` on a known
+/// `Option<T>`/`Result<T, E>` receiver type spelling (`Option<Inner>` +
+/// `unwrap` -> `Inner`, `Result<Inner, Box>` + `unwrap_err` -> `Box`).
+/// Non-`Option`/`Result` spellings, missing type arguments and mismatched
+/// extractors yield an empty name and stay unproven (v0.5 M23C 104th slice).
+fn option_result_payload_type_name(name: &str, method: &str) -> String {
+    let trimmed = name.trim();
+    let Some(open) = trimmed.find('<') else {
+        return String::new();
+    };
+    if !trimmed.ends_with('>') || open + 1 >= trimmed.len() {
+        return String::new();
+    }
+    let base = trimmed[..open].trim();
+    let body = &trimmed[open + 1..trimmed.len() - 1];
+    let args = split_top_level_generic_args(body);
+    match (base, method) {
+        ("Option", "unwrap") if args.len() == 1 => args[0].to_string(),
+        ("Result", "unwrap") if args.len() == 2 => args[0].to_string(),
+        ("Result", "unwrap_err") if args.len() == 2 => args[1].to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Split canonical generic argument text on top-level commas while keeping
+/// nested `<...>`/`[...]`/`(...)` groups intact (v0.5 M23C 104th slice).
+fn split_top_level_generic_args(body: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (index, ch) in body.char_indices() {
+        match ch {
+            '<' | '[' | '(' => depth += 1,
+            '>' | ']' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(body[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = body[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
 }
 
 /// Element type name of an array receiver type spelling (`[Inner]` ->
