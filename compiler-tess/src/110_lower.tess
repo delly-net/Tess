@@ -563,6 +563,14 @@ pub struct MirLower {
     /// Impl-level generic methods (`impl<T> Box<T>`), monomorphised per
     /// concrete self type (v0.5 M23C 34th slice).
     pub var impl_generic_methods: [MirGenericMethod],
+    /// Generic free functions proven to always return a fresh object (v0.5
+    /// M23C 96th slice). Mirrors `DeclInfo::fresh_functions`; used by
+    /// `fresh_object_expr` for on-demand generic calls absent from `sigs`.
+    pub var fresh_generic_fns: [String],
+    /// `Type::method` keys of proven fresh generic methods (v0.5 M23C 96th
+    /// slice). Mirrors `DeclInfo::fresh_methods`; used by `fresh_object_expr`
+    /// for generic methods absent from `methods`.
+    pub var fresh_generic_methods: [String],
     /// Rigid generic parameter substitutions for the function being lowered
     /// (v0.5 M23C twenty-seventh slice).
     pub var generic_subst: [MirTypeSubst],
@@ -2743,6 +2751,8 @@ pub fn lower_new(
         generic_fns: [],
         generic_methods: [],
         impl_generic_methods: [],
+        fresh_generic_fns: [],
+        fresh_generic_methods: [],
         generic_subst: [],
         mono_symbols: [],
         line_units: [],
@@ -6678,10 +6688,11 @@ fn fresh_constructor_arg_at(expr: ast::Expr,
 }
 
 /// Whether one return expression is a proven fresh object constructor or
-/// fresh-returning call (v0.5 M23C 92nd/93rd/94th slices). Paths, fields,
+/// fresh-returning call (v0.5 M23C 92nd/93rd/94th/96th slices). Paths, fields,
 /// indexes and other aliasing expressions stay conservative. A payload
 /// extraction from a fresh temporary constructor transfers the payload object
-/// when that payload is itself proven fresh.
+/// when that payload is itself proven fresh. Generic free functions and
+/// method-level generic methods share the same proof sets (96th slice).
 fn fresh_return_expr_at(expr: ast::Expr, enums: [MirEnumInfo],
         sigs: [MirFnSig], methods: [MirMethodSig], current_self: String,
         fresh_fns: [String], fresh_methods: [String]) -> Bool {
@@ -6700,13 +6711,7 @@ fn fresh_return_expr_at(expr: ast::Expr, enums: [MirEnumInfo],
                             || name == "err") {
                             return true;
                         }
-                        match (find_sig(sigs, name)) {
-                            case some(_) => {
-                                return find_symbol_index(fresh_fns, name)
-                                    >= 0;
-                            }
-                            case none => { return false; }
-                        }
+                        return find_symbol_index(fresh_fns, name) >= 0;
                     }
                     if (path.segments.len() >= 2) {
                         if (fresh_enum_variant_path(path, enums)) {
@@ -6719,23 +6724,12 @@ fn fresh_return_expr_at(expr: ast::Expr, enums: [MirEnumInfo],
                             joined = joined + path.segments[j].name;
                             j = j + 1;
                         }
-                        match (find_method_by_joined(methods, joined)) {
-                            case some(_) => {
-                                return find_symbol_index(fresh_methods,
-                                    joined) >= 0;
-                            }
-                            case none => {}
+                        if (find_symbol_index(fresh_methods, joined) >= 0) {
+                            return true;
                         }
                         let last =
                             path.segments[path.segments.len() - 1].name;
-                        match (find_sig(sigs, last)) {
-                            case some(_) => {
-                                return find_symbol_index(fresh_fns, last)
-                                    >= 0;
-                            }
-                            case none => {}
-                        }
-                        return false;
+                        return find_symbol_index(fresh_fns, last) >= 0;
                     }
                     return false;
                 }
@@ -6818,10 +6812,11 @@ pub struct FreshReturnFlags {
     pub var methods: [String],
 }
 
-/// Conservatively prove which non-generic free functions, concrete impl
-/// methods and omitted trait default methods always return a freshly
-/// constructed object (v0.5 M23C 92nd/95th slices). Mirrors
-/// `DeclInfo::compute_fresh_returns`.
+/// Conservatively prove which free functions (including generic ones),
+/// concrete impl methods (including method-level generics) and omitted trait
+/// default methods always return a freshly constructed object (v0.5 M23C
+/// 92nd/95th/96th slices). Impl-level generic blocks remain conservative.
+/// Mirrors `DeclInfo::compute_fresh_returns`.
 pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
         sigs: [MirFnSig], methods: [MirMethodSig]) -> FreshReturnFlags {
     var fresh_fns: [String] = [];
@@ -6834,10 +6829,9 @@ pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
         while (i < program.decls.len()) {
             match (program.decls[i].kind) {
                 case DFn(function) => {
-                    if (function.generics.len() == 0
-                        && find_symbol_index(fresh_fns,
+                    if (find_symbol_index(fresh_fns,
                             function.name.name) < 0) {
-                        var has_sig = false;
+                        var has_sig = function.generics.len() > 0;
                         match (find_sig(sigs, function.name.name)) {
                             case some(_) => { has_sig = true; }
                             case none => {}
@@ -6860,10 +6854,9 @@ pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
                                 let method = decls[m];
                                 let key = type_name + "::"
                                     + method.name.name;
-                                if (method.generics.len() == 0
-                                    && find_symbol_index(fresh_methods,
+                                if (find_symbol_index(fresh_methods,
                                         key) < 0) {
-                                    var has_sig = false;
+                                    var has_sig = method.generics.len() > 0;
                                     match (find_method_sig(methods,
                                         type_name, method.name.name)) {
                                         case some(_) => { has_sig = true; }
@@ -7108,10 +7101,11 @@ pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig],
 impl MirLower {
 
 /// True when `expr` directly constructs a fresh struct/enum object that a
-/// binding can own (v0.5 M23C 41st slice), or calls a same-module function or
-/// method proven to always return a fresh object (v0.5 M23C 92nd slice).
-/// Unproven user calls and method results stay excluded because they may
-/// return a parameter alias.
+/// binding can own (v0.5 M23C 41st slice), or calls a declared function or
+/// method proven to always return a fresh object (v0.5 M23C 92nd/96th slices,
+/// including generic functions and method-level generic methods). Unproven
+/// user calls and method results stay excluded because they may return a
+/// parameter alias.
 pub fn fresh_object_expr(self: &Self, expr: ast::Expr) -> Bool {
     if (self.fresh_payload_object_owned(expr)) {
         return true;
@@ -7138,7 +7132,8 @@ pub fn fresh_object_expr(self: &Self, expr: ast::Expr) -> Bool {
                             case some(sig) => { return sig.fresh; }
                             case none => {}
                         }
-                        return false;
+                        return find_symbol_index(self.fresh_generic_fns,
+                            name) >= 0;
                     }
                     if (path.segments.len() >= 2) {
                         if (fresh_enum_variant_path(path, self.enums)) {
@@ -7155,6 +7150,10 @@ pub fn fresh_object_expr(self: &Self, expr: ast::Expr) -> Bool {
                             case some(sig) => { return sig.fresh; }
                             case none => {}
                         }
+                        if (find_symbol_index(self.fresh_generic_methods,
+                                joined) >= 0) {
+                            return true;
+                        }
                         let last =
                             path.segments[path.segments.len() - 1].name;
                         if (self.find_var_index(last) >= 0) {
@@ -7164,7 +7163,8 @@ pub fn fresh_object_expr(self: &Self, expr: ast::Expr) -> Bool {
                             case some(sig) => { return sig.fresh; }
                             case none => {}
                         }
-                        return false;
+                        return find_symbol_index(self.fresh_generic_fns,
+                            last) >= 0;
                     }
                     return false;
                 }
@@ -7181,6 +7181,10 @@ pub fn fresh_object_expr(self: &Self, expr: ast::Expr) -> Bool {
                         case some(sig) => { return sig.fresh; }
                         case none => {}
                     }
+                    if (find_symbol_index(self.fresh_generic_methods,
+                            ty_name + "::" + method.name) >= 0) {
+                        return true;
+                    }
                 }
                 case none => {}
             }
@@ -7191,6 +7195,10 @@ pub fn fresh_object_expr(self: &Self, expr: ast::Expr) -> Bool {
                                 self.self_type, method.name)) {
                             case some(sig) => { return sig.fresh; }
                             case none => {}
+                        }
+                        if (find_symbol_index(self.fresh_generic_methods,
+                                self.self_type + "::" + method.name) >= 0) {
+                            return true;
                         }
                     }
                 }
@@ -15593,6 +15601,8 @@ pub fn instantiate_generic(
     child.generic_fns = self.generic_fns;
     child.generic_methods = self.generic_methods;
     child.impl_generic_methods = self.impl_generic_methods;
+    child.fresh_generic_fns = self.fresh_generic_fns;
+    child.fresh_generic_methods = self.fresh_generic_methods;
     child.generic_subst = subst;
     child.mono_symbols = self.mono_symbols;
     child.line_units = self.line_units;
@@ -15691,6 +15701,8 @@ pub fn instantiate_generic_method(
     child.generic_fns = self.generic_fns;
     child.generic_methods = self.generic_methods;
     child.impl_generic_methods = self.impl_generic_methods;
+    child.fresh_generic_fns = self.fresh_generic_fns;
+    child.fresh_generic_methods = self.fresh_generic_methods;
     child.generic_subst = subst;
     child.mono_symbols = self.mono_symbols;
     child.line_units = self.line_units;
@@ -15894,6 +15906,8 @@ pub fn instantiate_impl_generic_method(
     child.generic_fns = self.generic_fns;
     child.generic_methods = self.generic_methods;
     child.impl_generic_methods = self.impl_generic_methods;
+    child.fresh_generic_fns = self.fresh_generic_fns;
+    child.fresh_generic_methods = self.fresh_generic_methods;
     child.generic_subst = bound;
     child.mono_symbols = self.mono_symbols;
     child.line_units = self.line_units;
@@ -15955,6 +15969,8 @@ pub fn lower_lambda(
     child.generic_fns = self.generic_fns;
     child.generic_methods = self.generic_methods;
     child.impl_generic_methods = self.impl_generic_methods;
+    child.fresh_generic_fns = self.fresh_generic_fns;
+    child.fresh_generic_methods = self.fresh_generic_methods;
     child.generic_subst = self.generic_subst;
     child.mono_symbols = self.mono_symbols;
     child.line_units = self.line_units;
@@ -16968,6 +16984,8 @@ pub fn lower_program_impl_ex(
                 lower.generic_fns = generic_fns;
                 lower.generic_methods = generic_methods;
                 lower.impl_generic_methods = generic_methods;
+                lower.fresh_generic_fns = fresh_flags.functions;
+                lower.fresh_generic_methods = fresh_flags.methods;
                 lower.mono_symbols = mono_symbols;
                 lower.line_units = line_units;
                 lower.lower_function(function, "", &var module);
@@ -16987,6 +17005,8 @@ pub fn lower_program_impl_ex(
                     lower.generic_fns = generic_fns;
                     lower.generic_methods = generic_methods;
                     lower.impl_generic_methods = generic_methods;
+                lower.fresh_generic_fns = fresh_flags.functions;
+                lower.fresh_generic_methods = fresh_flags.methods;
                     lower.mono_symbols = mono_symbols;
                     lower.line_units = line_units;
                     lower.lower_test(test_decl, test_count, &var module);
@@ -17027,6 +17047,8 @@ pub fn lower_program_impl_ex(
                         lower.generic_fns = generic_fns;
                         lower.generic_methods = generic_methods;
                         lower.impl_generic_methods = generic_methods;
+                lower.fresh_generic_fns = fresh_flags.functions;
+                lower.fresh_generic_methods = fresh_flags.methods;
                         lower.mono_symbols = mono_symbols;
                         lower.line_units = line_units;
                         lower.lower_function(decls[m], self_name, &var module);
@@ -17079,6 +17101,8 @@ pub fn lower_program_impl_ex(
                                             lower.generic_fns = generic_fns;
                                             lower.generic_methods = generic_methods;
                                             lower.impl_generic_methods = generic_methods;
+                lower.fresh_generic_fns = fresh_flags.functions;
+                lower.fresh_generic_methods = fresh_flags.methods;
                                             lower.mono_symbols = mono_symbols;
                                             lower.line_units = line_units;
                                             lower.generic_subst = subst;

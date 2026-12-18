@@ -1,0 +1,50 @@
+/// M23C ninety-sixth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/generic_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 96th slice: generic free functions and method-level generic\n// methods whose returns are freshly constructed objects join the same\n// fresh-return fixed point, so callers reclaim the returned temporary object\n// (discarded statements, bindings and nested slots). Alias-returning generic\n// functions/methods keep the leak-safe boundary.\n\nstruct Point {\n    pub var x: Int,\n    pub var y: Int,\n}\n\nstruct Boxed {\n    pub var inner: Point,\n}\n\nfn make_point<T>(v: Int, extra: T) -> Point {\n    return Point { x: v, y: v + 1 };\n}\n\nfn forward_point<T>(v: Int, extra: T) -> Point {\n    return make_point(v + 10, extra);\n}\n\nfn alias_point<T>(p: Point, extra: T) -> Point {\n    return p;\n}\n\nfn maybe_point<T>(v: Int, extra: T) -> Option<Point> {\n    return some(Point { x: v, y: v + 2 });\n}\n\nimpl Point {\n    pub fn shifted<T>(self: &Self, d: Int, extra: T) -> Point {\n        return Point { x: self.x + d, y: self.y + d };\n    }\n\n    pub fn via_self<T>(self: &Self, d: Int, extra: T) -> Point {\n        return self.shifted(d + 1, extra);\n    }\n\n    pub fn via_boxed<T>(self: &Self, d: Int, extra: T) -> Boxed {\n        return Boxed { inner: Point { x: self.x + d, y: self.y + d } };\n    }\n\n    pub fn passthrough<T>(p: Point, extra: T) -> Point {\n        return p;\n    }\n}\n\nfn main() -> Unit {\n    // Discarded generic call results release the temporary object block.\n    make_point(1, true);\n    print(format(\"discard {}\\n\", make_point(2, true).x));\n\n    // Bindings own the fresh generic function result and release at scope exit.\n    let p = make_point(3, false);\n    print(format(\"bind {} {}\\n\", p.x, p.y));\n\n    // Wrapper delegation through the fixed point between generic functions.\n    let f = forward_point(4, 0);\n    print(format(\"forward {} {}\\n\", f.x, f.y));\n    forward_point(5, 0);\n\n    // Method-level generic methods and self-delegation across the fixed point.\n    let s = p.shifted(10, true);\n    let v = p.via_self(20, 0);\n    print(format(\"method {} {} {} {}\\n\", s.x, s.y, v.x, v.y));\n    p.shifted(1, 0);\n    p.via_self(2, 0);\n    let b = p.via_boxed(5, 0);\n    print(format(\"boxed {} {}\\n\", b.inner.x, b.inner.y));\n    print(format(\"receiver {} {}\\n\", p.x, p.y));\n\n    // Fresh Option return from a generic function with an object payload.\n    let o = maybe_point(7, 0);\n    print(format(\"option {}\\n\", o.unwrap().x));\n    maybe_point(8, 0);\n    print(format(\"option_discard {}\\n\", maybe_point(9, 0).unwrap().x));\n\n    // Alias-returning generic function and static generic method stay\n    // unowned: discarding or binding their results must never free the source.\n    let q = alias_point(p, 0);\n    alias_point(p, 0);\n    print(format(\"alias {} {}\\n\", q.x, p.y));\n    let pt = Point { x: 2, y: 3 };\n    let keep = Point::passthrough(pt, 0);\n    Point::passthrough(pt, 1);\n    print(format(\"passthrough {} {}\\n\", keep.x, keep.y));\n\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

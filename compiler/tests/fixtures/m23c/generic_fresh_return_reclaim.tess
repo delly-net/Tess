@@ -1,0 +1,92 @@
+// v0.5 M23C 96th slice: generic free functions and method-level generic
+// methods whose returns are freshly constructed objects join the same
+// fresh-return fixed point, so callers reclaim the returned temporary object
+// (discarded statements, bindings and nested slots). Alias-returning generic
+// functions/methods keep the leak-safe boundary.
+
+struct Point {
+    pub var x: Int,
+    pub var y: Int,
+}
+
+struct Boxed {
+    pub var inner: Point,
+}
+
+fn make_point<T>(v: Int, extra: T) -> Point {
+    return Point { x: v, y: v + 1 };
+}
+
+fn forward_point<T>(v: Int, extra: T) -> Point {
+    return make_point(v + 10, extra);
+}
+
+fn alias_point<T>(p: Point, extra: T) -> Point {
+    return p;
+}
+
+fn maybe_point<T>(v: Int, extra: T) -> Option<Point> {
+    return some(Point { x: v, y: v + 2 });
+}
+
+impl Point {
+    pub fn shifted<T>(self: &Self, d: Int, extra: T) -> Point {
+        return Point { x: self.x + d, y: self.y + d };
+    }
+
+    pub fn via_self<T>(self: &Self, d: Int, extra: T) -> Point {
+        return self.shifted(d + 1, extra);
+    }
+
+    pub fn via_boxed<T>(self: &Self, d: Int, extra: T) -> Boxed {
+        return Boxed { inner: Point { x: self.x + d, y: self.y + d } };
+    }
+
+    pub fn passthrough<T>(p: Point, extra: T) -> Point {
+        return p;
+    }
+}
+
+fn main() -> Unit {
+    // Discarded generic call results release the temporary object block.
+    make_point(1, true);
+    print(format("discard {}\n", make_point(2, true).x));
+
+    // Bindings own the fresh generic function result and release at scope exit.
+    let p = make_point(3, false);
+    print(format("bind {} {}\n", p.x, p.y));
+
+    // Wrapper delegation through the fixed point between generic functions.
+    let f = forward_point(4, 0);
+    print(format("forward {} {}\n", f.x, f.y));
+    forward_point(5, 0);
+
+    // Method-level generic methods and self-delegation across the fixed point.
+    let s = p.shifted(10, true);
+    let v = p.via_self(20, 0);
+    print(format("method {} {} {} {}\n", s.x, s.y, v.x, v.y));
+    p.shifted(1, 0);
+    p.via_self(2, 0);
+    let b = p.via_boxed(5, 0);
+    print(format("boxed {} {}\n", b.inner.x, b.inner.y));
+    print(format("receiver {} {}\n", p.x, p.y));
+
+    // Fresh Option return from a generic function with an object payload.
+    let o = maybe_point(7, 0);
+    print(format("option {}\n", o.unwrap().x));
+    maybe_point(8, 0);
+    print(format("option_discard {}\n", maybe_point(9, 0).unwrap().x));
+
+    // Alias-returning generic function and static generic method stay
+    // unowned: discarding or binding their results must never free the source.
+    let q = alias_point(p, 0);
+    alias_point(p, 0);
+    print(format("alias {} {}\n", q.x, p.y));
+    let pt = Point { x: 2, y: 3 };
+    let keep = Point::passthrough(pt, 0);
+    Point::passthrough(pt, 1);
+    print(format("passthrough {} {}\n", keep.x, keep.y));
+
+    print("done\n");
+    return;
+}

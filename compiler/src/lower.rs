@@ -614,15 +614,16 @@ impl DeclInfo {
         info
     }
 
-    /// Conservatively prove which non-generic free functions, concrete `impl`
-    /// methods and omitted trait default methods always return a freshly
-    /// constructed object (v0.5 M23C 92nd/95th slices). A function qualifies
-    /// only when it has at least one explicit `return`, every return
-    /// expression is a fresh constructor, fresh-returning call or `self`
-    /// method call, and the body contains no `?`/unsafe block that could
-    /// return an aliased or non-local value. The fixed point lets wrapper
-    /// functions delegate to already-proven callees; alias/projection/`?`
-    /// returns stay leak-safe.
+    /// Conservatively prove which free functions (including generic ones),
+    /// concrete `impl` methods (including method-level generics) and omitted
+    /// trait default methods always return a freshly constructed object (v0.5
+    /// M23C 92nd/95th/96th slices). A function qualifies only when it has at
+    /// least one explicit `return`, every return expression is a fresh
+    /// constructor, fresh-returning call or `self` method call, and the body
+    /// contains no `?`/unsafe block that could return an aliased or non-local
+    /// value. The fixed point lets wrapper functions delegate to already-proven
+    /// callees; alias/projection/`?` returns stay leak-safe. Impl-level
+    /// generic blocks remain conservative.
     fn compute_fresh_returns(&mut self, program: &Program) {
         let mut fresh_fns: HashSet<String> = HashSet::new();
         let mut fresh_methods: HashSet<String> = HashSet::new();
@@ -630,9 +631,9 @@ impl DeclInfo {
             let mut changed = false;
             for decl in &program.decls {
                 match decl {
-                    Decl::Fn(function) if function.generics.is_none() => {
+                    Decl::Fn(function) => {
                         let name = function.name.name.clone();
-                        if self.functions.get(&name) != Some(&false)
+                        if !self.functions.contains_key(&name)
                             || fresh_fns.contains(&name)
                         {
                             continue;
@@ -653,11 +654,9 @@ impl DeclInfo {
                             continue;
                         };
                         for method in &implementation.methods {
-                            if method.generics.is_some() {
-                                continue;
-                            }
                             let key = format!("{self_name}::{}", method.name.name);
-                            if !self.methods.contains_key(&key)
+                            if !(self.methods.contains_key(&key)
+                                || self.generic_methods.contains_key(&key))
                                 || fresh_methods.contains(&key)
                             {
                                 continue;
@@ -797,12 +796,13 @@ impl DeclInfo {
     }
 
     /// Whether one return expression is a proven fresh object constructor or
-    /// fresh-returning call (v0.5 M23C 92nd/93rd/94th slices). Paths, fields,
-    /// indexes and other aliasing expressions stay conservative. Also reused
-    /// for `?` operands: a proven fresh operand transfers its fresh enum block
-    /// to the caller on the error path. A payload extraction from a fresh
+    /// fresh-returning call (v0.5 M23C 92nd/93rd/94th/96th slices). Paths,
+    /// fields, indexes and other aliasing expressions stay conservative. Also
+    /// reused for `?` operands: a proven fresh operand transfers its fresh enum
+    /// block to the caller on the error path. A payload extraction from a fresh
     /// temporary constructor transfers the payload object when that payload is
-    /// itself proven fresh.
+    /// itself proven fresh. Generic free functions and method-level generic
+    /// methods share the same proof sets (96th slice).
     fn fresh_return_expr(
         &self,
         expr: &Expr,
@@ -835,7 +835,7 @@ impl DeclInfo {
                     if matches!(name, "some" | "ok" | "err") {
                         return true;
                     }
-                    return self.functions.get(name) == Some(&false)
+                    return self.functions.contains_key(name)
                         && fresh_fns.contains(name);
                 }
                 if path.segments.len() >= 2 {
@@ -857,7 +857,9 @@ impl DeclInfo {
                         .map(|segment| segment.name.as_str())
                         .collect::<Vec<_>>()
                         .join("::");
-                    if self.methods.contains_key(&joined) {
+                    if self.methods.contains_key(&joined)
+                        || self.generic_methods.contains_key(&joined)
+                    {
                         return fresh_methods.contains(&joined);
                     }
                     let last = path
@@ -865,7 +867,7 @@ impl DeclInfo {
                         .last()
                         .map(|segment| segment.name.as_str())
                         .unwrap_or_default();
-                    return self.functions.get(last) == Some(&false)
+                    return self.functions.contains_key(last)
                         && fresh_fns.contains(last);
                 }
                 false
@@ -7998,7 +8000,8 @@ impl<'a> Lowerer<'a> {
 
     /// True when `expr` directly constructs a fresh struct/enum object that
     /// the binding can own. Calls/method results are excluded unless proven
-    /// fresh (92nd slice); a fresh temporary `Option`/`Result` payload
+    /// fresh (92nd/96th slices, including generic functions and method-level
+    /// generic methods); a fresh temporary `Option`/`Result` payload
     /// extraction yielding a fresh object is owned from the 94th slice on.
     fn fresh_object_expr(&self, expr: &Expr) -> bool {
         if self.fresh_payload_object_owned(expr) {
@@ -8029,12 +8032,12 @@ impl<'a> Lowerer<'a> {
                     if matches!(name, "some" | "ok" | "err") {
                         return true;
                     }
-                    // A same-module function proven to always return a fresh
-                    // object transfers ownership to the caller (v0.5 M23C
-                    // 92nd slice); a local binding shadowing the name stays
-                    // borrowed.
+                    // A declared function (generic or not) proven to always
+                    // return a fresh object transfers ownership to the caller
+                    // (v0.5 M23C 92nd/96th slices); a local binding shadowing
+                    // the name stays borrowed.
                     return self.lookup_var(name).is_none()
-                        && self.decls.functions.get(name) == Some(&false)
+                        && self.decls.functions.contains_key(name)
                         && self.decls.fresh_functions.contains(name);
                 }
                 if path.segments.len() >= 2 {
@@ -8058,7 +8061,9 @@ impl<'a> Lowerer<'a> {
                         .map(|segment| segment.name.as_str())
                         .collect::<Vec<_>>()
                         .join("::");
-                    if self.decls.methods.contains_key(&joined) {
+                    if self.decls.methods.contains_key(&joined)
+                        || self.decls.generic_methods.contains_key(&joined)
+                    {
                         return self.decls.fresh_methods.contains(&joined);
                     }
                     let last = path
@@ -8067,7 +8072,7 @@ impl<'a> Lowerer<'a> {
                         .map(|segment| segment.name.as_str())
                         .unwrap_or_default();
                     return self.lookup_var(last).is_none()
-                        && self.decls.functions.get(last) == Some(&false)
+                        && self.decls.functions.contains_key(last)
                         && self.decls.fresh_functions.contains(last);
                 }
                 false

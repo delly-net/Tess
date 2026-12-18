@@ -1,0 +1,41 @@
+// v0.5 M23C 96th slice memory fixture: each iteration binds and discards fresh
+// objects returned by a generic free function and a method-level generic
+// method carrying a 32-element array. Releasing the object blocks, array
+// shells and buffer references keeps 1M iterations under 128 MiB.
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+fn make_payload<T>(v: Int, extra: T) -> Payload {
+    return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+}
+
+struct Builder {
+    pub var base: Int,
+}
+
+impl Builder {
+    pub fn make<U>(self: &Self, d: Int, extra: U) -> Payload {
+        let base = self.base + d;
+        return Payload { tag: 1, items: [base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7, base + 8, base + 9, base + 10, base + 11, base + 12, base + 13, base + 14, base + 15, base + 16, base + 17, base + 18, base + 19, base + 20, base + 21, base + 22, base + 23, base + 24, base + 25, base + 26, base + 27, base + 28, base + 29, base + 30, base + 31] };
+    }
+}
+
+fn main() -> Unit {
+    let b = Builder { base: 0 };
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let p = make_payload(i, 0);
+        sum += p.tag;
+        make_payload(i, 0);
+        let q = b.make(i, 0);
+        sum += q.tag;
+        b.make(i, 0);
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}
