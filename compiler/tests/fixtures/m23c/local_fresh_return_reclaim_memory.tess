@@ -1,0 +1,47 @@
+// v0.5 M23C 98th/99th slice memory fixture: each iteration binds and
+// discards objects returned by wrappers that return a local fresh binding or
+// a proven fresh method call on a typed receiver, both carrying a 32-element
+// array. Releasing the object blocks, array shells and buffer references
+// keeps 1M iterations under 128 MiB.
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+impl Payload {
+    pub fn make(v: Int) -> Payload {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+
+    pub fn with_items(self: &Self, v: Int) -> Payload {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+}
+
+fn via_local(v: Int) -> Payload {
+    let p = Payload::make(v);
+    return p;
+}
+
+fn via_receiver(seed: Payload, v: Int) -> Payload {
+    let p: Payload = seed;
+    return p.with_items(v);
+}
+
+fn main() -> Unit {
+    let seed = Payload::make(0);
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let p = via_local(i);
+        sum += p.tag;
+        via_local(i);
+        let q = via_receiver(seed, i);
+        sum += q.tag;
+        via_receiver(seed, i);
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

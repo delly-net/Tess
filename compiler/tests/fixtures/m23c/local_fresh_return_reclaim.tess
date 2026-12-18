@@ -1,0 +1,175 @@
+// v0.5 M23C 98th/99th slices: functions returning a local fresh `let`
+// binding directly and functions returning a proven fresh method call on a
+// known non-self receiver (parameter, annotated local, struct literal or
+// path copy) join the fresh-return fixed point, so callers reclaim the
+// returned temporary object. Reassigned/shadowed locals, unproven receiver
+// methods and unknown receiver types keep the leak-safe boundary.
+
+struct Box {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+struct GBox<T> {
+    pub var value: T,
+    pub var tag: Int,
+}
+
+impl Box {
+    pub fn make(value: Int, tag: Int) -> Box {
+        return Box { value: value, tag: tag };
+    }
+
+    pub fn local(value: Int) -> Box {
+        let b = Box { value: value, tag: 1 };
+        return b;
+    }
+
+    pub fn local_call(value: Int) -> Box {
+        let b = Box::make(value, 2);
+        return b;
+    }
+
+    pub fn local_payload(value: Int) -> Box {
+        let b = some(Box { value: value, tag: 3 }).unwrap();
+        return b;
+    }
+
+    pub fn with_tag(self: &Self, tag: Int) -> Box {
+        return Box { value: self.value, tag: tag };
+    }
+
+    pub fn passthrough(self: &Self, other: Box) -> Box {
+        return other;
+    }
+
+    pub fn reassigned(value: Int, other: Box) -> Box {
+        var b = Box { value: value, tag: 4 };
+        b = other;
+        return b;
+    }
+
+    pub fn shadowed(value: Int, other: Box, flag: Bool) -> Box {
+        let b = Box { value: value, tag: 5 };
+        if (flag) {
+            let b = other;
+            return b;
+        }
+        return b;
+    }
+}
+
+impl<T> GBox<T> {
+    pub fn make(value: T, tag: Int) -> GBox<T> {
+        return GBox { value: value, tag: tag };
+    }
+
+    pub fn retag(self: &Self, tag: Int) -> GBox<T> {
+        return GBox { value: self.value, tag: tag };
+    }
+
+    pub fn alias(value: GBox<T>) -> GBox<T> {
+        return value;
+    }
+}
+
+impl GBox<Int> {
+    pub fn bump(self: &Self) -> GBox<Int> {
+        return GBox { value: self.value + 1, tag: self.tag + 10 };
+    }
+}
+
+fn wrap_return(b: Box, tag: Int) -> Box {
+    return b.with_tag(tag);
+}
+
+fn wrap_annotated(b: Box, tag: Int) -> Box {
+    let c: Box = b;
+    return c.with_tag(tag);
+}
+
+fn wrap_literal(value: Int, tag: Int) -> Box {
+    let s = Box { value: value, tag: 0 };
+    return s.with_tag(tag);
+}
+
+fn wrap_local_fresh(value: Int, tag: Int) -> Box {
+    let m: Box = Box::make(value, 1);
+    return m.with_tag(tag);
+}
+
+fn identity(b: Box) -> Box {
+    return b;
+}
+
+fn via_free_call(b: Box, tag: Int) -> Box {
+    let z = identity(b);
+    return z.with_tag(tag);
+}
+
+fn via_alias(b: Box) -> Box {
+    return b.passthrough(b);
+}
+
+fn wrap_generic(g: GBox<Int>, tag: Int) -> GBox<Int> {
+    return g.retag(tag);
+}
+
+fn wrap_bump(g: GBox<Int>) -> GBox<Int> {
+    return g.bump();
+}
+
+fn main() -> Unit {
+    // Discarded fresh-returning wrappers release the returned object blocks.
+    Box::local(1);
+    Box::local_call(2);
+    Box::local_payload(3);
+    wrap_return(Box::make(4, 0), 5);
+    wrap_annotated(Box::make(6, 0), 7);
+    wrap_literal(8, 9);
+    wrap_local_fresh(10, 11);
+
+    // Bindings own the returned objects and release at scope exit.
+    let a = Box::local(12);
+    let b = Box::local_call(13);
+    let c = Box::local_payload(14);
+    let d = wrap_return(a, 15);
+    let e = wrap_annotated(b, 16);
+    let f = wrap_literal(17, 18);
+    let g = wrap_local_fresh(19, 20);
+    print(format("local {} {} {} {}\n", a.tag, b.tag, c.tag, d.tag));
+    print(format("receiver {} {} {} {}\n", e.tag, f.tag, g.tag, e.value));
+
+    // Reassigned and shadowed locals stay leak-safe; the caller's object is
+    // never reclaimed through these results.
+    let seed = Box { value: 30, tag: 33 };
+    let r = Box::reassigned(1, seed);
+    let s = Box::shadowed(2, seed, true);
+    Box::reassigned(3, seed);
+    Box::shadowed(4, seed, true);
+    print(format("safe {} {} {} {}\n", r.value, s.value, seed.value, seed.tag));
+
+    // Unproven receiver methods and unknown receiver types stay leak-safe.
+    let kept = Box::make(40, 41);
+    let x = via_alias(kept);
+    let y = via_alias(kept);
+    let z = via_free_call(kept, 42);
+    via_alias(kept);
+    via_free_call(kept, 43);
+    print(format("unproven {} {} {} {}\n", x.value, y.value, z.value, kept.tag));
+
+    // Generic impl-level receiver resolution falls back to the base type key.
+    let gg = GBox::make(50, 51);
+    let gr = wrap_generic(gg, 52);
+    wrap_generic(gg, 53);
+    GBox::alias(gg);
+    print(format("generic {} {} {}\n", gr.value, gr.tag, gg.tag));
+
+    // Concrete impl keeps its exact key and own proof.
+    let gb = GBox::make(60, 61);
+    let gbm = wrap_bump(gb);
+    wrap_bump(gb);
+    print(format("bump {} {} {}\n", gbm.value, gbm.tag, gb.tag));
+    print("done\n");
+    return;
+}

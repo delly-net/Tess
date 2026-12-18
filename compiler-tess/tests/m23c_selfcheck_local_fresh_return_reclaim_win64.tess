@@ -1,0 +1,50 @@
+/// M23C ninety-eighth/ninety-ninth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/local_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 98th/99th slices: functions returning a local fresh `let`\n// binding directly and functions returning a proven fresh method call on a\n// known non-self receiver (parameter, annotated local, struct literal or\n// path copy) join the fresh-return fixed point, so callers reclaim the\n// returned temporary object. Reassigned/shadowed locals, unproven receiver\n// methods and unknown receiver types keep the leak-safe boundary.\n\nstruct Box {\n    pub var value: Int,\n    pub var tag: Int,\n}\n\nstruct GBox<T> {\n    pub var value: T,\n    pub var tag: Int,\n}\n\nimpl Box {\n    pub fn make(value: Int, tag: Int) -> Box {\n        return Box { value: value, tag: tag };\n    }\n\n    pub fn local(value: Int) -> Box {\n        let b = Box { value: value, tag: 1 };\n        return b;\n    }\n\n    pub fn local_call(value: Int) -> Box {\n        let b = Box::make(value, 2);\n        return b;\n    }\n\n    pub fn local_payload(value: Int) -> Box {\n        let b = some(Box { value: value, tag: 3 }).unwrap();\n        return b;\n    }\n\n    pub fn with_tag(self: &Self, tag: Int) -> Box {\n        return Box { value: self.value, tag: tag };\n    }\n\n    pub fn passthrough(self: &Self, other: Box) -> Box {\n        return other;\n    }\n\n    pub fn reassigned(value: Int, other: Box) -> Box {\n        var b = Box { value: value, tag: 4 };\n        b = other;\n        return b;\n    }\n\n    pub fn shadowed(value: Int, other: Box, flag: Bool) -> Box {\n        let b = Box { value: value, tag: 5 };\n        if (flag) {\n            let b = other;\n            return b;\n        }\n        return b;\n    }\n}\n\nimpl<T> GBox<T> {\n    pub fn make(value: T, tag: Int) -> GBox<T> {\n        return GBox { value: value, tag: tag };\n    }\n\n    pub fn retag(self: &Self, tag: Int) -> GBox<T> {\n        return GBox { value: self.value, tag: tag };\n    }\n\n    pub fn alias(value: GBox<T>) -> GBox<T> {\n        return value;\n    }\n}\n\nimpl GBox<Int> {\n    pub fn bump(self: &Self) -> GBox<Int> {\n        return GBox { value: self.value + 1, tag: self.tag + 10 };\n    }\n}\n\nfn wrap_return(b: Box, tag: Int) -> Box {\n    return b.with_tag(tag);\n}\n\nfn wrap_annotated(b: Box, tag: Int) -> Box {\n    let c: Box = b;\n    return c.with_tag(tag);\n}\n\nfn wrap_literal(value: Int, tag: Int) -> Box {\n    let s = Box { value: value, tag: 0 };\n    return s.with_tag(tag);\n}\n\nfn wrap_local_fresh(value: Int, tag: Int) -> Box {\n    let m: Box = Box::make(value, 1);\n    return m.with_tag(tag);\n}\n\nfn identity(b: Box) -> Box {\n    return b;\n}\n\nfn via_free_call(b: Box, tag: Int) -> Box {\n    let z = identity(b);\n    return z.with_tag(tag);\n}\n\nfn via_alias(b: Box) -> Box {\n    return b.passthrough(b);\n}\n\nfn wrap_generic(g: GBox<Int>, tag: Int) -> GBox<Int> {\n    return g.retag(tag);\n}\n\nfn wrap_bump(g: GBox<Int>) -> GBox<Int> {\n    return g.bump();\n}\n\nfn main() -> Unit {\n    // Discarded fresh-returning wrappers release the returned object blocks.\n    Box::local(1);\n    Box::local_call(2);\n    Box::local_payload(3);\n    wrap_return(Box::make(4, 0), 5);\n    wrap_annotated(Box::make(6, 0), 7);\n    wrap_literal(8, 9);\n    wrap_local_fresh(10, 11);\n\n    // Bindings own the returned objects and release at scope exit.\n    let a = Box::local(12);\n    let b = Box::local_call(13);\n    let c = Box::local_payload(14);\n    let d = wrap_return(a, 15);\n    let e = wrap_annotated(b, 16);\n    let f = wrap_literal(17, 18);\n    let g = wrap_local_fresh(19, 20);\n    print(format(\"local {} {} {} {}\\n\", a.tag, b.tag, c.tag, d.tag));\n    print(format(\"receiver {} {} {} {}\\n\", e.tag, f.tag, g.tag, e.value));\n\n    // Reassigned and shadowed locals stay leak-safe; the caller's object is\n    // never reclaimed through these results.\n    let seed = Box { value: 30, tag: 33 };\n    let r = Box::reassigned(1, seed);\n    let s = Box::shadowed(2, seed, true);\n    Box::reassigned(3, seed);\n    Box::shadowed(4, seed, true);\n    print(format(\"safe {} {} {} {}\\n\", r.value, s.value, seed.value, seed.tag));\n\n    // Unproven receiver methods and unknown receiver types stay leak-safe.\n    let kept = Box::make(40, 41);\n    let x = via_alias(kept);\n    let y = via_alias(kept);\n    let z = via_free_call(kept, 42);\n    via_alias(kept);\n    via_free_call(kept, 43);\n    print(format(\"unproven {} {} {} {}\\n\", x.value, y.value, z.value, kept.tag));\n\n    // Generic impl-level receiver resolution falls back to the base type key.\n    let gg = GBox::make(50, 51);\n    let gr = wrap_generic(gg, 52);\n    wrap_generic(gg, 53);\n    GBox::alias(gg);\n    print(format(\"generic {} {} {}\\n\", gr.value, gr.tag, gg.tag));\n\n    // Concrete impl keeps its exact key and own proof.\n    let gb = GBox::make(60, 61);\n    let gbm = wrap_bump(gb);\n    wrap_bump(gb);\n    print(format(\"bump {} {} {}\\n\", gbm.value, gbm.tag, gb.tag));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

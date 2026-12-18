@@ -8091,3 +8091,108 @@ fn bootstrap_generic_impl_fresh_return_reclaim_releases_under_memory_cap() {
         "sum 2000000\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// M23C ninety-eighth/ninety-ninth slices: returning a local fresh binding and
+// returning a proven fresh method call on a known non-self receiver join the
+// fresh-return fixed point; reassigned/shadowed locals and unproven/unknown
+// receivers keep the leak-safe boundary
+// ---------------------------------------------------------------------------
+fn local_fresh_return_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("local_fresh_return_reclaim.tess")
+}
+fn local_fresh_return_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("local_fresh_return_reclaim_memory.tess")
+}
+const LOCAL_FRESH_RETURN_RECLAIM_OUTPUT: &str =
+    "local 1 2 3 15\nreceiver 16 18 20 13\nsafe 30 30 30 33\nunproven 40 40 40 41\ngeneric 50 52 51\nbump 61 71 61\ndone\n";
+#[test]
+fn bootstrap_local_fresh_return_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("local-fresh-return-reclaim");
+    let source = local_fresh_return_reclaim_fixture();
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the local fresh return reclaim fixture"
+        );
+    }
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap local fresh return reclaim build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap local fresh return reclaim app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), LOCAL_FRESH_RETURN_RECLAIM_OUTPUT);
+}
+#[test]
+fn bootstrap_local_fresh_return_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("local-fresh-return-reclaim-memory");
+    let source = local_fresh_return_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap local fresh return reclaim memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    // 1M iterations bind and discard wrapper results carrying a 32-element
+    // array through a local binding or typed receiver; releasing the object
+    // blocks keeps the run under 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 2000000\n"
+    );
+}

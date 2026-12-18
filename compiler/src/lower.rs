@@ -617,11 +617,12 @@ impl DeclInfo {
     /// Conservatively prove which free functions (including generic ones),
     /// concrete `impl` methods (including method-level generics), impl-level
     /// generic block methods and omitted trait default methods always return a
-    /// freshly constructed object (v0.5 M23C 92nd/95th/96th/97th slices). A
-    /// function qualifies only when it has at least one explicit `return`,
-    /// every return expression is a fresh constructor, fresh-returning call or
-    /// `self` method call, and the body contains no `?`/unsafe block that
-    /// could return an aliased or non-local value. The fixed point lets
+    /// freshly constructed object (v0.5 M23C 92nd/95th/96th/97th/98th/99th
+    /// slices). A function qualifies only when it has at least one explicit
+    /// `return`, every return expression is a fresh constructor, fresh-returning
+    /// call, proven fresh local binding, known-receiver proven fresh method
+    /// call or `self` method call, and the body contains no `?`/unsafe block
+    /// that could return an aliased or non-local value. The fixed point lets
     /// wrapper functions delegate to already-proven callees; alias/projection/
     /// `?` returns stay leak-safe. Impl-level generic block methods are keyed
     /// by their base type name (`Box::make`, 97th slice).
@@ -641,6 +642,7 @@ impl DeclInfo {
                         }
                         if self.fn_body_returns_fresh(
                             &function.body,
+                            &function.params,
                             None,
                             &fresh_fns,
                             &fresh_methods,
@@ -674,6 +676,7 @@ impl DeclInfo {
                                 }
                                 if self.fn_body_returns_fresh(
                                     &method.body,
+                                    &method.params,
                                     Some(&base),
                                     &fresh_fns,
                                     &fresh_methods,
@@ -705,6 +708,7 @@ impl DeclInfo {
                                     }
                                     if self.fn_body_returns_fresh(
                                         &default.body,
+                                        &default.sig.params,
                                         Some(&base),
                                         &fresh_fns,
                                         &fresh_methods,
@@ -726,6 +730,7 @@ impl DeclInfo {
                             }
                             if self.fn_body_returns_fresh(
                                 &method.body,
+                                &method.params,
                                 Some(&self_name),
                                 &fresh_fns,
                                 &fresh_methods,
@@ -764,6 +769,7 @@ impl DeclInfo {
                                 }
                                 if self.fn_body_returns_fresh(
                                     &default.body,
+                                    &default.sig.params,
                                     Some(&self_name),
                                     &fresh_fns,
                                     &fresh_methods,
@@ -786,14 +792,42 @@ impl DeclInfo {
     }
 
     /// True when `body` has at least one return, no blocker and every return
-    /// expression is proven fresh (v0.5 M23C 92nd/93rd slices).
+    /// expression is proven fresh (v0.5 M23C 92nd/93rd/98th/99th slices). A
+    /// direct return of a local `let` binding initialized from a proven fresh
+    /// expression transfers the binding to the caller like the lowering
+    /// `skip_slot` path (98th slice). A method call on a receiver whose type
+    /// is known from a parameter, an annotated `let`, a struct literal or a
+    /// path copy joins the proof when the method is proven fresh (99th slice).
     fn fn_body_returns_fresh(
         &self,
         body: &Block,
+        params: &[Param],
         self_type: Option<&str>,
         fresh_fns: &HashSet<String>,
         fresh_methods: &HashSet<String>,
     ) -> bool {
+        let mut locals = FreshLocals::default();
+        for param in params {
+            if param.name.name == "self" {
+                continue;
+            }
+            let Some(ty) = &param.ty else {
+                continue;
+            };
+            let ty_name = receiver_type_name(ty);
+            if !ty_name.is_empty() {
+                locals
+                    .var_types
+                    .insert(param.name.name.clone(), ty_name);
+            }
+        }
+        self.collect_fresh_locals(
+            body,
+            &mut locals,
+            self_type,
+            fresh_fns,
+            fresh_methods,
+        );
         let mut returns = Vec::new();
         let mut bad_return = false;
         let mut blocker = false;
@@ -815,7 +849,288 @@ impl DeclInfo {
         }
         returns.iter().all(|expr| {
             self.fresh_return_expr(expr, self_type, fresh_fns, fresh_methods)
+                || self.fresh_direct_local_return(expr, &locals)
+                || self.fresh_return_receiver_method(
+                    expr,
+                    &locals.var_types,
+                    fresh_methods,
+                )
         })
+    }
+
+    /// Scan a function body for local `let` bindings that are initialized
+    /// from a proven fresh expression and never reassigned or shadowed by a
+    /// non-fresh binding (v0.5 M23C 98th slice), plus a conservative name ->
+    /// receiver type map for method-call proof (99th slice).
+    fn collect_fresh_locals(
+        &self,
+        block: &Block,
+        locals: &mut FreshLocals,
+        self_type: Option<&str>,
+        fresh_fns: &HashSet<String>,
+        fresh_methods: &HashSet<String>,
+    ) {
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Let(item) => {
+                    let name = item.name.name.clone();
+                    let fresh = self.fresh_return_expr(
+                        &item.value,
+                        self_type,
+                        fresh_fns,
+                        fresh_methods,
+                    ) || self.fresh_return_receiver_method(
+                        &item.value,
+                        &locals.var_types,
+                        fresh_methods,
+                    );
+                    if fresh && !locals.tainted.contains(&name) {
+                        locals.fresh.insert(name.clone());
+                    } else {
+                        locals.tainted.insert(name.clone());
+                    }
+                    let ty_name = item
+                        .ty
+                        .as_ref()
+                        .map(receiver_type_name)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| {
+                            self.expr_receiver_type_name(
+                                &item.value,
+                                &locals.var_types,
+                            )
+                        });
+                    if ty_name.is_empty() {
+                        if locals.var_types.contains_key(&name) {
+                            locals.var_types.remove(&name);
+                            locals.bad_var_types.insert(name);
+                        }
+                    } else if !locals.bad_var_types.contains(&name) {
+                        match locals.var_types.get(&name) {
+                            Some(old) if old != &ty_name => {
+                                locals.var_types.remove(&name);
+                                locals.bad_var_types.insert(name);
+                            }
+                            _ => {
+                                locals.var_types.insert(name, ty_name);
+                            }
+                        }
+                    }
+                }
+                Stmt::Assign(item) => {
+                    if let ExprKind::Path(path) = &item.target.kind {
+                        if path.segments.len() == 1 {
+                            let name = path.segments[0].name.clone();
+                            locals.tainted.insert(name);
+                        }
+                    }
+                }
+                Stmt::If(item) => {
+                    self.collect_fresh_if_locals(
+                        item,
+                        locals,
+                        self_type,
+                        fresh_fns,
+                        fresh_methods,
+                    );
+                }
+                Stmt::While(item) => {
+                    self.collect_fresh_locals(
+                        &item.body,
+                        locals,
+                        self_type,
+                        fresh_fns,
+                        fresh_methods,
+                    );
+                }
+                Stmt::For(item) => {
+                    locals.tainted.insert(item.var.name.clone());
+                    self.collect_fresh_locals(
+                        &item.body,
+                        locals,
+                        self_type,
+                        fresh_fns,
+                        fresh_methods,
+                    );
+                }
+                Stmt::Match(item) => {
+                    for arm in &item.arms {
+                        if let Some(pattern) = &arm.pattern {
+                            taint_pattern_names(pattern, locals);
+                        }
+                        self.collect_fresh_locals(
+                            &arm.body,
+                            locals,
+                            self_type,
+                            fresh_fns,
+                            fresh_methods,
+                        );
+                    }
+                }
+                Stmt::Block(inner) => {
+                    self.collect_fresh_locals(
+                        inner,
+                        locals,
+                        self_type,
+                        fresh_fns,
+                        fresh_methods,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_fresh_if_locals(
+        &self,
+        item: &IfStmt,
+        locals: &mut FreshLocals,
+        self_type: Option<&str>,
+        fresh_fns: &HashSet<String>,
+        fresh_methods: &HashSet<String>,
+    ) {
+        self.collect_fresh_locals(
+            &item.then_block,
+            locals,
+            self_type,
+            fresh_fns,
+            fresh_methods,
+        );
+        match &item.else_branch {
+            Some(ElseBranch::ElseIf(nested)) => {
+                self.collect_fresh_if_locals(
+                    nested,
+                    locals,
+                    self_type,
+                    fresh_fns,
+                    fresh_methods,
+                );
+            }
+            Some(ElseBranch::Else(block)) => {
+                self.collect_fresh_locals(
+                    block,
+                    locals,
+                    self_type,
+                    fresh_fns,
+                    fresh_methods,
+                );
+            }
+            None => {}
+        }
+    }
+
+    /// Conservative receiver type for a path/local copy, parenthesized
+    /// expression or struct literal (v0.5 M23C 99th slice).
+    fn expr_receiver_type_name(
+        &self,
+        expr: &Expr,
+        var_types: &HashMap<String, String>,
+    ) -> String {
+        match &expr.kind {
+            ExprKind::Paren(inner) => {
+                self.expr_receiver_type_name(inner, var_types)
+            }
+            ExprKind::Path(path) => {
+                if path.segments.len() == 1 {
+                    return var_types
+                        .get(&path.segments[0].name)
+                        .cloned()
+                        .unwrap_or_default();
+                }
+                String::new()
+            }
+            ExprKind::StructLiteral { ty, .. } => ty
+                .segments
+                .last()
+                .map(|segment| segment.name.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    /// True when a direct `return` expression is a single-segment `Path`
+    /// naming a proven fresh local binding. Paren forms stay excluded because
+    /// the lowering `skip_slot` transfer only matches the raw path
+    /// (v0.5 M23C 98th slice).
+    fn fresh_direct_local_return(
+        &self,
+        expr: &Expr,
+        locals: &FreshLocals,
+    ) -> bool {
+        let ExprKind::Path(path) = &expr.kind else {
+            return false;
+        };
+        if path.segments.len() != 1 {
+            return false;
+        }
+        let name = &path.segments[0].name;
+        locals.fresh.contains(name) && !locals.tainted.contains(name)
+    }
+
+    /// Whether a fresh-returning method call on a known non-`self` receiver
+    /// type joins the proof (v0.5 M23C 99th slice).
+    fn fresh_return_receiver_method(
+        &self,
+        expr: &Expr,
+        var_types: &HashMap<String, String>,
+        fresh_methods: &HashSet<String>,
+    ) -> bool {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.fresh_return_receiver_method(
+                inner,
+                var_types,
+                fresh_methods,
+            ),
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                ..
+            } => {
+                let ExprKind::Path(path) = &receiver.kind else {
+                    return false;
+                };
+                if path.segments.len() != 1 {
+                    return false;
+                }
+                let Some(ty_name) =
+                    var_types.get(&path.segments[0].name)
+                else {
+                    return false;
+                };
+                self.fresh_method_key_proven(
+                    ty_name,
+                    &method.name,
+                    fresh_methods,
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// True when `ty_name::method` resolves to a proven fresh method:
+    /// concrete/generic method declarations keep precedence, and impl-level
+    /// generic block methods fall back to the base type key
+    /// (v0.5 M23C 97th/99th slices).
+    fn fresh_method_key_proven(
+        &self,
+        ty_name: &str,
+        method: &str,
+        fresh_methods: &HashSet<String>,
+    ) -> bool {
+        let exact = format!("{ty_name}::{method}");
+        if self.methods.contains_key(&exact)
+            || self.generic_methods.contains_key(&exact)
+        {
+            return fresh_methods.contains(&exact);
+        }
+        if fresh_methods.contains(&exact) {
+            return true;
+        }
+        let base = base_type_name(ty_name);
+        if base == ty_name {
+            return false;
+        }
+        fresh_methods.contains(&format!("{base}::{method}"))
     }
 
     /// Single argument of a fresh temporary `Option`/`Result` constructor call
@@ -1055,6 +1370,32 @@ struct FreshReturnCtx<'a> {
     self_type: Option<&'a str>,
     fresh_fns: &'a HashSet<String>,
     fresh_methods: &'a HashSet<String>,
+}
+
+/// Conservative local variable state for fresh-return and known-receiver
+/// method proof (v0.5 M23C 98th/99th slices). `tainted` wins over `fresh`;
+/// conflicting or unknown receiver types remove the name from `var_types`.
+#[derive(Default)]
+struct FreshLocals {
+    fresh: HashSet<String>,
+    tainted: HashSet<String>,
+    var_types: HashMap<String, String>,
+    bad_var_types: HashSet<String>,
+}
+
+/// Taint every pattern binding name conservatively (v0.5 M23C 98th slice).
+fn taint_pattern_names(pattern: &Pattern, locals: &mut FreshLocals) {
+    match &pattern.kind {
+        PatternKind::Variant { name, args } => {
+            locals.tainted.insert(name.name.clone());
+            if let Some(args) = args {
+                for arg in args {
+                    taint_pattern_names(arg, locals);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Collect explicit `return` expressions from a function body plus whether
@@ -1368,6 +1709,16 @@ fn mir_type_spelling(name: &str) -> String {
 
 fn base_type_name(name: &str) -> &str {
     name.split('<').next().unwrap_or(name).trim()
+}
+
+/// Canonical receiver type name from a parameter/annotated local type,
+/// stripping reference layers (`&Box` -> `Box`) (v0.5 M23C 99th slice).
+fn receiver_type_name(ty: &TypeExpr) -> String {
+    match &ty.kind {
+        TypeExprKind::Ref { ty, .. } => receiver_type_name(ty),
+        TypeExprKind::Path { .. } => type_expr_name(ty).unwrap_or_default(),
+        _ => String::new(),
+    }
 }
 
 /// `"Option"`/`"Result"` base name for an enum value or reference to one
