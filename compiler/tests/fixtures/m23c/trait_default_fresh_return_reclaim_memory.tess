@@ -1,0 +1,42 @@
+// v0.5 M23C 95th slice memory fixture: each iteration binds and discards a
+// fresh object returned by an omitted trait default method carrying a
+// 32-element array. Releasing the object block, array shell and buffer
+// reference keeps 1M iterations under 128 MiB.
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+trait Builder {
+    fn seed(self: &Self) -> Int;
+
+    fn make(self: &Self, d: Int) -> Payload {
+        let base = self.seed() + d;
+        return Payload { tag: 1, items: [base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7, base + 8, base + 9, base + 10, base + 11, base + 12, base + 13, base + 14, base + 15, base + 16, base + 17, base + 18, base + 19, base + 20, base + 21, base + 22, base + 23, base + 24, base + 25, base + 26, base + 27, base + 28, base + 29, base + 30, base + 31] };
+    }
+}
+
+struct Holder {
+    pub var base: Int,
+}
+
+impl Builder for Holder {
+    fn seed(self: &Self) -> Int {
+        return self.base;
+    }
+}
+
+fn main() -> Unit {
+    let h = Holder { base: 0 };
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let p = h.make(i);
+        sum += p.tag;
+        h.make(i);
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

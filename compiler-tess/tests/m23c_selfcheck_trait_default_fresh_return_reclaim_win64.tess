@@ -1,0 +1,50 @@
+/// M23C ninety-fifth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/trait_default_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 95th slice: omitted trait default methods whose returns are\n// freshly constructed objects are proven fresh like explicit functions and\n// impl methods, so callers reclaim the returned temporary object (discarded\n// statements, bindings and nested slots). Default methods returning aliases\n// or calling unproven methods keep the leak-safe boundary.\n\nstruct Point {\n    pub var x: Int,\n    pub var y: Int,\n}\n\nenum Shape {\n    Dot(Point),\n    Empty,\n}\n\ntrait Factory {\n    fn offset(self: &Self) -> Int;\n\n    fn make(self: &Self) -> Point {\n        return Point { x: self.offset(), y: self.offset() + 1 };\n    }\n\n    fn wrap(self: &Self) -> Point {\n        return self.make();\n    }\n\n    fn scaled(self: &Self, d: Int) -> Point {\n        return Point { x: self.offset() + d, y: d };\n    }\n\n    fn make_shape(self: &Self) -> Shape {\n        return Shape::Dot(Point { x: 7, y: 8 });\n    }\n\n    fn make_result(self: &Self) -> Result<Point, Int> {\n        return ok(Point { x: 9, y: 10 });\n    }\n}\n\nstruct Holder {\n    pub var base: Int,\n}\n\nimpl Factory for Holder {\n    fn offset(self: &Self) -> Int {\n        return self.base;\n    }\n\n    fn via(self: &Self) -> Point {\n        return self.make();\n    }\n}\n\nstruct Scaled {\n    pub var base: Int,\n}\n\nimpl Factory for Scaled {\n    fn offset(self: &Self) -> Int {\n        return self.base * 2;\n    }\n}\n\nstruct Origin {\n    pub var origin: Point,\n    pub var tag: Int,\n}\n\ntrait Borrowed {\n    fn source(self: &Self) -> Point;\n\n    fn borrowed(self: &Self) -> Point {\n        return self.source();\n    }\n}\n\nimpl Borrowed for Origin {\n    fn source(self: &Self) -> Point {\n        return self.origin;\n    }\n}\n\nfn main() -> Unit {\n    let h = Holder { base: 3 };\n    // Discarded default method results release the temporary object block.\n    h.make();\n    h.wrap();\n    h.via();\n    h.scaled(4);\n    h.make_shape();\n    h.make_result();\n    // Bindings own the fresh default method result and release at scope exit.\n    let p = h.make();\n    let w = h.wrap();\n    let v = h.via();\n    let s = h.scaled(5);\n    print(format(\"holder {} {} {} {} {}\\n\", p.x, p.y, w.x, v.y, s.x));\n    let sh = h.make_shape();\n    match (sh) {\n        case Dot(pt) => { print(format(\"shape {} {}\\n\", pt.x, pt.y)); }\n        case Empty => {}\n    }\n    let res = h.make_result();\n    match (res) {\n        case ok(q) => { print(format(\"result {} {}\\n\", q.x, q.y)); }\n        case err(e) => { print(format(\"err {}\\n\", e)); }\n    }\n    // A second concrete impl gets its own polymorphic fresh default proof.\n    let sc = Scaled { base: 6 };\n    sc.make();\n    sc.wrap();\n    let sp = sc.wrap();\n    print(format(\"scaled {} {}\\n\", sp.x, sp.y));\n    // A default method returning an alias stays leak-safe and usable.\n    let o = Origin { origin: Point { x: 80, y: 81 }, tag: 82 };\n    let b = o.borrowed();\n    o.borrowed();\n    print(format(\"borrow {} {}\\n\", b.x, b.y));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

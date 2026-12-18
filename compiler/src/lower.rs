@@ -614,14 +614,15 @@ impl DeclInfo {
         info
     }
 
-    /// Conservatively prove which non-generic free functions and concrete
-    /// `impl` methods always return a freshly constructed object (v0.5 M23C
-    /// 92nd slice). A function qualifies only when it has at least one
-    /// explicit `return`, every return expression is a fresh constructor,
-    /// fresh-returning call or `self` method call, and the body contains no
-    /// `?`/unsafe block that could return an aliased or non-local value. The
-    /// fixed point lets wrapper functions delegate to already-proven
-    /// callees; alias/projection/`?` returns stay leak-safe.
+    /// Conservatively prove which non-generic free functions, concrete `impl`
+    /// methods and omitted trait default methods always return a freshly
+    /// constructed object (v0.5 M23C 92nd/95th slices). A function qualifies
+    /// only when it has at least one explicit `return`, every return
+    /// expression is a fresh constructor, fresh-returning call or `self`
+    /// method call, and the body contains no `?`/unsafe block that could
+    /// return an aliased or non-local value. The fixed point lets wrapper
+    /// functions delegate to already-proven callees; alias/projection/`?`
+    /// returns stay leak-safe.
     fn compute_fresh_returns(&mut self, program: &Program) {
         let mut fresh_fns: HashSet<String> = HashSet::new();
         let mut fresh_methods: HashSet<String> = HashSet::new();
@@ -669,6 +670,45 @@ impl DeclInfo {
                             ) {
                                 fresh_methods.insert(key);
                                 changed = true;
+                            }
+                        }
+                        // Omitted trait default methods are instantiated per
+                        // concrete impl under the same `Type::method` key and
+                        // share the fresh-return fixed point (v0.5 M23C 95th
+                        // slice). Explicitly provided methods were handled
+                        // above and keep their own proof.
+                        if let Some(trait_name) = implementation
+                            .trait_ty
+                            .as_ref()
+                            .and_then(type_expr_path_name)
+                        {
+                            let defaults = self
+                                .traits
+                                .get(&trait_name)
+                                .map(|trait_def| trait_def.defaults.clone())
+                                .unwrap_or_default();
+                            for default in defaults {
+                                if implementation.methods.iter().any(|method| {
+                                    method.name.name == default.sig.name.name
+                                }) {
+                                    continue;
+                                }
+                                let key =
+                                    format!("{self_name}::{}", default.sig.name.name);
+                                if !self.methods.contains_key(&key)
+                                    || fresh_methods.contains(&key)
+                                {
+                                    continue;
+                                }
+                                if self.fn_body_returns_fresh(
+                                    &default.body,
+                                    Some(&self_name),
+                                    &fresh_fns,
+                                    &fresh_methods,
+                                ) {
+                                    fresh_methods.insert(key);
+                                    changed = true;
+                                }
                             }
                         }
                     }

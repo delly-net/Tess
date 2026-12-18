@@ -6818,13 +6818,15 @@ pub struct FreshReturnFlags {
     pub var methods: [String],
 }
 
-/// Conservatively prove which non-generic free functions and concrete impl
-/// methods always return a freshly constructed object (v0.5 M23C 92nd
-/// slice). Mirrors `DeclInfo::compute_fresh_returns`.
+/// Conservatively prove which non-generic free functions, concrete impl
+/// methods and omitted trait default methods always return a freshly
+/// constructed object (v0.5 M23C 92nd/95th slices). Mirrors
+/// `DeclInfo::compute_fresh_returns`.
 pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
         sigs: [MirFnSig], methods: [MirMethodSig]) -> FreshReturnFlags {
     var fresh_fns: [String] = [];
     var fresh_methods: [String] = [];
+    let trait_defaults = collect_trait_defaults(program);
     var changed = true;
     while (changed) {
         changed = false;
@@ -6848,7 +6850,7 @@ pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
                         }
                     }
                 }
-                case DImpl(impl_params, _, self_ty, decls) => {
+                case DImpl(impl_params, trait_ty, self_ty, decls) => {
                     if (generic_param_names(impl_params).len() == 0) {
                         let type_name =
                             type_expr_canonical_name(self_ty);
@@ -6876,6 +6878,54 @@ pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
                                     }
                                 }
                                 m = m + 1;
+                            }
+                            // Omitted trait default methods share the
+                            // `Type::method` key and fixed point (v0.5 M23C
+                            // 95th slice); explicit overrides were handled
+                            // above.
+                            match (trait_ty) {
+                                case some(ty) => {
+                                    let trait_name = type_expr_path_name(ty);
+                                    if (trait_name != "") {
+                                        let defaults = find_trait_defaults(
+                                            trait_defaults, trait_name);
+                                        var d = 0;
+                                        while (d < defaults.len()) {
+                                            let default_method = defaults[d];
+                                            var provided = false;
+                                            var q = 0;
+                                            while (q < decls.len()) {
+                                                if (decls[q].name.name
+                                                    == default_method.sig.name.name) {
+                                                    provided = true;
+                                                }
+                                                q = q + 1;
+                                            }
+                                            let key = type_name + "::"
+                                                + default_method.sig.name.name;
+                                            if (!provided
+                                                && find_symbol_index(fresh_methods,
+                                                    key) < 0) {
+                                                var has_sig = false;
+                                                match (find_method_sig(methods,
+                                                    type_name,
+                                                    default_method.sig.name.name)) {
+                                                    case some(_) => { has_sig = true; }
+                                                    case none => {}
+                                                }
+                                                if (has_sig && fresh_body_returns_fresh(
+                                                        default_method.body, enums,
+                                                        sigs, methods, type_name,
+                                                        fresh_fns, fresh_methods)) {
+                                                    fresh_methods.push(key);
+                                                    changed = true;
+                                                }
+                                            }
+                                            d = d + 1;
+                                        }
+                                    }
+                                }
+                                case none => {}
                             }
                         }
                     }

@@ -1,0 +1,122 @@
+// v0.5 M23C 95th slice: omitted trait default methods whose returns are
+// freshly constructed objects are proven fresh like explicit functions and
+// impl methods, so callers reclaim the returned temporary object (discarded
+// statements, bindings and nested slots). Default methods returning aliases
+// or calling unproven methods keep the leak-safe boundary.
+
+struct Point {
+    pub var x: Int,
+    pub var y: Int,
+}
+
+enum Shape {
+    Dot(Point),
+    Empty,
+}
+
+trait Factory {
+    fn offset(self: &Self) -> Int;
+
+    fn make(self: &Self) -> Point {
+        return Point { x: self.offset(), y: self.offset() + 1 };
+    }
+
+    fn wrap(self: &Self) -> Point {
+        return self.make();
+    }
+
+    fn scaled(self: &Self, d: Int) -> Point {
+        return Point { x: self.offset() + d, y: d };
+    }
+
+    fn make_shape(self: &Self) -> Shape {
+        return Shape::Dot(Point { x: 7, y: 8 });
+    }
+
+    fn make_result(self: &Self) -> Result<Point, Int> {
+        return ok(Point { x: 9, y: 10 });
+    }
+}
+
+struct Holder {
+    pub var base: Int,
+}
+
+impl Factory for Holder {
+    fn offset(self: &Self) -> Int {
+        return self.base;
+    }
+
+    fn via(self: &Self) -> Point {
+        return self.make();
+    }
+}
+
+struct Scaled {
+    pub var base: Int,
+}
+
+impl Factory for Scaled {
+    fn offset(self: &Self) -> Int {
+        return self.base * 2;
+    }
+}
+
+struct Origin {
+    pub var origin: Point,
+    pub var tag: Int,
+}
+
+trait Borrowed {
+    fn source(self: &Self) -> Point;
+
+    fn borrowed(self: &Self) -> Point {
+        return self.source();
+    }
+}
+
+impl Borrowed for Origin {
+    fn source(self: &Self) -> Point {
+        return self.origin;
+    }
+}
+
+fn main() -> Unit {
+    let h = Holder { base: 3 };
+    // Discarded default method results release the temporary object block.
+    h.make();
+    h.wrap();
+    h.via();
+    h.scaled(4);
+    h.make_shape();
+    h.make_result();
+    // Bindings own the fresh default method result and release at scope exit.
+    let p = h.make();
+    let w = h.wrap();
+    let v = h.via();
+    let s = h.scaled(5);
+    print(format("holder {} {} {} {} {}\n", p.x, p.y, w.x, v.y, s.x));
+    let sh = h.make_shape();
+    match (sh) {
+        case Dot(pt) => { print(format("shape {} {}\n", pt.x, pt.y)); }
+        case Empty => {}
+    }
+    let res = h.make_result();
+    match (res) {
+        case ok(q) => { print(format("result {} {}\n", q.x, q.y)); }
+        case err(e) => { print(format("err {}\n", e)); }
+    }
+    // A second concrete impl gets its own polymorphic fresh default proof.
+    let sc = Scaled { base: 6 };
+    sc.make();
+    sc.wrap();
+    let sp = sc.wrap();
+    print(format("scaled {} {}\n", sp.x, sp.y));
+    // A default method returning an alias stays leak-safe and usable.
+    let o = Origin { origin: Point { x: 80, y: 81 }, tag: 82 };
+    let b = o.borrowed();
+    o.borrowed();
+    print(format("borrow {} {}\n", b.x, b.y));
+    print("done\n");
+    return;
+}
