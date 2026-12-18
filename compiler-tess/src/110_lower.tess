@@ -6813,10 +6813,11 @@ pub struct FreshReturnFlags {
 }
 
 /// Conservatively prove which free functions (including generic ones),
-/// concrete impl methods (including method-level generics) and omitted trait
-/// default methods always return a freshly constructed object (v0.5 M23C
-/// 92nd/95th/96th slices). Impl-level generic blocks remain conservative.
-/// Mirrors `DeclInfo::compute_fresh_returns`.
+/// concrete impl methods (including method-level generics), impl-level
+/// generic block methods and omitted trait default methods always return a
+/// freshly constructed object (v0.5 M23C 92nd/95th/96th/97th slices).
+/// Impl-level generic block methods are keyed by their base type name
+/// (`Box::make`, 97th slice). Mirrors `DeclInfo::compute_fresh_returns`.
 pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
         sigs: [MirFnSig], methods: [MirMethodSig]) -> FreshReturnFlags {
     var fresh_fns: [String] = [];
@@ -6845,7 +6846,66 @@ pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
                     }
                 }
                 case DImpl(impl_params, trait_ty, self_ty, decls) => {
-                    if (generic_param_names(impl_params).len() == 0) {
+                    let impl_generics = generic_param_names(impl_params);
+                    if (impl_generics.len() > 0) {
+                        // Impl-level generic block methods are monomorphised
+                        // per concrete self type and keyed by their base type
+                        // name (v0.5 M23C 97th slice).
+                        let base = base_type_name(
+                            type_expr_canonical_name(self_ty));
+                        if (base != "") {
+                            var m = 0;
+                            while (m < decls.len()) {
+                                let method = decls[m];
+                                let key = base + "::" + method.name.name;
+                                if (find_symbol_index(fresh_methods,
+                                        key) < 0
+                                    && fresh_body_returns_fresh(
+                                        method.body, enums, sigs, methods,
+                                        base, fresh_fns, fresh_methods)) {
+                                    fresh_methods.push(key);
+                                    changed = true;
+                                }
+                                m = m + 1;
+                            }
+                            match (trait_ty) {
+                                case some(ty) => {
+                                    let trait_name = type_expr_path_name(ty);
+                                    if (trait_name != "") {
+                                        let defaults = find_trait_defaults(
+                                            trait_defaults, trait_name);
+                                        var d = 0;
+                                        while (d < defaults.len()) {
+                                            let default_method = defaults[d];
+                                            var provided = false;
+                                            var q = 0;
+                                            while (q < decls.len()) {
+                                                if (decls[q].name.name
+                                                    == default_method.sig.name.name) {
+                                                    provided = true;
+                                                }
+                                                q = q + 1;
+                                            }
+                                            let key = base + "::"
+                                                + default_method.sig.name.name;
+                                            if (!provided
+                                                && find_symbol_index(fresh_methods,
+                                                    key) < 0
+                                                && fresh_body_returns_fresh(
+                                                    default_method.body, enums,
+                                                    sigs, methods, base,
+                                                    fresh_fns, fresh_methods)) {
+                                                fresh_methods.push(key);
+                                                changed = true;
+                                            }
+                                            d = d + 1;
+                                        }
+                                    }
+                                }
+                                case none => {}
+                            }
+                        }
+                    } else {
                         let type_name =
                             type_expr_canonical_name(self_ty);
                         if (type_name != "") {
@@ -7100,12 +7160,42 @@ pub fn lower_expr_ty(expr: ast::Expr, hint: mir::MirTy?, sigs: [MirFnSig],
 
 impl MirLower {
 
+/// True when a method call on a receiver whose rendered type name is
+/// `ty_name` resolves to a method proven to return a fresh object (v0.5 M23C
+/// 92nd/96th/97th slices). Exact concrete/generic method keys keep precedence
+/// over impl-level generic block methods keyed by base type (`Box::method`).
+pub fn fresh_method_call_proven(self: &Self, ty_name: String,
+        method_name: String) -> Bool {
+    let exact_key = ty_name + "::" + method_name;
+    match (find_method_sig(self.methods, ty_name, method_name)) {
+        case some(sig) => { return sig.fresh; }
+        case none => {}
+    }
+    if (find_symbol_index(self.fresh_generic_methods, exact_key) >= 0) {
+        return true;
+    }
+    match (self.find_generic_method(exact_key)) {
+        case some(_) => { return false; }
+        case none => {}
+    }
+    let base = base_type_name(ty_name);
+    if (find_symbol_index(self.fresh_generic_methods,
+            base + "::" + method_name) < 0) {
+        return false;
+    }
+    match (self.find_impl_generic_method(base, method_name)) {
+        case some(_) => { return true; }
+        case none => {}
+    }
+    return false;
+}
+
 /// True when `expr` directly constructs a fresh struct/enum object that a
 /// binding can own (v0.5 M23C 41st slice), or calls a declared function or
-/// method proven to always return a fresh object (v0.5 M23C 92nd/96th slices,
-/// including generic functions and method-level generic methods). Unproven
-/// user calls and method results stay excluded because they may return a
-/// parameter alias.
+/// method proven to always return a fresh object (v0.5 M23C 92nd/96th/97th
+/// slices, including generic functions, method-level generic methods and
+/// impl-level generic block methods). Unproven user calls and method results
+/// stay excluded because they may return a parameter alias.
 pub fn fresh_object_expr(self: &Self, expr: ast::Expr) -> Bool {
     if (self.fresh_payload_object_owned(expr)) {
         return true;
@@ -7176,13 +7266,8 @@ pub fn fresh_object_expr(self: &Self, expr: ast::Expr) -> Bool {
             match (self.expr_ty(receiver, none)) {
                 case some(ty) => {
                     let ty_name = render_mir_ty_name(ty);
-                    match (find_method_sig(self.methods, ty_name,
+                    if (self.fresh_method_call_proven(ty_name,
                             method.name)) {
-                        case some(sig) => { return sig.fresh; }
-                        case none => {}
-                    }
-                    if (find_symbol_index(self.fresh_generic_methods,
-                            ty_name + "::" + method.name) >= 0) {
                         return true;
                     }
                 }
@@ -7191,13 +7276,8 @@ pub fn fresh_object_expr(self: &Self, expr: ast::Expr) -> Bool {
             match (receiver.kind) {
                 case ESelf => {
                     if (self.self_type != "") {
-                        match (find_method_sig(self.methods,
-                                self.self_type, method.name)) {
-                            case some(sig) => { return sig.fresh; }
-                            case none => {}
-                        }
-                        if (find_symbol_index(self.fresh_generic_methods,
-                                self.self_type + "::" + method.name) >= 0) {
+                        if (self.fresh_method_call_proven(self.self_type,
+                                method.name)) {
                             return true;
                         }
                     }

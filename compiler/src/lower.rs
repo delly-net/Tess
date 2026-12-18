@@ -615,15 +615,16 @@ impl DeclInfo {
     }
 
     /// Conservatively prove which free functions (including generic ones),
-    /// concrete `impl` methods (including method-level generics) and omitted
-    /// trait default methods always return a freshly constructed object (v0.5
-    /// M23C 92nd/95th/96th slices). A function qualifies only when it has at
-    /// least one explicit `return`, every return expression is a fresh
-    /// constructor, fresh-returning call or `self` method call, and the body
-    /// contains no `?`/unsafe block that could return an aliased or non-local
-    /// value. The fixed point lets wrapper functions delegate to already-proven
-    /// callees; alias/projection/`?` returns stay leak-safe. Impl-level
-    /// generic blocks remain conservative.
+    /// concrete `impl` methods (including method-level generics), impl-level
+    /// generic block methods and omitted trait default methods always return a
+    /// freshly constructed object (v0.5 M23C 92nd/95th/96th/97th slices). A
+    /// function qualifies only when it has at least one explicit `return`,
+    /// every return expression is a fresh constructor, fresh-returning call or
+    /// `self` method call, and the body contains no `?`/unsafe block that
+    /// could return an aliased or non-local value. The fixed point lets
+    /// wrapper functions delegate to already-proven callees; alias/projection/
+    /// `?` returns stay leak-safe. Impl-level generic block methods are keyed
+    /// by their base type name (`Box::make`, 97th slice).
     fn compute_fresh_returns(&mut self, program: &Program) {
         let mut fresh_fns: HashSet<String> = HashSet::new();
         let mut fresh_methods: HashSet<String> = HashSet::new();
@@ -648,11 +649,73 @@ impl DeclInfo {
                             changed = true;
                         }
                     }
-                    Decl::Impl(implementation) if implementation.generics.is_none() => {
+                    Decl::Impl(implementation) => {
                         let Some(self_name) = type_expr_name(&implementation.self_ty)
                         else {
                             continue;
                         };
+                        let impl_generic = implementation
+                            .generics
+                            .as_ref()
+                            .map(|generics| !generics.params.is_empty())
+                            .unwrap_or(false);
+                        if impl_generic {
+                            // Impl-level generic block methods are
+                            // monomorphised per concrete self type and keyed
+                            // by their base type name (v0.5 M23C 97th slice).
+                            let base = base_type_name(&self_name).to_string();
+                            if !self.impl_generic_methods.contains_key(&base) {
+                                continue;
+                            }
+                            for method in &implementation.methods {
+                                let key = format!("{base}::{}", method.name.name);
+                                if fresh_methods.contains(&key) {
+                                    continue;
+                                }
+                                if self.fn_body_returns_fresh(
+                                    &method.body,
+                                    Some(&base),
+                                    &fresh_fns,
+                                    &fresh_methods,
+                                ) {
+                                    fresh_methods.insert(key);
+                                    changed = true;
+                                }
+                            }
+                            if let Some(trait_name) = implementation
+                                .trait_ty
+                                .as_ref()
+                                .and_then(type_expr_path_name)
+                            {
+                                let defaults = self
+                                    .traits
+                                    .get(&trait_name)
+                                    .map(|trait_def| trait_def.defaults.clone())
+                                    .unwrap_or_default();
+                                for default in defaults {
+                                    if implementation.methods.iter().any(|method| {
+                                        method.name.name == default.sig.name.name
+                                    }) {
+                                        continue;
+                                    }
+                                    let key =
+                                        format!("{base}::{}", default.sig.name.name);
+                                    if fresh_methods.contains(&key) {
+                                        continue;
+                                    }
+                                    if self.fn_body_returns_fresh(
+                                        &default.body,
+                                        Some(&base),
+                                        &fresh_fns,
+                                        &fresh_methods,
+                                    ) {
+                                        fresh_methods.insert(key);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         for method in &implementation.methods {
                             let key = format!("{self_name}::{}", method.name.name);
                             if !(self.methods.contains_key(&key)
@@ -867,6 +930,21 @@ impl DeclInfo {
                         .last()
                         .map(|segment| segment.name.as_str())
                         .unwrap_or_default();
+                    let qualifier =
+                        path.segments[path.segments.len() - 2].name.as_str();
+                    if self
+                        .impl_generic_methods
+                        .get(qualifier)
+                        .map(|defs| {
+                            defs.iter().any(|def| {
+                                def.method.name.name == last
+                            })
+                        })
+                        .unwrap_or(false)
+                    {
+                        return fresh_methods
+                            .contains(&format!("{qualifier}::{last}"));
+                    }
                     return self.functions.contains_key(last)
                         && fresh_fns.contains(last);
                 }
@@ -7998,11 +8076,38 @@ impl<'a> Lowerer<'a> {
         matches!(inner.as_ref(), MirTy::Struct(name) if name == "Json")
     }
 
+    /// True when a method call on a receiver whose rendered type name is
+    /// `ty_name` resolves to a method proven to return a fresh object (v0.5
+    /// M23C 92nd/96th/97th slices). Exact concrete/generic method keys keep
+    /// precedence over impl-level generic block methods, which are keyed by
+    /// their base type name (`Box::method`, 97th slice).
+    fn fresh_method_call_proven(&self, ty_name: &str, method: &str) -> bool {
+        let exact = format!("{ty_name}::{method}");
+        if self.decls.fresh_methods.contains(&exact) {
+            return true;
+        }
+        if self.decls.methods.contains_key(&exact)
+            || self.decls.generic_methods.contains_key(&exact)
+        {
+            return false;
+        }
+        let base = base_type_name(ty_name);
+        self.decls
+            .impl_generic_methods
+            .get(base)
+            .map(|defs| {
+                defs.iter().any(|def| def.method.name.name == method)
+            })
+            .unwrap_or(false)
+            && self.decls.fresh_methods.contains(&format!("{base}::{method}"))
+    }
+
     /// True when `expr` directly constructs a fresh struct/enum object that
     /// the binding can own. Calls/method results are excluded unless proven
-    /// fresh (92nd/96th slices, including generic functions and method-level
-    /// generic methods); a fresh temporary `Option`/`Result` payload
-    /// extraction yielding a fresh object is owned from the 94th slice on.
+    /// fresh (92nd/96th/97th slices, including generic functions, method-level
+    /// generic methods and impl-level generic block methods); a fresh
+    /// temporary `Option`/`Result` payload extraction yielding a fresh object
+    /// is owned from the 94th slice on.
     fn fresh_object_expr(&self, expr: &Expr) -> bool {
         if self.fresh_payload_object_owned(expr) {
             return true;
@@ -8071,6 +8176,24 @@ impl<'a> Lowerer<'a> {
                         .last()
                         .map(|segment| segment.name.as_str())
                         .unwrap_or_default();
+                    let qualifier =
+                        path.segments[path.segments.len() - 2].name.as_str();
+                    if self
+                        .decls
+                        .impl_generic_methods
+                        .get(qualifier)
+                        .map(|defs| {
+                            defs.iter().any(|def| {
+                                def.method.name.name == last
+                            })
+                        })
+                        .unwrap_or(false)
+                    {
+                        return self
+                            .decls
+                            .fresh_methods
+                            .contains(&format!("{qualifier}::{last}"));
+                    }
                     return self.lookup_var(last).is_none()
                         && self.decls.functions.contains_key(last)
                         && self.decls.fresh_functions.contains(last);
@@ -8081,24 +8204,17 @@ impl<'a> Lowerer<'a> {
                 receiver, method, ..
             } => {
                 // A user method proven to always return a fresh object hands
-                // ownership to the caller (v0.5 M23C 92nd slice); built-in and
-                // unproven methods stay leak-safe.
+                // ownership to the caller (v0.5 M23C 92nd/96th/97th slices);
+                // built-in and unproven methods stay leak-safe.
                 if let Some(ty) = self.expr_ty(receiver, None) {
                     let symbol_ty = render_mir_ty_name(&ty);
-                    if self
-                        .decls
-                        .fresh_methods
-                        .contains(&format!("{symbol_ty}::{}", method.name))
-                    {
+                    if self.fresh_method_call_proven(&symbol_ty, &method.name) {
                         return true;
                     }
                 }
                 if matches!(&receiver.kind, ExprKind::SelfExpr) {
                     if let Some(self_type) = &self.self_type {
-                        if self
-                            .decls
-                            .fresh_methods
-                            .contains(&format!("{self_type}::{}", method.name))
+                        if self.fresh_method_call_proven(self_type, &method.name)
                         {
                             return true;
                         }

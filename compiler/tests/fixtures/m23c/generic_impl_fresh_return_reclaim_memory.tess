@@ -1,0 +1,41 @@
+// v0.5 M23C 97th slice memory fixture: each iteration binds and discards fresh
+// objects returned by impl-level generic block static and instance methods
+// carrying a 32-element array. Releasing the object blocks, array shells and
+// buffer references keeps 1M iterations under 128 MiB.
+
+struct Payload<T> {
+    pub var tag: Int,
+    pub var items: [Int],
+    pub var extra: T,
+}
+
+impl<T> Payload<T> {
+    pub fn make(v: Int, extra: T) -> Payload<T> {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31], extra: extra };
+    }
+
+    pub fn forward(v: Int, extra: T) -> Payload<T> {
+        return Payload::make(v + 1, extra);
+    }
+
+    pub fn with_tag(self: &Self, v: Int, extra: T) -> Payload<T> {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31], extra: extra };
+    }
+}
+
+fn main() -> Unit {
+    let seed = Payload::make(0, 0);
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let p = Payload::make(i, 0);
+        sum += p.tag;
+        Payload::forward(i, 0);
+        let q = seed.with_tag(i, 0);
+        sum += q.tag;
+        seed.with_tag(i, 0);
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

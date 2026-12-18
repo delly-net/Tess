@@ -1,0 +1,176 @@
+/// M23C ninety-seventh-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/generic_impl_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 97th slice: methods of impl-level generic blocks (`impl<T> Box<T>`)
+// whose returns are freshly constructed objects join the same fresh-return
+// fixed point, so callers reclaim the returned temporary object (discarded
+// statements, bindings and nested slots). Alias-returning methods and concrete
+// impl overrides keep the leak-safe/precedence boundary.
+
+struct Box<T> {
+    pub var value: T,
+    pub var tag: Int,
+}
+
+struct Pair<K, V> {
+    pub var first: K,
+    pub var second: V,
+}
+
+enum Shape {
+    Dot(Int),
+    Empty,
+}
+
+trait Factory {
+    fn offset(self: &Self) -> Int;
+
+    fn make_shape(self: &Self) -> Shape {
+        return Shape::Dot(self.offset());
+    }
+
+    fn make_opt(self: &Self) -> Option<Int> {
+        return some(self.offset());
+    }
+}
+
+impl<T> Box<T> {
+    pub fn make(value: T) -> Box<T> {
+        return Box { value: value, tag: 1 };
+    }
+
+    pub fn forward(value: T) -> Box<T> {
+        return Box::make(value);
+    }
+
+    pub fn with_tag(self: &Self, tag: Int) -> Box<T> {
+        return Box { value: self.value, tag: tag };
+    }
+
+    pub fn via_self(self: &Self, tag: Int) -> Box<T> {
+        return self.with_tag(tag + 1);
+    }
+
+    pub fn alias(value: Box<T>) -> Box<T> {
+        return value;
+    }
+}
+
+impl<T> Factory for Box<T> {
+    fn offset(self: &Self) -> Int {
+        return self.tag;
+    }
+}
+
+impl<K, V> Pair<K, V> {
+    pub fn make(first: K, second: V) -> Pair<K, V> {
+        return Pair { first: first, second: second };
+    }
+
+    pub fn swap(self: &Self) -> Pair<V, K> {
+        return Pair { first: self.second, second: self.first };
+    }
+}
+
+impl Box<Int> {
+    pub fn concrete_bump(self: &Self) -> Box<Int> {
+        return Box { value: self.value + 1, tag: self.tag + 10 };
+    }
+}
+
+fn main() -> Unit {
+    // Discarded impl-generic static and instance results release the object
+    // block.
+    Box::make(1);
+    Box::forward(2);
+    let p = Box::make(3);
+    p.with_tag(5);
+    p.via_self(6);
+    Box::make(true);
+    Box::forward(\"s\");
+
+    // Bindings own fresh results and release at scope exit.
+    let a = Box::make(3);
+    let b = Box::forward(4);
+    let c = a.with_tag(7);
+    let d = a.via_self(8);
+    print(format(\"box {} {} {} {} {} {} {} {}\\n\", a.value, a.tag, b.value, b.tag, c.value, c.tag, d.value, d.tag));
+
+    // Multiple generic parameters and instance swap.
+    let pr = Pair::make(\"k\", 9);
+    let sw = pr.swap();
+    Pair::make(1, false);
+    print(format(\"pair {} {} {}\\n\", sw.first, sw.second, pr.first));
+
+    // Trait default methods on an impl-level generic block share the proof.
+    a.make_shape();
+    let sh = a.make_shape();
+    let op = a.make_opt();
+    match (sh) {
+        case Dot(v) => { print(format(\"shape {}\\n\", v)); }
+        case Empty => {}
+    }
+    print(format(\"opt {}\\n\", op.unwrap()));
+
+    // Concrete impl for Box<Int> keeps precedence and its own proof.
+    let cb = a.concrete_bump();
+    a.concrete_bump();
+    print(format(\"concrete {} {} {}\\n\", cb.value, cb.tag, a.value));
+
+    // Alias-returning static method stays unowned.
+    let kept = Box::alias(a);
+    Box::alias(a);
+    print(format(\"alias {} {}\\n\", kept.value, a.tag));
+
+    // Bool and String instantiations.
+    print(format(\"bool {} {}\\n\", Box::make(true).value, Box::forward(false).tag));
+    print(\"done\\n\");
+    return;
+}
+";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
