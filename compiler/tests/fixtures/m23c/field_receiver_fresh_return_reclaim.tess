@@ -1,0 +1,176 @@
+// v0.5 M23C 100th slice: proven fresh method calls whose receiver is a field
+// projection (`self.inner`, `holder.inner`, chained fields) join the
+// fresh-return fixed point, so callers reclaim the returned temporary object.
+// Unknown fields, unproven methods and alias returns keep the leak-safe
+// boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+struct Holder {
+    pub var inner: Inner,
+    pub var extra: Int,
+}
+
+struct Outer {
+    pub var holder: Holder,
+}
+
+struct GWrap<T> {
+    pub var inner: Inner,
+    pub var value: T,
+}
+
+impl Inner {
+    pub fn make(value: Int, tag: Int) -> Inner {
+        return Inner { value: value, tag: tag };
+    }
+
+    pub fn with_tag(self: &Self, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn passthrough(self: &Self, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+impl Holder {
+    pub fn make(value: Int) -> Holder {
+        return Holder {
+            inner: Inner { value: value, tag: 1 },
+            extra: 2,
+        };
+    }
+
+    pub fn wrap_self(self: &Self, tag: Int) -> Inner {
+        return self.inner.with_tag(tag);
+    }
+
+    pub fn wrap_self_local(self: &Self, tag: Int) -> Inner {
+        let x = self.inner;
+        return x.with_tag(tag);
+    }
+
+    pub fn wrap_self_alias(self: &Self) -> Inner {
+        return self.inner.passthrough(self.inner);
+    }
+}
+
+impl Outer {
+    pub fn make(value: Int) -> Outer {
+        return Outer {
+            holder: Holder {
+                inner: Inner { value: value, tag: 3 },
+                extra: 4,
+            },
+        };
+    }
+
+    pub fn deep(self: &Self, tag: Int) -> Inner {
+        return self.holder.inner.with_tag(tag);
+    }
+
+    pub fn deep_alias(self: &Self) -> Inner {
+        return self.holder.inner.passthrough(self.holder.inner);
+    }
+}
+
+impl<T> GWrap<T> {
+    pub fn make(value: T, seed: Int) -> GWrap<T> {
+        return GWrap {
+            inner: Inner { value: seed, tag: 5 },
+            value: value,
+        };
+    }
+
+    pub fn wrap_elem(self: &Self, tag: Int) -> Inner {
+        return self.inner.with_tag(tag);
+    }
+
+    pub fn wrap_elem_alias(self: &Self) -> Inner {
+        return self.inner.passthrough(self.inner);
+    }
+}
+
+fn wrap_generic(w: GWrap<Int>, tag: Int) -> Inner {
+    return w.wrap_elem(tag);
+}
+
+fn via_field(h: Holder, tag: Int) -> Inner {
+    return h.inner.with_tag(tag);
+}
+
+fn via_field_local(h: Holder, tag: Int) -> Inner {
+    let x = h.inner;
+    return x.with_tag(tag);
+}
+
+fn via_field_annotated(h: Holder, tag: Int) -> Inner {
+    let x: Inner = h.inner;
+    return x.with_tag(tag);
+}
+
+fn via_chained(o: Outer, tag: Int) -> Inner {
+    return o.holder.inner.with_tag(tag);
+}
+
+fn via_chained_local(o: Outer, tag: Int) -> Inner {
+    let x = o.holder.inner;
+    return x.with_tag(tag);
+}
+
+fn via_unproven(h: Holder) -> Inner {
+    return h.inner.passthrough(h.inner);
+}
+
+fn main() -> Unit {
+    // Discarded fresh-returning wrappers release the returned object blocks.
+    let seed_h = Holder::make(10);
+    seed_h.wrap_self(11);
+    seed_h.wrap_self_local(12);
+    via_field(seed_h, 13);
+    via_field_local(seed_h, 14);
+    via_field_annotated(seed_h, 15);
+    let seed_o = Outer::make(16);
+    seed_o.deep(17);
+    via_chained(seed_o, 18);
+    via_chained_local(seed_o, 19);
+
+    // Bindings own the returned objects and release at scope exit.
+    let h = Holder::make(30);
+    let a = h.wrap_self(31);
+    let b = h.wrap_self_local(32);
+    let c = via_field(h, 33);
+    let d = via_field_local(h, 34);
+    let e = via_field_annotated(h, 35);
+    print(format("self {} {} {} {}\n", a.value, a.tag, b.value, b.tag));
+    print(format("field {} {} {} {}\n", c.tag, d.tag, e.value, e.tag));
+
+    let o = Outer::make(40);
+    let f = o.deep(41);
+    let g = via_chained(o, 42);
+    let j = via_chained_local(o, 43);
+    print(format("chain {} {} {} {}\n", f.value, f.tag, g.tag, j.tag));
+
+    // Generic impl field receiver falls back to the base type key.
+    let gw = GWrap::make(1, 50);
+    let k = wrap_generic(gw, 51);
+    let l = wrap_generic(gw, 52);
+    gw.wrap_elem_alias();
+    print(format("generic {} {} {} {}\n", k.value, k.tag, l.value, l.tag));
+
+    // Unproven field methods and alias returns stay leak-safe.
+    let keep = Holder::make(60);
+    let m = keep.wrap_self_alias();
+    let keep_o = Outer::make(61);
+    let n = keep_o.deep_alias();
+    keep.wrap_self_alias();
+    keep_o.deep_alias();
+    via_unproven(keep);
+    print(format("safe {} {} {} {}\n", m.value, m.tag, n.value, n.tag));
+    print("done\n");
+    return;
+}

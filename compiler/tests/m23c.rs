@@ -15067,3 +15067,162 @@ fn bootstrap_local_fresh_return_reclaim_releases_under_memory_cap() {
         "sum 2000000\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// M23C hundredth slice: returning a proven fresh method call on a field
+// projection receiver (`self.field`, `local.field`, chained fields) joins the
+// fresh-return fixed point; unknown fields, unproven methods and alias returns
+// keep the leak-safe boundary
+// ---------------------------------------------------------------------------
+fn field_receiver_fresh_return_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("field_receiver_fresh_return_reclaim.tess")
+}
+
+fn field_receiver_fresh_return_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("field_receiver_fresh_return_reclaim_memory.tess")
+}
+
+const FIELD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT: &str = "self 30 31 30 32\nfield 33 34 30 35\nchain 40 41 42 43\ngeneric 50 51 50 52\nsafe 60 1 61 3\ndone\n";
+
+#[test]
+fn bootstrap_field_receiver_fresh_return_reclaim_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("field-receiver-fresh-return-reclaim-mir");
+    let source = field_receiver_fresh_return_reclaim_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the field receiver fresh return reclaim fixture"
+    );
+}
+
+#[test]
+fn bootstrap_field_receiver_fresh_return_reclaim_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("field-receiver-fresh-return-reclaim-asm");
+    let source = field_receiver_fresh_return_reclaim_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the field receiver fresh return reclaim fixture"
+    );
+}
+
+#[test]
+fn bootstrap_field_receiver_fresh_return_reclaim_win64_asm_matches_reference() {
+    let dir = temp_dir("field-receiver-fresh-return-reclaim-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver(
+        "m23c_selfcheck_field_receiver_fresh_return_reclaim_win64.tess",
+        &driver,
+    );
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(
+        &field_receiver_fresh_return_reclaim_fixture(),
+        "x86_64-pc-windows-msvc",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the field receiver fresh return reclaim fixture"
+    );
+}
+
+#[test]
+fn bootstrap_field_receiver_fresh_return_reclaim_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("field-receiver-fresh-return-reclaim-run");
+    let source = field_receiver_fresh_return_reclaim_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, FIELD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        FIELD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT
+    );
+}
+
+#[test]
+fn bootstrap_field_receiver_fresh_return_reclaim_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("field-receiver-fresh-return-reclaim-deterministic");
+    let source = field_receiver_fresh_return_reclaim_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+#[test]
+fn bootstrap_field_receiver_fresh_return_reclaim_releases_under_memory_cap() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("field-receiver-fresh-return-reclaim-memory");
+    let source = field_receiver_fresh_return_reclaim_memory_fixture();
+    let app = dir.join("app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 1M iterations bind and discard wrapper results carrying a 32-element
+    // array through field-projection receivers; releasing the object blocks
+    // keeps the run under 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 2000000\n"
+    );
+}

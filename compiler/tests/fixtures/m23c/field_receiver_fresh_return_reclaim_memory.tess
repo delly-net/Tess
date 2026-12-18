@@ -1,0 +1,55 @@
+// v0.5 M23C 100th slice memory fixture: each iteration binds and discards
+// objects returned by wrappers that return a proven fresh method call on a
+// field-projection receiver, both directly and through a `self.field` impl
+// method, carrying a 32-element array. Releasing the object blocks, array
+// shells and buffer references keeps 1M iterations under 128 MiB.
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+struct Wrapper {
+    pub var payload: Payload,
+}
+
+impl Payload {
+    pub fn make(v: Int) -> Payload {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+
+    pub fn with_items(self: &Self, v: Int) -> Payload {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+}
+
+impl Wrapper {
+    pub fn make(v: Int) -> Wrapper {
+        return Wrapper { payload: Payload::make(v) };
+    }
+
+    pub fn rebuild(self: &Self, v: Int) -> Payload {
+        return self.payload.with_items(v);
+    }
+}
+
+fn via_field(w: Wrapper, v: Int) -> Payload {
+    return w.payload.with_items(v);
+}
+
+fn main() -> Unit {
+    let seed = Wrapper::make(0);
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let p = seed.rebuild(i);
+        sum += p.tag;
+        seed.rebuild(i);
+        let q = via_field(seed, i);
+        sum += q.tag;
+        via_field(seed, i);
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

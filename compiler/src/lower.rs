@@ -821,6 +821,14 @@ impl DeclInfo {
                     .insert(param.name.name.clone(), ty_name);
             }
         }
+        // `self` resolves to the current impl self type so field projections
+        // (`self.inner`) can determine their receiver type (v0.5 M23C 100th
+        // slice).
+        if let Some(self_type) = self_type {
+            locals
+                .var_types
+                .insert("self".to_string(), self_type.to_string());
+        }
         self.collect_fresh_locals(
             body,
             &mut locals,
@@ -1019,8 +1027,11 @@ impl DeclInfo {
         }
     }
 
-    /// Conservative receiver type for a path/local copy, parenthesized
-    /// expression or struct literal (v0.5 M23C 99th slice).
+    /// Conservative receiver type for a path/local copy, `self`, field
+    /// projection, parenthesized expression or struct literal (v0.5 M23C
+    /// 99th/100th slices). Field projections resolve the base receiver type
+    /// first and then look up the declared field type; unknown fields and
+    /// generic type-parameter fields yield an empty name and stay unproven.
     fn expr_receiver_type_name(
         &self,
         expr: &Expr,
@@ -1030,6 +1041,10 @@ impl DeclInfo {
             ExprKind::Paren(inner) => {
                 self.expr_receiver_type_name(inner, var_types)
             }
+            ExprKind::SelfExpr => var_types
+                .get("self")
+                .cloned()
+                .unwrap_or_default(),
             ExprKind::Path(path) => {
                 if path.segments.len() == 1 {
                     return var_types
@@ -1038,6 +1053,15 @@ impl DeclInfo {
                         .unwrap_or_default();
                 }
                 String::new()
+            }
+            ExprKind::Field { receiver, field } => {
+                let base = self.expr_receiver_type_name(receiver, var_types);
+                if base.is_empty() {
+                    return String::new();
+                }
+                self.field_type(&base, &field.name)
+                    .map(receiver_type_name)
+                    .unwrap_or_default()
             }
             ExprKind::StructLiteral { ty, .. } => ty
                 .segments
@@ -1067,8 +1091,10 @@ impl DeclInfo {
         locals.fresh.contains(name) && !locals.tainted.contains(name)
     }
 
-    /// Whether a fresh-returning method call on a known non-`self` receiver
-    /// type joins the proof (v0.5 M23C 99th slice).
+    /// Whether a fresh-returning method call on a known receiver type joins
+    /// the proof (v0.5 M23C 99th/100th slices). Receivers may be locals,
+    /// parameters, `self`, field projections (`self.inner`, `holder.inner`,
+    /// chained fields), parenthesized forms or struct literals.
     fn fresh_return_receiver_method(
         &self,
         expr: &Expr,
@@ -1086,19 +1112,13 @@ impl DeclInfo {
                 method,
                 ..
             } => {
-                let ExprKind::Path(path) = &receiver.kind else {
-                    return false;
-                };
-                if path.segments.len() != 1 {
+                let ty_name =
+                    self.expr_receiver_type_name(receiver, var_types);
+                if ty_name.is_empty() {
                     return false;
                 }
-                let Some(ty_name) =
-                    var_types.get(&path.segments[0].name)
-                else {
-                    return false;
-                };
                 self.fresh_method_key_proven(
-                    ty_name,
+                    &ty_name,
                     &method.name,
                     fresh_methods,
                 )
