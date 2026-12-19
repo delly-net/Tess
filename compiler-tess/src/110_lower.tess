@@ -6837,6 +6837,8 @@ pub struct FreshTypeTables {
     pub var fn_returns: [FreshTypeEntry],
     pub var method_returns: [FreshTypeEntry],
     pub var generic_methods: [FreshGenericMethod],
+    pub var generic_functions: [FreshGenericMethod],
+    pub var impl_generic_methods: [FreshGenericMethod],
 }
 
 /// Canonical receiver type name from a parameter/annotated local type,
@@ -7470,6 +7472,340 @@ fn fresh_substitute_method_generics(tables: FreshTypeTables, key: String,
     return fresh_substitute_type_name(ty_name, entry.generics, spelled);
 }
 
+/// Substitute generic free function type parameters into a return type
+/// spelling using argument receiver types (`wrap(inner)` -> `Box<Inner>`)
+/// (v0.5 M23C 118th slice). Falls back to the input spelling when the generic
+/// parameters cannot all be inferred. Mirrors
+/// `DeclInfo::substitute_function_generics`.
+fn fresh_substitute_function_generics(tables: FreshTypeTables, name: String,
+        args: [ast::Expr], ty_name: String, names: [String],
+        types: [String], bad: [String], structs: [MirStructInfo],
+        enums: [MirEnumInfo]) -> String {
+    if (ty_name == "") {
+        return "";
+    }
+    var idx = 0 - 1;
+    var i = 0;
+    while (i < tables.generic_functions.len()) {
+        if (tables.generic_functions[i].key == name) {
+            idx = i;
+        }
+        i = i + 1;
+    }
+    if (idx < 0) {
+        return ty_name;
+    }
+    let entry = tables.generic_functions[idx];
+    if (entry.generics.len() == 0) {
+        return ty_name;
+    }
+    if (args.len() != entry.params.len()) {
+        return ty_name;
+    }
+    var bound: [String] = [];
+    var filled: [Bool] = [];
+    var g = 0;
+    while (g < entry.generics.len()) {
+        bound.push("");
+        filled.push(false);
+        g = g + 1;
+    }
+    var p = 0;
+    while (p < entry.params.len()) {
+        let declared = entry.params[p];
+        if (declared != "") {
+            let gi = find_symbol_index(entry.generics, declared);
+            if (gi >= 0) {
+                let arg_ty = fresh_expr_receiver_type_name(args[p], names,
+                    types, bad, structs, tables, enums);
+                if (arg_ty == "") {
+                    return ty_name;
+                }
+                if (filled[gi] && bound[gi] != arg_ty) {
+                    return ty_name;
+                }
+                bound[gi] = arg_ty;
+                filled[gi] = true;
+            }
+        }
+        p = p + 1;
+    }
+    var spelled: [String] = [];
+    g = 0;
+    while (g < bound.len()) {
+        if (!filled[g]) {
+            return ty_name;
+        }
+        spelled.push(mir_type_spelling(bound[g]));
+        g = g + 1;
+    }
+    return fresh_substitute_type_name(ty_name, entry.generics, spelled);
+}
+
+/// Receiver type of a struct literal: non-generic/unknown structs yield the
+/// last path segment name as before, while generic struct literals infer
+/// their instantiation from field initializer receiver types at direct
+/// generic-parameter field positions (`Box { value: inner }` -> `Box<Inner>`)
+/// and fall back to the base name when inference fails (v0.5 M23C 119th
+/// slice). Mirrors `DeclInfo::struct_literal_receiver_type_name`.
+fn fresh_struct_literal_receiver_type_name(structs: [MirStructInfo],
+        path: ast::Path, fields: [ast::FieldInit], names: [String],
+        types: [String], bad: [String], tables: FreshTypeTables,
+        enums: [MirEnumInfo]) -> String {
+    if (path.segments.len() == 0) {
+        return "";
+    }
+    let base = path.segments[path.segments.len() - 1].name;
+    match (find_struct(structs, base)) {
+        case some(info) => {
+            if (info.generics.len() == 0) {
+                return base;
+            }
+            var bound: [String] = [];
+            var filled: [Bool] = [];
+            var g = 0;
+            while (g < info.generics.len()) {
+                bound.push("");
+                filled.push(false);
+                g = g + 1;
+            }
+            var f = 0;
+            while (f < info.fields.len()) {
+                let declared = fresh_receiver_type_name(
+                    info.fields[f].ty);
+                let gi = find_symbol_index(info.generics, declared);
+                if (gi >= 0) {
+                    var init_idx = 0 - 1;
+                    var q = 0;
+                    while (q < fields.len()) {
+                        if (fields[q].name.name == info.fields[f].name) {
+                            init_idx = q;
+                        }
+                        q = q + 1;
+                    }
+                    if (init_idx < 0) {
+                        return base;
+                    }
+                    let arg_ty = fresh_expr_receiver_type_name(
+                        fields[init_idx].value, names, types, bad, structs,
+                        tables, enums);
+                    if (arg_ty == "") {
+                        return base;
+                    }
+                    if (filled[gi] && bound[gi] != arg_ty) {
+                        return base;
+                    }
+                    bound[gi] = arg_ty;
+                    filled[gi] = true;
+                }
+                f = f + 1;
+            }
+            var spelled = "";
+            g = 0;
+            while (g < bound.len()) {
+                if (!filled[g]) {
+                    return base;
+                }
+                if (g > 0) {
+                    spelled = spelled + ",";
+                }
+                spelled = spelled + mir_type_spelling(bound[g]);
+                g = g + 1;
+            }
+            return base + "<" + spelled + ">";
+        }
+        case none => {}
+    }
+    return base;
+}
+
+/// Receiver type of a static call `Type::method(args)` whose method belongs
+/// to an impl-level generic block (`impl<T> Box<T>`), inferring the impl
+/// generic arguments from direct parameter positions (`Box::wrap(inner)` ->
+/// `Box<Inner>`) (v0.5 M23C 120th slice). Returns an empty string when the
+/// call is not a static impl-level generic method or inference fails so
+/// callers keep the previous spelling. Mirrors
+/// `DeclInfo::impl_generic_call_receiver_type_name`.
+fn fresh_impl_generic_call_receiver_type_name(tables: FreshTypeTables,
+        qualifier: String, method: String, args: [ast::Expr],
+        ty_name: String, names: [String], types: [String], bad: [String],
+        structs: [MirStructInfo], enums: [MirEnumInfo]) -> String {
+    if (ty_name == "") {
+        return "";
+    }
+    let base = last_symbol_segment(base_type_name(qualifier));
+    let key = base + "::" + method;
+    var idx = 0 - 1;
+    var i = 0;
+    while (i < tables.impl_generic_methods.len()) {
+        if (tables.impl_generic_methods[i].key == key) {
+            idx = i;
+        }
+        i = i + 1;
+    }
+    if (idx < 0) {
+        return "";
+    }
+    let entry = tables.impl_generic_methods[idx];
+    if (entry.generics.len() == 0 || entry.params.len() != args.len()) {
+        return "";
+    }
+    var bound: [String] = [];
+    var filled: [Bool] = [];
+    var g = 0;
+    while (g < entry.generics.len()) {
+        bound.push("");
+        filled.push(false);
+        g = g + 1;
+    }
+    var p = 0;
+    while (p < entry.params.len()) {
+        let declared = entry.params[p];
+        if (declared != "") {
+            let gi = find_symbol_index(entry.generics, declared);
+            if (gi >= 0) {
+                let arg_ty = fresh_expr_receiver_type_name(args[p], names,
+                    types, bad, structs, tables, enums);
+                if (arg_ty == "") {
+                    return "";
+                }
+                if (filled[gi] && bound[gi] != arg_ty) {
+                    return "";
+                }
+                bound[gi] = arg_ty;
+                filled[gi] = true;
+            }
+        }
+        p = p + 1;
+    }
+    var spelled: [String] = [];
+    g = 0;
+    while (g < bound.len()) {
+        if (!filled[g]) {
+            return "";
+        }
+        spelled.push(mir_type_spelling(bound[g]));
+        g = g + 1;
+    }
+    if (ty_name == "Self") {
+        var joined = "";
+        g = 0;
+        while (g < spelled.len()) {
+            if (g > 0) {
+                joined = joined + ",";
+            }
+            joined = joined + spelled[g];
+            g = g + 1;
+        }
+        return base + "<" + joined + ">";
+    }
+    return fresh_substitute_type_name(ty_name, entry.generics, spelled);
+}
+
+/// Collect generic free function parameter declarations keyed by function
+/// name, mirroring `DeclInfo::generic_functions` for receiver-type inference
+/// (v0.5 M23C 118th slice).
+pub fn collect_fresh_generic_functions(
+        program: ast::Program) -> [FreshGenericMethod] {
+    var out: [FreshGenericMethod] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DFn(function) => {
+                if (function.generics.len() > 0) {
+                    var generics: [String] = [];
+                    var g = 0;
+                    while (g < function.generics.len()) {
+                        generics.push(function.generics[g].name.name);
+                        g = g + 1;
+                    }
+                    var params: [String] = [];
+                    var p = 0;
+                    while (p < function.params.len()) {
+                        match (function.params[p].ty) {
+                            case some(ty) => {
+                                params.push(fresh_receiver_type_name(ty));
+                            }
+                            case none => {
+                                params.push("");
+                            }
+                        }
+                        p = p + 1;
+                    }
+                    out.push(FreshGenericMethod {
+                        key: function.name.name,
+                        generics: generics,
+                        params: params,
+                    });
+                }
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Collect static methods of impl-level generic blocks keyed `Base::method`
+/// with impl generic parameter names and declared parameter receiver type
+/// spellings, mirroring the reference `DeclInfo::impl_generic_methods`
+/// static call lookup (v0.5 M23C 120th slice).
+pub fn collect_fresh_impl_generic_methods(
+        program: ast::Program) -> [FreshGenericMethod] {
+    var out: [FreshGenericMethod] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DImpl(impl_params, _, self_ty, decls) => {
+                let canonical = type_expr_canonical_name(self_ty);
+                if (canonical != "") {
+                    let impl_generics = generic_param_names(impl_params);
+                    if (impl_generics.len() > 0) {
+                        let base = base_type_name(canonical);
+                        var m = 0;
+                        while (m < decls.len()) {
+                            let method = decls[m];
+                            var has_self = false;
+                            var p = 0;
+                            while (p < method.params.len()) {
+                                if (method.params[p].name.name == "self") {
+                                    has_self = true;
+                                }
+                                p = p + 1;
+                            }
+                            if (!has_self) {
+                                var params: [String] = [];
+                                p = 0;
+                                while (p < method.params.len()) {
+                                    match (method.params[p].ty) {
+                                        case some(ty) => {
+                                            params.push(
+                                                fresh_receiver_type_name(ty));
+                                        }
+                                        case none => {
+                                            params.push("");
+                                        }
+                                    }
+                                    p = p + 1;
+                                }
+                                out.push(FreshGenericMethod {
+                                    key: base + "::" + method.name.name,
+                                    generics: impl_generics,
+                                    params: params,
+                                });
+                            }
+                            m = m + 1;
+                        }
+                    }
+                }
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
 /// Alias target declaration for an exact alias name, falling back to a
 /// module-qualified suffix match (v0.5 M23C 114th slice).
 fn fresh_alias_target_for_name(structs: [MirStructInfo],
@@ -7652,7 +7988,15 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                         let name = path.segments[0].name;
                         match (fresh_type_lookup_exact(tables.fn_returns,
                                 name)) {
-                            case some(ret) => { return ret; }
+                            case some(ret) => {
+                                // Generic free function return types
+                                // substitute the inferred generic arguments
+                                // (`wrap(inner)` -> `Box<Inner>`) (v0.5 M23C
+                                // 118th slice).
+                                return fresh_substitute_function_generics(
+                                    tables, name, args, ret, names, types,
+                                    bad, structs, enums);
+                            }
                             case none => {}
                         }
                         // `let o = some(payload);` infers
@@ -7690,12 +8034,35 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                                 // name (v0.5 M23C 112th slice).
                                 let qualifier_ret = path.segments[
                                     path.segments.len() - 2].name;
+                                let method_last = path.segments[
+                                    path.segments.len() - 1].name;
+                                // Impl-level generic static method calls
+                                // infer their impl generic arguments from
+                                // direct parameter positions
+                                // (`Box::wrap(inner)` -> `Box<Inner>`)
+                                // (v0.5 M23C 120th slice).
                                 if (ret == "Self") {
+                                    let inferred =
+                                        fresh_impl_generic_call_receiver_type_name(
+                                            tables, qualifier_ret,
+                                            method_last, args, ret, names,
+                                            types, bad, structs, enums);
+                                    if (inferred != "") {
+                                        return inferred;
+                                    }
                                     return qualifier_ret;
                                 }
                                 let substituted =
                                     fresh_substitute_receiver_type(structs,
                                         enums, qualifier_ret, ret);
+                                let inferred =
+                                    fresh_impl_generic_call_receiver_type_name(
+                                        tables, qualifier_ret, method_last,
+                                        args, substituted, names, types, bad,
+                                        structs, enums);
+                                if (inferred != "") {
+                                    return inferred;
+                                }
                                 // Method-level generic return types
                                 // substitute the inferred generic arguments
                                 // (v0.5 M23C 117th slice).
@@ -7713,10 +8080,26 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                             tables.method_returns, qualifier, last);
                         if (method_ret != "") {
                             if (method_ret == "Self") {
+                                let inferred =
+                                    fresh_impl_generic_call_receiver_type_name(
+                                        tables, qualifier, last, args,
+                                        method_ret, names, types, bad,
+                                        structs, enums);
+                                if (inferred != "") {
+                                    return inferred;
+                                }
                                 return qualifier;
                             }
                             let substituted = fresh_substitute_receiver_type(
                                 structs, enums, qualifier, method_ret);
+                            let inferred =
+                                fresh_impl_generic_call_receiver_type_name(
+                                    tables, qualifier, last, args,
+                                    substituted, names, types, bad, structs,
+                                    enums);
+                            if (inferred != "") {
+                                return inferred;
+                            }
                             return fresh_substitute_method_generics(tables,
                                 qualifier + "::" + last, args, substituted,
                                 names, types, bad, structs, enums);
@@ -7815,11 +8198,12 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
             }
             return "";
         }
-        case EStruct(path, _) => {
-            if (path.segments.len() == 0) {
-                return "";
-            }
-            return path.segments[path.segments.len() - 1].name;
+        case EStruct(path, fields) => {
+            // Generic struct literals infer their instantiation from field
+            // initializer receiver types (`Box { value: inner }` ->
+            // `Box<Inner>`) (v0.5 M23C 119th slice).
+            return fresh_struct_literal_receiver_type_name(structs, path,
+                fields, names, types, bad, tables, enums);
         }
         case EParen(inner) => {
             return fresh_expr_receiver_type_name(inner, names, types, bad,
@@ -8518,6 +8902,8 @@ pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
         method_returns: collect_fresh_method_returns(program,
             trait_defaults),
         generic_methods: collect_fresh_generic_methods(program),
+        generic_functions: collect_fresh_generic_functions(program),
+        impl_generic_methods: collect_fresh_impl_generic_methods(program),
     };
     var changed = true;
     while (changed) {

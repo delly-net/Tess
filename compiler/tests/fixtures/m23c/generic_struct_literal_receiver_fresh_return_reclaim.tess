@@ -1,0 +1,91 @@
+// v0.5 M23C 119th slice: proven fresh method calls whose receiver resolves
+// through a generic struct literal instantiation inferred from field
+// initializer receiver types (`Box { value: x }` -> `Box<Inner>`, skipping
+// concrete fields) join the fresh-return fixed point, so callers reclaim the
+// returned temporary object. Compound generic parameters, unproven methods
+// and alias returns keep the leak-safe boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+impl Inner {
+    pub fn with_tag(self: &Inner, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn alias_keep(self: &Inner, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn inner(self: &Box<T>) -> T {
+        return self.value;
+    }
+}
+
+struct Tagged<T> {
+    pub var tag: Int,
+    pub var value: T,
+}
+
+struct WrapBox<T> {
+    pub var inner: Box<T>,
+}
+
+fn via_field(x: Inner, v: Int) -> Inner {
+    return Box { value: x }.value.with_tag(v);
+}
+
+fn via_local(x: Inner, v: Int) -> Inner {
+    let b = Box { value: x };
+    return b.value.with_tag(v);
+}
+
+fn via_method(x: Inner, v: Int) -> Inner {
+    return Box { value: x }.inner().with_tag(v);
+}
+
+fn via_local_method(x: Inner, v: Int) -> Inner {
+    let b = Box { value: x };
+    return b.inner().with_tag(v);
+}
+
+fn via_concrete_field(x: Inner, v: Int) -> Inner {
+    return Tagged { tag: v, value: x }.value.with_tag(v);
+}
+
+fn via_compound_boundary(x: Inner, y: Inner) -> Inner {
+    return WrapBox { inner: Box { value: x } }.inner.value.alias_keep(y);
+}
+
+fn main() -> Unit {
+    let seed = Inner { value: 7, tag: 0 };
+    let a = via_field(seed, 1);
+    let b = via_local(seed, 2);
+    let c = via_method(seed, 3);
+    let d = via_local_method(seed, 4);
+    let e = via_concrete_field(seed, 5);
+    print(format("fresh {} {} {} {} {} {}\n", a.tag, b.tag, c.tag, d.tag,
+        e.tag, a.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_field(seed, 20);
+    via_local(seed, 21);
+    via_method(seed, 22);
+    via_local_method(seed, 23);
+    via_concrete_field(seed, 24);
+
+    // Compound generic parameters and alias returns keep the leak-safe
+    // boundary.
+    let s = via_compound_boundary(seed, Inner { value: 3, tag: 4 });
+    print(format("safe {} {}\n", s.value, s.tag));
+    print("done\n");
+    return;
+}

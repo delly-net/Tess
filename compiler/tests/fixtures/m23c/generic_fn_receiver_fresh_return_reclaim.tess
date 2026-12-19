@@ -1,0 +1,107 @@
+// v0.5 M23C 118th slice: proven fresh method calls whose receiver resolves
+// through generic free function return types inferred from argument receiver
+// types (`wrap(x)` -> `Box<Inner>`, `pair_of(a, b)` -> `Pair<Inner, Inner>`)
+// join the fresh-return fixed point, so callers reclaim the returned
+// temporary object. Unknown/compound argument types, unproven methods and
+// alias returns keep the leak-safe boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+impl Inner {
+    pub fn with_tag(self: &Inner, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn alias_keep(self: &Inner, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn inner(self: &Box<T>) -> T {
+        return self.value;
+    }
+}
+
+struct Pair<A, B> {
+    pub var first: A,
+    pub var second: B,
+}
+
+fn wrap<T>(x: T) -> Box<T> {
+    return Box { value: x };
+}
+
+fn pair_of<A, B>(a: A, b: B) -> Pair<A, B> {
+    return Pair { first: a, second: b };
+}
+
+fn via_direct(x: Inner, v: Int) -> Inner {
+    return wrap(x).value.with_tag(v);
+}
+
+fn via_local(x: Inner, v: Int) -> Inner {
+    let b = wrap(x);
+    return b.value.with_tag(v);
+}
+
+fn via_method(x: Inner, v: Int) -> Inner {
+    return wrap(x).inner().with_tag(v);
+}
+
+fn via_local_method(x: Inner, v: Int) -> Inner {
+    let b = wrap(x);
+    return b.inner().with_tag(v);
+}
+
+fn via_nested(x: Inner, v: Int) -> Inner {
+    return wrap(wrap(x)).value.value.with_tag(v);
+}
+
+fn via_pair(a: Inner, b: Inner, v: Int) -> Inner {
+    return pair_of(a, b).second.with_tag(v);
+}
+
+fn via_pair_local(a: Inner, b: Inner, v: Int) -> Inner {
+    let p = pair_of(a, b);
+    return p.first.with_tag(v);
+}
+
+fn via_boundary(x: Inner, y: Inner) -> Inner {
+    return wrap(x).value.alias_keep(y);
+}
+
+fn main() -> Unit {
+    let seed = Inner { value: 7, tag: 0 };
+    let a = via_direct(seed, 1);
+    let b = via_local(seed, 2);
+    let c = via_method(seed, 3);
+    let d = via_local_method(seed, 4);
+    let e = via_nested(seed, 5);
+    let f = via_pair(seed, seed, 6);
+    let g = via_pair_local(seed, seed, 7);
+    print(format("fresh {} {} {} {} {} {} {} {}\n", a.tag, b.tag, c.tag, d.tag,
+        e.tag, f.tag, g.tag, a.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_direct(seed, 20);
+    via_local(seed, 21);
+    via_method(seed, 22);
+    via_local_method(seed, 23);
+    via_nested(seed, 24);
+    via_pair(seed, seed, 25);
+    via_pair_local(seed, seed, 26);
+
+    // Alias returns keep the leak-safe boundary.
+    let s = via_boundary(seed, Inner { value: 3, tag: 4 });
+    print(format("safe {} {}\n", s.value, s.tag));
+    print("done\n");
+    return;
+}

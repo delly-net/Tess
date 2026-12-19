@@ -1331,7 +1331,16 @@ impl DeclInfo {
                 if path.segments.len() == 1 {
                     let name = path.segments[0].name.as_str();
                     if let Some(ret) = self.function_returns.get(name) {
-                        return receiver_type_name(ret);
+                        let ret_name = receiver_type_name(ret);
+                        // Generic free function return types substitute the
+                        // inferred generic arguments (`wrap(inner)` ->
+                        // `Box<Inner>`) (v0.5 M23C 118th slice).
+                        return self.substitute_function_generics(
+                            name,
+                            args,
+                            &ret_name,
+                            var_types,
+                        );
                     }
                     // `let o = some(payload);` infers `Option<Payload>` so a
                     // later `o.unwrap().method()` can resolve its receiver
@@ -1357,20 +1366,46 @@ impl DeclInfo {
                     }
                     if let Some(ret) = self.method_returns.get(&joined) {
                         let ret_name = receiver_type_name(ret);
-                        // `-> Self` associated/free method returns resolve
-                        // to the qualifier type name (v0.5 M23C 112th
-                        // slice).
-                        if ret_name == "Self" {
-                            return path.segments[path.segments.len() - 2]
-                                .name
-                                .clone();
-                        }
                         let qualifier = path.segments
                             [path.segments.len() - 2]
                             .name
                             .as_str();
+                        let method_name = path
+                            .segments
+                            .last()
+                            .map(|segment| segment.name.as_str())
+                            .unwrap_or_default();
+                        // Impl-level generic static method calls infer their
+                        // impl generic arguments from direct parameter
+                        // positions (`Box::wrap(inner)` -> `Box<Inner>`)
+                        // (v0.5 M23C 120th slice).
+                        if ret_name == "Self" {
+                            let inferred = self
+                                .impl_generic_call_receiver_type_name(
+                                    qualifier,
+                                    method_name,
+                                    args,
+                                    &ret_name,
+                                    var_types,
+                                );
+                            if !inferred.is_empty() {
+                                return inferred;
+                            }
+                            return qualifier.to_string();
+                        }
                         let substituted = self
                             .substitute_receiver_type(qualifier, &ret_name);
+                        let inferred = self
+                            .impl_generic_call_receiver_type_name(
+                                qualifier,
+                                method_name,
+                                args,
+                                &substituted,
+                                var_types,
+                            );
+                        if !inferred.is_empty() {
+                            return inferred;
+                        }
                         // Method-level generic return types substitute the
                         // inferred generic arguments (`Inner::make_box(y)` ->
                         // `Box<Inner>`) (v0.5 M23C 117th slice).
@@ -1391,10 +1426,32 @@ impl DeclInfo {
                     {
                         let ret_name = receiver_type_name(ret);
                         if ret_name == "Self" {
+                            let inferred = self
+                                .impl_generic_call_receiver_type_name(
+                                    qualifier,
+                                    last,
+                                    args,
+                                    &ret_name,
+                                    var_types,
+                                );
+                            if !inferred.is_empty() {
+                                return inferred;
+                            }
                             return qualifier.to_string();
                         }
                         let substituted = self
                             .substitute_receiver_type(qualifier, &ret_name);
+                        let inferred = self
+                            .impl_generic_call_receiver_type_name(
+                                qualifier,
+                                last,
+                                args,
+                                &substituted,
+                                var_types,
+                            );
+                        if !inferred.is_empty() {
+                            return inferred;
+                        }
                         return self.substitute_method_generics(
                             &format!("{qualifier}::{last}"),
                             args,
@@ -1499,11 +1556,9 @@ impl DeclInfo {
                 }
                 String::new()
             }
-            ExprKind::StructLiteral { ty, .. } => ty
-                .segments
-                .last()
-                .map(|segment| segment.name.clone())
-                .unwrap_or_default(),
+            ExprKind::StructLiteral { ty, fields } => {
+                self.struct_literal_receiver_type_name(ty, fields, var_types)
+            }
             _ => String::new(),
         }
     }
@@ -2147,6 +2202,236 @@ impl DeclInfo {
             .map(|ty| mir_type_spelling(ty))
             .collect();
         substitute_type_name_params(ty_name, &params, &spelled)
+    }
+
+    /// Infer type arguments of a generic free function from direct parameter
+    /// positions (`fn wrap<T>(x: T)` called with `inner`) using each
+    /// argument's receiver type. Unknown argument types, mismatched arity and
+    /// conflicting bindings fail closed (v0.5 M23C 118th slice).
+    fn infer_function_generic_args(
+        &self,
+        name: &str,
+        args: &[Expr],
+        var_types: &HashMap<String, String>,
+    ) -> Option<Vec<String>> {
+        let decl = self.generic_functions.get(name)?;
+        let generics = decl.generics.as_ref()?;
+        let params: Vec<String> = generics
+            .params
+            .iter()
+            .map(|param| param.name.name.clone())
+            .collect();
+        if params.is_empty() {
+            return Some(Vec::new());
+        }
+        if args.len() != decl.params.len() {
+            return None;
+        }
+        let mut bound: Vec<Option<String>> = vec![None; params.len()];
+        for (param, arg) in decl.params.iter().zip(args) {
+            let Some(ty) = &param.ty else {
+                continue;
+            };
+            let declared = receiver_type_name(ty);
+            let Some(index) =
+                params.iter().position(|name| name == &declared)
+            else {
+                continue;
+            };
+            let arg_ty = self.expr_receiver_type_name(arg, var_types);
+            if arg_ty.is_empty() {
+                return None;
+            }
+            match &bound[index] {
+                Some(previous) if previous != &arg_ty => return None,
+                Some(_) => {}
+                None => bound[index] = Some(arg_ty),
+            }
+        }
+        let mut inferred = Vec::with_capacity(params.len());
+        for entry in bound {
+            inferred.push(entry?);
+        }
+        Some(inferred)
+    }
+
+    /// Substitute generic free function type parameters into a return type
+    /// spelling using argument receiver types (`wrap(inner)` -> `Box<Inner>`)
+    /// (v0.5 M23C 118th slice). Falls back to the input spelling when the
+    /// generic parameters cannot all be inferred.
+    fn substitute_function_generics(
+        &self,
+        name: &str,
+        args: &[Expr],
+        ty_name: &str,
+        var_types: &HashMap<String, String>,
+    ) -> String {
+        if ty_name.is_empty() {
+            return String::new();
+        }
+        let Some(inferred) =
+            self.infer_function_generic_args(name, args, var_types)
+        else {
+            return ty_name.to_string();
+        };
+        let Some(decl) = self.generic_functions.get(name) else {
+            return ty_name.to_string();
+        };
+        let Some(generics) = &decl.generics else {
+            return ty_name.to_string();
+        };
+        let params: Vec<String> = generics
+            .params
+            .iter()
+            .map(|param| param.name.name.clone())
+            .collect();
+        if params.is_empty() || params.len() != inferred.len() {
+            return ty_name.to_string();
+        }
+        let spelled: Vec<String> = inferred
+            .iter()
+            .map(|ty| mir_type_spelling(ty))
+            .collect();
+        substitute_type_name_params(ty_name, &params, &spelled)
+    }
+
+    /// Receiver type of a struct literal: non-generic/unknown structs yield
+    /// the last path segment name as before, while generic struct literals
+    /// infer their instantiation from field initializer receiver types at
+    /// direct generic-parameter field positions (`Box { value: inner }` ->
+    /// `Box<Inner>`) and fall back to the base name when inference fails
+    /// (v0.5 M23C 119th slice).
+    fn struct_literal_receiver_type_name(
+        &self,
+        ty: &Path,
+        fields: &[FieldInit],
+        var_types: &HashMap<String, String>,
+    ) -> String {
+        let Some(last) = ty.segments.last() else {
+            return String::new();
+        };
+        let base = last.name.as_str();
+        let Some(definition) = self.structs.get(base) else {
+            return base.to_string();
+        };
+        if definition.generics.is_empty() {
+            return base.to_string();
+        }
+        let mut bound: Vec<Option<String>> =
+            vec![None; definition.generics.len()];
+        for (field_name, field_ty, _) in &definition.fields {
+            let declared = receiver_type_name(field_ty);
+            let Some(index) = definition
+                .generics
+                .iter()
+                .position(|generic| generic == &declared)
+            else {
+                continue;
+            };
+            let Some(init) = fields
+                .iter()
+                .find(|init| &init.name.name == field_name)
+            else {
+                return base.to_string();
+            };
+            let arg_ty =
+                self.expr_receiver_type_name(&init.value, var_types);
+            if arg_ty.is_empty() {
+                return base.to_string();
+            }
+            match &bound[index] {
+                Some(previous) if previous != &arg_ty => {
+                    return base.to_string();
+                }
+                Some(_) => {}
+                None => bound[index] = Some(arg_ty),
+            }
+        }
+        let mut spelled = Vec::with_capacity(bound.len());
+        for entry in bound {
+            let Some(arg_ty) = entry else {
+                return base.to_string();
+            };
+            spelled.push(mir_type_spelling(&arg_ty));
+        }
+        format!("{base}<{}>", spelled.join(","))
+    }
+
+    /// Receiver type of a static call `Type::method(args)` whose method
+    /// belongs to an impl-level generic block (`impl<T> Box<T>`), inferring
+    /// the impl generic arguments from direct parameter positions
+    /// (`Box::wrap(inner)` -> `Box<Inner>`) (v0.5 M23C 120th slice). Returns an
+    /// empty name when the call is not a static impl-level generic method or
+    /// inference fails so callers keep the previous spelling.
+    fn impl_generic_call_receiver_type_name(
+        &self,
+        qualifier: &str,
+        method: &str,
+        args: &[Expr],
+        ty_name: &str,
+        var_types: &HashMap<String, String>,
+    ) -> String {
+        if ty_name.is_empty() {
+            return String::new();
+        }
+        let base = base_type_name(qualifier);
+        let base = base.rsplit("::").next().unwrap_or(base);
+        let Some(definitions) = self.impl_generic_methods.get(base) else {
+            return String::new();
+        };
+        let Some(definition) = definitions
+            .iter()
+            .find(|definition| definition.method.name.name == method)
+        else {
+            return String::new();
+        };
+        if definition
+            .method
+            .params
+            .iter()
+            .any(|param| param.name.name == "self")
+        {
+            return String::new();
+        }
+        let params = &definition.impl_generics;
+        if params.is_empty() || definition.method.params.len() != args.len()
+        {
+            return String::new();
+        }
+        let mut bound: Vec<Option<String>> = vec![None; params.len()];
+        for (param, arg) in definition.method.params.iter().zip(args) {
+            let Some(ty) = &param.ty else {
+                continue;
+            };
+            let declared = receiver_type_name(ty);
+            let Some(index) =
+                params.iter().position(|name| name == &declared)
+            else {
+                continue;
+            };
+            let arg_ty = self.expr_receiver_type_name(arg, var_types);
+            if arg_ty.is_empty() {
+                return String::new();
+            }
+            match &bound[index] {
+                Some(previous) if previous != &arg_ty => {
+                    return String::new();
+                }
+                Some(_) => {}
+                None => bound[index] = Some(arg_ty),
+            }
+        }
+        let mut spelled = Vec::with_capacity(params.len());
+        for entry in bound {
+            let Some(arg_ty) = entry else {
+                return String::new();
+            };
+            spelled.push(mir_type_spelling(&arg_ty));
+        }
+        if ty_name == "Self" {
+            return format!("{base}<{}>", spelled.join(","));
+        }
+        substitute_type_name_params(ty_name, params, &spelled)
     }
 
     /// Declared non-generic user enum type of an `Enum::Variant` unit variant
