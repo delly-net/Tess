@@ -1,0 +1,109 @@
+// v0.5 M23C 122nd slice: proven fresh method calls whose receiver resolves
+// through composite generic parameter patterns for impl-level generic static
+// methods (`Box<T>`) and generic struct literals (`Wrapped<T>` field `Box<T>`)
+// join the fresh-return fixed point, so callers reclaim the returned temporary
+// object. Mismatched shapes, unproven methods and alias returns keep the
+// leak-safe boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+impl Inner {
+    pub fn with_tag(self: &Inner, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn alias_keep(self: &Inner, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+struct Holder<T> {
+    pub var value: T,
+}
+
+impl<T> Holder<T> {
+    pub fn inner(self: &Holder<T>) -> T {
+        return self.value;
+    }
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap_holder(b: Box<T>) -> Holder<T> {
+        return Holder { value: b.value };
+    }
+
+    pub fn via_self(b: Box<T>) -> Self {
+        return Box { value: b.value };
+    }
+
+    pub fn inner(self: &Box<T>) -> T {
+        return self.value;
+    }
+}
+
+struct Wrapped<T> {
+    pub var inner: Box<T>,
+}
+
+fn via_static(x: Inner, v: Int) -> Inner {
+    return Box::wrap_holder(Box { value: x }).value.with_tag(v);
+}
+
+fn via_static_local(x: Inner, v: Int) -> Inner {
+    let h = Box::wrap_holder(Box { value: x });
+    return h.value.with_tag(v);
+}
+
+fn via_static_method(x: Inner, v: Int) -> Inner {
+    return Box::wrap_holder(Box { value: x }).inner().with_tag(v);
+}
+
+fn via_self(x: Inner, v: Int) -> Inner {
+    return Box::via_self(Box { value: x }).value.with_tag(v);
+}
+
+fn via_struct(x: Inner, v: Int) -> Inner {
+    return Wrapped { inner: Box { value: x } }.inner.value.with_tag(v);
+}
+
+fn via_struct_local(x: Inner, v: Int) -> Inner {
+    let w = Wrapped { inner: Box { value: x } };
+    return w.inner.value.with_tag(v);
+}
+
+fn via_boundary(x: Inner, y: Inner) -> Inner {
+    return Box::wrap_holder(Box { value: x }).value.alias_keep(y);
+}
+
+fn main() -> Unit {
+    let seed = Inner { value: 7, tag: 0 };
+    let a = via_static(seed, 1);
+    let b = via_static_local(seed, 2);
+    let c = via_static_method(seed, 3);
+    let d = via_self(seed, 4);
+    let e = via_struct(seed, 5);
+    let f = via_struct_local(seed, 6);
+    print(format("fresh {} {} {} {} {} {} {}\n", a.tag, b.tag, c.tag, d.tag,
+        e.tag, f.tag, a.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_static(seed, 20);
+    via_static_local(seed, 21);
+    via_static_method(seed, 22);
+    via_self(seed, 23);
+    via_struct(seed, 24);
+    via_struct_local(seed, 25);
+
+    // Alias returns keep the leak-safe boundary.
+    let s = via_boundary(seed, Inner { value: 3, tag: 4 });
+    print(format("safe {} {}\n", s.value, s.tag));
+    print("done\n");
+    return;
+}

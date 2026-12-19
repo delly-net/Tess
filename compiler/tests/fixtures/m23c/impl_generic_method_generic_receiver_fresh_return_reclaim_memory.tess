@@ -1,0 +1,71 @@
+// v0.5 M23C 123rd slice memory fixture: each iteration binds objects returned
+// by methods whose impl-level generic block method-level generic receiver
+// types resolve to `Box<Small>` / `Holder<Small, Small>` through argument
+// inference and expand into a Payload carrying a 32-element array. Releasing
+// the returned Payload keeps 1M iterations under 128 MiB; only the small
+// receiver temporaries remain on the leak-safe boundary.
+
+struct Small {
+    pub var tag: Int,
+}
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+impl Small {
+    pub fn expand(self: &Small, v: Int) -> Payload {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+struct Holder<A, B> {
+    pub var first: A,
+    pub var second: B,
+}
+
+impl<T> Box<T> {
+    pub fn boxed<U>(self: &Box<T>, y: U) -> Box<U> {
+        return Box { value: y };
+    }
+
+    pub fn paired<U>(self: &Box<T>, y: U) -> Holder<T, U> {
+        return Holder { first: self.value, second: y };
+    }
+}
+
+fn via_direct(b: Box<Small>, y: Small, v: Int) -> Payload {
+    return b.boxed(y).value.expand(v);
+}
+
+fn via_local(b: Box<Small>, y: Small, v: Int) -> Payload {
+    let h = b.boxed(y);
+    return h.value.expand(v);
+}
+
+fn via_paired(b: Box<Small>, y: Small, v: Int) -> Payload {
+    return b.paired(y).second.expand(v);
+}
+
+fn main() -> Unit {
+    let seed = Small { tag: 0 };
+    let b = Box { value: seed };
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = via_direct(b, seed, i);
+        sum += a.tag;
+        let c = via_local(b, seed, i);
+        sum += c.tag;
+        let d = via_paired(b, seed, i);
+        sum += d.tag;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

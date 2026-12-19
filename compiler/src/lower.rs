@@ -1389,7 +1389,12 @@ impl DeclInfo {
                                     var_types,
                                 );
                             if !inferred.is_empty() {
-                                return inferred;
+                                return self.substitute_method_generics(
+                                    &joined,
+                                    args,
+                                    &inferred,
+                                    var_types,
+                                );
                             }
                             return qualifier.to_string();
                         }
@@ -1404,7 +1409,12 @@ impl DeclInfo {
                                 var_types,
                             );
                         if !inferred.is_empty() {
-                            return inferred;
+                            return self.substitute_method_generics(
+                                &joined,
+                                args,
+                                &inferred,
+                                var_types,
+                            );
                         }
                         // Method-level generic return types substitute the
                         // inferred generic arguments (`Inner::make_box(y)` ->
@@ -1435,7 +1445,12 @@ impl DeclInfo {
                                     var_types,
                                 );
                             if !inferred.is_empty() {
-                                return inferred;
+                                return self.substitute_method_generics(
+                                    &format!("{qualifier}::{last}"),
+                                    args,
+                                    &inferred,
+                                    var_types,
+                                );
                             }
                             return qualifier.to_string();
                         }
@@ -1450,7 +1465,12 @@ impl DeclInfo {
                                 var_types,
                             );
                         if !inferred.is_empty() {
-                            return inferred;
+                            return self.substitute_method_generics(
+                                &format!("{qualifier}::{last}"),
+                                args,
+                                &inferred,
+                                var_types,
+                            );
                         }
                         return self.substitute_method_generics(
                             &format!("{qualifier}::{last}"),
@@ -1532,6 +1552,19 @@ impl DeclInfo {
                 );
                 if !array_result.is_empty() {
                     return array_result;
+                }
+                // Built-in `Option<T>` methods yield typed receivers:
+                // `unwrap_or` returns `T`, `ok_or` returns `Result<T, E>`
+                // (v0.5 M23C 123rd slice).
+                let option_result = self
+                    .option_result_method_receiver_type_name(
+                        &base,
+                        &method.name,
+                        args,
+                        var_types,
+                    );
+                if !option_result.is_empty() {
+                    return option_result;
                 }
                 // Zero-argument `unwrap`/`unwrap_err` yield the payload type
                 // of a known `Option`/`Result` receiver type or of a fresh
@@ -2107,17 +2140,66 @@ impl DeclInfo {
         vec_call_receiver_result_type(function, args.len(), &receiver_ty)
     }
 
-    /// Infer method-level generic arguments from direct parameter positions
+    /// Receiver type of built-in `Option`/`Result` methods returning typed
+    /// receivers: `Option<T>.unwrap_or(default)` yields `T` and
+    /// `Option<T>.ok_or(err)` yields `Result<T, E>` when the error argument's
+    /// receiver type is known (v0.5 M23C 123rd slice).
+    fn option_result_method_receiver_type_name(
+        &self,
+        base: &str,
+        method: &str,
+        args: &[Expr],
+        var_types: &HashMap<String, String>,
+    ) -> String {
+        let trimmed = base.trim();
+        let type_args = type_name_generic_args(trimmed);
+        match (base_type_name(trimmed), method, args.len()) {
+            ("Option", "unwrap_or", 1) if type_args.len() == 1 => {
+                type_args[0].trim().to_string()
+            }
+            ("Option", "ok_or", 1) if type_args.len() == 1 => {
+                let err_ty =
+                    self.expr_receiver_type_name(&args[0], var_types);
+                if err_ty.is_empty() {
+                    String::new()
+                } else {
+                    format!("Result<{},{}>", type_args[0].trim(), err_ty)
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Resolve the method-level generic declaration for key `Type::method`:
+    /// concrete/generic impl methods keep precedence, and methods declared in
+    /// impl-level generic blocks fall back by their base type name
+    /// (`Box<Inner>::boxed` -> `Box::boxed`) (v0.5 M23C 123rd slice).
+    fn generic_method_decl(&self, key: &str) -> Option<&FnDecl> {
+        if let Some((_, decl)) = self.generic_methods.get(key) {
+            return Some(decl);
+        }
+        let (ty_part, method) = key.rsplit_once("::")?;
+        let base = base_type_name(ty_part);
+        let base = base.rsplit("::").next().unwrap_or(base);
+        self.impl_generic_methods
+            .get(base)?
+            .iter()
+            .map(|definition| &definition.method)
+            .find(|decl| decl.name.name == method && decl.generics.is_some())
+    }
+
+    /// Infer method-level generic arguments from direct and composite
+    /// parameter positions
     /// (`fn boxed<T>(self: &Inner, x: T)` called with `y`) using each
     /// argument's receiver type. Unknown argument types, mismatched arity and
-    /// conflicting bindings fail closed (v0.5 M23C 117th slice).
+    /// conflicting bindings fail closed (v0.5 M23C 117th/123rd slices).
     fn infer_method_generic_args(
         &self,
         key: &str,
         args: &[Expr],
         var_types: &HashMap<String, String>,
     ) -> Option<Vec<String>> {
-        let (_, decl) = self.generic_methods.get(key)?;
+        let decl = self.generic_method_decl(key)?;
         let generics = decl.generics.as_ref()?;
         let params: Vec<String> = generics
             .params
@@ -2139,19 +2221,19 @@ impl DeclInfo {
                 continue;
             };
             let declared = receiver_type_name(ty);
-            let Some(index) =
-                params.iter().position(|name| name == &declared)
-            else {
+            // Composite generic parameter patterns (`Box<T>`, `Option<T>`,
+            // `[T]`) bind recursively against the argument receiver type
+            // (v0.5 M23C 121st slice).
+            if !type_name_mentions_generic(&declared, &params) {
                 continue;
-            };
-            let arg_ty = self.expr_receiver_type_name(arg, var_types);
-            if arg_ty.is_empty() {
-                return None;
             }
-            match &bound[index] {
-                Some(previous) if previous != &arg_ty => return None,
-                Some(_) => {}
-                None => bound[index] = Some(arg_ty),
+            let arg_ty = self.expr_receiver_type_name(arg, var_types);
+            if arg_ty.is_empty()
+                || !bind_pattern_generic_args(
+                    &declared, &arg_ty, &params, &mut bound,
+                )
+            {
+                return None;
             }
         }
         if arg_index != args.len() {
@@ -2183,7 +2265,7 @@ impl DeclInfo {
         else {
             return ty_name.to_string();
         };
-        let Some((_, decl)) = self.generic_methods.get(key) else {
+        let Some(decl) = self.generic_method_decl(key) else {
             return ty_name.to_string();
         };
         let Some(generics) = &decl.generics else {
@@ -2233,19 +2315,19 @@ impl DeclInfo {
                 continue;
             };
             let declared = receiver_type_name(ty);
-            let Some(index) =
-                params.iter().position(|name| name == &declared)
-            else {
+            // Composite generic parameter patterns (`Box<T>`, `Option<T>`,
+            // `[T]`) bind recursively against the argument receiver type
+            // (v0.5 M23C 121st slice).
+            if !type_name_mentions_generic(&declared, &params) {
                 continue;
-            };
-            let arg_ty = self.expr_receiver_type_name(arg, var_types);
-            if arg_ty.is_empty() {
-                return None;
             }
-            match &bound[index] {
-                Some(previous) if previous != &arg_ty => return None,
-                Some(_) => {}
-                None => bound[index] = Some(arg_ty),
+            let arg_ty = self.expr_receiver_type_name(arg, var_types);
+            if arg_ty.is_empty()
+                || !bind_pattern_generic_args(
+                    &declared, &arg_ty, &params, &mut bound,
+                )
+            {
+                return None;
             }
         }
         let mut inferred = Vec::with_capacity(params.len());
@@ -2321,13 +2403,15 @@ impl DeclInfo {
             vec![None; definition.generics.len()];
         for (field_name, field_ty, _) in &definition.fields {
             let declared = receiver_type_name(field_ty);
-            let Some(index) = definition
-                .generics
-                .iter()
-                .position(|generic| generic == &declared)
-            else {
+            // Composite generic parameter field types (`Box<T>`, `[T]`) bind
+            // recursively against the initializer receiver type (v0.5 M23C
+            // 122nd slice).
+            if !type_name_mentions_generic(
+                &declared,
+                &definition.generics,
+            ) {
                 continue;
-            };
+            }
             let Some(init) = fields
                 .iter()
                 .find(|init| &init.name.name == field_name)
@@ -2336,15 +2420,15 @@ impl DeclInfo {
             };
             let arg_ty =
                 self.expr_receiver_type_name(&init.value, var_types);
-            if arg_ty.is_empty() {
+            if arg_ty.is_empty()
+                || !bind_pattern_generic_args(
+                    &declared,
+                    &arg_ty,
+                    &definition.generics,
+                    &mut bound,
+                )
+            {
                 return base.to_string();
-            }
-            match &bound[index] {
-                Some(previous) if previous != &arg_ty => {
-                    return base.to_string();
-                }
-                Some(_) => {}
-                None => bound[index] = Some(arg_ty),
             }
         }
         let mut spelled = Vec::with_capacity(bound.len());
@@ -2404,21 +2488,18 @@ impl DeclInfo {
                 continue;
             };
             let declared = receiver_type_name(ty);
-            let Some(index) =
-                params.iter().position(|name| name == &declared)
-            else {
+            // Composite impl generic parameter patterns bind recursively
+            // against the argument receiver type (v0.5 M23C 122nd slice).
+            if !type_name_mentions_generic(&declared, params) {
                 continue;
-            };
-            let arg_ty = self.expr_receiver_type_name(arg, var_types);
-            if arg_ty.is_empty() {
-                return String::new();
             }
-            match &bound[index] {
-                Some(previous) if previous != &arg_ty => {
-                    return String::new();
-                }
-                Some(_) => {}
-                None => bound[index] = Some(arg_ty),
+            let arg_ty = self.expr_receiver_type_name(arg, var_types);
+            if arg_ty.is_empty()
+                || !bind_pattern_generic_args(
+                    &declared, &arg_ty, params, &mut bound,
+                )
+            {
+                return String::new();
             }
         }
         let mut spelled = Vec::with_capacity(params.len());
@@ -3051,6 +3132,104 @@ fn push_substituted_token(
         }
     }
     out.push_str(token);
+}
+
+/// Whether a declared type spelling mentions any generic parameter name as a
+/// whole identifier token (`Box<T>` mentions `T`, `[A]` mentions `A`)
+/// (v0.5 M23C 121st slice).
+fn type_name_mentions_generic(text: &str, params: &[String]) -> bool {
+    let mut token = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            token.push(ch);
+            continue;
+        }
+        if !token.is_empty() {
+            if params.iter().any(|param| param == &token) {
+                return true;
+            }
+            token.clear();
+        }
+    }
+    if !token.is_empty() && params.iter().any(|param| param == &token) {
+        return true;
+    }
+    false
+}
+
+/// Bind generic parameters by matching a declared type pattern against an
+/// actual receiver type spelling (`Box<T>` against `Box<Inner>` binds
+/// `T = Inner`, `[T]` against `[Inner]` binds `T = Inner`). Direct generic
+/// parameter patterns bind the whole spelling; concrete patterns without
+/// generic parameters are ignored; missing or mismatched actual spellings
+/// fail closed (v0.5 M23C 121st slice).
+fn bind_pattern_generic_args(
+    pattern: &str,
+    actual: &str,
+    params: &[String],
+    bound: &mut [Option<String>],
+) -> bool {
+    let pattern = pattern.trim();
+    let actual = actual.trim();
+    if pattern.is_empty() {
+        return true;
+    }
+    if let Some(index) = params.iter().position(|param| param == pattern) {
+        if actual.is_empty() {
+            return false;
+        }
+        match &bound[index] {
+            Some(previous) if previous != actual => return false,
+            Some(_) => return true,
+            None => {
+                bound[index] = Some(actual.to_string());
+                return true;
+            }
+        }
+    }
+    if !type_name_mentions_generic(pattern, params) {
+        return true;
+    }
+    if actual.is_empty() {
+        return false;
+    }
+    let pattern_elem = array_element_type_name(pattern);
+    if !pattern_elem.is_empty() {
+        let actual_elem = array_element_type_name(actual);
+        if actual_elem.is_empty() {
+            return false;
+        }
+        return bind_pattern_generic_args(
+            &pattern_elem,
+            &actual_elem,
+            params,
+            bound,
+        );
+    }
+    let pattern_args = type_name_generic_args(pattern);
+    if !pattern_args.is_empty() {
+        if base_type_name(pattern) != base_type_name(actual) {
+            return false;
+        }
+        let actual_args = type_name_generic_args(actual);
+        if actual_args.len() != pattern_args.len() {
+            return false;
+        }
+        for (pattern_arg, actual_arg) in
+            pattern_args.iter().zip(&actual_args)
+        {
+            if !bind_pattern_generic_args(
+                pattern_arg,
+                actual_arg,
+                params,
+                bound,
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+    true
 }
 
 /// `"Option"`/`"Result"` base name for an enum value or reference to one

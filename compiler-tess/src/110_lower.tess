@@ -7100,6 +7100,36 @@ fn fresh_vec_call_receiver_result_type(function: String, args_len: Int,
     return "";
 }
 
+/// Mirror of the reference `option_result_method_receiver_type_name`:
+/// built-in `Option<T>` methods yield typed receivers (`unwrap_or` ->
+/// `T`, `ok_or` -> `Result<T, E>` when the error argument receiver type is
+/// known) (v0.5 M23C 123rd slice).
+fn fresh_option_result_method_return_type_name(tables: FreshTypeTables,
+        base: String, method_name: String, args: [ast::Expr],
+        names: [String], types: [String], bad: [String],
+        structs: [MirStructInfo], enums: [MirEnumInfo]) -> String {
+    let t = base.trim();
+    if (base_type_name(t) != "Option") {
+        return "";
+    }
+    let type_args = fresh_type_generic_args(t);
+    if (type_args.len() != 1 || args.len() != 1) {
+        return "";
+    }
+    if (method_name == "unwrap_or") {
+        return type_args[0].trim();
+    }
+    if (method_name == "ok_or") {
+        let err_ty = fresh_expr_receiver_type_name(args[0], names, types,
+            bad, structs, tables, enums);
+        if (err_ty == "") {
+            return "";
+        }
+        return "Result<" + type_args[0].trim() + "," + err_ty + ">";
+    }
+    return "";
+}
+
 fn fresh_local_listed(items: [String], value: String) -> Bool {
     return find_symbol_index(items, value) >= 0;
 }
@@ -7365,6 +7395,106 @@ fn fresh_substitute_type_name(text: String, params: [String],
     return out;
 }
 
+/// Whether a declared type spelling mentions any generic parameter name as a
+/// whole identifier token (`Box<T>` mentions `T`, `[A]` mentions `A`)
+/// (v0.5 M23C 121st slice). Mirrors `type_name_mentions_generic`.
+fn fresh_type_name_mentions_generic(text: String,
+        params: [String]) -> Bool {
+    var i = 0;
+    while (i < text.len()) {
+        let b = string::byte_at(text, i);
+        let is_ident = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122) || b == 95;
+        if (!is_ident) {
+            i = i + 1;
+        } else {
+            var j = i + 1;
+            var scanning = true;
+            while (j < text.len() && scanning) {
+                let c = string::byte_at(text, j);
+                let is_ident_byte = (c >= 48 && c <= 57)
+                    || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                    || c == 95;
+                if (is_ident_byte) {
+                    j = j + 1;
+                } else {
+                    scanning = false;
+                }
+            }
+            let token = string::byte_slice(text, i, j);
+            if (find_symbol_index(params, token) >= 0) {
+                return true;
+            }
+            i = j;
+        }
+    }
+    return false;
+}
+
+/// Bind generic parameters by matching a declared type pattern against an
+/// actual receiver type spelling (`Box<T>` against `Box<Inner>` binds
+/// `T = Inner`, `[T]` against `[Inner]` binds `T = Inner`). Direct generic
+/// parameter patterns bind the whole spelling; concrete patterns without
+/// generic parameters are ignored; missing or mismatched actual spellings
+/// fail closed (v0.5 M23C 121st slice). Mirrors
+/// `bind_pattern_generic_args`.
+fn fresh_bind_pattern_generic_args(pattern: String, actual: String,
+        params: [String], bound: &var [String],
+        filled: &var [Bool]) -> Bool {
+    let p = pattern.trim();
+    let a = actual.trim();
+    if (p == "") {
+        return true;
+    }
+    let direct = find_symbol_index(params, p);
+    if (direct >= 0) {
+        if (a == "") {
+            return false;
+        }
+        if (filled[direct] && bound[direct] != a) {
+            return false;
+        }
+        bound.set(direct, a);
+        filled.set(direct, true);
+        return true;
+    }
+    if (!fresh_type_name_mentions_generic(p, params)) {
+        return true;
+    }
+    if (a == "") {
+        return false;
+    }
+    let p_elem = fresh_array_elem_type_name(p);
+    if (p_elem != "") {
+        let a_elem = fresh_array_elem_type_name(a);
+        if (a_elem == "") {
+            return false;
+        }
+        return fresh_bind_pattern_generic_args(p_elem, a_elem, params,
+            bound, filled);
+    }
+    let p_args = fresh_type_generic_args(p);
+    if (p_args.len() > 0) {
+        if (base_type_name(p) != base_type_name(a)) {
+            return false;
+        }
+        let a_args = fresh_type_generic_args(a);
+        if (a_args.len() != p_args.len()) {
+            return false;
+        }
+        var k = 0;
+        while (k < p_args.len()) {
+            if (!fresh_bind_pattern_generic_args(p_args[k], a_args[k],
+                    params, bound, filled)) {
+                return false;
+            }
+            k = k + 1;
+        }
+        return true;
+    }
+    return true;
+}
+
 /// Declared generic parameters of the struct/enum named by `base` (stripping
 /// instantiation arguments and module qualification) (v0.5 M23C 113th
 /// slice). Mirrors `DeclInfo::receiver_type_generic_params`.
@@ -7402,18 +7532,25 @@ fn fresh_substitute_receiver_type(structs: [MirStructInfo],
     return fresh_substitute_type_name(member, params, args);
 }
 
-/// Substitute method-level generic parameters into a method return type
-/// spelling using argument receiver types (`x.boxed(y)` -> `Box<Inner>`)
-/// (v0.5 M23C 117th slice). Falls back to the input spelling when the generic
-/// parameters cannot all be inferred. Mirrors
-/// `DeclInfo::substitute_method_generics`.
-fn fresh_substitute_method_generics(tables: FreshTypeTables, key: String,
-        args: [ast::Expr], ty_name: String, names: [String],
-        types: [String], bad: [String], structs: [MirStructInfo],
-        enums: [MirEnumInfo]) -> String {
-    if (ty_name == "") {
-        return "";
+/// Normalize a method-level generic key `Type::method` to its base type name
+/// key (`Box<Inner>::boxed` -> `Box::boxed`) (v0.5 M23C 123rd slice).
+/// Mirrors `DeclInfo::generic_method_decl`.
+fn fresh_generic_method_key(key: String) -> String {
+    let parts = key.split("::");
+    if (parts.len() < 2) {
+        return key;
     }
+    let method = parts[parts.len() - 1];
+    let ty_part = parts[parts.len() - 2];
+    let base = last_symbol_segment(base_type_name(ty_part));
+    return base + "::" + method;
+}
+
+/// Resolve the method-level generic table index for `key`: exact keys keep
+/// precedence and impl-level generic block methods fall back by base type
+/// name (v0.5 M23C 123rd slice).
+fn fresh_lookup_generic_method(tables: FreshTypeTables,
+        key: String) -> Int {
     var idx = 0 - 1;
     var i = 0;
     while (i < tables.generic_methods.len()) {
@@ -7422,6 +7559,35 @@ fn fresh_substitute_method_generics(tables: FreshTypeTables, key: String,
         }
         i = i + 1;
     }
+    if (idx >= 0) {
+        return idx;
+    }
+    let alt = fresh_generic_method_key(key);
+    if (alt != key) {
+        i = 0;
+        while (i < tables.generic_methods.len()) {
+            if (tables.generic_methods[i].key == alt) {
+                idx = i;
+            }
+            i = i + 1;
+        }
+    }
+    return idx;
+}
+
+/// Substitute method-level generic parameters into a method return type
+/// spelling using argument receiver types (`x.boxed(y)` -> `Box<Inner>`)
+/// (v0.5 M23C 117th/123rd slices). Falls back to the input spelling when the
+/// generic parameters cannot all be inferred. Mirrors
+/// `DeclInfo::substitute_method_generics`.
+fn fresh_substitute_method_generics(tables: FreshTypeTables, key: String,
+        args: [ast::Expr], ty_name: String, names: [String],
+        types: [String], bad: [String], structs: [MirStructInfo],
+        enums: [MirEnumInfo]) -> String {
+    if (ty_name == "") {
+        return "";
+    }
+    let idx = fresh_lookup_generic_method(tables, key);
     if (idx < 0) {
         return ty_name;
     }
@@ -7443,19 +7609,16 @@ fn fresh_substitute_method_generics(tables: FreshTypeTables, key: String,
     var p = 0;
     while (p < entry.params.len()) {
         let declared = entry.params[p];
-        if (declared != "") {
-            let gi = find_symbol_index(entry.generics, declared);
-            if (gi >= 0) {
-                let arg_ty = fresh_expr_receiver_type_name(args[p], names,
-                    types, bad, structs, tables, enums);
-                if (arg_ty == "") {
-                    return ty_name;
-                }
-                if (filled[gi] && bound[gi] != arg_ty) {
-                    return ty_name;
-                }
-                bound[gi] = arg_ty;
-                filled[gi] = true;
+        // Composite generic parameter patterns (`Box<T>`, `Option<T>`, `[T]`)
+        // bind recursively against the argument receiver type (v0.5 M23C
+        // 121st slice).
+        if (declared != "" && fresh_type_name_mentions_generic(declared,
+                entry.generics)) {
+            let arg_ty = fresh_expr_receiver_type_name(args[p], names,
+                types, bad, structs, tables, enums);
+            if (arg_ty == "" || !fresh_bind_pattern_generic_args(declared,
+                    arg_ty, entry.generics, &var bound, &var filled)) {
+                return ty_name;
             }
         }
         p = p + 1;
@@ -7513,19 +7676,16 @@ fn fresh_substitute_function_generics(tables: FreshTypeTables, name: String,
     var p = 0;
     while (p < entry.params.len()) {
         let declared = entry.params[p];
-        if (declared != "") {
-            let gi = find_symbol_index(entry.generics, declared);
-            if (gi >= 0) {
-                let arg_ty = fresh_expr_receiver_type_name(args[p], names,
-                    types, bad, structs, tables, enums);
-                if (arg_ty == "") {
-                    return ty_name;
-                }
-                if (filled[gi] && bound[gi] != arg_ty) {
-                    return ty_name;
-                }
-                bound[gi] = arg_ty;
-                filled[gi] = true;
+        // Composite generic parameter patterns (`Box<T>`, `Option<T>`, `[T]`)
+        // bind recursively against the argument receiver type (v0.5 M23C
+        // 121st slice).
+        if (declared != "" && fresh_type_name_mentions_generic(declared,
+                entry.generics)) {
+            let arg_ty = fresh_expr_receiver_type_name(args[p], names,
+                types, bad, structs, tables, enums);
+            if (arg_ty == "" || !fresh_bind_pattern_generic_args(declared,
+                    arg_ty, entry.generics, &var bound, &var filled)) {
+                return ty_name;
             }
         }
         p = p + 1;
@@ -7573,8 +7733,11 @@ fn fresh_struct_literal_receiver_type_name(structs: [MirStructInfo],
             while (f < info.fields.len()) {
                 let declared = fresh_receiver_type_name(
                     info.fields[f].ty);
-                let gi = find_symbol_index(info.generics, declared);
-                if (gi >= 0) {
+                // Composite generic parameter field types (`Box<T>`, `[T]`)
+                // bind recursively against the initializer receiver type
+                // (v0.5 M23C 122nd slice).
+                if (declared != "" && fresh_type_name_mentions_generic(
+                        declared, info.generics)) {
                     var init_idx = 0 - 1;
                     var q = 0;
                     while (q < fields.len()) {
@@ -7589,14 +7752,11 @@ fn fresh_struct_literal_receiver_type_name(structs: [MirStructInfo],
                     let arg_ty = fresh_expr_receiver_type_name(
                         fields[init_idx].value, names, types, bad, structs,
                         tables, enums);
-                    if (arg_ty == "") {
+                    if (arg_ty == "" || !fresh_bind_pattern_generic_args(
+                            declared, arg_ty, info.generics, &var bound,
+                            &var filled)) {
                         return base;
                     }
-                    if (filled[gi] && bound[gi] != arg_ty) {
-                        return base;
-                    }
-                    bound[gi] = arg_ty;
-                    filled[gi] = true;
                 }
                 f = f + 1;
             }
@@ -7661,19 +7821,15 @@ fn fresh_impl_generic_call_receiver_type_name(tables: FreshTypeTables,
     var p = 0;
     while (p < entry.params.len()) {
         let declared = entry.params[p];
-        if (declared != "") {
-            let gi = find_symbol_index(entry.generics, declared);
-            if (gi >= 0) {
-                let arg_ty = fresh_expr_receiver_type_name(args[p], names,
-                    types, bad, structs, tables, enums);
-                if (arg_ty == "") {
-                    return "";
-                }
-                if (filled[gi] && bound[gi] != arg_ty) {
-                    return "";
-                }
-                bound[gi] = arg_ty;
-                filled[gi] = true;
+        // Composite impl generic parameter patterns bind recursively against
+        // the argument receiver type (v0.5 M23C 122nd slice).
+        if (declared != "" && fresh_type_name_mentions_generic(declared,
+                entry.generics)) {
+            let arg_ty = fresh_expr_receiver_type_name(args[p], names,
+                types, bad, structs, tables, enums);
+            if (arg_ty == "" || !fresh_bind_pattern_generic_args(declared,
+                    arg_ty, entry.generics, &var bound, &var filled)) {
+                return "";
             }
         }
         p = p + 1;
@@ -8048,7 +8204,10 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                                             method_last, args, ret, names,
                                             types, bad, structs, enums);
                                     if (inferred != "") {
-                                        return inferred;
+                                        return fresh_substitute_method_generics(
+                                            tables, joined, args, inferred,
+                                            names, types, bad, structs,
+                                            enums);
                                     }
                                     return qualifier_ret;
                                 }
@@ -8061,7 +8220,9 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                                         args, substituted, names, types, bad,
                                         structs, enums);
                                 if (inferred != "") {
-                                    return inferred;
+                                    return fresh_substitute_method_generics(
+                                        tables, joined, args, inferred,
+                                        names, types, bad, structs, enums);
                                 }
                                 // Method-level generic return types
                                 // substitute the inferred generic arguments
@@ -8086,7 +8247,10 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                                         method_ret, names, types, bad,
                                         structs, enums);
                                 if (inferred != "") {
-                                    return inferred;
+                                    return fresh_substitute_method_generics(
+                                        tables, qualifier + "::" + last,
+                                        args, inferred, names, types, bad,
+                                        structs, enums);
                                 }
                                 return qualifier;
                             }
@@ -8098,7 +8262,10 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                                     substituted, names, types, bad, structs,
                                     enums);
                             if (inferred != "") {
-                                return inferred;
+                                return fresh_substitute_method_generics(
+                                    tables, qualifier + "::" + last, args,
+                                    inferred, names, types, bad, structs,
+                                    enums);
                             }
                             return fresh_substitute_method_generics(tables,
                                 qualifier + "::" + last, args, substituted,
@@ -8173,6 +8340,15 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                 method.name, args.len());
             if (array_ret != "") {
                 return array_ret;
+            }
+            // Built-in `Option<T>` methods yield typed receivers:
+            // `unwrap_or` returns `T`, `ok_or` returns `Result<T, E>` (v0.5
+            // M23C 123rd slice).
+            let option_ret = fresh_option_result_method_return_type_name(
+                tables, base, method.name, args, names, types, bad, structs,
+                enums);
+            if (option_ret != "") {
+                return option_ret;
             }
             // Zero-argument `unwrap`/`unwrap_err` yield the payload type of
             // a known `Option`/`Result` receiver type or of a fresh

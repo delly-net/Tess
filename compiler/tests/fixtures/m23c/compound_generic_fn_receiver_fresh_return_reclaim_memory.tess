@@ -1,0 +1,69 @@
+// v0.5 M23C 121st slice memory fixture: each iteration binds objects returned
+// by wrappers whose composite generic parameter receiver types resolve to
+// `Holder<Small>` through argument inference (`Box<T>` / `Option<T>` matched
+// against argument receiver types) and expand into a Payload carrying a
+// 32-element array. Releasing the returned Payload keeps 1M iterations under
+// 128 MiB; the receiver arguments are built once outside the loop.
+
+struct Small {
+    pub var tag: Int,
+}
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+impl Small {
+    pub fn expand(self: &Small, v: Int) -> Payload {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+struct Holder<T> {
+    pub var value: T,
+}
+
+fn wrap_boxed<T>(b: Box<T>) -> Holder<T> {
+    return Holder { value: b.value };
+}
+
+fn wrap_option<T>(o: Option<T>) -> Holder<T> {
+    return Holder { value: o.unwrap() };
+}
+
+fn via_direct(b: Box<Small>, v: Int) -> Payload {
+    return wrap_boxed(b).value.expand(v);
+}
+
+fn via_local(b: Box<Small>, v: Int) -> Payload {
+    let h = wrap_boxed(b);
+    return h.value.expand(v);
+}
+
+fn via_option(o: Option<Small>, v: Int) -> Payload {
+    return wrap_option(o).value.expand(v);
+}
+
+fn main() -> Unit {
+    let seed = Small { tag: 0 };
+    let b = Box { value: seed };
+    let o = some(seed);
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = via_direct(b, i);
+        sum += a.tag;
+        let c = via_local(b, i);
+        sum += c.tag;
+        let d = via_option(o, i);
+        sum += d.tag;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

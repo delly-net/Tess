@@ -1,0 +1,95 @@
+// v0.5 M23C 121st slice: proven fresh method calls whose receiver resolves
+// through generic free functions and method-level generic methods whose
+// generic parameters appear in composite parameter positions (`Box<T>`,
+// `Option<T>`) matched against argument receiver types join the fresh-return
+// fixed point, so callers reclaim the returned temporary object. Unknown
+// argument types, unproven methods and alias returns keep the leak-safe
+// boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+struct Holder<T> {
+    pub var value: T,
+}
+
+impl Inner {
+    pub fn with_tag(self: &Inner, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn alias_keep(self: &Inner, other: Inner) -> Inner {
+        return other;
+    }
+
+    pub fn boxed_wrap<T>(self: &Inner, b: Box<T>) -> Holder<T> {
+        return Holder { value: b.value };
+    }
+
+    pub fn make_holder<T>(b: Box<T>) -> Holder<T> {
+        return Holder { value: b.value };
+    }
+}
+
+fn wrap_boxed<T>(b: Box<T>) -> Holder<T> {
+    return Holder { value: b.value };
+}
+
+fn wrap_option<T>(o: Option<T>) -> Holder<T> {
+    return Holder { value: o.unwrap() };
+}
+
+fn via_free(x: Inner, v: Int) -> Inner {
+    return wrap_boxed(Box { value: x }).value.with_tag(v);
+}
+
+fn via_free_local(x: Inner, v: Int) -> Inner {
+    let h = wrap_boxed(Box { value: x });
+    return h.value.with_tag(v);
+}
+
+fn via_option(x: Inner, v: Int) -> Inner {
+    return wrap_option(some(x)).value.with_tag(v);
+}
+
+fn via_method(x: Inner, v: Int) -> Inner {
+    return x.boxed_wrap(Box { value: x }).value.with_tag(v);
+}
+
+fn via_static_method(x: Inner, v: Int) -> Inner {
+    return Inner::make_holder(Box { value: x }).value.with_tag(v);
+}
+
+fn via_boundary(x: Inner, y: Inner) -> Inner {
+    return wrap_boxed(Box { value: x }).value.alias_keep(y);
+}
+
+fn main() -> Unit {
+    let seed = Inner { value: 7, tag: 0 };
+    let a = via_free(seed, 1);
+    let b = via_free_local(seed, 2);
+    let c = via_option(seed, 3);
+    let d = via_method(seed, 4);
+    let e = via_static_method(seed, 5);
+    print(format("fresh {} {} {} {} {} {}\n", a.tag, b.tag, c.tag, d.tag,
+        e.tag, a.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_free(seed, 20);
+    via_free_local(seed, 21);
+    via_option(seed, 22);
+    via_method(seed, 23);
+    via_static_method(seed, 24);
+
+    // Alias returns keep the leak-safe boundary.
+    let s = via_boundary(seed, Inner { value: 3, tag: 4 });
+    print(format("safe {} {}\n", s.value, s.tag));
+    print("done\n");
+    return;
+}
