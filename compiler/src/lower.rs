@@ -1501,6 +1501,18 @@ impl DeclInfo {
                             return vec_ty;
                         }
                     }
+                    // Built-in `std::string` byte helpers whose first argument
+                    // is a string receiver yield `String`/`Int` (v0.5 M23C
+                    // 132nd slice).
+                    if builtin_std_module(qualifier) == Some("string") {
+                        let string_ty = self
+                            .string_call_receiver_type_name(
+                                last, args, var_types,
+                            );
+                        if !string_ty.is_empty() {
+                            return string_ty;
+                        }
+                    }
                     // Declared non-generic enum variant constructor call
                     // `Enum::Variant(payload...)` yields the enum type (v0.5
                     // M23C 108th slice).
@@ -1587,6 +1599,28 @@ impl DeclInfo {
                 );
                 if !string_result.is_empty() {
                     return string_result;
+                }
+                // Built-in `Map<K, V>` methods yield typed receivers:
+                // `get` -> `Option<V>`, `keys` -> `[K]`, `len` -> `Int`
+                // (v0.5 M23C 131st slice).
+                let map_result = map_method_receiver_result_type(
+                    &base,
+                    &method.name,
+                    args.len(),
+                );
+                if !map_result.is_empty() {
+                    return map_result;
+                }
+                // Primitive scalar methods yield typed receivers: the
+                // supported `to_string()` returns `String` (v0.5 M23C 130th
+                // slice).
+                let primitive_result = primitive_method_receiver_result_type(
+                    &base,
+                    &method.name,
+                    args.len(),
+                );
+                if !primitive_result.is_empty() {
+                    return primitive_result;
                 }
                 // Zero-argument `unwrap`/`unwrap_err` yield the payload type
                 // of a known `Option`/`Result` receiver type or of a fresh
@@ -2181,9 +2215,11 @@ impl DeclInfo {
     }
 
     /// Receiver type of built-in `Option`/`Result` methods returning typed
-    /// receivers: `Option<T>.unwrap_or(default)` yields `T` and
+    /// receivers: `Option<T>.unwrap_or(default)` yields `T`,
     /// `Option<T>.ok_or(err)` yields `Result<T, E>` when the error argument's
-    /// receiver type is known (v0.5 M23C 123rd slice).
+    /// receiver type is known (v0.5 M23C 123rd slice); boolean predicates
+    /// `Option.is_some`/`is_none` and `Result.is_ok`/`is_err` yield `Bool`
+    /// (v0.5 M23C 130th slice).
     fn option_result_method_receiver_type_name(
         &self,
         base: &str,
@@ -2192,22 +2228,45 @@ impl DeclInfo {
         var_types: &HashMap<String, String>,
     ) -> String {
         let trimmed = base.trim();
+        let base_name = base_type_name(trimmed);
         let type_args = type_name_generic_args(trimmed);
-        match (base_type_name(trimmed), method, args.len()) {
-            ("Option", "unwrap_or", 1) if type_args.len() == 1 => {
-                type_args[0].trim().to_string()
-            }
-            ("Option", "ok_or", 1) if type_args.len() == 1 => {
-                let err_ty =
-                    self.expr_receiver_type_name(&args[0], var_types);
-                if err_ty.is_empty() {
-                    String::new()
-                } else {
-                    format!("Result<{},{}>", type_args[0].trim(), err_ty)
+        match base_name {
+            "Option" if type_args.len() == 1 => match (method, args.len()) {
+                ("unwrap_or", 1) => type_args[0].trim().to_string(),
+                ("ok_or", 1) => {
+                    let err_ty =
+                        self.expr_receiver_type_name(&args[0], var_types);
+                    if err_ty.is_empty() {
+                        String::new()
+                    } else {
+                        format!("Result<{},{}>", type_args[0].trim(), err_ty)
+                    }
                 }
-            }
+                ("is_some", 0) | ("is_none", 0) => "Bool".to_string(),
+                _ => String::new(),
+            },
+            "Result" if type_args.len() == 2 => match (method, args.len()) {
+                ("is_ok", 0) | ("is_err", 0) => "Bool".to_string(),
+                _ => String::new(),
+            },
             _ => String::new(),
         }
+    }
+
+    /// Receiver type of `std::string::{byte_slice,byte_find,byte_at}`
+    /// module-qualified calls whose first argument is a string receiver
+    /// (v0.5 M23C 132nd slice).
+    fn string_call_receiver_type_name(
+        &self,
+        function: &str,
+        args: &[Expr],
+        var_types: &HashMap<String, String>,
+    ) -> String {
+        let Some(receiver) = args.first() else {
+            return String::new();
+        };
+        let receiver_ty = self.expr_receiver_type_name(receiver, var_types);
+        string_call_receiver_result_type(function, args.len(), &receiver_ty)
     }
 
     /// Resolve the method-level generic declaration for key `Type::method`:
@@ -3146,6 +3205,75 @@ fn string_method_receiver_result_type(
             "String".to_string()
         }
         ("parse_int", 0) => "Option<Int>".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Receiver type of `std::string::{byte_slice,byte_find,byte_at}`
+/// module-qualified calls: `byte_slice` yields `String`, `byte_find`/`byte_at`
+/// yield `Int`. Non-string/unknown first-argument receivers and mismatched
+/// argument counts stay empty (v0.5 M23C 132nd slice).
+fn string_call_receiver_result_type(
+    function: &str,
+    args_len: usize,
+    receiver_ty: &str,
+) -> String {
+    let trimmed = receiver_ty.trim();
+    let base_name = base_type_name(trimmed);
+    if base_name != "String" && base_name != "string" {
+        return String::new();
+    }
+    match (function, args_len) {
+        ("byte_slice", 3) => "String".to_string(),
+        ("byte_find", 2) | ("byte_at", 2) => "Int".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Receiver type of built-in primitive scalar methods supported by the MIR
+/// backend: zero-argument `to_string()` on integer/float/`Bool`/`Char`
+/// receivers yields `String`. Other methods (`abs`/`sqrt` are not lowered by
+/// the MIR backend), mismatched arity and non-primitive receivers stay empty
+/// (v0.5 M23C 130th slice).
+fn primitive_method_receiver_result_type(
+    base: &str,
+    method: &str,
+    args_len: usize,
+) -> String {
+    if method != "to_string" || args_len != 0 {
+        return String::new();
+    }
+    let base_name = base_type_name(base.trim());
+    match base_name {
+        "Int" | "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16"
+        | "UInt32" | "UInt64" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16"
+        | "u32" | "u64" | "Float" | "Float32" | "Float64" | "f32" | "f64"
+        | "Bool" | "bool" | "Char" | "char" => "String".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Receiver type of built-in `Map<K, V>` methods: `get(k)` yields
+/// `Option<V>`, `keys()` yields `[K]` and `len()` yields `Int`. Non-map
+/// receivers, missing type arguments and mismatched argument counts stay
+/// empty (v0.5 M23C 131st slice).
+fn map_method_receiver_result_type(
+    base: &str,
+    method: &str,
+    args_len: usize,
+) -> String {
+    let trimmed = base.trim();
+    if base_type_name(trimmed) != "Map" {
+        return String::new();
+    }
+    let type_args = type_name_generic_args(trimmed);
+    if type_args.len() != 2 {
+        return String::new();
+    }
+    match (method, args_len) {
+        ("get", 1) => format!("Option<{}>", type_args[1].trim()),
+        ("keys", 0) => format!("[{}]", type_args[0].trim()),
+        ("len", 0) => "Int".to_string(),
         _ => String::new(),
     }
 }

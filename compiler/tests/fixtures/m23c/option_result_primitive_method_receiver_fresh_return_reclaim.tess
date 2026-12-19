@@ -1,0 +1,94 @@
+// v0.5 M23C 130th slice: built-in `Option`/`Result` boolean predicate methods
+// (`is_some`/`is_none`/`is_ok`/`is_err` -> `Bool`) and primitive scalar
+// `to_string()` methods (`Int`/`Bool`/`Char` -> `String`) feed generic
+// argument inference, so proven fresh wrapper methods on `Box::wrap(...)`
+// receivers join the fresh-return fixed point and callers reclaim the
+// returned temporary object. Alias returns keep the leak-safe boundary.
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn rewrap(self: &Box<T>) -> Box<T> {
+        return Box { value: self.value };
+    }
+}
+
+fn b2i(b: Bool) -> Int {
+    if (b) {
+        return 1;
+    }
+    return 0;
+}
+
+fn wrap_is_some(xs: [Int]) -> Box<Bool> {
+    return Box::wrap(xs.get(0).is_some()).rewrap();
+}
+
+fn wrap_is_none(xs: [Int]) -> Box<Bool> {
+    return Box::wrap(xs.get(99).is_none()).rewrap();
+}
+
+fn wrap_ok(r: Result<Int, String>) -> Box<Bool> {
+    return Box::wrap(r.is_ok()).rewrap();
+}
+
+fn wrap_err(r: Result<Int, String>) -> Box<Bool> {
+    return Box::wrap(r.is_err()).rewrap();
+}
+
+fn wrap_int(v: Int) -> Box<String> {
+    return Box::wrap(v.to_string()).rewrap();
+}
+
+fn wrap_bool(v: Bool) -> Box<String> {
+    return Box::wrap(v.to_string()).rewrap();
+}
+
+fn wrap_char(v: Char) -> Box<String> {
+    return Box::wrap(v.to_string()).rewrap();
+}
+
+fn keep(b: Box<Bool>) -> Box<Bool> {
+    return b;
+}
+
+fn wrap_boundary(xs: [Int]) -> Box<Bool> {
+    let b = Box { value: xs.get(0).is_some() };
+    return keep(b);
+}
+
+fn main() -> Unit {
+    let xs = [10, 20, 30];
+    let a = wrap_is_some(xs);
+    let b = wrap_is_none(xs);
+    let ok_val: Result<Int, String> = ok(7);
+    let err_val: Result<Int, String> = err("bad");
+    let c = wrap_ok(ok_val);
+    let d = wrap_err(err_val);
+    let e = wrap_int(42);
+    let f = wrap_bool(true);
+    let g = wrap_char('A');
+    print(format("fresh {} {} {} {} {} {} {}\n", b2i(a.value), b2i(b.value),
+        b2i(c.value), b2i(d.value), e.value, f.value, g.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    wrap_is_some(xs);
+    wrap_is_none(xs);
+    wrap_ok(ok_val);
+    wrap_err(err_val);
+    wrap_int(7);
+    wrap_bool(false);
+    wrap_char('Z');
+
+    // Alias returns keep the leak-safe boundary.
+    let s = wrap_boundary(xs);
+    print(format("safe {}\n", b2i(s.value)));
+    print("done\n");
+    return;
+}

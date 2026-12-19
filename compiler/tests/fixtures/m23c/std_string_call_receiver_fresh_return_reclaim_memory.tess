@@ -1,0 +1,50 @@
+// v0.5 M23C 132nd slice memory fixture: each iteration binds a Payload
+// returned through `Box::wrap(string::byte_at(s, 0)).inflate(1)` and
+// `Box::wrap(string::byte_find(s, "cd")).inflate(1)` whose receivers resolve
+// via the `std::string` module call return types (`Int`); releasing the
+// returned Payload keeps 1M iterations under 128 MiB. (`byte_slice`
+// allocates a `String` and is covered by the main fixture.)
+
+import std::string;
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn inflate(self: &Box<T>, tag: Int) -> Payload {
+        return Payload { tag: tag, items: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] };
+    }
+}
+
+fn at_payload(s: String) -> Payload {
+    return Box::wrap(string::byte_at(s, 0)).inflate(1);
+}
+
+fn find_payload(s: String) -> Payload {
+    return Box::wrap(string::byte_find(s, "cd")).inflate(1);
+}
+
+fn main() -> Unit {
+    let s = "abcdef";
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = at_payload(s);
+        sum += a.tag;
+        let b = find_payload(s);
+        sum += b.tag;
+        i = i + 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

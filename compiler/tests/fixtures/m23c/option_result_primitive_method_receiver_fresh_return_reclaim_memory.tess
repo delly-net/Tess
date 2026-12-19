@@ -1,0 +1,49 @@
+// v0.5 M23C 130th slice memory fixture: each iteration binds a Payload
+// returned through `Box::wrap(r.is_ok()).inflate(1)` and
+// `Box::wrap(xs.get(0).is_some()).inflate(1)` whose receivers resolve via the
+// built-in Option/Result boolean predicate (`Bool`) return types; releasing
+// the returned Payload keeps 1M iterations under 128 MiB. (Allocating
+// `to_string()` payloads are covered by the main fixture, not the loop.)
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn inflate(self: &Box<T>, tag: Int) -> Payload {
+        return Payload { tag: tag, items: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] };
+    }
+}
+
+fn pred_payload(r: Result<Int, String>) -> Payload {
+    return Box::wrap(r.is_ok()).inflate(1);
+}
+
+fn opt_payload(xs: [Int]) -> Payload {
+    return Box::wrap(xs.get(0).is_some()).inflate(1);
+}
+
+fn main() -> Unit {
+    let ok_val: Result<Int, String> = ok(7);
+    let xs = [10, 20, 30];
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = pred_payload(ok_val);
+        sum += a.tag;
+        let b = opt_payload(xs);
+        sum += b.tag;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

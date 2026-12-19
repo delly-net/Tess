@@ -1,0 +1,62 @@
+// v0.5 M23C 132nd slice: module-qualified `std::string` calls with a string
+// receiver resolve their declared return types (`byte_slice` -> `String`,
+// `byte_find`/`byte_at` -> `Int`), feed generic argument inference, so proven
+// fresh wrapper methods on `Box::wrap(string::...(...))` receivers join the
+// fresh-return fixed point and callers reclaim the returned temporary object.
+// Unknown receivers and alias returns keep the leak-safe boundary.
+
+import std::string;
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn rewrap(self: &Box<T>) -> Box<T> {
+        return Box { value: self.value };
+    }
+}
+
+fn wrap_slice(s: String) -> Box<String> {
+    return Box::wrap(string::byte_slice(s, 1, 4)).rewrap();
+}
+
+fn wrap_find(s: String) -> Box<Int> {
+    return Box::wrap(string::byte_find(s, "cd")).rewrap();
+}
+
+fn wrap_at(s: String) -> Box<Int> {
+    return Box::wrap(string::byte_at(s, 0)).rewrap();
+}
+
+fn keep(b: Box<Int>) -> Box<Int> {
+    return b;
+}
+
+fn wrap_boundary(s: String) -> Box<Int> {
+    let b = Box { value: string::byte_at(s, 0) };
+    return keep(b);
+}
+
+fn main() -> Unit {
+    let s = "abcdef";
+    let a = wrap_slice(s);
+    let b = wrap_find(s);
+    let c = wrap_at(s);
+    print(format("fresh {} {} {}\n", a.value.len(), b.value, c.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    wrap_slice(s);
+    wrap_find(s);
+    wrap_at(s);
+
+    // Alias returns keep the leak-safe boundary.
+    let d = wrap_boundary(s);
+    print(format("safe {}\n", d.value));
+    print("done\n");
+    return;
+}
