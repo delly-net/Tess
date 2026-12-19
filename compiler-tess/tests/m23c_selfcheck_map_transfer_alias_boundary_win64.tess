@@ -1,0 +1,50 @@
+/// M23C hundred-and-twenty-sixth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/map_transfer_alias_boundary.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 126th slice: Map transfer, return and aggregate-storage escape\n// and alias boundaries stay leak-safe (\"prefer leaking over dangling\"):\n// function/method returned Maps, struct/[Map]/Option<Map> aggregate storage,\n// field aliases and replacements, borrowed-parameter alias returns and\n// structured aggregate borrows all stay valid on both ends.\n\nimport std::map;\n\nstruct Holder {\n    pub var m: Map<Int, Int>,\n    pub var tag: Int,\n}\n\nstruct Nested {\n    pub var holder: Holder,\n    pub var maps: [Map<Int, Int>],\n    pub var opt: Option<Map<Int, Int>>,\n}\n\nimpl Holder {\n    pub fn make(self: &Self, k: Int) -> Map<Int, Int> {\n        let m: Map<Int, Int> = Map::new();\n        m.insert(k, self.tag);\n        return m;\n    }\n\n    pub fn borrow(self: &Self) -> Map<Int, Int> {\n        return self.m;\n    }\n\n    pub fn stash(self: &Self, m: Map<Int, Int>) -> Holder {\n        return Holder { m: m, tag: self.tag + 1 };\n    }\n}\n\nfn make_map(k: Int) -> Map<Int, Int> {\n    let m: Map<Int, Int> = Map::new();\n    m.insert(k, k * 10);\n    return m;\n}\n\nfn keep_map(m: Map<Int, Int>) -> Map<Int, Int> {\n    return m;\n}\n\nfn stash_map(m: Map<Int, Int>) -> Holder {\n    return Holder { m: m, tag: m.len() };\n}\n\nfn make_nested(v: Int) -> Nested {\n    return Nested {\n        holder: Holder { m: make_map(v), tag: v },\n        maps: [make_map(v + 1), make_map(v + 2)],\n        opt: some(make_map(v + 3)),\n    };\n}\n\nfn nested_len(n: Nested) -> Int {\n    var total = n.holder.m.len() + n.maps.len() + n.holder.tag;\n    match (n.opt) {\n        case some(m) => { total += m.len(); }\n        case none => {}\n    }\n    return total;\n}\n\nfn main() -> Unit {\n    // 1. Function/method returned Maps: discarded and bound uses stay valid.\n    make_map(1);\n    let a = make_map(2);\n    let h = Holder { m: make_map(3), tag: 7 };\n    h.make(4);\n    let b = h.make(5);\n    let c = keep_map(make_map(6));\n    let stored = stash_map(make_map(8));\n    let stashed = h.stash(make_map(9));\n    print(format(\"return {} {} {} {} {} {}\\n\", a.get(2).unwrap(), b.len(),\n        c.get(6).unwrap(), stored.m.get(8).unwrap(),\n        stashed.m.get(9).unwrap(), stashed.tag));\n\n    // 2. Aggregate storage and aliases: struct field, [Map], Option<Map>,\n    // nested field and borrowed method return.\n    let n = make_nested(10);\n    let alias = n.holder.m;\n    let borrowed = n.holder.borrow();\n    let elem = n.maps[0];\n    print(format(\"agg {} {} {} {} {}\\n\", nested_len(n),\n        n.holder.m.get(10).unwrap(), alias.len(), borrowed.len(),\n        elem.len()));\n\n    // 3. Field alias from an owned struct and field replacement keep both\n    // old and new Maps valid.\n    {\n        var r = Holder { m: make_map(20), tag: 1 };\n        let old = r.m;\n        r.m = make_map(21);\n        print(format(\"replace {} {}\\n\", old.get(20).unwrap(),\n            r.m.get(21).unwrap()));\n    }\n\n    // 4. Borrowed-parameter alias return keeps the source valid.\n    let src = make_map(30);\n    let alias2 = keep_map(src);\n    print(format(\"keep {} {}\\n\", src.get(30).unwrap(),\n        alias2.get(30).unwrap()));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

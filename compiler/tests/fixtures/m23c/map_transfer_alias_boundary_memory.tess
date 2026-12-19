@@ -1,0 +1,50 @@
+// v0.5 M23C 126th slice memory fixture: every iteration uses reclaimable
+// Map transfer/return/aggregate-storage paths (method returned Maps, fresh
+// function-returned Maps, borrowed-parameter alias returns and struct-stored
+// Maps released at scope exit) to keep 1M iterations under 128 MiB while the
+// leak-safe boundary stays observable in the companion fixture.
+
+import std::map;
+
+struct Holder {
+    pub var m: Map<Int, Int>,
+    pub var tag: Int,
+}
+
+impl Holder {
+    pub fn make(self: &Self, k: Int) -> Map<Int, Int> {
+        let m: Map<Int, Int> = Map::new();
+        m.insert(k, self.tag);
+        return m;
+    }
+
+    pub fn stash(self: &Self, m: Map<Int, Int>) -> Holder {
+        return Holder { m: m, tag: self.tag + 1 };
+    }
+}
+
+fn make_map(k: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(k, k * 10);
+    return m;
+}
+
+fn keep_map(m: Map<Int, Int>) -> Map<Int, Int> {
+    return m;
+}
+
+fn main() -> Unit {
+    let h = Holder { m: make_map(1), tag: 3 };
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        sum += h.make(i).len();
+        sum += keep_map(make_map(i)).len();
+        let stored = Holder { m: make_map(i), tag: 1 };
+        sum += stored.m.len();
+        sum += make_map(i).len();
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

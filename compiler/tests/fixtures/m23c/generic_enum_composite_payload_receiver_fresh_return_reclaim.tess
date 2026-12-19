@@ -1,0 +1,109 @@
+// v0.5 M23C 124th slice: declared generic enum variant constructor calls
+// whose payload positions use composite generic parameter patterns (`Box<T>`,
+// `Option<T>`, `[T]`, nested user generics) infer their instantiation from
+// argument receiver types (`Wrapped::Full(Box { value: x })` ->
+// `Wrapped<Inner>`, `WrapOpt::SomeOpt(some(x))` -> `WrapOpt<Inner>`) and join
+// the fresh-return fixed point, so callers reclaim the returned temporary
+// object. Unknown argument types, conflicting/mismatched patterns, unproven
+// methods and alias returns keep the leak-safe boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl Inner {
+    pub fn with_tag(self: &Inner, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn alias_keep(self: &Inner, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+enum Wrapped<T> {
+    Full(Box<T>),
+    Empty,
+}
+
+enum WrapOpt<T> {
+    SomeOpt(Option<T>),
+    Nothing,
+}
+
+enum Many<T> {
+    Items([T], Box<T>),
+    None,
+}
+
+fn via_local_box(x: Inner, v: Int) -> Inner {
+    let w = Wrapped::Full(Box { value: x });
+    match (w) {
+        case Full(b) => { return b.value.with_tag(v); }
+        case Empty => { return Inner { value: 0, tag: v }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_option_payload(x: Inner, v: Int) -> Inner {
+    let w = WrapOpt::SomeOpt(some(x));
+    match (w) {
+        case SomeOpt(o) => { return o.unwrap().with_tag(v); }
+        case Nothing => { return Inner { value: 0, tag: v }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_items(x: Inner, v: Int) -> Inner {
+    let w = Many::Items([x], Box { value: x });
+    match (w) {
+        case Items(xs, b) => { return b.value.with_tag(xs[0].value + v); }
+        case None => { return Inner { value: 0, tag: v }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_array_scrutinee(x: Inner, v: Int) -> Inner {
+    let items = [Wrapped::Full(Box { value: x })];
+    match (items[0]) {
+        case Full(b) => { return b.value.with_tag(v); }
+        case Empty => { return Inner { value: 0, tag: v }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_alias(x: Inner, y: Inner, v: Int) -> Inner {
+    let w = Wrapped::Full(Box { value: x });
+    match (w) {
+        case Full(b) => { return b.value.alias_keep(y); }
+        case Empty => { return Inner { value: 0, tag: v }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn main() -> Unit {
+    let seed = Inner { value: 7, tag: 0 };
+    let a = via_local_box(seed, 1);
+    let b = via_option_payload(seed, 2);
+    let c = via_items(seed, 3);
+    let d = via_array_scrutinee(seed, 4);
+    print(format("fresh {} {} {} {} {}\n", a.tag, b.tag, c.tag, d.tag,
+        a.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_local_box(seed, 20);
+    via_option_payload(seed, 21);
+    via_items(seed, 22);
+    via_array_scrutinee(seed, 23);
+
+    // Alias returns keep the leak-safe boundary.
+    let s = via_alias(seed, Inner { value: 3, tag: 4 }, 30);
+    print(format("safe {} {}\n", s.value, s.tag));
+    print("done\n");
+    return;
+}

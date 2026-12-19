@@ -1,0 +1,83 @@
+// v0.5 M23C 124th slice memory fixture: each iteration binds objects returned
+// by wrappers whose generic enum variant constructors use composite generic
+// payload patterns (`Box<T>`, `Option<T>`) matched against argument receiver
+// types and expand into a Payload carrying a 32-element array. Releasing the
+// returned Payload keeps 1M iterations under 128 MiB.
+
+struct Small {
+    pub var tag: Int,
+}
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+impl Small {
+    pub fn expand(self: &Small, v: Int) -> Payload {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+enum Wrapped<T> {
+    Full(Box<T>),
+    Empty,
+}
+
+fn zero_payload() -> Payload {
+    return Payload { tag: 0, items: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+}
+
+fn via_direct(b: Box<Small>, v: Int) -> Payload {
+    match (Wrapped::Full(b)) {
+        case Full(inner) => { return inner.value.expand(v); }
+        case Empty => { return zero_payload(); }
+    }
+    return zero_payload();
+}
+
+fn via_local(b: Box<Small>, v: Int) -> Payload {
+    let w = Wrapped::Full(b);
+    match (w) {
+        case Full(inner) => { return inner.value.expand(v); }
+        case Empty => { return zero_payload(); }
+    }
+    return zero_payload();
+}
+
+fn via_option(o: Option<Small>, v: Int) -> Payload {
+    let w = WrapOpt::SomeOpt(o);
+    match (w) {
+        case SomeOpt(inner) => { return inner.unwrap().expand(v); }
+        case Nothing => { return zero_payload(); }
+    }
+    return zero_payload();
+}
+
+enum WrapOpt<T> {
+    SomeOpt(Option<T>),
+    Nothing,
+}
+
+fn main() -> Unit {
+    let seed = Small { tag: 0 };
+    let b = Box { value: seed };
+    let o = some(seed);
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = via_direct(b, i);
+        sum += a.tag;
+        let c = via_local(b, i);
+        sum += c.tag;
+        let d = via_option(o, i);
+        sum += d.tag;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

@@ -1,0 +1,50 @@
+/// M23C hundred-and-twenty-fifth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/fn_pointer_receiver_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 125th slice: calls through function-pointer parameters, local\n// lambdas and returned function pointers resolve their declared return\n// receiver type (`fn()->Ret` spelling), so proven fresh method calls on their\n// results join the fresh-return fixed point and callers reclaim the returned\n// temporary object. Unknown return types, unproven methods and alias returns\n// keep the leak-safe boundary.\n\nstruct Inner {\n    pub var value: Int,\n    pub var tag: Int,\n}\n\nimpl Inner {\n    pub fn with_tag(self: &Inner, tag: Int) -> Inner {\n        return Inner { value: self.value, tag: tag };\n    }\n\n    pub fn alias_keep(self: &Inner, other: Inner) -> Inner {\n        return other;\n    }\n}\n\nfn make_via(make: fn(Int) -> Inner, v: Int) -> Inner {\n    return make(v).with_tag(v + 1);\n}\n\nfn make_local(v: Int) -> Inner {\n    let make = fn(t: Int) -> Inner {\n        return Inner { value: t, tag: 0 };\n    };\n    let y = make(v);\n    return y.with_tag(v);\n}\n\nfn choose(flag: Bool) -> fn(Int) -> Inner {\n    if (flag) {\n        return fn(t: Int) -> Inner {\n            return Inner { value: t, tag: 1 };\n        };\n    }\n    return fn(t: Int) -> Inner {\n        return Inner { value: t, tag: 2 };\n    };\n}\n\nfn via_choose(v: Int) -> Inner {\n    let make = choose(true);\n    return make(v).with_tag(v + 3);\n}\n\nfn via_choose_local(v: Int) -> Inner {\n    let make = choose(false);\n    let y = make(v);\n    return y.with_tag(v + 4);\n}\n\nfn arr_via(v: Int) -> Inner {\n    let make = fn(t: Int) -> [Inner] {\n        return [Inner { value: t, tag: 0 }];\n    };\n    return make(v)[0].with_tag(v);\n}\n\nfn opt_via(v: Int) -> Inner {\n    let make = fn(t: Int) -> Option<Inner> {\n        return some(Inner { value: t, tag: 0 });\n    };\n    return make(v).unwrap().with_tag(v);\n}\n\nfn via_param_opt(make: fn(Int) -> Option<Inner>, v: Int) -> Inner {\n    return make(v).unwrap().with_tag(v);\n}\n\nfn via_loop(make: fn(Int) -> [Int], v: Int) -> Int {\n    var total = 0;\n    for (x in make(v)) {\n        total += x;\n    }\n    return total;\n}\n\nfn boundary(make: fn(Int) -> Inner, x: Inner, v: Int) -> Inner {\n    return make(v).alias_keep(x);\n}\n\nfn main() -> Unit {\n    let seed = Inner { value: 7, tag: 0 };\n    let base = fn(t: Int) -> Inner {\n        return Inner { value: t, tag: 0 };\n    };\n    let a = make_via(base, 1);\n    let b = make_local(2);\n    let c = via_choose(3);\n    let d = via_choose_local(4);\n    let e = arr_via(5);\n    let f = opt_via(6);\n    let g = via_param_opt(fn(t: Int) -> Option<Inner> {\n        return some(Inner { value: t, tag: 7 });\n    }, 7);\n    print(format(\"fresh {} {} {} {} {} {} {} {}\\n\", a.tag, b.tag, c.tag,\n        d.tag, e.tag, f.tag, g.tag, a.value));\n    print(format(\"loop {}\\n\", via_loop(fn(t: Int) -> [Int] {\n        return [t, t + 1, t + 2];\n    }, 10)));\n\n    // Discarded wrapper results release their temporary object blocks too.\n    make_via(base, 20);\n    make_local(21);\n    via_choose(22);\n    via_choose_local(23);\n    arr_via(24);\n    opt_via(25);\n\n    // Alias returns keep the leak-safe boundary.\n    let s = boundary(base, Inner { value: 3, tag: 4 }, 30);\n    print(format(\"safe {} {}\\n\", s.value, s.tag));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

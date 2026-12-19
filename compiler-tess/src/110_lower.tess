@@ -2184,11 +2184,6 @@ pub fn substituted_payload_types(
     structs: [MirStructInfo],
     enums: [MirEnumInfo],
 ) -> [mir::MirTy]? {
-    var types: [mir::MirTy] = [];
-    match (enum_payload_types(info, variant, structs, enums)) {
-        case some(value) => { types = value; }
-        case none => { return none; }
-    }
     var args: [mir::MirTy] = [];
     if (info.generics.len() > 0) {
         let arg_texts = split_top_level(generic_body(canonical), ",");
@@ -2204,26 +2199,35 @@ pub fn substituted_payload_types(
         }
     }
     if (args.len() == 0) {
-        return some(types);
+        return enum_payload_types(info, variant, structs, enums);
     }
     match (enum_variant(info, variant)) {
         case none => { return none; }
         case some(item) => {
+            // Substitute generic parameters through composite payload
+            // patterns (`Box<T>`, `Option<T>`, `[T]`) as well as bare
+            // parameters (v0.5 M23C 124th slice).
+            var subst: [MirTypeSubst] = [];
+            var gi = 0;
+            while (gi < info.generics.len() && gi < args.len()) {
+                subst.push(MirTypeSubst { name: info.generics[gi],
+                    ty: args[gi] });
+                gi = gi + 1;
+            }
             var out: [mir::MirTy] = [];
             var p = 0;
-            while (p < types.len()) {
-                var val = types[p];
-                if (p < item.payload.len()) {
-                    match (payload_generic_index(info, item.payload[p])) {
-                        case some(index) => {
-                            if (index < args.len()) {
-                                val = args[index];
-                            }
+            while (p < item.payload.len()) {
+                match (lower_type_expr_subst(item.payload[p], structs,
+                        enums, none, subst)) {
+                    case some(substituted) => { out.push(substituted); }
+                    case none => {
+                        match (lower_payload_type(item.payload[p], structs,
+                                enums)) {
+                            case some(declared) => { out.push(declared); }
+                            case none => { return none; }
                         }
-                        case none => {}
                     }
                 }
-                out.push(val);
                 p = p + 1;
             }
             return some(out);
@@ -2509,32 +2513,25 @@ pub fn generic_ctor_ty(
             match (enum_variant(info, variant)) {
                 case none => { return none; }
                 case some(item) => {
-                    var bound: [mir::MirTy] = [];
-                    var bound_flags: [Bool] = [];
-                    var i = 0;
-                    while (i < info.generics.len()) {
-                        bound.push(mir::MirTy::MUnit);
-                        bound_flags.push(false);
-                        i = i + 1;
-                    }
+                    // Bind composite payload patterns (`Box<T>`, `Option<T>`,
+                    // `[T]`) recursively against the argument MIR types
+                    // (v0.5 M23C 124th slice).
+                    var subst: [MirTypeSubst] = [];
                     var p = 0;
                     while (p < item.payload.len() && p < arg_tys.len()) {
-                        match (payload_generic_index(info, item.payload[p])) {
-                            case some(index) => {
-                                if (bound_flags[index]) {
-                                    return none;
-                                }
-                                bound[index] = arg_tys[p];
-                                bound_flags[index] = true;
-                            }
-                            case none => {}
+                        match (unify_type_expr(item.payload[p], arg_tys[p],
+                                info.generics, subst)) {
+                            case some(next) => { subst = next; }
+                            case none => { return none; }
                         }
                         p = p + 1;
                     }
-                    i = 0;
-                    while (i < bound_flags.len()) {
-                        if (!bound_flags[i]) {
-                            return none;
+                    var bound: [mir::MirTy] = [];
+                    var i = 0;
+                    while (i < info.generics.len()) {
+                        match (subst_lookup(subst, info.generics[i])) {
+                            case some(value) => { bound.push(value); }
+                            case none => { return none; }
                         }
                         i = i + 1;
                     }
@@ -6877,6 +6874,17 @@ fn fresh_receiver_type_name(ty: ast::TypeExpr) -> String {
             }
             return "Option<" + inner_name + ">";
         }
+        // Function pointer types encode their declared return receiver type
+        // as `fn()->{Ret}` so calls through function-pointer parameters,
+        // locals and returned function pointers resolve their result receiver
+        // type (v0.5 M23C 125th slice). Mirrors `receiver_type_name`.
+        case TFn(_, ret) => {
+            let ret_name = fresh_receiver_type_name(ret);
+            if (ret_name == "") {
+                return "";
+            }
+            return "fn()->" + ret_name;
+        }
         default => {}
     }
     return "";
@@ -6945,20 +6953,22 @@ fn fresh_generic_enum_constructor_type_name(enums: [MirEnumInfo],
                     var p = 0;
                     while (p < v.payload.len()) {
                         let declared = fresh_receiver_type_name(v.payload[p]);
-                        let gi = find_symbol_index(info.generics, declared);
-                        if (gi < 0) {
-                            return "";
+                        // Composite generic payload patterns (`Box<T>`,
+                        // `Option<T>`, `[T]`) bind recursively against the
+                        // argument receiver type (v0.5 M23C 124th slice).
+                        // Concrete payloads without generic parameters are
+                        // ignored.
+                        if (fresh_type_name_mentions_generic(declared,
+                                info.generics)) {
+                            let arg_ty = fresh_expr_receiver_type_name(
+                                args[p], names, types, bad, structs, tables,
+                                enums);
+                            if (arg_ty == "" || !fresh_bind_pattern_generic_args(
+                                    declared, arg_ty, info.generics,
+                                    &var bound, &var filled)) {
+                                return "";
+                            }
                         }
-                        let arg_ty = fresh_expr_receiver_type_name(args[p],
-                            names, types, bad, structs, tables, enums);
-                        if (arg_ty == "") {
-                            return "";
-                        }
-                        if (filled[gi] && bound[gi] != arg_ty) {
-                            return "";
-                        }
-                        bound[gi] = arg_ty;
-                        filled[gi] = true;
                         p = p + 1;
                     }
                     var spelled = "";
@@ -8155,6 +8165,19 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                             }
                             case none => {}
                         }
+                        // Calls through a local or parameter function pointer
+                        // (`fn()->Inner` spelling) resolve their declared
+                        // return receiver type (`let f = fn(...) -> Inner;
+                        // f(x).method()`) (v0.5 M23C 125th slice).
+                        let local_ty = fresh_local_type_lookup(names, types,
+                            bad, name);
+                        if (local_ty.starts_with("fn()->")) {
+                            let ret_name = string::byte_slice(local_ty, 6,
+                                local_ty.len());
+                            if (ret_name != "") {
+                                return ret_name;
+                            }
+                        }
                         // `let o = some(payload);` infers
                         // `Option<Payload>` so a later
                         // `o.unwrap().method()` can resolve its receiver
@@ -8406,6 +8429,16 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                     types, bad, structs, tables, enums);
             }
             return "";
+        }
+        // A lambda expression carries its declared return receiver type in
+        // the `fn()->{Ret}` spelling so local function-pointer variables
+        // resolve call results (v0.5 M23C 125th slice).
+        case ELambda(_, ret, _) => {
+            let ret_name = fresh_receiver_type_name(ret);
+            if (ret_name == "") {
+                return "";
+            }
+            return "fn()->" + ret_name;
         }
         default => {}
     }

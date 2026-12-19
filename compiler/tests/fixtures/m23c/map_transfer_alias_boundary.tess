@@ -1,0 +1,108 @@
+// v0.5 M23C 126th slice: Map transfer, return and aggregate-storage escape
+// and alias boundaries stay leak-safe ("prefer leaking over dangling"):
+// function/method returned Maps, struct/[Map]/Option<Map> aggregate storage,
+// field aliases and replacements, borrowed-parameter alias returns and
+// structured aggregate borrows all stay valid on both ends.
+
+import std::map;
+
+struct Holder {
+    pub var m: Map<Int, Int>,
+    pub var tag: Int,
+}
+
+struct Nested {
+    pub var holder: Holder,
+    pub var maps: [Map<Int, Int>],
+    pub var opt: Option<Map<Int, Int>>,
+}
+
+impl Holder {
+    pub fn make(self: &Self, k: Int) -> Map<Int, Int> {
+        let m: Map<Int, Int> = Map::new();
+        m.insert(k, self.tag);
+        return m;
+    }
+
+    pub fn borrow(self: &Self) -> Map<Int, Int> {
+        return self.m;
+    }
+
+    pub fn stash(self: &Self, m: Map<Int, Int>) -> Holder {
+        return Holder { m: m, tag: self.tag + 1 };
+    }
+}
+
+fn make_map(k: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(k, k * 10);
+    return m;
+}
+
+fn keep_map(m: Map<Int, Int>) -> Map<Int, Int> {
+    return m;
+}
+
+fn stash_map(m: Map<Int, Int>) -> Holder {
+    return Holder { m: m, tag: m.len() };
+}
+
+fn make_nested(v: Int) -> Nested {
+    return Nested {
+        holder: Holder { m: make_map(v), tag: v },
+        maps: [make_map(v + 1), make_map(v + 2)],
+        opt: some(make_map(v + 3)),
+    };
+}
+
+fn nested_len(n: Nested) -> Int {
+    var total = n.holder.m.len() + n.maps.len() + n.holder.tag;
+    match (n.opt) {
+        case some(m) => { total += m.len(); }
+        case none => {}
+    }
+    return total;
+}
+
+fn main() -> Unit {
+    // 1. Function/method returned Maps: discarded and bound uses stay valid.
+    make_map(1);
+    let a = make_map(2);
+    let h = Holder { m: make_map(3), tag: 7 };
+    h.make(4);
+    let b = h.make(5);
+    let c = keep_map(make_map(6));
+    let stored = stash_map(make_map(8));
+    let stashed = h.stash(make_map(9));
+    print(format("return {} {} {} {} {} {}\n", a.get(2).unwrap(), b.len(),
+        c.get(6).unwrap(), stored.m.get(8).unwrap(),
+        stashed.m.get(9).unwrap(), stashed.tag));
+
+    // 2. Aggregate storage and aliases: struct field, [Map], Option<Map>,
+    // nested field and borrowed method return.
+    let n = make_nested(10);
+    let alias = n.holder.m;
+    let borrowed = n.holder.borrow();
+    let elem = n.maps[0];
+    print(format("agg {} {} {} {} {}\n", nested_len(n),
+        n.holder.m.get(10).unwrap(), alias.len(), borrowed.len(),
+        elem.len()));
+
+    // 3. Field alias from an owned struct and field replacement keep both
+    // old and new Maps valid.
+    {
+        var r = Holder { m: make_map(20), tag: 1 };
+        let old = r.m;
+        r.m = make_map(21);
+        print(format("replace {} {}\n", old.get(20).unwrap(),
+            r.m.get(21).unwrap()));
+    }
+
+    // 4. Borrowed-parameter alias return keeps the source valid.
+    let src = make_map(30);
+    let alias2 = keep_map(src);
+    print(format("keep {} {}\n", src.get(30).unwrap(),
+        alias2.get(30).unwrap()));
+    print("done\n");
+    return;
+}

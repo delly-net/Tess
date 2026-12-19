@@ -1342,6 +1342,17 @@ impl DeclInfo {
                             var_types,
                         );
                     }
+                    // Calls through a local or parameter function pointer
+                    // (`fn()->Inner` spelling) resolve their declared return
+                    // receiver type (`let f = fn(...) -> Inner; f(x).method()`)
+                    // (v0.5 M23C 125th slice).
+                    if let Some(var_ty) = var_types.get(name) {
+                        if let Some(ret) = var_ty.strip_prefix("fn()->") {
+                            if !ret.is_empty() {
+                                return ret.to_string();
+                            }
+                        }
+                    }
                     // `let o = some(payload);` infers `Option<Payload>` so a
                     // later `o.unwrap().method()` can resolve its receiver
                     // type (v0.5 M23C 104th slice).
@@ -1591,6 +1602,17 @@ impl DeclInfo {
             }
             ExprKind::StructLiteral { ty, fields } => {
                 self.struct_literal_receiver_type_name(ty, fields, var_types)
+            }
+            // A lambda expression carries its declared return receiver type
+            // in the `fn()->{Ret}` spelling so local function-pointer
+            // variables resolve call results (v0.5 M23C 125th slice).
+            ExprKind::Lambda { ret, .. } => {
+                let ret_name = receiver_type_name(ret);
+                if ret_name.is_empty() {
+                    String::new()
+                } else {
+                    format!("fn()->{ret_name}")
+                }
             }
             _ => String::new(),
         }
@@ -2074,10 +2096,13 @@ impl DeclInfo {
     }
 
     /// Declared generic user enum inferred from a variant constructor call
-    /// `Enum::Variant(payload...)` when every payload position declares a
-    /// direct generic parameter and the argument receiver types are known
-    /// (`Opt::Full(x)` -> `Opt<Inner>`) (v0.5 M23C 116th slice). Compound,
-    /// concrete or unknown payloads fail closed.
+    /// `Enum::Variant(payload...)` when every generic payload position binds
+    /// against an argument receiver type and all generic parameters are
+    /// bound (`Opt::Full(x)` -> `Opt<Inner>`, composite payload patterns
+    /// `Wrapped::Full(Box { value: x })`, `WrapOpt::SomeOpt(some(x))`,
+    /// `[T]` payloads) (v0.5 M23C 116th/124th slices). Concrete payloads
+    /// without generic parameters are ignored; unknown argument types,
+    /// conflicting bindings and mismatched shapes fail closed.
     fn generic_enum_constructor_type_name(
         &self,
         qualifier: &str,
@@ -2103,18 +2128,22 @@ impl DeclInfo {
             vec![None; definition.generics.len()];
         for (payload_ty, arg) in payload.iter().zip(args) {
             let declared = receiver_type_name(payload_ty);
-            let index = definition
-                .generics
-                .iter()
-                .position(|generic| generic == &declared)?;
-            let arg_ty = self.expr_receiver_type_name(arg, var_types);
-            if arg_ty.is_empty() {
-                return None;
+            // Composite generic payload patterns (`Box<T>`, `Option<T>`,
+            // `[T]`) bind recursively against the argument receiver type
+            // (v0.5 M23C 124th slice).
+            if !type_name_mentions_generic(&declared, &definition.generics) {
+                continue;
             }
-            match &bound[index] {
-                Some(previous) if previous != &arg_ty => return None,
-                Some(_) => {}
-                None => bound[index] = Some(arg_ty),
+            let arg_ty = self.expr_receiver_type_name(arg, var_types);
+            if arg_ty.is_empty()
+                || !bind_pattern_generic_args(
+                    &declared,
+                    &arg_ty,
+                    &definition.generics,
+                    &mut bound,
+                )
+            {
+                return None;
             }
         }
         let mut spelled = Vec::with_capacity(bound.len());
@@ -2965,6 +2994,18 @@ fn receiver_type_name(ty: &TypeExpr) -> String {
                 String::new()
             } else {
                 format!("Option<{inner_name}>")
+            }
+        }
+        // Function pointer types encode their declared return receiver type
+        // as `fn()->{Ret}` so calls through function-pointer parameters,
+        // locals and returned function pointers resolve their result receiver
+        // type (v0.5 M23C 125th slice).
+        TypeExprKind::Fn { ret, .. } => {
+            let ret_name = receiver_type_name(ret);
+            if ret_name.is_empty() {
+                String::new()
+            } else {
+                format!("fn()->{ret_name}")
             }
         }
         _ => String::new(),

@@ -1,0 +1,120 @@
+// v0.5 M23C 125th slice: calls through function-pointer parameters, local
+// lambdas and returned function pointers resolve their declared return
+// receiver type (`fn()->Ret` spelling), so proven fresh method calls on their
+// results join the fresh-return fixed point and callers reclaim the returned
+// temporary object. Unknown return types, unproven methods and alias returns
+// keep the leak-safe boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+impl Inner {
+    pub fn with_tag(self: &Inner, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn alias_keep(self: &Inner, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+fn make_via(make: fn(Int) -> Inner, v: Int) -> Inner {
+    return make(v).with_tag(v + 1);
+}
+
+fn make_local(v: Int) -> Inner {
+    let make = fn(t: Int) -> Inner {
+        return Inner { value: t, tag: 0 };
+    };
+    let y = make(v);
+    return y.with_tag(v);
+}
+
+fn choose(flag: Bool) -> fn(Int) -> Inner {
+    if (flag) {
+        return fn(t: Int) -> Inner {
+            return Inner { value: t, tag: 1 };
+        };
+    }
+    return fn(t: Int) -> Inner {
+        return Inner { value: t, tag: 2 };
+    };
+}
+
+fn via_choose(v: Int) -> Inner {
+    let make = choose(true);
+    return make(v).with_tag(v + 3);
+}
+
+fn via_choose_local(v: Int) -> Inner {
+    let make = choose(false);
+    let y = make(v);
+    return y.with_tag(v + 4);
+}
+
+fn arr_via(v: Int) -> Inner {
+    let make = fn(t: Int) -> [Inner] {
+        return [Inner { value: t, tag: 0 }];
+    };
+    return make(v)[0].with_tag(v);
+}
+
+fn opt_via(v: Int) -> Inner {
+    let make = fn(t: Int) -> Option<Inner> {
+        return some(Inner { value: t, tag: 0 });
+    };
+    return make(v).unwrap().with_tag(v);
+}
+
+fn via_param_opt(make: fn(Int) -> Option<Inner>, v: Int) -> Inner {
+    return make(v).unwrap().with_tag(v);
+}
+
+fn via_loop(make: fn(Int) -> [Int], v: Int) -> Int {
+    var total = 0;
+    for (x in make(v)) {
+        total += x;
+    }
+    return total;
+}
+
+fn boundary(make: fn(Int) -> Inner, x: Inner, v: Int) -> Inner {
+    return make(v).alias_keep(x);
+}
+
+fn main() -> Unit {
+    let seed = Inner { value: 7, tag: 0 };
+    let base = fn(t: Int) -> Inner {
+        return Inner { value: t, tag: 0 };
+    };
+    let a = make_via(base, 1);
+    let b = make_local(2);
+    let c = via_choose(3);
+    let d = via_choose_local(4);
+    let e = arr_via(5);
+    let f = opt_via(6);
+    let g = via_param_opt(fn(t: Int) -> Option<Inner> {
+        return some(Inner { value: t, tag: 7 });
+    }, 7);
+    print(format("fresh {} {} {} {} {} {} {} {}\n", a.tag, b.tag, c.tag,
+        d.tag, e.tag, f.tag, g.tag, a.value));
+    print(format("loop {}\n", via_loop(fn(t: Int) -> [Int] {
+        return [t, t + 1, t + 2];
+    }, 10)));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    make_via(base, 20);
+    make_local(21);
+    via_choose(22);
+    via_choose_local(23);
+    arr_via(24);
+    opt_via(25);
+
+    // Alias returns keep the leak-safe boundary.
+    let s = boundary(base, Inner { value: 3, tag: 4 }, 30);
+    print(format("safe {} {}\n", s.value, s.tag));
+    print("done\n");
+    return;
+}
