@@ -1369,8 +1369,17 @@ impl DeclInfo {
                             [path.segments.len() - 2]
                             .name
                             .as_str();
-                        return self
+                        let substituted = self
                             .substitute_receiver_type(qualifier, &ret_name);
+                        // Method-level generic return types substitute the
+                        // inferred generic arguments (`Inner::make_box(y)` ->
+                        // `Box<Inner>`) (v0.5 M23C 117th slice).
+                        return self.substitute_method_generics(
+                            &joined,
+                            args,
+                            &substituted,
+                            var_types,
+                        );
                     }
                     let qualifier =
                         path.segments[path.segments.len() - 2].name.as_str();
@@ -1384,14 +1393,42 @@ impl DeclInfo {
                         if ret_name == "Self" {
                             return qualifier.to_string();
                         }
-                        return self
+                        let substituted = self
                             .substitute_receiver_type(qualifier, &ret_name);
+                        return self.substitute_method_generics(
+                            &format!("{qualifier}::{last}"),
+                            args,
+                            &substituted,
+                            var_types,
+                        );
+                    }
+                    // Built-in `std::vec` calls whose first argument is an
+                    // array receiver yield the element `Option`/array type
+                    // (v0.5 M23C 115th slice).
+                    if builtin_std_module(qualifier) == Some("vec") {
+                        let vec_ty = self.vec_call_receiver_type_name(
+                            last, args, var_types,
+                        );
+                        if !vec_ty.is_empty() {
+                            return vec_ty;
+                        }
                     }
                     // Declared non-generic enum variant constructor call
                     // `Enum::Variant(payload...)` yields the enum type (v0.5
                     // M23C 108th slice).
+                    if let Some(enum_ty) =
+                        self.enum_constructor_type_name(qualifier, last)
+                    {
+                        return enum_ty;
+                    }
+                    // Declared generic enum variant constructor calls infer
+                    // their instantiation from direct payload arguments
+                    // (`Opt::Full(x)` -> `Opt<Inner>`) (v0.5 M23C 116th
+                    // slice).
                     return self
-                        .enum_constructor_type_name(qualifier, last)
+                        .generic_enum_constructor_type_name(
+                            qualifier, last, args, var_types,
+                        )
                         .unwrap_or_default();
                 }
                 String::new()
@@ -1415,9 +1452,29 @@ impl DeclInfo {
                         // Generic method return types substitute the
                         // receiver's type arguments (`Box<Inner>.inner()` ->
                         // `Inner`) (v0.5 M23C 113th slice).
-                        return self
+                        let substituted = self
                             .substitute_receiver_type(&base, &ret_name);
+                        // Method-level generic return types substitute the
+                        // inferred generic arguments (`x.boxed(y)` ->
+                        // `Box<Inner>`) (v0.5 M23C 117th slice).
+                        return self.substitute_method_generics(
+                            &format!("{base}::{}", method.name),
+                            args,
+                            &substituted,
+                            var_types,
+                        );
                     }
+                }
+                // Built-in array methods yield typed receivers: `get`/`pop`
+                // return `Option<T>`, `slice` returns `[T]` (v0.5 M23C 115th
+                // slice).
+                let array_result = array_method_receiver_result_type(
+                    &base,
+                    &method.name,
+                    args.len(),
+                );
+                if !array_result.is_empty() {
+                    return array_result;
                 }
                 // Zero-argument `unwrap`/`unwrap_err` yield the payload type
                 // of a known `Option`/`Result` receiver type or of a fresh
@@ -1926,6 +1983,170 @@ impl DeclInfo {
         } else {
             None
         }
+    }
+
+    /// Declared generic user enum inferred from a variant constructor call
+    /// `Enum::Variant(payload...)` when every payload position declares a
+    /// direct generic parameter and the argument receiver types are known
+    /// (`Opt::Full(x)` -> `Opt<Inner>`) (v0.5 M23C 116th slice). Compound,
+    /// concrete or unknown payloads fail closed.
+    fn generic_enum_constructor_type_name(
+        &self,
+        qualifier: &str,
+        variant: &str,
+        args: &[Expr],
+        var_types: &HashMap<String, String>,
+    ) -> Option<String> {
+        let base = base_type_name(qualifier);
+        let base = base.rsplit("::").next().unwrap_or(base);
+        if matches!(base, "Option" | "Result") {
+            return None;
+        }
+        let definition = self.enums.get(base)?;
+        if definition.generics.is_empty() {
+            return None;
+        }
+        let (_, payload) =
+            definition.variants.iter().find(|(name, _)| name == variant)?;
+        if payload.len() != args.len() {
+            return None;
+        }
+        let mut bound: Vec<Option<String>> =
+            vec![None; definition.generics.len()];
+        for (payload_ty, arg) in payload.iter().zip(args) {
+            let declared = receiver_type_name(payload_ty);
+            let index = definition
+                .generics
+                .iter()
+                .position(|generic| generic == &declared)?;
+            let arg_ty = self.expr_receiver_type_name(arg, var_types);
+            if arg_ty.is_empty() {
+                return None;
+            }
+            match &bound[index] {
+                Some(previous) if previous != &arg_ty => return None,
+                Some(_) => {}
+                None => bound[index] = Some(arg_ty),
+            }
+        }
+        let mut spelled = Vec::with_capacity(bound.len());
+        for entry in bound {
+            let ty = entry?;
+            spelled.push(mir_type_spelling(&ty));
+        }
+        Some(format!("{base}<{}>", spelled.join(",")))
+    }
+
+    /// Receiver type of a `vec::{get,pop,slice}` module-qualified call whose
+    /// first argument is an array receiver (v0.5 M23C 115th slice).
+    fn vec_call_receiver_type_name(
+        &self,
+        function: &str,
+        args: &[Expr],
+        var_types: &HashMap<String, String>,
+    ) -> String {
+        let Some(receiver) = args.first() else {
+            return String::new();
+        };
+        let receiver_ty = self.expr_receiver_type_name(receiver, var_types);
+        vec_call_receiver_result_type(function, args.len(), &receiver_ty)
+    }
+
+    /// Infer method-level generic arguments from direct parameter positions
+    /// (`fn boxed<T>(self: &Inner, x: T)` called with `y`) using each
+    /// argument's receiver type. Unknown argument types, mismatched arity and
+    /// conflicting bindings fail closed (v0.5 M23C 117th slice).
+    fn infer_method_generic_args(
+        &self,
+        key: &str,
+        args: &[Expr],
+        var_types: &HashMap<String, String>,
+    ) -> Option<Vec<String>> {
+        let (_, decl) = self.generic_methods.get(key)?;
+        let generics = decl.generics.as_ref()?;
+        let params: Vec<String> = generics
+            .params
+            .iter()
+            .map(|param| param.name.name.clone())
+            .collect();
+        if params.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut bound: Vec<Option<String>> = vec![None; params.len()];
+        let mut arg_index = 0usize;
+        for param in &decl.params {
+            if param.name.name == "self" {
+                continue;
+            }
+            let arg = args.get(arg_index)?;
+            arg_index += 1;
+            let Some(ty) = &param.ty else {
+                continue;
+            };
+            let declared = receiver_type_name(ty);
+            let Some(index) =
+                params.iter().position(|name| name == &declared)
+            else {
+                continue;
+            };
+            let arg_ty = self.expr_receiver_type_name(arg, var_types);
+            if arg_ty.is_empty() {
+                return None;
+            }
+            match &bound[index] {
+                Some(previous) if previous != &arg_ty => return None,
+                Some(_) => {}
+                None => bound[index] = Some(arg_ty),
+            }
+        }
+        if arg_index != args.len() {
+            return None;
+        }
+        let mut inferred = Vec::with_capacity(params.len());
+        for entry in bound {
+            inferred.push(entry?);
+        }
+        Some(inferred)
+    }
+
+    /// Substitute method-level generic parameters into a method return type
+    /// spelling using argument receiver types (`x.boxed(y)` -> `Box<Inner>`)
+    /// (v0.5 M23C 117th slice). Falls back to the input spelling when the
+    /// generic parameters cannot all be inferred.
+    fn substitute_method_generics(
+        &self,
+        key: &str,
+        args: &[Expr],
+        ty_name: &str,
+        var_types: &HashMap<String, String>,
+    ) -> String {
+        if ty_name.is_empty() {
+            return String::new();
+        }
+        let Some(inferred) =
+            self.infer_method_generic_args(key, args, var_types)
+        else {
+            return ty_name.to_string();
+        };
+        let Some((_, decl)) = self.generic_methods.get(key) else {
+            return ty_name.to_string();
+        };
+        let Some(generics) = &decl.generics else {
+            return ty_name.to_string();
+        };
+        let params: Vec<String> = generics
+            .params
+            .iter()
+            .map(|param| param.name.name.clone())
+            .collect();
+        if params.is_empty() || params.len() != inferred.len() {
+            return ty_name.to_string();
+        }
+        let spelled: Vec<String> = inferred
+            .iter()
+            .map(|ty| mir_type_spelling(ty))
+            .collect();
+        substitute_type_name_params(ty_name, &params, &spelled)
     }
 
     /// Declared non-generic user enum type of an `Enum::Variant` unit variant
@@ -2444,6 +2665,43 @@ fn array_element_type_name(name: &str) -> String {
         return String::new();
     };
     inner.trim().to_string()
+}
+
+/// Receiver type of built-in array methods: `get` (1 arg) and `pop` (0 args)
+/// yield `Option<Elem>`, `slice` (2 args) yields the array itself (v0.5 M23C
+/// 115th slice).
+fn array_method_receiver_result_type(
+    base: &str,
+    method: &str,
+    args_len: usize,
+) -> String {
+    let elem = array_element_type_name(base);
+    if elem.is_empty() {
+        return String::new();
+    }
+    match (method, args_len) {
+        ("get", 1) | ("pop", 0) => format!("Option<{elem}>"),
+        ("slice", 2) => base.trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Receiver type of `std::vec::{get,pop,slice}` module-qualified calls,
+/// mirroring the array method forms (v0.5 M23C 115th slice).
+fn vec_call_receiver_result_type(
+    function: &str,
+    args_len: usize,
+    receiver_ty: &str,
+) -> String {
+    let elem = array_element_type_name(receiver_ty);
+    if elem.is_empty() {
+        return String::new();
+    }
+    match (function, args_len) {
+        ("get", 2) | ("pop", 1) => format!("Option<{elem}>"),
+        ("slice", 3) => receiver_ty.trim().to_string(),
+        _ => String::new(),
+    }
 }
 
 /// Top-level generic arguments of a canonical receiver type spelling

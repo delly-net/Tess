@@ -1,0 +1,63 @@
+// v0.5 M23C 117th slice memory fixture: each iteration binds objects returned
+// by wrappers whose method-level generic receivers resolve to `Small` through
+// `impl Small` generic methods (`boxed`/`make_box` -> `Box<Small>`) and expand
+// into a Payload carrying a 32-element array. Releasing the returned Payload
+// keeps 1M iterations under 128 MiB; only the small receiver temporaries
+// remain on the leak-safe boundary.
+
+struct Small {
+    pub var tag: Int,
+}
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl Small {
+    pub fn expand(self: &Small, v: Int) -> Payload {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+
+    pub fn boxed<T>(self: &Small, x: T) -> Box<T> {
+        return Box { value: x };
+    }
+
+    pub fn make_box<T>(x: T) -> Box<T> {
+        return Box { value: x };
+    }
+}
+
+fn via_method(x: Small, v: Int) -> Payload {
+    return x.boxed(x).value.expand(v);
+}
+
+fn via_local(x: Small, v: Int) -> Payload {
+    let b = x.boxed(x);
+    return b.value.expand(v);
+}
+
+fn via_static(x: Small, v: Int) -> Payload {
+    return Small::make_box(x).value.expand(v);
+}
+
+fn main() -> Unit {
+    let seed = Small { tag: 0 };
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = via_method(seed, i);
+        sum += a.tag;
+        let b = via_local(seed, i);
+        sum += b.tag;
+        let c = via_static(seed, i);
+        sum += c.tag;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

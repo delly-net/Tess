@@ -1,0 +1,100 @@
+// v0.5 M23C 115th slice: proven fresh method calls whose receiver resolves
+// through built-in array method results (`get`/`pop` -> `Option<T>`, `slice`
+// -> `[T]`, including `std::vec` module-qualified forms) join the fresh-return
+// fixed point, so callers reclaim the returned temporary object. Unproven
+// methods and alias returns keep the leak-safe boundary.
+
+import std::vec;
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+impl Inner {
+    pub fn with_tag(self: &Inner, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn alias_keep(self: &Inner, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+fn via_get(xs: [Inner], v: Int) -> Inner {
+    return xs.get(0).unwrap().with_tag(v);
+}
+
+fn via_pop(xs: [Inner], v: Int) -> Inner {
+    var ys = xs;
+    return ys.pop().unwrap().with_tag(v);
+}
+
+fn via_slice(xs: [Inner], v: Int) -> Inner {
+    return xs.slice(0, 1)[0].with_tag(v);
+}
+
+fn via_local_infer(xs: [Inner], v: Int) -> Inner {
+    let y = xs.get(0).unwrap();
+    return y.with_tag(v);
+}
+
+fn via_vec_get(xs: [Inner], v: Int) -> Inner {
+    return vec::get(xs, 0).unwrap().with_tag(v);
+}
+
+fn via_vec_pop(xs: [Inner], v: Int) -> Inner {
+    var ys = xs;
+    return vec::pop(ys).unwrap().with_tag(v);
+}
+
+fn via_vec_slice(xs: [Inner], v: Int) -> Inner {
+    return vec::slice(xs, 0, 1)[0].with_tag(v);
+}
+
+fn via_for_slice(xs: [Inner], v: Int) -> Inner {
+    for (x in xs.slice(0, 1)) {
+        return x.with_tag(v);
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_get_alias(xs: [Inner], y: Inner) -> Inner {
+    return xs.get(0).unwrap().alias_keep(y);
+}
+
+fn via_slice_alias(xs: [Inner], y: Inner) -> Inner {
+    return xs.slice(0, 1)[0].alias_keep(y);
+}
+
+fn main() -> Unit {
+    let seed = Inner { value: 9, tag: 0 };
+    let xs = [seed];
+    let a = via_get(xs, 1);
+    let b = via_pop(xs, 2);
+    let c = via_slice(xs, 3);
+    let d = via_local_infer(xs, 4);
+    let e = via_vec_get(xs, 5);
+    let f = via_vec_pop(xs, 6);
+    let g = via_vec_slice(xs, 7);
+    let h = via_for_slice(xs, 8);
+    print(format("fresh {} {} {} {} {} {} {} {} {}\n", a.tag, b.tag, c.tag,
+        d.tag, e.tag, f.tag, g.tag, h.tag, a.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_get(xs, 20);
+    via_pop(xs, 21);
+    via_slice(xs, 22);
+    via_local_infer(xs, 23);
+    via_vec_get(xs, 24);
+    via_vec_pop(xs, 25);
+    via_vec_slice(xs, 26);
+    via_for_slice(xs, 27);
+
+    // Unproven methods keep the leak-safe boundary.
+    let s1 = via_get_alias(xs, seed);
+    let s2 = via_slice_alias(xs, seed);
+    print(format("safe {} {}\n", s1.value, s2.value));
+    print("done\n");
+    return;
+}

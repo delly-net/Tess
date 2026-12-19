@@ -1,0 +1,50 @@
+/// M23C hundred-and-fifteenth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/array_method_receiver_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 115th slice: proven fresh method calls whose receiver resolves\n// through built-in array method results (`get`/`pop` -> `Option<T>`, `slice`\n// -> `[T]`, including `std::vec` module-qualified forms) join the fresh-return\n// fixed point, so callers reclaim the returned temporary object. Unproven\n// methods and alias returns keep the leak-safe boundary.\n\nimport std::vec;\n\nstruct Inner {\n    pub var value: Int,\n    pub var tag: Int,\n}\n\nimpl Inner {\n    pub fn with_tag(self: &Inner, tag: Int) -> Inner {\n        return Inner { value: self.value, tag: tag };\n    }\n\n    pub fn alias_keep(self: &Inner, other: Inner) -> Inner {\n        return other;\n    }\n}\n\nfn via_get(xs: [Inner], v: Int) -> Inner {\n    return xs.get(0).unwrap().with_tag(v);\n}\n\nfn via_pop(xs: [Inner], v: Int) -> Inner {\n    var ys = xs;\n    return ys.pop().unwrap().with_tag(v);\n}\n\nfn via_slice(xs: [Inner], v: Int) -> Inner {\n    return xs.slice(0, 1)[0].with_tag(v);\n}\n\nfn via_local_infer(xs: [Inner], v: Int) -> Inner {\n    let y = xs.get(0).unwrap();\n    return y.with_tag(v);\n}\n\nfn via_vec_get(xs: [Inner], v: Int) -> Inner {\n    return vec::get(xs, 0).unwrap().with_tag(v);\n}\n\nfn via_vec_pop(xs: [Inner], v: Int) -> Inner {\n    var ys = xs;\n    return vec::pop(ys).unwrap().with_tag(v);\n}\n\nfn via_vec_slice(xs: [Inner], v: Int) -> Inner {\n    return vec::slice(xs, 0, 1)[0].with_tag(v);\n}\n\nfn via_for_slice(xs: [Inner], v: Int) -> Inner {\n    for (x in xs.slice(0, 1)) {\n        return x.with_tag(v);\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_get_alias(xs: [Inner], y: Inner) -> Inner {\n    return xs.get(0).unwrap().alias_keep(y);\n}\n\nfn via_slice_alias(xs: [Inner], y: Inner) -> Inner {\n    return xs.slice(0, 1)[0].alias_keep(y);\n}\n\nfn main() -> Unit {\n    let seed = Inner { value: 9, tag: 0 };\n    let xs = [seed];\n    let a = via_get(xs, 1);\n    let b = via_pop(xs, 2);\n    let c = via_slice(xs, 3);\n    let d = via_local_infer(xs, 4);\n    let e = via_vec_get(xs, 5);\n    let f = via_vec_pop(xs, 6);\n    let g = via_vec_slice(xs, 7);\n    let h = via_for_slice(xs, 8);\n    print(format(\"fresh {} {} {} {} {} {} {} {} {}\\n\", a.tag, b.tag, c.tag,\n        d.tag, e.tag, f.tag, g.tag, h.tag, a.value));\n\n    // Discarded wrapper results release their temporary object blocks too.\n    via_get(xs, 20);\n    via_pop(xs, 21);\n    via_slice(xs, 22);\n    via_local_infer(xs, 23);\n    via_vec_get(xs, 24);\n    via_vec_pop(xs, 25);\n    via_vec_slice(xs, 26);\n    via_for_slice(xs, 27);\n\n    // Unproven methods keep the leak-safe boundary.\n    let s1 = via_get_alias(xs, seed);\n    let s2 = via_slice_alias(xs, seed);\n    print(format(\"safe {} {}\\n\", s1.value, s2.value));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

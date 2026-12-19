@@ -6824,9 +6824,19 @@ pub struct FreshTypeEntry {
     pub var ty_name: String,
 }
 
+/// Method-level generic parameter names and declared parameter receiver type
+/// spellings keyed `Type::method` (v0.5 M23C 117th slice). Mirrors
+/// `DeclInfo::generic_methods`.
+pub struct FreshGenericMethod {
+    pub var key: String,
+    pub var generics: [String],
+    pub var params: [String],
+}
+
 pub struct FreshTypeTables {
     pub var fn_returns: [FreshTypeEntry],
     pub var method_returns: [FreshTypeEntry],
+    pub var generic_methods: [FreshGenericMethod],
 }
 
 /// Canonical receiver type name from a parameter/annotated local type,
@@ -6897,6 +6907,81 @@ fn fresh_enum_constructor_type_name(enums: [MirEnumInfo],
     return "";
 }
 
+/// Declared generic user enum inferred from a variant constructor call
+/// `Enum::Variant(payload...)` when every payload position declares a direct
+/// generic parameter and argument receiver types are known
+/// (`Opt::Full(x)` -> `Opt<Inner>`) (v0.5 M23C 116th slice). Mirrors
+/// `DeclInfo::generic_enum_constructor_type_name`.
+fn fresh_generic_enum_constructor_type_name(enums: [MirEnumInfo],
+        qualifier: String, variant: String, args: [ast::Expr],
+        names: [String], types: [String], bad: [String],
+        structs: [MirStructInfo], tables: FreshTypeTables) -> String {
+    let base = base_type_name(qualifier);
+    if (base == "Option" || base == "Result") {
+        return "";
+    }
+    var i = 0;
+    while (i < enums.len()) {
+        if (enums[i].name == base) {
+            let info = enums[i];
+            if (info.generics.len() == 0) {
+                return "";
+            }
+            match (enum_variant(info, variant)) {
+                case some(v) => {
+                    if (v.payload.len() != args.len()) {
+                        return "";
+                    }
+                    var bound: [String] = [];
+                    var filled: [Bool] = [];
+                    var g = 0;
+                    while (g < info.generics.len()) {
+                        bound.push("");
+                        filled.push(false);
+                        g = g + 1;
+                    }
+                    var p = 0;
+                    while (p < v.payload.len()) {
+                        let declared = fresh_receiver_type_name(v.payload[p]);
+                        let gi = find_symbol_index(info.generics, declared);
+                        if (gi < 0) {
+                            return "";
+                        }
+                        let arg_ty = fresh_expr_receiver_type_name(args[p],
+                            names, types, bad, structs, tables, enums);
+                        if (arg_ty == "") {
+                            return "";
+                        }
+                        if (filled[gi] && bound[gi] != arg_ty) {
+                            return "";
+                        }
+                        bound[gi] = arg_ty;
+                        filled[gi] = true;
+                        p = p + 1;
+                    }
+                    var spelled = "";
+                    g = 0;
+                    while (g < bound.len()) {
+                        if (!filled[g]) {
+                            return "";
+                        }
+                        if (g > 0) {
+                            spelled = spelled + ",";
+                        }
+                        spelled = spelled + mir_type_spelling(bound[g]);
+                        g = g + 1;
+                    }
+                    return base + "<" + spelled + ">";
+                }
+                case none => {}
+            }
+            return "";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
 /// Declared non-generic user enum type of an `Enum::Variant` unit variant
 /// path (no payload). Built-in `Option`/`Result`, generic enums, unknown
 /// variants and payload variants yield an empty string and stay unproven
@@ -6937,6 +7022,80 @@ fn fresh_array_elem_type_name(name: String) -> String {
         return "";
     }
     return drop_first_chars(drop_last_char(t), 1).trim();
+}
+
+/// Mirror of the reference `array_method_receiver_result_type`: built-in
+/// array methods yield typed receivers (`get`/`pop` -> `Option<T>`, `slice`
+/// -> `[T]`) (v0.5 M23C 115th slice).
+fn fresh_array_method_return_type_name(base: String, method_name: String,
+        args_len: Int) -> String {
+    let elem = fresh_array_elem_type_name(base);
+    if (elem == "") {
+        return "";
+    }
+    if ((method_name == "get" && args_len == 1)
+        || (method_name == "pop" && args_len == 0)) {
+        return "Option<" + elem + ">";
+    }
+    if (method_name == "slice" && args_len == 2) {
+        return base.trim();
+    }
+    return "";
+}
+
+/// Canonical built-in std module name for a call path segment; mirrors the
+/// reference `builtin_std_module` (v0.5 M23C 115th slice).
+fn fresh_builtin_std_module(name: String) -> String {
+    let modules: [String] = ["cli", "path", "string", "fs", "process", "io",
+        "dynlib", "vec", "map", "json"];
+    var i = 0;
+    while (i < modules.len()) {
+        let module = modules[i];
+        if (name == module) {
+            return module;
+        }
+        if (name.starts_with(module + "__m")) {
+            let rest = string::byte_slice(name, module.len() + 3,
+                name.len());
+            var valid = rest.len() > 0;
+            var j = 0;
+            while (j < rest.len() && valid) {
+                let c = string::byte_at(rest, j);
+                if (j == 0) {
+                    if (!(c >= 48 && c <= 57)) {
+                        valid = false;
+                    }
+                } else if (!((c >= 48 && c <= 57) || c == 95)) {
+                    valid = false;
+                }
+                j = j + 1;
+            }
+            if (valid) {
+                return module;
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// Mirror of the reference `vec_call_receiver_result_type`: module-qualified
+/// `vec::{get,pop,slice}` calls yield `Option<T>` / `[T]`
+/// (v0.5 M23C 115th slice).
+fn fresh_vec_call_receiver_result_type(function: String, args_len: Int,
+        receiver_ty: String) -> String {
+    let elem = fresh_array_elem_type_name(receiver_ty);
+    if (elem == "") {
+        return "";
+    }
+    if ((function == "get" && args_len == 2)
+        || (function == "pop" && args_len == 1)) {
+        return "Option<" + elem + ">";
+    }
+    if (function == "slice" && args_len == 3) {
+        return receiver_ty.trim();
+    }
+    return "";
 }
 
 fn fresh_local_listed(items: [String], value: String) -> Bool {
@@ -7241,6 +7400,76 @@ fn fresh_substitute_receiver_type(structs: [MirStructInfo],
     return fresh_substitute_type_name(member, params, args);
 }
 
+/// Substitute method-level generic parameters into a method return type
+/// spelling using argument receiver types (`x.boxed(y)` -> `Box<Inner>`)
+/// (v0.5 M23C 117th slice). Falls back to the input spelling when the generic
+/// parameters cannot all be inferred. Mirrors
+/// `DeclInfo::substitute_method_generics`.
+fn fresh_substitute_method_generics(tables: FreshTypeTables, key: String,
+        args: [ast::Expr], ty_name: String, names: [String],
+        types: [String], bad: [String], structs: [MirStructInfo],
+        enums: [MirEnumInfo]) -> String {
+    if (ty_name == "") {
+        return "";
+    }
+    var idx = 0 - 1;
+    var i = 0;
+    while (i < tables.generic_methods.len()) {
+        if (tables.generic_methods[i].key == key) {
+            idx = i;
+        }
+        i = i + 1;
+    }
+    if (idx < 0) {
+        return ty_name;
+    }
+    let entry = tables.generic_methods[idx];
+    if (entry.generics.len() == 0) {
+        return ty_name;
+    }
+    if (args.len() != entry.params.len()) {
+        return ty_name;
+    }
+    var bound: [String] = [];
+    var filled: [Bool] = [];
+    var g = 0;
+    while (g < entry.generics.len()) {
+        bound.push("");
+        filled.push(false);
+        g = g + 1;
+    }
+    var p = 0;
+    while (p < entry.params.len()) {
+        let declared = entry.params[p];
+        if (declared != "") {
+            let gi = find_symbol_index(entry.generics, declared);
+            if (gi >= 0) {
+                let arg_ty = fresh_expr_receiver_type_name(args[p], names,
+                    types, bad, structs, tables, enums);
+                if (arg_ty == "") {
+                    return ty_name;
+                }
+                if (filled[gi] && bound[gi] != arg_ty) {
+                    return ty_name;
+                }
+                bound[gi] = arg_ty;
+                filled[gi] = true;
+            }
+        }
+        p = p + 1;
+    }
+    var spelled: [String] = [];
+    g = 0;
+    while (g < bound.len()) {
+        if (!filled[g]) {
+            return ty_name;
+        }
+        spelled.push(mir_type_spelling(bound[g]));
+        g = g + 1;
+    }
+    return fresh_substitute_type_name(ty_name, entry.generics, spelled);
+}
+
 /// Alias target declaration for an exact alias name, falling back to a
 /// module-qualified suffix match (v0.5 M23C 114th slice).
 fn fresh_alias_target_for_name(structs: [MirStructInfo],
@@ -7464,8 +7693,15 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                                 if (ret == "Self") {
                                     return qualifier_ret;
                                 }
-                                return fresh_substitute_receiver_type(structs,
-                                    enums, qualifier_ret, ret);
+                                let substituted =
+                                    fresh_substitute_receiver_type(structs,
+                                        enums, qualifier_ret, ret);
+                                // Method-level generic return types
+                                // substitute the inferred generic arguments
+                                // (v0.5 M23C 117th slice).
+                                return fresh_substitute_method_generics(
+                                    tables, joined, args, substituted,
+                                    names, types, bad, structs, enums);
                             }
                             case none => {}
                         }
@@ -7479,14 +7715,42 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                             if (method_ret == "Self") {
                                 return qualifier;
                             }
-                            return fresh_substitute_receiver_type(structs,
-                                enums, qualifier, method_ret);
+                            let substituted = fresh_substitute_receiver_type(
+                                structs, enums, qualifier, method_ret);
+                            return fresh_substitute_method_generics(tables,
+                                qualifier + "::" + last, args, substituted,
+                                names, types, bad, structs, enums);
+                        }
+                        // Built-in `std::vec` calls whose first argument is
+                        // an array receiver yield the element `Option`/array
+                        // type (v0.5 M23C 115th slice).
+                        if (fresh_builtin_std_module(qualifier) == "vec") {
+                            var receiver_ty = "";
+                            if (args.len() > 0) {
+                                receiver_ty = fresh_expr_receiver_type_name(
+                                    args[0], names, types, bad, structs,
+                                    tables, enums);
+                            }
+                            let vec_ty = fresh_vec_call_receiver_result_type(
+                                last, args.len(), receiver_ty);
+                            if (vec_ty != "") {
+                                return vec_ty;
+                            }
                         }
                         // Declared non-generic enum variant constructor call
                         // `Enum::Variant(payload...)` yields the enum type
                         // (v0.5 M23C 108th slice).
-                        return fresh_enum_constructor_type_name(enums,
+                        let ctor = fresh_enum_constructor_type_name(enums,
                             qualifier, last);
+                        if (ctor != "") {
+                            return ctor;
+                        }
+                        // Declared generic enum variant constructor calls
+                        // infer their instantiation from direct payload
+                        // arguments (v0.5 M23C 116th slice).
+                        return fresh_generic_enum_constructor_type_name(
+                            enums, qualifier, last, args, names, types, bad,
+                            structs, tables);
                     }
                     return "";
                 }
@@ -7509,9 +7773,23 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                     // Generic method return types substitute the receiver's
                     // type arguments (`Box<Inner>.inner()` -> `Inner`)
                     // (v0.5 M23C 113th slice).
-                    return fresh_substitute_receiver_type(structs, enums,
-                        base, ret);
+                    let substituted = fresh_substitute_receiver_type(
+                        structs, enums, base, ret);
+                    // Method-level generic return types substitute the
+                    // inferred generic arguments (`x.boxed(y)` ->
+                    // `Box<Inner>`) (v0.5 M23C 117th slice).
+                    return fresh_substitute_method_generics(tables,
+                        base + "::" + method.name, args, substituted, names,
+                        types, bad, structs, enums);
                 }
+            }
+            // Built-in array methods yield typed receivers: `get`/`pop`
+            // return `Option<T>`, `slice` returns `[T]` (v0.5 M23C 115th
+            // slice).
+            let array_ret = fresh_array_method_return_type_name(base,
+                method.name, args.len());
+            if (array_ret != "") {
+                return array_ret;
             }
             // Zero-argument `unwrap`/`unwrap_err` yield the payload type of
             // a known `Option`/`Result` receiver type or of a fresh
@@ -8161,6 +8439,68 @@ pub fn collect_fresh_method_returns(program: ast::Program,
     return out;
 }
 
+/// Collect method-level generic parameter names and declared parameter
+/// receiver type spellings keyed `Type::method`, mirroring
+/// `DeclInfo::generic_methods` for receiver-type inference
+/// (v0.5 M23C 117th slice).
+pub fn collect_fresh_generic_methods(
+        program: ast::Program) -> [FreshGenericMethod] {
+    var out: [FreshGenericMethod] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DImpl(impl_params, _, self_ty, decls) => {
+                let canonical = type_expr_canonical_name(self_ty);
+                if (canonical != "") {
+                    let impl_generics = generic_param_names(impl_params);
+                    var type_name = canonical;
+                    if (impl_generics.len() > 0) {
+                        type_name = base_type_name(type_name);
+                    }
+                    var m = 0;
+                    while (m < decls.len()) {
+                        let method = decls[m];
+                        if (method.generics.len() > 0) {
+                            var generics: [String] = [];
+                            var g = 0;
+                            while (g < method.generics.len()) {
+                                generics.push(method.generics[g].name.name);
+                                g = g + 1;
+                            }
+                            var params: [String] = [];
+                            var p = 0;
+                            while (p < method.params.len()) {
+                                if (method.params[p].name.name != "self") {
+                                    match (method.params[p].ty) {
+                                        case some(ty) => {
+                                            params.push(
+                                                fresh_receiver_type_name(ty));
+                                        }
+                                        case none => {
+                                            params.push("");
+                                        }
+                                    }
+                                }
+                                p = p + 1;
+                            }
+                            out.push(FreshGenericMethod {
+                                key: type_name + "::"
+                                    + method.name.name,
+                                generics: generics,
+                                params: params,
+                            });
+                        }
+                        m = m + 1;
+                    }
+                }
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
 /// Conservatively prove which free functions (including generic ones),
 /// concrete impl methods (including method-level generics), impl-level
 /// generic block methods and omitted trait default methods always return a
@@ -8177,6 +8517,7 @@ pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
         fn_returns: collect_fresh_fn_returns(program),
         method_returns: collect_fresh_method_returns(program,
             trait_defaults),
+        generic_methods: collect_fresh_generic_methods(program),
     };
     var changed = true;
     while (changed) {

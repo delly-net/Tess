@@ -1,0 +1,94 @@
+// v0.5 M23C 116th slice: proven fresh method calls whose receiver resolves
+// through a declared generic enum variant constructor call (`Opt::Full(x)` ->
+// `Opt<Inner>`, including direct `match` scrutinees, `let`-inferred locals
+// and array elements) join the fresh-return fixed point, so callers reclaim
+// the returned temporary object. Unproven methods and alias returns keep the
+// leak-safe boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+impl Inner {
+    pub fn with_tag(self: &Inner, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn alias_keep(self: &Inner, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+enum Opt<T> {
+    Full(T),
+    Empty,
+}
+
+enum Pair<A, B> {
+    Both(A, B),
+    Neither,
+}
+
+fn via_match(x: Inner, v: Int) -> Inner {
+    match (Opt::Full(x)) {
+        case Full(y) => { return y.with_tag(v); }
+        case Empty => { return Inner { value: 0, tag: v }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_local(x: Inner, v: Int) -> Inner {
+    let o = Opt::Full(x);
+    match (o) {
+        case Full(y) => { return y.with_tag(v); }
+        case Empty => { return Inner { value: 0, tag: v }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_pair(a: Inner, b: Inner, v: Int) -> Inner {
+    match (Pair::Both(a, b)) {
+        case Both(x, y) => { return y.with_tag(v); }
+        case Neither => { return Inner { value: 0, tag: v }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_array(x: Inner, v: Int) -> Inner {
+    match ([Opt::Full(x)][0]) {
+        case Full(y) => { return y.with_tag(v); }
+        case Empty => { return Inner { value: 0, tag: v }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_alias(x: Inner, y: Inner, v: Int) -> Inner {
+    match (Opt::Full(x)) {
+        case Full(z) => { return z.alias_keep(y); }
+        case Empty => { return Inner { value: 0, tag: v }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn main() -> Unit {
+    let seed = Inner { value: 7, tag: 0 };
+    let a = via_match(seed, 1);
+    let b = via_local(seed, 2);
+    let c = via_pair(seed, seed, 3);
+    let d = via_array(seed, 4);
+    print(format("fresh {} {} {} {} {}\n", a.tag, b.tag, c.tag, d.tag,
+        a.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_match(seed, 20);
+    via_local(seed, 21);
+    via_pair(seed, seed, 22);
+    via_array(seed, 23);
+
+    // Unproven methods and alias returns keep the leak-safe boundary.
+    let s1 = via_alias(seed, Inner { value: 3, tag: 4 }, 30);
+    print(format("safe {} {}\n", s1.value, s1.tag));
+    print("done\n");
+    return;
+}
