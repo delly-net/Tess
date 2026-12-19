@@ -1206,9 +1206,16 @@ impl DeclInfo {
                     let last = path.segments[path.segments.len() - 1]
                         .name
                         .as_str();
+                    if let Some(ret) =
+                        self.method_return_type(qualifier, last)
+                    {
+                        return receiver_type_name(ret);
+                    }
+                    // Declared non-generic enum variant constructor call
+                    // `Enum::Variant(payload...)` yields the enum type (v0.5
+                    // M23C 108th slice).
                     return self
-                        .method_return_type(qualifier, last)
-                        .map(receiver_type_name)
+                        .enum_constructor_type_name(qualifier, last)
                         .unwrap_or_default();
                 }
                 String::new()
@@ -1650,6 +1657,30 @@ impl DeclInfo {
         Some((index as i64) * 8)
     }
 
+    /// Declared non-generic user enum type of an `Enum::Variant` constructor
+    /// call. Built-in `Option`/`Result`, generic enums and unknown variants
+    /// yield `None` and stay unproven (v0.5 M23C 108th slice).
+    fn enum_constructor_type_name(
+        &self,
+        qualifier: &str,
+        variant: &str,
+    ) -> Option<String> {
+        let base = base_type_name(qualifier);
+        let base = base.rsplit("::").next().unwrap_or(base);
+        if matches!(base, "Option" | "Result") {
+            return None;
+        }
+        let definition = self.enums.get(base)?;
+        if !definition.generics.is_empty() {
+            return None;
+        }
+        if definition.variants.iter().any(|(name, _)| name == variant) {
+            Some(base.to_string())
+        } else {
+            None
+        }
+    }
+
     fn field_type(&self, type_name: &str, field: &str) -> Option<&TypeExpr> {
         self.struct_def(type_name)?
             .fields
@@ -2064,6 +2095,17 @@ fn receiver_type_name(ty: &TypeExpr) -> String {
             }
         }
         TypeExprKind::Path { .. } => type_expr_name(ty).unwrap_or_default(),
+        // `T?` is surface sugar for `Option<T>`; normalize it so payload
+        // receivers resolve their `Option`/`Result` type (v0.5 M23C 107th
+        // slice).
+        TypeExprKind::Option(inner) => {
+            let inner_name = receiver_type_name(inner);
+            if inner_name.is_empty() {
+                String::new()
+            } else {
+                format!("Option<{inner_name}>")
+            }
+        }
         _ => String::new(),
     }
 }

@@ -8718,3 +8718,108 @@ fn bootstrap_loop_match_binding_receiver_fresh_return_reclaim_releases_under_mem
         "sum 5000000\n"
     );
 }
+
+// M23C hundred-and-seventh/eighth slices: proven fresh method calls whose
+// receiver is a payload extraction from an Option sugar annotation (`T?`
+// normalized to `Option<T>`) or a pattern binding of a declared non-generic
+// enum variant constructor call join the fresh-return fixed point;
+// unproven methods and alias returns keep the leak-safe boundary
+// ---------------------------------------------------------------------------
+fn option_sugar_enum_ctor_receiver_fresh_return_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("option_sugar_enum_ctor_receiver_fresh_return_reclaim.tess")
+}
+fn option_sugar_enum_ctor_receiver_fresh_return_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("option_sugar_enum_ctor_receiver_fresh_return_reclaim_memory.tess")
+}
+const OPTION_SUGAR_ENUM_CTOR_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT: &str =
+    "fresh 1 2 3 4 5 6 7\nsafe 21 0 1 12 1 14 1 15\ndone\n";
+#[test]
+fn bootstrap_option_sugar_enum_ctor_receiver_fresh_return_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("option-sugar-enum-ctor-receiver-fresh-return-reclaim");
+    let source = option_sugar_enum_ctor_receiver_fresh_return_reclaim_fixture();
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the option sugar/enum ctor receiver fresh return reclaim fixture"
+        );
+    }
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap option sugar/enum ctor receiver fresh return reclaim build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap option sugar/enum ctor receiver fresh return reclaim app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), OPTION_SUGAR_ENUM_CTOR_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
+}
+#[test]
+fn bootstrap_option_sugar_enum_ctor_receiver_fresh_return_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("option-sugar-enum-ctor-receiver-fresh-return-reclaim-memory");
+    let source = option_sugar_enum_ctor_receiver_fresh_return_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap option sugar/enum ctor receiver fresh return reclaim memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    // 1M iterations bind and discard wrapper results carrying a 32-element
+    // array through option sugar and enum variant constructor receivers;
+    // releasing the object blocks keeps the run under 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 5000000\n"
+    );
+}

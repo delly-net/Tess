@@ -6830,7 +6830,44 @@ fn fresh_receiver_type_name(ty: ast::TypeExpr) -> String {
         case TPath(_, _) => {
             return type_expr_canonical_name(ty);
         }
+        // `T?` is surface sugar for `Option<T>`; normalize it so payload
+        // receivers resolve their `Option`/`Result` type (v0.5 M23C 107th
+        // slice).
+        case TOption(inner) => {
+            let inner_name = fresh_receiver_type_name(inner);
+            if (inner_name == "") {
+                return "";
+            }
+            return "Option<" + inner_name + ">";
+        }
         default => {}
+    }
+    return "";
+}
+
+/// Declared non-generic user enum type of an `Enum::Variant` constructor
+/// call. Built-in `Option`/`Result`, generic enums and unknown variants
+/// yield an empty string and stay unproven (v0.5 M23C 108th slice). Mirrors
+/// `enum_constructor_type_name`.
+fn fresh_enum_constructor_type_name(enums: [MirEnumInfo],
+        qualifier: String, variant: String) -> String {
+    let base = base_type_name(qualifier);
+    if (base == "Option" || base == "Result") {
+        return "";
+    }
+    var i = 0;
+    while (i < enums.len()) {
+        if (enums[i].name == base) {
+            if (enums[i].generics.len() != 0) {
+                return "";
+            }
+            match (enum_variant(enums[i], variant)) {
+                case some(_) => { return base; }
+                case none => {}
+            }
+            return "";
+        }
+        i = i + 1;
     }
     return "";
 }
@@ -7089,7 +7126,15 @@ fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
                             path.segments[path.segments.len() - 2].name;
                         let last =
                             path.segments[path.segments.len() - 1].name;
-                        return fresh_method_return_type(tables.method_returns,
+                        let method_ret = fresh_method_return_type(
+                            tables.method_returns, qualifier, last);
+                        if (method_ret != "") {
+                            return method_ret;
+                        }
+                        // Declared non-generic enum variant constructor call
+                        // `Enum::Variant(payload...)` yields the enum type
+                        // (v0.5 M23C 108th slice).
+                        return fresh_enum_constructor_type_name(enums,
                             qualifier, last);
                     }
                     return "";

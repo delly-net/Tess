@@ -1,0 +1,96 @@
+// v0.5 M23C 107th/108th slice memory fixture: each iteration binds and
+// discards objects returned by wrappers whose receiver is an Option sugar
+// annotation (`T?`) payload extraction or a pattern binding of a declared
+// enum variant constructor call, carrying a 32-element array. Releasing the
+// object blocks, array shells and buffer references keeps 1M iterations
+// under 128 MiB.
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+enum Wrap {
+    Full(Payload),
+    Empty,
+}
+
+struct Holder {
+    pub var opt: Payload?,
+    pub var inner: Payload,
+}
+
+impl Payload {
+    pub fn make(v: Int, tag: Int) -> Payload {
+        return Payload { tag: tag, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+
+    pub fn with_items(self: &Self, v: Int) -> Payload {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+}
+
+impl Holder {
+    pub fn make(v: Int) -> Holder {
+        return Holder {
+            opt: some(Payload::make(v, 2)),
+            inner: Payload::make(v, 3),
+        };
+    }
+}
+
+fn sugar_param(o: Payload?, v: Int) -> Payload {
+    return o.unwrap().with_items(v);
+}
+
+fn sugar_field(h: Holder, v: Int) -> Payload {
+    return h.opt.unwrap().with_items(v);
+}
+
+fn sugar_annotated(h: Holder, v: Int) -> Payload {
+    let o: Payload? = h.opt;
+    return o.unwrap().with_items(v);
+}
+
+fn ctor_match(h: Holder, v: Int) -> Payload {
+    match (Wrap::Full(h.inner)) {
+        case Full(x) => { return x.with_items(v); }
+        case Empty => { return Payload::make(v, 0); }
+    }
+    return Payload::make(v, 0);
+}
+
+fn ctor_local(h: Holder, v: Int) -> Payload {
+    let w = Wrap::Full(h.inner);
+    match (w) {
+        case Full(x) => { return x.with_items(v); }
+        case Empty => { return Payload::make(v, 0); }
+    }
+    return Payload::make(v, 0);
+}
+
+fn main() -> Unit {
+    let seed = Holder::make(0);
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = sugar_param(seed.opt, i);
+        sum += a.tag;
+        sugar_param(seed.opt, i);
+        let b = sugar_field(seed, i);
+        sum += b.tag;
+        sugar_field(seed, i);
+        let c = sugar_annotated(seed, i);
+        sum += c.tag;
+        sugar_annotated(seed, i);
+        let d = ctor_match(seed, i);
+        sum += d.tag;
+        ctor_match(seed, i);
+        let e = ctor_local(seed, i);
+        sum += e.tag;
+        ctor_local(seed, i);
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

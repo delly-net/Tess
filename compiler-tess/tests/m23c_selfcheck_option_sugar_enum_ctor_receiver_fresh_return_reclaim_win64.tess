@@ -1,0 +1,50 @@
+/// M23C hundred-and-seventh/eighth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/option_sugar_enum_ctor_receiver_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 107th/108th slices: proven fresh method calls whose receiver is a\n// payload extraction from an `Option` sugar annotation (`T?` normalized to\n// `Option<T>` on parameters, annotated locals, fields and nested sugar) or a\n// pattern binding of a declared non-generic enum variant constructor call\n// (`Wrap::Full(...)` / `Wrap::Pair(...)`, directly as a `match` scrutinee or\n// through a `let`-inferred local) join the fresh-return fixed point, so\n// callers reclaim the returned temporary object. Unproven methods and alias\n// returns keep the leak-safe boundary.\n\nstruct Inner {\n    pub var value: Int,\n    pub var tag: Int,\n}\n\nenum Wrap {\n    Full(Inner),\n    Pair(Inner, Inner),\n    Empty,\n}\n\nstruct Holder {\n    pub var opt: Inner?,\n    pub var inner: Inner,\n}\n\nimpl Inner {\n    pub fn make(value: Int, tag: Int) -> Inner {\n        return Inner { value: value, tag: tag };\n    }\n\n    pub fn with_tag(self: &Self, tag: Int) -> Inner {\n        return Inner { value: self.value, tag: tag };\n    }\n\n    pub fn passthrough(self: &Self, other: Inner) -> Inner {\n        return other;\n    }\n}\n\nimpl Holder {\n    pub fn make(v: Int) -> Holder {\n        return Holder {\n            opt: some(Inner::make(v, 1)),\n            inner: Inner::make(v, 2),\n        };\n    }\n}\n\nfn via_sugar_param(o: Inner?, v: Int) -> Inner {\n    return o.unwrap().with_tag(v);\n}\n\nfn via_sugar_annotated(v: Int) -> Inner {\n    let o: Inner? = some(Inner::make(v, 0));\n    return o.unwrap().with_tag(v);\n}\n\nfn via_sugar_nested(v: Int) -> Inner {\n    let o: Inner?? = some(some(Inner::make(v, 0)));\n    return o.unwrap().unwrap().with_tag(v);\n}\n\nfn via_sugar_field(h: Holder, v: Int) -> Inner {\n    return h.opt.unwrap().with_tag(v);\n}\n\nfn via_sugar_local(v: Int) -> Inner {\n    let o: Inner? = some(Inner::make(v, 0));\n    let x = o.unwrap();\n    return x.with_tag(v);\n}\n\nfn via_ctor_match(v: Int) -> Inner {\n    match (Wrap::Pair(Inner::make(v, 0), Inner::make(v, 0))) {\n        case Full(x) => { return x.with_tag(v); }\n        case Pair(a, b) => { return a.with_tag(v); }\n        case Empty => { return Inner { value: 0, tag: 0 }; }\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_ctor_local(v: Int) -> Inner {\n    let w = Wrap::Full(Inner::make(v, 0));\n    match (w) {\n        case Full(x) => { return x.with_tag(v); }\n        case Pair(a, b) => { return b.with_tag(v); }\n        case Empty => { return Inner { value: 0, tag: 0 }; }\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_sugar_alias(o: Inner?) -> Inner {\n    return o.unwrap();\n}\n\nfn via_sugar_unproven(o: Inner?, v: Int) -> Inner {\n    return o.unwrap().passthrough(Inner::make(v, 12));\n}\n\nfn via_ctor_match_unproven(v: Int) -> Inner {\n    match (Wrap::Full(Inner::make(v, 13))) {\n        case Full(x) => { return x.passthrough(Inner::make(v, 14)); }\n        case Pair(a, b) => { return a.with_tag(v); }\n        case Empty => { return Inner { value: 0, tag: 0 }; }\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn via_ctor_match_alias(v: Int) -> Inner {\n    match (Wrap::Full(Inner::make(v, 15))) {\n        case Full(x) => { return x; }\n        case Pair(a, b) => { return b.with_tag(v); }\n        case Empty => { return Inner { value: 0, tag: 0 }; }\n    }\n    return Inner { value: 0, tag: 0 };\n}\n\nfn main() -> Unit {\n    let h = Holder::make(10);\n\n    // Option sugar annotations (parameters, annotated locals, fields, nested\n    // sugar and unwrap-derived locals) join the proof: returned objects are\n    // bound and released.\n    let a = via_sugar_param(some(Inner::make(1, 0)), 1);\n    let b = via_sugar_annotated(2);\n    let c = via_sugar_nested(3);\n    let d = via_sugar_field(h, 4);\n    let e = via_sugar_local(5);\n\n    // Declared non-generic enum variant constructor calls (direct `match`\n    // scrutinees and `let`-inferred locals) join the proof.\n    let f = via_ctor_match(6);\n    let g = via_ctor_local(7);\n    print(format(\"fresh {} {} {} {} {} {} {}\\n\", a.tag, b.tag, c.tag,\n        d.tag, e.tag, f.tag, g.tag));\n\n    // Discarded wrapper results release their temporary object blocks too.\n    via_sugar_param(some(Inner::make(20, 0)), 20);\n    via_sugar_field(h, 21);\n    via_ctor_match(22);\n    via_ctor_local(23);\n\n    // Alias returns and unproven methods keep the leak-safe boundary.\n    let s1 = via_sugar_alias(some(Inner::make(21, 0)));\n    let s2 = via_sugar_unproven(some(Inner::make(22, 0)), 1);\n    let s3 = via_ctor_match_unproven(1);\n    let s4 = via_ctor_match_alias(1);\n    print(format(\"safe {} {} {} {} {} {} {} {}\\n\", s1.value, s1.tag,\n        s2.value, s2.tag, s3.value, s3.tag, s4.value, s4.tag));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

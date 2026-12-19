@@ -1,0 +1,152 @@
+// v0.5 M23C 107th/108th slices: proven fresh method calls whose receiver is a
+// payload extraction from an `Option` sugar annotation (`T?` normalized to
+// `Option<T>` on parameters, annotated locals, fields and nested sugar) or a
+// pattern binding of a declared non-generic enum variant constructor call
+// (`Wrap::Full(...)` / `Wrap::Pair(...)`, directly as a `match` scrutinee or
+// through a `let`-inferred local) join the fresh-return fixed point, so
+// callers reclaim the returned temporary object. Unproven methods and alias
+// returns keep the leak-safe boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+enum Wrap {
+    Full(Inner),
+    Pair(Inner, Inner),
+    Empty,
+}
+
+struct Holder {
+    pub var opt: Inner?,
+    pub var inner: Inner,
+}
+
+impl Inner {
+    pub fn make(value: Int, tag: Int) -> Inner {
+        return Inner { value: value, tag: tag };
+    }
+
+    pub fn with_tag(self: &Self, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn passthrough(self: &Self, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+impl Holder {
+    pub fn make(v: Int) -> Holder {
+        return Holder {
+            opt: some(Inner::make(v, 1)),
+            inner: Inner::make(v, 2),
+        };
+    }
+}
+
+fn via_sugar_param(o: Inner?, v: Int) -> Inner {
+    return o.unwrap().with_tag(v);
+}
+
+fn via_sugar_annotated(v: Int) -> Inner {
+    let o: Inner? = some(Inner::make(v, 0));
+    return o.unwrap().with_tag(v);
+}
+
+fn via_sugar_nested(v: Int) -> Inner {
+    let o: Inner?? = some(some(Inner::make(v, 0)));
+    return o.unwrap().unwrap().with_tag(v);
+}
+
+fn via_sugar_field(h: Holder, v: Int) -> Inner {
+    return h.opt.unwrap().with_tag(v);
+}
+
+fn via_sugar_local(v: Int) -> Inner {
+    let o: Inner? = some(Inner::make(v, 0));
+    let x = o.unwrap();
+    return x.with_tag(v);
+}
+
+fn via_ctor_match(v: Int) -> Inner {
+    match (Wrap::Pair(Inner::make(v, 0), Inner::make(v, 0))) {
+        case Full(x) => { return x.with_tag(v); }
+        case Pair(a, b) => { return a.with_tag(v); }
+        case Empty => { return Inner { value: 0, tag: 0 }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_ctor_local(v: Int) -> Inner {
+    let w = Wrap::Full(Inner::make(v, 0));
+    match (w) {
+        case Full(x) => { return x.with_tag(v); }
+        case Pair(a, b) => { return b.with_tag(v); }
+        case Empty => { return Inner { value: 0, tag: 0 }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_sugar_alias(o: Inner?) -> Inner {
+    return o.unwrap();
+}
+
+fn via_sugar_unproven(o: Inner?, v: Int) -> Inner {
+    return o.unwrap().passthrough(Inner::make(v, 12));
+}
+
+fn via_ctor_match_unproven(v: Int) -> Inner {
+    match (Wrap::Full(Inner::make(v, 13))) {
+        case Full(x) => { return x.passthrough(Inner::make(v, 14)); }
+        case Pair(a, b) => { return a.with_tag(v); }
+        case Empty => { return Inner { value: 0, tag: 0 }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn via_ctor_match_alias(v: Int) -> Inner {
+    match (Wrap::Full(Inner::make(v, 15))) {
+        case Full(x) => { return x; }
+        case Pair(a, b) => { return b.with_tag(v); }
+        case Empty => { return Inner { value: 0, tag: 0 }; }
+    }
+    return Inner { value: 0, tag: 0 };
+}
+
+fn main() -> Unit {
+    let h = Holder::make(10);
+
+    // Option sugar annotations (parameters, annotated locals, fields, nested
+    // sugar and unwrap-derived locals) join the proof: returned objects are
+    // bound and released.
+    let a = via_sugar_param(some(Inner::make(1, 0)), 1);
+    let b = via_sugar_annotated(2);
+    let c = via_sugar_nested(3);
+    let d = via_sugar_field(h, 4);
+    let e = via_sugar_local(5);
+
+    // Declared non-generic enum variant constructor calls (direct `match`
+    // scrutinees and `let`-inferred locals) join the proof.
+    let f = via_ctor_match(6);
+    let g = via_ctor_local(7);
+    print(format("fresh {} {} {} {} {} {} {}\n", a.tag, b.tag, c.tag,
+        d.tag, e.tag, f.tag, g.tag));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_sugar_param(some(Inner::make(20, 0)), 20);
+    via_sugar_field(h, 21);
+    via_ctor_match(22);
+    via_ctor_local(23);
+
+    // Alias returns and unproven methods keep the leak-safe boundary.
+    let s1 = via_sugar_alias(some(Inner::make(21, 0)));
+    let s2 = via_sugar_unproven(some(Inner::make(22, 0)), 1);
+    let s3 = via_ctor_match_unproven(1);
+    let s4 = via_ctor_match_alias(1);
+    print(format("safe {} {} {} {} {} {} {} {}\n", s1.value, s1.tag,
+        s2.value, s2.tag, s3.value, s3.tag, s4.value, s4.tag));
+    print("done\n");
+    return;
+}
