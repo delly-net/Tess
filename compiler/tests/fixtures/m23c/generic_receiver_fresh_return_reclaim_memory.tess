@@ -1,0 +1,74 @@
+// v0.5 M23C 113th slice memory fixture: each iteration binds objects returned
+// by wrappers whose receiver resolves through generic argument substitution
+// (`Box<Small>` field/method `-> T`, `Opt<Small>` generic enum match payload)
+// and expands into a Payload carrying a 32-element array. Releasing the
+// returned Payload keeps 1M iterations under 128 MiB; only the small receiver
+// temporaries remain on the leak-safe boundary.
+
+struct Small {
+    pub var tag: Int,
+}
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl Small {
+    pub fn with_tag(self: &Small, tag: Int) -> Small {
+        return Small { tag: tag };
+    }
+
+    pub fn expand(self: &Small, v: Int) -> Payload {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+}
+
+impl<T> Box<T> {
+    pub fn inner(self: &Box<T>) -> T {
+        return self.value;
+    }
+}
+
+enum Opt<T> {
+    Full(T),
+    Empty,
+}
+
+fn generic_method(b: Box<Small>, v: Int) -> Payload {
+    return b.inner().expand(v);
+}
+
+fn generic_field(b: Box<Small>, v: Int) -> Payload {
+    return b.value.expand(v);
+}
+
+fn generic_enum(o: Opt<Small>, v: Int) -> Payload {
+    match (o) {
+        case Full(y) => { return y.expand(v); }
+        case Empty => { return Payload { tag: 0, items: [v, v] }; }
+    }
+}
+
+fn main() -> Unit {
+    let seed = Small { tag: 0 };
+    let boxed: Box<Small> = Box { value: seed };
+    let opt: Opt<Small> = Opt::Full(seed);
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = generic_method(boxed, i);
+        sum += a.tag;
+        let b = generic_field(boxed, i);
+        sum += b.tag;
+        let c = generic_enum(opt, i);
+        sum += c.tag;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

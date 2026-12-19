@@ -1,0 +1,113 @@
+// v0.5 M23C 113th slice: generic struct field/method return type arguments are
+// substituted into receiver type resolution (`Box<Inner>.value` -> `Inner`,
+// `impl<T> Box<T>` `-> T` -> `Inner`) and generic enum `match` payload
+// bindings substitute declared variant payload types (`Opt<Inner>` `Full(T)`
+// -> `Inner`), so proven fresh method calls on those receivers join the
+// fresh-return fixed point and callers reclaim the returned temporary object.
+// Unproven methods and alias returns keep the leak-safe boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+impl Inner {
+    pub fn with_tag(self: &Inner, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn alias_keep(self: &Inner, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn inner(self: &Box<T>) -> T {
+        return self.value;
+    }
+
+    pub fn keep(self: &Box<T>, other: T) -> T {
+        return other;
+    }
+}
+
+enum Opt<T> {
+    Full(T),
+    Empty,
+}
+
+fn via_method(b: Box<Inner>, v: Int) -> Inner {
+    return b.inner().with_tag(v);
+}
+
+fn via_field(b: Box<Inner>, v: Int) -> Inner {
+    return b.value.with_tag(v);
+}
+
+fn via_local(x: Inner, v: Int) -> Inner {
+    let b: Box<Inner> = Box { value: x };
+    return b.inner().with_tag(v);
+}
+
+fn via_local_field(x: Inner, v: Int) -> Inner {
+    let b: Box<Inner> = Box { value: x };
+    let y = b.value;
+    return y.with_tag(v);
+}
+
+fn via_enum(x: Inner, v: Int) -> Inner {
+    let o: Opt<Inner> = Opt::Full(x);
+    match (o) {
+        case Full(y) => { return y.with_tag(v); }
+        case Empty => { return Inner { value: 0, tag: v }; }
+    }
+}
+
+fn via_enum_param(o: Opt<Inner>, x: Inner, v: Int) -> Inner {
+    match (o) {
+        case Full(y) => { return y.with_tag(v); }
+        case Empty => { return x.with_tag(v); }
+    }
+}
+
+fn via_keep_proven(b: Box<Inner>, x: Inner, v: Int) -> Inner {
+    return b.keep(x).with_tag(v);
+}
+
+fn via_alias(b: Box<Inner>, x: Inner) -> Inner {
+    return b.inner().alias_keep(x);
+}
+
+fn main() -> Unit {
+    let seed = Inner { value: 7, tag: 0 };
+    let boxed: Box<Inner> = Box { value: seed };
+    let opt: Opt<Inner> = Opt::Full(seed);
+    let a = via_method(boxed, 1);
+    let b = via_field(boxed, 2);
+    let c = via_local(seed, 3);
+    let d = via_local_field(seed, 4);
+    let e = via_enum(seed, 5);
+    let f = via_enum_param(opt, seed, 6);
+    let g = via_keep_proven(boxed, seed, 7);
+    print(format("fresh {} {} {} {} {} {} {} {}\n", a.tag, b.tag, c.tag,
+        d.tag, e.tag, f.tag, g.tag, a.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_method(boxed, 20);
+    via_field(boxed, 21);
+    via_local(seed, 22);
+    via_local_field(seed, 23);
+    via_enum(seed, 24);
+    via_enum_param(opt, seed, 25);
+    via_keep_proven(boxed, seed, 26);
+
+    // Alias returns keep the leak-safe boundary.
+    let s = via_alias(boxed, seed);
+    print(format("safe {} {}\n", s.value, s.tag));
+    print("done\n");
+    return;
+}

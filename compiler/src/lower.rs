@@ -1129,6 +1129,116 @@ impl DeclInfo {
         expr: &Expr,
         var_types: &HashMap<String, String>,
     ) -> String {
+        let raw = self.expr_receiver_type_name_inner(expr, var_types);
+        self.resolve_receiver_alias_name(raw)
+    }
+
+    /// Resolve a top-level type alias name to its target receiver type
+    /// spelling, following alias chains with a depth cap so cyclic aliases
+    /// fail closed (`type Held = Inner;` -> `Inner`) (v0.5 M23C 114th slice).
+    fn resolve_receiver_alias_name(&self, name: String) -> String {
+        let mut current = name;
+        for _ in 0..8 {
+            let Some(target) = self.aliases.get(&current) else {
+                return current;
+            };
+            let next = self.receiver_type_name_resolved(target, 0);
+            if next.is_empty() || next == current {
+                return current;
+            }
+            current = next;
+        }
+        current
+    }
+
+    /// Canonical receiver type name with top-level type aliases expanded
+    /// through references, arrays, option sugar and alias chains (v0.5 M23C
+    /// 114th slice).
+    fn receiver_type_name_resolved(
+        &self,
+        ty: &TypeExpr,
+        depth: usize,
+    ) -> String {
+        if depth > 8 {
+            return String::new();
+        }
+        match &ty.kind {
+            TypeExprKind::Ref { ty, .. } => {
+                self.receiver_type_name_resolved(ty, depth + 1)
+            }
+            TypeExprKind::Array { elem, .. } => {
+                let inner = self.receiver_type_name_resolved(elem, depth + 1);
+                if inner.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{inner}]")
+                }
+            }
+            TypeExprKind::Option(inner) => {
+                let inner_name =
+                    self.receiver_type_name_resolved(inner, depth + 1);
+                if inner_name.is_empty() {
+                    String::new()
+                } else {
+                    format!("Option<{inner_name}>")
+                }
+            }
+            TypeExprKind::Path { path, args }
+                if args.is_empty() && path.segments.len() == 1 =>
+            {
+                let name = &path.segments[0].name;
+                if let Some(target) = self.aliases.get(name) {
+                    return self.receiver_type_name_resolved(target, depth + 1);
+                }
+                receiver_type_name(ty)
+            }
+            _ => receiver_type_name(ty),
+        }
+    }
+
+    /// Declared generic parameters of the struct/enum named by `base`
+    /// (stripping instantiation arguments and module qualification)
+    /// (v0.5 M23C 113th slice).
+    fn receiver_type_generic_params(&self, base: &str) -> Vec<String> {
+        let base_name = base_type_name(base);
+        let short = base_name.rsplit("::").next().unwrap_or(base_name);
+        if let Some(definition) =
+            self.structs.get(short).or_else(|| self.structs.get(base_name))
+        {
+            return definition.generics.clone();
+        }
+        if let Some(definition) =
+            self.enums.get(short).or_else(|| self.enums.get(base_name))
+        {
+            return definition.generics.clone();
+        }
+        Vec::new()
+    }
+
+    /// Substitute the declared generic parameters of `base` into a member
+    /// type spelling (`Box<Inner>` + `T` -> `Inner`) (v0.5 M23C 113th
+    /// slice). Unknown parameters or missing arguments keep the member
+    /// spelling unchanged.
+    fn substitute_receiver_type(&self, base: &str, member: &str) -> String {
+        if member.is_empty() {
+            return String::new();
+        }
+        let params = self.receiver_type_generic_params(base);
+        if params.is_empty() {
+            return member.to_string();
+        }
+        let args = type_name_generic_args(base);
+        if args.is_empty() {
+            return member.to_string();
+        }
+        substitute_type_name_params(member, &params, &args)
+    }
+
+    fn expr_receiver_type_name_inner(
+        &self,
+        expr: &Expr,
+        var_types: &HashMap<String, String>,
+    ) -> String {
         match &expr.kind {
             ExprKind::Paren(inner) => {
                 self.expr_receiver_type_name(inner, var_types)
@@ -1179,9 +1289,14 @@ impl DeclInfo {
                 if base.is_empty() {
                     return String::new();
                 }
-                self.field_type(&base, &field.name)
+                let member = self
+                    .field_type(&base, &field.name)
                     .map(receiver_type_name)
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                // Generic struct field types substitute the receiver's type
+                // arguments (`Box<Inner>.value` -> `Inner`) (v0.5 M23C 113th
+                // slice).
+                self.substitute_receiver_type(&base, &member)
             }
             ExprKind::Index { target, .. } => {
                 let base = self.expr_receiver_type_name(target, var_types);
@@ -1250,7 +1365,12 @@ impl DeclInfo {
                                 .name
                                 .clone();
                         }
-                        return ret_name;
+                        let qualifier = path.segments
+                            [path.segments.len() - 2]
+                            .name
+                            .as_str();
+                        return self
+                            .substitute_receiver_type(qualifier, &ret_name);
                     }
                     let qualifier =
                         path.segments[path.segments.len() - 2].name.as_str();
@@ -1264,7 +1384,8 @@ impl DeclInfo {
                         if ret_name == "Self" {
                             return qualifier.to_string();
                         }
-                        return ret_name;
+                        return self
+                            .substitute_receiver_type(qualifier, &ret_name);
                     }
                     // Declared non-generic enum variant constructor call
                     // `Enum::Variant(payload...)` yields the enum type (v0.5
@@ -1291,7 +1412,11 @@ impl DeclInfo {
                         if ret_name == "Self" {
                             return base;
                         }
-                        return ret_name;
+                        // Generic method return types substitute the
+                        // receiver's type arguments (`Box<Inner>.inner()` ->
+                        // `Inner`) (v0.5 M23C 113th slice).
+                        return self
+                            .substitute_receiver_type(&base, &ret_name);
                     }
                 }
                 // Zero-argument `unwrap`/`unwrap_err` yield the payload type
@@ -1439,17 +1564,45 @@ impl DeclInfo {
                 _ => None,
             };
         }
-        if trimmed.contains('<') {
+        // Declared generic enums substitute their type arguments into the
+        // matched variant's declared payload types (`Opt<Inner>` `Full(T)` ->
+        // `Inner`) (v0.5 M23C 113th slice).
+        let has_args = trimmed.contains('<');
+        let base = base_type_name(trimmed);
+        let base = base.rsplit("::").next().unwrap_or(base);
+        let definition = self.enums.get(base)?;
+        let args = if has_args {
+            type_name_generic_args(trimmed)
+        } else {
+            Vec::new()
+        };
+        if !definition.generics.is_empty()
+            && args.len() != definition.generics.len()
+        {
             return None;
         }
-        let base = trimmed.rsplit("::").next().unwrap_or(trimmed);
-        let definition = self.enums.get(base)?;
-        if !definition.generics.is_empty() {
+        if definition.generics.is_empty() && has_args {
             return None;
         }
         let (_, payload) =
             definition.variants.iter().find(|(name, _)| name == variant)?;
-        Some(payload.iter().map(receiver_type_name).collect())
+        if definition.generics.is_empty() {
+            Some(payload.iter().map(receiver_type_name).collect())
+        } else {
+            Some(
+                payload
+                    .iter()
+                    .map(|ty| {
+                        let raw = receiver_type_name(ty);
+                        substitute_type_name_params(
+                            &raw,
+                            &definition.generics,
+                            &args,
+                        )
+                    })
+                    .collect(),
+            )
+        }
     }
 
     /// Record conservative receiver types for a `match` pattern against the
@@ -2291,6 +2444,70 @@ fn array_element_type_name(name: &str) -> String {
         return String::new();
     };
     inner.trim().to_string()
+}
+
+/// Top-level generic arguments of a canonical receiver type spelling
+/// (`Box<Inner>` -> `["Inner"]`, `Map<Int,Inner>` -> `["Int","Inner"]`);
+/// non-instantiated spellings yield an empty list (v0.5 M23C 113th slice).
+fn type_name_generic_args(name: &str) -> Vec<String> {
+    let trimmed = name.trim();
+    let Some(open) = trimmed.find('<') else {
+        return Vec::new();
+    };
+    if !trimmed.ends_with('>') || open + 1 >= trimmed.len() {
+        return Vec::new();
+    }
+    let body = &trimmed[open + 1..trimmed.len() - 1];
+    split_top_level_generic_args(body)
+        .into_iter()
+        .map(|arg| arg.to_string())
+        .collect()
+}
+
+/// Replace whole identifier tokens matching declared generic parameter names
+/// with the corresponding instantiated type arguments while leaving other
+/// text intact (`T` -> `Inner`, `[T]` -> `[Inner]`, `Box<T>` ->
+/// `Box<Inner>`) (v0.5 M23C 113th slice).
+fn substitute_type_name_params(
+    text: &str,
+    params: &[String],
+    args: &[String],
+) -> String {
+    if params.is_empty() || args.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut token = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            token.push(ch);
+            continue;
+        }
+        if !token.is_empty() {
+            push_substituted_token(&mut out, &token, params, args);
+            token.clear();
+        }
+        out.push(ch);
+    }
+    if !token.is_empty() {
+        push_substituted_token(&mut out, &token, params, args);
+    }
+    out
+}
+
+fn push_substituted_token(
+    out: &mut String,
+    token: &str,
+    params: &[String],
+    args: &[String],
+) {
+    if let Some(index) = params.iter().position(|param| param == token) {
+        if let Some(arg) = args.get(index) {
+            out.push_str(arg);
+            return;
+        }
+    }
+    out.push_str(token);
 }
 
 /// `"Option"`/`"Result"` base name for an enum value or reference to one
@@ -4399,9 +4616,19 @@ impl<'a> Lowerer<'a> {
                 .variants
                 .iter()
                 .find(|(name, _)| name == variant)?;
+            // Substitute the enum's generic arguments from the scrutinee's
+            // canonical MIR name so payload bindings on generic enums get
+            // their instantiated types (`Opt<Inner>` `Full(T)` -> `Inner`)
+            // (v0.5 M23C 113th slice).
+            let mut subst = self.generic_subst.clone();
+            if let Some(args) = canonical_type_args(enum_name) {
+                for (generic, arg) in definition.generics.iter().zip(args) {
+                    subst.insert(generic.clone(), arg);
+                }
+            }
             return payload
                 .iter()
-                .map(|ty| self.resolve_type_expr(ty))
+                .map(|ty| self.resolve_type_expr_subst(ty, &subst))
                 .collect::<Result<Vec<_>, _>>()
                 .ok();
         }

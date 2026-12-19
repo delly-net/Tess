@@ -1,0 +1,130 @@
+// v0.5 M23C 114th slice: top-level type aliases resolve to their target
+// receiver type (`Held` -> `Inner`, alias chains, alias to array/box/Result
+// payload) so proven fresh method calls on alias-typed parameters, annotated or
+// inferred locals, fields, array elements, generic boxes and match payload
+// bindings join the fresh-return fixed point and callers reclaim the returned
+// temporary object. Unproven methods and alias returns keep the leak-safe
+// boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+impl Inner {
+    pub fn with_tag(self: &Inner, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn alias_keep(self: &Inner, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+type Held = Inner;
+type HeldAlias = Held;
+type HeldList = [Inner];
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn inner(self: &Box<T>) -> T {
+        return self.value;
+    }
+}
+
+type HeldBox = Box<Inner>;
+
+struct Holder {
+    pub var item: Held,
+    pub var items: HeldList,
+}
+
+fn via_alias_param(x: Held, v: Int) -> Inner {
+    return x.with_tag(v);
+}
+
+fn via_alias_chain(x: HeldAlias, v: Int) -> Inner {
+    return x.with_tag(v);
+}
+
+fn via_alias_local(x: Inner, v: Int) -> Inner {
+    let y: Held = x;
+    return y.with_tag(v);
+}
+
+fn via_alias_inferred(x: Held, v: Int) -> Inner {
+    let y = x;
+    return y.with_tag(v);
+}
+
+fn via_alias_field(h: Holder, v: Int) -> Inner {
+    return h.item.with_tag(v);
+}
+
+fn via_alias_list_field(h: Holder, v: Int) -> Inner {
+    return h.items[0].with_tag(v);
+}
+
+fn via_alias_list(xs: HeldList, v: Int) -> Inner {
+    return xs[0].with_tag(v);
+}
+
+fn via_alias_box(b: HeldBox, v: Int) -> Inner {
+    return b.inner().with_tag(v);
+}
+
+fn via_alias_match(r: Result<Held, Int>, v: Int) -> Inner {
+    match (r) {
+        case ok(x) => { return x.with_tag(v); }
+        case err(e) => { return Inner { value: e, tag: v }; }
+    }
+}
+
+fn via_alias_array_local(x: Inner, v: Int) -> Inner {
+    let xs: HeldList = [x];
+    return xs[0].with_tag(v);
+}
+
+fn via_alias_boundary(x: Held, y: Inner) -> Inner {
+    return x.alias_keep(y);
+}
+
+fn main() -> Unit {
+    let seed = Inner { value: 9, tag: 0 };
+    let holder = Holder { item: seed, items: [seed] };
+    let boxed: HeldBox = Box { value: seed };
+    let result: Result<Held, Int> = ok(seed);
+    let a = via_alias_param(seed, 1);
+    let b = via_alias_chain(seed, 2);
+    let c = via_alias_local(seed, 3);
+    let d = via_alias_inferred(seed, 4);
+    let e = via_alias_field(holder, 5);
+    let f = via_alias_list_field(holder, 6);
+    let g = via_alias_list([seed], 7);
+    let h = via_alias_box(boxed, 8);
+    let i = via_alias_match(result, 9);
+    let j = via_alias_array_local(seed, 10);
+    print(format("fresh {} {} {} {} {} {} {} {} {} {} {}\n", a.tag, b.tag,
+        c.tag, d.tag, e.tag, f.tag, g.tag, h.tag, i.tag, j.tag, a.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_alias_param(seed, 20);
+    via_alias_chain(seed, 21);
+    via_alias_local(seed, 22);
+    via_alias_inferred(seed, 23);
+    via_alias_field(holder, 24);
+    via_alias_list_field(holder, 25);
+    via_alias_list([seed], 26);
+    via_alias_box(boxed, 27);
+    via_alias_match(result, 28);
+    via_alias_array_local(seed, 29);
+
+    // Alias returns keep the leak-safe boundary.
+    let s = via_alias_boundary(seed, Inner { value: 3, tag: 4 });
+    print(format("safe {} {}\n", s.value, s.tag));
+    print("done\n");
+    return;
+}
