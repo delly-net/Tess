@@ -1104,6 +1104,39 @@ pub fn type_expr_canonical_name(ty: ast::TypeExpr) -> String {
             }
             return name + "<" + args_text + ">";
         }
+        // Composite type arguments (`T?` Option sugar, `[T]` arrays and
+        // `fn(...) -> T` pointers) inside generic instantiations canonicalize
+        // through the same receiver spellings (`Box<Inner?>` ->
+        // `Box<Option<Inner>>`, `Box<[Inner]>` -> `Box<[Inner]>`, v0.5 M23C
+        // 127th slice).
+        case TArray(elem) => {
+            let inner = type_expr_canonical_name(elem);
+            if (inner == "") {
+                return "";
+            }
+            return "[" + inner + "]";
+        }
+        case TArrayN(elem, _) => {
+            let inner = type_expr_canonical_name(elem);
+            if (inner == "") {
+                return "";
+            }
+            return "[" + inner + "]";
+        }
+        case TOption(inner) => {
+            let inner_name = type_expr_canonical_name(inner);
+            if (inner_name == "") {
+                return "";
+            }
+            return "Option<" + inner_name + ">";
+        }
+        case TFn(_, ret) => {
+            let ret_name = type_expr_canonical_name(ret);
+            if (ret_name == "") {
+                return "";
+            }
+            return "fn()->" + ret_name;
+        }
         default => { return ""; }
     }
 }
@@ -7052,6 +7085,51 @@ fn fresh_array_method_return_type_name(base: String, method_name: String,
     if (method_name == "slice" && args_len == 2) {
         return base.trim();
     }
+    // Scalar/boolean predicates feed generic inference and receiver chains
+    // (v0.5 M23C 129th slice).
+    if (method_name == "len" && args_len == 0) {
+        return "Int";
+    }
+    if ((method_name == "is_empty" && args_len == 0)
+        || (method_name == "contains" && args_len == 1)) {
+        return "Bool";
+    }
+    return "";
+}
+
+/// Receiver type of built-in `String` methods: scalar/boolean predicates,
+/// `String` transforms, `Option<Int>` (`parse_int`) and `[String]` splits
+/// (v0.5 M23C 128th slice). Mirrors
+/// `string_method_receiver_result_type`.
+fn fresh_string_method_return_type_name(base: String,
+        method_name: String, args_len: Int) -> String {
+    let t = base.trim();
+    let b = base_type_name(t);
+    if (b != "String" && b != "string") {
+        return "";
+    }
+    if (method_name == "len" && args_len == 0) {
+        return "Int";
+    }
+    if (method_name == "is_empty" && args_len == 0) {
+        return "Bool";
+    }
+    if ((method_name == "contains" || method_name == "starts_with"
+            || method_name == "ends_with") && args_len == 1) {
+        return "Bool";
+    }
+    if ((method_name == "split" && args_len == 1)
+        || (method_name == "chars" && args_len == 0)) {
+        return "[String]";
+    }
+    if ((method_name == "trim" || method_name == "to_upper"
+            || method_name == "to_lower" || method_name == "to_string")
+        && args_len == 0) {
+        return "String";
+    }
+    if (method_name == "parse_int" && args_len == 0) {
+        return "Option<Int>";
+    }
     return "";
 }
 
@@ -7106,6 +7184,14 @@ fn fresh_vec_call_receiver_result_type(function: String, args_len: Int,
     }
     if (function == "slice" && args_len == 3) {
         return receiver_ty.trim();
+    }
+    // Scalar/boolean predicates mirror the array methods (v0.5 M23C 129th
+    // slice).
+    if (function == "len" && args_len == 1) {
+        return "Int";
+    }
+    if (function == "contains" && args_len == 2) {
+        return "Bool";
     }
     return "";
 }
@@ -8372,6 +8458,14 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                 enums);
             if (option_ret != "") {
                 return option_ret;
+            }
+            // Built-in `String` methods yield typed receivers (`len` ->
+            // `Int`, `parse_int` -> `Option<Int>`, `chars`/`split` ->
+            // `[String]`, v0.5 M23C 128th slice).
+            let string_ret = fresh_string_method_return_type_name(base,
+                method.name, args.len());
+            if (string_ret != "") {
+                return string_ret;
             }
             // Zero-argument `unwrap`/`unwrap_err` yield the payload type of
             // a known `Option`/`Result` receiver type or of a fresh

@@ -1,0 +1,50 @@
+// v0.5 M23C 129th slice memory fixture: each iteration binds a Payload
+// returned through `Box::wrap(xs.len()).inflate(1)` and
+// `Box::wrap(vec::len(xs)).inflate(1)` whose receivers resolve via the
+// built-in array/`std::vec` scalar return types (`Int`); releasing the
+// returned Payload keeps 1M iterations under 128 MiB.
+
+import std::vec;
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn inflate(self: &Box<T>, tag: Int) -> Payload {
+        return Payload { tag: tag, items: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] };
+    }
+}
+
+fn len_payload() -> Payload {
+    let xs = [1, 2, 3];
+    return Box::wrap(xs.len()).inflate(1);
+}
+
+fn vec_len_payload() -> Payload {
+    let xs = [1, 2, 3];
+    return Box::wrap(vec::len(xs)).inflate(1);
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = len_payload();
+        sum += a.tag;
+        let b = vec_len_payload();
+        sum += b.tag;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

@@ -1,0 +1,40 @@
+// v0.5 M23C 128th slice memory fixture: each iteration binds a Payload
+// returned through `Box::wrap(s.len()).inflate(1)` whose receiver resolves via
+// the built-in `String::len` return type (`Int`); releasing the returned
+// Payload keeps 1M iterations under 128 MiB.
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn inflate(self: &Box<T>, tag: Int) -> Payload {
+        return Payload { tag: tag, items: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] };
+    }
+}
+
+fn len_payload(s: String) -> Payload {
+    return Box::wrap(s.len()).inflate(1);
+}
+
+fn main() -> Unit {
+    let s = "abcdef";
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = len_payload(s);
+        sum += a.tag;
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

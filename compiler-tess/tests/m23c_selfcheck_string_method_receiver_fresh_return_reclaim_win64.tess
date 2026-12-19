@@ -1,0 +1,50 @@
+/// M23C hundred-and-twenty-eighth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/string_method_receiver_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 128th slice: built-in `String` method return types (`len` ->\n// `Int`, predicates -> `Bool`, `split`/`chars` -> `[String]`, transforms ->\n// `String`, `parse_int` -> `Option<Int>`) feed generic argument inference, so\n// proven fresh wrapper methods on `Box::wrap(s.method())` receivers join the\n// fresh-return fixed point and callers reclaim the returned temporary object.\n// Non-string receivers, unproven methods and alias returns keep the leak-safe\n// boundary.\n\nstruct Box<T> {\n    pub var value: T,\n}\n\nimpl<T> Box<T> {\n    pub fn wrap(value: T) -> Box<T> {\n        return Box { value: value };\n    }\n\n    pub fn rewrap(self: &Box<T>) -> Box<T> {\n        return Box { value: self.value };\n    }\n}\n\nfn b2i(b: Bool) -> Int {\n    if (b) {\n        return 1;\n    }\n    return 0;\n}\n\nfn wrap_len(s: String) -> Box<Int> {\n    return Box::wrap(s.len()).rewrap();\n}\n\nfn wrap_contains(s: String) -> Box<Bool> {\n    return Box::wrap(s.contains(\"a\")).rewrap();\n}\n\nfn wrap_starts(s: String) -> Box<Bool> {\n    return Box::wrap(s.starts_with(\"a\")).rewrap();\n}\n\nfn wrap_ends(s: String) -> Box<Bool> {\n    return Box::wrap(s.ends_with(\"c\")).rewrap();\n}\n\nfn wrap_split(s: String) -> Box<[String]> {\n    return Box::wrap(s.split(\",\")).rewrap();\n}\n\nfn wrap_chars(s: String) -> Box<[String]> {\n    return Box::wrap(s.chars()).rewrap();\n}\n\nfn wrap_trim(s: String) -> Box<String> {\n    return Box::wrap(s.trim()).rewrap();\n}\n\nfn wrap_upper(s: String) -> Box<String> {\n    return Box::wrap(s.to_upper()).rewrap();\n}\n\nfn wrap_lower(s: String) -> Box<String> {\n    return Box::wrap(s.to_lower()).rewrap();\n}\n\nfn wrap_str(s: String) -> Box<String> {\n    return Box::wrap(s.to_string()).rewrap();\n}\n\nfn wrap_parse(s: String) -> Box<Int> {\n    return Box::wrap(s.parse_int().unwrap()).rewrap();\n}\n\nfn wrap_unknown(v: Int) -> Box<String> {\n    return Box::wrap(v.to_string()).rewrap();\n}\n\nfn main() -> Unit {\n    let s = \"a,b,c\";\n    let a = wrap_len(s);\n    let b = wrap_contains(s);\n    let c = wrap_starts(s);\n    let d = wrap_ends(s);\n    let f = wrap_split(s);\n    let g = wrap_chars(s);\n    let h = wrap_trim(\"  hi  \");\n    let i = wrap_upper(\"ab\");\n    let j = wrap_lower(\"AB\");\n    let k = wrap_str(\"xyz\");\n    let l = wrap_parse(\"42\");\n    print(format(\"fresh {} {} {} {} {} {} {} {} {} {} {}\\n\", a.value,\n        b2i(b.value), b2i(c.value), b2i(d.value),\n        f.value.len(), g.value.len(), h.value.len(), i.value.len(),\n        j.value.len(), k.value.len(), l.value));\n\n    // Discarded wrapper results release their temporary object blocks too.\n    wrap_len(s);\n    wrap_contains(s);\n    wrap_split(s);\n    wrap_chars(s);\n    wrap_trim(s);\n    wrap_parse(\"7\");\n\n    // Unproven primitive receiver keeps the leak-safe boundary.\n    let u = wrap_unknown(5);\n    print(format(\"unknown {}\\n\", u.value.len()));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

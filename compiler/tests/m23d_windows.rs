@@ -10666,3 +10666,306 @@ fn bootstrap_map_transfer_alias_boundary_releases_under_memory_cap() {
         "sum 4000000\n"
     );
 }
+
+// M23C hundred-and-twenty-seventh slice: composite type arguments (`T?` Option sugar, `[T]` arrays and `fn(...) -> T` pointers) inside generic instantiations canonicalize their receiver type spelling (`Box<Inner?>` -> `Box<Option<Inner>>`, `Box<[Inner]>` -> `Box<[Inner]>`) so generic field/method substitution resolves nested receivers and proven fresh method calls join the fresh-return fixed point; unproven methods and alias returns keep the leak-safe boundary
+// ---------------------------------------------------------------------------
+fn composite_generic_arg_receiver_fresh_return_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("composite_generic_arg_receiver_fresh_return_reclaim.tess")
+}
+fn composite_generic_arg_receiver_fresh_return_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("composite_generic_arg_receiver_fresh_return_reclaim_memory.tess")
+}
+const COMPOSITE_GENERIC_ARG_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT: &str =
+    "fresh 1 2 3 4 5 6 7 8 7\nsafe 3 4\ndone\n";
+#[test]
+fn bootstrap_composite_generic_arg_receiver_fresh_return_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("composite_generic_arg_receiver_fresh_return_reclaim-fresh-return-reclaim");
+    let source = composite_generic_arg_receiver_fresh_return_reclaim_fixture();
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the composite_generic_arg_receiver_fresh_return_reclaim fresh return reclaim fixture"
+        );
+    }
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap composite_generic_arg_receiver_fresh_return_reclaim fresh return reclaim build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap composite_generic_arg_receiver_fresh_return_reclaim fresh return reclaim app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), COMPOSITE_GENERIC_ARG_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
+}
+#[test]
+fn bootstrap_composite_generic_arg_receiver_fresh_return_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("composite_generic_arg_receiver_fresh_return_reclaim-fresh-return-reclaim-memory");
+    let source = composite_generic_arg_receiver_fresh_return_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap composite_generic_arg_receiver_fresh_return_reclaim fresh return reclaim memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    // 1M iterations bind two Payload objects carrying 32-element arrays
+// through composite_generic_arg_receiver_fresh_return_reclaim receivers; releasing the object blocks keeps the run
+// under 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 2000000\n"
+    );
+}
+
+// M23C hundred-and-twenty-eighth slice: built-in `String` method return types (`len`/predicates/`split`/`chars`/transforms/`parse_int`) feed generic argument inference so proven fresh method calls on `Box::wrap(s.method())` receivers join the fresh-return fixed point; non-string receivers, unproven methods and alias returns keep the leak-safe boundary
+// ---------------------------------------------------------------------------
+fn string_method_receiver_fresh_return_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("string_method_receiver_fresh_return_reclaim.tess")
+}
+fn string_method_receiver_fresh_return_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("string_method_receiver_fresh_return_reclaim_memory.tess")
+}
+const STRING_METHOD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT: &str =
+    "fresh 5 1 1 1 3 5 2 2 2 3 42\nunknown 1\ndone\n";
+#[test]
+fn bootstrap_string_method_receiver_fresh_return_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("string_method_receiver_fresh_return_reclaim-fresh-return-reclaim");
+    let source = string_method_receiver_fresh_return_reclaim_fixture();
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the string_method_receiver_fresh_return_reclaim fresh return reclaim fixture"
+        );
+    }
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap string_method_receiver_fresh_return_reclaim fresh return reclaim build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap string_method_receiver_fresh_return_reclaim fresh return reclaim app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), STRING_METHOD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
+}
+#[test]
+fn bootstrap_string_method_receiver_fresh_return_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("string_method_receiver_fresh_return_reclaim-fresh-return-reclaim-memory");
+    let source = string_method_receiver_fresh_return_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap string_method_receiver_fresh_return_reclaim fresh return reclaim memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    // 1M iterations bind and discard results carrying a 32-element array
+// through string_method_receiver_fresh_return_reclaim receivers; releasing the object blocks keeps the run
+// under 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 1000000\n"
+    );
+}
+
+// M23C hundred-and-twenty-ninth slice: built-in array and `std::vec` scalar/boolean return methods (`len`/`is_empty`/`contains`) feed generic argument inference so proven fresh method calls on `Box::wrap(...)` receivers join the fresh-return fixed point; non-array receivers, unproven methods and alias returns keep the leak-safe boundary
+// ---------------------------------------------------------------------------
+fn array_scalar_method_receiver_fresh_return_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("array_scalar_method_receiver_fresh_return_reclaim.tess")
+}
+fn array_scalar_method_receiver_fresh_return_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("array_scalar_method_receiver_fresh_return_reclaim_memory.tess")
+}
+const ARRAY_SCALAR_METHOD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT: &str =
+    "fresh 3 0 1 3 0\nempty 1\nunknown 1\ndone\n";
+#[test]
+fn bootstrap_array_scalar_method_receiver_fresh_return_reclaim_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("array_scalar_method_receiver_fresh_return_reclaim-fresh-return-reclaim");
+    let source = array_scalar_method_receiver_fresh_return_reclaim_fixture();
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the array_scalar_method_receiver_fresh_return_reclaim fresh return reclaim fixture"
+        );
+    }
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap array_scalar_method_receiver_fresh_return_reclaim fresh return reclaim build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap array_scalar_method_receiver_fresh_return_reclaim fresh return reclaim app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), ARRAY_SCALAR_METHOD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
+}
+#[test]
+fn bootstrap_array_scalar_method_receiver_fresh_return_reclaim_releases_under_memory_cap() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = temp_dir("array_scalar_method_receiver_fresh_return_reclaim-fresh-return-reclaim-memory");
+    let source = array_scalar_method_receiver_fresh_return_reclaim_memory_fixture();
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap array_scalar_method_receiver_fresh_return_reclaim fresh return reclaim memory build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    // 1M iterations bind and discard results carrying a 32-element array
+// through array_scalar_method_receiver_fresh_return_reclaim receivers; releasing the object blocks keeps the run
+// under 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 2000000\n"
+    );
+}

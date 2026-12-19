@@ -1,0 +1,81 @@
+// v0.5 M23C 129th slice: built-in array and `std::vec` scalar/boolean return
+// methods (`len` -> `Int`, `is_empty`/`contains` -> `Bool`) feed generic
+// argument inference, so proven fresh wrapper methods on `Box::wrap(...)`
+// receivers join the fresh-return fixed point and callers reclaim the
+// returned temporary object. Non-array receivers, unproven methods and alias
+// returns keep the leak-safe boundary.
+
+import std::vec;
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn rewrap(self: &Box<T>) -> Box<T> {
+        return Box { value: self.value };
+    }
+}
+
+fn b2i(b: Bool) -> Int {
+    if (b) {
+        return 1;
+    }
+    return 0;
+}
+
+fn wrap_len(xs: [Int]) -> Box<Int> {
+    return Box::wrap(xs.len()).rewrap();
+}
+
+fn wrap_empty(xs: [Int]) -> Box<Bool> {
+    return Box::wrap(xs.is_empty()).rewrap();
+}
+
+fn wrap_contains(xs: [Int], v: Int) -> Box<Bool> {
+    return Box::wrap(xs.contains(v)).rewrap();
+}
+
+fn wrap_vec_len(xs: [Int]) -> Box<Int> {
+    return Box::wrap(vec::len(xs)).rewrap();
+}
+
+fn wrap_vec_contains(xs: [Int], v: Int) -> Box<Bool> {
+    return Box::wrap(vec::contains(xs, v)).rewrap();
+}
+
+fn wrap_unknown(v: Int) -> Box<String> {
+    return Box::wrap(v.to_string()).rewrap();
+}
+
+fn main() -> Unit {
+    let xs = [10, 20, 30];
+    let a = wrap_len(xs);
+    let b = wrap_empty(xs);
+    let c = wrap_contains(xs, 20);
+    let d = wrap_vec_len(xs);
+    let e = wrap_vec_contains(xs, 99);
+    print(format("fresh {} {} {} {} {}\n", a.value, b2i(b.value),
+        b2i(c.value), d.value, b2i(e.value)));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    wrap_len(xs);
+    wrap_empty(xs);
+    wrap_contains(xs, 10);
+    wrap_vec_len(xs);
+    wrap_vec_contains(xs, 20);
+
+    let empty: [Int] = [];
+    let z = wrap_empty(empty);
+    print(format("empty {}\n", b2i(z.value)));
+
+    // Unproven primitive receiver keeps the leak-safe boundary.
+    let u = wrap_unknown(5);
+    print(format("unknown {}\n", u.value.len()));
+    print("done\n");
+    return;
+}

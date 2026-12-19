@@ -1577,6 +1577,17 @@ impl DeclInfo {
                 if !option_result.is_empty() {
                     return option_result;
                 }
+                // Built-in `String` methods yield typed receivers (`len` ->
+                // `Int`, `parse_int` -> `Option<Int>`, `chars`/`split` ->
+                // `[String]`, v0.5 M23C 128th slice).
+                let string_result = string_method_receiver_result_type(
+                    &base,
+                    &method.name,
+                    args.len(),
+                );
+                if !string_result.is_empty() {
+                    return string_result;
+                }
                 // Zero-argument `unwrap`/`unwrap_err` yield the payload type
                 // of a known `Option`/`Result` receiver type or of a fresh
                 // temporary constructor payload expression (v0.5 M23C
@@ -2935,6 +2946,21 @@ fn type_expr_name(ty: &TypeExpr) -> Option<String> {
                 ))
             }
         }
+        // Composite type arguments (`T?` Option sugar, `[T]` arrays and
+        // `fn(...) -> T` pointers) inside generic instantiations canonicalize
+        // through the same receiver spellings (`Box<Inner?>` ->
+        // `Box<Option<Inner>>`, `Box<[Inner]>` -> `Box<[Inner]>`, v0.5 M23C
+        // 127th slice).
+        TypeExprKind::Array { .. }
+        | TypeExprKind::Option(_)
+        | TypeExprKind::Fn { .. } => {
+            let name = receiver_type_name(ty);
+            if name.is_empty() {
+                None
+            } else {
+                Some(name)
+            }
+        }
         _ => None,
     }
 }
@@ -3089,12 +3115,43 @@ fn array_method_receiver_result_type(
     match (method, args_len) {
         ("get", 1) | ("pop", 0) => format!("Option<{elem}>"),
         ("slice", 2) => base.trim().to_string(),
+        ("len", 0) => "Int".to_string(),
+        ("is_empty", 0) | ("contains", 1) => "Bool".to_string(),
         _ => String::new(),
     }
 }
 
-/// Receiver type of `std::vec::{get,pop,slice}` module-qualified calls,
-/// mirroring the array method forms (v0.5 M23C 115th slice).
+/// Receiver type of built-in `String` methods: scalar/boolean predicates,
+/// `String` transforms, `Option<Int>` (`parse_int`) and `[String]` splits
+/// (v0.5 M23C 128th slice). Non-string receivers and mismatched argument
+/// counts stay empty.
+fn string_method_receiver_result_type(
+    base: &str,
+    method: &str,
+    args_len: usize,
+) -> String {
+    let trimmed = base.trim();
+    let base_name = base_type_name(trimmed);
+    if base_name != "String" && base_name != "string" {
+        return String::new();
+    }
+    match (method, args_len) {
+        ("len", 0) => "Int".to_string(),
+        ("is_empty", 0) => "Bool".to_string(),
+        ("contains", 1) | ("starts_with", 1) | ("ends_with", 1) => {
+            "Bool".to_string()
+        }
+        ("split", 1) | ("chars", 0) => "[String]".to_string(),
+        ("trim", 0) | ("to_upper", 0) | ("to_lower", 0) | ("to_string", 0) => {
+            "String".to_string()
+        }
+        ("parse_int", 0) => "Option<Int>".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Receiver type of `std::vec::{get,pop,slice,len,contains}` module-qualified
+/// calls, mirroring the array method forms (v0.5 M23C 115th/129th slices).
 fn vec_call_receiver_result_type(
     function: &str,
     args_len: usize,
@@ -3107,6 +3164,8 @@ fn vec_call_receiver_result_type(
     match (function, args_len) {
         ("get", 2) | ("pop", 1) => format!("Option<{elem}>"),
         ("slice", 3) => receiver_ty.trim().to_string(),
+        ("len", 1) => "Int".to_string(),
+        ("contains", 2) => "Bool".to_string(),
         _ => String::new(),
     }
 }

@@ -1,0 +1,109 @@
+// v0.5 M23C 128th slice: built-in `String` method return types (`len` ->
+// `Int`, predicates -> `Bool`, `split`/`chars` -> `[String]`, transforms ->
+// `String`, `parse_int` -> `Option<Int>`) feed generic argument inference, so
+// proven fresh wrapper methods on `Box::wrap(s.method())` receivers join the
+// fresh-return fixed point and callers reclaim the returned temporary object.
+// Non-string receivers, unproven methods and alias returns keep the leak-safe
+// boundary.
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn rewrap(self: &Box<T>) -> Box<T> {
+        return Box { value: self.value };
+    }
+}
+
+fn b2i(b: Bool) -> Int {
+    if (b) {
+        return 1;
+    }
+    return 0;
+}
+
+fn wrap_len(s: String) -> Box<Int> {
+    return Box::wrap(s.len()).rewrap();
+}
+
+fn wrap_contains(s: String) -> Box<Bool> {
+    return Box::wrap(s.contains("a")).rewrap();
+}
+
+fn wrap_starts(s: String) -> Box<Bool> {
+    return Box::wrap(s.starts_with("a")).rewrap();
+}
+
+fn wrap_ends(s: String) -> Box<Bool> {
+    return Box::wrap(s.ends_with("c")).rewrap();
+}
+
+fn wrap_split(s: String) -> Box<[String]> {
+    return Box::wrap(s.split(",")).rewrap();
+}
+
+fn wrap_chars(s: String) -> Box<[String]> {
+    return Box::wrap(s.chars()).rewrap();
+}
+
+fn wrap_trim(s: String) -> Box<String> {
+    return Box::wrap(s.trim()).rewrap();
+}
+
+fn wrap_upper(s: String) -> Box<String> {
+    return Box::wrap(s.to_upper()).rewrap();
+}
+
+fn wrap_lower(s: String) -> Box<String> {
+    return Box::wrap(s.to_lower()).rewrap();
+}
+
+fn wrap_str(s: String) -> Box<String> {
+    return Box::wrap(s.to_string()).rewrap();
+}
+
+fn wrap_parse(s: String) -> Box<Int> {
+    return Box::wrap(s.parse_int().unwrap()).rewrap();
+}
+
+fn wrap_unknown(v: Int) -> Box<String> {
+    return Box::wrap(v.to_string()).rewrap();
+}
+
+fn main() -> Unit {
+    let s = "a,b,c";
+    let a = wrap_len(s);
+    let b = wrap_contains(s);
+    let c = wrap_starts(s);
+    let d = wrap_ends(s);
+    let f = wrap_split(s);
+    let g = wrap_chars(s);
+    let h = wrap_trim("  hi  ");
+    let i = wrap_upper("ab");
+    let j = wrap_lower("AB");
+    let k = wrap_str("xyz");
+    let l = wrap_parse("42");
+    print(format("fresh {} {} {} {} {} {} {} {} {} {} {}\n", a.value,
+        b2i(b.value), b2i(c.value), b2i(d.value),
+        f.value.len(), g.value.len(), h.value.len(), i.value.len(),
+        j.value.len(), k.value.len(), l.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    wrap_len(s);
+    wrap_contains(s);
+    wrap_split(s);
+    wrap_chars(s);
+    wrap_trim(s);
+    wrap_parse("7");
+
+    // Unproven primitive receiver keeps the leak-safe boundary.
+    let u = wrap_unknown(5);
+    print(format("unknown {}\n", u.value.len()));
+    print("done\n");
+    return;
+}

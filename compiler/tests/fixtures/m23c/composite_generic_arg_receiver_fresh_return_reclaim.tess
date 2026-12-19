@@ -1,0 +1,114 @@
+// v0.5 M23C 127th slice: composite type arguments (`T?` Option sugar, `[T]`
+// arrays and `fn(...) -> T` pointers) inside generic instantiations
+// canonicalize their receiver type spelling (`Box<Inner?>` ->
+// `Box<Option<Inner>>`, `Box<[Inner]>` -> `Box<[Inner]>`), so generic
+// field/method substitution resolves nested receivers and proven fresh method
+// calls join the fresh-return fixed point. Unknown/nested mismatches, unproven
+// methods and alias returns keep the leak-safe boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+impl Inner {
+    pub fn with_tag(self: &Inner, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn alias_keep(self: &Inner, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn inner(self: &Box<T>) -> T {
+        return self.value;
+    }
+}
+
+fn wrap_maybe(x: Inner) -> Box<Inner?> {
+    return Box { value: some(x) };
+}
+
+fn wrap_array(x: Inner) -> Box<[Inner]> {
+    return Box { value: [x] };
+}
+
+fn via_param(b: Box<Inner?>, v: Int) -> Inner {
+    return b.value.unwrap().with_tag(v);
+}
+
+fn via_param_method(b: Box<Inner?>, v: Int) -> Inner {
+    return b.inner().unwrap().with_tag(v);
+}
+
+fn via_return(x: Inner, v: Int) -> Inner {
+    return wrap_maybe(x).value.unwrap().with_tag(v);
+}
+
+fn via_return_method(x: Inner, v: Int) -> Inner {
+    return wrap_maybe(x).inner().unwrap().with_tag(v);
+}
+
+fn via_array_param(b: Box<[Inner]>, v: Int) -> Inner {
+    return b.value[0].with_tag(v);
+}
+
+fn via_array_return(x: Inner, v: Int) -> Inner {
+    return wrap_array(x).value[0].with_tag(v);
+}
+
+fn via_nested(b: Box<Box<Inner?>>, v: Int) -> Inner {
+    return b.value.value.unwrap().with_tag(v);
+}
+
+fn via_local(x: Inner, v: Int) -> Inner {
+    let m: Box<Inner?> = Box { value: some(x) };
+    return m.value.unwrap().with_tag(v);
+}
+
+fn via_boundary(b: Box<Inner?>, other: Inner, v: Int) -> Inner {
+    return b.value.unwrap().alias_keep(other);
+}
+
+fn main() -> Unit {
+    let seed = Inner { value: 7, tag: 0 };
+    let b = Box { value: some(seed) };
+    let arr = Box { value: [seed] };
+    let nested = Box { value: Box { value: some(seed) } };
+    let a = via_param(b, 1);
+    let c = via_param_method(b, 2);
+    let d = via_return(seed, 3);
+    let e = via_return_method(seed, 4);
+    let f = via_array_param(arr, 5);
+    let g = via_array_return(seed, 6);
+    let h = via_nested(nested, 7);
+    let i = via_local(seed, 8);
+    print(format("fresh {} {} {} {} {} {} {} {} {}\n", a.tag, c.tag, d.tag,
+        e.tag, f.tag, g.tag, h.tag, i.tag, a.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_param(b, 20);
+    via_param_method(b, 21);
+    via_return(seed, 22);
+    via_return_method(seed, 23);
+    via_array_param(arr, 24);
+    via_array_return(seed, 25);
+    via_nested(nested, 26);
+    via_local(seed, 27);
+
+    // Alias returns keep the leak-safe boundary.
+    let s = via_boundary(b, Inner { value: 3, tag: 4 }, 30);
+    print(format("safe {} {}\n", s.value, s.tag));
+    print("done\n");
+    return;
+}
