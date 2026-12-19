@@ -1,0 +1,50 @@
+/// M23C hundred-and-ninth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/try_operator_receiver_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 109th slice: proven fresh method calls whose receiver is a `?`\n// payload extraction from a fresh `some(...)`/`ok(...)` constructor, a proven\n// fresh function call or a nested `?` join the fresh-return fixed point, so\n// callers reclaim the returned temporary Option/Result object block. Non-fresh\n// `?` operands stay blocked, unproven methods and alias returns keep the\n// leak-safe boundary.\n\nstruct Inner {\n    pub var value: Int,\n    pub var tag: Int,\n}\n\nimpl Inner {\n    pub fn make(value: Int, tag: Int) -> Inner {\n        return Inner { value: value, tag: tag };\n    }\n\n    pub fn with_opt(self: &Self, tag: Int) -> Option<Inner> {\n        return some(Inner { value: self.value, tag: tag });\n    }\n\n    pub fn with_result(self: &Self, tag: Int) -> Result<Inner, Int> {\n        return ok(Inner { value: self.value, tag: tag });\n    }\n\n    pub fn pass_opt(self: &Self, other: Option<Inner>) -> Option<Inner> {\n        return other;\n    }\n}\n\nfn make_opt(v: Int) -> Option<Inner> {\n    return some(Inner::make(v, 0));\n}\n\nfn via_try_some(v: Int, tag: Int) -> Option<Inner> {\n    return (some(Inner::make(v, 0))?).with_opt(tag);\n}\n\nfn via_try_ok(v: Int, tag: Int) -> Result<Inner, Int> {\n    return (ok(Inner::make(v, 0))?).with_result(tag);\n}\n\nfn via_try_local_some(v: Int, tag: Int) -> Option<Inner> {\n    let x = some(Inner::make(v, 0))?;\n    return x.with_opt(tag);\n}\n\nfn via_try_local_ok(v: Int, tag: Int) -> Result<Inner, Int> {\n    let x = ok(Inner::make(v, 0))?;\n    return x.with_result(tag);\n}\n\nfn via_try_nested(v: Int, tag: Int) -> Option<Inner> {\n    let x = (some(some(Inner::make(v, 0)))?)?;\n    return x.with_opt(tag);\n}\n\nfn via_try_fresh_call(v: Int, tag: Int) -> Option<Inner> {\n    return (make_opt(v)?).with_opt(tag);\n}\n\nfn via_try_local_call(v: Int, tag: Int) -> Option<Inner> {\n    let x = make_opt(v)?;\n    return x.with_opt(tag);\n}\n\nfn via_try_unproven(v: Int, tag: Int) -> Option<Inner> {\n    return (some(Inner::make(v, 3))?).pass_opt(some(Inner::make(tag, 4)));\n}\n\nfn main() -> Unit {\n    let a = via_try_some(1, 1);\n    let b = via_try_ok(2, 2);\n    let c = via_try_local_some(3, 3);\n    let d = via_try_local_ok(4, 4);\n    let e = via_try_nested(5, 5);\n    let f = via_try_fresh_call(6, 6);\n    let g = via_try_local_call(7, 7);\n    print(format(\"fresh {} {} {} {} {} {} {}\\n\", a.unwrap().tag,\n        b.unwrap().tag, c.unwrap().tag, d.unwrap().tag, e.unwrap().tag,\n        f.unwrap().tag, g.unwrap().tag));\n\n    // Discarded wrapper results release their temporary object blocks too.\n    via_try_some(20, 20);\n    via_try_ok(21, 21);\n    via_try_local_some(22, 22);\n    via_try_local_ok(23, 23);\n    via_try_nested(24, 24);\n    via_try_fresh_call(25, 25);\n    via_try_local_call(26, 26);\n\n    // Unproven methods keep the leak-safe boundary.\n    let s = via_try_unproven(8, 9);\n    match (s) {\n        case some(x) => { print(format(\"safe {} {}\\n\", x.value, x.tag)); }\n        case none => { print(\"safe none\\n\"); }\n    }\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

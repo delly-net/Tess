@@ -1,0 +1,101 @@
+// v0.5 M23C 109th slice memory fixture: each iteration binds and discards
+// Option/Result enum root blocks returned by wrappers whose receiver is a `?`
+// payload extraction from a fresh constructor or a proven fresh function call,
+// carrying scalar payloads. Releasing the returned enum root blocks keeps 1M
+// iterations under 128 MiB.
+
+struct Payload {
+    pub var value: Int,
+}
+
+impl Payload {
+    pub fn make(v: Int) -> Payload {
+        return Payload { value: v };
+    }
+
+    pub fn with_opt(self: &Self, v: Int) -> Option<Int> {
+        return some(1);
+    }
+
+    pub fn with_result(self: &Self, v: Int) -> Result<Int, Int> {
+        return ok(1);
+    }
+}
+
+fn make_opt(h: Payload) -> Option<Payload> {
+    return some(h);
+}
+
+fn opt_some(h: Payload, v: Int) -> Option<Int> {
+    return (some(h)?).with_opt(v);
+}
+
+fn res_ok(h: Payload, v: Int) -> Result<Int, Int> {
+    return (ok(h)?).with_result(v);
+}
+
+fn local_some(h: Payload, v: Int) -> Option<Int> {
+    let x = some(h)?;
+    return x.with_opt(v);
+}
+
+fn local_result(h: Payload, v: Int) -> Result<Int, Int> {
+    let x = ok(h)?;
+    return x.with_result(v);
+}
+
+fn nested_some(h: Payload, v: Int) -> Option<Int> {
+    let x = (some(some(h))?)?;
+    return x.with_opt(v);
+}
+
+fn fresh_call(h: Payload, v: Int) -> Option<Int> {
+    return (make_opt(h)?).with_opt(v);
+}
+
+fn main() -> Unit {
+    let seed = Payload::make(0);
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = opt_some(seed, i);
+        match (a) {
+            case some(x) => { sum += x; }
+            case none => {}
+        }
+        opt_some(seed, i);
+        let b = res_ok(seed, i);
+        match (b) {
+            case ok(x) => { sum += x; }
+            case err(_) => {}
+        }
+        res_ok(seed, i);
+        let c = local_some(seed, i);
+        match (c) {
+            case some(x) => { sum += x; }
+            case none => {}
+        }
+        local_some(seed, i);
+        let d = local_result(seed, i);
+        match (d) {
+            case ok(x) => { sum += x; }
+            case err(_) => {}
+        }
+        local_result(seed, i);
+        let e = nested_some(seed, i);
+        match (e) {
+            case some(x) => { sum += x; }
+            case none => {}
+        }
+        nested_some(seed, i);
+        let f = fresh_call(seed, i);
+        match (f) {
+            case some(x) => { sum += x; }
+            case none => {}
+        }
+        fresh_call(seed, i);
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

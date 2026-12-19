@@ -1,0 +1,95 @@
+// v0.5 M23C 110th slice: proven fresh method calls whose receiver is a unary
+// reference expression (`&param`, `&local`, `&field`, `&self.field` and
+// chained field borrows) join the fresh-return fixed point, so callers reclaim
+// the returned temporary object. Unproven methods and alias returns keep the
+// leak-safe boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+struct Holder {
+    pub var inner: Inner,
+}
+
+struct Outer {
+    pub var holder: Holder,
+}
+
+impl Inner {
+    pub fn make(value: Int, tag: Int) -> Inner {
+        return Inner { value: value, tag: tag };
+    }
+
+    pub fn with_tag(self: &Self, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn passthrough(self: &Self, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+impl Holder {
+    pub fn make(value: Int) -> Holder {
+        return Holder { inner: Inner { value: value, tag: 1 } };
+    }
+
+    pub fn wrap_ref(self: &Self, tag: Int) -> Inner {
+        return (&self.inner).with_tag(tag);
+    }
+}
+
+impl Outer {
+    pub fn make(value: Int) -> Outer {
+        return Outer { holder: Holder::make(value) };
+    }
+}
+
+fn via_ref_param(h: Inner, tag: Int) -> Inner {
+    return (&h).with_tag(tag);
+}
+
+fn via_ref_field(h: Holder, tag: Int) -> Inner {
+    return (&h.inner).with_tag(tag);
+}
+
+fn via_ref_chained(o: Outer, tag: Int) -> Inner {
+    return (&o.holder.inner).with_tag(tag);
+}
+
+fn via_ref_local(h: Holder, tag: Int) -> Inner {
+    let x = h.inner;
+    return (&x).with_tag(tag);
+}
+
+fn via_ref_unproven(h: Inner, tag: Int) -> Inner {
+    return (&h).passthrough(Inner::make(tag, 11));
+}
+
+fn main() -> Unit {
+    let h = Holder::make(10);
+    let o = Outer::make(10);
+    let inner = Inner::make(10, 0);
+    let a = via_ref_param(inner, 1);
+    let b = via_ref_field(h, 2);
+    let c = h.wrap_ref(3);
+    let d = via_ref_chained(o, 4);
+    let e = via_ref_local(h, 5);
+    print(format("fresh {} {} {} {} {}\n", a.tag, b.tag, c.tag, d.tag,
+        e.tag));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_ref_param(inner, 20);
+    via_ref_field(h, 21);
+    h.wrap_ref(22);
+    via_ref_chained(o, 23);
+    via_ref_local(h, 24);
+
+    // Unproven methods keep the leak-safe boundary.
+    let s = via_ref_unproven(Inner::make(7, 0), 8);
+    print(format("safe {} {}\n", s.value, s.tag));
+    print("done\n");
+    return;
+}

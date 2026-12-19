@@ -1119,6 +1119,22 @@ impl DeclInfo {
             ExprKind::Paren(inner) => {
                 self.expr_receiver_type_name(inner, var_types)
             }
+            // `?` extracts the success-path payload type of a known
+            // `Option`/`Result` operand or of a fresh `some`/`ok` constructor
+            // (v0.5 M23C 109th slice).
+            ExprKind::Try(inner) => {
+                let base = self.expr_receiver_type_name(inner, var_types);
+                if !base.is_empty() {
+                    return option_result_payload_type_name(&base, "unwrap");
+                }
+                self.try_payload_receiver_type_name(inner, var_types)
+            }
+            // A unary reference receiver resolves its operand's receiver type
+            // (v0.5 M23C 110th slice).
+            ExprKind::Unary {
+                op: UnaryOp::Ref { .. },
+                operand,
+            } => self.expr_receiver_type_name(operand, var_types),
             ExprKind::SelfExpr => var_types
                 .get("self")
                 .cloned()
@@ -1261,6 +1277,39 @@ impl DeclInfo {
                 .last()
                 .map(|segment| segment.name.clone())
                 .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    /// Payload receiver type of a fresh `?` operand whose type spelling is not
+    /// available directly: parenthesized forms recurse, and success-path
+    /// constructors `some(payload)`/`ok(payload)` yield the payload's receiver
+    /// type. `err` operands take the error path and stay unproven (v0.5 M23C
+    /// 109th slice).
+    fn try_payload_receiver_type_name(
+        &self,
+        inner: &Expr,
+        var_types: &HashMap<String, String>,
+    ) -> String {
+        match &inner.kind {
+            ExprKind::Paren(paren_inner) => {
+                let base = self.expr_receiver_type_name(paren_inner, var_types);
+                if !base.is_empty() {
+                    return option_result_payload_type_name(&base, "unwrap");
+                }
+                self.try_payload_receiver_type_name(paren_inner, var_types)
+            }
+            ExprKind::Call { callee, args } if args.len() == 1 => {
+                let ExprKind::Path(path) = &callee.kind else {
+                    return String::new();
+                };
+                if path.segments.len() == 1
+                    && matches!(path.segments[0].name.as_str(), "some" | "ok")
+                {
+                    return self.expr_receiver_type_name(&args[0], var_types);
+                }
+                String::new()
+            }
             _ => String::new(),
         }
     }
@@ -13918,11 +13967,23 @@ fn sanitize(name: &str) -> String {
 fn render_mir_ty_name(ty: &MirTy) -> String {
     match ty {
         MirTy::String => "String".to_string(),
-        MirTy::Ptr(inner) => match inner.as_ref() {
-            MirTy::Struct(name) | MirTy::Enum(name) => name.clone(),
-            other => other.to_string(),
+        MirTy::Ptr(inner) => match pointer_target_struct_enum_name(inner) {
+            Some(name) => name.to_string(),
+            None => inner.to_string(),
         },
         other => other.to_string(),
+    }
+}
+
+/// Strip any number of pointer layers and return the struct/enum type name at
+/// the end (a borrow of a struct value is `ptr<ptr<struct<T>>>` in lowering,
+/// v0.5 M23C 110th slice). Non-struct/enum pointees keep `None` so the old
+/// rendering is preserved.
+fn pointer_target_struct_enum_name(ty: &MirTy) -> Option<&str> {
+    match ty {
+        MirTy::Ptr(inner) => pointer_target_struct_enum_name(inner),
+        MirTy::Struct(name) | MirTy::Enum(name) => Some(name),
+        _ => None,
     }
 }
 

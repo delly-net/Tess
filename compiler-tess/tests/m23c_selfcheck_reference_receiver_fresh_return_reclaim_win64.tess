@@ -1,0 +1,50 @@
+/// M23C hundred-and-tenth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/reference_receiver_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 110th slice: proven fresh method calls whose receiver is a unary\n// reference expression (`&param`, `&local`, `&field`, `&self.field` and\n// chained field borrows) join the fresh-return fixed point, so callers reclaim\n// the returned temporary object. Unproven methods and alias returns keep the\n// leak-safe boundary.\n\nstruct Inner {\n    pub var value: Int,\n    pub var tag: Int,\n}\n\nstruct Holder {\n    pub var inner: Inner,\n}\n\nstruct Outer {\n    pub var holder: Holder,\n}\n\nimpl Inner {\n    pub fn make(value: Int, tag: Int) -> Inner {\n        return Inner { value: value, tag: tag };\n    }\n\n    pub fn with_tag(self: &Self, tag: Int) -> Inner {\n        return Inner { value: self.value, tag: tag };\n    }\n\n    pub fn passthrough(self: &Self, other: Inner) -> Inner {\n        return other;\n    }\n}\n\nimpl Holder {\n    pub fn make(value: Int) -> Holder {\n        return Holder { inner: Inner { value: value, tag: 1 } };\n    }\n\n    pub fn wrap_ref(self: &Self, tag: Int) -> Inner {\n        return (&self.inner).with_tag(tag);\n    }\n}\n\nimpl Outer {\n    pub fn make(value: Int) -> Outer {\n        return Outer { holder: Holder::make(value) };\n    }\n}\n\nfn via_ref_param(h: Inner, tag: Int) -> Inner {\n    return (&h).with_tag(tag);\n}\n\nfn via_ref_field(h: Holder, tag: Int) -> Inner {\n    return (&h.inner).with_tag(tag);\n}\n\nfn via_ref_chained(o: Outer, tag: Int) -> Inner {\n    return (&o.holder.inner).with_tag(tag);\n}\n\nfn via_ref_local(h: Holder, tag: Int) -> Inner {\n    let x = h.inner;\n    return (&x).with_tag(tag);\n}\n\nfn via_ref_unproven(h: Inner, tag: Int) -> Inner {\n    return (&h).passthrough(Inner::make(tag, 11));\n}\n\nfn main() -> Unit {\n    let h = Holder::make(10);\n    let o = Outer::make(10);\n    let inner = Inner::make(10, 0);\n    let a = via_ref_param(inner, 1);\n    let b = via_ref_field(h, 2);\n    let c = h.wrap_ref(3);\n    let d = via_ref_chained(o, 4);\n    let e = via_ref_local(h, 5);\n    print(format(\"fresh {} {} {} {} {}\\n\", a.tag, b.tag, c.tag, d.tag,\n        e.tag));\n\n    // Discarded wrapper results release their temporary object blocks too.\n    via_ref_param(inner, 20);\n    via_ref_field(h, 21);\n    h.wrap_ref(22);\n    via_ref_chained(o, 23);\n    via_ref_local(h, 24);\n\n    // Unproven methods keep the leak-safe boundary.\n    let s = via_ref_unproven(Inner::make(7, 0), 8);\n    print(format(\"safe {} {}\\n\", s.value, s.tag));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

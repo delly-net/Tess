@@ -1233,18 +1233,34 @@ pub fn sanitize_name(name: String) -> String {
     return out;
 }
 
+/// Strip any number of pointer layers and return the struct/enum type name at
+/// the end (a borrow of a struct value is `ptr<ptr<struct<T>>>` in lowering,
+/// v0.5 M23C 110th slice). Non-struct/enum pointees yield an empty string so
+/// the old rendering is preserved. Mirrors `pointer_target_struct_enum_name`.
+fn pointer_target_struct_enum_name(ty: mir::MirTy) -> String {
+    match (ty) {
+        case MPtr(inner) => {
+            return pointer_target_struct_enum_name(inner);
+        }
+        case MStruct(name) => { return name; }
+        case MEnum(name) => { return name; }
+        default => { return ""; }
+    }
+}
+
 /// Mirror of the reference `render_mir_ty_name`: the type name used for
-/// `tess_m_<Type>_<method>` symbols. `ptr<struct|enum<T>>` renders as `T`;
-/// any other pointer renders as its pointee text (v0.5 M23C twentieth slice).
+/// `tess_m_<Type>_<method>` symbols. Pointer chains ending in
+/// `struct|enum<T>` render as `T`; any other pointer renders as its pointee
+/// text (v0.5 M23C twentieth slice).
 pub fn render_mir_ty_name(ty: mir::MirTy) -> String {
     match (ty) {
         case MString => { return "String"; }
         case MPtr(inner) => {
-            match (inner) {
-                case MStruct(name) => { return name; }
-                case MEnum(name) => { return name; }
-                default => { return mir::mir_ty_text(inner); }
+            let target = pointer_target_struct_enum_name(inner);
+            if (target != "") {
+                return target;
             }
+            return mir::mir_ty_text(inner);
         }
         default => { return mir::mir_ty_text(ty); }
     }
@@ -7031,6 +7047,48 @@ fn fresh_option_result_payload_type_name(name: String,
     return "";
 }
 
+/// Payload receiver type of a fresh `?` operand whose type spelling is not
+/// available directly: parenthesized forms recurse, and success-path
+/// constructors `some(payload)`/`ok(payload)` yield the payload's receiver
+/// type. `err` operands take the error path and stay unproven (v0.5 M23C
+/// 109th slice). Mirrors `DeclInfo::try_payload_receiver_type_name`.
+fn fresh_try_payload_receiver_type_name(inner: ast::Expr,
+        names: [String], types: [String], bad: [String],
+        structs: [MirStructInfo], tables: FreshTypeTables,
+        enums: [MirEnumInfo]) -> String {
+    match (inner.kind) {
+        case EParen(paren_inner) => {
+            let base = fresh_expr_receiver_type_name(paren_inner, names,
+                types, bad, structs, tables, enums);
+            if (base != "") {
+                return fresh_option_result_payload_type_name(base,
+                    "unwrap");
+            }
+            return fresh_try_payload_receiver_type_name(paren_inner,
+                names, types, bad, structs, tables, enums);
+        }
+        case ECall(callee, args) => {
+            if (args.len() == 1) {
+                match (callee.kind) {
+                    case EPath(path) => {
+                        if (path.segments.len() == 1
+                            && (path.segments[0].name == "some"
+                                || path.segments[0].name == "ok")) {
+                            return fresh_expr_receiver_type_name(args[0],
+                                names, types, bad, structs, tables, enums);
+                        }
+                        return "";
+                    }
+                    default => { return ""; }
+                }
+            }
+            return "";
+        }
+        default => {}
+    }
+    return "";
+}
+
 fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
         types: [String], bad: [String], structs: [MirStructInfo],
         tables: FreshTypeTables, enums: [MirEnumInfo]) -> String {
@@ -7186,6 +7244,28 @@ fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
         case EParen(inner) => {
             return fresh_expr_receiver_type_name(inner, names, types, bad,
                 structs, tables, enums);
+        }
+        // `?` extracts the success-path payload type of a known
+        // `Option`/`Result` operand or of a fresh `some`/`ok` constructor
+        // (v0.5 M23C 109th slice).
+        case ETry(inner) => {
+            let base = fresh_expr_receiver_type_name(inner, names,
+                types, bad, structs, tables, enums);
+            if (base != "") {
+                return fresh_option_result_payload_type_name(base,
+                    "unwrap");
+            }
+            return fresh_try_payload_receiver_type_name(inner, names,
+                types, bad, structs, tables, enums);
+        }
+        // A unary reference receiver resolves its operand's receiver type
+        // (v0.5 M23C 110th slice).
+        case EUnary(op, operand) => {
+            if (op == "&" || op == "&var") {
+                return fresh_expr_receiver_type_name(operand, names,
+                    types, bad, structs, tables, enums);
+            }
+            return "";
         }
         default => {}
     }
@@ -10915,6 +10995,28 @@ pub fn lower_user_method(
             }
         }
         default => {}
+    }
+    // A borrow expression receiver (`&local`/`&field`) is lowered to the
+    // place address already shaped like `&Self`; pass it through like the
+    // reference `receiver_actual` pointer-reference mapping (v0.5 M23C 110th
+    // slice).
+    if (!already_ref) {
+        var borrow_expr = receiver;
+        var unwrap_paren = true;
+        while (unwrap_paren) {
+            match (borrow_expr.kind) {
+                case EParen(inner) => { borrow_expr = inner; }
+                default => { unwrap_paren = false; }
+            }
+        }
+        match (borrow_expr.kind) {
+            case EUnary(op, _) => {
+                if (op == "&" || op == "&var") {
+                    already_ref = true;
+                }
+            }
+            default => {}
+        }
     }
     if (!already_ref) {
         match (receiver_actual) {

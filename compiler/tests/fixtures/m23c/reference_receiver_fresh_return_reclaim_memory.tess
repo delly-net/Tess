@@ -1,0 +1,87 @@
+// v0.5 M23C 110th slice memory fixture: each iteration binds and discards
+// objects returned by wrappers whose receiver is a unary reference expression
+// (`&param`, `&local`, `&field`, `&self.field` and chained field borrows),
+// carrying a 32-element array. Releasing the object blocks, array shells and
+// buffer references keeps 1M iterations under 128 MiB.
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+struct Holder {
+    pub var inner: Payload,
+}
+
+struct Outer {
+    pub var holder: Holder,
+}
+
+impl Payload {
+    pub fn make(v: Int, tag: Int) -> Payload {
+        return Payload { tag: tag, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+
+    pub fn with_items(self: &Self, v: Int) -> Payload {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+}
+
+impl Holder {
+    pub fn make(v: Int) -> Holder {
+        return Holder { inner: Payload::make(v, 2) };
+    }
+
+    pub fn wrap_ref(self: &Self, v: Int) -> Payload {
+        return (&self.inner).with_items(v);
+    }
+}
+
+impl Outer {
+    pub fn make(v: Int) -> Outer {
+        return Outer { holder: Holder::make(v) };
+    }
+}
+
+fn ref_param(h: Payload, v: Int) -> Payload {
+    return (&h).with_items(v);
+}
+
+fn ref_field(h: Holder, v: Int) -> Payload {
+    return (&h.inner).with_items(v);
+}
+
+fn ref_chained(o: Outer, v: Int) -> Payload {
+    return (&o.holder.inner).with_items(v);
+}
+
+fn ref_local(h: Holder, v: Int) -> Payload {
+    let x = h.inner;
+    return (&x).with_items(v);
+}
+
+fn main() -> Unit {
+    let seed = Outer::make(0);
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = ref_param(seed.holder.inner, i);
+        sum += a.tag;
+        ref_param(seed.holder.inner, i);
+        let b = ref_field(seed.holder, i);
+        sum += b.tag;
+        ref_field(seed.holder, i);
+        let c = ref_chained(seed, i);
+        sum += c.tag;
+        ref_chained(seed, i);
+        let d = ref_local(seed.holder, i);
+        sum += d.tag;
+        ref_local(seed.holder, i);
+        let e = seed.holder.wrap_ref(i);
+        sum += e.tag;
+        seed.holder.wrap_ref(i);
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

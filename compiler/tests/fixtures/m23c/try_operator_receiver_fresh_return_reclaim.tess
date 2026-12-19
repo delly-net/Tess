@@ -1,0 +1,100 @@
+// v0.5 M23C 109th slice: proven fresh method calls whose receiver is a `?`
+// payload extraction from a fresh `some(...)`/`ok(...)` constructor, a proven
+// fresh function call or a nested `?` join the fresh-return fixed point, so
+// callers reclaim the returned temporary Option/Result object block. Non-fresh
+// `?` operands stay blocked, unproven methods and alias returns keep the
+// leak-safe boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+impl Inner {
+    pub fn make(value: Int, tag: Int) -> Inner {
+        return Inner { value: value, tag: tag };
+    }
+
+    pub fn with_opt(self: &Self, tag: Int) -> Option<Inner> {
+        return some(Inner { value: self.value, tag: tag });
+    }
+
+    pub fn with_result(self: &Self, tag: Int) -> Result<Inner, Int> {
+        return ok(Inner { value: self.value, tag: tag });
+    }
+
+    pub fn pass_opt(self: &Self, other: Option<Inner>) -> Option<Inner> {
+        return other;
+    }
+}
+
+fn make_opt(v: Int) -> Option<Inner> {
+    return some(Inner::make(v, 0));
+}
+
+fn via_try_some(v: Int, tag: Int) -> Option<Inner> {
+    return (some(Inner::make(v, 0))?).with_opt(tag);
+}
+
+fn via_try_ok(v: Int, tag: Int) -> Result<Inner, Int> {
+    return (ok(Inner::make(v, 0))?).with_result(tag);
+}
+
+fn via_try_local_some(v: Int, tag: Int) -> Option<Inner> {
+    let x = some(Inner::make(v, 0))?;
+    return x.with_opt(tag);
+}
+
+fn via_try_local_ok(v: Int, tag: Int) -> Result<Inner, Int> {
+    let x = ok(Inner::make(v, 0))?;
+    return x.with_result(tag);
+}
+
+fn via_try_nested(v: Int, tag: Int) -> Option<Inner> {
+    let x = (some(some(Inner::make(v, 0)))?)?;
+    return x.with_opt(tag);
+}
+
+fn via_try_fresh_call(v: Int, tag: Int) -> Option<Inner> {
+    return (make_opt(v)?).with_opt(tag);
+}
+
+fn via_try_local_call(v: Int, tag: Int) -> Option<Inner> {
+    let x = make_opt(v)?;
+    return x.with_opt(tag);
+}
+
+fn via_try_unproven(v: Int, tag: Int) -> Option<Inner> {
+    return (some(Inner::make(v, 3))?).pass_opt(some(Inner::make(tag, 4)));
+}
+
+fn main() -> Unit {
+    let a = via_try_some(1, 1);
+    let b = via_try_ok(2, 2);
+    let c = via_try_local_some(3, 3);
+    let d = via_try_local_ok(4, 4);
+    let e = via_try_nested(5, 5);
+    let f = via_try_fresh_call(6, 6);
+    let g = via_try_local_call(7, 7);
+    print(format("fresh {} {} {} {} {} {} {}\n", a.unwrap().tag,
+        b.unwrap().tag, c.unwrap().tag, d.unwrap().tag, e.unwrap().tag,
+        f.unwrap().tag, g.unwrap().tag));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_try_some(20, 20);
+    via_try_ok(21, 21);
+    via_try_local_some(22, 22);
+    via_try_local_ok(23, 23);
+    via_try_nested(24, 24);
+    via_try_fresh_call(25, 25);
+    via_try_local_call(26, 26);
+
+    // Unproven methods keep the leak-safe boundary.
+    let s = via_try_unproven(8, 9);
+    match (s) {
+        case some(x) => { print(format("safe {} {}\n", x.value, x.tag)); }
+        case none => { print("safe none\n"); }
+    }
+    print("done\n");
+    return;
+}
