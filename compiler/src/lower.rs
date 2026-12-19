@@ -855,7 +855,12 @@ impl DeclInfo {
             let Some(ty) = &param.ty else {
                 continue;
             };
-            let ty_name = receiver_type_name(ty);
+            let mut ty_name = receiver_type_name(ty);
+            // `Self` in parameters resolves to the current impl self type
+            // (v0.5 M23C 112th slice).
+            if ty_name == "Self" {
+                ty_name = self_type.unwrap_or("").to_string();
+            }
             if !ty_name.is_empty() {
                 locals
                     .var_types
@@ -943,7 +948,16 @@ impl DeclInfo {
                     let ty_name = item
                         .ty
                         .as_ref()
-                        .map(receiver_type_name)
+                        .map(|ty| {
+                            let name = receiver_type_name(ty);
+                            // `Self` annotations resolve to the current impl
+                            // self type (v0.5 M23C 112th slice).
+                            if name == "Self" {
+                                self_type.unwrap_or("").to_string()
+                            } else {
+                                name
+                            }
+                        })
                         .filter(|name| !name.is_empty())
                         .unwrap_or_else(|| {
                             self.expr_receiver_type_name(
@@ -1146,6 +1160,18 @@ impl DeclInfo {
                         .cloned()
                         .unwrap_or_default();
                 }
+                // Declared non-generic enum unit variant path
+                // `Enum::Variant` yields the enum type (v0.5 M23C 111th
+                // slice).
+                if path.segments.len() >= 2 {
+                    let qualifier =
+                        path.segments[path.segments.len() - 2].name.as_str();
+                    let variant =
+                        path.segments[path.segments.len() - 1].name.as_str();
+                    return self
+                        .enum_unit_variant_type_name(qualifier, variant)
+                        .unwrap_or_default();
+                }
                 String::new()
             }
             ExprKind::Field { receiver, field } => {
@@ -1215,7 +1241,16 @@ impl DeclInfo {
                         return receiver_type_name(ret);
                     }
                     if let Some(ret) = self.method_returns.get(&joined) {
-                        return receiver_type_name(ret);
+                        let ret_name = receiver_type_name(ret);
+                        // `-> Self` associated/free method returns resolve
+                        // to the qualifier type name (v0.5 M23C 112th
+                        // slice).
+                        if ret_name == "Self" {
+                            return path.segments[path.segments.len() - 2]
+                                .name
+                                .clone();
+                        }
+                        return ret_name;
                     }
                     let qualifier =
                         path.segments[path.segments.len() - 2].name.as_str();
@@ -1225,7 +1260,11 @@ impl DeclInfo {
                     if let Some(ret) =
                         self.method_return_type(qualifier, last)
                     {
-                        return receiver_type_name(ret);
+                        let ret_name = receiver_type_name(ret);
+                        if ret_name == "Self" {
+                            return qualifier.to_string();
+                        }
+                        return ret_name;
                     }
                     // Declared non-generic enum variant constructor call
                     // `Enum::Variant(payload...)` yields the enum type (v0.5
@@ -1246,7 +1285,13 @@ impl DeclInfo {
                     if let Some(ret) =
                         self.method_return_type(&base, &method.name)
                     {
-                        return receiver_type_name(ret);
+                        let ret_name = receiver_type_name(ret);
+                        // `-> Self` method returns resolve to the receiver's
+                        // own type (v0.5 M23C 112th slice).
+                        if ret_name == "Self" {
+                            return base;
+                        }
+                        return ret_name;
                     }
                 }
                 // Zero-argument `unwrap`/`unwrap_err` yield the payload type
@@ -1724,6 +1769,33 @@ impl DeclInfo {
             return None;
         }
         if definition.variants.iter().any(|(name, _)| name == variant) {
+            Some(base.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Declared non-generic user enum type of an `Enum::Variant` unit variant
+    /// path (no payload). Built-in `Option`/`Result`, generic enums, unknown
+    /// variants and payload variants yield `None` and stay unproven (v0.5
+    /// M23C 111th slice).
+    fn enum_unit_variant_type_name(
+        &self,
+        qualifier: &str,
+        variant: &str,
+    ) -> Option<String> {
+        let base = base_type_name(qualifier);
+        let base = base.rsplit("::").next().unwrap_or(base);
+        if matches!(base, "Option" | "Result") {
+            return None;
+        }
+        let definition = self.enums.get(base)?;
+        if !definition.generics.is_empty() {
+            return None;
+        }
+        let (_, payload) =
+            definition.variants.iter().find(|(name, _)| name == variant)?;
+        if payload.is_empty() {
             Some(base.to_string())
         } else {
             None
@@ -2608,10 +2680,19 @@ fn lower_function(
     // slice). Harmless for ordinary methods, whose table types are already
     // concrete.
     if let Some(type_name) = self_type {
+        // `Self` in an enum impl resolves to the enum type so method
+        // receiver slots match (v0.5 M23C 111th/112th slices).
+        let base = base_type_name(type_name);
+        let base = base.rsplit("::").next().unwrap_or(base);
+        let self_ty = if lowerer.decls.enums.contains_key(base) {
+            MirTy::ptr(MirTy::Enum(type_name.to_string()))
+        } else {
+            MirTy::ptr(MirTy::Struct(type_name.to_string()))
+        };
         lowerer
             .generic_subst
             .entry("Self".to_string())
-            .or_insert_with(|| MirTy::ptr(MirTy::Struct(type_name.to_string())));
+            .or_insert(self_ty);
     }
 
     // Resolve trait type arguments before any signature/body type expression
@@ -3451,9 +3532,16 @@ impl<'a> Lowerer<'a> {
         // checker's type table reports `Self` as a rigid parameter. Resolve it
         // to the concrete self pointer for this specialization (v0.5 M23C 36th
         // slice; mirrors the eager path in `lower_function`).
+        let self_base = base_type_name(self_name);
+        let self_base = self_base.rsplit("::").next().unwrap_or(self_base);
+        let self_ty = if self.decls.enums.contains_key(self_base) {
+            MirTy::ptr(MirTy::Enum(self_name.to_string()))
+        } else {
+            MirTy::ptr(MirTy::Struct(self_name.to_string()))
+        };
         subst
             .entry("Self".to_string())
-            .or_insert_with(|| MirTy::ptr(MirTy::Struct(self_name.to_string())));
+            .or_insert(self_ty);
         for (name, arg) in trait_subst {
             let ty = self
                 .resolve_type_expr_subst(arg, &subst)
@@ -4214,7 +4302,18 @@ impl<'a> Lowerer<'a> {
                             .unwrap_or_else(|| "unit".to_string())
                     ))),
                     "Self" => match &self.self_type {
-                        Some(name) => MirTy::ptr(MirTy::Struct(name.clone())),
+                        Some(name) => {
+                            // `Self` in an enum impl resolves to the enum
+                            // type so method receiver slots match
+                            // (v0.5 M23C 111th/112th slices).
+                            let base = base_type_name(name);
+                            let base = base.rsplit("::").next().unwrap_or(base);
+                            if self.decls.enums.contains_key(base) {
+                                MirTy::ptr(MirTy::Enum(name.clone()))
+                            } else {
+                                MirTy::ptr(MirTy::Struct(name.clone()))
+                            }
+                        }
                         None => return Err("`Self` is only valid inside an impl block".to_string()),
                     },
                     other => {

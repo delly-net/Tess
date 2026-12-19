@@ -746,6 +746,15 @@ pub fn lower_type_expr_subst(
             if (name == "Self") {
                 match (self_type) {
                     case some(value) => {
+                        // `Self` in an enum impl resolves to the enum type
+                        // so method receiver slots match (v0.5 M23C
+                        // 111th/112th slices).
+                        match (find_enum(enums, base_type_name(value))) {
+                            case some(_) => {
+                                return some(mir::MirTy::MPtr(mir::MirTy::MEnum(value)));
+                            }
+                            case none => {}
+                        }
                         return some(mir::MirTy::MPtr(mir::MirTy::MStruct(value)));
                     }
                     case none => { return none; }
@@ -6888,6 +6897,37 @@ fn fresh_enum_constructor_type_name(enums: [MirEnumInfo],
     return "";
 }
 
+/// Declared non-generic user enum type of an `Enum::Variant` unit variant
+/// path (no payload). Built-in `Option`/`Result`, generic enums, unknown
+/// variants and payload variants yield an empty string and stay unproven
+/// (v0.5 M23C 111th slice). Mirrors `enum_unit_variant_type_name`.
+fn fresh_enum_unit_variant_type_name(enums: [MirEnumInfo],
+        qualifier: String, variant: String) -> String {
+    let base = base_type_name(qualifier);
+    if (base == "Option" || base == "Result") {
+        return "";
+    }
+    var i = 0;
+    while (i < enums.len()) {
+        if (enums[i].name == base) {
+            if (enums[i].generics.len() != 0) {
+                return "";
+            }
+            match (enum_variant(enums[i], variant)) {
+                case some(v) => {
+                    if (v.payload.len() == 0) {
+                        return base;
+                    }
+                }
+                case none => {}
+            }
+            return "";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
 /// Element type name of an array receiver type spelling (`[Inner]` ->
 /// `Inner`, `[[Inner]]` -> `[Inner]`); non-array spellings yield an empty
 /// name and stay unproven (v0.5 M23C 101st slice).
@@ -7101,6 +7141,16 @@ fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
                 return fresh_local_type_lookup(names, types, bad,
                     path.segments[0].name);
             }
+            // Declared non-generic enum unit variant path `Enum::Variant`
+            // yields the enum type (v0.5 M23C 111th slice).
+            if (path.segments.len() >= 2) {
+                let qualifier =
+                    path.segments[path.segments.len() - 2].name;
+                let variant =
+                    path.segments[path.segments.len() - 1].name;
+                return fresh_enum_unit_variant_type_name(enums, qualifier,
+                    variant);
+            }
             return "";
         }
         case EField(receiver, field) => {
@@ -7177,7 +7227,16 @@ fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
                         }
                         match (fresh_type_lookup_exact(tables.method_returns,
                                 joined)) {
-                            case some(ret) => { return ret; }
+                            case some(ret) => {
+                                // `-> Self` associated/free method
+                                // returns resolve to the qualifier type
+                                // name (v0.5 M23C 112th slice).
+                                if (ret == "Self") {
+                                    return path.segments[path.segments.len()
+                                        - 2].name;
+                                }
+                                return ret;
+                            }
                             case none => {}
                         }
                         let qualifier =
@@ -7187,6 +7246,9 @@ fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
                         let method_ret = fresh_method_return_type(
                             tables.method_returns, qualifier, last);
                         if (method_ret != "") {
+                            if (method_ret == "Self") {
+                                return qualifier;
+                            }
                             return method_ret;
                         }
                         // Declared non-generic enum variant constructor call
@@ -7208,6 +7270,11 @@ fn fresh_expr_receiver_type_name(expr: ast::Expr, names: [String],
                 let ret = fresh_method_return_type(tables.method_returns,
                     base, method.name);
                 if (ret != "") {
+                    // `-> Self` method returns resolve to the receiver's
+                    // own type (v0.5 M23C 112th slice).
+                    if (ret == "Self") {
+                        return base;
+                    }
                     return ret;
                 }
             }
@@ -7347,14 +7414,19 @@ fn fresh_direct_local_return(expr: ast::Expr, fresh_locals: [String],
 }
 
 fn fresh_collect_params(params: [ast::Param],
-        out: &var FreshLocalScan) -> Unit {
+        out: &var FreshLocalScan, current_self: String) -> Unit {
     var i = 0;
     while (i < params.len()) {
         let param = params[i];
         if (param.name.name != "self") {
             match (param.ty) {
                 case some(ty) => {
-                    let ty_name = fresh_receiver_type_name(ty);
+                    var ty_name = fresh_receiver_type_name(ty);
+                    // `Self` in parameters resolves to the current impl
+                    // self type (v0.5 M23C 112th slice).
+                    if (ty_name == "Self") {
+                        ty_name = current_self;
+                    }
                     if (ty_name != "") {
                         fresh_local_type_set(out, param.name.name, ty_name);
                     }
@@ -7548,6 +7620,11 @@ fn fresh_collect_locals(block: ast::Block, out: &var FreshLocalScan,
                 match (annotation) {
                     case some(ty) => {
                         ty_name = fresh_receiver_type_name(ty);
+                        // `Self` annotations resolve to the current impl
+                        // self type (v0.5 M23C 112th slice).
+                        if (ty_name == "Self") {
+                            ty_name = current_self;
+                        }
                     }
                     case none => {}
                 }
@@ -7680,7 +7757,7 @@ fn fresh_body_returns_fresh(body: ast::Block, params: [ast::Param],
         type_types: [],
         bad_types: [],
     };
-    fresh_collect_params(params, &var locals);
+    fresh_collect_params(params, &var locals, current_self);
     if (current_self != "") {
         fresh_local_type_set(&var locals, "self", current_self);
     }

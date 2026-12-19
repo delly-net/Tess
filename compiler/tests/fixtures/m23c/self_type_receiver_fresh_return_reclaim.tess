@@ -1,0 +1,83 @@
+// v0.5 M23C 112th slice: `Self` in method return types, parameters and
+// annotated locals resolves to the current impl self type, so proven fresh
+// method calls whose receiver is a `-> Self` call result (chained or through a
+// `let`-inferred local), a `Self`-typed parameter or a `Self`-annotated local
+// join the fresh-return fixed point and callers reclaim the returned temporary
+// object. Unproven methods and alias returns keep the leak-safe boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+impl Inner {
+    pub fn make(value: Int, tag: Int) -> Self {
+        return Inner { value: value, tag: tag };
+    }
+
+    pub fn with_tag(self: &Self, tag: Int) -> Self {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn rebuild_from(self: &Self, other: Self, tag: Int) -> Inner {
+        return other.with_tag(tag);
+    }
+
+    pub fn rebuild_local(self: &Self, tag: Int) -> Inner {
+        let y: Self = Inner { value: self.value, tag: 0 };
+        return y.with_tag(tag);
+    }
+
+    pub fn pass_self(self: &Self, other: Self) -> Self {
+        return other;
+    }
+}
+
+fn via_self_chain(x: Inner, v: Int) -> Inner {
+    return x.with_tag(0).with_tag(v);
+}
+
+fn via_self_static_chain(v: Int) -> Inner {
+    return Inner::make(v, 0).with_tag(v);
+}
+
+fn via_self_inferred_local(x: Inner, v: Int) -> Inner {
+    let y = x.with_tag(0);
+    return y.with_tag(v);
+}
+
+fn via_self_rebuild_from(x: Inner, v: Int) -> Inner {
+    return x.rebuild_from(Inner::make(v, 0), v);
+}
+
+fn via_self_rebuild_local(x: Inner, v: Int) -> Inner {
+    return x.rebuild_local(v);
+}
+
+fn via_self_alias(x: Inner, v: Int) -> Inner {
+    return x.pass_self(Inner::make(v, 0));
+}
+
+fn main() -> Unit {
+    let inner = Inner::make(10, 0);
+    let a = via_self_chain(inner, 1);
+    let b = via_self_static_chain(2);
+    let c = via_self_inferred_local(inner, 3);
+    let d = via_self_rebuild_from(inner, 4);
+    let e = via_self_rebuild_local(inner, 5);
+    print(format("fresh {} {} {} {} {}\n", a.tag, b.tag, c.tag,
+        d.tag, e.tag));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_self_chain(inner, 20);
+    via_self_static_chain(21);
+    via_self_inferred_local(inner, 22);
+    via_self_rebuild_from(inner, 23);
+    via_self_rebuild_local(inner, 24);
+
+    // Alias returns keep the leak-safe boundary.
+    let s = via_self_alias(inner, 6);
+    print(format("safe {} {}\n", s.value, s.tag));
+    print("done\n");
+    return;
+}

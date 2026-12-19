@@ -1,0 +1,91 @@
+// v0.5 M23C 111th slice: proven fresh method calls whose receiver is a
+// declared non-generic enum unit variant path (`Wrap::Empty`, directly as a
+// receiver, through a `let`-inferred local or an array of unit variants) join
+// the fresh-return fixed point, so callers reclaim the returned temporary
+// object. Unproven methods and alias returns keep the leak-safe boundary.
+
+struct Inner {
+    pub var value: Int,
+    pub var tag: Int,
+}
+
+enum Wrap {
+    Full(Inner),
+    Empty,
+}
+
+impl Inner {
+    pub fn make(value: Int, tag: Int) -> Inner {
+        return Inner { value: value, tag: tag };
+    }
+
+    pub fn with_tag(self: &Self, tag: Int) -> Inner {
+        return Inner { value: self.value, tag: tag };
+    }
+
+    pub fn passthrough(self: &Self, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+impl Wrap {
+    pub fn build(self: &Self, v: Int) -> Inner {
+        return Inner { value: v, tag: 1 };
+    }
+
+    pub fn pass_through(self: &Self, other: Inner) -> Inner {
+        return other;
+    }
+}
+
+fn via_unit_path(v: Int) -> Inner {
+    return Wrap::Empty.build(v);
+}
+
+fn via_unit_local(v: Int) -> Inner {
+    let w = Wrap::Empty;
+    return w.build(v);
+}
+
+fn via_unit_local_chain(v: Int) -> Inner {
+    let w = Wrap::Empty;
+    let x = w.build(v);
+    return x.with_tag(v);
+}
+
+fn via_unit_array(v: Int) -> Inner {
+    let ws = [Wrap::Empty, Wrap::Empty];
+    return ws[0].build(v);
+}
+
+fn via_unit_unproven(v: Int) -> Inner {
+    return Wrap::Empty.pass_through(Inner::make(v, 4));
+}
+
+fn via_unit_alias(v: Int) -> Inner {
+    let w = Wrap::Empty;
+    return w.pass_through(Inner::make(v, 5));
+}
+
+fn main() -> Unit {
+    let a = via_unit_path(1);
+    let b = via_unit_local(2);
+    let c = via_unit_local_chain(3);
+    let d = via_unit_array(4);
+    print(format("fresh {} {} {} {}\n", a.value, b.value, c.value,
+        d.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    via_unit_path(20);
+    via_unit_local(21);
+    via_unit_local_chain(22);
+    via_unit_array(23);
+
+    // Unproven methods and alias returns keep the leak-safe boundary.
+    let s1 = via_unit_unproven(6);
+    let s2 = via_unit_alias(7);
+    print(format("safe {} {} {} {}\n", s1.value, s1.tag, s2.value,
+        s2.tag));
+    print("done\n");
+    return;
+}

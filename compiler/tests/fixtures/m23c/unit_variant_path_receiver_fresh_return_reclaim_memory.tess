@@ -1,0 +1,39 @@
+// v0.5 M23C 111th slice memory fixture: each iteration binds and discards
+// objects returned by a wrapper whose receiver is a declared non-generic enum
+// unit variant path bound to a `let`-inferred local, carrying a 32-element
+// array. Releasing the returned Payload keeps 1M iterations under 128 MiB;
+// only the small receiver enum temporary remains on the leak-safe boundary.
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+enum Wrap {
+    Full(Payload),
+    Empty,
+}
+
+impl Wrap {
+    pub fn build(self: &Self, v: Int) -> Payload {
+        return Payload { tag: 1, items: [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14, v + 15, v + 16, v + 17, v + 18, v + 19, v + 20, v + 21, v + 22, v + 23, v + 24, v + 25, v + 26, v + 27, v + 28, v + 29, v + 30, v + 31] };
+    }
+}
+
+fn unit_local(v: Int) -> Payload {
+    let w = Wrap::Empty;
+    return w.build(v);
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = unit_local(i);
+        sum += a.tag;
+        unit_local(i);
+        i += 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}
