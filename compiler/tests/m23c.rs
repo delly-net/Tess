@@ -19863,3 +19863,468 @@ fn bootstrap_std_string_call_receiver_fresh_return_reclaim_releases_under_memory
         "sum 2000000\n"
     );
 }
+
+// M23C hundred-and-thirty-third slice: unary operator receivers (`!` -> `Bool`; `-`/`+`/`~` keep their operand's receiver type) feed generic argument inference so proven fresh method calls on `Box::wrap(...)` receivers join the fresh-return fixed point; alias returns keep the leak-safe boundary
+// ---------------------------------------------------------------------------
+fn unary_operator_receiver_fresh_return_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("unary_operator_receiver_fresh_return_reclaim.tess")
+}
+
+fn unary_operator_receiver_fresh_return_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("unary_operator_receiver_fresh_return_reclaim_memory.tess")
+}
+
+const UNARY_OPERATOR_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT: &str = "fresh 0 -5 7 -1 -9\nsafe 0\ndone\n";
+
+#[test]
+fn bootstrap_unary_operator_receiver_fresh_return_reclaim_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("unary_operator_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
+    let source = unary_operator_receiver_fresh_return_reclaim_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the unary_operator_receiver_fresh_return_reclaim fresh return reclaim fixture"
+    );
+}
+
+#[test]
+fn bootstrap_unary_operator_receiver_fresh_return_reclaim_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("unary_operator_receiver_fresh_return_reclaim-fresh-return-reclaim-asm");
+    let source = unary_operator_receiver_fresh_return_reclaim_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the unary_operator_receiver_fresh_return_reclaim fresh return reclaim fixture"
+    );
+}
+
+#[test]
+fn bootstrap_unary_operator_receiver_fresh_return_reclaim_win64_asm_matches_reference() {
+    let dir = temp_dir("unary_operator_receiver_fresh_return_reclaim-fresh-return-reclaim-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver(
+        "m23c_selfcheck_unary_operator_receiver_fresh_return_reclaim_win64.tess",
+        &driver,
+    );
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(
+        &unary_operator_receiver_fresh_return_reclaim_fixture(),
+        "x86_64-pc-windows-msvc",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the unary_operator_receiver_fresh_return_reclaim fresh return reclaim fixture"
+    );
+}
+
+#[test]
+fn bootstrap_unary_operator_receiver_fresh_return_reclaim_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("unary_operator_receiver_fresh_return_reclaim-fresh-return-reclaim-run");
+    let source = unary_operator_receiver_fresh_return_reclaim_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, UNARY_OPERATOR_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        UNARY_OPERATOR_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT
+    );
+}
+
+#[test]
+fn bootstrap_unary_operator_receiver_fresh_return_reclaim_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("unary_operator_receiver_fresh_return_reclaim-fresh-return-reclaim-deterministic");
+    let source = unary_operator_receiver_fresh_return_reclaim_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+#[test]
+fn bootstrap_unary_operator_receiver_fresh_return_reclaim_releases_under_memory_cap() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("unary_operator_receiver_fresh_return_reclaim-fresh-return-reclaim-memory");
+    let source = unary_operator_receiver_fresh_return_reclaim_memory_fixture();
+    let app = dir.join("app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 1M iterations bind and discard results carrying a 32-element array
+    // through unary_operator_receiver_fresh_return_reclaim receivers; releasing the object blocks keeps the run
+    // under 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 2000000\n"
+    );
+}
+
+// M23C hundred-and-thirty-fourth slice: binary operator receivers (comparisons and logical operators -> `Bool`; arithmetic, bitwise and string concatenation keep the left operand's receiver type, falling back to the right operand) feed generic argument inference so proven fresh method calls on `Box::wrap(...)` receivers join the fresh-return fixed point; alias returns keep the leak-safe boundary
+// ---------------------------------------------------------------------------
+fn binary_operator_receiver_fresh_return_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("binary_operator_receiver_fresh_return_reclaim.tess")
+}
+
+fn binary_operator_receiver_fresh_return_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("binary_operator_receiver_fresh_return_reclaim_memory.tess")
+}
+
+const BINARY_OPERATOR_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT: &str = "fresh 1 1 0 1 5 6 6 abcd 4\nsafe 1\ndone\n";
+
+#[test]
+fn bootstrap_binary_operator_receiver_fresh_return_reclaim_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("binary_operator_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
+    let source = binary_operator_receiver_fresh_return_reclaim_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the binary_operator_receiver_fresh_return_reclaim fresh return reclaim fixture"
+    );
+}
+
+#[test]
+fn bootstrap_binary_operator_receiver_fresh_return_reclaim_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("binary_operator_receiver_fresh_return_reclaim-fresh-return-reclaim-asm");
+    let source = binary_operator_receiver_fresh_return_reclaim_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the binary_operator_receiver_fresh_return_reclaim fresh return reclaim fixture"
+    );
+}
+
+#[test]
+fn bootstrap_binary_operator_receiver_fresh_return_reclaim_win64_asm_matches_reference() {
+    let dir = temp_dir("binary_operator_receiver_fresh_return_reclaim-fresh-return-reclaim-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver(
+        "m23c_selfcheck_binary_operator_receiver_fresh_return_reclaim_win64.tess",
+        &driver,
+    );
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(
+        &binary_operator_receiver_fresh_return_reclaim_fixture(),
+        "x86_64-pc-windows-msvc",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the binary_operator_receiver_fresh_return_reclaim fresh return reclaim fixture"
+    );
+}
+
+#[test]
+fn bootstrap_binary_operator_receiver_fresh_return_reclaim_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("binary_operator_receiver_fresh_return_reclaim-fresh-return-reclaim-run");
+    let source = binary_operator_receiver_fresh_return_reclaim_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, BINARY_OPERATOR_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        BINARY_OPERATOR_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT
+    );
+}
+
+#[test]
+fn bootstrap_binary_operator_receiver_fresh_return_reclaim_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("binary_operator_receiver_fresh_return_reclaim-fresh-return-reclaim-deterministic");
+    let source = binary_operator_receiver_fresh_return_reclaim_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+#[test]
+fn bootstrap_binary_operator_receiver_fresh_return_reclaim_releases_under_memory_cap() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("binary_operator_receiver_fresh_return_reclaim-fresh-return-reclaim-memory");
+    let source = binary_operator_receiver_fresh_return_reclaim_memory_fixture();
+    let app = dir.join("app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 1M iterations bind and discard results carrying a 32-element array
+    // through binary_operator_receiver_fresh_return_reclaim receivers; releasing the object blocks keeps the run
+    // under 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 2000000\n"
+    );
+}
+
+// M23C hundred-and-thirty-fifth slice: cast receivers (`x as T` -> `T`) and literal receivers (`"s"` -> `String`, `'c'` -> `Char`, `true`/`false` -> `Bool`) feed generic argument inference so proven fresh method calls on `Box::wrap(...)` receivers join the fresh-return fixed point; alias returns keep the leak-safe boundary
+// ---------------------------------------------------------------------------
+fn cast_literal_receiver_fresh_return_reclaim_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("cast_literal_receiver_fresh_return_reclaim.tess")
+}
+
+fn cast_literal_receiver_fresh_return_reclaim_memory_fixture() -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("cast_literal_receiver_fresh_return_reclaim_memory.tess")
+}
+
+const CAST_LITERAL_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT: &str = "fresh 9 9 6 abc true a\nsafe 1\ndone\n";
+
+#[test]
+fn bootstrap_cast_literal_receiver_fresh_return_reclaim_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("cast_literal_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
+    let source = cast_literal_receiver_fresh_return_reclaim_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the cast_literal_receiver_fresh_return_reclaim fresh return reclaim fixture"
+    );
+}
+
+#[test]
+fn bootstrap_cast_literal_receiver_fresh_return_reclaim_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("cast_literal_receiver_fresh_return_reclaim-fresh-return-reclaim-asm");
+    let source = cast_literal_receiver_fresh_return_reclaim_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the cast_literal_receiver_fresh_return_reclaim fresh return reclaim fixture"
+    );
+}
+
+#[test]
+fn bootstrap_cast_literal_receiver_fresh_return_reclaim_win64_asm_matches_reference() {
+    let dir = temp_dir("cast_literal_receiver_fresh_return_reclaim-fresh-return-reclaim-win64-asm");
+    let driver = dir.join("selfcheck");
+    build_driver(
+        "m23c_selfcheck_cast_literal_receiver_fresh_return_reclaim_win64.tess",
+        &driver,
+    );
+    let actual = run_driver(&driver);
+    let expected = reference_asm_for_target(
+        &cast_literal_receiver_fresh_return_reclaim_fixture(),
+        "x86_64-pc-windows-msvc",
+    );
+    assert_eq!(
+        actual, expected,
+        "bootstrap Win64 assembly differs for the cast_literal_receiver_fresh_return_reclaim fresh return reclaim fixture"
+    );
+}
+
+#[test]
+fn bootstrap_cast_literal_receiver_fresh_return_reclaim_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("cast_literal_receiver_fresh_return_reclaim-fresh-return-reclaim-run");
+    let source = cast_literal_receiver_fresh_return_reclaim_fixture();
+    let output = build_and_run_bootstrap(compiler, &source, &dir.join("app"));
+    assert_eq!(output, CAST_LITERAL_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
+
+    let reference_app = dir.join("reference-app");
+    let build = tessc()
+        .arg("build")
+        .arg("-o")
+        .arg(&reference_app)
+        .arg(&source)
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("reference build");
+    assert!(
+        build.status.success(),
+        "reference build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&reference_app)
+        .output()
+        .expect("run reference app");
+    assert!(run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        CAST_LITERAL_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT
+    );
+}
+
+#[test]
+fn bootstrap_cast_literal_receiver_fresh_return_reclaim_emit_is_deterministic() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("cast_literal_receiver_fresh_return_reclaim-fresh-return-reclaim-deterministic");
+    let source = cast_literal_receiver_fresh_return_reclaim_fixture();
+    let first_mir = emit_mir_with(compiler, &source, &dir, "first");
+    let second_mir = emit_mir_with(compiler, &source, &dir, "second");
+    assert_eq!(first_mir, second_mir, "bootstrap MIR is not deterministic");
+    let first_asm = emit_asm_with(compiler, &source, &dir, "first-asm");
+    let second_asm = emit_asm_with(compiler, &source, &dir, "second-asm");
+    assert_eq!(
+        first_asm, second_asm,
+        "bootstrap assembly is not deterministic"
+    );
+}
+
+#[test]
+fn bootstrap_cast_literal_receiver_fresh_return_reclaim_releases_under_memory_cap() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("cast_literal_receiver_fresh_return_reclaim-fresh-return-reclaim-memory");
+    let source = cast_literal_receiver_fresh_return_reclaim_memory_fixture();
+    let app = dir.join("app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 1M iterations bind and discard results carrying a 32-element array
+    // through cast_literal_receiver_fresh_return_reclaim receivers; releasing the object blocks keeps the run
+    // under 128 MiB.
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "sum 2000000\n"
+    );
+}

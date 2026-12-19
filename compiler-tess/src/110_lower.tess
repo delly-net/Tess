@@ -8633,14 +8633,51 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                 types, bad, structs, tables, enums);
         }
         // A unary reference receiver resolves its operand's receiver type
-        // (v0.5 M23C 110th slice).
+        // (v0.5 M23C 110th slice); `!` yields `Bool` and `-`/`+`/`~` keep
+        // their operand's receiver type (v0.5 M23C 133rd slice).
         case EUnary(op, operand) => {
             if (op == "&" || op == "&var") {
                 return fresh_expr_receiver_type_name(operand, names,
                     types, bad, structs, tables, enums);
             }
+            if (op == "!") {
+                return "Bool";
+            }
+            if (op == "-" || op == "+" || op == "~") {
+                return fresh_expr_receiver_type_name(operand, names,
+                    types, bad, structs, tables, enums);
+            }
             return "";
         }
+        // Binary operators: comparisons and logical operators yield `Bool`;
+        // arithmetic, bitwise and string concatenation keep the left
+        // operand's receiver type and fall back to the right one (v0.5 M23C
+        // 134th slice).
+        case EBinary(op, left, right) => {
+            if (op == "==" || op == "!=" || op == "<" || op == "<="
+                || op == ">" || op == ">=" || op == "&&" || op == "||") {
+                return "Bool";
+            }
+            let left_ty = fresh_expr_receiver_type_name(left, names,
+                types, bad, structs, tables, enums);
+            if (left_ty != "") {
+                return left_ty;
+            }
+            return fresh_expr_receiver_type_name(right, names,
+                types, bad, structs, tables, enums);
+        }
+        // A cast expression resolves its explicit target receiver type
+        // (`(x as Int).to_string()`) (v0.5 M23C 135th slice).
+        case ECast(_, ty, _) => {
+            return fresh_receiver_type_name(ty);
+        }
+        // Literal receivers keep their primitive type so method calls on
+        // literals resolve (v0.5 M23C 135th slice).
+        case EInt(_) => { return "Int"; }
+        case EFloat(_) => { return "Float"; }
+        case EStr(_) => { return "String"; }
+        case EChar(_) => { return "Char"; }
+        case EBool(_) => { return "Bool"; }
         // A lambda expression carries its declared return receiver type in
         // the `fn()->{Ret}` spelling so local function-pointer variables
         // resolve call results (v0.5 M23C 125th slice).

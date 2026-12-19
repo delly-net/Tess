@@ -1,0 +1,105 @@
+// v0.5 M23C 134th slice: binary operator receivers (comparisons and logical
+// operators -> `Bool`; arithmetic, bitwise and string concatenation keep the
+// left operand's receiver type, falling back to the right operand) feed
+// generic argument inference, so proven fresh wrapper methods on
+// `Box::wrap(...)` receivers join the fresh-return fixed point and callers
+// reclaim the returned temporary object. Alias returns keep the leak-safe
+// boundary.
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn rewrap(self: &Box<T>) -> Box<T> {
+        return Box { value: self.value };
+    }
+}
+
+fn b2i(b: Bool) -> Int {
+    if (b) {
+        return 1;
+    }
+    return 0;
+}
+
+fn wrap_lt(n: Int) -> Box<Bool> {
+    return Box::wrap(n < 5).rewrap();
+}
+
+fn wrap_eq(n: Int) -> Box<Bool> {
+    return Box::wrap(n == 5).rewrap();
+}
+
+fn wrap_and(a: Bool, b: Bool) -> Box<Bool> {
+    return Box::wrap(a && b).rewrap();
+}
+
+fn wrap_or(a: Bool, b: Bool) -> Box<Bool> {
+    return Box::wrap(a || b).rewrap();
+}
+
+fn wrap_add(n: Int) -> Box<String> {
+    return Box::wrap((n + 1).to_string()).rewrap();
+}
+
+fn wrap_mul_int(n: Int) -> Box<Int> {
+    return Box::wrap(n * 2).rewrap();
+}
+
+fn wrap_bitand(n: Int) -> Box<Int> {
+    return Box::wrap(n & 6).rewrap();
+}
+
+fn wrap_concat(s: String, t: String) -> Box<String> {
+    return Box::wrap(s + t).rewrap();
+}
+
+fn wrap_concat_len(s: String, t: String) -> Box<Int> {
+    return Box::wrap((s + t).len()).rewrap();
+}
+
+fn keep(b: Box<Bool>) -> Box<Bool> {
+    return b;
+}
+
+fn wrap_boundary(n: Int) -> Box<Bool> {
+    let inner = Box { value: n < 5 };
+    return keep(inner);
+}
+
+fn main() -> Unit {
+    let a = wrap_lt(3);
+    let b = wrap_eq(5);
+    let c = wrap_and(true, false);
+    let d = wrap_or(false, true);
+    let e = wrap_add(4);
+    let f = wrap_mul_int(3);
+    let g = wrap_bitand(7);
+    let h = wrap_concat("ab", "cd");
+    let i = wrap_concat_len("ab", "cd");
+    print(format("fresh {} {} {} {} {} {} {} {} {}\n", b2i(a.value),
+        b2i(b.value), b2i(c.value), b2i(d.value), e.value, f.value, g.value,
+        h.value, i.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    wrap_lt(1);
+    wrap_eq(2);
+    wrap_and(true, true);
+    wrap_or(false, false);
+    wrap_add(1);
+    wrap_mul_int(1);
+    wrap_bitand(1);
+    wrap_concat("x", "y");
+    wrap_concat_len("x", "y");
+
+    // Alias returns keep the leak-safe boundary.
+    let s = wrap_boundary(3);
+    print(format("safe {}\n", b2i(s.value)));
+    print("done\n");
+    return;
+}

@@ -1,0 +1,50 @@
+/// M23C hundred-and-thirty-fourth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/binary_operator_receiver_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 134th slice: binary operator receivers (comparisons and logical\n// operators -> `Bool`; arithmetic, bitwise and string concatenation keep the\n// left operand's receiver type, falling back to the right operand) feed\n// generic argument inference, so proven fresh wrapper methods on\n// `Box::wrap(...)` receivers join the fresh-return fixed point and callers\n// reclaim the returned temporary object. Alias returns keep the leak-safe\n// boundary.\n\nstruct Box<T> {\n    pub var value: T,\n}\n\nimpl<T> Box<T> {\n    pub fn wrap(value: T) -> Box<T> {\n        return Box { value: value };\n    }\n\n    pub fn rewrap(self: &Box<T>) -> Box<T> {\n        return Box { value: self.value };\n    }\n}\n\nfn b2i(b: Bool) -> Int {\n    if (b) {\n        return 1;\n    }\n    return 0;\n}\n\nfn wrap_lt(n: Int) -> Box<Bool> {\n    return Box::wrap(n < 5).rewrap();\n}\n\nfn wrap_eq(n: Int) -> Box<Bool> {\n    return Box::wrap(n == 5).rewrap();\n}\n\nfn wrap_and(a: Bool, b: Bool) -> Box<Bool> {\n    return Box::wrap(a && b).rewrap();\n}\n\nfn wrap_or(a: Bool, b: Bool) -> Box<Bool> {\n    return Box::wrap(a || b).rewrap();\n}\n\nfn wrap_add(n: Int) -> Box<String> {\n    return Box::wrap((n + 1).to_string()).rewrap();\n}\n\nfn wrap_mul_int(n: Int) -> Box<Int> {\n    return Box::wrap(n * 2).rewrap();\n}\n\nfn wrap_bitand(n: Int) -> Box<Int> {\n    return Box::wrap(n & 6).rewrap();\n}\n\nfn wrap_concat(s: String, t: String) -> Box<String> {\n    return Box::wrap(s + t).rewrap();\n}\n\nfn wrap_concat_len(s: String, t: String) -> Box<Int> {\n    return Box::wrap((s + t).len()).rewrap();\n}\n\nfn keep(b: Box<Bool>) -> Box<Bool> {\n    return b;\n}\n\nfn wrap_boundary(n: Int) -> Box<Bool> {\n    let inner = Box { value: n < 5 };\n    return keep(inner);\n}\n\nfn main() -> Unit {\n    let a = wrap_lt(3);\n    let b = wrap_eq(5);\n    let c = wrap_and(true, false);\n    let d = wrap_or(false, true);\n    let e = wrap_add(4);\n    let f = wrap_mul_int(3);\n    let g = wrap_bitand(7);\n    let h = wrap_concat(\"ab\", \"cd\");\n    let i = wrap_concat_len(\"ab\", \"cd\");\n    print(format(\"fresh {} {} {} {} {} {} {} {} {}\\n\", b2i(a.value),\n        b2i(b.value), b2i(c.value), b2i(d.value), e.value, f.value, g.value,\n        h.value, i.value));\n\n    // Discarded wrapper results release their temporary object blocks too.\n    wrap_lt(1);\n    wrap_eq(2);\n    wrap_and(true, true);\n    wrap_or(false, false);\n    wrap_add(1);\n    wrap_mul_int(1);\n    wrap_bitand(1);\n    wrap_concat(\"x\", \"y\");\n    wrap_concat_len(\"x\", \"y\");\n\n    // Alias returns keep the leak-safe boundary.\n    let s = wrap_boundary(3);\n    print(format(\"safe {}\\n\", b2i(s.value)));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

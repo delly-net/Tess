@@ -1,0 +1,78 @@
+// v0.5 M23C 133rd slice: unary operator receivers (`!` -> `Bool`;
+// `-`/`+`/`~` keep their operand's receiver type) feed generic argument
+// inference, so proven fresh wrapper methods on `Box::wrap(...)` receivers
+// join the fresh-return fixed point and callers reclaim the returned
+// temporary object. Alias returns keep the leak-safe boundary.
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn rewrap(self: &Box<T>) -> Box<T> {
+        return Box { value: self.value };
+    }
+}
+
+fn b2i(b: Bool) -> Int {
+    if (b) {
+        return 1;
+    }
+    return 0;
+}
+
+fn wrap_not(b: Bool) -> Box<Bool> {
+    return Box::wrap(!b).rewrap();
+}
+
+fn wrap_neg(n: Int) -> Box<String> {
+    return Box::wrap((-n).to_string()).rewrap();
+}
+
+fn wrap_pos(n: Int) -> Box<String> {
+    return Box::wrap((+n).to_string()).rewrap();
+}
+
+fn wrap_bitnot(n: Int) -> Box<String> {
+    return Box::wrap((~n).to_string()).rewrap();
+}
+
+fn wrap_neg_int(n: Int) -> Box<Int> {
+    return Box::wrap(-n).rewrap();
+}
+
+fn keep(b: Box<Bool>) -> Box<Bool> {
+    return b;
+}
+
+fn wrap_boundary(b: Bool) -> Box<Bool> {
+    let inner = Box { value: !b };
+    return keep(inner);
+}
+
+fn main() -> Unit {
+    let a = wrap_not(true);
+    let b = wrap_neg(5);
+    let c = wrap_pos(7);
+    let d = wrap_bitnot(0);
+    let e = wrap_neg_int(9);
+    print(format("fresh {} {} {} {} {}\n", b2i(a.value), b.value, c.value,
+        d.value, e.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    wrap_not(false);
+    wrap_neg(1);
+    wrap_pos(2);
+    wrap_bitnot(3);
+    wrap_neg_int(4);
+
+    // Alias returns keep the leak-safe boundary.
+    let s = wrap_boundary(true);
+    print(format("safe {}\n", b2i(s.value)));
+    print("done\n");
+    return;
+}

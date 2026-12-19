@@ -1259,6 +1259,49 @@ impl DeclInfo {
                 op: UnaryOp::Ref { .. },
                 operand,
             } => self.expr_receiver_type_name(operand, var_types),
+            // Unary operators: `!` yields `Bool` and `-`/`+`/`~` keep their
+            // operand's receiver type (v0.5 M23C 133rd slice).
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                ..
+            } => "Bool".to_string(),
+            ExprKind::Unary {
+                op: UnaryOp::Neg | UnaryOp::Pos | UnaryOp::BitNot,
+                operand,
+            } => self.expr_receiver_type_name(operand, var_types),
+            // Binary operators: comparisons and logical operators yield
+            // `Bool`; arithmetic, bitwise and string concatenation keep the
+            // left operand's receiver type and fall back to the right one
+            // (v0.5 M23C 134th slice).
+            ExprKind::Binary { left, op, right } => match op {
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or => "Bool".to_string(),
+                _ => {
+                    let left_ty =
+                        self.expr_receiver_type_name(left, var_types);
+                    if !left_ty.is_empty() {
+                        left_ty
+                    } else {
+                        self.expr_receiver_type_name(right, var_types)
+                    }
+                }
+            },
+            // A cast expression resolves its explicit target receiver type
+            // (`(x as Int).to_string()`) (v0.5 M23C 135th slice).
+            ExprKind::Cast { ty, .. } => receiver_type_name(ty),
+            // Literal receivers keep their primitive type so method calls on
+            // literals resolve (v0.5 M23C 135th slice).
+            ExprKind::Int(_) => "Int".to_string(),
+            ExprKind::Float(_) => "Float".to_string(),
+            ExprKind::Str(_) => "String".to_string(),
+            ExprKind::Char(_) => "Char".to_string(),
+            ExprKind::Bool(_) => "Bool".to_string(),
             ExprKind::SelfExpr => var_types
                 .get("self")
                 .cloned()

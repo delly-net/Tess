@@ -1,0 +1,85 @@
+// v0.5 M23C 135th slice: cast receivers (`x as T` -> `T`) and literal
+// receivers (`"s"` -> `String`, `'c'` -> `Char`, `true`/`false` -> `Bool`)
+// feed generic argument inference, so proven fresh wrapper methods on
+// `Box::wrap(...)` receivers join the fresh-return fixed point and callers
+// reclaim the returned temporary object. Alias returns keep the leak-safe
+// boundary.
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn rewrap(self: &Box<T>) -> Box<T> {
+        return Box { value: self.value };
+    }
+}
+
+fn b2i(b: Bool) -> Int {
+    if (b) {
+        return 1;
+    }
+    return 0;
+}
+
+fn wrap_cast(y: Int32) -> Box<String> {
+    return Box::wrap((y as Int).to_string()).rewrap();
+}
+
+fn wrap_cast_int(y: Int32) -> Box<Int> {
+    return Box::wrap(y as Int).rewrap();
+}
+
+fn wrap_str_len() -> Box<Int> {
+    return Box::wrap("abcdef".len()).rewrap();
+}
+
+fn wrap_str_to_string() -> Box<String> {
+    return Box::wrap("abc".to_string()).rewrap();
+}
+
+fn wrap_bool_lit() -> Box<String> {
+    return Box::wrap(true.to_string()).rewrap();
+}
+
+fn wrap_char_lit() -> Box<String> {
+    return Box::wrap('a'.to_string()).rewrap();
+}
+
+fn keep(b: Box<Bool>) -> Box<Bool> {
+    return b;
+}
+
+fn wrap_boundary(y: Int32) -> Box<Bool> {
+    let inner = Box { value: (y as Int) == 9 };
+    return keep(inner);
+}
+
+fn main() -> Unit {
+    let a = wrap_cast(9i32);
+    let b = wrap_cast_int(9i32);
+    let c = wrap_str_len();
+    let d = wrap_str_to_string();
+    let e = wrap_bool_lit();
+    let f = wrap_char_lit();
+    print(format("fresh {} {} {} {} {} {}\n", a.value, b.value, c.value,
+        d.value, e.value, f.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    wrap_cast(1i32);
+    wrap_cast_int(1i32);
+    wrap_str_len();
+    wrap_str_to_string();
+    wrap_bool_lit();
+    wrap_char_lit();
+
+    // Alias returns keep the leak-safe boundary.
+    let s = wrap_boundary(9i32);
+    print(format("safe {}\n", b2i(s.value)));
+    print("done\n");
+    return;
+}

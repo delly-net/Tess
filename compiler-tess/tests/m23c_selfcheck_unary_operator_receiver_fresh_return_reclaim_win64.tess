@@ -1,0 +1,50 @@
+/// M23C hundred-and-thirty-third-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/unary_operator_receiver_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 133rd slice: unary operator receivers (`!` -> `Bool`;\n// `-`/`+`/`~` keep their operand's receiver type) feed generic argument\n// inference, so proven fresh wrapper methods on `Box::wrap(...)` receivers\n// join the fresh-return fixed point and callers reclaim the returned\n// temporary object. Alias returns keep the leak-safe boundary.\n\nstruct Box<T> {\n    pub var value: T,\n}\n\nimpl<T> Box<T> {\n    pub fn wrap(value: T) -> Box<T> {\n        return Box { value: value };\n    }\n\n    pub fn rewrap(self: &Box<T>) -> Box<T> {\n        return Box { value: self.value };\n    }\n}\n\nfn b2i(b: Bool) -> Int {\n    if (b) {\n        return 1;\n    }\n    return 0;\n}\n\nfn wrap_not(b: Bool) -> Box<Bool> {\n    return Box::wrap(!b).rewrap();\n}\n\nfn wrap_neg(n: Int) -> Box<String> {\n    return Box::wrap((-n).to_string()).rewrap();\n}\n\nfn wrap_pos(n: Int) -> Box<String> {\n    return Box::wrap((+n).to_string()).rewrap();\n}\n\nfn wrap_bitnot(n: Int) -> Box<String> {\n    return Box::wrap((~n).to_string()).rewrap();\n}\n\nfn wrap_neg_int(n: Int) -> Box<Int> {\n    return Box::wrap(-n).rewrap();\n}\n\nfn keep(b: Box<Bool>) -> Box<Bool> {\n    return b;\n}\n\nfn wrap_boundary(b: Bool) -> Box<Bool> {\n    let inner = Box { value: !b };\n    return keep(inner);\n}\n\nfn main() -> Unit {\n    let a = wrap_not(true);\n    let b = wrap_neg(5);\n    let c = wrap_pos(7);\n    let d = wrap_bitnot(0);\n    let e = wrap_neg_int(9);\n    print(format(\"fresh {} {} {} {} {}\\n\", b2i(a.value), b.value, c.value,\n        d.value, e.value));\n\n    // Discarded wrapper results release their temporary object blocks too.\n    wrap_not(false);\n    wrap_neg(1);\n    wrap_pos(2);\n    wrap_bitnot(3);\n    wrap_neg_int(4);\n\n    // Alias returns keep the leak-safe boundary.\n    let s = wrap_boundary(true);\n    print(format(\"safe {}\\n\", b2i(s.value)));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
