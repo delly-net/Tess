@@ -1641,15 +1641,18 @@ pub fn find_trait_defaults(defaults: [MirTraitDefault], trait_name: String) -> [
 
 /// Type arguments of a path type expression (`Wrap<Int>` -> `[Int]`).
 pub fn type_expr_path_args(ty: ast::TypeExpr) -> [ast::TypeExpr] {
+    var out: [ast::TypeExpr] = [];
     match (ty.kind) {
         case TPath(_, args) => {
-            return args;
+            var i = 0;
+            while (i < args.len()) {
+                out.push(args[i]);
+                i = i + 1;
+            }
         }
-        default => {
-            let empty: [ast::TypeExpr] = [];
-            return empty;
-        }
+        default => {}
     }
+    return out;
 }
 
 /// Trait type-parameter substitution from an impl header's trait type

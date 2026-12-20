@@ -557,17 +557,26 @@ fn stage_paths() -> &'static StagePaths {
     })
 }
 
-/// The bootstrap self-build must reproduce the reference `--emit-mir` and
-/// `--emit-asm` output byte for byte: the merged module graph's global line
-/// windows are localised back to file-local `source_loc` lines.
+/// The bootstrap self-build must reproduce the reference `--emit-mir`,
+/// `--emit-asm` and `--emit-obj` output byte for byte: the merged module
+/// graph's global line windows are localised back to file-local `source_loc`
+/// lines.
 #[test]
 fn bootstrap_self_build_emit_matches_reference() {
     let _guard = serial();
     let paths = stage_paths();
     let dir = temp_dir("self-emit");
 
-    for (label, flag) in [("mir", "--emit-mir"), ("asm", "--emit-asm")] {
-        let extension = if label == "mir" { "mir" } else { "s" };
+    for (label, flag) in [
+        ("mir", "--emit-mir"),
+        ("asm", "--emit-asm"),
+        ("obj", "--emit-obj"),
+    ] {
+        let extension = match label {
+            "mir" => "mir",
+            "asm" => "s",
+            _ => "obj",
+        };
         let reference = dir.join(format!("reference-{label}"));
         let result = reference_emit(&[flag], &reference);
         assert!(
@@ -617,7 +626,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.138.0"),
+        stage1_version.contains("0.5.170.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
