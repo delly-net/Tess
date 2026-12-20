@@ -1,0 +1,113 @@
+// v0.5 M23C 139th slice: module-qualified `std::process` calls resolve their
+// declared return types from the first-argument receiver (`run` ->
+// `Result<Output,Error>`, `spawn`/`stdout_write`/`poll`/`write`/`wait` ->
+// `Int`, `read`/`stdin_read` -> `String`, `close_stdin` -> `Unit`), feed
+// generic argument inference, so proven fresh wrapper methods on
+// `Box::wrap(process::...(...))` receivers join the fresh-return fixed point
+// and callers reclaim the returned temporary object. Non-matching receivers
+// and alias returns keep the leak-safe boundary.
+
+import std::process;
+
+struct Box<T> {
+    pub var value: T,
+}
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn rewrap(self: &Box<T>) -> Box<T> {
+        return Box { value: self.value };
+    }
+
+    pub fn inflate(self: &Box<T>, tag: Int) -> Payload {
+        return Payload { tag: tag, items: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] };
+    }
+}
+
+fn b2i(b: Bool) -> Int {
+    if (b) {
+        return 1;
+    }
+    return 0;
+}
+
+fn wrap_poll() -> Box<Int> {
+    return Box::wrap(process::poll(0, 0)).rewrap();
+}
+
+fn wrap_write() -> Box<Int> {
+    return Box::wrap(process::write(0, "x")).rewrap();
+}
+
+fn wrap_read_len() -> Box<Int> {
+    return Box::wrap(process::read(0, 8).len()).rewrap();
+}
+
+fn wrap_write_ok() -> Box<Bool> {
+    return Box::wrap(process::write(0, "x") == 0).rewrap();
+}
+
+// Compile-time proofs for the remaining `std::process` call receivers; not
+// invoked by `main` so the runtime test spawns no child processes and reads
+// no stdin.
+fn wrap_run_ok(p: String, args: [String]) -> Box<Bool> {
+    return Box::wrap(process::run(p, args).is_ok()).rewrap();
+}
+
+fn wrap_spawn(p: String, args: [String]) -> Box<Int> {
+    return Box::wrap(process::spawn(p, args)).rewrap();
+}
+
+fn wrap_wait(h: Int) -> Box<Int> {
+    return Box::wrap(process::wait(h)).rewrap();
+}
+
+fn wrap_stdin_read_len(n: Int) -> Box<Int> {
+    return Box::wrap(process::stdin_read(n).len()).rewrap();
+}
+
+fn wrap_stdout_write(s: String) -> Box<Int> {
+    return Box::wrap(process::stdout_write(s)).rewrap();
+}
+
+fn close_payload(h: Int) -> Payload {
+    return Box::wrap(process::close_stdin(h)).inflate(1);
+}
+
+fn keep(b: Box<Int>) -> Box<Int> {
+    return b;
+}
+
+fn wrap_boundary() -> Box<Int> {
+    let b = Box { value: process::poll(0, 0) };
+    return keep(b);
+}
+
+fn main() -> Unit {
+    let a = wrap_poll();
+    let b = wrap_write();
+    let c = wrap_read_len();
+    let d = wrap_write_ok();
+    let safe = wrap_boundary();
+    print(format("fresh {} {} {} {} {}\n", a.value, b.value, c.value,
+        b2i(d.value), safe.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    wrap_poll();
+    wrap_write();
+    wrap_read_len();
+    wrap_write_ok();
+
+    // Alias returns keep the leak-safe boundary.
+    print(format("safe {}\n", safe.value));
+    print("done\n");
+    return;
+}

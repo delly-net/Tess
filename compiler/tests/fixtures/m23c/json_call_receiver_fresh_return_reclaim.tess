@@ -1,0 +1,84 @@
+// v0.5 M23C 140th slice: module-qualified `std::json` calls resolve their
+// declared return types from the first-argument receiver (`parse` ->
+// `Result<Json,Error>` for a string receiver, `stringify` -> `String` for a
+// `Json` receiver), feed generic argument inference, so proven fresh wrapper
+// methods on `Box::wrap(json::...(...))` receivers join the fresh-return fixed
+// point and callers reclaim the returned temporary object. Non-matching
+// receivers and alias returns keep the leak-safe boundary.
+
+import std::json;
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn rewrap(self: &Box<T>) -> Box<T> {
+        return Box { value: self.value };
+    }
+}
+
+fn b2i(b: Bool) -> Int {
+    if (b) {
+        return 1;
+    }
+    return 0;
+}
+
+fn wrap_parse_ok(text: String) -> Box<Bool> {
+    return Box::wrap(json::parse(text).is_ok()).rewrap();
+}
+
+fn wrap_parse_err(text: String) -> Box<Bool> {
+    return Box::wrap(json::parse(text).is_err()).rewrap();
+}
+
+fn wrap_stringify_len(doc: Json) -> Box<Int> {
+    return Box::wrap(json::stringify(doc).len()).rewrap();
+}
+
+fn wrap_roundtrip_len(text: String) -> Box<Int> {
+    return Box::wrap(json::stringify(json::parse(text).unwrap()).len()).rewrap();
+}
+
+fn wrap_parse_local_len(text: String) -> Box<Int> {
+    let doc = json::parse(text).unwrap();
+    return Box::wrap(json::stringify(doc).len()).rewrap();
+}
+
+fn keep(b: Box<Bool>) -> Box<Bool> {
+    return b;
+}
+
+fn wrap_boundary(text: String) -> Box<Bool> {
+    let b = Box { value: json::parse(text).is_ok() };
+    return keep(b);
+}
+
+fn main() -> Unit {
+    let doc = json::parse("{\"a\":1}").unwrap();
+    let a = wrap_parse_ok("{\"a\":1}");
+    let b = wrap_parse_err("not json");
+    let c = wrap_stringify_len(doc);
+    let d = wrap_roundtrip_len("{\"a\":2}");
+    let e = wrap_parse_local_len("[1,2]");
+    let safe = wrap_boundary("{\"a\":1}");
+    print(format("fresh {} {} {} {} {} {}\n", b2i(a.value), b2i(b.value),
+        c.value, d.value, e.value, b2i(safe.value)));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    wrap_parse_ok("{\"a\":1}");
+    wrap_parse_err("not json");
+    wrap_stringify_len(doc);
+    wrap_roundtrip_len("{\"a\":2}");
+    wrap_parse_local_len("[1,2]");
+
+    // Alias returns keep the leak-safe boundary.
+    print(format("safe {}\n", b2i(safe.value)));
+    print("done\n");
+    return;
+}

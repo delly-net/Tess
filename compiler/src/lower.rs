@@ -1626,6 +1626,53 @@ impl DeclInfo {
                             return io_ty;
                         }
                     }
+                    // Built-in `std::process` module calls yield
+                    // `Result<Output,Error>`/`Int`/`String`/`Unit` from the
+                    // first-argument receiver type (v0.5 M23C 139th slice).
+                    if builtin_std_module(qualifier) == Some("process") {
+                        let receiver_ty = self
+                            .first_arg_receiver_type_name(args, var_types);
+                        let process_ty = process_call_receiver_result_type(
+                            last,
+                            args.len(),
+                            &receiver_ty,
+                        );
+                        if !process_ty.is_empty() {
+                            return process_ty;
+                        }
+                    }
+                    // Built-in `std::json` module calls yield
+                    // `Result<Json,Error>`/`String` from the first-argument
+                    // receiver type (v0.5 M23C 140th slice).
+                    if builtin_std_module(qualifier) == Some("json") {
+                        let receiver_ty = self
+                            .first_arg_receiver_type_name(args, var_types);
+                        let json_ty = json_call_receiver_result_type(
+                            last,
+                            args.len(),
+                            &receiver_ty,
+                        );
+                        if !json_ty.is_empty() {
+                            return json_ty;
+                        }
+                    }
+                    // Built-in `std::dynlib` module calls yield
+                    // `Result<Module,Error>`/`Unit`/`Result<Int,Error>`/
+                    // `Result<String,Error>`/`Result<Bool,Error>`/`String`
+                    // from the first-argument receiver type (v0.5 M23C 141st
+                    // slice).
+                    if builtin_std_module(qualifier) == Some("dynlib") {
+                        let receiver_ty = self
+                            .first_arg_receiver_type_name(args, var_types);
+                        let dynlib_ty = dynlib_call_receiver_result_type(
+                            last,
+                            args.len(),
+                            &receiver_ty,
+                        );
+                        if !dynlib_ty.is_empty() {
+                            return dynlib_ty;
+                        }
+                    }
                     // Declared non-generic enum variant constructor call
                     // `Enum::Variant(payload...)` yields the enum type (v0.5
                     // M23C 108th slice).
@@ -3463,6 +3510,76 @@ fn io_call_receiver_result_type(function: &str, args_len: usize) -> String {
             "Result<Int,Error>".to_string()
         }
         ("write", 2) | ("flush", 1) => "Result<Unit,Error>".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Receiver type of `std::process` module-qualified calls whose first
+/// argument receiver type matches the declared parameter: string-receiver
+/// `run` yields `Result<Output,Error>`, `spawn`/`stdout_write` yield `Int`;
+/// `Int`-handle `poll`/`write` yield `Int`, `read` yields `String`, `wait`
+/// yields `Int`, `close_stdin` yields `Unit` and `stdin_read` yields `String`.
+/// Non-matching receivers and mismatched argument counts stay empty (v0.5
+/// M23C 139th slice).
+fn process_call_receiver_result_type(
+    function: &str,
+    args_len: usize,
+    receiver_ty: &str,
+) -> String {
+    let base_name = base_type_name(receiver_ty.trim());
+    let is_string = base_name == "String" || base_name == "string";
+    let is_int = base_name == "Int";
+    match (function, args_len) {
+        ("run", 2) if is_string => "Result<Output,Error>".to_string(),
+        ("spawn", 2) | ("stdout_write", 1) if is_string => "Int".to_string(),
+        ("poll", 2) | ("write", 2) if is_int => "Int".to_string(),
+        ("read", 2) | ("stdin_read", 1) if is_int => "String".to_string(),
+        ("wait", 1) if is_int => "Int".to_string(),
+        ("close_stdin", 1) if is_int => "Unit".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Receiver type of `std::json` module-qualified calls: `parse` yields
+/// `Result<Json,Error>` for a string receiver and `stringify` yields `String`
+/// for a `Json` receiver. Non-matching receivers and mismatched argument
+/// counts stay empty (v0.5 M23C 140th slice).
+fn json_call_receiver_result_type(
+    function: &str,
+    args_len: usize,
+    receiver_ty: &str,
+) -> String {
+    let base_name = base_type_name(receiver_ty.trim());
+    match (function, args_len) {
+        ("parse", 1) if base_name == "String" || base_name == "string" => {
+            "Result<Json,Error>".to_string()
+        }
+        ("stringify", 1) if base_name == "Json" => "String".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Receiver type of `std::dynlib` module-qualified calls: string-receiver
+/// `open` yields `Result<Module,Error>`; `Module`-receiver `close` yields
+/// `Unit`, `abi_version`/`info`/`has_symbol` yield `Result<Int,Error>`/
+/// `Result<String,Error>`/`Result<Bool,Error>` and `last_error` yields
+/// `String`. Non-matching receivers and mismatched argument counts stay empty
+/// (v0.5 M23C 141st slice).
+fn dynlib_call_receiver_result_type(
+    function: &str,
+    args_len: usize,
+    receiver_ty: &str,
+) -> String {
+    let base_name = base_type_name(receiver_ty.trim());
+    let is_string = base_name == "String" || base_name == "string";
+    let is_module = base_name == "Module";
+    match (function, args_len) {
+        ("open", 1) if is_string => "Result<Module,Error>".to_string(),
+        ("close", 1) if is_module => "Unit".to_string(),
+        ("abi_version", 1) if is_module => "Result<Int,Error>".to_string(),
+        ("info", 1) if is_module => "Result<String,Error>".to_string(),
+        ("has_symbol", 2) if is_module => "Result<Bool,Error>".to_string(),
+        ("last_error", 1) if is_module => "String".to_string(),
         _ => String::new(),
     }
 }

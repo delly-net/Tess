@@ -1,0 +1,50 @@
+/// M23C 141st-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/dynlib_call_receiver_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 141st slice: module-qualified `std::dynlib` calls resolve their\n// declared return types from the first-argument receiver (`open` ->\n// `Result<Module,Error>` for a string receiver; `close` -> `Unit`,\n// `abi_version`/`info`/`has_symbol` -> `Result<Int/String/Bool,Error>` and\n// `last_error` -> `String` for a `Module` receiver), feed generic argument\n// inference, so proven fresh wrapper methods on `Box::wrap(dynlib::...(...))`\n// receivers join the fresh-return fixed point and callers reclaim the returned\n// temporary object. Non-matching receivers and alias returns keep the\n// leak-safe boundary.\n\nimport std::dynlib;\n\nstruct Box<T> {\n    pub var value: T,\n}\n\nstruct Payload {\n    pub var tag: Int,\n    pub var items: [Int],\n}\n\nimpl<T> Box<T> {\n    pub fn wrap(value: T) -> Box<T> {\n        return Box { value: value };\n    }\n\n    pub fn rewrap(self: &Box<T>) -> Box<T> {\n        return Box { value: self.value };\n    }\n\n    pub fn inflate(self: &Box<T>, tag: Int) -> Payload {\n        return Payload { tag: tag, items: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] };\n    }\n}\n\nfn b2i(b: Bool) -> Int {\n    if (b) {\n        return 1;\n    }\n    return 0;\n}\n\nfn wrap_open_missing(p: String) -> Box<Bool> {\n    return Box::wrap(dynlib::open(p).is_err()).rewrap();\n}\n\n// Compile-time proofs for the remaining `std::dynlib` call receivers; not\n// invoked by `main` so no library is loaded at runtime.\nfn wrap_open_ok(p: String) -> Box<Bool> {\n    return Box::wrap(dynlib::open(p).is_ok()).rewrap();\n}\n\nfn wrap_abi_err(p: String) -> Box<Bool> {\n    let m = dynlib::open(p).unwrap();\n    return Box::wrap(dynlib::abi_version(&m).is_err()).rewrap();\n}\n\nfn wrap_info_err(p: String) -> Box<Bool> {\n    let m = dynlib::open(p).unwrap();\n    return Box::wrap(dynlib::info(&m).is_err()).rewrap();\n}\n\nfn wrap_has_symbol_err(p: String, s: String) -> Box<Bool> {\n    let m = dynlib::open(p).unwrap();\n    return Box::wrap(dynlib::has_symbol(&m, s).is_err()).rewrap();\n}\n\nfn wrap_last_error_len(p: String) -> Box<Int> {\n    let m = dynlib::open(p).unwrap();\n    return Box::wrap(dynlib::last_error(&m).len()).rewrap();\n}\n\nfn close_payload(p: String) -> Payload {\n    var m = dynlib::open(p).unwrap();\n    return Box::wrap(dynlib::close(&var m)).inflate(1);\n}\n\nfn keep(b: Box<Bool>) -> Box<Bool> {\n    return b;\n}\n\nfn wrap_boundary(p: String) -> Box<Bool> {\n    let b = Box { value: dynlib::open(p).is_err() };\n    return keep(b);\n}\n\nfn main() -> Unit {\n    let a = wrap_open_missing(\"tess-missing-m23c-library\");\n    let safe = wrap_boundary(\"tess-missing-m23c-library\");\n    print(format(\"fresh {} {}\\n\", b2i(a.value), b2i(safe.value)));\n\n    // Discarded wrapper results release their temporary object blocks too.\n    wrap_open_missing(\"tess-missing-m23c-library\");\n\n    // Alias returns keep the leak-safe boundary.\n    print(format(\"safe {}\\n\", b2i(safe.value)));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

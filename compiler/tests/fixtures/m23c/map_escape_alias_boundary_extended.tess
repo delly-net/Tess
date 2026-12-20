@@ -1,0 +1,105 @@
+// v0.5 M23C 142nd slice: extended Map transfer/return/aggregate-storage
+// escape and alias boundary fixture. Function-returned, forwarded and method-
+// returned Maps, `[Map]`/`Option<Map>`/nested-struct aggregate storage, field
+// alias and replacement, array-element alias across array replacement and
+// borrowed-parameter alias returns stay valid on both ends ("prefer leaking
+// over dangling").
+
+import std::map;
+
+struct Holder {
+    pub var m: Map<Int, Int>,
+    pub var tag: Int,
+}
+
+struct Carry {
+    pub var maps: [Map<Int, Int>],
+    pub var opt: Option<Map<Int, Int>>,
+    pub var nested: Holder,
+}
+
+impl Holder {
+    pub fn chain(self: &Holder, k: Int) -> Map<Int, Int> {
+        let m: Map<Int, Int> = Map::new();
+        m.insert(k, self.tag);
+        m.insert(self.m.len() + k, self.tag + 1);
+        return m;
+    }
+}
+
+fn make_map(k: Int) -> Map<Int, Int> {
+    let m: Map<Int, Int> = Map::new();
+    m.insert(k, k + 1);
+    return m;
+}
+
+fn id_map(m: Map<Int, Int>) -> Map<Int, Int> {
+    return m;
+}
+
+fn build_carry(v: Int) -> Carry {
+    return Carry {
+        maps: [make_map(v), id_map(make_map(v + 1)), make_map(v + 2)],
+        opt: some(id_map(make_map(v + 3))),
+        nested: Holder { m: id_map(make_map(v + 4)), tag: v },
+    };
+}
+
+fn sum_carry(c: Carry) -> Int {
+    var total = 0;
+    var i = 0;
+    while (i < c.maps.len()) {
+        total += c.maps[i].len();
+        i = i + 1;
+    }
+    match (c.opt) {
+        case some(m) => { total += m.get(13).unwrap(); }
+        case none => {}
+    }
+    total += c.nested.m.get(14).unwrap() + c.nested.tag;
+    return total;
+}
+
+fn main() -> Unit {
+    // 1. Function/method returned Map and forwarded alias remain valid.
+    let from_fn = make_map(1);
+    let forwarded = id_map(from_fn);
+    var holder = Holder { m: make_map(2), tag: 3 };
+    let chained = holder.chain(4);
+    let before_replace = holder.m;
+    holder.m = make_map(5);
+    let after_replace = holder.m;
+    print(format("forward {} {} {} {} {}\n",
+        forwarded.get(1).unwrap(), chained.len(),
+        before_replace.get(2).unwrap(),
+        after_replace.get(5).unwrap(),
+        chained.get(4).unwrap()));
+
+    // 2. Array-element alias stays valid after the array is replaced, and an
+    // `Option<Map>` payload alias stays valid after extraction.
+    var maps: [Map<Int, Int>] = [make_map(6), make_map(7)];
+    let elem_alias = maps[0];
+    maps = [make_map(8)];
+    let opt = some(id_map(make_map(9)));
+    var opt_sum = 0;
+    match (opt) {
+        case some(m) => { opt_sum += m.get(9).unwrap(); }
+        case none => {}
+    }
+    print(format("alias {} {} {}\n", elem_alias.get(6).unwrap(),
+        opt_sum, maps[0].get(8).unwrap()));
+
+    // 3. Aggregate-stored Maps returned by value stay valid through the
+    // returned aggregate and its copies/aliases.
+    let carry = build_carry(10);
+    let c_sum = sum_carry(carry);
+    let c_maps = carry.maps;
+    let c_nested = carry.nested;
+    let c_alias = c_nested.m;
+    print(format("carry {} {} {} {}\n", c_sum,
+        c_maps[0].get(10).unwrap(),
+        c_alias.get(14).unwrap(),
+        carry.maps[2].get(12).unwrap()));
+    print("done\n");
+    return;
+}

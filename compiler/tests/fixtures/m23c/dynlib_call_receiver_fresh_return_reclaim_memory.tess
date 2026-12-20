@@ -1,0 +1,56 @@
+// v0.5 M23C 141st slice memory fixture: each iteration binds a Payload
+// returned from a helper whose `if (flag)` branch carries the
+// `Box::wrap(dynlib::open(...).is_err()).inflate(1)` receiver proof (resolved
+// via the `std::dynlib` module call return type `Result<Module,Error>`), while
+// the runtime always takes the fresh literal branch so the `open` error path
+// allocates nothing per iteration. Releasing the returned Payload block and
+// its 32-element array keeps 1M iterations under 128 MiB.
+
+import std::dynlib;
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn inflate(self: &Box<T>, tag: Int) -> Payload {
+        return Payload { tag: tag, items: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] };
+    }
+}
+
+fn open_err_payload(flag: Bool) -> Payload {
+    if (flag) {
+        return Box::wrap(dynlib::open("tess-missing-m23c-library").is_err()).inflate(1);
+    }
+    return Payload { tag: 1, items: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] };
+}
+
+fn open_ok_payload(flag: Bool) -> Payload {
+    if (flag) {
+        return Box::wrap(dynlib::open("tess-missing-m23c-library").is_ok()).inflate(1);
+    }
+    return Payload { tag: 1, items: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] };
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = open_err_payload(false);
+        sum += a.tag;
+        let b = open_ok_payload(false);
+        sum += b.tag;
+        i = i + 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

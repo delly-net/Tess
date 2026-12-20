@@ -7321,6 +7321,82 @@ fn fresh_io_call_receiver_result_type(function: String,
     return "";
 }
 
+/// Receiver type of `std::process` module-qualified calls whose first
+/// argument receiver type matches the declared parameter (v0.5 M23C 139th
+/// slice). Mirrors `process_call_receiver_result_type`.
+fn fresh_process_call_receiver_result_type(function: String,
+        args_len: Int, receiver_ty: String) -> String {
+    let b = base_type_name(receiver_ty.trim());
+    let is_string = b == "String" || b == "string";
+    let is_int = b == "Int";
+    if (function == "run" && args_len == 2 && is_string) {
+        return "Result<Output,Error>";
+    }
+    if (((function == "spawn" && args_len == 2)
+            || (function == "stdout_write" && args_len == 1))
+        && is_string) {
+        return "Int";
+    }
+    if (((function == "poll" || function == "write")
+            && args_len == 2) && is_int) {
+        return "Int";
+    }
+    if (((function == "read" && args_len == 2)
+            || (function == "stdin_read" && args_len == 1)) && is_int) {
+        return "String";
+    }
+    if (function == "wait" && args_len == 1 && is_int) {
+        return "Int";
+    }
+    if (function == "close_stdin" && args_len == 1 && is_int) {
+        return "Unit";
+    }
+    return "";
+}
+
+/// Receiver type of `std::json` module-qualified calls (v0.5 M23C 140th
+/// slice). Mirrors `json_call_receiver_result_type`.
+fn fresh_json_call_receiver_result_type(function: String, args_len: Int,
+        receiver_ty: String) -> String {
+    let b = base_type_name(receiver_ty.trim());
+    if (function == "parse" && args_len == 1
+        && (b == "String" || b == "string")) {
+        return "Result<Json,Error>";
+    }
+    if (function == "stringify" && args_len == 1 && b == "Json") {
+        return "String";
+    }
+    return "";
+}
+
+/// Receiver type of `std::dynlib` module-qualified calls (v0.5 M23C 141st
+/// slice). Mirrors `dynlib_call_receiver_result_type`.
+fn fresh_dynlib_call_receiver_result_type(function: String, args_len: Int,
+        receiver_ty: String) -> String {
+    let b = base_type_name(receiver_ty.trim());
+    let is_string = b == "String" || b == "string";
+    let is_module = b == "Module";
+    if (function == "open" && args_len == 1 && is_string) {
+        return "Result<Module,Error>";
+    }
+    if (function == "close" && args_len == 1 && is_module) {
+        return "Unit";
+    }
+    if (function == "abi_version" && args_len == 1 && is_module) {
+        return "Result<Int,Error>";
+    }
+    if (function == "info" && args_len == 1 && is_module) {
+        return "Result<String,Error>";
+    }
+    if (function == "has_symbol" && args_len == 2 && is_module) {
+        return "Result<Bool,Error>";
+    }
+    if (function == "last_error" && args_len == 1 && is_module) {
+        return "String";
+    }
+    return "";
+}
+
 /// Canonical built-in std module name for a call path segment; mirrors the
 /// reference `builtin_std_module` (v0.5 M23C 115th slice).
 fn fresh_builtin_std_module(name: String) -> String {
@@ -8685,6 +8761,57 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                                 last, args.len());
                             if (io_ty != "") {
                                 return io_ty;
+                            }
+                        }
+                        // Built-in `std::process` module calls yield
+                        // `Result<...,Error>`/`Int`/`String`/`Unit` from the
+                        // first-argument receiver type (v0.5 M23C 139th
+                        // slice).
+                        if (fresh_builtin_std_module(qualifier) == "process") {
+                            var receiver_ty = "";
+                            if (args.len() > 0) {
+                                receiver_ty = fresh_expr_receiver_type_name(
+                                    args[0], names, types, bad, structs,
+                                    tables, enums);
+                            }
+                            let process_ty = fresh_process_call_receiver_result_type(
+                                last, args.len(), receiver_ty);
+                            if (process_ty != "") {
+                                return process_ty;
+                            }
+                        }
+                        // Built-in `std::json` module calls yield
+                        // `Result<Json,Error>`/`String` from the
+                        // first-argument receiver type (v0.5 M23C 140th
+                        // slice).
+                        if (fresh_builtin_std_module(qualifier) == "json") {
+                            var receiver_ty = "";
+                            if (args.len() > 0) {
+                                receiver_ty = fresh_expr_receiver_type_name(
+                                    args[0], names, types, bad, structs,
+                                    tables, enums);
+                            }
+                            let json_ty = fresh_json_call_receiver_result_type(
+                                last, args.len(), receiver_ty);
+                            if (json_ty != "") {
+                                return json_ty;
+                            }
+                        }
+                        // Built-in `std::dynlib` module calls yield
+                        // `Result<...>`/`Unit`/`String` from the
+                        // first-argument receiver type (v0.5 M23C 141st
+                        // slice).
+                        if (fresh_builtin_std_module(qualifier) == "dynlib") {
+                            var receiver_ty = "";
+                            if (args.len() > 0) {
+                                receiver_ty = fresh_expr_receiver_type_name(
+                                    args[0], names, types, bad, structs,
+                                    tables, enums);
+                            }
+                            let dynlib_ty = fresh_dynlib_call_receiver_result_type(
+                                last, args.len(), receiver_ty);
+                            if (dynlib_ty != "") {
+                                return dynlib_ty;
                             }
                         }
                         // Declared non-generic enum variant constructor call
