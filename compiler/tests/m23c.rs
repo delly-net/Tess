@@ -1232,12 +1232,13 @@ fn bootstrap_nested_generic_enum_payload_fails_closed() {
     let compiler = bootstrap_compiler();
     let dir = temp_dir("enum-generic-nested-neg");
     let source = dir.join("nested_generic_enum.tess");
-    // Annotated and inferred generic enum construction is supported, but a
-    // nested generic payload (`[T]`) is not inferred in this slice: fail
-    // closed instead of guessing the type arguments.
+    // Annotated and inferred generic enum construction is supported,
+    // including nested generic payload patterns (`[T]`, M23C 124th slice),
+    // but a nested payload that leaves another generic parameter unbound must
+    // fail closed instead of guessing the type arguments.
     fs::write(
         &source,
-        "enum Grid<T> {\n    Row([T]),\n}\n\nfn main() -> Unit {\n\
+        "enum Grid<T, U> {\n    Row([T]),\n}\n\nfn main() -> Unit {\n\
          \x20   let grid = Grid::Row([1, 2]);\n\
          \x20   print(\"ok\\n\");\n\
          \x20   return;\n\
