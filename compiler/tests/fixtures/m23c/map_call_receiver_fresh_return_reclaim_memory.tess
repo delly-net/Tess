@@ -1,0 +1,50 @@
+// v0.5 M23C 136th slice memory fixture: each iteration binds a Payload
+// returned through `Box::wrap(map::get(m, "a").unwrap()).inflate(1)` and
+// `Box::wrap(map::len(m)).inflate(1)` whose receivers resolve via the
+// `std::map` module call return types (`Option<V>` / `Int`); releasing the
+// returned Payload keeps 1M iterations under 128 MiB.
+
+import std::map;
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn inflate(self: &Box<T>, tag: Int) -> Payload {
+        return Payload { tag: tag, items: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] };
+    }
+}
+
+fn get_payload(m: Map<String, Int>) -> Payload {
+    return Box::wrap(map::get(m, "a").unwrap()).inflate(1);
+}
+
+fn len_payload(m: Map<String, Int>) -> Payload {
+    return Box::wrap(map::len(m)).inflate(1);
+}
+
+fn main() -> Unit {
+    var m: Map<String, Int> = Map::new();
+    m.insert("a", 1);
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = get_payload(m);
+        sum += a.tag;
+        let b = len_payload(m);
+        sum += b.tag;
+        i = i + 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

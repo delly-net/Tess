@@ -1,0 +1,88 @@
+// v0.5 M23C 136th slice: module-qualified `std::map` calls with a `Map<K, V>`
+// receiver resolve their declared return types (`map::get` -> `Option<V>`,
+// `map::keys` -> `[K]`, `map::len` -> `Int`), feed generic argument inference,
+// so proven fresh wrapper methods on `Box::wrap(map::...(...))` receivers join
+// the fresh-return fixed point and callers reclaim the returned temporary
+// object. Non-map receivers and alias returns keep the leak-safe boundary.
+
+import std::map;
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn rewrap(self: &Box<T>) -> Box<T> {
+        return Box { value: self.value };
+    }
+}
+
+fn b2i(b: Bool) -> Int {
+    if (b) {
+        return 1;
+    }
+    return 0;
+}
+
+fn wrap_get(m: Map<String, Int>, k: String) -> Box<Int> {
+    return Box::wrap(map::get(m, k).unwrap()).rewrap();
+}
+
+fn wrap_get_flag(m: Map<String, Bool>, k: String) -> Box<Bool> {
+    return Box::wrap(map::get(m, k).is_some()).rewrap();
+}
+
+fn wrap_keys_len(m: Map<String, Int>) -> Box<Int> {
+    return Box::wrap(map::keys(m).len()).rewrap();
+}
+
+fn wrap_len(m: Map<String, Int>) -> Box<Int> {
+    return Box::wrap(map::len(m)).rewrap();
+}
+
+fn wrap_name_len(m: Map<Int, String>) -> Box<Int> {
+    return Box::wrap(map::get(m, 10).unwrap().len()).rewrap();
+}
+
+fn keep(b: Box<Int>) -> Box<Int> {
+    return b;
+}
+
+fn wrap_boundary(m: Map<String, Int>) -> Box<Int> {
+    let b = Box { value: map::len(m) };
+    return keep(b);
+}
+
+fn main() -> Unit {
+    var ints: Map<String, Int> = Map::new();
+    ints.insert("a", 1);
+    ints.insert("b", 2);
+    let a = wrap_get(ints, "b");
+    let c = wrap_keys_len(ints);
+    let d = wrap_len(ints);
+    var flags: Map<String, Bool> = Map::new();
+    flags.insert("on", true);
+    let f = wrap_get_flag(flags, "on");
+    var names: Map<Int, String> = Map::new();
+    names.insert(10, "ten");
+    let g = wrap_name_len(names);
+    print(format("fresh {} {} {} {} {}\n", a.value, c.value, d.value,
+        b2i(f.value), g.value));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    wrap_get(ints, "a");
+    wrap_keys_len(ints);
+    wrap_len(ints);
+    wrap_get_flag(flags, "off");
+    wrap_name_len(names);
+
+    // Alias returns keep the leak-safe boundary.
+    let s = wrap_boundary(ints);
+    print(format("safe {}\n", s.value));
+    print("done\n");
+    return;
+}

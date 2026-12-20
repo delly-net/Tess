@@ -7205,6 +7205,122 @@ fn fresh_string_call_receiver_result_type(function: String, args_len: Int,
     return "";
 }
 
+/// Receiver type of `std::map::{get,keys,len}` module-qualified calls whose
+/// first argument is a `Map<K, V>` receiver: `get` yields `Option<V>`,
+/// `keys` yields `[K]` and `len` yields `Int`. Non-map/unknown receivers,
+/// missing type arguments and mismatched argument counts stay empty
+/// (v0.5 M23C 136th slice). Mirrors `map_call_receiver_result_type`.
+fn fresh_map_call_receiver_result_type(function: String, args_len: Int,
+        receiver_ty: String) -> String {
+    let t = receiver_ty.trim();
+    if (base_type_name(t) != "Map") {
+        return "";
+    }
+    let type_args = fresh_type_generic_args(t);
+    if (type_args.len() != 2) {
+        return "";
+    }
+    if (function == "get" && args_len == 2) {
+        return "Option<" + type_args[1].trim() + ">";
+    }
+    if (function == "keys" && args_len == 1) {
+        return "[" + type_args[0].trim() + "]";
+    }
+    if (function == "len" && args_len == 1) {
+        return "Int";
+    }
+    return "";
+}
+
+/// Receiver type of `std::path::{join,basename,dirname,extension}`
+/// module-qualified calls whose first argument is a string receiver:
+/// `join`/`basename`/`dirname` yield `String`, `extension` yields
+/// `Option<String>` (v0.5 M23C 137th slice). Mirrors
+/// `path_call_receiver_result_type`.
+fn fresh_path_call_receiver_result_type(function: String, args_len: Int,
+        receiver_ty: String) -> String {
+    let b = base_type_name(receiver_ty.trim());
+    if (b != "String" && b != "string") {
+        return "";
+    }
+    if ((function == "join" && args_len == 2)
+        || ((function == "basename" || function == "dirname")
+            && args_len == 1)) {
+        return "String";
+    }
+    if (function == "extension" && args_len == 1) {
+        return "Option<String>";
+    }
+    return "";
+}
+
+/// Receiver type of `std::cli::{args,env}` module-qualified calls: `args`
+/// yields `[String]`; `env` yields `Option<String>` when its argument is a
+/// string receiver (v0.5 M23C 137th slice). Mirrors
+/// `cli_call_receiver_result_type`.
+fn fresh_cli_call_receiver_result_type(function: String, args_len: Int,
+        receiver_ty: String) -> String {
+    if (function == "args" && args_len == 0) {
+        return "[String]";
+    }
+    if (function == "env" && args_len == 1) {
+        let b = base_type_name(receiver_ty.trim());
+        if (b == "String" || b == "string") {
+            return "Option<String>";
+        }
+    }
+    return "";
+}
+
+/// Receiver type of `std::fs` module-qualified calls whose first argument is
+/// a string receiver: `exists`/`is_dir` yield `Bool`, `read_text` yields
+/// `Result<String,Error>`, `list_dir` yields `Result<[String],Error>` and
+/// `write_text`/`write_bytes`/`copy`/`remove` yield `Result<Unit,Error>`
+/// (v0.5 M23C 138th slice). Mirrors `fs_call_receiver_result_type`.
+fn fresh_fs_call_receiver_result_type(function: String, args_len: Int,
+        receiver_ty: String) -> String {
+    let b = base_type_name(receiver_ty.trim());
+    if (b != "String" && b != "string") {
+        return "";
+    }
+    if ((function == "exists" || function == "is_dir")
+        && args_len == 1) {
+        return "Bool";
+    }
+    if (function == "read_text" && args_len == 1) {
+        return "Result<String,Error>";
+    }
+    if (function == "list_dir" && args_len == 1) {
+        return "Result<[String],Error>";
+    }
+    if (((function == "write_text" || function == "write_bytes"
+            || function == "copy") && args_len == 2)
+        || (function == "remove" && args_len == 1)) {
+        return "Result<Unit,Error>";
+    }
+    return "";
+}
+
+/// Receiver type of `std::io` module-qualified calls: `read_line` yields
+/// `Result<String,Error>`, `stdin`/`stdout`/`stderr` yield
+/// `Result<Int,Error>` and `write`/`flush` yield `Result<Unit,Error>`
+/// (v0.5 M23C 138th slice). Mirrors `io_call_receiver_result_type`.
+fn fresh_io_call_receiver_result_type(function: String,
+        args_len: Int) -> String {
+    if (function == "read_line" && args_len == 0) {
+        return "Result<String,Error>";
+    }
+    if ((function == "stdin" || function == "stdout"
+            || function == "stderr") && args_len == 0) {
+        return "Result<Int,Error>";
+    }
+    if ((function == "write" && args_len == 2)
+        || (function == "flush" && args_len == 1)) {
+        return "Result<Unit,Error>";
+    }
+    return "";
+}
+
 /// Canonical built-in std module name for a call path segment; mirrors the
 /// reference `builtin_std_module` (v0.5 M23C 115th slice).
 fn fresh_builtin_std_module(name: String) -> String {
@@ -8496,6 +8612,79 @@ fn fresh_expr_receiver_type_name_inner(expr: ast::Expr, names: [String],
                                 last, args.len(), receiver_ty);
                             if (string_ty != "") {
                                 return string_ty;
+                            }
+                        }
+                        // Built-in `std::map` module calls whose first
+                        // argument is a `Map<K, V>` receiver yield
+                        // `Option<V>`/`[K]`/`Int` (v0.5 M23C 136th slice).
+                        if (fresh_builtin_std_module(qualifier) == "map") {
+                            var receiver_ty = "";
+                            if (args.len() > 0) {
+                                receiver_ty = fresh_expr_receiver_type_name(
+                                    args[0], names, types, bad, structs,
+                                    tables, enums);
+                            }
+                            let map_ty = fresh_map_call_receiver_result_type(
+                                last, args.len(), receiver_ty);
+                            if (map_ty != "") {
+                                return map_ty;
+                            }
+                        }
+                        // Built-in `std::path` module calls with a string
+                        // receiver yield `String`/`Option<String>` (v0.5
+                        // M23C 137th slice).
+                        if (fresh_builtin_std_module(qualifier) == "path") {
+                            var receiver_ty = "";
+                            if (args.len() > 0) {
+                                receiver_ty = fresh_expr_receiver_type_name(
+                                    args[0], names, types, bad, structs,
+                                    tables, enums);
+                            }
+                            let path_ty = fresh_path_call_receiver_result_type(
+                                last, args.len(), receiver_ty);
+                            if (path_ty != "") {
+                                return path_ty;
+                            }
+                        }
+                        // Built-in `std::cli` module calls yield `[String]`
+                        // and `Option<String>` (`env` requires a string
+                        // receiver) (v0.5 M23C 137th slice).
+                        if (fresh_builtin_std_module(qualifier) == "cli") {
+                            var receiver_ty = "";
+                            if (args.len() > 0) {
+                                receiver_ty = fresh_expr_receiver_type_name(
+                                    args[0], names, types, bad, structs,
+                                    tables, enums);
+                            }
+                            let cli_ty = fresh_cli_call_receiver_result_type(
+                                last, args.len(), receiver_ty);
+                            if (cli_ty != "") {
+                                return cli_ty;
+                            }
+                        }
+                        // Built-in `std::fs` module calls with a string
+                        // receiver yield `Bool`/`Result<...,Error>` (v0.5
+                        // M23C 138th slice).
+                        if (fresh_builtin_std_module(qualifier) == "fs") {
+                            var receiver_ty = "";
+                            if (args.len() > 0) {
+                                receiver_ty = fresh_expr_receiver_type_name(
+                                    args[0], names, types, bad, structs,
+                                    tables, enums);
+                            }
+                            let fs_ty = fresh_fs_call_receiver_result_type(
+                                last, args.len(), receiver_ty);
+                            if (fs_ty != "") {
+                                return fs_ty;
+                            }
+                        }
+                        // Built-in `std::io` module calls yield
+                        // `Result<...,Error>` (v0.5 M23C 138th slice).
+                        if (fresh_builtin_std_module(qualifier) == "io") {
+                            let io_ty = fresh_io_call_receiver_result_type(
+                                last, args.len());
+                            if (io_ty != "") {
+                                return io_ty;
                             }
                         }
                         // Declared non-generic enum variant constructor call

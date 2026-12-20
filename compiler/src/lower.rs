@@ -1556,6 +1556,76 @@ impl DeclInfo {
                             return string_ty;
                         }
                     }
+                    // Built-in `std::map` module calls whose first argument
+                    // is a `Map<K, V>` receiver yield `Option<V>`/`[K]`/`Int`
+                    // (v0.5 M23C 136th slice).
+                    if builtin_std_module(qualifier) == Some("map") {
+                        let receiver_ty = self
+                            .first_arg_receiver_type_name(args, var_types);
+                        let map_ty = map_call_receiver_result_type(
+                            last,
+                            args.len(),
+                            &receiver_ty,
+                        );
+                        if !map_ty.is_empty() {
+                            return map_ty;
+                        }
+                    }
+                    // Built-in `std::path` module calls with a string
+                    // receiver yield `String`/`Option<String>` (v0.5 M23C
+                    // 137th slice).
+                    if builtin_std_module(qualifier) == Some("path") {
+                        let receiver_ty = self
+                            .first_arg_receiver_type_name(args, var_types);
+                        let path_ty = path_call_receiver_result_type(
+                            last,
+                            args.len(),
+                            &receiver_ty,
+                        );
+                        if !path_ty.is_empty() {
+                            return path_ty;
+                        }
+                    }
+                    // Built-in `std::cli` module calls yield `[String]` and
+                    // `Option<String>` (`env` requires a string receiver)
+                    // (v0.5 M23C 137th slice).
+                    if builtin_std_module(qualifier) == Some("cli") {
+                        let receiver_ty = self
+                            .first_arg_receiver_type_name(args, var_types);
+                        let cli_ty = cli_call_receiver_result_type(
+                            last,
+                            args.len(),
+                            &receiver_ty,
+                        );
+                        if !cli_ty.is_empty() {
+                            return cli_ty;
+                        }
+                    }
+                    // Built-in `std::fs` module calls with a string receiver
+                    // yield `Bool`/`Result<String,Error>`/`Result<[String],
+                    // Error>`/`Result<Unit,Error>` (v0.5 M23C 138th slice).
+                    if builtin_std_module(qualifier) == Some("fs") {
+                        let receiver_ty = self
+                            .first_arg_receiver_type_name(args, var_types);
+                        let fs_ty = fs_call_receiver_result_type(
+                            last,
+                            args.len(),
+                            &receiver_ty,
+                        );
+                        if !fs_ty.is_empty() {
+                            return fs_ty;
+                        }
+                    }
+                    // Built-in `std::io` module calls yield
+                    // `Result<String,Error>`/`Result<Int,Error>`/
+                    // `Result<Unit,Error>` (v0.5 M23C 138th slice).
+                    if builtin_std_module(qualifier) == Some("io") {
+                        let io_ty =
+                            io_call_receiver_result_type(last, args.len());
+                        if !io_ty.is_empty() {
+                            return io_ty;
+                        }
+                    }
                     // Declared non-generic enum variant constructor call
                     // `Enum::Variant(payload...)` yields the enum type (v0.5
                     // M23C 108th slice).
@@ -2310,6 +2380,20 @@ impl DeclInfo {
         };
         let receiver_ty = self.expr_receiver_type_name(receiver, var_types);
         string_call_receiver_result_type(function, args.len(), &receiver_ty)
+    }
+
+    /// Receiver type of the first argument of a module-qualified call, or an
+    /// empty spelling when the call has no arguments (v0.5 M23C 136th/137th/
+    /// 138th slices).
+    fn first_arg_receiver_type_name(
+        &self,
+        args: &[Expr],
+        var_types: &HashMap<String, String>,
+    ) -> String {
+        let Some(receiver) = args.first() else {
+            return String::new();
+        };
+        self.expr_receiver_type_name(receiver, var_types)
     }
 
     /// Resolve the method-level generic declaration for key `Type::method`:
@@ -3269,6 +3353,116 @@ fn string_call_receiver_result_type(
     match (function, args_len) {
         ("byte_slice", 3) => "String".to_string(),
         ("byte_find", 2) | ("byte_at", 2) => "Int".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Receiver type of `std::map::{get,keys,len}` module-qualified calls whose
+/// first argument is a `Map<K, V>` receiver: `get` yields `Option<V>`,
+/// `keys` yields `[K]` and `len` yields `Int`. Non-map/unknown receivers,
+/// missing type arguments and mismatched argument counts stay empty
+/// (v0.5 M23C 136th slice).
+fn map_call_receiver_result_type(
+    function: &str,
+    args_len: usize,
+    receiver_ty: &str,
+) -> String {
+    let trimmed = receiver_ty.trim();
+    if base_type_name(trimmed) != "Map" {
+        return String::new();
+    }
+    let type_args = type_name_generic_args(trimmed);
+    if type_args.len() != 2 {
+        return String::new();
+    }
+    match (function, args_len) {
+        ("get", 2) => format!("Option<{}>", type_args[1].trim()),
+        ("keys", 1) => format!("[{}]", type_args[0].trim()),
+        ("len", 1) => "Int".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Receiver type of `std::path::{join,basename,dirname,extension}`
+/// module-qualified calls whose first argument is a string receiver:
+/// `join`/`basename`/`dirname` yield `String`, `extension` yields
+/// `Option<String>`. Non-string/unknown receivers and mismatched argument
+/// counts stay empty (v0.5 M23C 137th slice).
+fn path_call_receiver_result_type(
+    function: &str,
+    args_len: usize,
+    receiver_ty: &str,
+) -> String {
+    let base_name = base_type_name(receiver_ty.trim());
+    if base_name != "String" && base_name != "string" {
+        return String::new();
+    }
+    match (function, args_len) {
+        ("join", 2) | ("basename", 1) | ("dirname", 1) => "String".to_string(),
+        ("extension", 1) => "Option<String>".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Receiver type of `std::cli::{args,env}` module-qualified calls: `args`
+/// yields `[String]`; `env` yields `Option<String>` when its argument is a
+/// string receiver. Mismatched argument counts and non-string `env` receivers
+/// stay empty (v0.5 M23C 137th slice).
+fn cli_call_receiver_result_type(
+    function: &str,
+    args_len: usize,
+    receiver_ty: &str,
+) -> String {
+    match (function, args_len) {
+        ("args", 0) => "[String]".to_string(),
+        ("env", 1) => {
+            let base_name = base_type_name(receiver_ty.trim());
+            if base_name == "String" || base_name == "string" {
+                "Option<String>".to_string()
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Receiver type of `std::fs` module-qualified calls whose first argument is
+/// a string receiver: `exists`/`is_dir` yield `Bool`, `read_text` yields
+/// `Result<String,Error>`, `list_dir` yields `Result<[String],Error>` and
+/// `write_text`/`write_bytes`/`copy`/`remove` yield `Result<Unit,Error>`.
+/// Non-string/unknown receivers and mismatched argument counts stay empty
+/// (v0.5 M23C 138th slice).
+fn fs_call_receiver_result_type(
+    function: &str,
+    args_len: usize,
+    receiver_ty: &str,
+) -> String {
+    let base_name = base_type_name(receiver_ty.trim());
+    if base_name != "String" && base_name != "string" {
+        return String::new();
+    }
+    match (function, args_len) {
+        ("exists", 1) | ("is_dir", 1) => "Bool".to_string(),
+        ("read_text", 1) => "Result<String,Error>".to_string(),
+        ("list_dir", 1) => "Result<[String],Error>".to_string(),
+        ("write_text", 2) | ("write_bytes", 2) | ("copy", 2)
+        | ("remove", 1) => "Result<Unit,Error>".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Receiver type of `std::io` module-qualified calls: `read_line` yields
+/// `Result<String,Error>`, `stdin`/`stdout`/`stderr` yield `Result<Int,Error>`
+/// and `write`/`flush` yield `Result<Unit,Error>`. Mismatched argument counts
+/// stay empty (v0.5 M23C 138th slice).
+fn io_call_receiver_result_type(function: &str, args_len: usize) -> String {
+    match (function, args_len) {
+        ("read_line", 0) => "Result<String,Error>".to_string(),
+        ("stdin", 0) | ("stdout", 0) | ("stderr", 0) => {
+            "Result<Int,Error>".to_string()
+        }
+        ("write", 2) | ("flush", 1) => "Result<Unit,Error>".to_string(),
         _ => String::new(),
     }
 }

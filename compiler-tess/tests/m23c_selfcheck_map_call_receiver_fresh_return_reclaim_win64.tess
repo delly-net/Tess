@@ -1,0 +1,50 @@
+/// M23C hundred-and-thirty-sixth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/map_call_receiver_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 136th slice: module-qualified `std::map` calls with a `Map<K, V>`\n// receiver resolve their declared return types (`map::get` -> `Option<V>`,\n// `map::keys` -> `[K]`, `map::len` -> `Int`), feed generic argument inference,\n// so proven fresh wrapper methods on `Box::wrap(map::...(...))` receivers join\n// the fresh-return fixed point and callers reclaim the returned temporary\n// object. Non-map receivers and alias returns keep the leak-safe boundary.\n\nimport std::map;\n\nstruct Box<T> {\n    pub var value: T,\n}\n\nimpl<T> Box<T> {\n    pub fn wrap(value: T) -> Box<T> {\n        return Box { value: value };\n    }\n\n    pub fn rewrap(self: &Box<T>) -> Box<T> {\n        return Box { value: self.value };\n    }\n}\n\nfn b2i(b: Bool) -> Int {\n    if (b) {\n        return 1;\n    }\n    return 0;\n}\n\nfn wrap_get(m: Map<String, Int>, k: String) -> Box<Int> {\n    return Box::wrap(map::get(m, k).unwrap()).rewrap();\n}\n\nfn wrap_get_flag(m: Map<String, Bool>, k: String) -> Box<Bool> {\n    return Box::wrap(map::get(m, k).is_some()).rewrap();\n}\n\nfn wrap_keys_len(m: Map<String, Int>) -> Box<Int> {\n    return Box::wrap(map::keys(m).len()).rewrap();\n}\n\nfn wrap_len(m: Map<String, Int>) -> Box<Int> {\n    return Box::wrap(map::len(m)).rewrap();\n}\n\nfn wrap_name_len(m: Map<Int, String>) -> Box<Int> {\n    return Box::wrap(map::get(m, 10).unwrap().len()).rewrap();\n}\n\nfn keep(b: Box<Int>) -> Box<Int> {\n    return b;\n}\n\nfn wrap_boundary(m: Map<String, Int>) -> Box<Int> {\n    let b = Box { value: map::len(m) };\n    return keep(b);\n}\n\nfn main() -> Unit {\n    var ints: Map<String, Int> = Map::new();\n    ints.insert(\"a\", 1);\n    ints.insert(\"b\", 2);\n    let a = wrap_get(ints, \"b\");\n    let c = wrap_keys_len(ints);\n    let d = wrap_len(ints);\n    var flags: Map<String, Bool> = Map::new();\n    flags.insert(\"on\", true);\n    let f = wrap_get_flag(flags, \"on\");\n    var names: Map<Int, String> = Map::new();\n    names.insert(10, \"ten\");\n    let g = wrap_name_len(names);\n    print(format(\"fresh {} {} {} {} {}\\n\", a.value, c.value, d.value,\n        b2i(f.value), g.value));\n\n    // Discarded wrapper results release their temporary object blocks too.\n    wrap_get(ints, \"a\");\n    wrap_keys_len(ints);\n    wrap_len(ints);\n    wrap_get_flag(flags, \"off\");\n    wrap_name_len(names);\n\n    // Alias returns keep the leak-safe boundary.\n    let s = wrap_boundary(ints);\n    print(format(\"safe {}\\n\", s.value));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

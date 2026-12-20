@@ -1,0 +1,102 @@
+// v0.5 M23C 137th slice: module-qualified `std::path` calls with a string
+// receiver resolve their declared return types (`join`/`basename`/`dirname`
+// -> `String`, `extension` -> `Option<String>`) and `std::cli` calls resolve
+// `[String]`/`Option<String>`, feed generic argument inference, so proven
+// fresh wrapper methods on `Box::wrap(path::.../cli::...(...))` receivers join
+// the fresh-return fixed point and callers reclaim the returned temporary
+// object. Non-string/unknown receivers and alias returns keep the leak-safe
+// boundary.
+
+import std::path;
+import std::cli;
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn rewrap(self: &Box<T>) -> Box<T> {
+        return Box { value: self.value };
+    }
+}
+
+fn b2i(b: Bool) -> Int {
+    if (b) {
+        return 1;
+    }
+    return 0;
+}
+
+fn wrap_join(p: String) -> Box<String> {
+    return Box::wrap(path::join(p, "b.tess")).rewrap();
+}
+
+fn wrap_basename(p: String) -> Box<String> {
+    return Box::wrap(path::basename(p)).rewrap();
+}
+
+fn wrap_dirname(p: String) -> Box<String> {
+    return Box::wrap(path::dirname(p)).rewrap();
+}
+
+fn wrap_ext_len(p: String) -> Box<Int> {
+    return Box::wrap(path::extension(p).unwrap().len()).rewrap();
+}
+
+fn wrap_ext_flag(p: String) -> Box<Bool> {
+    return Box::wrap(path::extension(p).is_some()).rewrap();
+}
+
+fn wrap_args_empty() -> Box<Bool> {
+    return Box::wrap(cli::args().is_empty()).rewrap();
+}
+
+fn wrap_env_flag() -> Box<Bool> {
+    return Box::wrap(cli::env("TESS_M23C_UNSET_ENV").is_some()).rewrap();
+}
+
+// Compile-time proof for the `cli::env(String)` payload path; not invoked by
+// `main` so the environment stays free of filesystem/process side effects.
+fn wrap_env_len(v: String) -> Box<Int> {
+    return Box::wrap(cli::env(v).unwrap().len()).rewrap();
+}
+
+fn keep(b: Box<Int>) -> Box<Int> {
+    return b;
+}
+
+fn wrap_boundary(p: String) -> Box<Int> {
+    let b = Box { value: path::basename(p).len() };
+    return keep(b);
+}
+
+fn main() -> Unit {
+    let a = wrap_join("src");
+    let b = wrap_basename("a/c.tess");
+    let c = wrap_dirname("a/c.tess");
+    let d = wrap_ext_len("a.txt");
+    let e = wrap_ext_flag("Makefile");
+    let f = wrap_args_empty();
+    let g = wrap_env_flag();
+    print(format("fresh {} {} {} {} {} {} {}\n", a.value.len(), b.value,
+        c.value, d.value, b2i(e.value), b2i(f.value), b2i(g.value)));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    wrap_join("src");
+    wrap_basename("a/c.tess");
+    wrap_dirname("a/c.tess");
+    wrap_ext_len("a.txt");
+    wrap_ext_flag("Makefile");
+    wrap_args_empty();
+    wrap_env_flag();
+
+    // Alias returns keep the leak-safe boundary.
+    let s = wrap_boundary("dir/file");
+    print(format("safe {}\n", s.value));
+    print("done\n");
+    return;
+}

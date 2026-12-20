@@ -1,0 +1,50 @@
+/// M23C hundred-and-thirty-seventh-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/path_cli_call_receiver_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 137th slice: module-qualified `std::path` calls with a string\n// receiver resolve their declared return types (`join`/`basename`/`dirname`\n// -> `String`, `extension` -> `Option<String>`) and `std::cli` calls resolve\n// `[String]`/`Option<String>`, feed generic argument inference, so proven\n// fresh wrapper methods on `Box::wrap(path::.../cli::...(...))` receivers join\n// the fresh-return fixed point and callers reclaim the returned temporary\n// object. Non-string/unknown receivers and alias returns keep the leak-safe\n// boundary.\n\nimport std::path;\nimport std::cli;\n\nstruct Box<T> {\n    pub var value: T,\n}\n\nimpl<T> Box<T> {\n    pub fn wrap(value: T) -> Box<T> {\n        return Box { value: value };\n    }\n\n    pub fn rewrap(self: &Box<T>) -> Box<T> {\n        return Box { value: self.value };\n    }\n}\n\nfn b2i(b: Bool) -> Int {\n    if (b) {\n        return 1;\n    }\n    return 0;\n}\n\nfn wrap_join(p: String) -> Box<String> {\n    return Box::wrap(path::join(p, \"b.tess\")).rewrap();\n}\n\nfn wrap_basename(p: String) -> Box<String> {\n    return Box::wrap(path::basename(p)).rewrap();\n}\n\nfn wrap_dirname(p: String) -> Box<String> {\n    return Box::wrap(path::dirname(p)).rewrap();\n}\n\nfn wrap_ext_len(p: String) -> Box<Int> {\n    return Box::wrap(path::extension(p).unwrap().len()).rewrap();\n}\n\nfn wrap_ext_flag(p: String) -> Box<Bool> {\n    return Box::wrap(path::extension(p).is_some()).rewrap();\n}\n\nfn wrap_args_empty() -> Box<Bool> {\n    return Box::wrap(cli::args().is_empty()).rewrap();\n}\n\nfn wrap_env_flag() -> Box<Bool> {\n    return Box::wrap(cli::env(\"TESS_M23C_UNSET_ENV\").is_some()).rewrap();\n}\n\n// Compile-time proof for the `cli::env(String)` payload path; not invoked by\n// `main` so the environment stays free of filesystem/process side effects.\nfn wrap_env_len(v: String) -> Box<Int> {\n    return Box::wrap(cli::env(v).unwrap().len()).rewrap();\n}\n\nfn keep(b: Box<Int>) -> Box<Int> {\n    return b;\n}\n\nfn wrap_boundary(p: String) -> Box<Int> {\n    let b = Box { value: path::basename(p).len() };\n    return keep(b);\n}\n\nfn main() -> Unit {\n    let a = wrap_join(\"src\");\n    let b = wrap_basename(\"a/c.tess\");\n    let c = wrap_dirname(\"a/c.tess\");\n    let d = wrap_ext_len(\"a.txt\");\n    let e = wrap_ext_flag(\"Makefile\");\n    let f = wrap_args_empty();\n    let g = wrap_env_flag();\n    print(format(\"fresh {} {} {} {} {} {} {}\\n\", a.value.len(), b.value,\n        c.value, d.value, b2i(e.value), b2i(f.value), b2i(g.value)));\n\n    // Discarded wrapper results release their temporary object blocks too.\n    wrap_join(\"src\");\n    wrap_basename(\"a/c.tess\");\n    wrap_dirname(\"a/c.tess\");\n    wrap_ext_len(\"a.txt\");\n    wrap_ext_flag(\"Makefile\");\n    wrap_args_empty();\n    wrap_env_flag();\n\n    // Alias returns keep the leak-safe boundary.\n    let s = wrap_boundary(\"dir/file\");\n    print(format(\"safe {}\\n\", s.value));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}

@@ -1,0 +1,119 @@
+// v0.5 M23C 138th slice: module-qualified `std::fs` calls with a string
+// receiver resolve their declared return types (`exists`/`is_dir` -> `Bool`,
+// `read_text` -> `Result<String,Error>`, `list_dir` -> `Result<[String],Error>`,
+// `write_text`/`write_bytes`/`copy`/`remove` -> `Result<Unit,Error>`) and
+// `std::io` calls resolve `Result<String,Error>`/`Result<Int,Error>`/
+// `Result<Unit,Error>`, feed generic argument inference, so proven fresh
+// wrapper methods on `Box::wrap(fs::.../io::...(...))` receivers join the
+// fresh-return fixed point and callers reclaim the returned temporary object.
+// Non-string/unknown receivers and alias returns keep the leak-safe boundary.
+
+import std::fs;
+import std::io;
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn rewrap(self: &Box<T>) -> Box<T> {
+        return Box { value: self.value };
+    }
+}
+
+fn b2i(b: Bool) -> Int {
+    if (b) {
+        return 1;
+    }
+    return 0;
+}
+
+fn wrap_exists(p: String) -> Box<Bool> {
+    return Box::wrap(fs::exists(p)).rewrap();
+}
+
+fn wrap_is_dir(p: String) -> Box<Bool> {
+    return Box::wrap(fs::is_dir(p)).rewrap();
+}
+
+fn wrap_stdin_handle() -> Box<Int> {
+    return Box::wrap(io::stdin().unwrap()).rewrap();
+}
+
+fn wrap_stdout_ok() -> Box<Bool> {
+    return Box::wrap(io::stdout().is_ok()).rewrap();
+}
+
+// Compile-time proofs for the remaining `std::fs`/`std::io` result receivers;
+// not invoked by `main` so the runtime test has no filesystem/stdin side
+// effects.
+fn wrap_read_text(p: String) -> Box<String> {
+    return Box::wrap(fs::read_text(p).unwrap()).rewrap();
+}
+
+fn wrap_list_dir_len(p: String) -> Box<Int> {
+    return Box::wrap(fs::list_dir(p).unwrap().len()).rewrap();
+}
+
+fn wrap_write_text_ok(p: String) -> Box<Bool> {
+    return Box::wrap(fs::write_text(p, "x").is_ok()).rewrap();
+}
+
+fn wrap_write_bytes_ok(p: String) -> Box<Bool> {
+    let bytes: [UInt8] = [1, 2];
+    return Box::wrap(fs::write_bytes(p, bytes).is_ok()).rewrap();
+}
+
+fn wrap_copy_ok(a: String, b: String) -> Box<Bool> {
+    return Box::wrap(fs::copy(a, b).is_ok()).rewrap();
+}
+
+fn wrap_remove_ok(p: String) -> Box<Bool> {
+    return Box::wrap(fs::remove(p).is_ok()).rewrap();
+}
+
+fn wrap_read_line() -> Box<String> {
+    return Box::wrap(io::read_line().unwrap()).rewrap();
+}
+
+fn wrap_write_ok(stream: Int) -> Box<Bool> {
+    return Box::wrap(io::write(stream, "x").is_ok()).rewrap();
+}
+
+fn wrap_flush_ok(stream: Int) -> Box<Bool> {
+    return Box::wrap(io::flush(stream).is_ok()).rewrap();
+}
+
+fn keep(b: Box<Bool>) -> Box<Bool> {
+    return b;
+}
+
+fn wrap_boundary(p: String) -> Box<Bool> {
+    let b = Box { value: fs::exists(p) };
+    return keep(b);
+}
+
+fn main() -> Unit {
+    let a = wrap_exists("definitely-missing-m23c-path");
+    let b = wrap_is_dir(".");
+    let c = wrap_stdin_handle();
+    let d = wrap_stdout_ok();
+    let missing = wrap_boundary("definitely-missing-m23c-path");
+    print(format("fresh {} {} {} {} {}\n", b2i(a.value), b2i(b.value),
+        b2i(c.value >= 0), b2i(d.value), b2i(missing.value)));
+
+    // Discarded wrapper results release their temporary object blocks too.
+    wrap_exists("definitely-missing-m23c-path");
+    wrap_is_dir(".");
+    wrap_stdin_handle();
+    wrap_stdout_ok();
+
+    // Alias returns keep the leak-safe boundary.
+    print(format("safe {}\n", b2i(missing.value)));
+    print("done\n");
+    return;
+}

@@ -1,0 +1,43 @@
+// v0.5 M23C 137th slice memory fixture: each iteration binds a Payload
+// returned through `Box::wrap(path::extension(p).is_some()).inflate(1)` whose
+// receiver resolves via the `std::path` module call return type
+// (`Option<String>`); the returned Payload block and its 32-element array are
+// released each iteration, keeping 1M iterations under 128 MiB. (`std::cli`
+// calls and string-returning path calls are covered by the main fixture.)
+
+import std::path;
+
+struct Payload {
+    pub var tag: Int,
+    pub var items: [Int],
+}
+
+struct Box<T> {
+    pub var value: T,
+}
+
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Box<T> {
+        return Box { value: value };
+    }
+
+    pub fn inflate(self: &Box<T>, tag: Int) -> Payload {
+        return Payload { tag: tag, items: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] };
+    }
+}
+
+fn ext_payload(p: String) -> Payload {
+    return Box::wrap(path::extension(p).is_some()).inflate(1);
+}
+
+fn main() -> Unit {
+    var i = 0;
+    var sum = 0;
+    while (i < 1000000) {
+        let a = ext_payload("Makefile");
+        sum += a.tag;
+        i = i + 1;
+    }
+    print(format("sum {}\n", sum));
+    return;
+}

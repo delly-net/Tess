@@ -1,0 +1,50 @@
+/// M23C hundred-and-thirty-eighth-slice self-check driver (Win64, lexer/parser entry).
+///
+/// Lexes and parses `compiler/tests/fixtures/m23c/fs_io_call_receiver_fresh_return_reclaim.tess`
+/// (the source is embedded verbatim), runs the bootstrap lowering and assembly
+/// emitter for `x86_64-pc-windows-msvc`, and prints the `.s` text. The Rust
+/// integration test compares it with the reference backend's emission for the
+/// same target.
+
+import "../src/30_lexer.tess" as lex;
+import "../src/45_ast_parser.tess" as aparse;
+import "../src/100_mir.tess" as mir;
+import "../src/110_lower.tess" as lower;
+import "../src/130_asm.tess" as asm;
+import "../src/70_sema.tess" as sema;
+
+pub fn main() -> Unit {
+    let source = "// v0.5 M23C 138th slice: module-qualified `std::fs` calls with a string\n// receiver resolve their declared return types (`exists`/`is_dir` -> `Bool`,\n// `read_text` -> `Result<String,Error>`, `list_dir` -> `Result<[String],Error>`,\n// `write_text`/`write_bytes`/`copy`/`remove` -> `Result<Unit,Error>`) and\n// `std::io` calls resolve `Result<String,Error>`/`Result<Int,Error>`/\n// `Result<Unit,Error>`, feed generic argument inference, so proven fresh\n// wrapper methods on `Box::wrap(fs::.../io::...(...))` receivers join the\n// fresh-return fixed point and callers reclaim the returned temporary object.\n// Non-string/unknown receivers and alias returns keep the leak-safe boundary.\n\nimport std::fs;\nimport std::io;\n\nstruct Box<T> {\n    pub var value: T,\n}\n\nimpl<T> Box<T> {\n    pub fn wrap(value: T) -> Box<T> {\n        return Box { value: value };\n    }\n\n    pub fn rewrap(self: &Box<T>) -> Box<T> {\n        return Box { value: self.value };\n    }\n}\n\nfn b2i(b: Bool) -> Int {\n    if (b) {\n        return 1;\n    }\n    return 0;\n}\n\nfn wrap_exists(p: String) -> Box<Bool> {\n    return Box::wrap(fs::exists(p)).rewrap();\n}\n\nfn wrap_is_dir(p: String) -> Box<Bool> {\n    return Box::wrap(fs::is_dir(p)).rewrap();\n}\n\nfn wrap_stdin_handle() -> Box<Int> {\n    return Box::wrap(io::stdin().unwrap()).rewrap();\n}\n\nfn wrap_stdout_ok() -> Box<Bool> {\n    return Box::wrap(io::stdout().is_ok()).rewrap();\n}\n\n// Compile-time proofs for the remaining `std::fs`/`std::io` result receivers;\n// not invoked by `main` so the runtime test has no filesystem/stdin side\n// effects.\nfn wrap_read_text(p: String) -> Box<String> {\n    return Box::wrap(fs::read_text(p).unwrap()).rewrap();\n}\n\nfn wrap_list_dir_len(p: String) -> Box<Int> {\n    return Box::wrap(fs::list_dir(p).unwrap().len()).rewrap();\n}\n\nfn wrap_write_text_ok(p: String) -> Box<Bool> {\n    return Box::wrap(fs::write_text(p, \"x\").is_ok()).rewrap();\n}\n\nfn wrap_write_bytes_ok(p: String) -> Box<Bool> {\n    let bytes: [UInt8] = [1, 2];\n    return Box::wrap(fs::write_bytes(p, bytes).is_ok()).rewrap();\n}\n\nfn wrap_copy_ok(a: String, b: String) -> Box<Bool> {\n    return Box::wrap(fs::copy(a, b).is_ok()).rewrap();\n}\n\nfn wrap_remove_ok(p: String) -> Box<Bool> {\n    return Box::wrap(fs::remove(p).is_ok()).rewrap();\n}\n\nfn wrap_read_line() -> Box<String> {\n    return Box::wrap(io::read_line().unwrap()).rewrap();\n}\n\nfn wrap_write_ok(stream: Int) -> Box<Bool> {\n    return Box::wrap(io::write(stream, \"x\").is_ok()).rewrap();\n}\n\nfn wrap_flush_ok(stream: Int) -> Box<Bool> {\n    return Box::wrap(io::flush(stream).is_ok()).rewrap();\n}\n\nfn keep(b: Box<Bool>) -> Box<Bool> {\n    return b;\n}\n\nfn wrap_boundary(p: String) -> Box<Bool> {\n    let b = Box { value: fs::exists(p) };\n    return keep(b);\n}\n\nfn main() -> Unit {\n    let a = wrap_exists(\"definitely-missing-m23c-path\");\n    let b = wrap_is_dir(\".\");\n    let c = wrap_stdin_handle();\n    let d = wrap_stdout_ok();\n    let missing = wrap_boundary(\"definitely-missing-m23c-path\");\n    print(format(\"fresh {} {} {} {} {}\\n\", b2i(a.value), b2i(b.value),\n        b2i(c.value >= 0), b2i(d.value), b2i(missing.value)));\n\n    // Discarded wrapper results release their temporary object blocks too.\n    wrap_exists(\"definitely-missing-m23c-path\");\n    wrap_is_dir(\".\");\n    wrap_stdin_handle();\n    wrap_stdout_ok();\n\n    // Alias returns keep the leak-safe boundary.\n    print(format(\"safe {}\\n\", b2i(missing.value)));\n    print(\"done\\n\");\n    return;\n}\n";
+    var lexer = lex::Lexer::new(source);
+    lexer.run();
+    let parser = aparse::AstParser::new(lexer.tokens);
+    var p = parser;
+    let program = p.parse_program();
+    if (p.failed) {
+        eprintln("parse failed");
+        return;
+    }
+    // Validate the parsed root module through the semantic pass before direct
+    // lowering, matching the normal CLI pipeline.
+    let checked = sema::check_program_semantics_typed_with(program, []);
+    let lowered = lower::lower_program(program, "x86_64-pc-windows-msvc");
+    if (lowered.errors.len() > 0) {
+        var i = 0;
+        while (i < lowered.errors.len()) {
+            eprintln("error: " + lowered.errors[i]);
+            i = i + 1;
+        }
+        return;
+    }
+    let emitted = asm::emit_program_with_source(lowered.program, false, false, "fixture.tess");
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("error: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return;
+    }
+    print(emitted.text);
+    return;
+}
