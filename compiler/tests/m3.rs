@@ -26,13 +26,13 @@ fn native_backend_available() -> bool {
 }
 
 fn run_fixture(relative: &str, args: &[&str]) -> (i32, String, String) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
     command.arg("run").arg(fixture(relative));
     if !args.is_empty() {
         command.arg("--");
         command.args(args);
     }
-    let output = command.output().expect("run tessc");
+    let output = command.output().expect("run tessrc");
     (
         output.status.code().unwrap_or(-1),
         normalize(&String::from_utf8_lossy(&output.stdout)),
@@ -41,10 +41,10 @@ fn run_fixture(relative: &str, args: &[&str]) -> (i32, String, String) {
 }
 
 fn run_test_command(relative: &str, extra: &[&str]) -> (i32, String, String) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
     command.arg("test").arg(fixture(relative));
     command.args(extra);
-    let output = command.output().expect("run tess test");
+    let output = command.output().expect("run tessrc test");
     (
         output.status.code().unwrap_or(-1),
         normalize(&String::from_utf8_lossy(&output.stdout)),

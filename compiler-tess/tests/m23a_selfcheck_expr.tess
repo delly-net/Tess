@@ -2,7 +2,7 @@
 ///
 /// Lexes and parses `compiler/tests/fixtures/m23a/arith.tess` (the source is
 /// embedded verbatim), runs the bootstrap lowering and prints `.mir` text.
-/// The Rust integration test compares the output with `tessc --emit-mir`.
+/// The Rust integration test compares the output with `tessrc --emit-mir`.
 
 import "../src/30_lexer.tess" as lex;
 import "../src/45_ast_parser.tess" as aparse;

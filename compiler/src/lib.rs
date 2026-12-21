@@ -13,7 +13,7 @@
 //!   commands.
 //! - M3: structs, enums, `match`, arrays/`for`, `Option`/`Result`/`?`, generic
 //!   monomorphisation, static trait dispatch, a small standard library and
-//!   `tess test`. See `codegen` and `cli`.
+//!   `tessrc test`. See `codegen` and `cli`.
 //! - M4: DWARF line tables, structured runtime panic reports, a `lldb-dap`
 //!   proxy (`dap`), canonical formatting (`fmt`), documentation generation
 //!   (`doc`) and the CLI-oriented standard library subset.
@@ -40,7 +40,7 @@
 //! features the MIR lowering does not model (generics, dynamic trait dispatch,
 //! closures) and remaining migration items fail with explicit `E4008`/`E4020`
 //! errors. `?` propagation, `Result<Unit, Error>` main,
-//! cdylib/plugin builds, the `tess test` runner, DWARF debugging and static
+//! cdylib/plugin builds, the `tessrc test` runner, DWARF debugging and static
 //! ELF ABI verification (`abi verify --library`, no C compiler) are supported
 //! on Linux x86-64 (M22C–M22I), M22J adds Windows x64 PE32+ executable linking
 //! from COFF objects/archives (`tess-link --target x86_64-pc-windows-msvc`),

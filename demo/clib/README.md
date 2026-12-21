@@ -52,8 +52,8 @@ compiler-tess/build.ps1
 compiler-tess/build.sh
 ```
 
-默认产物为 `compiler-tess/build/tess.exe`（Unix 为 `compiler-tess/build/tess`）。
-`tess build --lib` 内部会定位 clang 并链接运行时，无需额外 C 编译步骤或 CMake。
+默认产物为 `compiler-tess/build/tessc.exe`（Unix 为 `compiler-tess/build/tessc`）。
+`tessc build --lib` 内部会定位 clang 并链接运行时，无需额外 C 编译步骤或 CMake。
 
 ## 构建动态库
 
@@ -65,7 +65,7 @@ cd demo/clib
 ```
 
 编译器查找顺序：`-Tess` 参数 / `TESS_EXE` / `TESS` → 仓库根
-`compiler-tess/build/tess.exe`。缺失时报错并以退出码 2 结束。
+`compiler-tess/build/tessc.exe`。缺失时报错并以退出码 2 结束。
 
 Linux / macOS：
 
@@ -73,7 +73,7 @@ Linux / macOS：
 cd demo/clib
 ./build.sh
 # 或显式指定编译器
-TESS_EXE=/path/to/tess ./build.sh
+TESS_EXE=/path/to/tessc ./build.sh
 ```
 
 产物与生成的 ABI 文件（均在 `build/` 下，不提交）：
@@ -91,7 +91,7 @@ build/
 
 构建脚本会先清理 `build/` 并预创建 `build/tess_clib/`：compiler-tess 0.4.2
 内部通过 `cmd /c mkdir` 创建输出目录，父目录不存在时会失败（表现为
-`tess: cannot write .../build/tess_abi.h: No such file or directory`），而
+`tessc: cannot write .../build/tess_abi.h: No such file or directory`），而
 `-o` 目录已存在时还会留下名为 `tess_clib `（尾随空格）的残留目录。预创建目录
 后 Tess 直接复用已有目录；旧残留目录也会由脚本自动清理。
 

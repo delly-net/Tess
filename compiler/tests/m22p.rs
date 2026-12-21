@@ -1,7 +1,7 @@
 //! v0.5 M22P: Windows x64 process runtime and `std::process` MIR lowering.
 //!
 //! Windows-only: these tests build the `tessrt.lib` COFF archive with
-//! `tessc build-runtime --target x86_64-pc-windows-msvc` (which now includes
+//! `tessrc build-runtime --target x86_64-pc-windows-msvc` (which now includes
 //! `process.obj`), compile Tess programs that use `std::process`, and run the
 //! resulting PE32+ images. `PATH` is poisoned and `TESS_AS`/`TESS_CC` point at
 //! missing files so any fallback to GNU `as` or a C compiler fails loudly.
@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::asm;
-use tessc::obj::archive::read_coff_archive;
-use tessc::obj::ObjectFormat;
+use tessrc::asm;
+use tessrc::obj::archive::read_coff_archive;
+use tessrc::obj::ObjectFormat;
 
-fn tessc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 fn repo_runtime() -> PathBuf {
@@ -47,7 +47,7 @@ fn empty_path(dir: &Path) -> PathBuf {
 
 fn self_hosted_command(dir: &Path, runtime: &Path) -> Command {
     let path = empty_path(dir);
-    let mut command = tessc();
+    let mut command = tessrc();
     command
         .env("PATH", &path)
         .env("TESS_AS", path.join("missing-as"))
@@ -63,7 +63,7 @@ fn build_program(dir: &Path, source: &Path, output: &Path) -> Output {
         .arg(output)
         .arg(source)
         .output()
-        .expect("run tessc build")
+        .expect("run tessrc build")
 }
 
 fn run_in(program: &Path, cwd: &Path) -> (Option<i32>, String, String) {
@@ -214,7 +214,7 @@ fn runtime_archive_includes_process_and_is_deterministic() {
             .arg("-o")
             .arg(output)
             .output()
-            .expect("run tessc build-runtime");
+            .expect("run tessrc build-runtime");
         assert!(
             result.status.success(),
             "build-runtime failed: {}",

@@ -37,8 +37,8 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn tessc() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+fn tessrc() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
     // The self-hosted assembly/link path must not need external tools.
     command.env("PATH", "");
     command
@@ -49,13 +49,13 @@ fn build_driver(driver: &str, output: &Path) {
         .join("compiler-tess")
         .join("tests")
         .join(driver);
-    let result = tessc()
+    let result = tessrc()
         .arg("build")
         .arg("-o")
         .arg(output)
         .arg(&path)
         .output()
-        .expect("run tessc build");
+        .expect("run tessrc build");
     assert!(
         result.status.success(),
         "driver build failed:\n{}{}",
@@ -76,7 +76,7 @@ fn run_driver(driver: &Path) -> String {
 
 fn reference_mir(source: &Path, dir: &Path, stem: &str) -> String {
     let output = dir.join(stem);
-    let result = tessc()
+    let result = tessrc()
         .arg("build")
         .arg("--emit-mir")
         .arg("--no-link")
@@ -84,7 +84,7 @@ fn reference_mir(source: &Path, dir: &Path, stem: &str) -> String {
         .arg(&output)
         .arg(source)
         .output()
-        .expect("run tessc --emit-mir");
+        .expect("run tessrc --emit-mir");
     assert!(
         result.status.success(),
         "reference MIR failed:\n{}{}",
@@ -141,7 +141,7 @@ fn emit_mir_is_deterministic() {
 
     for stem in ["first", "second"] {
         let output = dir.join(stem);
-        let result = tessc()
+        let result = tessrc()
             .arg("build")
             .arg("--emit-mir")
             .arg("--no-link")
@@ -149,7 +149,7 @@ fn emit_mir_is_deterministic() {
             .arg(&output)
             .arg(&fixture)
             .output()
-            .expect("run tessc --emit-mir");
+            .expect("run tessrc --emit-mir");
         assert!(
             result.status.success(),
             "emit-mir failed:\n{}",
@@ -169,7 +169,7 @@ fn bootstrap_sources_lower_to_mir() {
         .join("compiler-tess")
         .join("src")
         .join("90_main.tess");
-    let result = tessc()
+    let result = tessrc()
         .arg("build")
         .arg("--emit-mir")
         .arg("--no-link")
@@ -177,7 +177,7 @@ fn bootstrap_sources_lower_to_mir() {
         .arg(&output)
         .arg(&entry)
         .output()
-        .expect("run tessc --emit-mir on the bootstrap");
+        .expect("run tessrc --emit-mir on the bootstrap");
     assert!(
         result.status.success(),
         "bootstrap MIR lowering failed:\n{}{}",

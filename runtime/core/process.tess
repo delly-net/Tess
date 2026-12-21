@@ -1,6 +1,6 @@
 // Tess runtime — process primitives (v0.5 M21F, platform split M22P).
 //
-// Compiled by `tessc build-runtime`. Mirrors the `tess_process_run` /
+// Compiled by `tessrc build-runtime`. Mirrors the `tess_process_run` /
 // `tess_proc_*` / `tess_stdio_poll` functions of `compiler/src/runtime.c`.
 // All platform differences live in `runtime/platform/<os>/shim.s`; this file
 // only calls shape-neutral primitives:

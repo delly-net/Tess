@@ -49,12 +49,12 @@ fn set_mode(dir: &Path, mode: &str) {
     fs::write(dir.join("tess.toml"), manifest).expect("write manifest");
 }
 
-fn tessc(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .args(args)
         .current_dir(dir)
         .output()
-        .expect("run tessc")
+        .expect("run tessrc")
 }
 
 fn run_exe(path: &Path, dir: &Path) -> Output {
@@ -88,7 +88,7 @@ fn dual_modes_produce_the_same_output() {
         return;
     }
     let dynamic = temp_project("dual-dyn");
-    let build = tessc(
+    let build = tessrc(
         &dynamic,
         &["build", "--manifest", "tess.toml", "host/src/main.tess"],
     );
@@ -97,7 +97,7 @@ fn dual_modes_produce_the_same_output() {
 
     let stat = temp_project("dual-static");
     set_mode(&stat, "static");
-    let build = tessc(
+    let build = tessrc(
         &stat,
         &["build", "--manifest", "tess.toml", "host/src/main.tess"],
     );
@@ -121,7 +121,7 @@ fn static_has_no_plugin_library_dependency() {
     }
     let dir = temp_project("static-no-lib");
     set_mode(&dir, "static");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/main.tess"],
     );
@@ -138,7 +138,7 @@ fn static_panic_reports_r1104() {
     }
     let dir = temp_project("static-panic");
     set_mode(&dir, "static");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/panic.tess"],
     );
@@ -153,7 +153,7 @@ fn dynamic_missing_library_after_build_reports_r1101() {
         return;
     }
     let dir = temp_project("delete-dll");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/catch.tess"],
     );
@@ -173,7 +173,7 @@ fn static_requires_source_e9007() {
         .expect("manifest")
         .replace("source = \"math/src/math.tess\"\n", "");
     fs::write(dir.join("tess.toml"), manifest).expect("write manifest");
-    let output = tessc(
+    let output = tessrc(
         &dir,
         &["check", "--manifest", "tess.toml", "host/src/main.tess"],
     );
@@ -193,7 +193,7 @@ fn static_emit_asm_writes_one_file() {
     }
     let dir = temp_project("static-asm");
     set_mode(&dir, "static");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &[
             "build",

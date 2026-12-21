@@ -1,7 +1,7 @@
 // Tess runtime — core memory allocator (v0.5 M21B).
 //
-// This module is compiled by `tessc build-runtime`, not by the normal
-// `tessc build` path. The `__tess_rt_*` declarations at the top are
+// This module is compiled by `tessrc build-runtime`, not by the normal
+// `tessrc build` path. The `__tess_rt_*` declarations at the top are
 // compiler-injected externs: their empty bodies are skipped by the checker and
 // their calls are mapped to the platform shim symbols in
 // `runtime/platform/linux/shim.s`.

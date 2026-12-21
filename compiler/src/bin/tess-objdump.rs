@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use tessc::obj::{ObjectFile, ObjectFormat, RelocKind};
+use tessrc::obj::{ObjectFile, ObjectFormat, RelocKind};
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);

@@ -1,4 +1,4 @@
-//! `tess dap` — Debug Adapter Protocol entry point (M4).
+//! `tessrc dap` — Debug Adapter Protocol entry point (M4).
 //!
 //! Tess does not embed a debugger. Instead this command builds the program and
 //! proxies the DAP byte stream to an optional external LLDB adapter
@@ -123,7 +123,7 @@ fn build_debug_binary(
 
     // v0.5 M22E/M22T: on the supported Linux and Windows x86-64 hosts the
     // debug build uses the self-hosted assembler/linker and emits DWARF, so
-    // `tess dap` no longer needs GNU `as` or a C compiler. Other hosts keep
+    // `tessrc dap` no longer needs GNU `as` or a C compiler. Other hosts keep
     // the transitional path.
     let runtime_archive = if cfg!(all(
         target_arch = "x86_64",

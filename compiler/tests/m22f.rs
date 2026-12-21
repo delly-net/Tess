@@ -2,7 +2,7 @@
 //!
 //! The `dlopen`/`dlsym` probe is a Python ctypes program (v0.5 M24 removed
 //! the C consumer and its `cc` dependency); the product link path is
-//! `tessc link --shared` alone.
+//! `tessrc link --shared` alone.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::asm;
-use tessc::obj::ObjectFormat;
+use tessrc::asm;
+use tessrc::obj::ObjectFormat;
 
-fn tessc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 fn runtime_dir() -> PathBuf {
@@ -210,7 +210,7 @@ fn shared_object_exports_pub_functions_and_runs_from_python_probe() {
 
     let object = dir.join("libdemo.o");
     run_ok(
-        tessc()
+        tessrc()
             .current_dir(&dir)
             .arg("build")
             .arg("--emit-obj")
@@ -222,7 +222,7 @@ fn shared_object_exports_pub_functions_and_runs_from_python_probe() {
 
     let archive = dir.join("libtessrt.a");
     run_ok(
-        tessc()
+        tessrc()
             .env("TESS_RUNTIME_DIR", runtime_dir())
             .arg("build-runtime")
             .arg("-o")
@@ -231,7 +231,7 @@ fn shared_object_exports_pub_functions_and_runs_from_python_probe() {
 
     let library = dir.join("libdemo.so");
     run_ok(
-        tessc()
+        tessrc()
             .arg("link")
             .arg("--shared")
             .arg("-o")
@@ -270,7 +270,7 @@ fn shared_object_exports_pub_functions_and_runs_from_python_probe() {
     // Same inputs must produce byte-identical shared objects.
     let library2 = dir.join("libdemo2.so");
     run_ok(
-        tessc()
+        tessrc()
             .arg("link")
             .arg("--shared")
             .arg("-o")
@@ -300,7 +300,7 @@ fn shared_object_relative_relocations_are_applied_by_the_loader() {
 
     let library = dir.join("librelative.so");
     run_ok(
-        tessc()
+        tessrc()
             .arg("link")
             .arg("--shared")
             .arg("-o")
@@ -330,7 +330,7 @@ fn shared_object_with_libc_import_links_and_loads() {
 
     let library = dir.join("libdyn.so");
     run_ok(
-        tessc()
+        tessrc()
             .arg("link")
             .arg("--shared")
             .arg("-o")
@@ -373,7 +373,7 @@ fn shared_object_rejects_undefined_symbols() {
         "calls_missing.o",
         ".text\n.globl tess_fn_broken\n.type tess_fn_broken, @function\ntess_fn_broken:\n\tcall missing_symbol\n\tret\n",
     );
-    let output = tessc()
+    let output = tessrc()
         .arg("link")
         .arg("--shared")
         .arg("-o")

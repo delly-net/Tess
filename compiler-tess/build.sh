@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build `tess` from the bootstrap module graph with the Rust reference
+# Build `tessc` from the bootstrap module graph with the Rust reference
 # compiler on Linux. `src/90_main.tess` is the root; its `import "..." as ...;`
 # lines load every other fragment. Run from anywhere; paths are resolved from
 # this script.
@@ -8,9 +8,9 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(dirname "$here")"
 
-tessc="${TESS__TESSC:-$root/compiler/target/debug/tessc}"
-if [[ ! -x "$tessc" ]]; then
-    echo "tessc not found: $tessc (build compiler/ first or set TESS__TESSC)" >&2
+tessrc="${TESS__TESSRC:-$root/compiler/target/debug/tessrc}"
+if [[ ! -x "$tessrc" ]]; then
+    echo "tessrc not found: $tessrc (build compiler/ first or set TESS__TESSRC)" >&2
     exit 2
 fi
 
@@ -45,7 +45,7 @@ done
 printf 'generated %s (compiler version %s)\n' \
     "$here/src/84_version.tess" "$full_version"
 
-exe="$here/build/tess"
+exe="$here/build/tessc"
 mkdir -p "$here/build"
 
 # The driver root imports the other fragments directly; there is no textual
@@ -53,7 +53,7 @@ mkdir -p "$here/build"
 # reference compiler (v0.4) loads the whole graph.
 entry="$here/src/90_main.tess"
 
-"$tessc" build -o "$exe" "$entry"
+"$tessrc" build -o "$exe" "$entry"
 echo "built $exe"
 
 # Self-check: the bootstrap frontend must accept its own module graph.

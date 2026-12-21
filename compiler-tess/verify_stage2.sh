@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verify the bootstrap fixed point: stage1 -> stage2 -> stage3.
 #
-# stage1 is the self-hosted compiler at compiler-tess/build/tess (produced by
+# stage1 is the self-hosted compiler at compiler-tess/build/tessc (produced by
 # build.sh from the Rust reference compiler). stage1 builds itself to stage2,
 # stage2 builds itself to stage3, and all three binaries must be byte-identical.
 # The same check backs compiler/tests/m23d.rs.
@@ -14,7 +14,7 @@
 #   compiler-tess/verify_stage2.sh
 #
 # Environment overrides:
-#   TESS_STAGE1            stage1 compiler (default: compiler-tess/build/tess)
+#   TESS_STAGE1            stage1 compiler (default: compiler-tess/build/tessc)
 #   TESS_STAGE2_WORK       output directory (default: compiler-tess/build/stage2)
 #   TESS_LINK              tess-link executable
 #   TESS_RUNTIME_ARCHIVE   prebuilt runtime archive
@@ -26,7 +26,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(dirname "$here")"
 
-stage1="${TESS_STAGE1:-$here/build/tess}"
+stage1="${TESS_STAGE1:-$here/build/tessc}"
 tess_link="${TESS_LINK:-$root/compiler/target/debug/tess-link}"
 archive="${TESS_RUNTIME_ARCHIVE:-$root/runtime/prebuilt/x86_64-unknown-linux-gnu/libtessrt.a}"
 work="${TESS_STAGE2_WORK:-$here/build/stage2}"
@@ -41,7 +41,7 @@ if [[ ! -x "$tess_link" ]]; then
     exit 2
 fi
 if [[ ! -f "$archive" ]]; then
-    echo "runtime archive missing: $archive (run tessc build-runtime first)" >&2
+    echo "runtime archive missing: $archive (run tessrc build-runtime first)" >&2
     exit 2
 fi
 

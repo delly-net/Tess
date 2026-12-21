@@ -1,7 +1,7 @@
 //! v0.5 M22U: Windows x64 console output path (`WriteConsoleW`).
 //!
 //! These tests are Windows-only. They build the `tessrt.lib` COFF archive with
-//! `tessc build-runtime --target x86_64-pc-windows-msvc`, exercise
+//! `tessrc build-runtime --target x86_64-pc-windows-msvc`, exercise
 //! `tess_console_encode` from a hand-written COFF object linked by the
 //! self-hosted PE linker, and check that redirected stdout/stderr keep their
 //! original UTF-8 bytes. `PATH` is poisoned and `TESS_AS`/`TESS_CC` point at
@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::asm;
-use tessc::link::{self, LinkOptions};
-use tessc::obj::ObjectFormat;
+use tessrc::asm;
+use tessrc::link::{self, LinkOptions};
+use tessrc::obj::ObjectFormat;
 
 const TARGET: &str = "x86_64-pc-windows-msvc";
 
-fn tessc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 fn repo_runtime() -> PathBuf {
@@ -50,7 +50,7 @@ fn empty_path(dir: &Path) -> PathBuf {
 
 fn self_hosted_command(dir: &Path, runtime: &Path) -> Command {
     let path = empty_path(dir);
-    let mut command = tessc();
+    let mut command = tessrc();
     command
         .env("PATH", &path)
         .env("TESS_AS", path.join("missing-as"))
@@ -73,7 +73,7 @@ fn build_runtime(dir: &Path) -> Vec<u8> {
         .arg("-o")
         .arg(&output)
         .output()
-        .expect("run tessc build-runtime");
+        .expect("run tessrc build-runtime");
     assert!(
         result.status.success(),
         "build-runtime failed: {}",
@@ -255,7 +255,7 @@ fn console_program_keeps_piped_utf8_bytes() {
         .arg(&exe)
         .arg(&source)
         .output()
-        .expect("run tessc build");
+        .expect("run tessrc build");
     assert!(
         result.status.success(),
         "build failed: {}",
@@ -302,7 +302,7 @@ fn json_panic_message_keeps_utf8_bytes() {
         .arg("--json-errors")
         .arg(&source)
         .output()
-        .expect("run tessc run --json-errors");
+        .expect("run tessrc run --json-errors");
     let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
     assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
     assert!(

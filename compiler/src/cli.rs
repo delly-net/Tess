@@ -1,4 +1,4 @@
-//! Command-line driver shared by the `tessc` and `tess` binaries.
+//! Command-line driver for the `tessrc` binary.
 
 use std::collections::HashMap;
 use std::env;
@@ -14,13 +14,13 @@ use crate::{check_source, dap, doc, fmt, json, module};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Entry point used by both binary targets.
+/// Entry point used by the `tessrc` binary.
 pub fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match run(&args) {
         Ok(code) => ExitCode::from(code),
         Err(message) => {
-            eprintln!("tessc: {message}");
+            eprintln!("tessrc: {message}");
             ExitCode::from(2)
         }
     }
@@ -146,7 +146,7 @@ fn run(args: &[String]) -> Result<u8, String> {
                 return Ok(0);
             }
             "-V" | "--version" => {
-                println!("tessc {VERSION} (M0-M24)");
+                println!("tessrc {VERSION} (M0-M24)");
                 return Ok(0);
             }
             "--diagnostics" => {
@@ -162,7 +162,7 @@ fn run(args: &[String]) -> Result<u8, String> {
             "--syntax-only" => options.syntax_only = true,
             "--emit-llvm" | "--llvm-only" => {
                 eprintln!(
-                    "tessc: LLVM output was removed in v0.5; use `--emit-mir` or `--emit-asm`"
+                    "tessrc: LLVM output was removed in v0.5; use `--emit-mir` or `--emit-asm`"
                 );
                 return Ok(2);
             }
@@ -323,7 +323,7 @@ fn run(args: &[String]) -> Result<u8, String> {
         && !lib_build
     {
         return Err(format!(
-            "missing input file or directory (usage: tessc {} <path>...)",
+            "missing input file or directory (usage: tessrc {} <path>...)",
             command.name()
         ));
     }
@@ -619,7 +619,7 @@ fn run_check(paths: &[String], options: &Options) -> Result<u8, String> {
         let source = match fs::read_to_string(file) {
             Ok(source) => source,
             Err(err) => {
-                eprintln!("tessc: cannot read {display}: {err}");
+                eprintln!("tessrc: cannot read {display}: {err}");
                 error_count += 1;
                 continue;
             }
@@ -634,7 +634,7 @@ fn run_check(paths: &[String], options: &Options) -> Result<u8, String> {
         let (loaded, ids) = match module::load_graph_with_plugins(file, &roots, &plugin_defs) {
             Ok(result) => result,
             Err(message) => {
-                eprintln!("tessc: {message}");
+                eprintln!("tessrc: {message}");
                 error_count += 1;
                 continue;
             }
@@ -854,11 +854,11 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
                 let errors = module.verify();
                 if !errors.is_empty() {
                     eprintln!(
-                        "tessc: internal MIR verification failed ({} error(s))",
+                        "tessrc: internal MIR verification failed ({} error(s))",
                         errors.len()
                     );
                     for error in errors.iter().take(20) {
-                        eprintln!("tessc:   {error}");
+                        eprintln!("tessrc:   {error}");
                     }
                     return Ok(2);
                 }
@@ -994,7 +994,7 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
 /// `runtime/platform/linux/plugin_os.s` (dlopen/dlsym/dlerror) the same way:
 /// only `plugin.o` references it, so pure programs stay libc-free. M22A adds
 /// `runtime/platform/linux/start.s` (`_start`/`tess_exit`/`tess_set_args`) to
-/// the same archive so `tessc link` can produce a static executable.
+/// the same archive so `tessrc link` can produce a static executable.
 ///
 /// M22M added the Windows x86-64 target (`tessrt.lib` from
 /// `runtime/platform/windows/{shim,start}.s`); M22O added `fs.tess`, M22P
@@ -1373,18 +1373,18 @@ fn build_runtime_archive(
         let verify_errors = mir.verify();
         if !verify_errors.is_empty() {
             eprintln!(
-                "tessc: internal MIR verification failed for runtime module `{file}` ({} error(s))",
+                "tessrc: internal MIR verification failed for runtime module `{file}` ({} error(s))",
                 verify_errors.len()
             );
             for error in verify_errors.iter().take(20) {
-                eprintln!("tessc:   {error}");
+                eprintln!("tessrc:   {error}");
             }
             return Ok(2);
         }
 
         let assembly =
             crate::backend::x86_64::emit_module(&mir, options.json_errors).map_err(|message| {
-                format!("tessc: runtime module `{file}` code generation failed: {message}")
+                format!("tessrc: runtime module `{file}` code generation failed: {message}")
             })?;
         let object = crate::asm::assemble(&assembly, object_format)
             .map_err(|message| format!("tess-asm: {file}: {message}"))?;
@@ -1461,7 +1461,7 @@ fn build_runtime_archive(
 /// `TESS_RUNTIME_DIR` wins. Otherwise try the historical `runtime/` relative to
 /// the current directory, then the repository layout used by integration tests
 /// (package root `compiler/`) and by the built executable
-/// (`target/release/tessc`).
+/// (`target/release/tessrc`).
 fn runtime_dir() -> Result<PathBuf, String> {
     if let Some(dir) = env::var_os("TESS_RUNTIME_DIR") {
         let dir = PathBuf::from(dir);
@@ -1502,7 +1502,7 @@ fn runtime_dir() -> Result<PathBuf, String> {
 /// rebuilding it atomically when necessary (v0.5 M22D/M22M).
 ///
 /// The archive is written to a unique temporary file in the same directory and
-/// renamed into place, so concurrent `tessc` builds never observe a partial
+/// renamed into place, so concurrent `tessrc` builds never observe a partial
 /// archive. Rebuilds are silent: the stable build stdout keeps only the
 /// `emitted`/`built` lines.
 fn ensure_runtime_archive(options: &Options) -> Result<PathBuf, String> {
@@ -1562,7 +1562,7 @@ fn ensure_runtime_archive(options: &Options) -> Result<PathBuf, String> {
     }
 }
 
-/// Resolve the host runtime archive for callers outside the CLI (`tess dap`).
+/// Resolve the host runtime archive for callers outside the CLI (`tessrc dap`).
 pub(crate) fn host_runtime_archive() -> Result<PathBuf, String> {
     ensure_runtime_archive(&Options::default())
 }
@@ -2442,12 +2442,12 @@ fn run_build_lib(options: &Options) -> Result<u8, String> {
 
 fn run_abi(paths: &[String], options: &Options) -> Result<u8, String> {
     let Some(action) = paths.first() else {
-        return Err("usage: tessc abi <verify|diff> <file>...".to_string());
+        return Err("usage: tessrc abi <verify|diff> <file>...".to_string());
     };
     match action.as_str() {
         "verify" => {
             let Some(file) = paths.get(1) else {
-                return Err("usage: tessc abi verify <file.tessabi.json>".to_string());
+                return Err("usage: tessrc abi verify <file.tessabi.json>".to_string());
             };
             let text =
                 fs::read_to_string(file).map_err(|err| format!("cannot read {file}: {err}"))?;
@@ -2465,7 +2465,7 @@ fn run_abi(paths: &[String], options: &Options) -> Result<u8, String> {
         }
         "diff" => {
             if paths.len() != 3 {
-                return Err("usage: tessc abi diff <a.json> <b.json>".to_string());
+                return Err("usage: tessrc abi diff <a.json> <b.json>".to_string());
             }
             let left = fs::read_to_string(&paths[1])
                 .map_err(|err| format!("cannot read {}: {err}", paths[1]))?;
@@ -2634,27 +2634,27 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "tessc {VERSION} — Tess compiler (M0-M24, MIR backend)
+        "tessrc {VERSION} — Tess compiler (M0-M24, MIR backend)
 
          Usage:
-           tessc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
-           tessc build [-o <output>] [--link-object <path>]... [--emit-asm] [--emit-mir] [--emit-obj]
+           tessrc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
+           tessrc build [-o <output>] [--link-object <path>]... [--emit-asm] [--emit-mir] [--emit-obj]
                        [--no-link] [--rebuild-runtime] [--debug] [--json-errors] [--manifest <path>]
                        [--plugin-mode=dynamic|static] <file.tess>
-           tessc run [--debug] [--json-errors] [--manifest <path>]
+           tessrc run [--debug] [--json-errors] [--manifest <path>]
                      [--plugin-mode=dynamic|static] <file.tess> [-- <program args>...]
-           tessc test [--format=tap|json] <file-or-directory>...
-           tessc fmt [--check] <file-or-directory>...
-           tessc doc [--format=md|html] [-o <dir>] <file-or-directory>...
-           tessc dap [<file.tess>] [-- <program args>...]
-           tessc check --lib [--manifest <path>]
-           tessc build --lib [--manifest <path>] [-o <dir>]
-           tessc abi verify <file.tessabi.json> [--library <path>]
-           tessc abi diff <a.json> <b.json>
-           tessc build-runtime [--target <triple>] [-o <archive>]
-           tessc link [-o <output>] [--entry <symbol>] [--target <triple>]
+           tessrc test [--format=tap|json] <file-or-directory>...
+           tessrc fmt [--check] <file-or-directory>...
+           tessrc doc [--format=md|html] [-o <dir>] <file-or-directory>...
+           tessrc dap [<file.tess>] [-- <program args>...]
+           tessrc check --lib [--manifest <path>]
+           tessrc build --lib [--manifest <path>] [-o <dir>]
+           tessrc abi verify <file.tessabi.json> [--library <path>]
+           tessrc abi diff <a.json> <b.json>
+           tessrc build-runtime [--target <triple>] [-o <archive>]
+           tessrc link [-o <output>] [--entry <symbol>] [--target <triple>]
                       [--shared] [--export <symbol>]... [--print-map] <object-or-archive>...
-           tessc res [-o <output.obj>] <script.rc>
+           tessrc res [-o <output.obj>] <script.rc>
 
          Options:
            -h, --help              Print this help
@@ -2663,7 +2663,7 @@ fn print_help() {
            --diagnostics=human     Emit human-readable diagnostics (default)
            --syntax-only           Only lex and parse (skip M1 semantic checks)
            -o, --output <path>     Output path for `build` or output directory for `doc`
-           --link-object <path>    Extra object merged by the self-hosted linker (e.g. `tessc res` output)
+           --link-object <path>    Extra object merged by the self-hosted linker (e.g. `tessrc res` output)
            --link-arg <arg>        Legacy `cc` link argument; rejected with E4020 by the self-hosted linker
            --emit-asm              Also write the generated x86-64 assembly (`.s`)
            --emit-mir              Also write the target-independent MIR (`.mir`, M18)

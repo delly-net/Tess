@@ -1,6 +1,6 @@
 // Tess runtime — core path helpers (v0.5 M21D).
 //
-// Compiled by `tessc build-runtime`. Pure string manipulation matching the
+// Compiled by `tessrc build-runtime`. Pure string manipulation matching the
 // `tess_path_*` functions of `compiler/src/runtime.c`: both `/` and `\` are
 // treated as separators, results are freshly allocated `TessStr *` values,
 // and `tess_path_extension` returns 0 (NULL) when there is no extension.

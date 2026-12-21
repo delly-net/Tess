@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::asm;
-use tessc::obj::{ObjectFile, ObjectFormat, RelocKind};
+use tessrc::asm;
+use tessrc::obj::{ObjectFile, ObjectFormat, RelocKind};
 
-fn tessc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 fn objdump() -> Command {
@@ -39,7 +39,7 @@ fn temp_dir(label: &str) -> PathBuf {
 
 fn emit_assembly(dir: &Path, fixture_name: &str) -> String {
     let output = dir.join("program");
-    let status = tessc()
+    let status = tessrc()
         .arg("build")
         .arg("--emit-asm")
         .arg("--no-link")
@@ -47,7 +47,7 @@ fn emit_assembly(dir: &Path, fixture_name: &str) -> String {
         .arg(&output)
         .arg(fixture(fixture_name))
         .output()
-        .expect("run tessc");
+        .expect("run tessrc");
     assert!(
         status.status.success(),
         "{}",
@@ -93,7 +93,7 @@ fn elf_object_roundtrip_and_determinism() {
 fn object_links_with_self_hosted_linker_and_runs() {
     let dir = temp_dir("elf-link");
     let object_path = dir.join(format!("program.{}", ObjectFormat::host().extension()));
-    let status = tessc()
+    let status = tessrc()
         .arg("build")
         .arg("--emit-obj")
         .arg("--no-link")
@@ -101,7 +101,7 @@ fn object_links_with_self_hosted_linker_and_runs() {
         .arg(dir.join("program"))
         .arg(fixture("run/ok/hello.tess"))
         .output()
-        .expect("run tessc");
+        .expect("run tessrc");
     assert!(
         status.status.success(),
         "{}{}",
@@ -115,7 +115,7 @@ fn object_links_with_self_hosted_linker_and_runs() {
     assert!(object_path.is_file(), "missing object file");
 
     let runtime = dir.join("libtessrt.a");
-    let built = tessc()
+    let built = tessrc()
         .env(
             "TESS_RUNTIME_DIR",
             Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("runtime"),
@@ -133,7 +133,7 @@ fn object_links_with_self_hosted_linker_and_runs() {
     );
 
     let binary = dir.join(if cfg!(windows) { "program.exe" } else { "program" });
-    let linked = tessc()
+    let linked = tessrc()
         .arg("link")
         .arg("-o")
         .arg(&binary)
@@ -192,7 +192,7 @@ fn coff_object_has_x64_header_unwind_tables_and_roundtrips() {
 fn objdump_reads_elf_and_reports_symbols_and_relocations() {
     let dir = temp_dir("objdump");
     let object_path = dir.join(format!("program.{}", ObjectFormat::host().extension()));
-    let status = tessc()
+    let status = tessrc()
         .arg("build")
         .arg("--emit-obj")
         .arg("--no-link")
@@ -200,7 +200,7 @@ fn objdump_reads_elf_and_reports_symbols_and_relocations() {
         .arg(dir.join("program"))
         .arg(fixture("run/ok/hello.tess"))
         .output()
-        .expect("run tessc");
+        .expect("run tessrc");
     assert!(status.status.success());
 
     let output = objdump()
@@ -235,7 +235,7 @@ fn object_output_is_deterministic_across_builds() {
     let mut outputs = Vec::new();
     for run in 0..2 {
         let stem = dir.join(format!("run{run}"));
-        let status = tessc()
+        let status = tessrc()
             .arg("build")
             .arg("--emit-obj")
             .arg("--no-link")
@@ -243,7 +243,7 @@ fn object_output_is_deterministic_across_builds() {
             .arg(&stem)
             .arg(&source)
             .output()
-            .expect("run tessc");
+            .expect("run tessrc");
         assert!(status.status.success());
         outputs.push(
             fs::read(stem.with_extension(ObjectFormat::host().extension()))
@@ -348,12 +348,12 @@ corpus:\n\
 
 #[test]
 fn no_link_requires_an_emit_flag() {
-    let status = tessc()
+    let status = tessrc()
         .arg("build")
         .arg("--no-link")
         .arg(fixture("run/ok/hello.tess"))
         .output()
-        .expect("run tessc");
+        .expect("run tessrc");
     assert_eq!(status.status.code(), Some(2));
     let text = format!(
         "{}{}",

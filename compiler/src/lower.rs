@@ -47,7 +47,7 @@ pub fn lower_program(
 /// Lower a typed program while treating `extern_names` as compiler-generated
 /// declarations (empty bodies are skipped) and mapping calls through
 /// `extern_symbols` to their real platform symbols. M21A uses this for
-/// `tessc build-runtime`; ordinary user builds pass empty maps.
+/// `tessrc build-runtime`; ordinary user builds pass empty maps.
 pub fn lower_program_with_externs(
     program: &Program,
     table: &TypeTable,
@@ -77,7 +77,7 @@ pub fn lower_program_debug(
     lower_program(program, table, target)
 }
 
-/// Lower a typed program for `tessc test` (v0.5 M22C).
+/// Lower a typed program for `tessrc test` (v0.5 M22C).
 ///
 /// Root-module `test` blocks become `tess_test_<index>` MIR functions in source
 /// order; ordinary `build`/`run` keeps using [`lower_program`], which skips

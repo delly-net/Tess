@@ -41,8 +41,8 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn tessc() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+fn tessrc() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
     // The self-hosted assembly/link path must not need external tools.
     command.env("PATH", "");
     command
@@ -53,13 +53,13 @@ fn build_driver(driver: &str, output: &Path) {
         .join("compiler-tess")
         .join("tests")
         .join(driver);
-    let result = tessc()
+    let result = tessrc()
         .arg("build")
         .arg("-o")
         .arg(output)
         .arg(&path)
         .output()
-        .expect("run tessc build");
+        .expect("run tessrc build");
     assert!(
         result.status.success(),
         "driver build failed:\n{}{}",
@@ -80,7 +80,7 @@ fn run_driver(driver: &Path) -> String {
 
 fn reference_asm(source: &Path, dir: &Path, stem: &str) -> String {
     let output = dir.join(stem);
-    let result = tessc()
+    let result = tessrc()
         .arg("build")
         .arg("--emit-asm")
         .arg("--no-link")
@@ -88,7 +88,7 @@ fn reference_asm(source: &Path, dir: &Path, stem: &str) -> String {
         .arg(&output)
         .arg(source)
         .output()
-        .expect("run tessc --emit-asm");
+        .expect("run tessrc --emit-asm");
     assert!(
         result.status.success(),
         "reference assembly failed:\n{}{}",
@@ -100,19 +100,19 @@ fn reference_asm(source: &Path, dir: &Path, stem: &str) -> String {
 }
 
 /// Reference assembly for an arbitrary target through the library API. The
-/// `tessc` CLI only builds for the host, so Win64 expectations come from the
+/// `tessrc` CLI only builds for the host, so Win64 expectations come from the
 /// same frontend/lowering/backend chain the CLI uses.
 fn reference_asm_for_target(source: &Path, target: &str) -> String {
     let text = fs::read_to_string(source).expect("read fixture source");
-    let (outcome, table) = tessc::check_source_typed(&text);
+    let (outcome, table) = tessrc::check_source_typed(&text);
     assert!(
         outcome.diagnostics.is_empty(),
         "frontend diagnostics: {:?}",
         outcome.diagnostics
     );
-    let program = tessc::lower::lower_program(&outcome.program, &table, target)
+    let program = tessrc::lower::lower_program(&outcome.program, &table, target)
         .expect("reference lowering succeeds");
-    tessc::backend::x86_64::emit_program_with_source(&program, false, "fixture.tess")
+    tessrc::backend::x86_64::emit_program_with_source(&program, false, "fixture.tess")
         .expect("reference emission succeeds")
 }
 
@@ -121,18 +121,18 @@ fn reference_asm_for_target(source: &Path, target: &str) -> String {
 /// host).
 fn reference_coff_for_target(source: &Path, target: &str) -> Vec<u8> {
     let text = fs::read_to_string(source).expect("read fixture source");
-    let (outcome, table) = tessc::check_source_typed(&text);
+    let (outcome, table) = tessrc::check_source_typed(&text);
     assert!(
         outcome.diagnostics.is_empty(),
         "frontend diagnostics: {:?}",
         outcome.diagnostics
     );
     let program =
-        tessc::lower::lower_program(&outcome.program, &table, target).expect("lowering succeeds");
+        tessrc::lower::lower_program(&outcome.program, &table, target).expect("lowering succeeds");
     let assembly =
-        tessc::backend::x86_64::emit_program_with_source(&program, false, "fixture.tess")
+        tessrc::backend::x86_64::emit_program_with_source(&program, false, "fixture.tess")
             .expect("reference emission succeeds");
-    let object = tessc::asm::assemble(&assembly, tessc::obj::ObjectFormat::CoffX64)
+    let object = tessrc::asm::assemble(&assembly, tessrc::obj::ObjectFormat::CoffX64)
         .expect("reference COFF assembly succeeds");
     object.write().expect("reference COFF write succeeds")
 }
@@ -201,7 +201,7 @@ fn emit_asm_is_deterministic() {
 
     for stem in ["first", "second"] {
         let output = dir.join(stem);
-        let result = tessc()
+        let result = tessrc()
             .arg("build")
             .arg("--emit-asm")
             .arg("--no-link")
@@ -209,7 +209,7 @@ fn emit_asm_is_deterministic() {
             .arg(&output)
             .arg(&fixture)
             .output()
-            .expect("run tessc --emit-asm");
+            .expect("run tessrc --emit-asm");
         assert!(
             result.status.success(),
             "emit-asm failed:\n{}",
@@ -242,7 +242,7 @@ fn bootstrap_sources_lower_to_mir() {
         .join("compiler-tess")
         .join("src")
         .join("90_main.tess");
-    let result = tessc()
+    let result = tessrc()
         .arg("build")
         .arg("--emit-mir")
         .arg("--no-link")
@@ -250,7 +250,7 @@ fn bootstrap_sources_lower_to_mir() {
         .arg(&output)
         .arg(&entry)
         .output()
-        .expect("run tessc --emit-mir on the bootstrap");
+        .expect("run tessrc --emit-mir on the bootstrap");
     assert!(
         result.status.success(),
         "bootstrap MIR lowering failed:\n{}{}",
@@ -284,7 +284,7 @@ fn decode_hex(text: &str) -> Vec<u8> {
 /// Reference `--emit-obj --no-link` output for a source file.
 fn reference_object(source: &Path, dir: &Path, stem: &str) -> Vec<u8> {
     let output = dir.join(stem);
-    let result = tessc()
+    let result = tessrc()
         .arg("build")
         .arg("--emit-obj")
         .arg("--no-link")
@@ -292,7 +292,7 @@ fn reference_object(source: &Path, dir: &Path, stem: &str) -> Vec<u8> {
         .arg(&output)
         .arg(source)
         .output()
-        .expect("run tessc --emit-obj");
+        .expect("run tessrc --emit-obj");
     assert!(
         result.status.success(),
         "reference object failed:\n{}{}",
@@ -379,7 +379,7 @@ fn write_bytes_primitive_writes_binary() {
     .expect("write fixture");
 
     let binary = dir.join("main");
-    let result = tessc()
+    let result = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&binary)
@@ -442,12 +442,12 @@ fn win64_bad_target_fails_closed() {
     let actual = run_driver(&driver);
 
     let text = fs::read_to_string(win64_hello_source()).expect("read fixture source");
-    let (outcome, table) = tessc::check_source_typed(&text);
+    let (outcome, table) = tessrc::check_source_typed(&text);
     assert!(outcome.diagnostics.is_empty());
-    let program = tessc::lower::lower_program(&outcome.program, &table, "x86_64-pc-windows-gnu")
+    let program = tessrc::lower::lower_program(&outcome.program, &table, "x86_64-pc-windows-gnu")
         .expect("lowering succeeds");
     let message =
-        tessc::backend::x86_64::emit_program(&program, false).expect_err("target rejected");
+        tessrc::backend::x86_64::emit_program(&program, false).expect_err("target rejected");
     assert_eq!(actual, format!("error: {message}\n"));
     assert!(!actual.contains(".text"), "partial assembly leaked:\n{actual}");
 }

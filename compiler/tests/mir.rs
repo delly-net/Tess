@@ -6,8 +6,8 @@
 use std::fs;
 use std::path::Path;
 
-use tessc::lower::lower_program;
-use tessc::mir::MirProgram;
+use tessrc::lower::lower_program;
+use tessrc::mir::MirProgram;
 
 fn fixture_path(relative: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -22,7 +22,7 @@ fn fixture(relative: &str) -> String {
 }
 
 fn lower(source: &str) -> MirProgram {
-    let (outcome, table) = tessc::check_source_typed(source);
+    let (outcome, table) = tessrc::check_source_typed(source);
     assert!(
         outcome.diagnostics.is_empty(),
         "frontend diagnostics: {:?}",
@@ -79,7 +79,7 @@ fn cli_emits_mir_without_linking() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     let output = dir.join("hello");
-    let status = std::process::Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("build")
         .arg("--emit-mir")
         .arg("--no-link")
@@ -87,8 +87,8 @@ fn cli_emits_mir_without_linking() {
         .arg(&output)
         .arg(fixture_path("run/ok/hello.tess"))
         .status()
-        .expect("run tessc");
-    assert!(status.success(), "tessc exited with {status}");
+        .expect("run tessrc");
+    assert!(status.success(), "tessrc exited with {status}");
     let mir = fs::read_to_string(output.with_extension("mir")).expect("read .mir");
     assert!(mir.starts_with(".mir mir-v1\n"));
     assert!(mir.contains("call print("));
@@ -97,7 +97,7 @@ fn cli_emits_mir_without_linking() {
 
 #[test]
 fn generic_function_is_monomorphised_on_call() {
-    let (outcome, table) = tessc::check_source_typed(
+    let (outcome, table) = tessrc::check_source_typed(
         "fn id<T>(value: T) -> T {\n    return value;\n}\n\nfn main() -> Unit {\n    let value: Int = id(7);\n    return;\n}\n",
     );
     assert!(outcome.diagnostics.is_empty());

@@ -2,7 +2,7 @@
 ///
 /// Builds the AST by hand, runs the bootstrap MIR lowering and the bootstrap
 /// assembly emitter, then prints the `.s` text. The Rust integration test
-/// compares this output with `tessc build --emit-asm --no-link` for the same
+/// compares this output with `tessrc build --emit-asm --no-link` for the same
 /// program.
 
 import "../src/15_ast.tess" as ast;

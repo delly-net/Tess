@@ -163,7 +163,7 @@ pub fn plugin_surface(contract: abi::AbiContract, alias: String) -> String {
 }
 
 /// Self-hosted internal C type for an export signature. `&String` is a
-/// direct `TessString *` here (unlike tessc's `TessString **`).
+/// direct `TessString *` here (unlike tessrc's `TessString **`).
 pub fn plugin_bridge_internal(ty: abi::AbiTy) -> String {
     if (ty.kind == "strref") { return "TessString *"; }
     if (ty.kind == "slice") { return "TessArray *"; }

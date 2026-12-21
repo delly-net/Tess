@@ -18,7 +18,7 @@
 //! Scope of this first backend cut is documented in
 //! `design/plan/v0.5升级计划.md` and the project README: core language
 //! constructs that the M18 MIR lowering supports can be built and run;
-//! `tess test` lowers test blocks to `tess_test_<n>` and emits a dispatch
+//! `tessrc test` lowers test blocks to `tess_test_<n>` and emits a dispatch
 //! wrapper (M22C). Since M22G cdylib builds are produced by [`crate::cdylib`]
 //! with the self-hosted assembler and `tess-link --shared`; M22H generates the
 //! plugin bridge in [`crate::bridge`]. Windows targets still fail with
@@ -78,7 +78,7 @@ pub struct CodegenOptions {
     /// Extra object files passed to the self-hosted linker (M24).
     ///
     /// `--link-arg` remains rejected with `E4020`; resource objects produced
-    /// by `tessc res` travel through this field instead.
+    /// by `tessrc res` travel through this field instead.
     pub link_objects: Vec<PathBuf>,
     /// Emit a shared library (not supported by the current backend).
     pub cdylib: bool,
@@ -144,7 +144,7 @@ pub fn generate_test_runner(
 
 /// Generate the test-runner assembly unit (v0.5 M22C).
 ///
-/// Mirrors [`generate_assembly`] for the `tess test` entry point: test blocks
+/// Mirrors [`generate_assembly`] for the `tessrc test` entry point: test blocks
 /// become `tess_test_<index>` and the wrapper selects one through `argv[1]`.
 pub fn generate_test_runner_with(
     program: &Program,
@@ -334,7 +334,7 @@ pub fn build_executable_typed_with(
 ) -> Result<PathBuf, BuildError> {
     if options.cdylib {
         return Err(BuildError::Message(
-            "E4008: cdylib builds are not supported here; use `tessc build --lib` (M22G)"
+            "E4008: cdylib builds are not supported here; use `tessrc build --lib` (M22G)"
                 .to_string(),
         ));
     }
@@ -359,7 +359,7 @@ pub fn generate_library_ir(
 ) -> Result<String, Vec<Diagnostic>> {
     Err(vec![Diagnostic::error(
         "E4008",
-        "LLVM IR generation was removed in v0.5; cdylibs are built with `tessc build --lib` (M22G)",
+        "LLVM IR generation was removed in v0.5; cdylibs are built with `tessrc build --lib` (M22G)",
         program.span,
     )])
 }
@@ -383,7 +383,7 @@ pub fn build_shared_library_typed_with(
     crate::cdylib::build(program, table, output, emit_asm, options, artifacts)
 }
 
-/// Build a `tess test` executable with default options.
+/// Build a `tessrc test` executable with default options.
 pub fn build_test_executable(
     program: &Program,
     table: &TypeTable,
@@ -404,7 +404,7 @@ pub fn build_test_executable(
     )
 }
 
-/// Build a `tess test` executable (v0.5 M22C).
+/// Build a `tessrc test` executable (v0.5 M22C).
 ///
 /// Root-module `test` blocks are lowered to `tess_test_<index>` in source
 /// order and the backend emits a `main` that dispatches `argv[1]`. The CLI

@@ -207,7 +207,7 @@ pub fn check_file_graph(
                 return check_text(path, source, json, digest, true);
             }
             case err(error) => {
-                eprintln(format("tess: cannot read {}: {}", path, error.message));
+                eprintln(format("tessc: cannot read {}: {}", path, error.message));
                 return -1;
             }
         }
@@ -217,7 +217,7 @@ pub fn check_file_graph(
         loaded = mods::mod_load_graph_with_plugins(path, roots, setup.defs);
     }
     if (loaded.root_error != "") {
-        eprintln("tess: " + loaded.root_error);
+        eprintln("tessc: " + loaded.root_error);
         return -1;
     }
     var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
@@ -348,7 +348,7 @@ pub fn analyze_mir_root(
         loaded = mods::mod_load_graph_with_plugins(path, roots, setup.defs);
     }
     if (loaded.root_error != "") {
-        eprintln("tess: " + loaded.root_error);
+        eprintln("tessc: " + loaded.root_error);
         return false;
     }
     var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
@@ -373,7 +373,7 @@ pub fn analyze_mir_root(
     let lowered = plugin_lower_host(loaded.graph.lowered, host_target_triple(),
         setup, false, graph_line_units(loaded.graph));
     if (lowered.error != "") {
-        eprintln("tess: " + lowered.error);
+        eprintln("tessc: " + lowered.error);
         return false;
     }
     let text = mir::mir_render(lowered.program);
@@ -383,7 +383,7 @@ pub fn analyze_mir_root(
             return true;
         }
         case err(error) => {
-            eprintln(format("tess: cannot write {}: {}", mir_path, error.message));
+            eprintln(format("tessc: cannot write {}: {}", mir_path, error.message));
             return false;
         }
     }
@@ -437,7 +437,7 @@ pub fn analyze_asm_root(
         loaded = mods::mod_load_graph_with_plugins(path, roots, setup.defs);
     }
     if (loaded.root_error != "") {
-        eprintln("tess: " + loaded.root_error);
+        eprintln("tessc: " + loaded.root_error);
         return false;
     }
     var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
@@ -460,13 +460,13 @@ pub fn analyze_asm_root(
         return false;
     }
     if (options.debug && setup.specs.len() > 0) {
-        eprintln("tess: E4020: debug information is not supported for plugin bridge builds yet");
+        eprintln("tessc: E4020: debug information is not supported for plugin bridge builds yet");
         return false;
     }
     let lowered = plugin_lower_host(loaded.graph.lowered, host_target_triple(),
         setup, true, graph_line_units(loaded.graph));
     if (lowered.error != "") {
-        eprintln("tess: " + lowered.error);
+        eprintln("tessc: " + lowered.error);
         return false;
     }
     let emitted = asm::emit_program_with_source(lowered.program, options.debug,
@@ -474,7 +474,7 @@ pub fn analyze_asm_root(
     if (emitted.errors.len() > 0) {
         var i = 0;
         while (i < emitted.errors.len()) {
-            eprintln("tess: " + emitted.errors[i]);
+            eprintln("tessc: " + emitted.errors[i]);
             i = i + 1;
         }
         return false;
@@ -486,7 +486,7 @@ pub fn analyze_asm_root(
             return true;
         }
         case err(error) => {
-            eprintln(format("tess: cannot write {}: {}", asm_path, error.message));
+            eprintln(format("tessc: cannot write {}: {}", asm_path, error.message));
             return false;
         }
     }
@@ -539,12 +539,12 @@ pub fn analyze_obj_root(
     announce: Bool,
 ) -> Bool {
     if (options.debug) {
-        eprintln("tess: E4020: bootstrap --emit-obj does not support --debug yet");
+        eprintln("tessc: E4020: bootstrap --emit-obj does not support --debug yet");
         return false;
     }
     let host_target = host_target_triple();
     if (host_target != "x86_64-unknown-linux-gnu" && host_target != "x86_64-pc-windows-msvc") {
-        eprintln("tess: E4020: bootstrap --emit-obj supports x86_64-unknown-linux-gnu and x86_64-pc-windows-msvc only");
+        eprintln("tessc: E4020: bootstrap --emit-obj supports x86_64-unknown-linux-gnu and x86_64-pc-windows-msvc only");
         return false;
     }
     var loaded = mods::mod_load_graph(path, roots);
@@ -552,7 +552,7 @@ pub fn analyze_obj_root(
         loaded = mods::mod_load_graph_with_plugins(path, roots, setup.defs);
     }
     if (loaded.root_error != "") {
-        eprintln("tess: " + loaded.root_error);
+        eprintln("tessc: " + loaded.root_error);
         return false;
     }
     var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
@@ -575,7 +575,7 @@ pub fn analyze_obj_root(
         return false;
     }
     if (options.debug && setup.specs.len() > 0) {
-        eprintln("tess: E4020: debug information is not supported for plugin bridge builds yet");
+        eprintln("tessc: E4020: debug information is not supported for plugin bridge builds yet");
         return false;
     }
     var emitted = asm::AsmOutput { text: "", errors: [] };
@@ -583,7 +583,7 @@ pub fn analyze_obj_root(
         let plugin_lowered = plugin_lower_host(loaded.graph.lowered, host_target, setup, true,
             graph_line_units(loaded.graph));
         if (plugin_lowered.error != "") {
-            eprintln("tess: " + plugin_lowered.error);
+            eprintln("tessc: " + plugin_lowered.error);
             return false;
         }
         emitted = asm::emit_program_with_source(plugin_lowered.program, options.debug,
@@ -605,7 +605,7 @@ pub fn analyze_obj_root(
         if (!lowered.succeeded) {
             var i = 0;
             while (i < lowered.errors.len()) {
-                eprintln("tess: " + lowered.errors[i]);
+                eprintln("tessc: " + lowered.errors[i]);
                 i = i + 1;
             }
             return false;
@@ -620,7 +620,7 @@ pub fn analyze_obj_root(
     if (emitted.errors.len() > 0) {
         var i = 0;
         while (i < emitted.errors.len()) {
-            eprintln("tess: " + emitted.errors[i]);
+            eprintln("tessc: " + emitted.errors[i]);
             i = i + 1;
         }
         return false;
@@ -632,7 +632,7 @@ pub fn analyze_obj_root(
         object = obj::write_elf(emitted.text);
     }
     if (object.error != "") {
-        eprintln("tess: " + object.error);
+        eprintln("tessc: " + object.error);
         return false;
     }
     match (fs::write_bytes(obj_path, object.bytes)) {
@@ -643,7 +643,7 @@ pub fn analyze_obj_root(
             return true;
         }
         case err(error) => {
-            eprintln(format("tess: cannot write {}: {}", obj_path, error.message));
+            eprintln(format("tessc: cannot write {}: {}", obj_path, error.message));
             return false;
         }
     }
@@ -811,7 +811,7 @@ pub fn build_file(
     setup: &var PluginHostSetup,
 ) -> Bool {
     if (options.debug && setup.specs.len() > 0) {
-        eprintln("tess: E4020: debug information is not supported for plugin bridge builds yet");
+        eprintln("tessc: E4020: debug information is not supported for plugin bridge builds yet");
         return false;
     }
     var target = output;
@@ -847,11 +847,11 @@ pub fn build_file(
     }
     // M23C default path: self-hosted object writer + `tess-link` + runtime.
     if (!fs::exists(path)) {
-        eprintln("tess: path not found: " + path);
+        eprintln("tessc: path not found: " + path);
         return false;
     }
     if (link_args.len() > 0) {
-        eprintln("tess: E4020: the bootstrap build path does not accept --link-arg; use --emit-obj --no-link (M23C)");
+        eprintln("tessc: E4020: the bootstrap build path does not accept --link-arg; use --emit-obj --no-link (M23C)");
         return false;
     }
     let obj_path = obj_output_path(target);
@@ -927,7 +927,7 @@ pub fn find_runtime_archive() -> String {
 pub fn link_with_tess_link(obj_path: String, exe_path: String) -> Bool {
     let runtime = find_runtime_archive();
     if (runtime == "") {
-        eprintln("tess: cannot find the runtime archive; set TESS_RUNTIME_ARCHIVE or build runtime/prebuilt/" + host_target_triple());
+        eprintln("tessc: cannot find the runtime archive; set TESS_RUNTIME_ARCHIVE or build runtime/prebuilt/" + host_target_triple());
         return false;
     }
     let linker = find_tess_link_path();
@@ -945,7 +945,7 @@ pub fn link_with_tess_link(obj_path: String, exe_path: String) -> Bool {
             return true;
         }
         case err(error) => {
-            eprintln(format("tess: cannot run tess-link `{}`: {}", linker, error.message));
+            eprintln(format("tessc: cannot run tess-link `{}`: {}", linker, error.message));
             return false;
         }
     }
@@ -1127,7 +1127,7 @@ pub fn runtime_source_dir() -> String {
     return "";
 }
 
-/// `tess build-runtime` (v0.5 M23C third slice). Returns the process exit
+/// `tessc build-runtime` (v0.5 M23C third slice). Returns the process exit
 /// code: 0 success, 1 compile diagnostics, 2 toolchain/IO/target errors.
 pub fn run_build_runtime(output: String, requested_target: String, json_errors: Bool) -> Int {
     let host = host_target_triple();
@@ -1136,13 +1136,13 @@ pub fn run_build_runtime(output: String, requested_target: String, json_errors: 
         target = host;
     }
     if (target != "x86_64-unknown-linux-gnu" || host != "x86_64-unknown-linux-gnu") {
-        eprintln("tess: E4020: bootstrap `build-runtime` supports `x86_64-unknown-linux-gnu` on a Linux x86-64 host only (requested `"
+        eprintln("tessc: E4020: bootstrap `build-runtime` supports `x86_64-unknown-linux-gnu` on a Linux x86-64 host only (requested `"
             + target + "`)");
         return 2;
     }
     let dir = runtime_source_dir();
     if (dir == "") {
-        eprintln("tess: cannot find the runtime source tree; set TESS_RUNTIME_DIR or run from the repository root");
+        eprintln("tessc: cannot find the runtime source tree; set TESS_RUNTIME_DIR or run from the repository root");
         return 2;
     }
     var members: [obj::ArchiveMember] = [];
@@ -1153,12 +1153,12 @@ pub fn run_build_runtime(output: String, requested_target: String, json_errors: 
         let spec = specs[i];
         let source = path::join(path::join(dir, "core"), spec.file);
         if (!fs::exists(source)) {
-            eprintln("tess: runtime source not found: " + source);
+            eprintln("tessc: runtime source not found: " + source);
             return 2;
         }
         let loaded = mods::mod_load_graph(source, roots);
         if (loaded.root_error != "") {
-            eprintln("tess: " + loaded.root_error);
+            eprintln("tessc: " + loaded.root_error);
             return 2;
         }
         let entries = entries_from_mod(loaded.graph, loaded.diagnostics);
@@ -1177,7 +1177,7 @@ pub fn run_build_runtime(output: String, requested_target: String, json_errors: 
         if (!lowered.succeeded) {
             var e = 0;
             while (e < lowered.errors.len()) {
-                eprintln("tess: " + lowered.errors[e]);
+                eprintln("tessc: " + lowered.errors[e]);
                 e = e + 1;
             }
             return 1;
@@ -1188,7 +1188,7 @@ pub fn run_build_runtime(output: String, requested_target: String, json_errors: 
         if (verify_errors.len() > 0) {
             var v = 0;
             while (v < verify_errors.len()) {
-                eprintln("tess: MIR verify: " + verify_errors[v]);
+                eprintln("tessc: MIR verify: " + verify_errors[v]);
                 v = v + 1;
             }
             return 2;
@@ -1197,14 +1197,14 @@ pub fn run_build_runtime(output: String, requested_target: String, json_errors: 
         if (emitted.errors.len() > 0) {
             var a = 0;
             while (a < emitted.errors.len()) {
-                eprintln("tess: " + emitted.errors[a]);
+                eprintln("tessc: " + emitted.errors[a]);
                 a = a + 1;
             }
             return 1;
         }
         let object = obj::write_elf(emitted.text);
         if (object.error != "") {
-            eprintln("tess: " + object.error);
+            eprintln("tessc: " + object.error);
             return 2;
         }
         let stem = strip_tess_suffix(spec.file);
@@ -1221,13 +1221,13 @@ pub fn run_build_runtime(output: String, requested_target: String, json_errors: 
             case ok(text) => {
                 let object = obj::write_elf(text);
                 if (object.error != "") {
-                    eprintln("tess: " + object.error);
+                    eprintln("tessc: " + object.error);
                     return 2;
                 }
                 members.push(obj::ArchiveMember { name: shims[s] + ".o", data: object.bytes });
             }
             case err(error) => {
-                eprintln(format("tess: cannot read {}: {}", source, error.message));
+                eprintln(format("tessc: cannot read {}: {}", source, error.message));
                 return 2;
             }
         }
@@ -1236,7 +1236,7 @@ pub fn run_build_runtime(output: String, requested_target: String, json_errors: 
 
     let archive = obj::write_archive(members);
     if (archive.error != "") {
-        eprintln("tess: " + archive.error);
+        eprintln("tessc: " + archive.error);
         return 2;
     }
     var destination = output;
@@ -1256,7 +1256,7 @@ pub fn run_build_runtime(output: String, requested_target: String, json_errors: 
             return 0;
         }
         case err(error) => {
-            eprintln(format("tess: cannot write {}: {}", destination, error.message));
+            eprintln(format("tessc: cannot write {}: {}", destination, error.message));
             return 2;
         }
     }
@@ -1343,7 +1343,7 @@ pub fn run_file(
             code = result.code;
         }
         case err(error) => {
-            eprintln(format("tess: cannot run {}: {}", target, error.message));
+            eprintln(format("tessc: cannot run {}: {}", target, error.message));
         }
     }
     if (cleanup) {
@@ -1516,7 +1516,7 @@ pub fn run_test(paths: [String], format: String, json: Bool, roots: mods::ModStd
         var program = ast::program_empty();
         let loaded = mods::mod_load_graph(file, roots);
         if (loaded.root_error != "") {
-            eprintln("tess: " + loaded.root_error);
+            eprintln("tessc: " + loaded.root_error);
         } else if (loaded.diagnostics.len() > 0) {
             print_entries(
                 loaded.graph,
@@ -1586,7 +1586,7 @@ pub fn run_test(paths: [String], format: String, json: Bool, roots: mods::ModStd
 pub fn run_fmt(paths: [String], check_flag: Bool, json: Bool) -> Int {
     let files = collect_tess_files(paths);
     if (files.len() == 0) {
-        eprintln("tess: no `.tess` files found");
+        eprintln("tessc: no `.tess` files found");
         return 2;
     }
     var changed = 0;
@@ -1611,7 +1611,7 @@ pub fn run_fmt(paths: [String], check_flag: Bool, json: Bool) -> Int {
                             }
                             case err(error) => {
                                 errors = errors + 1;
-                                eprintln(format("tess: cannot write {}: {}", file, error.message));
+                                eprintln(format("tessc: cannot write {}: {}", file, error.message));
                             }
                         }
                     }
@@ -1619,7 +1619,7 @@ pub fn run_fmt(paths: [String], check_flag: Bool, json: Bool) -> Int {
             }
             case err(error) => {
                 errors = errors + 1;
-                eprintln(format("tess: cannot read {}: {}", file, error.message));
+                eprintln(format("tessc: cannot read {}: {}", file, error.message));
             }
         }
         i = i + 1;
@@ -1652,12 +1652,12 @@ pub fn run_doc(paths: [String], format: String, output: String, json: Bool) -> I
     if (doc_format == "html") {
         html = true;
     } else if (doc_format != "md" && doc_format != "markdown") {
-        eprintln("tess: unknown doc format `" + doc_format + "`");
+        eprintln("tessc: unknown doc format `" + doc_format + "`");
         return 2;
     }
     let files = collect_tess_files(paths);
     if (files.len() == 0) {
-        eprintln("tess: no `.tess` files found");
+        eprintln("tessc: no `.tess` files found");
         return 2;
     }
     var rendered: [DocOutput] = [];
@@ -1682,7 +1682,7 @@ pub fn run_doc(paths: [String], format: String, output: String, json: Bool) -> I
             }
             case err(error) => {
                 errors = errors + 1;
-                eprintln(format("tess: cannot read {}: {}", file, error.message));
+                eprintln(format("tessc: cannot read {}: {}", file, error.message));
             }
         }
         i = i + 1;
@@ -1700,7 +1700,7 @@ pub fn run_doc(paths: [String], format: String, output: String, json: Bool) -> I
                     print("wrote " + target + "\n");
                 }
                 case err(error) => {
-                    eprintln(format("tess: cannot write {}: {}", target, error.message));
+                    eprintln(format("tessc: cannot write {}: {}", target, error.message));
                     errors = errors + 1;
                 }
             }
@@ -1720,10 +1720,10 @@ pub fn run_doc(paths: [String], format: String, output: String, json: Bool) -> I
 }
 
 pub fn usage() -> Unit {
-    print("tess " + ver::compiler_version() + " — Tess bootstrap compiler (M0-M17)\n");
+    print("tessc " + ver::compiler_version() + " — Tess bootstrap compiler (M0-M17)\n");
     print("\n");
     print("Usage:\n");
-    print("  tess <check|build|run|test|fmt|doc|dap|abi|build-runtime> [options] <file...>\n");
+    print("  tessc <check|build|run|test|fmt|doc|dap|abi|build-runtime> [options] <file...>\n");
     print("\n");
     print("Commands:\n");
     print("  check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...\n");
@@ -1779,7 +1779,7 @@ pub fn usage() -> Unit {
 
 pub fn stdlib_command(roots: mods::ModStdRoots, args: [String]) -> Int {
     if (args.len() > 1) {
-        eprintln("tess: usage: stdlib [std::<name>]");
+        eprintln("tessc: usage: stdlib [std::<name>]");
         return 2;
     }
     if (args.len() == 0) {
@@ -1793,12 +1793,12 @@ pub fn stdlib_command(roots: mods::ModStdRoots, args: [String]) -> Int {
     }
     let query = args[0];
     if (!query.starts_with("std::")) {
-        eprintln("tess: stdlib query must be `std::<name>`");
+        eprintln("tessc: stdlib query must be `std::<name>`");
         return 2;
     }
     let name = string::byte_slice(query, 5, query.chars().len());
     if (name == "" || name.contains("::")) {
-        eprintln("tess: stdlib query must be `std::<name>`");
+        eprintln("tessc: stdlib query must be `std::<name>`");
         return 2;
     }
     if (mods::mod_is_builtin_std(name)) {
@@ -1829,11 +1829,11 @@ pub fn stdlib_command(roots: mods::ModStdRoots, args: [String]) -> Int {
 
 pub fn single_source(files: [String], mode: String) -> String {
     if (files.len() != 1) {
-        eprintln("tess: " + mode + " expects exactly one source file");
+        eprintln("tessc: " + mode + " expects exactly one source file");
         return "";
     }
     if (!fs::exists(files[0])) {
-        eprintln("tess: path not found: " + files[0]);
+        eprintln("tessc: path not found: " + files[0]);
         return "";
     }
     return files[0];
@@ -1885,7 +1885,7 @@ pub fn main() -> Unit {
         } else if (arg == "--syntax-only") {
             syntax_only = true;
         } else if (arg == "--emit-llvm" || arg == "--llvm-only") {
-            eprintln("tess: LLVM output was removed in v0.5; use `--emit-mir`, `--emit-asm` or `--emit-obj`");
+            eprintln("tessc: LLVM output was removed in v0.5; use `--emit-mir`, `--emit-asm` or `--emit-obj`");
             cli::exit(2);
             return;
         } else if (arg == "--emit-mir") {
@@ -1964,14 +1964,14 @@ pub fn main() -> Unit {
             usage();
             return;
         } else if (arg == "-V" || arg == "--version") {
-            print("tess " + ver::compiler_version() + " (M0-M17 toolchain)\n");
+            print("tessc " + ver::compiler_version() + " (M0-M17 toolchain)\n");
             return;
         } else if (arg == "check" || arg == "build" || arg == "run"
             || arg == "test" || arg == "fmt" || arg == "doc" || arg == "dap"
             || arg == "abi" || arg == "stdlib" || arg == "build-runtime") {
             mode = arg;
         } else if (arg.starts_with("-")) {
-            eprintln(format("tess: unknown option `{}`", arg));
+            eprintln(format("tessc: unknown option `{}`", arg));
             usage();
             cli::exit(2);
             return;
@@ -1983,26 +1983,26 @@ pub fn main() -> Unit {
 
     let lib_mode = lib_flag && (mode == "check" || mode == "build");
     if (plugin_mode != "" && mode != "build" && mode != "run") {
-        eprintln("tess: `--plugin-mode` is only accepted by `build` and `run`");
+        eprintln("tessc: `--plugin-mode` is only accepted by `build` and `run`");
         cli::exit(2);
         return;
     }
     if (mode == "abi") {
         if (files.len() < 1) {
-            eprintln("tess: usage: abi verify <file.tessabi.json> | diff <a.json> <b.json>");
+            eprintln("tessc: usage: abi verify <file.tessabi.json> | diff <a.json> <b.json>");
             cli::exit(2);
             return;
         }
     } else if (mode != "dap" && mode != "stdlib" && mode != "build-runtime" && !lib_mode) {
         if (files.len() == 0) {
-            eprintln("tess: missing input file or directory");
+            eprintln("tessc: missing input file or directory");
             usage();
             cli::exit(2);
             return;
         }
         let missing = missing_path(files);
         if (missing != "") {
-            eprintln("tess: path not found: " + missing);
+            eprintln("tessc: path not found: " + missing);
             cli::exit(2);
             return;
         }
@@ -2024,7 +2024,7 @@ pub fn main() -> Unit {
     if (needs_roots) {
         let root_result = roots_from_env(stdlib_dirs);
         if (!root_result.valid) {
-            eprintln("tess: " + root_result.error);
+            eprintln("tessc: " + root_result.error);
             cli::exit(2);
             return;
         }
@@ -2040,7 +2040,7 @@ pub fn main() -> Unit {
         let action = files[0];
         if (action == "verify") {
             if (files.len() < 2) {
-                eprintln("tess: usage: abi verify <file.tessabi.json>");
+                eprintln("tessc: usage: abi verify <file.tessabi.json>");
                 cli::exit(2);
                 return;
             }
@@ -2049,14 +2049,14 @@ pub fn main() -> Unit {
         }
         if (action == "diff") {
             if (files.len() < 3) {
-                eprintln("tess: usage: abi diff <a.json> <b.json>");
+                eprintln("tessc: usage: abi diff <a.json> <b.json>");
                 cli::exit(2);
                 return;
             }
             cli::exit(abi_diff_command(files[1], files[2]));
             return;
         }
-        eprintln("tess: unknown abi action `" + action + "` (expected `verify` or `diff`)");
+        eprintln("tessc: unknown abi action `" + action + "` (expected `verify` or `diff`)");
         cli::exit(2);
         return;
     }
@@ -2078,7 +2078,7 @@ pub fn main() -> Unit {
             return;
         }
         if (no_link && !emit_mir && !emit_asm && !emit_obj) {
-            eprintln("tess: `--no-link` requires `--emit-mir`, `--emit-asm` or `--emit-obj`");
+            eprintln("tessc: `--no-link` requires `--emit-mir`, `--emit-asm` or `--emit-obj`");
             cli::exit(2);
             return;
         }
@@ -2133,7 +2133,7 @@ pub fn main() -> Unit {
         }
         if (test_format != "tap" && test_format != "text"
             && test_format != "json" && test_format != "jsonl") {
-            eprintln("tess: unknown test format `" + test_format + "`");
+            eprintln("tessc: unknown test format `" + test_format + "`");
             cli::exit(2);
             return;
         }
@@ -2156,7 +2156,7 @@ pub fn main() -> Unit {
 
     if (mode == "dap") {
         if (files.len() > 1) {
-            eprintln("tess: dap expects at most one source file");
+            eprintln("tessc: dap expects at most one source file");
             cli::exit(2);
             return;
         }
@@ -2164,7 +2164,7 @@ pub fn main() -> Unit {
         var has_source = false;
         if (files.len() == 1) {
             if (!fs::exists(files[0])) {
-                eprintln("tess: not a source file: " + files[0]);
+                eprintln("tessc: not a source file: " + files[0]);
                 cli::exit(2);
                 return;
             }
@@ -2180,7 +2180,7 @@ pub fn main() -> Unit {
     var io_error = false;
     let collected = collect_tess_files(files);
     if (collected.len() == 0) {
-        eprintln("tess: no `.tess` files found");
+        eprintln("tessc: no `.tess` files found");
         cli::exit(2);
         return;
     }
@@ -2205,7 +2205,7 @@ pub fn main() -> Unit {
         i = i + 1;
     }
 
-    // Summary line aligned with `tessc check`: stdout when clean, stderr when
+    // Summary line aligned with `tessrc check`: stdout when clean, stderr when
     // not, and suppressed for machine-consumed output (JSONL / digest).
     if (!json && !digest) {
         let file_count = collected.len().to_string();
@@ -2253,7 +2253,7 @@ pub fn abi_analyze_source(path: String, source: String, json: Bool, digest: Bool
     var ast_parser = aparse::AstParser::new(lexer.tokens);
     let program = ast_parser.parse_program();
     if (ast_parser.failed) {
-        eprintln("tess: cannot analyse " + path);
+        eprintln("tessc: cannot analyse " + path);
         return none;
     }
     let sema = sema::check_program_semantics_typed(program);
@@ -2319,7 +2319,7 @@ pub fn abi_load_project(manifest_path: String, json: Bool, digest: Bool) -> abi:
             manifest_source = text;
         }
         case err(error) => {
-            eprintln(format("tess: cannot read {}: {}", manifest_path, error.message));
+            eprintln(format("tessc: cannot read {}: {}", manifest_path, error.message));
             return none;
         }
     }
@@ -2347,7 +2347,7 @@ pub fn abi_load_project(manifest_path: String, json: Bool, digest: Bool) -> abi:
             source = text;
         }
         case err(error) => {
-            eprintln(format("tess: cannot read {}: {}", root_path, error.message));
+            eprintln(format("tessc: cannot read {}: {}", root_path, error.message));
             return none;
         }
     }
@@ -2384,7 +2384,7 @@ pub fn abi_load_project(manifest_path: String, json: Bool, digest: Bool) -> abi:
 
 pub fn abi_check_command(manifest_path: String, json: Bool, digest: Bool) -> Int {
     if (!fs::exists(manifest_path)) {
-        eprintln("tess: manifest not found: " + manifest_path + " (pass --manifest <path>)");
+        eprintln("tessc: manifest not found: " + manifest_path + " (pass --manifest <path>)");
         return 2;
     }
     match (abi_load_project(manifest_path, json, digest)) {
@@ -2434,7 +2434,7 @@ pub fn abi_write(path: String, text: String) -> Bool {
             return true;
         }
         case err(error) => {
-            eprintln(format("tess: cannot write {}: {}", path, error.message));
+            eprintln(format("tessc: cannot write {}: {}", path, error.message));
             return false;
         }
     }
@@ -2528,7 +2528,7 @@ pub fn plugin_source_exports(spec: abi::AbiPluginSpec, roots: mods::ModStdRoots,
     }
     let loaded = mods::mod_load_graph(source, roots);
     if (loaded.root_error != "") {
-        eprintln("tess: " + loaded.root_error);
+        eprintln("tessc: " + loaded.root_error);
         return none;
     }
     var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
@@ -2637,19 +2637,19 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
     let keep_version = spec.contract.abi_version;
     let target = host_target_triple();
     if (target != "x86_64-unknown-linux-gnu" && target != "x86_64-pc-windows-msvc") {
-        eprintln("tess: E4020: the self-hosted bootstrap plugin library build supports x86_64 Linux and Windows only; target `"
+        eprintln("tessc: E4020: the self-hosted bootstrap plugin library build supports x86_64 Linux and Windows only; target `"
             + target + "` is on the migration list");
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
     }
     let windows = target == "x86_64-pc-windows-msvc";
     if (link_args.len() > 0) {
-        eprintln("tess: E4020: `--link-arg` is not supported by the self-hosted bootstrap plugin library path");
+        eprintln("tessc: E4020: `--link-arg` is not supported by the self-hosted bootstrap plugin library path");
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
     }
     let source = spec.source_path;
     let loaded = mods::mod_load_graph(source, roots);
     if (loaded.root_error != "") {
-        eprintln("tess: " + loaded.root_error);
+        eprintln("tessc: " + loaded.root_error);
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
     }
     var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
@@ -2714,7 +2714,7 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
     if (!lowered.succeeded) {
         var le = 0;
         while (le < lowered.errors.len()) {
-            eprintln("tess: " + lowered.errors[le]);
+            eprintln("tessc: " + lowered.errors[le]);
             le = le + 1;
         }
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
@@ -2723,14 +2723,14 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
     let built_cdl = cdl::cdl_build(&var module, exports, artifacts.manifest_json,
         artifacts.abi_version, ast::span_new(1, 1, 1, 1), windows);
     if (built_cdl.error != "") {
-        eprintln("tess: " + built_cdl.error);
+        eprintln("tessc: " + built_cdl.error);
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
     }
     let emitted = asm::emit_module(module, false);
     if (emitted.errors.len() > 0) {
         var ae = 0;
         while (ae < emitted.errors.len()) {
-            eprintln("tess: " + emitted.errors[ae]);
+            eprintln("tessc: " + emitted.errors[ae]);
             ae = ae + 1;
         }
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
@@ -2749,14 +2749,14 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
         object = obj::write_elf(asm_text);
     }
     if (object.error != "") {
-        eprintln("tess: " + object.error);
+        eprintln("tessc: " + object.error);
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
     }
     let obj_path = abi_replace_ext(lib_path, abi_object_ext());
     match (fs::write_bytes(obj_path, object.bytes)) {
         case ok(_) => {}
         case err(error) => {
-            eprintln(format("tess: cannot write {}: {}", obj_path, error.message));
+            eprintln(format("tessc: cannot write {}: {}", obj_path, error.message));
             return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
         }
     }
@@ -2788,7 +2788,7 @@ pub fn plugin_setup(
     }
     if (!fs::exists(path_text)) {
         if (explicit) {
-            eprintln("tess: manifest not found: " + path_text);
+            eprintln("tessc: manifest not found: " + path_text);
             setup.status = 2;
         }
         return setup;
@@ -2797,7 +2797,7 @@ pub fn plugin_setup(
     match (fs::read_text(path_text)) {
         case ok(text) => { source = text; }
         case err(error) => {
-            eprintln(format("tess: cannot read {}: {}", path_text, error.message));
+            eprintln(format("tessc: cannot read {}: {}", path_text, error.message));
             setup.status = 2;
             return setup;
         }
@@ -2812,7 +2812,7 @@ pub fn plugin_setup(
     var mode = "dynamic";
     if (cli_mode != "") {
         if (cli_mode != "dynamic" && cli_mode != "static") {
-            eprintln("tess: `--plugin-mode` must be `dynamic` or `static`, found `" + cli_mode + "`");
+            eprintln("tessc: `--plugin-mode` must be `dynamic` or `static`, found `" + cli_mode + "`");
             setup.status = 2;
             return setup;
         }
@@ -3041,7 +3041,7 @@ pub fn abi_object_ext() -> String {
 pub fn link_shared_with_tess_link(obj_path: String, lib_path: String) -> Bool {
     let runtime = find_runtime_archive();
     if (runtime == "") {
-        eprintln("tess: cannot find the runtime archive; set TESS_RUNTIME_ARCHIVE or build runtime/prebuilt/" + host_target_triple());
+        eprintln("tessc: cannot find the runtime archive; set TESS_RUNTIME_ARCHIVE or build runtime/prebuilt/" + host_target_triple());
         return false;
     }
     let linker = find_tess_link_path();
@@ -3067,7 +3067,7 @@ pub fn link_shared_with_tess_link(obj_path: String, lib_path: String) -> Bool {
             return true;
         }
         case err(error) => {
-            eprintln(format("tess: cannot run tess-link `{}`: {}", linker, error.message));
+            eprintln(format("tessc: cannot run tess-link `{}`: {}", linker, error.message));
             return false;
         }
     }
@@ -3088,20 +3088,20 @@ pub fn abi_build_command(
     link_args: [String],
 ) -> Int {
     if (!fs::exists(manifest_path)) {
-        eprintln("tess: manifest not found: " + manifest_path + " (pass --manifest <path>)");
+        eprintln("tessc: manifest not found: " + manifest_path + " (pass --manifest <path>)");
         return 2;
     }
     if (debug) {
-        eprintln("tess: E4020: debug information is not supported for shared objects by the self-hosted bootstrap path yet");
+        eprintln("tessc: E4020: debug information is not supported for shared objects by the self-hosted bootstrap path yet");
         return 1;
     }
     if (link_args.len() > 0) {
-        eprintln("tess: E4020: `--link-arg` is not supported by the self-hosted bootstrap cdylib path");
+        eprintln("tessc: E4020: `--link-arg` is not supported by the self-hosted bootstrap cdylib path");
         return 1;
     }
     let target = host_target_triple();
     if (target != "x86_64-unknown-linux-gnu" && target != "x86_64-pc-windows-msvc") {
-        eprintln("tess: E4020: bootstrap cdylib code generation supports x86_64 Linux and Windows only; target `"
+        eprintln("tessc: E4020: bootstrap cdylib code generation supports x86_64 Linux and Windows only; target `"
             + target + "` is on the migration list");
         return 1;
     }
@@ -3140,7 +3140,7 @@ pub fn abi_build_command(
             if (!lowered.succeeded) {
                 var le = 0;
                 while (le < lowered.errors.len()) {
-                    eprintln("tess: " + lowered.errors[le]);
+                    eprintln("tessc: " + lowered.errors[le]);
                     le = le + 1;
                 }
                 return 1;
@@ -3149,14 +3149,14 @@ pub fn abi_build_command(
             let built = cdl::cdl_build(&var module, project.exports, artifacts.manifest_json,
                 artifacts.abi_version, ast::span_new(1, 1, 1, 1), windows);
             if (built.error != "") {
-                eprintln("tess: " + built.error);
+                eprintln("tessc: " + built.error);
                 return 1;
             }
             let emitted = asm::emit_module(module, false);
             if (emitted.errors.len() > 0) {
                 var ae = 0;
                 while (ae < emitted.errors.len()) {
-                    eprintln("tess: " + emitted.errors[ae]);
+                    eprintln("tessc: " + emitted.errors[ae]);
                     ae = ae + 1;
                 }
                 return 1;
@@ -3176,14 +3176,14 @@ pub fn abi_build_command(
                 object = obj::write_elf(asm_text);
             }
             if (object.error != "") {
-                eprintln("tess: " + object.error);
+                eprintln("tessc: " + object.error);
                 return 2;
             }
             let obj_path = abi_replace_ext(lib_path, abi_object_ext());
             match (fs::write_bytes(obj_path, object.bytes)) {
                 case ok(_) => {}
                 case err(error) => {
-                    eprintln(format("tess: cannot write {}: {}", obj_path, error.message));
+                    eprintln(format("tessc: cannot write {}: {}", obj_path, error.message));
                     return 2;
                 }
             }
@@ -3231,7 +3231,7 @@ pub fn abi_verify_command(file: String, library: String) -> Int {
             text = content;
         }
         case err(error) => {
-            eprintln(format("tess: cannot read {}: {}", file, error.message));
+            eprintln(format("tessc: cannot read {}: {}", file, error.message));
             return 2;
         }
     }
@@ -3374,14 +3374,14 @@ pub fn abi_diff_command(left: String, right: String) -> Int {
     match (fs::read_text(left)) {
         case ok(text) => { left_text = text; }
         case err(error) => {
-            eprintln(format("tess: cannot read {}: {}", left, error.message));
+            eprintln(format("tessc: cannot read {}: {}", left, error.message));
             return 2;
         }
     }
     match (fs::read_text(right)) {
         case ok(text) => { right_text = text; }
         case err(error) => {
-            eprintln(format("tess: cannot read {}: {}", right, error.message));
+            eprintln(format("tessc: cannot read {}: {}", right, error.message));
             return 2;
         }
     }
@@ -3417,7 +3417,7 @@ pub fn abi_diff_command(left: String, right: String) -> Int {
 // it needs driver helpers and the driver needs its commands).
 // ---------------------------------------------------------------------------
 
-/// `tess dap` — Debug Adapter Protocol proxy.
+/// `tessc dap` — Debug Adapter Protocol proxy.
 ///
 /// Builds the program with DWARF metadata when a source file is supplied and
 /// proxies the Content-Length framed DAP stream to LLVM's `lldb-dap`. Launch
@@ -3782,7 +3782,7 @@ pub fn dap_proxy(lldb: String, has_program: Bool, program: String, program_args:
     var no_args: [String] = [];
     let handle = process::spawn(lldb, no_args);
     if (handle == 0) {
-        eprintln("tess: cannot start " + lldb);
+        eprintln("tessc: cannot start " + lldb);
         return 2;
     }
     var buffer = "";
@@ -3830,7 +3830,7 @@ pub fn dap_proxy(lldb: String, has_program: Bool, program: String, program_args:
 pub fn dap_run(source: String, has_source: Bool, program_args: [String], roots: mods::ModStdRoots) -> Int {
     let lldb = dap_find_lldb();
     if (lldb == "") {
-        eprintln("tess: lldb-dap not found; install LLVM or set TESS_LLDB_DAP");
+        eprintln("tessc: lldb-dap not found; install LLVM or set TESS_LLDB_DAP");
         return 2;
     }
     var program = "";

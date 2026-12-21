@@ -4,7 +4,7 @@
 //! smoke-tests the five fixtures under `tests/fixtures/bench/`: each program is
 //! built with the Rust reference compiler and must print its fixed checksum.
 //!
-//! `performance_gate` is `#[ignore]`d and must run against a release `tessc`:
+//! `performance_gate` is `#[ignore]`d and must run against a release `tessrc`:
 //!
 //! ```text
 //! cargo test --release --test bench -- --ignored --nocapture
@@ -75,8 +75,8 @@ fn target_dir() -> PathBuf {
     manifest_dir().join("target")
 }
 
-fn tessc() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -106,16 +106,16 @@ fn render(output: &Output) -> String {
 }
 
 fn build_program(src: &Path, out: &Path) {
-    let output = Command::new(tessc())
+    let output = Command::new(tessrc())
         .arg("build")
         .arg("-o")
         .arg(out)
         .arg(src)
         .output()
-        .expect("spawn tessc build");
+        .expect("spawn tessrc build");
     assert!(
         output.status.success(),
-        "tessc build failed for {}:\n{}",
+        "tessrc build failed for {}:\n{}",
         src.display(),
         render(&output)
     );
@@ -220,7 +220,7 @@ fn measure_compile(work: &Path) -> f64 {
     for i in 0..COMPILE_RUNS {
         let out = project.join(format!("timed-{i}.exe"));
         let start = Instant::now();
-        let status = Command::new(tessc())
+        let status = Command::new(tessrc())
             .arg("build")
             .arg("-o")
             .arg(&out)
@@ -228,7 +228,7 @@ fn measure_compile(work: &Path) -> f64 {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .expect("spawn tessc for compile benchmark");
+            .expect("spawn tessrc for compile benchmark");
         let elapsed = start.elapsed();
         assert!(status.success(), "medium project build failed");
         samples.push(elapsed);

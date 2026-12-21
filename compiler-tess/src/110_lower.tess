@@ -15900,7 +15900,7 @@ pub fn lower_std_dynlib(
 /// Mirrors the reference `lower_assert`: the condition branches to an `ok`
 /// block or a `fail` block that calls `tess_panic` with the message string and
 /// terminates. A failed assertion therefore exits non-zero through the
-/// runtime panic path, which is what `tess test` reports as a failing case.
+/// runtime panic path, which is what `tessc test` reports as a failing case.
 pub fn lower_assert(self: &var Self, expr: ast::Expr, args: [ast::Expr]) -> Int? {
     if (args.len() == 0 || args.len() > 2) {
         self.fail("`assert` expects 1 or 2 arguments", expr.span);
@@ -19728,7 +19728,7 @@ pub fn lower_program_with_externs_and_lines(
     return lower_program_impl_ex(program, target, false, externs, units);
 }
 
-/// Lower a program for the bootstrap `tess test` path (v0.5 M23C second
+/// Lower a program for the bootstrap `tessc test` path (v0.5 M23C second
 /// slice): root-module `test` blocks become `tess_test_<index>` functions in
 /// source order. Ordinary `build`/`run` keeps using `lower_program`, which
 /// skips them.

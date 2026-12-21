@@ -1,6 +1,6 @@
 //! M22L integration tests: self-hosted Windows resources.
 //!
-//! Compiles `compiler-tess/resources/tess.rc` with `tessc::res`, links the
+//! Compiles `compiler-tess/resources/tess.rc` with `tessrc::res`, links the
 //! resulting COFF `.rsrc` object into a PE32+ image with the self-hosted
 //! linker, and reads the resource directory, icon group and `VS_VERSIONINFO`
 //! back with a small in-test reader.
@@ -11,10 +11,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::asm;
-use tessc::link::{self, LinkOptions};
-use tessc::obj::{ObjectFile, ObjectFormat, SectionKind};
-use tessc::res;
+use tessrc::asm;
+use tessrc::link::{self, LinkOptions};
+use tessrc::obj::{ObjectFile, ObjectFormat, SectionKind};
+use tessrc::res;
 
 const TARGET: &str = "x86_64-pc-windows-msvc";
 const RT_ICON: u32 = 3;
@@ -631,16 +631,16 @@ fn tess_res_cli_compiles_repository_script() {
 }
 
 #[test]
-fn tessc_res_subcommand_matches_tess_res() {
-    let dir = temp_dir("tessc-res");
+fn tessrc_res_subcommand_matches_tess_res() {
+    let dir = temp_dir("tessrc-res");
     let output = dir.join("tess.obj");
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("res")
         .arg(&resource_script())
         .arg("-o")
         .arg(&output)
         .output()
-        .expect("run tessc res");
+        .expect("run tessrc res");
     assert!(
         result.status.success(),
         "stdout={} stderr={}",
@@ -648,7 +648,7 @@ fn tessc_res_subcommand_matches_tess_res() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(
-        fs::read(&output).expect("read tessc res object"),
+        fs::read(&output).expect("read tessrc res object"),
         compile_repository_resources()
     );
     let _ = fs::remove_dir_all(dir);
@@ -667,21 +667,21 @@ fn tess_res_without_input_fails() {
     );
 }
 
-/// M24 第八切片: `tessc build --link-object` merges a `tessc res` object into
+/// M24 第八切片: `tessrc build --link-object` merges a `tessrc res` object into
 /// the PE image and runs; raw `--link-arg` stays rejected with `E4020`.
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
-fn tessc_build_merges_resource_object_via_link_object() {
+fn tessrc_build_merges_resource_object_via_link_object() {
     let dir = temp_dir("cli-link-object");
     let resource = dir.join("tess.obj");
-    let compiled = std::process::Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let compiled = std::process::Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .current_dir(manifest_dir().join("../compiler-tess"))
         .arg("res")
         .arg(&resource_script())
         .arg("-o")
         .arg(&resource)
         .output()
-        .expect("run tessc res");
+        .expect("run tessrc res");
     assert!(
         compiled.status.success(),
         "stdout={} stderr={}",
@@ -697,7 +697,7 @@ fn tessc_build_merges_resource_object_via_link_object() {
     .expect("write source");
 
     let executable = dir.join("app.exe");
-    let built = std::process::Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let built = std::process::Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("build")
         .arg("--link-object")
         .arg(&resource)
@@ -705,7 +705,7 @@ fn tessc_build_merges_resource_object_via_link_object() {
         .arg(&executable)
         .arg(&source)
         .output()
-        .expect("run tessc build");
+        .expect("run tessrc build");
     assert!(
         built.status.success(),
         "stdout={} stderr={}",
@@ -729,7 +729,7 @@ fn tessc_build_merges_resource_object_via_link_object() {
     assert!(run.status.success());
     assert_eq!(String::from_utf8_lossy(&run.stdout), "resource-ok\n");
 
-    let rejected = std::process::Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let rejected = std::process::Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("build")
         .arg("--link-arg")
         .arg(&resource)
@@ -737,7 +737,7 @@ fn tessc_build_merges_resource_object_via_link_object() {
         .arg(dir.join("rejected.exe"))
         .arg(&source)
         .output()
-        .expect("run tessc build --link-arg");
+        .expect("run tessrc build --link-arg");
     assert_eq!(rejected.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&rejected.stderr).contains("E4020"),

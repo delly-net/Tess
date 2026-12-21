@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::abi;
-use tessc::codegen::{self, CodegenOptions};
+use tessrc::abi;
+use tessrc::codegen::{self, CodegenOptions};
 
 fn fixture(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -58,8 +58,8 @@ fn build_lib(name: &str, dir: &Path) -> Built {
     let lib_section = manifest.lib.clone().expect("lib");
     let source_path = abi::root_path(&root, &lib_section).expect("root");
     let source = fs::read_to_string(&source_path).expect("source");
-    let (outcome, table) = tessc::check_source_typed(&source);
-    assert!(!tessc::has_errors(&outcome), "source errors");
+    let (outcome, table) = tessrc::check_source_typed(&source);
+    assert!(!tessrc::has_errors(&outcome), "source errors");
     let (exports, structs, diagnostics) = abi::validate_lib(
         &manifest,
         &outcome.program,
@@ -124,14 +124,14 @@ fn exports_are_limited_to_manifest_and_abi_symbols() {
     let built = build_lib("math", &dir);
     let bytes = fs::read(&built.lib).expect("read library");
     #[cfg(windows)]
-    let names: Vec<String> = tessc::obj::pe::read_dynamic(&bytes)
+    let names: Vec<String> = tessrc::obj::pe::read_dynamic(&bytes)
         .expect("read PE exports")
         .exports()
         .iter()
         .map(|export| export.name.clone())
         .collect();
     #[cfg(not(windows))]
-    let names: Vec<String> = tessc::obj::elf::read_dynamic(&bytes)
+    let names: Vec<String> = tessrc::obj::elf::read_dynamic(&bytes)
         .expect("read ELF exports")
         .exports
         .iter()

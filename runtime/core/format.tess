@@ -1,6 +1,6 @@
 // Tess runtime — core scalar formatting (v0.5 M21B).
 //
-// Compiled by `tessc build-runtime`. The injected externs map to the allocator
+// Compiled by `tessrc build-runtime`. The injected externs map to the allocator
 // (`runtime/core/mem.tess`) and the string constructor
 // (`runtime/core/string.tess`) C ABI symbols.
 //

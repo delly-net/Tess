@@ -1,14 +1,14 @@
 //! v0.4 M17: configurable standard library roots, ambiguity handling and the
-//! `tess stdlib` inspection command.
+//! `tessrc stdlib` inspection command.
 
 mod common;
 
 use std::path::Path;
 
 use common::*;
-use tessc::check;
-use tessc::codegen::{generate_assembly, CodegenOptions};
-use tessc::module;
+use tessrc::check;
+use tessrc::codegen::{generate_assembly, CodegenOptions};
+use tessrc::module;
 
 fn roots(dirs: &[&Path]) -> module::StdlibRoots {
     module::StdlibRoots {
@@ -48,7 +48,7 @@ fn configured_root_resolves_and_runs() {
     assert_eq!(code, 0, "{output}");
 
     let (code, stdout, stderr) = output_of(
-        tessc()
+        tessrc()
             .arg("run")
             .arg("--stdlib-dir")
             .arg(&root_a)
@@ -62,13 +62,13 @@ fn configured_root_resolves_and_runs() {
 fn stdlib_subcommand_reports_roots_and_resolutions() {
     let root_a = fixture_abs("stdlib/root_a");
 
-    let (code, stdout, stderr) = output_of(tessc().arg("stdlib").arg("--stdlib-dir").arg(&root_a));
+    let (code, stdout, stderr) = output_of(tessrc().arg("stdlib").arg("--stdlib-dir").arg(&root_a));
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("stdlib roots (1):"), "{stdout}");
     assert!(stdout.contains("[--stdlib-dir]"), "{stdout}");
 
     let (code, stdout, stderr) = output_of(
-        tessc()
+        tessrc()
             .arg("stdlib")
             .arg("--stdlib-dir")
             .arg(&root_a)
@@ -79,7 +79,7 @@ fn stdlib_subcommand_reports_roots_and_resolutions() {
     assert!(stdout.contains("stats.tess"), "{stdout}");
 
     let (code, stdout, _) = output_of(
-        tessc()
+        tessrc()
             .arg("stdlib")
             .arg("--stdlib-dir")
             .arg(&root_a)
@@ -89,7 +89,7 @@ fn stdlib_subcommand_reports_roots_and_resolutions() {
     assert!(stdout.contains("builtin"), "{stdout}");
 
     let (code, stdout, _) = output_of(
-        tessc()
+        tessrc()
             .arg("stdlib")
             .arg("--stdlib-dir")
             .arg(&root_a)
@@ -121,7 +121,7 @@ fn multiple_roots_hit_the_same_module_is_e3009() {
 fn builtin_modules_always_win_over_files() {
     let root_a = fixture_abs("stdlib/root_a");
     let (code, stdout, stderr) = output_of(
-        tessc()
+        tessrc()
             .arg("run")
             .arg("--stdlib-dir")
             .arg(&root_a)
@@ -138,7 +138,7 @@ fn cli_roots_replace_the_environment() {
     let root_b = fixture_abs("stdlib/root_b");
 
     let (code, stdout, _) = output_of(
-        tessc()
+        tessrc()
             .env("TESS_STDLIB", &root_b)
             .arg("stdlib")
             .arg("std::stats"),
@@ -147,7 +147,7 @@ fn cli_roots_replace_the_environment() {
     assert!(stdout.contains("missing"), "{stdout}");
 
     let (code, stdout, _) = output_of(
-        tessc()
+        tessrc()
             .env("TESS_STDLIB", &root_b)
             .arg("stdlib")
             .arg("--stdlib-dir")
@@ -161,7 +161,7 @@ fn cli_roots_replace_the_environment() {
 #[test]
 fn relative_stdlib_roots_are_cli_errors() {
     let (code, _, stderr) = output_of(
-        tessc()
+        tessrc()
             .arg("check")
             .arg("--stdlib-dir")
             .arg("relative/root")
@@ -181,7 +181,7 @@ fn stdlib_diagnostics_use_logical_paths() {
 
 fn check_json_with_roots(root: &Path, path: &Path) -> (i32, String) {
     let (code, stdout, stderr) = output_of(
-        tessc()
+        tessrc()
             .arg("check")
             .arg("--diagnostics=json")
             .arg("--stdlib-dir")

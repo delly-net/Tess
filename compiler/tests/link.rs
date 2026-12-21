@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::link::{link, LinkOptions};
+use tessrc::link::{link, LinkOptions};
 
-fn tessc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 fn tess_link() -> Command {
@@ -64,7 +64,7 @@ fn links_and_runs_a_static_executable_without_cc() {
 
     let object = dir.join("main.o");
     run_ok(
-        tessc()
+        tessrc()
             .current_dir(&dir)
             .arg("build")
             .arg("--emit-obj")
@@ -76,7 +76,7 @@ fn links_and_runs_a_static_executable_without_cc() {
 
     let archive = dir.join("libtessrt.a");
     run_ok(
-        tessc()
+        tessrc()
             .env("TESS_RUNTIME_DIR", runtime_dir())
             .arg("build-runtime")
             .arg("-o")
@@ -85,7 +85,7 @@ fn links_and_runs_a_static_executable_without_cc() {
 
     let executable = dir.join("program");
     run_ok(
-        tessc()
+        tessrc()
             .arg("link")
             .arg("-o")
             .arg(&executable)
@@ -106,7 +106,7 @@ fn link_output_is_deterministic_and_both_entry_points_agree() {
     fs::write(&source, "fn main() -> Unit {\n    return;\n}\n").expect("write source");
     let object = dir.join("main.o");
     run_ok(
-        tessc()
+        tessrc()
             .current_dir(&dir)
             .arg("build")
             .arg("--emit-obj")
@@ -117,7 +117,7 @@ fn link_output_is_deterministic_and_both_entry_points_agree() {
     );
     let archive = dir.join("libtessrt.a");
     run_ok(
-        tessc()
+        tessrc()
             .env("TESS_RUNTIME_DIR", runtime_dir())
             .arg("build-runtime")
             .arg("-o")
@@ -128,7 +128,7 @@ fn link_output_is_deterministic_and_both_entry_points_agree() {
     let second = dir.join("second");
     let third = dir.join("third");
     run_ok(
-        tessc()
+        tessrc()
             .arg("link")
             .arg("-o")
             .arg(&first)
@@ -136,7 +136,7 @@ fn link_output_is_deterministic_and_both_entry_points_agree() {
             .arg(&archive),
     );
     run_ok(
-        tessc()
+        tessrc()
             .arg("link")
             .arg("-o")
             .arg(&second)
@@ -157,7 +157,7 @@ fn print_map_lists_the_entry_symbol() {
     fs::write(&source, "fn main() -> Unit {\n    return;\n}\n").expect("write source");
     let object = dir.join("main.o");
     run_ok(
-        tessc()
+        tessrc()
             .current_dir(&dir)
             .arg("build")
             .arg("--emit-obj")
@@ -168,14 +168,14 @@ fn print_map_lists_the_entry_symbol() {
     );
     let archive = dir.join("libtessrt.a");
     run_ok(
-        tessc()
+        tessrc()
             .env("TESS_RUNTIME_DIR", runtime_dir())
             .arg("build-runtime")
             .arg("-o")
             .arg(&archive),
     );
 
-    let output = tessc()
+    let output = tessrc()
         .arg("link")
         .arg("--print-map")
         .arg("-o")
@@ -191,7 +191,7 @@ fn print_map_lists_the_entry_symbol() {
 }
 
 fn write_object(dir: &Path, name: &str, source: &str) -> PathBuf {
-    let object = tessc::asm::assemble(source, tessc::obj::ObjectFormat::Elf64)
+    let object = tessrc::asm::assemble(source, tessrc::obj::ObjectFormat::Elf64)
         .expect("assemble test object");
     let bytes = object.write().expect("encode test object");
     let path = dir.join(name);
@@ -326,7 +326,7 @@ fn links_runtime_plugin_os_dynamically() {
     .expect("write plugin source");
     let plugin_object = dir.join("plug.o");
     run_ok(
-        tessc()
+        tessrc()
             .arg("build")
             .arg("--emit-obj")
             .arg("--no-link")
@@ -336,7 +336,7 @@ fn links_runtime_plugin_os_dynamically() {
     );
     let archive = dir.join("libtessrt.a");
     run_ok(
-        tessc()
+        tessrc()
             .env("TESS_RUNTIME_DIR", runtime_dir())
             .arg("build-runtime")
             .arg("-o")
@@ -348,7 +348,7 @@ fn links_runtime_plugin_os_dynamically() {
     // the runtime archive just like a normal executable does.
     let plugin = dir.join("libplug.so");
     run_ok(
-        tessc()
+        tessrc()
             .arg("link")
             .arg("--shared")
             .arg("-o")

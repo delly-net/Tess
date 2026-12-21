@@ -83,8 +83,8 @@ fn build_bootstrap() -> Option<PathBuf> {
     }
     let dir = temp_dir("bootstrap");
     let entry = bootstrap_entry();
-    let executable = dir.join(if cfg!(windows) { "tess.exe" } else { "tess" });
-    let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let executable = dir.join(if cfg!(windows) { "tessc.exe" } else { "tessc" });
+    let output = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("build")
         .arg("-o")
         .arg(&executable)

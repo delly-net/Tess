@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tessc::abi;
+use tessrc::abi;
 
 fn fixture(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -78,7 +78,7 @@ fn generate_case(dir: &str) -> Generated {
     let source_path = abi::root_path(&root, &lib).expect("root source");
     let source_file = source_path.to_string_lossy().to_string();
     let source = fs::read_to_string(&source_path).expect("read source");
-    let (outcome, _table) = tessc::check_source_typed(&source);
+    let (outcome, _table) = tessrc::check_source_typed(&source);
     for diagnostic in &outcome.diagnostics {
         diagnostics.push(abi::AbiDiagnostic {
             diagnostic: diagnostic.clone(),

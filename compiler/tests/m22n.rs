@@ -4,7 +4,7 @@
 //! The tests generate the `math` cdylib manifest, synthesize a PE32+ DLL with
 //! the self-hosted assembler and `tess-link --shared` (an embedded ABI
 //! manifest in `.rdata` plus the exported symbols in `.text`), then inspect it
-//! with `tessc::obj::pe::read_dynamic` and the `tessc abi verify --library`
+//! with `tessrc::obj::pe::read_dynamic` and the `tessrc abi verify --library`
 //! driver. Nothing is loaded or executed and no C compiler is involved.
 
 #![cfg(target_arch = "x86_64")]
@@ -15,11 +15,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::abi;
-use tessc::asm;
-use tessc::link::{self, LinkOptions};
-use tessc::obj::pe;
-use tessc::obj::ObjectFormat;
+use tessrc::abi;
+use tessrc::asm;
+use tessrc::link::{self, LinkOptions};
+use tessrc::obj::pe;
+use tessrc::obj::ObjectFormat;
 
 const TARGET: &str = "x86_64-pc-windows-msvc";
 
@@ -54,9 +54,9 @@ fn build_artifacts() -> abi::AbiArtifacts {
     let lib_section = manifest.lib.clone().expect("lib section");
     let source_path = abi::root_path(&root, &lib_section).expect("root");
     let source = fs::read_to_string(&source_path).expect("read source");
-    let (outcome, _table) = tessc::check_source_typed(&source);
+    let (outcome, _table) = tessrc::check_source_typed(&source);
     assert!(
-        !tessc::has_errors(&outcome),
+        !tessrc::has_errors(&outcome),
         "source errors: {:?}",
         outcome.diagnostics
     );
@@ -136,7 +136,7 @@ fn build_dll(
 }
 
 fn run_verify(manifest: &Path, library: &Path) -> (i32, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let output = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("abi")
         .arg("verify")
         .arg(manifest)
@@ -146,7 +146,7 @@ fn run_verify(manifest: &Path, library: &Path) -> (i32, String, String) {
         .env("TESS_CC", "/nonexistent/cc")
         .env("TESS_AS", "/nonexistent/as")
         .output()
-        .expect("run tessc");
+        .expect("run tessrc");
     (
         output.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&output.stdout).into_owned(),

@@ -2,7 +2,7 @@
 //!
 //! Builds the `math` / `point` cdylib fixtures through the MIR backend and
 //! `tess-link --shared` into PE32+ DLLs, checks the export table statically,
-//! runs `tessc abi verify --library`, and loads the DLL through kernel32
+//! runs `tessrc abi verify --library`, and loads the DLL through kernel32
 //! `LoadLibraryW`/`GetProcAddress` to call every export. The runtime call path
 //! covers the Win64 view-by-reference rule (`TessStrView`/`TessSliceView`),
 //! the hidden-sret `tess_abi_info`/`tess_abi_last_error` views and the
@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::abi;
-use tessc::codegen::{self, CodegenOptions};
-use tessc::obj::pe;
+use tessrc::abi;
+use tessrc::codegen::{self, CodegenOptions};
+use tessrc::obj::pe;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -83,9 +83,9 @@ fn build_cdylib(
     let lib_section = manifest.lib.clone().expect("lib section");
     let source_path = abi::root_path(&root, &lib_section).expect("root");
     let source = fs::read_to_string(&source_path).expect("read source");
-    let (outcome, table) = tessc::check_source_typed(&source);
+    let (outcome, table) = tessrc::check_source_typed(&source);
     assert!(
-        !tessc::has_errors(&outcome),
+        !tessrc::has_errors(&outcome),
         "source errors: {:?}",
         outcome.diagnostics
     );
@@ -193,14 +193,14 @@ fn dll_passes_static_abi_verification() {
     let (dll, artifacts) = build_cdylib("math", &dir, &CodegenOptions::default());
     let manifest_path = dir.join(&artifacts.manifest_file_name);
     fs::write(&manifest_path, &artifacts.manifest_json).expect("write manifest");
-    let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let output = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("abi")
         .arg("verify")
         .arg(&manifest_path)
         .arg("--library")
         .arg(&dll)
         .output()
-        .expect("run tessc abi verify");
+        .expect("run tessrc abi verify");
     assert!(
         output.status.success(),
         "abi verify failed: {}{}",
@@ -339,7 +339,7 @@ fn debug_and_link_args_fail_closed() {
     let lib_section = manifest.lib.clone().expect("lib section");
     let source_path = abi::root_path(&root, &lib_section).expect("root");
     let source = fs::read_to_string(&source_path).expect("read source");
-    let (outcome, table) = tessc::check_source_typed(&source);
+    let (outcome, table) = tessrc::check_source_typed(&source);
     let (exports, structs, _) = abi::validate_lib(
         &manifest,
         &outcome.program,

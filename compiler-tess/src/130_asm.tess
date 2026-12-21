@@ -226,7 +226,7 @@ pub fn emit_program_with_source(
     return emit_program_mode(program, debug, json_errors, false, 0, source_file);
 }
 
-/// Emit a bootstrap `tess test` executable (v0.5 M23C second slice): the
+/// Emit a bootstrap `tessc test` executable (v0.5 M23C second slice): the
 /// `test_count` `tess_test_<index>` functions are selected through
 /// `tess_test_index` (`argv[1]`). No `main` function is required in the
 /// source. Mirrors the reference `emit_test_program` (M22C).
@@ -706,7 +706,7 @@ pub fn emit_main_wrapper(json_errors: Bool, result_main: Bool, abi: target::Targ
     return out;
 }
 
-/// `tess test` entry wrapper (v0.5 M23C second slice), mirroring the reference
+/// `tessc test` entry wrapper (v0.5 M23C second slice), mirroring the reference
 /// `emit_test_wrapper` (M22C) byte-for-byte.
 ///
 /// `argc`/`argv` are saved before calling `tess_set_args` because the C ABI

@@ -1,4 +1,4 @@
-//! Canonical source formatter (`tess fmt`).
+//! Canonical source formatter (`tessrc fmt`).
 //!
 //! The formatter is token driven: the source is re-lexed with trivia, checked
 //! for lexical/syntactic errors, and then whitespace is rewritten around the

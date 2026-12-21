@@ -41,11 +41,11 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn tessc(args: &[&str]) -> (i32, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc(args: &[&str]) -> (i32, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .args(args)
         .output()
-        .expect("run tessc");
+        .expect("run tessrc");
     (
         output.status.code().unwrap_or(-1),
         normalize(&String::from_utf8_lossy(&output.stdout)),
@@ -55,7 +55,7 @@ fn tessc(args: &[&str]) -> (i32, String, String) {
 
 fn run_fixture(relative: &str, args: &[&str]) -> (i32, String, String) {
     let path = fixture(relative);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
     command.arg("run").arg(&path);
     if !args.is_empty() {
         command.arg("--");
@@ -80,16 +80,16 @@ fn skip_without_native_backend() -> bool {
 #[test]
 fn fmt_matches_golden_and_is_idempotent() {
     let source = read_fixture("fmt/messy.tess");
-    let formatted = tessc::fmt::format_source(&source).expect("format messy fixture");
+    let formatted = tessrc::fmt::format_source(&source).expect("format messy fixture");
     let expected = read_fixture("fmt/messy.expected.tess");
     assert_eq!(formatted, expected);
-    let again = tessc::fmt::format_source(&formatted).expect("format twice");
+    let again = tessrc::fmt::format_source(&formatted).expect("format twice");
     assert_eq!(again, formatted, "formatter must be idempotent");
     assert!(formatted.contains("//| module header comment"));
     assert!(formatted.contains("/// Adds two numbers."));
     assert!(formatted.contains("// trailing comment"));
     assert!(formatted.contains("/* block comment */"));
-    assert!(!tessc::has_errors(&tessc::check_source(&formatted)));
+    assert!(!tessrc::has_errors(&tessrc::check_source(&formatted)));
 }
 
 #[test]
@@ -99,13 +99,13 @@ fn fmt_check_reports_then_accepts_formatted_files() {
     fs::copy(fixture("fmt/messy.tess"), &path).expect("copy fixture");
     let display = path.to_string_lossy().to_string();
 
-    let (code, _, _) = tessc(&["fmt", "--check", &display]);
+    let (code, _, _) = tessrc(&["fmt", "--check", &display]);
     assert_eq!(code, 1, "unformatted file should fail --check");
 
-    let (code, _, stderr) = tessc(&["fmt", &display]);
+    let (code, _, stderr) = tessrc(&["fmt", &display]);
     assert_eq!(code, 0, "fmt should succeed: {stderr}");
 
-    let (code, stdout, _) = tessc(&["fmt", "--check", &display]);
+    let (code, stdout, _) = tessrc(&["fmt", "--check", &display]);
     assert_eq!(code, 0);
     assert!(stdout.is_empty(), "formatted file should not be reported");
     let _ = fs::remove_dir_all(dir);
@@ -114,7 +114,7 @@ fn fmt_check_reports_then_accepts_formatted_files() {
 #[test]
 fn doc_markdown_contains_docs_and_signatures() {
     let source = read_fixture("doc/library.tess");
-    let text = tessc::doc::generate(&source, "library", tessc::doc::DocFormat::Markdown)
+    let text = tessrc::doc::generate(&source, "library", tessrc::doc::DocFormat::Markdown)
         .expect("generate markdown");
     assert!(text.contains("# library"));
     assert!(text.contains("A point in 2D space."));
@@ -128,7 +128,7 @@ fn doc_markdown_contains_docs_and_signatures() {
 fn doc_html_escapes_markup() {
     let source = "/// Uses <tag> & \"quotes\".\npub fn f() -> Unit {\n    return;\n}\n";
     let text =
-        tessc::doc::generate(source, "m", tessc::doc::DocFormat::Html).expect("generate html");
+        tessrc::doc::generate(source, "m", tessrc::doc::DocFormat::Html).expect("generate html");
     assert!(text.contains("&lt;tag&gt;"));
     assert!(text.contains("&amp;"));
     assert!(text.contains("&quot;"));
@@ -175,7 +175,7 @@ fn json_errors_emit_structured_panic() {
     let executable = dir.join("panic.exe");
     let executable_arg = executable.to_string_lossy().to_string();
     let source_arg = fixture("run/err/panic.tess").to_string_lossy().to_string();
-    let (code, _, stderr) = tessc(&["build", "--json-errors", "-o", &executable_arg, &source_arg]);
+    let (code, _, stderr) = tessrc(&["build", "--json-errors", "-o", &executable_arg, &source_arg]);
     assert_eq!(code, 0, "build failed: {stderr}");
     let output = Command::new(&executable)
         .output()
@@ -202,7 +202,7 @@ fn debug_build_emits_dwarf() {
     let executable = dir.join("hello.exe");
     let executable_arg = executable.to_string_lossy().to_string();
     let source_arg = fixture("run/ok/hello.tess").to_string_lossy().to_string();
-    let (code, _, stderr) = tessc(&[
+    let (code, _, stderr) = tessrc(&[
         "build",
         "--debug",
         "-o",
@@ -245,7 +245,7 @@ fn stdlib_path_and_env_run() {
     if skip_without_native_backend() {
         return;
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let output = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("run")
         .arg(fixture("run/m4/std_path_env.tess"))
         .env("TESS_M4_ENV", "hello-env")
@@ -276,7 +276,7 @@ fn stdlib_io_and_process_run() {
     if skip_without_native_backend() {
         return;
     }
-    let child = env!("CARGO_BIN_EXE_tessc");
+    let child = env!("CARGO_BIN_EXE_tessrc");
     let (code, stdout, stderr) = run_fixture("run/m4/std_io_process.tess", &[child]);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout, "io-ok process-ok");
@@ -287,7 +287,7 @@ fn stdlib_read_line_uses_stdin() {
     if skip_without_native_backend() {
         return;
     }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("run")
         .arg(fixture("run/m4/std_io_read_line.tess"))
         .stdin(Stdio::piped())
@@ -311,18 +311,18 @@ fn stdlib_read_line_uses_stdin() {
 
 #[test]
 fn dap_initialize_handshake() {
-    if tessc::dap::find_lldb_dap().is_none() {
+    if tessrc::dap::find_lldb_dap().is_none() {
         eprintln!("skipping: lldb-dap not found");
         return;
     }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("dap")
         .arg(fixture("run/ok/hello.tess"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn tess dap");
+        .expect("spawn tessrc dap");
     let body = br#"{"seq":1,"type":"request","command":"initialize","arguments":{"clientID":"tess-test","adapterID":"lldb"}}"#;
     {
         let stdin = child.stdin.as_mut().expect("stdin");

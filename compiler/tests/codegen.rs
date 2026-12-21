@@ -29,11 +29,11 @@ fn native_backend_available() -> bool {
 }
 
 fn run_fixture(relative: &str) -> (i32, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let output = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("run")
         .arg(fixture(relative))
         .output()
-        .expect("run tessc");
+        .expect("run tessrc");
     (
         output.status.code().unwrap_or(-1),
         normalize(&String::from_utf8_lossy(&output.stdout)),
@@ -192,14 +192,14 @@ fn build_produces_a_runnable_executable() {
     fs::create_dir_all(&dir).expect("temp dir");
     let output = dir.join(if cfg!(windows) { "hello.exe" } else { "hello" });
 
-    let build = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let build = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("build")
         .arg("--emit-asm")
         .arg("-o")
         .arg(&output)
         .arg(fixture("run/ok/hello.tess"))
         .output()
-        .expect("run tessc build");
+        .expect("run tessrc build");
     assert!(
         build.status.success(),
         "build failed: {}",
@@ -227,16 +227,16 @@ fn build_produces_a_runnable_executable() {
 #[test]
 fn capturing_lambdas_report_e4008() {
     let source = "fn main() -> Unit {\n    let x = 1;\n    let f = fn(y: Int) -> Int { return x + y; };\n    print(format(\"{}\\n\", f(1).to_string()));\n    return;\n}\n";
-    let (outcome, table) = tessc::check_source_typed(source);
+    let (outcome, table) = tessrc::check_source_typed(source);
     assert!(
         outcome.diagnostics.is_empty(),
         "fixture should parse: {:?}",
         outcome.diagnostics
     );
-    let error = tessc::codegen::generate_assembly(
+    let error = tessrc::codegen::generate_assembly(
         &outcome.program,
         &table,
-        &tessc::codegen::CodegenOptions::default(),
+        &tessrc::codegen::CodegenOptions::default(),
     )
     .expect_err("capturing lambdas are not code-generated yet");
     assert!(

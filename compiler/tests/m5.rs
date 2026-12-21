@@ -38,7 +38,7 @@ fn temp_dir(label: &str) -> PathBuf {
 
 fn run_fixture(relative: &str) -> (i32, String) {
     let path = fixture(relative);
-    let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let output = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("run")
         .arg(&path)
         .output()
@@ -89,8 +89,8 @@ fn build_bootstrap() -> Option<(PathBuf, PathBuf)> {
     }
     let dir = temp_dir("bootstrap");
     let entry = bootstrap_entry();
-    let executable = dir.join(if cfg!(windows) { "tess.exe" } else { "tess" });
-    let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let executable = dir.join(if cfg!(windows) { "tessc.exe" } else { "tessc" });
+    let output = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("build")
         .arg("-o")
         .arg(&executable)
@@ -110,7 +110,7 @@ type Digest = (String, u32, u32, u32, u32);
 
 fn reference_digest(path: &Path) -> Vec<Digest> {
     let source = fs::read_to_string(path).expect("read fixture");
-    tessc::check_source(&source)
+    tessrc::check_source(&source)
         .diagnostics
         .iter()
         .map(|diag| {
@@ -194,7 +194,7 @@ fn bootstrap_matches_reference_on_fixture_corpus() {
 
     // Self-bootstrap check: the frontend must accept its own module graph,
     // matching the reference implementation's clean parse.
-    let loaded = tessc::module::load_graph(&combined_path, &Default::default())
+    let loaded = tessrc::module::load_graph(&combined_path, &Default::default())
         .expect("load bootstrap graph");
     assert!(
         loaded.diagnostics.is_empty(),

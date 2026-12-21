@@ -1,4 +1,4 @@
-/// Canonical source formatter (`tess fmt`).
+/// Canonical source formatter (`tessc fmt`).
 ///
 /// Token driven like `compiler/src/fmt.rs`: whitespace is rewritten around the
 /// merged token/comment stream while every token's source text is copied

@@ -1,4 +1,4 @@
-/// Documentation generator for `tess doc`.
+/// Documentation generator for `tessc doc`.
 ///
 /// `///` lines immediately above a declaration document it; a blank or
 /// non-documentation line detaches the block. Declarations are grouped into a

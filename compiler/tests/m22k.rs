@@ -10,10 +10,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::asm;
-use tessc::link::{self, LinkOptions, LinkSummary};
-use tessc::obj::archive::write_coff_archive;
-use tessc::obj::ObjectFormat;
+use tessrc::asm;
+use tessrc::link::{self, LinkOptions, LinkSummary};
+use tessrc::obj::archive::write_coff_archive;
+use tessrc::obj::ObjectFormat;
 
 const TARGET: &str = "x86_64-pc-windows-msvc";
 
@@ -453,7 +453,7 @@ fn cli_links_shared_pe_target() {
     let object_path = dir.join("lib.obj");
     fs::write(&object_path, object(TWO_EXPORTS)).expect("write object");
     let library = dir.join("demo.dll");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("link")
         .arg("--shared")
         .arg("--target")
@@ -462,7 +462,7 @@ fn cli_links_shared_pe_target() {
         .arg(&library)
         .arg(&object_path)
         .output()
-        .expect("run tessc link");
+        .expect("run tessrc link");
     assert!(
         output.status.success(),
         "stdout={} stderr={}",

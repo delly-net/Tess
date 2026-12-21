@@ -1,7 +1,7 @@
 //! v0.5 M22M: Windows x64 run chain (Win64 backend + Windows runtime).
 //!
 //! These tests are Windows-only: they build the `tessrt.lib` COFF archive with
-//! `tessc build-runtime --target x86_64-pc-windows-msvc`, compile minimal Tess
+//! `tessrc build-runtime --target x86_64-pc-windows-msvc`, compile minimal Tess
 //! programs with the self-hosted assembler and `tess-link` PE path, and run the
 //! resulting PE32+ images. `PATH` is poisoned and `TESS_AS`/`TESS_CC` point at
 //! missing files so any fallback to GNU `as` or a C compiler fails loudly.
@@ -13,11 +13,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::obj::archive::read_coff_archive;
-use tessc::obj::{ObjectFile, ObjectFormat};
+use tessrc::obj::archive::read_coff_archive;
+use tessrc::obj::{ObjectFile, ObjectFormat};
 
-fn tessc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 fn repo_runtime() -> PathBuf {
@@ -53,7 +53,7 @@ fn empty_path(dir: &Path) -> PathBuf {
 
 fn self_hosted_command(dir: &Path, runtime: &Path) -> Command {
     let path = empty_path(dir);
-    let mut command = tessc();
+    let mut command = tessrc();
     command
         .env("PATH", &path)
         .env("TESS_AS", path.join("missing-as"))
@@ -109,7 +109,7 @@ fn build_runtime_produces_a_deterministic_coff_archive() {
             .arg("-o")
             .arg(output)
             .output()
-            .expect("run tessc build-runtime");
+            .expect("run tessrc build-runtime");
         assert!(
             result.status.success(),
             "build-runtime failed: {}",
@@ -194,7 +194,7 @@ fn build_and_run_minimal_program_without_as_or_cc() {
             .arg(output)
             .arg(&source)
             .output()
-            .expect("run tessc build");
+            .expect("run tessrc build");
         assert!(
             result.status.success(),
             "build should not need `as`/`cc`: {}",
@@ -241,7 +241,7 @@ fn default_test_runs_without_as_or_cc() {
         .arg("test")
         .arg(&source)
         .output()
-        .expect("run tessc test");
+        .expect("run tessrc test");
     let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "test failed: {stderr}");
@@ -271,7 +271,7 @@ fn default_test_runs_without_as_or_cc() {
         .arg("test")
         .arg(&source)
         .output()
-        .expect("run tessc test");
+        .expect("run tessrc test");
     let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(output.status.code(), Some(1), "{stdout}");
@@ -302,7 +302,7 @@ fn panic_reports_and_exits_one() {
         .arg("run")
         .arg(&source)
         .output()
-        .expect("run tessc run");
+        .expect("run tessrc run");
     let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
     assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
     assert!(stderr.contains("panic[R1003]"), "stderr: {stderr}");
@@ -313,7 +313,7 @@ fn panic_reports_and_exits_one() {
         .arg("--json-errors")
         .arg(&source)
         .output()
-        .expect("run tessc run --json-errors");
+        .expect("run tessrc run --json-errors");
     let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
@@ -337,7 +337,7 @@ fn emit_object_is_a_deterministic_coff_object() {
             .arg(output)
             .arg(fixture("run/ok/hello.tess"))
             .output()
-            .expect("run tessc build --emit-obj");
+            .expect("run tessrc build --emit-obj");
         assert!(
             result.status.success(),
             "emit-obj failed: {}",
@@ -410,7 +410,7 @@ fn windows_boundaries_fail_closed() {
         .arg(dir.join("dist"))
         .arg(lib_dir.join("src").join("lib.tess"))
         .output()
-        .expect("run tessc build --lib");
+        .expect("run tessrc build --lib");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
@@ -448,7 +448,7 @@ fn runtime_archive_is_built_on_demand() {
         .arg(&executable)
         .arg(&source)
         .output()
-        .expect("run tessc build");
+        .expect("run tessrc build");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "build failed: {stderr}");
 

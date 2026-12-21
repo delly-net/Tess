@@ -1,6 +1,6 @@
 // Tess runtime — core standard I/O (v0.5 M21D).
 //
-// Compiled by `tessc build-runtime`. Mirrors the `tess_io_*` functions from
+// Compiled by `tessrc build-runtime`. Mirrors the `tess_io_*` functions from
 // `compiler/src/runtime.c`, but uses raw Linux `read(2)`/`write(2)` through
 // the platform shim instead of libc's stdio. Streams are the process file
 // descriptors 1 (stdout) and 2 (stderr); 0 is stdin for `read_line`.

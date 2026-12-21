@@ -1,6 +1,6 @@
 // Tess runtime — core ARC string primitives (v0.5 M21B).
 //
-// Compiled by `tessc build-runtime`. `__tess_alloc`/`__tess_free` are
+// Compiled by `tessrc build-runtime`. `__tess_alloc`/`__tess_free` are
 // compiler-injected externs mapped to the allocator symbols exported by
 // `runtime/core/mem.tess`.
 //

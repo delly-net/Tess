@@ -1,6 +1,6 @@
 // Tess runtime — `std::dynlib` inspection API (v0.5 M23C).
 //
-// Compiled by `tessc build-runtime`. Mirrors the `tess_dynlib_*` surface from
+// Compiled by `tessrc build-runtime`. Mirrors the `tess_dynlib_*` surface from
 // `compiler/src/runtime.c`: `Module` is an 8-byte object holding the OS
 // library handle, `close` only clears the handle (v0.3 never unloads), and
 // failures are recorded in the shared last-error buffer so the MIR lowering

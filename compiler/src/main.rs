@@ -1,4 +1,4 @@
-//! `tessc` — Tess compiler driver.
+//! `tessrc` — Tess Rust reference compiler driver.
 
 use std::process::ExitCode;
 
@@ -10,10 +10,10 @@ const DRIVER_STACK_BYTES: usize = 64 * 1024 * 1024;
 
 fn main() -> ExitCode {
     std::thread::Builder::new()
-        .name("tessc".to_string())
+        .name("tessrc".to_string())
         .stack_size(DRIVER_STACK_BYTES)
-        .spawn(tessc::cli::main)
-        .expect("spawn tessc driver thread")
+        .spawn(tessrc::cli::main)
+        .expect("spawn tessrc driver thread")
         .join()
         .unwrap_or_else(|_| ExitCode::from(2))
 }

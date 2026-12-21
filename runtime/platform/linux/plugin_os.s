@@ -13,7 +13,7 @@
 #
 # Known boundary: `tess-link` currently only performs static ELF linking and
 # does not emit dynamic imports (M22 follow-up). Linking a plugin-enabled
-# executable with `tessc link` therefore reports undefined `dlopen`; the
+# executable with `tessrc link` therefore reports undefined `dlopen`; the
 # default `as`/`cc` path and the C probes resolve it through libc.
 
 	.data

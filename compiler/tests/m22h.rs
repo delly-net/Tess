@@ -58,9 +58,9 @@ fn empty_path(dir: &Path) -> PathBuf {
     path
 }
 
-/// `tessc` with every external toolchain lookup poisoned.
-fn tessc(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+/// `tessrc` with every external toolchain lookup poisoned.
+fn tessrc(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .args(args)
         .current_dir(dir)
         .env("PATH", empty_path(dir))
@@ -68,7 +68,7 @@ fn tessc(dir: &Path, args: &[&str]) -> Output {
         .env("TESS_CC", dir.join("missing-cc"))
         .env("TESS_RUNTIME_DIR", repo_runtime())
         .output()
-        .expect("run tessc")
+        .expect("run tessrc")
 }
 
 fn run_exe(path: &Path, dir: &Path) -> Output {
@@ -110,7 +110,7 @@ fn set_mode(dir: &Path, mode: &str) {
 #[test]
 fn dynamic_plugin_runs_without_external_tools() {
     let dir = temp_project("dynamic");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/main.tess"],
     );
@@ -129,7 +129,7 @@ fn dynamic_plugin_runs_without_external_tools() {
 fn static_plugin_runs_without_external_tools() {
     let dir = temp_project("static");
     set_mode(&dir, "static");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/main.tess"],
     );
@@ -161,7 +161,7 @@ fn owned_string_results_are_copied() {
             ),
         )
         .expect("write version host");
-        let build = tessc(
+        let build = tessrc(
             &dir,
             &["build", "--manifest", "tess.toml", "host/src/version.tess"],
         );
@@ -181,7 +181,7 @@ fn plugin_panic_is_reported_in_both_modes() {
     for mode in ["dynamic", "static"] {
         let dir = temp_project(&format!("panic-{mode}"));
         set_mode(&dir, mode);
-        let build = tessc(
+        let build = tessrc(
             &dir,
             &["build", "--manifest", "tess.toml", "host/src/panic.tess"],
         );
@@ -206,7 +206,7 @@ fn plugin_error_codes_round_trip() {
             "path = \"missing/math.dll\"",
         );
     fs::write(missing.join("tess.toml"), manifest).expect("write manifest");
-    let build = tessc(
+    let build = tessrc(
         &missing,
         &["build", "--manifest", "tess.toml", "host/src/catch.tess"],
     );
@@ -223,7 +223,7 @@ fn plugin_error_codes_round_trip() {
     // R1103: build a real library, then declare a different ABI version while
     // keeping the generated hash so the version check is the failing one.
     let version = temp_project("r1103");
-    let build = tessc(
+    let build = tessrc(
         &version,
         &["build", "--manifest", "tess.toml", "host/src/main.tess"],
     );
@@ -250,7 +250,7 @@ fn plugin_error_codes_round_trip() {
          path = \"dist/math/x86_64-unknown-linux-gnu/math.so\"\n",
     )
     .expect("write manifest");
-    let build = tessc(
+    let build = tessrc(
         &version,
         &["build", "--manifest", "tess.toml", "host/src/catch.tess"],
     );
@@ -266,7 +266,7 @@ fn plugin_error_codes_round_trip() {
 
     // R1105: SHA-256 mismatch against an otherwise valid library.
     let digest = temp_project("r1105");
-    let build = tessc(
+    let build = tessrc(
         &digest,
         &["build", "--manifest", "tess.toml", "host/src/main.tess"],
     );
@@ -283,7 +283,7 @@ fn plugin_error_codes_round_trip() {
          sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n",
     )
     .expect("write manifest");
-    let build = tessc(
+    let build = tessrc(
         &digest,
         &["build", "--manifest", "tess.toml", "host/src/catch.tess"],
     );
@@ -328,7 +328,7 @@ fn try_propagation_and_result_main() {
     )
     .expect("write source");
     let executable = dir.join("app");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &[
             "build",
@@ -355,7 +355,7 @@ fn try_propagation_and_result_main() {
         ),
     )
     .expect("write failing source");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &[
             "build",
@@ -414,7 +414,7 @@ fn option_try_propagation() {
     )
     .expect("write source");
     let executable = dir.join("app");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &[
             "build",
@@ -436,7 +436,7 @@ fn option_try_propagation() {
 #[test]
 fn plugin_builds_are_reproducible() {
     let dir = temp_project("repeat");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/main.tess"],
     );
@@ -447,7 +447,7 @@ fn plugin_builds_are_reproducible() {
     );
     let host_first = fs::read(exe(&dir, "main")).expect("host bytes");
     let so_first = fs::read(so_path(&dir)).expect("so bytes");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/main.tess"],
     );

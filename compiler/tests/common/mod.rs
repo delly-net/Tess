@@ -18,8 +18,8 @@ pub fn fixture_abs(relative: &str) -> PathBuf {
     fs::canonicalize(fixture(relative)).expect("canonical fixture path")
 }
 
-pub fn tessc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+pub fn tessrc() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 pub fn normalize(text: &str) -> String {
@@ -27,7 +27,7 @@ pub fn normalize(text: &str) -> String {
 }
 
 pub fn output_of(command: &mut Command) -> (i32, String, String) {
-    let output = command.output().expect("run tessc");
+    let output = command.output().expect("run tessrc");
     (
         output.status.code().unwrap_or(-1),
         normalize(&String::from_utf8_lossy(&output.stdout)),
@@ -35,15 +35,15 @@ pub fn output_of(command: &mut Command) -> (i32, String, String) {
     )
 }
 
-/// `tessc check --diagnostics=json <file>`; returns (exit, stdout+stderr).
+/// `tessrc check --diagnostics=json <file>`; returns (exit, stdout+stderr).
 pub fn check_json(path: &Path) -> (i32, String) {
     let (code, stdout, stderr) =
-        output_of(tessc().arg("check").arg("--diagnostics=json").arg(path));
+        output_of(tessrc().arg("check").arg("--diagnostics=json").arg(path));
     (code, format!("{stdout}{stderr}"))
 }
 
 pub fn check_with(args: &[&str], path: &Path) -> (i32, String) {
-    let mut command = tessc();
+    let mut command = tessrc();
     command.arg("check");
     for arg in args {
         command.arg(arg);
@@ -54,7 +54,7 @@ pub fn check_with(args: &[&str], path: &Path) -> (i32, String) {
 }
 
 pub fn run(path: &Path) -> (i32, String) {
-    let (code, stdout, stderr) = output_of(tessc().arg("run").arg(path));
+    let (code, stdout, stderr) = output_of(tessrc().arg("run").arg(path));
     assert!(!stderr.is_empty() || code == 0, "run failed: {stderr}");
     (code, stdout)
 }

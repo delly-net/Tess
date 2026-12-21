@@ -4,7 +4,7 @@
 //! assembly and the GNU toolchain (`as` + `cc`) assembles and links it. The
 //! previous Windows icon/`VERSIONINFO` embedding used `llvm-rc`, which was
 //! removed together with the LLVM dependency; resources are now compiled by the
-//! self-hosted `tessc res` / `tess-res` (v0.5 M22L).
+//! self-hosted `tessrc res` / `tess-res` (v0.5 M22L).
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");

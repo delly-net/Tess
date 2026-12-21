@@ -121,13 +121,13 @@ else {
 # M10/M11: the Rust reference compiler and the bootstrap compiler must emit
 # byte-identical headers and manifests for the same input. Artifacts are
 # written before linking; the self-hosted path needs no C toolchain.
-$tessc = Join-Path $root 'compiler/target/debug/tessc.exe'
-if (-not (Test-Path -LiteralPath $tessc -PathType Leaf)) {
-    $tessc = Join-Path $root 'compiler/target/debug/tessc'
+$tessrc = Join-Path $root 'compiler/target/debug/tessrc.exe'
+if (-not (Test-Path -LiteralPath $tessrc -PathType Leaf)) {
+    $tessrc = Join-Path $root 'compiler/target/debug/tessrc'
 }
-$tess = Join-Path $here 'build/tess.exe'
-if (-not (Test-Path -LiteralPath $tess -PathType Leaf)) {
-    $tess = Join-Path $here 'build/tess'
+$tessc = Join-Path $here 'build/tessc.exe'
+if (-not (Test-Path -LiteralPath $tessc -PathType Leaf)) {
+    $tessc = Join-Path $here 'build/tessc'
 }
 
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ('tess-verify-' + [guid]::NewGuid().ToString('N'))
@@ -141,20 +141,20 @@ try {
         $env:TESS_LINK = Join-Path $root 'compiler/target/debug/tess-link'
     }
     $env:TESS_RUNTIME_ARCHIVE = Join-Path $root 'runtime/prebuilt/x86_64-pc-windows-msvc/tessrt.lib'
-    foreach ($sub in @('rust', 'tess', 'point-rust', 'point-tess')) {
+    foreach ($sub in @('rust', 'tessc', 'point-rust', 'point-tess')) {
         New-Item -ItemType Directory -Path (Join-Path $work $sub) -Force | Out-Null
     }
 
     $manifest = Join-Path $root 'compiler/tests/fixtures/cdylib/math/tess.toml'
 
-    & $tessc build --lib --manifest $manifest -o (Join-Path $work 'rust') | Out-Null
-    & $tess build --lib --manifest $manifest -o (Join-Path $work 'tess') | Out-Null
-    Assert-SameFile (Join-Path $work 'rust/math/math.h') (Join-Path $work 'tess/math/math.h')
-    Assert-SameFile (Join-Path $work 'rust/math/math.tessabi.json') (Join-Path $work 'tess/math/math.tessabi.json')
+    & $tessrc build --lib --manifest $manifest -o (Join-Path $work 'rust') | Out-Null
+    & $tessc build --lib --manifest $manifest -o (Join-Path $work 'tessc') | Out-Null
+    Assert-SameFile (Join-Path $work 'rust/math/math.h') (Join-Path $work 'tessc/math/math.h')
+    Assert-SameFile (Join-Path $work 'rust/math/math.tessabi.json') (Join-Path $work 'tessc/math/math.tessabi.json')
 
     $pointManifest = Join-Path $root 'compiler/tests/fixtures/cdylib/point/tess.toml'
-    & $tessc build --lib --manifest $pointManifest -o (Join-Path $work 'point-rust') | Out-Null
-    & $tess build --lib --manifest $pointManifest -o (Join-Path $work 'point-tess') | Out-Null
+    & $tessrc build --lib --manifest $pointManifest -o (Join-Path $work 'point-rust') | Out-Null
+    & $tessc build --lib --manifest $pointManifest -o (Join-Path $work 'point-tess') | Out-Null
     Assert-SameFile (Join-Path $work 'point-rust/point/point.h') (Join-Path $work 'point-tess/point/point.h')
     Assert-SameFile (Join-Path $work 'point-rust/point/point.tessabi.json') (Join-Path $work 'point-tess/point/point.tessabi.json')
     Write-Host 'abi artifacts: rust and bootstrap identical'
@@ -163,19 +163,19 @@ try {
     $cases = @('not_pub', 'string_by_value', 'result_option', 'duplicate_symbol', 'bad_manifest', 'bad_plugin_manifest')
     foreach ($case in $cases) {
         $caseManifest = Join-Path $root "compiler/tests/fixtures/cdylib/err/$case/tess.toml"
-        Invoke-Captured $tessc @('check', '--lib', '--manifest', $caseManifest) (Join-Path $work 'rust.err')
-        Invoke-Captured $tess @('check', '--lib', '--manifest', $caseManifest) (Join-Path $work 'tess.err')
+        Invoke-Captured $tessrc @('check', '--lib', '--manifest', $caseManifest) (Join-Path $work 'rust.err')
+        Invoke-Captured $tessc @('check', '--lib', '--manifest', $caseManifest) (Join-Path $work 'tessc.err')
         $rustCodes = Get-CodeCounts (Join-Path $work 'rust.err')
-        $tessCodes = Get-CodeCounts (Join-Path $work 'tess.err')
-        if ($rustCodes -ne $tessCodes) {
-            Stop-With 1 ("diagnostic mismatch for {0}`nrust: {1}`ntess: {2}" -f $case, $rustCodes, $tessCodes)
+        $tesscCodes = Get-CodeCounts (Join-Path $work 'tessc.err')
+        if ($rustCodes -ne $tesscCodes) {
+            Stop-With 1 ("diagnostic mismatch for {0}`nrust: {1}`ntessc: {2}" -f $case, $rustCodes, $tesscCodes)
         }
     }
     Write-Host 'abi diagnostics: rust and bootstrap agree'
 
     # cdylib consumer: Python ctypes against the bootstrap-built libraries. The
     # C probes were removed together with the v0.5 M24 C toolchain path.
-    $mathDll = Join-Path $work 'tess/math/math.dll'
+    $mathDll = Join-Path $work 'tessc/math/math.dll'
     $pointDll = Join-Path $work 'point-tess/point/point.dll'
     if (Test-Path -LiteralPath $mathDll) {
         & $python (Join-Path $root 'compiler/tests/cdylib_consumer.py') $mathDll

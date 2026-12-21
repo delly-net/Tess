@@ -31,8 +31,8 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn tessc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 fn normalize(text: &str) -> String {
@@ -49,11 +49,11 @@ fn unsafe_builtin_outside_unsafe_is_rejected() {
     )
     .expect("write fixture");
 
-    let output = tessc()
+    let output = tessrc()
         .arg("check")
         .arg(&source)
         .output()
-        .expect("run tessc check");
+        .expect("run tessrc check");
     let combined = normalize(&format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -77,7 +77,7 @@ fn unsafe_builtin_emits_memory_mir() {
     .expect("write fixture");
 
     let output = dir.join("ok");
-    let result = tessc()
+    let result = tessrc()
         .arg("build")
         .arg("--emit-mir")
         .arg("--no-link")
@@ -85,7 +85,7 @@ fn unsafe_builtin_emits_memory_mir() {
         .arg(&output)
         .arg(&source)
         .output()
-        .expect("run tessc build --emit-mir");
+        .expect("run tessrc build --emit-mir");
     let stderr = normalize(&String::from_utf8_lossy(&result.stderr));
     assert!(result.status.success(), "build failed: {stderr}");
 
@@ -100,7 +100,7 @@ fn unsafe_builtin_emits_memory_mir() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn build_runtime(output: &Path) {
-    let result = tessc()
+    let result = tessrc()
         .arg("build-runtime")
         .arg("--target")
         .arg("x86_64-unknown-linux-gnu")
@@ -108,7 +108,7 @@ fn build_runtime(output: &Path) {
         .arg(output)
         .env("TESS_RUNTIME_DIR", repo_root().join("runtime"))
         .output()
-        .expect("run tessc build-runtime");
+        .expect("run tessrc build-runtime");
     let stderr = normalize(&String::from_utf8_lossy(&result.stderr));
     assert!(result.status.success(), "build-runtime failed: {stderr}");
 }

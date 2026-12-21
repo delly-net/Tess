@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "tessc"
-version = "0.5.170"
+name = "tessrc"
+version = "0.5.171"

@@ -2,7 +2,7 @@
 //! validation and the corrected `UNWIND_INFO` encoder.
 //!
 //! The tests build the `math` cdylib and a large-frame executable with the
-//! self-hosted toolchain, then read them back with `tessc::obj::pe`. Reading
+//! self-hosted toolchain, then read them back with `tessrc::obj::pe`. Reading
 //! validates `.pdata`/`.xdata` structurally, so a malformed table is rejected
 //! by `abi verify --library` as well. No image is loaded or executed except
 //! the large-frame program, and no C compiler is involved.
@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::obj::pe;
+use tessrc::obj::pe;
 
 static RUNTIME: OnceLock<PathBuf> = OnceLock::new();
 
@@ -64,10 +64,10 @@ fn runtime_dir() -> &'static Path {
     RUNTIME.get_or_init(|| {
         let target = temp_dir("runtime").join("runtime");
         copy_tree(&repo_runtime(), &target);
-        let output = tessc_command(&target)
+        let output = tessrc_command(&target)
             .args(["build-runtime", "--target", "x86_64-pc-windows-msvc"])
             .output()
-            .expect("run tessc build-runtime");
+            .expect("run tessrc build-runtime");
         assert!(
             output.status.success(),
             "build-runtime failed: {}",
@@ -77,8 +77,8 @@ fn runtime_dir() -> &'static Path {
     })
 }
 
-fn tessc_command(runtime: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+fn tessrc_command(runtime: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
     command.env("TESS_RUNTIME_DIR", runtime);
     command
 }
@@ -87,7 +87,7 @@ fn tessc_command(runtime: &Path) -> Command {
 fn build_math_dll(dir: &Path) -> (PathBuf, PathBuf) {
     let manifest = fixture("cdylib/math/tess.toml");
     let dist = dir.join("dist");
-    let output = tessc_command(runtime_dir())
+    let output = tessrc_command(runtime_dir())
         .arg("build")
         .arg("--lib")
         .arg("--manifest")
@@ -95,7 +95,7 @@ fn build_math_dll(dir: &Path) -> (PathBuf, PathBuf) {
         .arg("-o")
         .arg(&dist)
         .output()
-        .expect("run tessc build --lib");
+        .expect("run tessrc build --lib");
     assert!(
         output.status.success(),
         "cdylib build failed: {}",
@@ -108,14 +108,14 @@ fn build_math_dll(dir: &Path) -> (PathBuf, PathBuf) {
 }
 
 fn verify(manifest: &Path, dll: &Path) -> (Option<i32>, String) {
-    let output = tessc_command(runtime_dir())
+    let output = tessrc_command(runtime_dir())
         .arg("abi")
         .arg("verify")
         .arg(manifest)
         .arg("--library")
         .arg(dll)
         .output()
-        .expect("run tessc abi verify");
+        .expect("run tessrc abi verify");
     (
         output.status.code(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -205,13 +205,13 @@ fn large_frames_use_alloc_large_with_counted_extra_slot() {
     body.push_str("    print(format(\"{}\\n\", work(1).to_string()));\n    return;\n}\n");
     fs::write(&source, body).expect("write source");
     let executable = dir.join("app.exe");
-    let output = tessc_command(runtime_dir())
+    let output = tessrc_command(runtime_dir())
         .arg("build")
         .arg("-o")
         .arg(&executable)
         .arg(&source)
         .output()
-        .expect("run tessc build");
+        .expect("run tessrc build");
     assert!(
         output.status.success(),
         "build failed: {}",

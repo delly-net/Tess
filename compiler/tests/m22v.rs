@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::obj::pe;
+use tessrc::obj::pe;
 
 const DW_TAG_COMPILE_UNIT: u64 = 0x11;
 const DW_TAG_POINTER_TYPE: u64 = 0x0f;
@@ -42,8 +42,8 @@ const DW_FORM_FLAG_PRESENT: u64 = 0x19;
 const DW_OP_FBREG: u8 = 0x91;
 const DW_OP_REG6: u8 = 0x56;
 
-fn tessc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 fn repo_runtime() -> PathBuf {
@@ -66,7 +66,7 @@ fn temp_dir(label: &str) -> PathBuf {
 fn self_hosted_command(dir: &Path) -> Command {
     let path = dir.join("empty-path");
     fs::create_dir_all(&path).expect("create empty PATH dir");
-    let mut command = tessc();
+    let mut command = tessrc();
     command
         .env("PATH", &path)
         .env("TESS_AS", path.join("missing-as"))
@@ -100,7 +100,7 @@ fn build(dir: &Path, name: &str, source: &Path, debug: bool) -> PathBuf {
         .arg(&output)
         .arg(source)
         .status()
-        .expect("run tessc build");
+        .expect("run tessrc build");
     assert!(status.success(), "build failed (debug={debug})");
     output
 }
@@ -417,7 +417,7 @@ fn debug_asm_carries_tessdbgvar_only_with_debug() {
         .arg(&debug_output)
         .arg(&source)
         .status()
-        .expect("run tessc build --debug --emit-asm");
+        .expect("run tessrc build --debug --emit-asm");
     assert!(status.success(), "debug asm build failed");
     let asm = fs::read_to_string(dir.join("debug.s")).expect("read debug.s");
     assert!(asm.contains(".tessdbgvar tess_fn_twice p"));
@@ -435,7 +435,7 @@ fn debug_asm_carries_tessdbgvar_only_with_debug() {
         .arg(&plain_output)
         .arg(&source)
         .status()
-        .expect("run tessc build --emit-asm");
+        .expect("run tessrc build --emit-asm");
     assert!(status.success(), "plain asm build failed");
     let plain = fs::read_to_string(dir.join("plain.s")).expect("read plain.s");
     assert!(

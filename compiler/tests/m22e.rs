@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn tessc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 fn repo_runtime() -> PathBuf {
@@ -41,7 +41,7 @@ fn empty_path(dir: &Path) -> PathBuf {
 }
 
 fn self_hosted_command(path: &Path) -> Command {
-    let mut command = tessc();
+    let mut command = tessrc();
     command
         .env("PATH", path)
         .env("TESS_AS", path.join("missing-as"))
@@ -138,7 +138,7 @@ fn debug_build_emits_dwarf_and_runs_without_external_tools() {
         .arg(&output)
         .arg(&source)
         .status()
-        .expect("run tessc");
+        .expect("run tessrc");
     assert!(status.success(), "debug build failed");
 
     let run = Command::new(&output).output().expect("run program");
@@ -203,7 +203,7 @@ fn debug_build_is_byte_deterministic() {
             .arg(output)
             .arg(&source)
             .status()
-            .expect("run tessc");
+            .expect("run tessrc");
         assert!(status.success());
     }
     assert_eq!(
@@ -226,7 +226,7 @@ fn non_debug_build_keeps_the_section_table_absent() {
         .arg(&output)
         .arg(&source)
         .status()
-        .expect("run tessc");
+        .expect("run tessrc");
     assert!(status.success());
 
     let bytes = fs::read(&output).expect("read executable");
@@ -255,7 +255,7 @@ fn emit_obj_debug_carries_debug_sections() {
         .arg(&output)
         .arg(&source)
         .status()
-        .expect("run tessc");
+        .expect("run tessrc");
     assert!(status.success());
 
     let bytes = fs::read(&output).expect("read object");
@@ -280,7 +280,7 @@ fn readelf_decodes_the_self_hosted_line_table() {
         .arg(&output)
         .arg(&source)
         .status()
-        .expect("run tessc");
+        .expect("run tessrc");
     assert!(status.success());
 
     let readelf = Command::new("readelf")

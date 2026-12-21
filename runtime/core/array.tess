@@ -1,6 +1,6 @@
 // Tess runtime — core array buffers (v0.5 M21C).
 //
-// Compiled by `tessc build-runtime`. The `__tess_*` declarations at the top are
+// Compiled by `tessrc build-runtime`. The `__tess_*` declarations at the top are
 // compiler-injected externs: their empty bodies are skipped by the checker and
 // their calls are mapped to the C ABI symbols exported by the sibling runtime
 // modules. No libc symbol is referenced.

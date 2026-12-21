@@ -11,10 +11,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::asm;
-use tessc::link::{self, LinkOptions, LinkSummary};
-use tessc::obj::archive::{read_coff_archive, write_coff_archive};
-use tessc::obj::ObjectFormat;
+use tessrc::asm;
+use tessrc::link::{self, LinkOptions, LinkSummary};
+use tessrc::obj::archive::{read_coff_archive, write_coff_archive};
+use tessrc::obj::ObjectFormat;
 
 const TARGET: &str = "x86_64-pc-windows-msvc";
 
@@ -431,7 +431,7 @@ fn cli_links_pe_target() {
     )
     .expect("write object");
     let executable = dir.join("app.exe");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("link")
         .arg("--target")
         .arg(TARGET)
@@ -439,7 +439,7 @@ fn cli_links_pe_target() {
         .arg(&executable)
         .arg(&object_path)
         .output()
-        .expect("run tessc link");
+        .expect("run tessrc link");
     assert!(
         output.status.success(),
         "stdout={} stderr={}",
@@ -454,13 +454,13 @@ fn cli_links_pe_target() {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         let default_exe = dir.join("app-default.exe");
-        let default = std::process::Command::new(env!("CARGO_BIN_EXE_tessc"))
+        let default = std::process::Command::new(env!("CARGO_BIN_EXE_tessrc"))
             .arg("link")
             .arg("-o")
             .arg(&default_exe)
             .arg(&object_path)
             .output()
-            .expect("run tessc link with the default target");
+            .expect("run tessrc link with the default target");
         assert!(
             default.status.success(),
             "stdout={} stderr={}",

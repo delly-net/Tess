@@ -1,7 +1,7 @@
 //! v0.5 M22R: Windows x64 plugin runtime and MIR plugin bridges.
 //!
 //! Windows-only: these tests build the `tessrt.lib` COFF archive with
-//! `tessc build-runtime --target x86_64-pc-windows-msvc` (which now includes
+//! `tessrc build-runtime --target x86_64-pc-windows-msvc` (which now includes
 //! `plugin.obj` and the kernel32-backed `plugin_os.obj`), compile the M12
 //! dynamic/static plugin fixtures through the MIR bridge + self-hosted
 //! assembler + PE linker, and run the resulting hosts. `PATH` is poisoned and
@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::obj::archive::read_coff_archive;
+use tessrc::obj::archive::read_coff_archive;
 
-fn tessc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 fn repo_runtime() -> PathBuf {
@@ -76,7 +76,7 @@ fn empty_path(dir: &Path) -> PathBuf {
 
 fn self_hosted_command(dir: &Path) -> Command {
     let path = empty_path(dir);
-    let mut command = tessc();
+    let mut command = tessrc();
     command
         .env("PATH", &path)
         .env("TESS_AS", path.join("missing-as"))
@@ -90,7 +90,7 @@ fn build(dir: &Path, source: &str) -> Output {
         .args(["build", "--manifest", "tess.toml", source])
         .current_dir(dir)
         .output()
-        .expect("run tessc build")
+        .expect("run tessrc build")
 }
 
 fn run_exe(path: &Path, dir: &Path) -> Output {
@@ -139,7 +139,7 @@ fn runtime_archive_includes_plugin_members() {
     let first = dir.join("first.lib");
     let second = dir.join("second.lib");
     for output in [&first, &second] {
-        let result = tessc()
+        let result = tessrc()
             .args([
                 "build-runtime",
                 "--target",
@@ -148,7 +148,7 @@ fn runtime_archive_includes_plugin_members() {
                 output.to_str().unwrap(),
             ])
             .output()
-            .expect("run tessc build-runtime");
+            .expect("run tessrc build-runtime");
         assert!(
             result.status.success(),
             "build-runtime failed: {}",

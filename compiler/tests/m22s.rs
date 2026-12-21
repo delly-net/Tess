@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::asm;
-use tessc::link::{link, LinkOptions};
-use tessc::obj::ObjectFormat;
+use tessrc::asm;
+use tessrc::link::{link, LinkOptions};
+use tessrc::obj::ObjectFormat;
 
 const DT_NULL: i64 = 0;
 const DT_PLTRELSZ: i64 = 2;
@@ -226,7 +226,7 @@ fn assert_lazy_plt(bytes: &[u8], headers: &[ProgramHeader]) -> (u64, u64, u64) {
     (plt0, first_stub, got_base)
 }
 
-fn link_dynamic(inputs: Vec<PathBuf>, output: &Path, shared: bool) -> tessc::link::LinkSummary {
+fn link_dynamic(inputs: Vec<PathBuf>, output: &Path, shared: bool) -> tessrc::link::LinkSummary {
     link(&LinkOptions {
         inputs,
         output: output.to_path_buf(),

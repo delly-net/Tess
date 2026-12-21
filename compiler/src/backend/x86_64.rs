@@ -129,7 +129,7 @@ fn emit_stack_probe(out: &mut String, frame: usize, symbol: &str) {
 enum Wrapper {
     /// Ordinary executable: `main` calls `tess_fn_main`.
     Main,
-    /// Library/module unit with no entry point (`tessc build-runtime`).
+    /// Library/module unit with no entry point (`tessrc build-runtime`).
     None,
     /// Test executable: `main` dispatches `argv[1]` to `tess_test_<n>`.
     Tests(usize),
@@ -179,13 +179,13 @@ pub fn emit_program_debug(
 }
 
 /// Emit a library/module assembly unit (no `main` entry point or wrapper).
-/// Used by `tessc build-runtime` (M21A). Panic instrumentation is disabled so
+/// Used by `tessrc build-runtime` (M21A). Panic instrumentation is disabled so
 /// runtime helpers such as `tess_frame_push` never recurse into themselves.
 pub fn emit_module(program: &MirProgram, json_errors: bool) -> Result<String, String> {
     emit_program_impl(program, json_errors, false, false, Wrapper::None, None)
 }
 
-/// Emit a `tess test` executable (v0.5 M22C): the `test_count`
+/// Emit a `tessrc test` executable (v0.5 M22C): the `test_count`
 /// `tess_test_<index>` functions are selected through `tess_test_index`.
 /// No `main` function is required in the source for test files.
 pub fn emit_test_program(
@@ -203,7 +203,7 @@ pub fn emit_test_program(
     )
 }
 
-/// Emit a `tess test` executable with panic instrumentation.
+/// Emit a `tessrc test` executable with panic instrumentation.
 pub fn emit_test_program_with_source(
     program: &MirProgram,
     json_errors: bool,
@@ -510,7 +510,7 @@ fn emit_main_wrapper(out: &mut String, json_errors: bool, result_main: bool, abi
     out.push_str("\tleave\n\tret\n");
 }
 
-/// `tess test` entry wrapper (v0.5 M22C).
+/// `tessrc test` entry wrapper (v0.5 M22C).
 ///
 /// `argc`/`argv` are saved before calling `tess_set_args` because the C ABI does
 /// not preserve `rdi`/`rsi` across that call. `tess_test_index` reads

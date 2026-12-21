@@ -84,10 +84,10 @@ fn entry_point() -> PathBuf {
 fn stage1() -> &'static PathBuf {
     static STAGE1: OnceLock<PathBuf> = OnceLock::new();
     STAGE1.get_or_init(|| {
-        let mut runtime = Command::new(env!("CARGO_BIN_EXE_tessc"));
+        let mut runtime = Command::new(env!("CARGO_BIN_EXE_tessrc"));
         runtime.arg("build-runtime").env("PATH", "");
         let runtime = memguard::output_limited(&mut runtime, memory_cap_mb())
-            .expect("run tessc build-runtime");
+            .expect("run tessrc build-runtime");
         assert!(
             runtime.status.success(),
             "runtime build failed:\n{}{}",
@@ -97,8 +97,8 @@ fn stage1() -> &'static PathBuf {
         assert!(runtime_archive().is_file(), "tessrt.lib missing");
 
         let dir = temp_dir("stage1");
-        let output = dir.join("tess.exe");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+        let output = dir.join("tessc.exe");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
         command
             .arg("build")
             .arg("-o")
@@ -106,7 +106,7 @@ fn stage1() -> &'static PathBuf {
             .arg(entry_point())
             .env("PATH", "");
         let result = memguard::output_limited(&mut command, memory_cap_mb())
-            .expect("run tessc build");
+            .expect("run tessrc build");
         assert!(
             result.status.success(),
             "stage1 build failed:\n{}{}",
@@ -196,7 +196,7 @@ fn bootstrap_build(
 }
 
 fn reference_build(project: &Path, source: &Path, extra: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
     command
         .arg("build")
         .arg("--manifest")
@@ -481,7 +481,7 @@ fn build_with(compiler: &Path, source: &Path, output: &Path) -> Output {
 }
 
 fn reference_emit(extra: &[&str], output: &Path) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
     command
         .arg("build")
         .args(extra)
@@ -626,7 +626,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.170.0"),
+        stage1_version.contains("0.5.171.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -787,7 +787,7 @@ fn bootstrap_std_vec_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -856,7 +856,7 @@ fn bootstrap_std_map_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -964,7 +964,7 @@ fn bootstrap_std_map_methods_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -1030,7 +1030,7 @@ fn bootstrap_std_map_strings_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -1107,7 +1107,7 @@ fn bootstrap_agg_array_map_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -1216,7 +1216,7 @@ fn bootstrap_struct_enum_object_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -1364,7 +1364,7 @@ fn bootstrap_std_json_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -1480,7 +1480,7 @@ fn bootstrap_generic_impl_methods_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -1593,7 +1593,7 @@ fn bootstrap_trait_default_methods_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -1663,7 +1663,7 @@ fn bootstrap_generic_trait_impl_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -1769,7 +1769,7 @@ fn bootstrap_generic_struct_impl_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -1898,7 +1898,7 @@ fn win64_large_frames_emit_stack_probes_and_run_with_default_commit() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -1940,7 +1940,7 @@ fn win64_large_frames_emit_stack_probes_and_run_with_default_commit() {
     );
 
     let reference_exe = dir.join("reference.exe");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
     command
         .arg("build")
         .arg("-o")
@@ -2031,7 +2031,7 @@ fn bootstrap_map_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -2135,7 +2135,7 @@ fn bootstrap_option_result_object_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -2241,7 +2241,7 @@ fn bootstrap_array_shell_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -2347,7 +2347,7 @@ fn bootstrap_param_shell_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -2452,7 +2452,7 @@ fn bootstrap_iter_shell_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -2559,7 +2559,7 @@ fn bootstrap_arg_shell_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -2666,7 +2666,7 @@ fn bootstrap_nested_shell_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -2774,7 +2774,7 @@ fn bootstrap_struct_enum_array_shell_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -2881,7 +2881,7 @@ fn bootstrap_nested_struct_array_shell_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -2987,7 +2987,7 @@ fn bootstrap_nested_object_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -3090,7 +3090,7 @@ fn bootstrap_deep_nested_object_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -3193,7 +3193,7 @@ fn bootstrap_nested_object_reassign_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -3297,7 +3297,7 @@ fn bootstrap_nested_field_reassign_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -3402,7 +3402,7 @@ fn bootstrap_nested_field_path_reassign_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -3506,7 +3506,7 @@ fn bootstrap_nested_field_escape_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -3610,7 +3610,7 @@ fn bootstrap_match_payload_escape_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -3717,7 +3717,7 @@ fn bootstrap_borrow_root_escape_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -3829,7 +3829,7 @@ fn bootstrap_payload_extract_escape_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -3940,7 +3940,7 @@ fn bootstrap_call_arg_escape_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -4051,7 +4051,7 @@ fn bootstrap_container_escape_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -4163,7 +4163,7 @@ fn bootstrap_nested_field_write_escape_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -4275,7 +4275,7 @@ fn bootstrap_copy_field_escape_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -4386,7 +4386,7 @@ fn bootstrap_map_field_projection_escape_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -4496,7 +4496,7 @@ fn bootstrap_generic_call_arg_escape_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -4606,7 +4606,7 @@ fn bootstrap_array_field_return_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -4717,7 +4717,7 @@ fn bootstrap_array_payload_return_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -4826,7 +4826,7 @@ fn bootstrap_call_array_shell_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -4935,7 +4935,7 @@ fn bootstrap_indirect_call_array_shell_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -5045,7 +5045,7 @@ fn bootstrap_payload_extract_array_shell_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -5155,7 +5155,7 @@ fn bootstrap_payload_extract_clone_shell_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -5265,7 +5265,7 @@ fn bootstrap_discarded_array_shell_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -5376,7 +5376,7 @@ fn bootstrap_discarded_object_temp_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -5487,7 +5487,7 @@ fn bootstrap_discarded_payload_object_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -5600,7 +5600,7 @@ fn bootstrap_discarded_payload_enum_temp_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -5711,7 +5711,7 @@ fn bootstrap_discarded_payload_map_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -5823,7 +5823,7 @@ fn bootstrap_payload_extract_map_binding_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -5934,7 +5934,7 @@ fn bootstrap_call_arg_map_temp_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -6045,7 +6045,7 @@ fn bootstrap_method_receiver_map_temp_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -6152,7 +6152,7 @@ fn bootstrap_chained_payload_receiver_enum_reclaim_matches_reference_and_runs() 
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -6255,7 +6255,7 @@ fn bootstrap_method_result_map_temp_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -6359,7 +6359,7 @@ fn bootstrap_binding_payload_enum_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -6461,7 +6461,7 @@ fn bootstrap_array_receiver_temp_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -6564,7 +6564,7 @@ fn bootstrap_array_mut_receiver_temp_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -6667,7 +6667,7 @@ fn bootstrap_array_get_receiver_temp_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -6771,7 +6771,7 @@ fn bootstrap_array_get_agg_receiver_temp_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -6876,7 +6876,7 @@ fn bootstrap_array_get_map_receiver_temp_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -6981,7 +6981,7 @@ fn bootstrap_array_get_map_agg_receiver_temp_reclaim_matches_reference_and_runs(
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -7088,7 +7088,7 @@ fn bootstrap_array_get_nested_receiver_temp_reclaim_matches_reference_and_runs()
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -7194,7 +7194,7 @@ fn bootstrap_array_get_json_receiver_temp_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -7300,7 +7300,7 @@ fn bootstrap_nested_array_element_temp_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -7406,7 +7406,7 @@ fn bootstrap_map_new_len_infer_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -7512,7 +7512,7 @@ fn bootstrap_fn_object_return_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -7617,7 +7617,7 @@ fn bootstrap_try_fresh_return_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -7723,7 +7723,7 @@ fn bootstrap_payload_object_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -7828,7 +7828,7 @@ fn bootstrap_trait_default_fresh_return_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -7933,7 +7933,7 @@ fn bootstrap_generic_fresh_return_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -8038,7 +8038,7 @@ fn bootstrap_generic_impl_fresh_return_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -8143,7 +8143,7 @@ fn bootstrap_local_fresh_return_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -8248,7 +8248,7 @@ fn bootstrap_field_receiver_fresh_return_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -8352,7 +8352,7 @@ fn bootstrap_index_receiver_fresh_return_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -8456,7 +8456,7 @@ fn bootstrap_call_return_receiver_fresh_return_reclaim_matches_reference_and_run
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -8562,7 +8562,7 @@ fn bootstrap_payload_receiver_fresh_return_reclaim_matches_reference_and_runs() 
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -8665,7 +8665,7 @@ fn bootstrap_loop_match_binding_receiver_fresh_return_reclaim_matches_reference_
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -8770,7 +8770,7 @@ fn bootstrap_option_sugar_enum_ctor_receiver_fresh_return_reclaim_matches_refere
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -8876,7 +8876,7 @@ fn bootstrap_try_operator_receiver_fresh_return_reclaim_matches_reference_and_ru
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -8981,7 +8981,7 @@ fn bootstrap_reference_receiver_fresh_return_reclaim_matches_reference_and_runs(
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -9083,7 +9083,7 @@ fn bootstrap_unit_variant_path_receiver_fresh_return_reclaim_matches_reference_a
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -9185,7 +9185,7 @@ fn bootstrap_self_type_receiver_fresh_return_reclaim_matches_reference_and_runs(
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -9287,7 +9287,7 @@ fn bootstrap_generic_receiver_fresh_return_reclaim_matches_reference_and_runs() 
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -9389,7 +9389,7 @@ fn bootstrap_alias_receiver_fresh_return_reclaim_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -9493,7 +9493,7 @@ fn bootstrap_array_method_receiver_fresh_return_reclaim_matches_reference_and_ru
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -9597,7 +9597,7 @@ fn bootstrap_generic_enum_constructor_receiver_fresh_return_reclaim_matches_refe
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -9701,7 +9701,7 @@ fn bootstrap_method_generic_receiver_fresh_return_reclaim_matches_reference_and_
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -9802,7 +9802,7 @@ fn bootstrap_generic_fn_receiver_fresh_return_reclaim_matches_reference_and_runs
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -9903,7 +9903,7 @@ fn bootstrap_generic_struct_literal_receiver_fresh_return_reclaim_matches_refere
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -10004,7 +10004,7 @@ fn bootstrap_impl_generic_static_receiver_fresh_return_reclaim_matches_reference
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -10106,7 +10106,7 @@ fn bootstrap_compound_generic_fn_receiver_fresh_return_reclaim_matches_reference
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -10208,7 +10208,7 @@ fn bootstrap_compound_generic_context_receiver_fresh_return_reclaim_matches_refe
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -10310,7 +10310,7 @@ fn bootstrap_impl_generic_method_generic_receiver_fresh_return_reclaim_matches_r
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -10411,7 +10411,7 @@ fn bootstrap_generic_enum_composite_payload_receiver_fresh_return_reclaim_matche
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -10512,7 +10512,7 @@ fn bootstrap_fn_pointer_receiver_fresh_return_reclaim_matches_reference_and_runs
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -10613,7 +10613,7 @@ fn bootstrap_map_transfer_alias_boundary_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -10714,7 +10714,7 @@ fn bootstrap_composite_generic_arg_receiver_fresh_return_reclaim_matches_referen
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -10815,7 +10815,7 @@ fn bootstrap_string_method_receiver_fresh_return_reclaim_matches_reference_and_r
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -10916,7 +10916,7 @@ fn bootstrap_array_scalar_method_receiver_fresh_return_reclaim_matches_reference
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -11017,7 +11017,7 @@ fn bootstrap_option_result_primitive_method_receiver_fresh_return_reclaim_matche
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -11118,7 +11118,7 @@ fn bootstrap_map_method_receiver_fresh_return_reclaim_matches_reference_and_runs
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -11219,7 +11219,7 @@ fn bootstrap_std_string_call_receiver_fresh_return_reclaim_matches_reference_and
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -11320,7 +11320,7 @@ fn bootstrap_unary_operator_receiver_fresh_return_reclaim_matches_reference_and_
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -11421,7 +11421,7 @@ fn bootstrap_binary_operator_receiver_fresh_return_reclaim_matches_reference_and
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -11522,7 +11522,7 @@ fn bootstrap_cast_literal_receiver_fresh_return_reclaim_matches_reference_and_ru
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -11623,7 +11623,7 @@ fn bootstrap_map_call_receiver_fresh_return_reclaim_matches_reference_and_runs()
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -11724,7 +11724,7 @@ fn bootstrap_path_cli_call_receiver_fresh_return_reclaim_matches_reference_and_r
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -11825,7 +11825,7 @@ fn bootstrap_fs_io_call_receiver_fresh_return_reclaim_matches_reference_and_runs
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -11926,7 +11926,7 @@ fn bootstrap_process_call_receiver_fresh_return_reclaim_matches_reference_and_ru
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -12027,7 +12027,7 @@ fn bootstrap_json_call_receiver_fresh_return_reclaim_matches_reference_and_runs(
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -12128,7 +12128,7 @@ fn bootstrap_dynlib_call_receiver_fresh_return_reclaim_matches_reference_and_run
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,
@@ -12221,7 +12221,7 @@ fn bootstrap_map_escape_alias_boundary_extended_matches_reference_and_runs() {
             stderr(&boot_result)
         );
         let reference_result = emit_via(
-            Path::new(env!("CARGO_BIN_EXE_tessc")),
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
             &extra,
             &source,
             &reference,

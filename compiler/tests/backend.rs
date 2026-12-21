@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn tessc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 fn fixture(relative: &str) -> PathBuf {
@@ -19,11 +19,11 @@ fn fixture(relative: &str) -> PathBuf {
 }
 
 fn run_fixture(relative: &str) -> (i32, String, String) {
-    let output = tessc()
+    let output = tessrc()
         .arg("run")
         .arg(fixture(relative))
         .output()
-        .expect("run tessc");
+        .expect("run tessrc");
     (
         output.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
@@ -100,7 +100,7 @@ fn main() -> Unit {
 "#,
     )
     .expect("write source");
-    let output = tessc().arg("run").arg(&source).output().expect("run tessc");
+    let output = tessrc().arg("run").arg(&source).output().expect("run tessrc");
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "15");
     let _ = fs::remove_dir_all(&dir);
@@ -110,7 +110,7 @@ fn main() -> Unit {
 fn emit_asm_is_deterministic() {
     let dir = temp_dir("asm");
     let output = dir.join("program");
-    let first = tessc()
+    let first = tessrc()
         .arg("build")
         .arg("--emit-asm")
         .arg("-o")
@@ -126,7 +126,7 @@ fn emit_asm_is_deterministic() {
     let asm_path = output.with_extension("s");
     let first_text = fs::read_to_string(&asm_path).expect("first asm");
 
-    let second = tessc()
+    let second = tessrc()
         .arg("build")
         .arg("--emit-asm")
         .arg("-o")
@@ -157,7 +157,7 @@ fn unsupported_features_are_explicit_errors() {
         "fn main() -> Unit {\n    let x = 1;\n    let f = fn(y: Int) -> Int { return x + y; };\n    print(format(\"{}\\n\", f(1).to_string()));\n    return;\n}\n",
     )
     .expect("write source");
-    let output = tessc().arg("build").arg(&source).output().expect("build");
+    let output = tessrc().arg("build").arg(&source).output().expect("build");
     assert_eq!(output.status.code(), Some(1));
     let text = format!(
         "{}{}",

@@ -3,7 +3,7 @@
 /// Lexes/parses the embedded `hello.tess`, runs the bootstrap MIR lowering,
 /// assembly emitter, encoder and ELF writer, then prints the object bytes as
 /// lowercase hex. The Rust integration test decodes the hex and compares the
-/// bytes with `tessc --emit-obj --no-link`.
+/// bytes with `tessrc --emit-obj --no-link`.
 
 import "../src/30_lexer.tess" as lex;
 import "../src/45_ast_parser.tess" as aparse;

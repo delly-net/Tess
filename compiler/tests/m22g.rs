@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::abi;
-use tessc::codegen::{self, CodegenOptions};
+use tessrc::abi;
+use tessrc::codegen::{self, CodegenOptions};
 
 fn fixture(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -46,9 +46,9 @@ fn build_cdylib(name: &str, dist_dir: &Path) -> PathBuf {
     let lib_section = manifest.lib.clone().expect("lib section");
     let source_path = abi::root_path(&root, &lib_section).expect("root");
     let source = fs::read_to_string(&source_path).expect("read source");
-    let (outcome, table) = tessc::check_source_typed(&source);
+    let (outcome, table) = tessrc::check_source_typed(&source);
     assert!(
-        !tessc::has_errors(&outcome),
+        !tessrc::has_errors(&outcome),
         "source errors: {:?}",
         outcome.diagnostics
     );
@@ -157,8 +157,8 @@ fn cdylib_build_needs_no_external_toolchain() {
     let source_root = fixture("math");
     let work = temp_dir("pathless");
     copy_tree(&source_root, &work);
-    let tessc = env!("CARGO_BIN_EXE_tessc");
-    let output = Command::new(tessc)
+    let tessrc = env!("CARGO_BIN_EXE_tessrc");
+    let output = Command::new(tessrc)
         .arg("build")
         .arg("--lib")
         .arg("--manifest")
@@ -168,7 +168,7 @@ fn cdylib_build_needs_no_external_toolchain() {
         .env_clear()
         .env("PATH", "/nonexistent")
         .output()
-        .expect("run tessc");
+        .expect("run tessrc");
     assert!(
         output.status.success(),
         "pathless cdylib build failed:\n{}{}",

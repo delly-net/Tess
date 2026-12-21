@@ -1,4 +1,4 @@
-//! Integration tests for the M0 frontend and the `tessc` CLI.
+//! Integration tests for the M0 frontend and the `tessrc` CLI.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ fn ok_fixtures_parse_without_diagnostics() {
             continue;
         }
         let source = fs::read_to_string(&path).expect("read fixture");
-        let outcome = tessc::check_source(&source);
+        let outcome = tessrc::check_source(&source);
         assert!(
             outcome.diagnostics.is_empty(),
             "{} produced diagnostics: {:?}",
@@ -62,7 +62,7 @@ fn err_fixtures_report_expected_codes() {
 
     for (file, expected) in cases {
         let source = read_fixture(file);
-        let outcome = tessc::check_source(&source);
+        let outcome = tessrc::check_source(&source);
         let codes: Vec<_> = outcome.diagnostics.iter().map(|d| d.code).collect();
         assert!(
             codes.contains(expected),
@@ -74,14 +74,14 @@ fn err_fixtures_report_expected_codes() {
 #[test]
 fn diagnostics_are_sorted_by_position() {
     let source = read_fixture("err/invalid_char.tess");
-    let outcome = tessc::check_source(&source);
+    let outcome = tessrc::check_source(&source);
     assert!(
         outcome.diagnostics.len() > 1,
         "fixture should have several diagnostics"
     );
 
     let mut sorted = outcome.diagnostics.clone();
-    tessc::sort_diagnostics(&mut sorted);
+    tessrc::sort_diagnostics(&mut sorted);
     assert_eq!(
         outcome.diagnostics, sorted,
         "check_source must sort diagnostics"
@@ -99,7 +99,7 @@ fn diagnostics_are_sorted_by_position() {
 #[test]
 fn diagnostics_json_is_single_line_and_structured() {
     let source = read_fixture("err/missing_semi.tess");
-    let outcome = tessc::check_source(&source);
+    let outcome = tessrc::check_source(&source);
     let diagnostic = outcome.diagnostics.first().expect("diagnostic");
 
     let json = diagnostic.to_json("err/missing_semi.tess");
@@ -125,7 +125,7 @@ fn diagnostics_json_is_single_line_and_structured() {
 #[test]
 fn human_render_includes_location_and_caret() {
     let source = read_fixture("err/missing_semi.tess");
-    let outcome = tessc::check_source(&source);
+    let outcome = tessrc::check_source(&source);
     let rendered = outcome
         .diagnostics
         .first()
@@ -148,7 +148,7 @@ fn types_ok_fixtures_pass_semantic_checks() {
             continue;
         }
         let source = fs::read_to_string(&path).expect("read fixture");
-        let outcome = tessc::check_source_full(&source);
+        let outcome = tessrc::check_source_full(&source);
         assert!(
             outcome.diagnostics.is_empty(),
             "{} produced diagnostics: {:?}",
@@ -185,7 +185,7 @@ fn types_err_fixtures_report_expected_codes() {
 
     for (file, expected) in cases {
         let source = read_fixture(file);
-        let outcome = tessc::check_source_full(&source);
+        let outcome = tessrc::check_source_full(&source);
         let codes: Vec<_> = outcome.diagnostics.iter().map(|d| d.code).collect();
         assert!(
             codes.contains(expected),
@@ -198,13 +198,13 @@ fn types_err_fixtures_report_expected_codes() {
 fn full_check_adds_semantic_diagnostics() {
     let source = "fn main() -> Unit {\n    print(missing_name);\n    return;\n}\n";
 
-    let syntax_only = tessc::check_source(source);
+    let syntax_only = tessrc::check_source(source);
     assert!(
         syntax_only.diagnostics.is_empty(),
         "syntax-only check should not report semantic errors"
     );
 
-    let full = tessc::check_source_full(source);
+    let full = tessrc::check_source_full(source);
     assert!(full
         .diagnostics
         .iter()
@@ -213,19 +213,19 @@ fn full_check_adds_semantic_diagnostics() {
 
 #[test]
 fn cli_reports_errors_and_exit_codes() {
-    let ok = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let ok = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("check")
         .arg(fixture("ok/hello.tess"))
         .output()
-        .expect("run tessc");
+        .expect("run tessrc");
     assert_eq!(ok.status.code(), Some(0), "{:?}", ok);
 
-    let err = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let err = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("check")
         .arg("--diagnostics=json")
         .arg(fixture("err/missing_semi.tess"))
         .output()
-        .expect("run tessc");
+        .expect("run tessrc");
     assert_eq!(err.status.code(), Some(1), "{:?}", err);
 
     let stdout = String::from_utf8(err.stdout).expect("utf-8 stdout");
@@ -237,18 +237,18 @@ fn cli_reports_errors_and_exit_codes() {
         );
     }
 
-    let typed = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let typed = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("check")
         .arg(fixture("types/err/undefined_name.tess"))
         .output()
-        .expect("run tessc");
+        .expect("run tessrc");
     assert_eq!(typed.status.code(), Some(1), "{:?}", typed);
 
-    let syntax_only = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let syntax_only = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("check")
         .arg("--syntax-only")
         .arg(fixture("types/err/undefined_name.tess"))
         .output()
-        .expect("run tessc");
+        .expect("run tessrc");
     assert_eq!(syntax_only.status.code(), Some(0), "{:?}", syntax_only);
 }

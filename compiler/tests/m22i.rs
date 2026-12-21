@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::abi;
-use tessc::codegen::{self, CodegenOptions};
-use tessc::obj::elf::{self, DynamicImage};
+use tessrc::abi;
+use tessrc::codegen::{self, CodegenOptions};
+use tessrc::obj::elf::{self, DynamicImage};
 
 fn fixture(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -46,9 +46,9 @@ fn build_math(dist_dir: &Path) -> (PathBuf, String) {
     let lib_section = manifest.lib.clone().expect("lib section");
     let source_path = abi::root_path(&root, &lib_section).expect("root");
     let source = fs::read_to_string(&source_path).expect("read source");
-    let (outcome, table) = tessc::check_source_typed(&source);
+    let (outcome, table) = tessrc::check_source_typed(&source);
     assert!(
-        !tessc::has_errors(&outcome),
+        !tessrc::has_errors(&outcome),
         "source errors: {:?}",
         outcome.diagnostics
     );
@@ -87,7 +87,7 @@ fn build_math(dist_dir: &Path) -> (PathBuf, String) {
 }
 
 fn run_verify(manifest: &Path, library: &Path) -> (i32, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let output = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("abi")
         .arg("verify")
         .arg(manifest)
@@ -97,7 +97,7 @@ fn run_verify(manifest: &Path, library: &Path) -> (i32, String, String) {
         .env("TESS_CC", "/nonexistent/cc")
         .env("TESS_AS", "/nonexistent/as")
         .output()
-        .expect("run tessc");
+        .expect("run tessrc");
     (
         output.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&output.stdout).into_owned(),

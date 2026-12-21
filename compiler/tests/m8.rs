@@ -1,5 +1,5 @@
 //! Integration tests for the bootstrap compiler's M4 toolchain parity:
-//! `tess test/fmt/doc/dap`, directory recursion, `--json-errors` and
+//! `tessc test/fmt/doc/dap`, directory recursion, `--json-errors` and
 //! `--debug` DWARF line tables. Tests needing the self-hosted backend or `lldb-dap`
 //! are skipped when unavailable.
 
@@ -62,8 +62,8 @@ fn build_bootstrap() -> Option<PathBuf> {
     }
     let dir = temp_dir("bootstrap");
     let entry = bootstrap_entry();
-    let executable = dir.join(if cfg!(windows) { "tess.exe" } else { "tess" });
-    let output = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let executable = dir.join(if cfg!(windows) { "tessc.exe" } else { "tessc" });
+    let output = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("build")
         .arg("-o")
         .arg(&executable)
@@ -103,7 +103,7 @@ fn runtime_archive() -> PathBuf {
 }
 
 fn run(exe: &Path, args: &[&std::ffi::OsStr]) -> (i32, String, String) {
-    // `tess test` links through the self-hosted path; point it at the tools
+    // `tessc test` links through the self-hosted path; point it at the tools
     // built for this test binary (v0.5 M24).
     let output = Command::new(exe)
         .args(args)
@@ -163,7 +163,7 @@ fn bootstrap_test_concurrent_suites_do_not_collide() {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn tess test")
+            .expect("spawn tessc test")
     };
     let first = spawn_suite(&first_source);
     let second = spawn_suite(&second_source);
@@ -459,7 +459,7 @@ fn run_with_stdin(exe: &Path, input: &str) -> (i32, String, String) {
 #[test]
 fn bootstrap_std_io_matches_reference() {
     let Some(bootstrap) = bootstrap() else { return };
-    let reference_compiler = Path::new(env!("CARGO_BIN_EXE_tessc"));
+    let reference_compiler = Path::new(env!("CARGO_BIN_EXE_tessrc"));
     let reference = build_fixture(reference_compiler, "run/m8/std_io.tess", "std-io-reference");
     let compiled = build_fixture(bootstrap, "run/m8/std_io.tess", "std-io-bootstrap");
 
@@ -475,7 +475,7 @@ fn bootstrap_std_io_matches_reference() {
 #[test]
 fn bootstrap_dap_completes_initialize_handshake() {
     let Some(exe) = bootstrap() else { return };
-    if tessc::dap::find_lldb_dap().is_none() {
+    if tessrc::dap::find_lldb_dap().is_none() {
         eprintln!("skipping DAP test: lldb-dap not found");
         return;
     }
@@ -485,7 +485,7 @@ fn bootstrap_dap_completes_initialize_handshake() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn tess dap");
+        .expect("spawn tessc dap");
     let body = "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{\"clientID\":\"tess-m8\",\"adapterID\":\"lldb\",\"linesStartAt1\":true,\"columnsStartAt1\":true}}";
     let frame = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
     {

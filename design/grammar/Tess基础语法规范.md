@@ -113,7 +113,7 @@ Tess 的取舍：
    /* 嵌套示例 */
 */
 
-/// 文档注释：紧贴其后的声明，编译进 `tess doc`
+/// 文档注释：紧贴其后的声明，编译进 `tessrc doc`
 /// 支持多行连续 `///`
 ```
 
@@ -781,7 +781,7 @@ pub fn append_all(target: &var [String], items: [String]) -> Unit {
 | R11xx | 动态库运行期 | R1101 库加载失败、R1102 符号缺失、R1103 ABI 不符、R1104 插件 panic、R1105 安全策略拒绝 |
 
 - 错误码稳定且唯一，文档与诊断信息共用同一编号。
-- 链接/工具链错误以退出码 2 结束；`E4020` 表示目标/ABI/链接器能力边界（不支持的目标、缺 runtime 归档、原始 `--link-arg` 等）；`tessc build --link-object <path>`（可重复）是受支持的额外目标文件入口，例如合并 `tessc res` 产出的 COFF `.rsrc` 对象。`E4021` 为 ABI 导出签名边界的保留码，当前版本尚未发射。
+- 链接/工具链错误以退出码 2 结束；`E4020` 表示目标/ABI/链接器能力边界（不支持的目标、缺 runtime 归档、原始 `--link-arg` 等）；`tessrc build --link-object <path>`（可重复）是受支持的额外目标文件入口，例如合并 `tessrc res` 产出的 COFF `.rsrc` 对象。`E4021` 为 ABI 导出签名边界的保留码，当前版本尚未发射。
 - R11xx 不自动 panic，经 `Result<_, Error>` 的 `Error.code` 传播；未处理时由 `main` 按既有结构化错误格式输出。
 - v0.4 名称解析扩展：`E3002`（私有符号）、`E3005`（文件/标准库导入无法解析、重导出）、`E3007`（循环导入）、`E3008`（别名冲突）、`E3009`（标准库模块多根歧义）、`E3010`（公开声明暴露私有类型）、`E3011`（为其他模块类型实现）。
 
@@ -802,7 +802,7 @@ help: convert explicitly with `as` or use a numeric literal
 
 ### 7.3 诊断格式（机器可读）
 
-`tess check --diagnostics=json` 输出 JSON Lines，每行一个诊断：
+`tessrc check --diagnostics=json` 输出 JSON Lines，每行一个诊断：
 
 ```json
 {"code":"E4001","severity":"error","message":"type mismatch in function argument","span":{"file":"src/main.tess","start":{"line":12,"column":18},"end":{"line":12,"column":23}},"notes":[{"kind":"expected","text":"Int"},{"kind":"found","text":"String"}],"fixes":[{"kind":"replace","span":{"line":12,"column":18,"end":23},"text":"3"}]}
@@ -831,13 +831,13 @@ stack:
 
 | 命令 | 作用 |
 | --- | --- |
-| `tess check` | 仅前端检查（词法/语法/类型/借用），不生成代码 |
-| `tess build` | AOT 编译为原生可执行文件；`--debug` 生成 DWARF |
-| `tess run` | 构建并运行；透传程序参数与退出码 |
-| `tess test` | 编译并运行内建 `test` 块 |
-| `tess fmt` | 规范格式化；`--check` 仅检查 |
-| `tess doc` | 从 `///` 生成 HTML/Markdown API 文档 |
-| `tess dap` | 以 DAP（Debug Adapter Protocol）在 stdio 上提供调试服务 |
+| `tessrc check` | 仅前端检查（词法/语法/类型/借用），不生成代码 |
+| `tessrc build` | AOT 编译为原生可执行文件；`--debug` 生成 DWARF |
+| `tessrc run` | 构建并运行；透传程序参数与退出码 |
+| `tessrc test` | 编译并运行内建 `test` 块 |
+| `tessrc fmt` | 规范格式化；`--check` 仅检查 |
+| `tessrc doc` | 从 `///` 生成 HTML/Markdown API 文档 |
+| `tessrc dap` | 以 DAP（Debug Adapter Protocol）在 stdio 上提供调试服务 |
 
 - 断点：基于 DWARF 与行表，任何可执行行均可设断点；支持条件断点与单步。
 - 内建调试原语：
@@ -864,7 +864,7 @@ test "option unwrap" {
 }
 ```
 
-- `tess test` 运行所有 `test` 块；输出 TAP 或 JSON（`--format=json`），便于 AI 解析。
+- `tessrc test` 运行所有 `test` 块；输出 TAP 或 JSON（`--format=json`），便于 AI 解析。
 
 ### 7.6 确定性
 
@@ -1144,7 +1144,7 @@ fn main() -> Unit {
 
 - 编译器：Rust 编写（参考实现）+ Tess 自举实现（`compiler-tess/`）。
 - 后端：自研 MIR + x86-64 代码生成、自研汇编器与 `tess-link` 链接器；不依赖 LLVM/Cranelift。
-- 产物：`tessc`（编译器驱动）、`tess`（统一 CLI：check/build/run/test/fmt/doc/dap），以及 `tess-link`/`tess-objdump`/`tess-res`。
+- 产物：`tessrc`（Rust 参考编译器驱动与统一 CLI：check/build/run/test/fmt/doc/dap）、自举编译器 `tessc`，以及 `tess-link`/`tess-objdump`/`tess-res`。
 - 目标平台：x86_64（Windows x64 与 Linux x86_64）；v0.5 不承诺 aarch64/macOS。
 - 测试：语法一致性测试（golden files）、类型检查单测、端到端 CLI 用例、模糊测试（parser 与 type checker）。
 
@@ -1152,18 +1152,18 @@ fn main() -> Unit {
 
 | 阶段 | 范围 | 验收标准 |
 | --- | --- | --- |
-| **M0 前端骨架** | 词法、语法、AST、诊断框架、`tess check`（仅词法/语法） | 本规范 §4 全部语法可解析；错误码 E1xxx/E2xxx；golden 测试通过 |
-| **M1 类型检查** | 名称解析、HM 推导、泛型、trait 约束、借用检查、E3xxx–E6xxx | §5、§9 示例全部通过 `tess check`；歧义场景给出 E4003 |
-| **M2 原生代码生成** | LLVM 后端核心子集（Int/Bool/String/控制流/函数）、ARC 运行时、`tess build/run` | §9.1–9.3 可编译运行；输出正确退出码 |
-| **M3 完整语言** | struct/enum/match/泛型单态化/trait/Option/Result/`?`；测试运行 | §9.4–9.6 可运行；`tess test` 输出 TAP/JSON |
-| **M4 工具链** | DWARF、panic 结构化报告、DAP、`tess fmt`、`tess doc`、标准库补全 | 可下断点单步；JSON 诊断 schema 稳定；fmt 幂等 |
+| **M0 前端骨架** | 词法、语法、AST、诊断框架、`tessrc check`（仅词法/语法） | 本规范 §4 全部语法可解析；错误码 E1xxx/E2xxx；golden 测试通过 |
+| **M1 类型检查** | 名称解析、HM 推导、泛型、trait 约束、借用检查、E3xxx–E6xxx | §5、§9 示例全部通过 `tessrc check`；歧义场景给出 E4003 |
+| **M2 原生代码生成** | LLVM 后端核心子集（Int/Bool/String/控制流/函数）、ARC 运行时、`tessrc build/run` | §9.1–9.3 可编译运行；输出正确退出码 |
+| **M3 完整语言** | struct/enum/match/泛型单态化/trait/Option/Result/`?`；测试运行 | §9.4–9.6 可运行；`tessrc test` 输出 TAP/JSON |
+| **M4 工具链** | DWARF、panic 结构化报告、DAP、`tessrc fmt`、`tessrc doc`、标准库补全 | 可下断点单步；JSON 诊断 schema 稳定；fmt 幂等 |
 | **M5 性能与自举** | 内联、逃逸分析、COW 优化；用 Tess 重写编译器前端并自举 | 基准达标；自举产物与参考实现输出一致 |
 | **M10–M11（v0.3）** | C ABI 契约、E9001–E9006，cdylib 代码生成与产物 | 头文件/清单确定性；C/Python 可调用；导出符号受限 |
 | **M12A（v0.3）** | `[plugins.*]`、`plugin::<别名>` 合成模块、惰性加载、R1101–R1105、`std::dynlib` | 缺库/缺符号/ABI 不符/panic 均给出 R11xx；检查期不加载 |
 | **M12B（v0.3）** | `source`、`--plugin-mode=dynamic\|static`、static 编入、E9007/E9008 | 同一源码双模式运行一致；dynamic 产 exe+库，static 仅单 exe |
 | **M16（v0.4）** | 规范、README、版本同步至 0.4.1 / 0.4.1.0 | 文档与实现一致；无生成物入库 |
 | **M13–M15（v0.4）** | 文件引入语法、模块图、跨模块名称解析/可见性/类型身份、图感知代码生成与工具链 | 相对路径导入双端可检查/构建/运行；E3002/E3005/E3007/E3008/E3010/E3011 一致 |
-| **M17（v0.4）** | 标准库目录查找：`--stdlib-dir`/`TESS_STDLIB`、`E3009`、`tess stdlib` | 内置优先；未配置根行为不变；多根歧义报错；逻辑路径确定性 |
+| **M17（v0.4）** | 标准库目录查找：`--stdlib-dir`/`TESS_STDLIB`、`E3009`、`tessrc stdlib` | 内置优先；未配置根行为不变；多根歧义报错；逻辑路径确定性 |
 | **M18（v0.5）** | 目标无关 MIR、SSA 校验器、AST→MIR 降级与 `--emit-mir`/`--no-link` | MIR 文本确定性；校验器负例失败闭合；Rust 参考端落地 |
 | **M19（v0.5）** | 自研 x86-64 指令选择、寄存器分配与 AT&T 汇编后端 | Hello/算术/控制流可运行；未支持指令 `E4008` |
 | **M20（v0.5）** | 自研汇编器与 ELF64/COFF x64 目标文件写入、`tess-objdump` | `--emit-obj` 两遍逐字节一致；对象可回读 |

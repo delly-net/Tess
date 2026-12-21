@@ -5,9 +5,9 @@ mod common;
 use std::fs;
 
 use common::*;
-use tessc::check;
-use tessc::codegen::{generate_assembly, CodegenOptions};
-use tessc::module;
+use tessrc::check;
+use tessrc::codegen::{generate_assembly, CodegenOptions};
+use tessrc::module;
 
 fn asm_for(path: &std::path::Path, roots: &module::StdlibRoots) -> String {
     let loaded = module::load_graph(path, roots).expect("load graph");
@@ -64,7 +64,7 @@ fn same_named_functions_do_not_collide() {
 
 #[test]
 fn imported_tests_are_not_run() {
-    let (code, stdout, stderr) = output_of(tessc().arg("test").arg(fixture("ok/tests/main.tess")));
+    let (code, stdout, stderr) = output_of(tessrc().arg("test").arg(fixture("ok/tests/main.tess")));
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("TAP version 13"), "{stdout}");
     assert!(stdout.contains("1..1"), "{stdout}");
@@ -74,7 +74,7 @@ fn imported_tests_are_not_run() {
 
 #[test]
 fn doc_renders_file_imports() {
-    let (code, stdout, stderr) = output_of(tessc().arg("doc").arg(fixture("doc/modules.tess")));
+    let (code, stdout, stderr) = output_of(tessrc().arg("doc").arg(fixture("doc/modules.tess")));
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("## Imports"), "{stdout}");
     assert!(stdout.contains("import \"util.tess\" as util"), "{stdout}");
@@ -94,7 +94,7 @@ fn build_writes_a_deterministic_asm_file() {
     let dir = temp_dir("build");
     let output = dir.join("program");
     let (code, _, stderr) = output_of(
-        tessc()
+        tessrc()
             .arg("build")
             .arg("--emit-asm")
             .arg("-o")
@@ -105,7 +105,7 @@ fn build_writes_a_deterministic_asm_file() {
     let asm = output.with_extension("s");
     let first = fs::read(&asm).expect("read assembly");
     let (code, _, stderr) = output_of(
-        tessc()
+        tessrc()
             .arg("build")
             .arg("--emit-asm")
             .arg("-o")

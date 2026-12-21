@@ -1,6 +1,6 @@
 // Tess runtime — core plugin loader (v0.5 M21I).
 //
-// Compiled by `tessc build-runtime`. Mirrors the M12 plugin runtime of
+// Compiled by `tessrc build-runtime`. Mirrors the M12 plugin runtime of
 // `compiler/src/runtime.c`:
 //
 //   * `tess_plugin_open` caches handles by path, optionally verifies the
@@ -13,7 +13,7 @@
 // Platform calls live in `runtime/platform/linux/plugin_os.s` (dlopen/dlsym/
 // dlerror and the dlsym'd function-pointer thunks). That file is archived as
 // `plugin_os.o`; only programs that reference `tess_plugin_*` pull it, so pure
-// programs keep the libc-free archive path. `tessc link` does not implement
+// programs keep the libc-free archive path. `tessrc link` does not implement
 // dynamic imports yet (M22 follow-up), so plugin-enabled static links report
 // undefined `dlopen`; the default `as`/`cc` path and C probes resolve it.
 //

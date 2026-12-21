@@ -27,39 +27,39 @@ cargo test --test m5 --test m6 --test m7 --test m8 --test m9 --test m10 --test m
 # M10/M11: the Rust reference compiler and the bootstrap compiler must emit
 # byte-identical headers and manifests for the same input. Artifacts are
 # written before linking; the self-hosted path needs no C toolchain.
-tessc="$root/compiler/target/debug/tessc"
-tess="$here/build/tess"
+tessrc="$root/compiler/target/debug/tessrc"
+tessc="$here/build/tessc"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/tess" "$work/rust" "$work/point-tess" "$work/point-rust"
+mkdir -p "$work/tessc" "$work/rust" "$work/point-tess" "$work/point-rust"
 export TESS_LINK="$root/compiler/target/debug/tess-link"
 export TESS_RUNTIME_ARCHIVE="$root/runtime/prebuilt/x86_64-unknown-linux-gnu/libtessrt.a"
 manifest="$root/compiler/tests/fixtures/cdylib/math/tess.toml"
 
-"$tessc" build --lib --manifest "$manifest" -o "$work/rust" >/dev/null || true
-"$tess" build --lib --manifest "$manifest" -o "$work/tess" >/dev/null || true
-cmp "$work/rust/math/math.h" "$work/tess/math/math.h"
-cmp "$work/rust/math/math.tessabi.json" "$work/tess/math/math.tessabi.json"
+"$tessrc" build --lib --manifest "$manifest" -o "$work/rust" >/dev/null || true
+"$tessc" build --lib --manifest "$manifest" -o "$work/tessc" >/dev/null || true
+cmp "$work/rust/math/math.h" "$work/tessc/math/math.h"
+cmp "$work/rust/math/math.tessabi.json" "$work/tessc/math/math.tessabi.json"
 point_manifest="$root/compiler/tests/fixtures/cdylib/point/tess.toml"
-"$tessc" build --lib --manifest "$point_manifest" -o "$work/point-rust" >/dev/null || true
-"$tess" build --lib --manifest "$point_manifest" -o "$work/point-tess" >/dev/null || true
+"$tessrc" build --lib --manifest "$point_manifest" -o "$work/point-rust" >/dev/null || true
+"$tessc" build --lib --manifest "$point_manifest" -o "$work/point-tess" >/dev/null || true
 cmp "$work/point-rust/point/point.h" "$work/point-tess/point/point.h"
 cmp "$work/point-rust/point/point.tessabi.json" "$work/point-tess/point/point.tessabi.json"
 echo "abi artifacts: rust and bootstrap identical"
 
 # Negative fixtures: both compilers must report the same (code, span).
 for case in not_pub string_by_value result_option duplicate_symbol bad_manifest bad_plugin_manifest; do
-    "$tessc" check --lib --manifest "$root/compiler/tests/fixtures/cdylib/err/$case/tess.toml" \
+    "$tessrc" check --lib --manifest "$root/compiler/tests/fixtures/cdylib/err/$case/tess.toml" \
         >"$work/rust.err" 2>&1 || true
-    "$tess" check --lib --manifest "$root/compiler/tests/fixtures/cdylib/err/$case/tess.toml" \
-        >"$work/tess.err" 2>&1 || true
+    "$tessc" check --lib --manifest "$root/compiler/tests/fixtures/cdylib/err/$case/tess.toml" \
+        >"$work/tessc.err" 2>&1 || true
     rust_codes="$(grep -o 'E9[0-9]*' "$work/rust.err" | sort | uniq -c | tr -s ' ')"
-    tess_codes="$(grep -o 'E9[0-9]*' "$work/tess.err" | sort | uniq -c | tr -s ' ')"
-    if [[ "$rust_codes" != "$tess_codes" ]]; then
+    tessc_codes="$(grep -o 'E9[0-9]*' "$work/tessc.err" | sort | uniq -c | tr -s ' ')"
+    if [[ "$rust_codes" != "$tessc_codes" ]]; then
         echo "diagnostic mismatch for $case" >&2
         echo "rust: $rust_codes" >&2
-        echo "tess: $tess_codes" >&2
+        echo "tessc: $tessc_codes" >&2
         exit 1
     fi
 done
@@ -78,8 +78,8 @@ if [[ -z "$python" ]]; then
     echo "python not found; needed to run the ctypes consumer" >&2
     exit 2
 fi
-if [[ -f "$work/tess/math/math.so" ]]; then
-    "$python" "$root/compiler/tests/cdylib_consumer.py" "$work/tess/math/math.so"
+if [[ -f "$work/tessc/math/math.so" ]]; then
+    "$python" "$root/compiler/tests/cdylib_consumer.py" "$work/tessc/math/math.so"
 fi
 if [[ -f "$work/point-tess/point/point.so" ]]; then
     "$python" "$root/compiler/tests/cdylib_consumer_struct.py" "$work/point-tess/point/point.so"
@@ -94,7 +94,7 @@ echo "cdylib python ctypes: bootstrap libraries round-trip ok"
 # host/plugin source in dynamic and static modes. The self-hosted path never
 # invokes an external assembler or compiler, so poison those variables to prove
 # there is no silent fallback (v0.5 M24).
-if [[ -x "$tess" ]]; then
+if [[ -x "$tessc" ]]; then
     cp -r "$root/compiler/tests/fixtures/plugins/dyn" "$work/plugins"
     cp -r "$root/compiler/tests/fixtures/plugins/dyn" "$work/plugins-rust"
     plugin_dir="$work/plugins"
@@ -102,16 +102,16 @@ if [[ -x "$tess" ]]; then
     export TESS_AS="$work/missing-as"
     export TESS_CC="$work/missing-cc"
 
-    ( cd "$plugin_dir" && "$tess" build --manifest tess.toml --plugin-mode=dynamic \
+    ( cd "$plugin_dir" && "$tessc" build --manifest tess.toml --plugin-mode=dynamic \
         host/src/main.tess ) >"$work/plugin-dyn.out" 2>&1 || {
         cat "$work/plugin-dyn.out" >&2
         echo "bootstrap dynamic plugin build failed" >&2
         exit 1
     }
-    ( cd "$plugin_rust_dir" && "$tessc" build --manifest tess.toml --plugin-mode=dynamic \
+    ( cd "$plugin_rust_dir" && "$tessrc" build --manifest tess.toml --plugin-mode=dynamic \
         host/src/main.tess ) >"$work/plugin-dyn-rust.out" 2>&1 || {
         cat "$work/plugin-dyn-rust.out" >&2
-        echo "tessc dynamic plugin build failed" >&2
+        echo "tessrc dynamic plugin build failed" >&2
         exit 1
     }
     dyn_boot="$( cd "$plugin_dir" && ./host/src/main )"
@@ -119,11 +119,11 @@ if [[ -x "$tess" ]]; then
     if [[ "$dyn_boot" != "$dyn_rust" ]]; then
         echo "dynamic plugin output mismatch" >&2
         echo "bootstrap: $dyn_boot" >&2
-        echo "tessc:     $dyn_rust" >&2
+        echo "tessrc:     $dyn_rust" >&2
         exit 1
     fi
 
-    ( cd "$plugin_dir" && "$tess" build --manifest tess.toml --plugin-mode=static \
+    ( cd "$plugin_dir" && "$tessc" build --manifest tess.toml --plugin-mode=static \
         host/src/main.tess -o host_static ) >"$work/plugin-static.out" 2>&1 || {
         cat "$work/plugin-static.out" >&2
         echo "bootstrap static plugin build failed" >&2
@@ -156,7 +156,7 @@ fn main() -> Result<Unit, Error> {
     return ok(());
 }
 TESS
-    ( cd "$plugin_dir" && "$tess" build --manifest tess.toml --plugin-mode=dynamic \
+    ( cd "$plugin_dir" && "$tessc" build --manifest tess.toml --plugin-mode=dynamic \
         host/src/missing.tess -o missing ) >"$work/plugin-missing-build.out" 2>&1 || {
         cat "$work/plugin-missing-build.out" >&2
         echo "missing-library fixture build failed" >&2
@@ -191,9 +191,9 @@ plugin-mode = "static"
 [plugins.math]
 abi = "math.tessabi.json"
 TOML
-    ( cd "$work/plugin-err" && "$tess" build --manifest dynamic.toml --plugin-mode=dynamic \
+    ( cd "$work/plugin-err" && "$tessc" build --manifest dynamic.toml --plugin-mode=dynamic \
         host.tess -o dyn ) >"$work/plugin-err/dyn.log" 2>&1 || true
-    ( cd "$work/plugin-err" && "$tess" build --manifest static.toml \
+    ( cd "$work/plugin-err" && "$tessc" build --manifest static.toml \
         host.tess -o static ) >"$work/plugin-err/static.log" 2>&1 || true
     grep -q 'E9008' "$work/plugin-err/dyn.log" || {
         cat "$work/plugin-err/dyn.log" >&2

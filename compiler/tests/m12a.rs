@@ -40,12 +40,12 @@ fn copy_dir(source: &Path, target: &Path) {
     }
 }
 
-fn tessc(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .args(args)
         .current_dir(dir)
         .output()
-        .expect("run tessc")
+        .expect("run tessrc")
 }
 
 fn run_exe(path: &Path, dir: &Path) -> Output {
@@ -79,7 +79,7 @@ fn dynamic_plugin_calls_and_auto_builds() {
         return;
     }
     let dir = temp_project("calls");
-    let output = tessc(
+    let output = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/main.tess"],
     );
@@ -115,7 +115,7 @@ fn check_does_not_load_plugin() {
     let mut manifest = fs::read_to_string(dir.join("tess.toml")).expect("manifest");
     manifest.push_str("path = \"missing/math.dll\"\n");
     fs::write(dir.join("tess.toml"), manifest).expect("write manifest");
-    let output = tessc(
+    let output = tessrc(
         &dir,
         &["check", "--manifest", "tess.toml", "host/src/main.tess"],
     );
@@ -139,7 +139,7 @@ fn missing_library_reports_r1101() {
             "path = \"missing/math.dll\"",
         );
     fs::write(dir.join("tess.toml"), manifest).expect("write manifest");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/catch.tess"],
     );
@@ -155,7 +155,7 @@ fn abi_version_mismatch_reports_r1103() {
     }
     let dir = temp_project("r1103");
     // Build once so the plugin library and its contract exist.
-    let built = tessc(
+    let built = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/main.tess"],
     );
@@ -183,7 +183,7 @@ fn abi_version_mismatch_reports_r1103() {
     let mut contract = fs::read_to_string(&contract_path).expect("contract");
     contract = contract.replace("\"abiVersion\": 1", "\"abiVersion\": 2");
     fs::write(&contract_path, contract).expect("write contract");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/catch.tess"],
     );
@@ -207,7 +207,7 @@ fn plugin_panic_reports_r1104() {
         return;
     }
     let dir = temp_project("r1104");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/panic.tess"],
     );
@@ -223,7 +223,7 @@ fn dynamic_requires_path_or_source_e9008() {
         .expect("manifest")
         .replace("source = \"math/src/math.tess\"\n", "");
     fs::write(dir.join("tess.toml"), manifest).expect("write manifest");
-    let output = tessc(
+    let output = tessrc(
         &dir,
         &["check", "--manifest", "tess.toml", "host/src/main.tess"],
     );
@@ -260,12 +260,12 @@ fn dynlib_inspection_api() {
         "import std::dynlib;\n\nfn main() -> Result<Unit, Error> {{\n    var module = dynlib::open(\"dist/math/{target}/math.{ext}\")?;\n    let version = dynlib::abi_version(&module)?;\n    print(format(\"{{}}\\n\", version));\n    let has = dynlib::has_symbol(&module, \"tess_math_add\")?;\n    if (has) {{\n        print(\"has\\n\");\n    }}\n    dynlib::close(&var module);\n    return ok(());\n}}\n"
     );
     fs::write(dir.join("host/src/dynlib.tess"), source).expect("write dynlib source");
-    let main_build = tessc(
+    let main_build = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/main.tess"],
     );
     assert!(main_build.status.success(), "plugin build failed");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/dynlib.tess"],
     );
@@ -290,7 +290,7 @@ fn sha256_mismatch_reports_r1105() {
         return;
     }
     let dir = temp_project("r1105");
-    let built = tessc(
+    let built = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/main.tess"],
     );
@@ -313,7 +313,7 @@ fn sha256_mismatch_reports_r1105() {
         "[package]\nname = \"host\"\nversion = \"0.3.0\"\n\n[build]\nplugin-mode = \"dynamic\"\n\n[plugins.math]\nabi = \"math.tessabi.json\"\npath = \"dist/math/{target}/math.{ext}\"\nsha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n"
     );
     fs::write(dir.join("tess.toml"), manifest).expect("write manifest");
-    let build = tessc(
+    let build = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/catch.tess"],
     );

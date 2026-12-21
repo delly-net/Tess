@@ -7,8 +7,8 @@
 # self-hosted compiler. No C source is compiled here.
 #
 # Usage: ./build.sh [--clean]
-# Compiler selection: $TESS_EXE / $TESS, then compiler-tess/build/tess
-# (or tess.exe under MSYS).
+# Compiler selection: $TESS_EXE / $TESS, then compiler-tess/build/tessc
+# (or tessc.exe under MSYS).
 set -eu
 
 cd "$(dirname "$0")"
@@ -32,7 +32,7 @@ done
 
 tess_bin="${TESS_EXE:-${TESS:-}}"
 if [ -z "$tess_bin" ]; then
-    for candidate in "$repo/compiler-tess/build/tess" "$repo/compiler-tess/build/tess.exe"; do
+    for candidate in "$repo/compiler-tess/build/tessc" "$repo/compiler-tess/build/tessc.exe"; do
         if [ -x "$candidate" ]; then
             tess_bin="$candidate"
             break
@@ -52,7 +52,7 @@ if [ -d build ]; then
     rm -rf build
 fi
 
-# Pre-create the output layout (`build/` and `build/tess_clib/`) so tess's
+# Pre-create the output layout (`build/` and `build/tess_clib/`) so tessc's
 # internal mkdir helper (compiler-tess 0.4.2 abi_mkdir) is a no-op. On Windows
 # it can fail when the parent is missing and leave a trailing-space
 # "<package> " directory when `-o` already exists; see build.ps1.

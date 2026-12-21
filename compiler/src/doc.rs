@@ -1,4 +1,4 @@
-//! Documentation generator for `tess doc`.
+//! Documentation generator for `tessrc doc`.
 //!
 //! Documentation comments are `///` lines that sit immediately above a
 //! declaration (a blank line in between breaks the association). The parser

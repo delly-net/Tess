@@ -1,6 +1,6 @@
 // Tess runtime — core filesystem primitives (v0.5 M21E).
 //
-// Compiled by `tessc build-runtime`. Mirrors the `tess_fs_*` functions of
+// Compiled by `tessrc build-runtime`. Mirrors the `tess_fs_*` functions of
 // `compiler/src/runtime.c`, but every operation goes through raw Linux
 // syscalls provided by the platform shim — no libc, no shell:
 //

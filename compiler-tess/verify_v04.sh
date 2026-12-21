@@ -6,7 +6,7 @@
 #
 #   * diagnostics: (code, file basename, 1-based line, column) must match;
 #   * `ok/*` programs must run with the expected stdout;
-#   * standard-library roots, `E3009` ambiguity and `tess stdlib` must agree;
+#   * standard-library roots, `E3009` ambiguity and `tessc stdlib` must agree;
 #   * `--stdlib-dir` must override `TESS_STDLIB` rather than merge with it.
 #
 # Run from compiler-tess/verify.sh after build.sh; needs no Python.
@@ -18,13 +18,13 @@ root="$(dirname "$here")"
 fixtures="$root/compiler/tests/v04_fixtures"
 # Linux naming first; fall back to Windows `.exe` when run from Git Bash so
 # verify.ps1 can share this script.
-tessc="$root/compiler/target/debug/tessc"
+tessrc="$root/compiler/target/debug/tessrc"
+if [[ ! -x "$tessrc" && -x "$tessrc.exe" ]]; then
+    tessrc="$tessrc.exe"
+fi
+tessc="$here/build/tessc"
 if [[ ! -x "$tessc" && -x "$tessc.exe" ]]; then
     tessc="$tessc.exe"
-fi
-tess="$here/build/tess"
-if [[ ! -x "$tess" && -x "$tess.exe" ]]; then
-    tess="$tess.exe"
 fi
 # The bootstrap `run` path (M23C) links through the self-hosted `tess-link`
 # and the prebuilt runtime archive. Resolve both here so this script also works
@@ -80,10 +80,10 @@ check_diagnostics() {
     local path="$1"
     shift
     local rust boot
-    rust="$(diagnostics "$tessc" "$path" "$@")"
-    boot="$(diagnostics "$tess" "$path" "$@")"
+    rust="$(diagnostics "$tessrc" "$path" "$@")"
+    boot="$(diagnostics "$tessc" "$path" "$@")"
     if [[ "$rust" != "$boot" ]]; then
-        failures+=("diagnostics differ for $path"$'\n'"  rust: $rust"$'\n'"  tess: $boot")
+        failures+=("diagnostics differ for $path"$'\n'"  rust: $rust"$'\n'"  tessc: $boot")
     fi
 }
 
@@ -91,18 +91,18 @@ check_run() {
     local name="$1" want="$2"
     local path="$fixtures/ok/$name/main.tess"
     local out rc=0
-    out="$("$tess" run "$path" 2>/dev/null)" || rc=$?
+    out="$("$tessc" run "$path" 2>/dev/null)" || rc=$?
     if [[ $rc -ne 0 || "$out" != "$want" ]]; then
         failures+=("run $name: exit=$rc stdout=$(printf '%q' "$out") want $(printf '%q' "$want")")
     fi
 }
 
-if [[ ! -x "$tessc" ]]; then
-    echo "missing reference compiler: $tessc" >&2
+if [[ ! -x "$tessrc" ]]; then
+    echo "missing reference compiler: $tessrc" >&2
     exit 2
 fi
-if [[ ! -x "$tess" ]]; then
-    echo "missing bootstrap compiler: $tess" >&2
+if [[ ! -x "$tessc" ]]; then
+    echo "missing bootstrap compiler: $tessc" >&2
     exit 2
 fi
 
@@ -131,30 +131,30 @@ check_run types "20 7 5 1"
 check_run diamond "6 7"
 check_run aliases "10"
 
-# `tess stdlib` and CLI-over-env precedence.
+# `tessc stdlib` and CLI-over-env precedence.
 out=""
 rc=0
-out="$("$tess" stdlib --stdlib-dir "$root_a" --stdlib-dir "$root_b" 2>/dev/null)" || rc=$?
+out="$("$tessc" stdlib --stdlib-dir "$root_a" --stdlib-dir "$root_b" 2>/dev/null)" || rc=$?
 if [[ $rc -ne 0 || "$out" != *"stdlib roots (2):"* ]]; then
-    failures+=("tess stdlib roots: $(printf '%q' "$out")")
+    failures+=("tessc stdlib roots: $(printf '%q' "$out")")
 fi
 
 rc=0
-out="$("$tess" stdlib --stdlib-dir "$root_a" --stdlib-dir "$root_b" \
+out="$("$tessc" stdlib --stdlib-dir "$root_a" --stdlib-dir "$root_b" \
     "std::fs" 2>/dev/null)" || rc=$?
 if [[ $rc -ne 0 || "$out" != *"builtin"* ]]; then
-    failures+=("tess stdlib std::fs: $(printf '%q' "$out")")
+    failures+=("tessc stdlib std::fs: $(printf '%q' "$out")")
 fi
 
 rc=0
-out="$("$tess" stdlib --stdlib-dir "$root_a" --stdlib-dir "$root_b" \
+out="$("$tessc" stdlib --stdlib-dir "$root_a" --stdlib-dir "$root_b" \
     "std::dup" 2>/dev/null)" || rc=$?
 if [[ $rc -ne 1 || "$out" != *"ambiguous"* ]]; then
-    failures+=("tess stdlib std::dup: $(printf '%q' "$out")")
+    failures+=("tessc stdlib std::dup: $(printf '%q' "$out")")
 fi
 
 rc=0
-out="$(TESS_STDLIB="$root_b" "$tess" stdlib --stdlib-dir "$root_a" \
+out="$(TESS_STDLIB="$root_b" "$tessc" stdlib --stdlib-dir "$root_a" \
     "std::dup" 2>/dev/null)" || rc=$?
 if [[ $rc -ne 0 || "${out//\\//}" != *"root_a"* ]]; then
     failures+=("CLI should replace TESS_STDLIB: $(printf '%q' "$out")")

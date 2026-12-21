@@ -14,11 +14,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::obj::pe;
-use tessc::obj::{ObjectFile, SectionKind};
+use tessrc::obj::pe;
+use tessrc::obj::{ObjectFile, SectionKind};
 
-fn tessc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 fn repo_runtime() -> PathBuf {
@@ -46,7 +46,7 @@ fn empty_path(dir: &Path) -> PathBuf {
 
 fn self_hosted_command(dir: &Path) -> Command {
     let path = empty_path(dir);
-    let mut command = tessc();
+    let mut command = tessrc();
     command
         .env("PATH", &path)
         .env("TESS_AS", path.join("missing-as"))
@@ -99,7 +99,7 @@ fn build_debug(dir: &Path, name: &str, source: &Path) -> PathBuf {
         .arg(&output)
         .arg(source)
         .status()
-        .expect("run tessc build --debug");
+        .expect("run tessrc build --debug");
     assert!(status.success(), "debug build failed");
     output
 }
@@ -256,7 +256,7 @@ fn non_debug_build_has_no_debug_sections() {
         .arg(&output)
         .arg(&source)
         .status()
-        .expect("run tessc build");
+        .expect("run tessrc build");
     assert!(status.success());
     let bytes = fs::read(&output).expect("read executable");
     let image = pe::read_image(&bytes).expect("read PE image");
@@ -287,7 +287,7 @@ fn emit_obj_debug_carries_coff_debug_sections() {
             .arg(&output)
             .arg(&source)
             .status()
-            .expect("run tessc --emit-obj --debug");
+            .expect("run tessrc --emit-obj --debug");
         assert!(status.success());
         outputs.push(output);
     }
@@ -346,7 +346,7 @@ fn debug_test_subcommand_runs() {
         .arg("--debug")
         .arg(&source)
         .output()
-        .expect("run tessc test --debug");
+        .expect("run tessrc test --debug");
     assert!(
         output.status.success(),
         "stdout: {} stderr: {}",

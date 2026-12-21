@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use tessc::link::{self, LinkOptions};
+use tessrc::link::{self, LinkOptions};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -18,7 +18,7 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<u8, String> {
     let mut options = LinkOptions {
-        target: tessc::plugin::target_triple().to_string(),
+        target: tessrc::plugin::target_triple().to_string(),
         ..LinkOptions::default()
     };
     let mut index = 0;

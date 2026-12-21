@@ -4,7 +4,7 @@
 //! The first M23D slice turns the already-reachable self-build into a
 //! repeatable acceptance criterion:
 //!
-//! * `tessc` builds `compiler-tess` (stage1).
+//! * `tessrc` builds `compiler-tess` (stage1).
 //! * stage1 builds the same module graph (stage2) and the two binaries must be
 //!   byte-identical.
 //! * stage2 builds the module graph again (stage3); stage2 and stage3 must be
@@ -81,8 +81,8 @@ fn entry_point() -> PathBuf {
 /// Build stage1 (`compiler-tess`) with the Rust reference compiler.
 fn build_stage1() -> PathBuf {
     let dir = temp_dir("stage1");
-    let output = dir.join("tess");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    let output = dir.join("tessc");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
     command
         .arg("build")
         .arg("-o")
@@ -90,7 +90,7 @@ fn build_stage1() -> PathBuf {
         .arg(entry_point())
         .env("PATH", "");
     let result = memguard::output_limited(&mut command, memory_cap_mb())
-        .expect("run tessc build");
+        .expect("run tessrc build");
     assert!(
         result.status.success(),
         "stage1 build failed:\n{}{}",
@@ -99,10 +99,10 @@ fn build_stage1() -> PathBuf {
     );
     // The self-hosted link path consumes the prebuilt runtime archive; refresh
     // it so stage2/stage3 link against the same runtime as stage1.
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
     command.arg("build-runtime");
     let result = memguard::output_limited(&mut command, memory_cap_mb())
-        .expect("run tessc build-runtime");
+        .expect("run tessrc build-runtime");
     assert!(
         result.status.success(),
         "runtime build failed:\n{}{}",
@@ -220,7 +220,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, stage2_version, "stage1/stage2 version mismatch");
     assert_eq!(stage2_version, stage3_version, "stage2/stage3 version mismatch");
     assert!(
-        stage1_version.contains("0.5.170.0"),
+        stage1_version.contains("0.5.171.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -441,7 +441,7 @@ fn bootstrap_cdylib(compiler: &Path, name: &str, dist: &Path, extra: &[&str]) ->
 
 fn reference_cdylib(name: &str, dist: &Path, extra: &[&str]) -> Output {
     fs::create_dir_all(dist.join(name)).expect("create cdylib dist dir");
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("build")
         .arg("--lib")
         .arg("--emit-asm")
@@ -496,7 +496,7 @@ fn bootstrap_cdylib_matches_reference_and_verifies() {
 
         // The bootstrap-produced manifest and library pass the static ABI
         // check (exports, hash, ABI version).
-        let verify = Command::new(env!("CARGO_BIN_EXE_tessc"))
+        let verify = Command::new(env!("CARGO_BIN_EXE_tessrc"))
             .arg("abi")
             .arg("verify")
             .arg(boot_dist.join(name).join(format!("{name}.tessabi.json")))
@@ -597,7 +597,7 @@ fn bootstrap_plugin_build(
 }
 
 fn reference_plugin_build(project: &Path, source: &Path, extra: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
     command
         .arg("build")
         .arg("--manifest")

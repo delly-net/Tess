@@ -10,7 +10,7 @@ pub struct Token {
     pub var end: Int,
 }
 
-/// A comment preserved for the source formatter (`tess fmt`).
+/// A comment preserved for the source formatter (`tessc fmt`).
 pub struct Comment {
     pub var text: String,
     pub var line: Int,

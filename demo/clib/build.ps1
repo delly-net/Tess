@@ -6,10 +6,10 @@
 # Usage:
 #   .\build.ps1
 #   .\build.ps1 -Clean
-#   .\build.ps1 -Tess C:\path\to\tess.exe
-#   $env:TESS_EXE = 'C:\path\to\tess.exe'
+#   .\build.ps1 -Tess C:\path\to\tessc.exe
+#   $env:TESS_EXE = 'C:\path\to\tessc.exe'
 #
-# Compiler selection: -Tess / TESS_EXE / TESS, then compiler-tess/build/tess.exe.
+# Compiler selection: -Tess / TESS_EXE / TESS, then compiler-tess/build/tessc.exe.
 # The script exits with 2 when no Tess compiler is found.
 [CmdletBinding()]
 param(
@@ -36,7 +36,7 @@ try {
     elseif ($env:TESS) {
         $candidates += $env:TESS
     }
-    $candidates += (Join-Path $repo 'compiler-tess/build/tess.exe')
+    $candidates += (Join-Path $repo 'compiler-tess/build/tessc.exe')
 
     $tessExe = $null
     foreach ($candidate in $candidates) {
@@ -69,19 +69,19 @@ try {
         exit 2
     }
 
-    # Pre-create the output layout (`build/` and `build/tess_clib/`). tess 0.4.2
+    # Pre-create the output layout (`build/` and `build/tess_clib/`). tessc 0.4.2
     # creates them itself through `cmd /c mkdir "<dir>"`, which fails when the
-    # parent directory is missing (tess then reports
+    # parent directory is missing (tessc then reports
     # "cannot write .../build/tess_abi.h") and leaves a trailing-space
     # "<package> " directory when the `-o` directory already exists. Creating
-    # them up front makes tess's abi_mkdir a no-op.
+    # them up front makes tessc's abi_mkdir a no-op.
     $packageDir = Join-Path $buildDir 'tess_clib'
     New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
 
     $manifest = Join-Path $root 'tess.toml'
     & $tessExe build --lib --manifest $manifest -o $buildDir
     if ($LASTEXITCODE -ne 0) {
-        [Console]::Error.WriteLine("error: tess build --lib failed with exit code $LASTEXITCODE")
+        [Console]::Error.WriteLine("error: tessc build --lib failed with exit code $LASTEXITCODE")
         exit $LASTEXITCODE
     }
 

@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn tessc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 fn repo_runtime() -> PathBuf {
@@ -45,7 +45,7 @@ fn empty_path(dir: &Path) -> PathBuf {
 }
 
 fn self_hosted_command(path: &Path) -> Command {
-    let mut command = tessc();
+    let mut command = tessrc();
     command
         .env("PATH", path)
         .env("TESS_AS", path.join("missing-as"))
@@ -93,7 +93,7 @@ fn default_build_and_run_use_the_self_hosted_linker() {
         .arg(&executable)
         .arg(&source)
         .output()
-        .expect("run tessc build");
+        .expect("run tessrc build");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
@@ -124,7 +124,7 @@ fn default_test_runs_without_cc_or_as() {
         .arg("test")
         .arg(fixture("test/ok.tess"))
         .output()
-        .expect("run tessc test");
+        .expect("run tessrc test");
     let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "test failed: {stderr}");
@@ -136,7 +136,7 @@ fn default_test_runs_without_cc_or_as() {
         .arg("test")
         .arg(fixture("test/fail.tess"))
         .output()
-        .expect("run tessc test");
+        .expect("run tessrc test");
     let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(output.status.code(), Some(1));
@@ -157,7 +157,7 @@ fn default_build_is_deterministic() {
             .arg(output)
             .arg(fixture("ok/hello.tess"))
             .output()
-            .expect("run tessc build");
+            .expect("run tessrc build");
         assert!(
             result.status.success(),
             "build failed: {}",
@@ -185,7 +185,7 @@ fn runtime_archive_is_built_on_demand() {
     .expect("write source");
     let executable = dir.join("app");
 
-    let mut command = tessc();
+    let mut command = tessrc();
     command
         .env("PATH", empty_path(&dir))
         .env("TESS_AS", dir.join("missing-as"))
@@ -197,7 +197,7 @@ fn runtime_archive_is_built_on_demand() {
         .arg(&executable)
         .arg(&source)
         .output()
-        .expect("run tessc build");
+        .expect("run tessrc build");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "build failed: {stderr}");
 

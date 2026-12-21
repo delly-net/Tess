@@ -1,6 +1,6 @@
 // Tess runtime — core command-line helpers (v0.5 M21E).
 //
-// Compiled by `tessc build-runtime`. Mirrors the `tess_cli_*` /
+// Compiled by `tessrc build-runtime`. Mirrors the `tess_cli_*` /
 // `tess_test_index` / `tess_exit` functions of `compiler/src/runtime.c`,
 // reading argc/argv/envp from the platform shim instead of libc:
 //

@@ -46,8 +46,8 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn tessc() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessc"));
+fn tessrc() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
     // The self-hosted path must not need external assemblers or compilers.
     command.env("PATH", "");
     command
@@ -66,15 +66,15 @@ fn bootstrap_compiler() -> &'static Path {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
     BUILT.get_or_init(|| {
         let dir = temp_dir("bootstrap");
-        let output = dir.join("tess");
+        let output = dir.join("tessc");
         let entry = repo_root()
             .join("compiler-tess")
             .join("src")
             .join("90_main.tess");
-        let mut command = tessc();
+        let mut command = tessrc();
         command.arg("build").arg("-o").arg(&output).arg(&entry);
         let result = memguard::output_limited(&mut command, memory_cap_mb())
-            .expect("run tessc build");
+            .expect("run tessrc build");
         assert!(
             result.status.success(),
             "bootstrap build failed:\n{}{}",
@@ -83,10 +83,10 @@ fn bootstrap_compiler() -> &'static Path {
         );
         // Building the bootstrap also refreshes the runtime archive; make
         // sure it exists for the self-hosted link test.
-        let mut command = tessc();
+        let mut command = tessrc();
         command.arg("build-runtime");
         let result = memguard::output_limited(&mut command, memory_cap_mb())
-            .expect("run tessc build-runtime");
+            .expect("run tessrc build-runtime");
         assert!(
             result.status.success(),
             "runtime build failed:\n{}{}",
@@ -182,7 +182,7 @@ fn logical_operators_short_circuit() {
     .expect("write fixture");
 
     let app = dir.join("app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&app)
@@ -224,7 +224,7 @@ fn builtin_std_cli_path_and_string_run() {
     .expect("write fixture");
 
     let app = dir.join("app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&app)
@@ -263,10 +263,10 @@ fn build_driver(driver: &str, output: &Path) {
         .join("compiler-tess")
         .join("tests")
         .join(driver);
-    let mut command = tessc();
+    let mut command = tessrc();
     command.arg("build").arg("-o").arg(output).arg(&path);
     let result = memguard::output_limited(&mut command, memory_cap_mb())
-        .expect("run tessc build");
+        .expect("run tessrc build");
     assert!(
         result.status.success(),
         "driver build failed:\n{}{}",
@@ -286,23 +286,23 @@ fn run_driver(driver: &Path) -> String {
 }
 
 /// Reference test-mode assembly through the library API (`lower_test_program`
-/// + `emit_test_program`), which is the exact chain `tessc test` uses.
+/// + `emit_test_program`), which is the exact chain `tessrc test` uses.
 fn reference_test_asm(source: &str, target: &str) -> String {
-    let (outcome, table) = tessc::check_source_typed(source);
+    let (outcome, table) = tessrc::check_source_typed(source);
     assert!(
         outcome.diagnostics.is_empty(),
         "frontend diagnostics: {:?}",
         outcome.diagnostics
     );
-    let program = tessc::lower::lower_test_program(&outcome.program, &table, target)
+    let program = tessrc::lower::lower_test_program(&outcome.program, &table, target)
         .expect("reference test lowering succeeds");
     let test_count = outcome
         .program
         .decls
         .iter()
-        .filter(|decl| matches!(decl, tessc::ast::Decl::Test(_)))
+        .filter(|decl| matches!(decl, tessrc::ast::Decl::Test(_)))
         .count();
-    tessc::backend::x86_64::emit_test_program_with_source(&program, false, test_count, "ok.tess")
+    tessrc::backend::x86_64::emit_test_program_with_source(&program, false, test_count, "ok.tess")
         .expect("reference test emission succeeds")
 }
 
@@ -357,11 +357,11 @@ fn bootstrap_test_tap_matches_reference() {
         .arg(&fixture)
         .output()
         .expect("run bootstrap test");
-    let reference = tessc()
+    let reference = tessrc()
         .arg("test")
         .arg(&fixture)
         .output()
-        .expect("run tessc test");
+        .expect("run tessrc test");
 
     assert_eq!(
         String::from_utf8_lossy(&boot.stdout),
@@ -382,11 +382,11 @@ fn bootstrap_test_failure_reports_and_continues() {
         .arg(&fixture)
         .output()
         .expect("run bootstrap test");
-    let reference = tessc()
+    let reference = tessrc()
         .arg("test")
         .arg(&fixture)
         .output()
-        .expect("run tessc test");
+        .expect("run tessrc test");
 
     assert_eq!(boot.status.code(), Some(1));
     assert_eq!(
@@ -407,7 +407,7 @@ fn bootstrap_test_selector_rejects_unknown_case() {
     build_driver("m23c_test_driver.tess", &driver);
     let assembly = run_driver(&driver);
 
-    let object = tessc::asm::assemble(&assembly, tessc::obj::ObjectFormat::Elf64)
+    let object = tessrc::asm::assemble(&assembly, tessrc::obj::ObjectFormat::Elf64)
         .expect("assemble bootstrap test assembly");
     let object_path = dir.join("tests.o");
     fs::write(&object_path, object.write().expect("write object")).expect("write object");
@@ -511,7 +511,7 @@ fn bootstrap_build_runtime_is_deterministic_and_complete() {
     let second_bytes = fs::read(&second).expect("read second archive");
     assert_eq!(first_bytes, second_bytes, "build-runtime output must be deterministic");
 
-    let members = tessc::obj::archive::read_archive(&first_bytes).expect("parse archive");
+    let members = tessrc::obj::archive::read_archive(&first_bytes).expect("parse archive");
     let mut names: Vec<String> = members.iter().map(|member| member.name.clone()).collect();
     names.sort();
     let expected: Vec<String> = [
@@ -545,7 +545,7 @@ fn bootstrap_build_runtime_is_deterministic_and_complete() {
             "member {} is not an ELF object",
             member.name
         );
-        tessc::obj::ObjectFile::parse(&member.data)
+        tessrc::obj::ObjectFile::parse(&member.data)
             .unwrap_or_else(|error| panic!("member {} does not parse: {error}", member.name));
     }
 }
@@ -749,13 +749,13 @@ fn emit_obj_with(compiler: &Path, source: &Path, dir: &Path, stem: &str) -> Vec<
 
 fn reference_asm(source: &Path) -> String {
     let text = fs::read_to_string(source).expect("read fixture source");
-    let (outcome, table) = tessc::check_source_typed(&text);
+    let (outcome, table) = tessrc::check_source_typed(&text);
     assert!(
         outcome.diagnostics.is_empty(),
         "frontend diagnostics: {:?}",
         outcome.diagnostics
     );
-    let program = tessc::lower::lower_program(&outcome.program, &table, "x86_64-unknown-linux-gnu")
+    let program = tessrc::lower::lower_program(&outcome.program, &table, "x86_64-unknown-linux-gnu")
         .expect("reference lowering succeeds");
     // v0.5 M24 fourth slice: CLI builds carry panic instrumentation, so the
     // expectation must use the same instrumented emitter and source name.
@@ -763,7 +763,7 @@ fn reference_asm(source: &Path) -> String {
         .file_name()
         .expect("fixture file name")
         .to_string_lossy();
-    tessc::backend::x86_64::emit_program_with_source(&program, false, &source_file)
+    tessrc::backend::x86_64::emit_program_with_source(&program, false, &source_file)
         .expect("reference emission succeeds")
 }
 
@@ -787,19 +787,19 @@ fn arrays_fixture() -> PathBuf {
 }
 
 /// Reference assembly for an arbitrary target through the library API. The
-/// `tessc` CLI only builds for the host, so Win64 expectations come from the
+/// `tessrc` CLI only builds for the host, so Win64 expectations come from the
 /// same frontend/lowering/backend chain the CLI uses (M23C fifth slice).
 fn reference_asm_for_target(source: &Path, target: &str) -> String {
     let text = fs::read_to_string(source).expect("read fixture source");
-    let (outcome, table) = tessc::check_source_typed(&text);
+    let (outcome, table) = tessrc::check_source_typed(&text);
     assert!(
         outcome.diagnostics.is_empty(),
         "frontend diagnostics: {:?}",
         outcome.diagnostics
     );
-    let program = tessc::lower::lower_program(&outcome.program, &table, target)
+    let program = tessrc::lower::lower_program(&outcome.program, &table, target)
         .expect("reference lowering succeeds");
-    tessc::backend::x86_64::emit_program_with_source(&program, false, "fixture.tess")
+    tessrc::backend::x86_64::emit_program_with_source(&program, false, "fixture.tess")
         .expect("reference emission succeeds")
 }
 
@@ -835,7 +835,7 @@ fn bootstrap_format_range_mir_matches_reference() {
     let dir = temp_dir("format-range-mir");
     let source = basics_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for format/range fixture");
 }
 
@@ -858,7 +858,7 @@ fn bootstrap_format_range_runs() {
     assert_eq!(output, "5 13\n");
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -894,7 +894,7 @@ fn bootstrap_char_literal_matches_and_runs() {
     .expect("write char fixture");
 
     let actual_mir = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected_mir = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected_mir = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual_mir, expected_mir, "bootstrap MIR differs for char fixture");
 
     let actual_asm = emit_asm_with(compiler, &source, &dir, "boot-asm");
@@ -924,7 +924,7 @@ fn bootstrap_array_mir_matches_reference() {
     let dir = temp_dir("array-mir");
     let source = arrays_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for array fixture");
 }
 
@@ -956,7 +956,7 @@ fn bootstrap_array_runs() {
     assert_eq!(output, "80 3 true b 10\n");
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -1078,7 +1078,7 @@ fn bootstrap_struct_mir_matches_reference() {
     let dir = temp_dir("struct-mir");
     let source = structs_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for struct fixture");
 }
 
@@ -1111,7 +1111,7 @@ fn bootstrap_struct_runs() {
     assert_eq!(output, "3 4 5 7 9\n");
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -1162,7 +1162,7 @@ fn bootstrap_enum_mir_matches_reference() {
     let dir = temp_dir("enum-mir");
     let source = enums_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for enum fixture");
 }
 
@@ -1195,7 +1195,7 @@ fn bootstrap_enum_runs() {
     assert_eq!(output, "5 23 0 7\n");
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -1288,7 +1288,7 @@ fn bootstrap_nested_enum_mir_matches_reference() {
     let dir = temp_dir("nested-enum-mir");
     let source = nested_enum_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for nested enum fixture");
 }
 
@@ -1321,7 +1321,7 @@ fn bootstrap_nested_enum_runs() {
     assert_eq!(output, "yes 3\nempty\npair 4 5\nname x\n");
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -1415,7 +1415,7 @@ fn bootstrap_float_char_mir_matches_reference() {
     let dir = temp_dir("float-char-mir");
     let source = float_char_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for the float/char fixture");
 }
 
@@ -1457,7 +1457,7 @@ fn bootstrap_float_char_runs() {
     );
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -1508,7 +1508,7 @@ fn bootstrap_option_result_mir_matches_reference() {
     let dir = temp_dir("option-result-mir");
     let source = option_result_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for Option/Result fixture");
 }
 
@@ -1544,7 +1544,7 @@ fn bootstrap_option_result_runs() {
     assert_eq!(output, "value=42\n8 0 18\n");
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -1679,7 +1679,7 @@ fn bootstrap_option_methods_mir_matches_reference() {
     let dir = temp_dir("option-methods-mir");
     let source = option_methods_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for Option/Result methods fixture");
 }
 
@@ -1715,7 +1715,7 @@ fn bootstrap_option_methods_runs() {
     assert_eq!(output, "true false true\n5\ntrue false true\n7 4\nhi\n");
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -1804,7 +1804,7 @@ fn bootstrap_array_methods_mir_matches_reference() {
     let dir = temp_dir("array-methods-mir");
     let source = arrays_methods_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for array-methods fixture");
 }
 
@@ -1842,7 +1842,7 @@ fn bootstrap_array_methods_runs() {
     assert_eq!(output, expected);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -1893,7 +1893,7 @@ fn bootstrap_compound_index_assign_mir_matches_reference() {
     let dir = temp_dir("compound-index-assign-mir");
     let source = compound_index_assign_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for compound index assignment fixture"
@@ -1938,7 +1938,7 @@ fn bootstrap_compound_index_assign_runs() {
     assert_eq!(output, "1 25 3\n4 25 2\n4 5 0\n15\n1.75\n253\n");
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -1992,7 +1992,7 @@ fn bootstrap_index_assign_mir_matches_reference() {
     let dir = temp_dir("index-assign-mir");
     let source = index_assign_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for index assignment fixture");
 }
 
@@ -2028,7 +2028,7 @@ fn bootstrap_index_assign_runs() {
     assert_eq!(output, "1 20 3\n1 21 5\na z\n");
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -2081,7 +2081,7 @@ fn bootstrap_string_methods_mir_matches_reference() {
     let dir = temp_dir("string-methods-mir");
     let source = string_methods_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for String methods fixture");
 }
 
@@ -2119,7 +2119,7 @@ fn bootstrap_string_methods_runs() {
     assert_eq!(output, expected);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -2206,7 +2206,7 @@ fn bootstrap_std_calls_mir_matches_reference() {
     let dir = temp_dir("std-calls-mir");
     let source = std_calls_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for std calls fixture");
 }
 
@@ -2244,7 +2244,7 @@ fn bootstrap_std_calls_runs() {
     assert_eq!(output, expected);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -2296,7 +2296,7 @@ fn bootstrap_std_fs_mir_matches_reference() {
     let dir = temp_dir("std-fs-mir");
     let source = std_fs_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for std::fs fixture");
 }
 
@@ -2367,7 +2367,7 @@ fn bootstrap_std_fs_runs() {
     let reference_dir = dir.join("reference");
     fs::create_dir_all(&reference_dir).expect("create reference run dir");
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -2422,7 +2422,7 @@ fn bootstrap_std_process_mir_matches_reference() {
     let dir = temp_dir("std-process-mir");
     let source = std_process_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for std::process fixture"
@@ -2497,7 +2497,7 @@ fn bootstrap_std_process_runs() {
     let reference_dir = dir.join("reference");
     fs::create_dir_all(&reference_dir).expect("create reference run dir");
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -2552,7 +2552,7 @@ fn bootstrap_std_dynlib_mir_matches_reference() {
     let dir = temp_dir("std-dynlib-mir");
     let source = std_dynlib_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for std::dynlib fixture"
@@ -2626,7 +2626,7 @@ fn bootstrap_std_dynlib_runs() {
     let reference_dir = dir.join("reference");
     fs::create_dir_all(&reference_dir).expect("create reference run dir");
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -2698,7 +2698,7 @@ fn bootstrap_std_io_mir_matches_reference() {
     let dir = temp_dir("std-io-mir");
     let source = std_io_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for std::io fixture");
 }
 
@@ -2768,7 +2768,7 @@ fn bootstrap_std_io_runs() {
     let reference_dir = dir.join("reference");
     fs::create_dir_all(&reference_dir).expect("create reference run dir");
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -2821,7 +2821,7 @@ fn bootstrap_std_vec_mir_matches_reference() {
     let dir = temp_dir("std-vec-mir");
     let source = std_vec_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for std::vec fixture");
 }
 
@@ -2861,7 +2861,7 @@ fn bootstrap_std_vec_runs() {
     assert_eq!(output, expected);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -2916,7 +2916,7 @@ fn bootstrap_std_map_mir_matches_reference() {
     let dir = temp_dir("std-map-mir");
     let source = std_map_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for std::map fixture");
 }
 
@@ -2955,7 +2955,7 @@ fn bootstrap_std_map_runs() {
     assert_eq!(output, STD_MAP_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -3111,7 +3111,7 @@ fn bootstrap_std_map_methods_mir_matches_reference() {
     let dir = temp_dir("std-map-methods-mir");
     let source = std_map_methods_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the Map method fixture"
@@ -3153,7 +3153,7 @@ fn bootstrap_std_map_methods_runs() {
     assert_eq!(output, STD_MAP_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -3255,7 +3255,7 @@ fn bootstrap_std_map_strings_mir_matches_reference() {
     let dir = temp_dir("std-map-strings-mir");
     let source = std_map_strings_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the Map string fixture"
@@ -3298,7 +3298,7 @@ fn bootstrap_std_map_strings_runs() {
     assert_eq!(output, STD_MAP_STRINGS_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -3362,7 +3362,7 @@ fn bootstrap_std_json_mir_matches_reference() {
     let dir = temp_dir("std-json-mir");
     let source = std_json_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the json fixture"
@@ -3404,7 +3404,7 @@ fn bootstrap_std_json_runs() {
     assert_eq!(output, STD_JSON_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -3516,7 +3516,7 @@ fn bootstrap_generic_impl_methods_mir_matches_reference() {
     let dir = temp_dir("generic-impl-methods-mir");
     let source = generic_impl_methods_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the generic impl method fixture"
@@ -3559,7 +3559,7 @@ fn bootstrap_generic_impl_methods_runs() {
     assert_eq!(output, GENERIC_IMPL_METHODS_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -3621,7 +3621,7 @@ fn bootstrap_trait_default_methods_mir_matches_reference() {
     let dir = temp_dir("trait-default-methods-mir");
     let source = trait_default_methods_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the trait default methods fixture"
@@ -3664,7 +3664,7 @@ fn bootstrap_trait_default_methods_runs() {
     assert_eq!(output, TRAIT_DEFAULT_METHODS_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -3710,7 +3710,7 @@ fn bootstrap_generic_trait_impl_mir_matches_reference() {
     let dir = temp_dir("generic-trait-impl-mir");
     let source = generic_trait_impl_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the generic trait impl fixture"
@@ -3753,7 +3753,7 @@ fn bootstrap_generic_trait_impl_runs() {
     assert_eq!(output, GENERIC_TRAIT_IMPL_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -3862,7 +3862,7 @@ fn bootstrap_generic_struct_impl_mir_matches_reference() {
     let dir = temp_dir("generic-struct-impl-mir");
     let source = generic_struct_impl_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the generic struct/impl fixture"
@@ -3905,7 +3905,7 @@ fn bootstrap_generic_struct_impl_runs() {
     assert_eq!(output, GENERIC_STRUCT_IMPL_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -3996,7 +3996,7 @@ fn bootstrap_generic_enum_mir_matches_reference() {
     let source = generic_enum_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
     let expected = emit_mir_with(
-        Path::new(env!("CARGO_BIN_EXE_tessc")),
+        Path::new(env!("CARGO_BIN_EXE_tessrc")),
         &source,
         &dir,
         "ref",
@@ -4069,7 +4069,7 @@ fn bootstrap_generic_enum_runs() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), expected_stdout);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -4133,7 +4133,7 @@ fn bootstrap_impl_methods_mir_matches_reference() {
     let source = impl_methods_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
     let expected = emit_mir_with(
-        Path::new(env!("CARGO_BIN_EXE_tessc")),
+        Path::new(env!("CARGO_BIN_EXE_tessrc")),
         &source,
         &dir,
         "ref",
@@ -4184,7 +4184,7 @@ fn bootstrap_impl_methods_runs() {
     assert_eq!(boot_stdout, expected_stdout);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -4228,7 +4228,7 @@ fn bootstrap_impl_cross_module_mir_matches_reference() {
     let source = impl_cross_module_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
     let expected = emit_mir_with(
-        Path::new(env!("CARGO_BIN_EXE_tessc")),
+        Path::new(env!("CARGO_BIN_EXE_tessrc")),
         &source,
         &dir,
         "ref",
@@ -4246,7 +4246,7 @@ fn bootstrap_impl_cross_module_asm_matches_reference() {
     let source = impl_cross_module_fixture();
     let actual = emit_asm_with(compiler, &source, &dir, "boot");
     let expected = emit_asm_with(
-        Path::new(env!("CARGO_BIN_EXE_tessc")),
+        Path::new(env!("CARGO_BIN_EXE_tessrc")),
         &source,
         &dir,
         "ref",
@@ -4268,7 +4268,7 @@ fn bootstrap_impl_cross_module_runs() {
     assert_eq!(boot_stdout, expected_stdout);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -4319,7 +4319,7 @@ fn bootstrap_ref_receivers_mir_matches_reference() {
     let source = ref_receivers_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
     let expected = emit_mir_with(
-        Path::new(env!("CARGO_BIN_EXE_tessc")),
+        Path::new(env!("CARGO_BIN_EXE_tessrc")),
         &source,
         &dir,
         "ref",
@@ -4367,7 +4367,7 @@ fn bootstrap_ref_receivers_runs() {
     assert_eq!(boot_stdout, expected_stdout);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -4411,7 +4411,7 @@ fn bootstrap_arg_hints_mir_matches_reference() {
     let source = arg_hints_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
     let expected = emit_mir_with(
-        Path::new(env!("CARGO_BIN_EXE_tessc")),
+        Path::new(env!("CARGO_BIN_EXE_tessrc")),
         &source,
         &dir,
         "ref",
@@ -4459,7 +4459,7 @@ fn bootstrap_arg_hints_runs() {
     assert_eq!(boot_stdout, expected_stdout);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -4515,7 +4515,7 @@ fn bootstrap_utf8_strings_mir_matches_reference() {
     let dir = temp_dir("utf8-mir");
     let source = utf8_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for the UTF-8 fixture");
 }
 
@@ -4551,7 +4551,7 @@ fn bootstrap_utf8_strings_obj_matches_reference() {
     let dir = temp_dir("utf8-obj");
     let source = utf8_fixture();
     let actual = emit_obj_with(compiler, &source, &dir, "boot");
-    let expected = emit_obj_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_obj_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap object differs for the UTF-8 fixture");
 }
 
@@ -4605,7 +4605,7 @@ fn bootstrap_array_get_mir_matches_reference() {
     let dir = temp_dir("array-get-mir");
     let source = array_get_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for the array get fixture");
 }
 
@@ -4663,7 +4663,7 @@ fn bootstrap_int_min_mir_matches_reference() {
     let dir = temp_dir("int-min-mir");
     let source = int_min_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for the Int64 boundary fixture");
 }
 
@@ -4750,7 +4750,7 @@ fn bootstrap_corpus_gap_fixtures_run() {
         assert_eq!(output, *expected, "bootstrap output differs for `{relative}`");
 
         let reference_app = dir.join(format!("ref-{index}"));
-        let build = tessc()
+        let build = tessrc()
             .arg("build")
             .arg("-o")
             .arg(&reference_app)
@@ -4841,7 +4841,7 @@ fn bootstrap_lambda_mir_matches_reference() {
     let dir = temp_dir("lambda-mir");
     let source = lambdas_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap MIR differs for lambda fixture");
 }
 
@@ -4877,7 +4877,7 @@ fn bootstrap_lambda_obj_matches_reference() {
     let dir = temp_dir("lambda-obj");
     let source = lambdas_fixture();
     let actual = emit_obj_with(compiler, &source, &dir, "boot");
-    let expected = emit_obj_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_obj_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(actual, expected, "bootstrap object differs for lambda fixture");
 }
 
@@ -4890,7 +4890,7 @@ fn bootstrap_lambda_runs() {
     assert_eq!(output, "42\n10\n42\n11\nunsafe\n");
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -4957,7 +4957,7 @@ fn bootstrap_generic_mono_mir_matches_reference() {
     let dir = temp_dir("generic-mono-mir");
     let source = generic_mono_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for generic monomorphisation fixture"
@@ -4996,7 +4996,7 @@ fn bootstrap_generic_mono_obj_matches_reference() {
     let dir = temp_dir("generic-mono-obj");
     let source = generic_mono_fixture();
     let actual = emit_obj_with(compiler, &source, &dir, "boot");
-    let expected = emit_obj_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_obj_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap object differs for generic monomorphisation fixture"
@@ -5013,7 +5013,7 @@ fn bootstrap_generic_trait_corpus_runs() {
         assert_eq!(output, "daily: 12 lines\n", "{module}/generic_trait output");
 
         let reference_app = dir.join("reference-app");
-        let build = tessc()
+        let build = tessrc()
             .arg("build")
             .arg("-o")
             .arg(&reference_app)
@@ -5071,7 +5071,7 @@ fn capturing_lambda_fails_closed() {
     )
     .expect("write capture fixture");
 
-    let reference = Command::new(env!("CARGO_BIN_EXE_tessc"))
+    let reference = Command::new(env!("CARGO_BIN_EXE_tessrc"))
         .arg("build")
         .arg("--emit-mir")
         .arg("--no-link")
@@ -5144,7 +5144,7 @@ fn bootstrap_map_reclaim_mir_matches_reference() {
     let dir = temp_dir("map-reclaim-mir");
     let source = map_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the map reclamation fixture"
@@ -5187,7 +5187,7 @@ fn bootstrap_map_reclaim_runs() {
     assert_eq!(output, MAP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -5291,7 +5291,7 @@ fn bootstrap_agg_map_reclaim_mir_matches_reference() {
     let dir = temp_dir("agg-map-reclaim-mir");
     let source = agg_map_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the aggregate map reclamation fixture"
@@ -5334,7 +5334,7 @@ fn bootstrap_agg_map_reclaim_runs() {
     assert_eq!(output, AGG_MAP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -5440,7 +5440,7 @@ fn bootstrap_nested_agg_map_reclaim_mir_matches_reference() {
     let dir = temp_dir("nested-agg-map-reclaim-mir");
     let source = nested_agg_map_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the nested aggregate map reclamation fixture"
@@ -5483,7 +5483,7 @@ fn bootstrap_nested_agg_map_reclaim_runs() {
     assert_eq!(output, NESTED_AGG_MAP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -5594,7 +5594,7 @@ fn bootstrap_agg_array_map_reclaim_mir_matches_reference() {
     let dir = temp_dir("agg-array-map-reclaim-mir");
     let source = agg_array_map_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the aggregate array map reclamation fixture"
@@ -5637,7 +5637,7 @@ fn bootstrap_agg_array_map_reclaim_runs() {
     assert_eq!(output, AGG_ARRAY_MAP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -5749,7 +5749,7 @@ fn bootstrap_struct_enum_object_reclaim_mir_matches_reference() {
     let dir = temp_dir("struct-enum-object-reclaim-mir");
     let source = struct_enum_object_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the struct/enum object reclamation fixture"
@@ -5792,7 +5792,7 @@ fn bootstrap_struct_enum_object_reclaim_runs() {
     assert_eq!(output, STRUCT_ENUM_OBJECT_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -5906,7 +5906,7 @@ fn bootstrap_option_result_object_reclaim_mir_matches_reference() {
     let dir = temp_dir("option-result-object-reclaim-mir");
     let source = option_result_object_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the Option/Result object reclamation fixture"
@@ -5951,7 +5951,7 @@ fn bootstrap_option_result_object_reclaim_runs() {
     assert_eq!(output, OPTION_RESULT_OBJECT_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -6062,7 +6062,7 @@ fn bootstrap_array_shell_reclaim_mir_matches_reference() {
     let dir = temp_dir("array-shell-reclaim-mir");
     let source = array_shell_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the array shell reclamation fixture"
@@ -6105,7 +6105,7 @@ fn bootstrap_array_shell_reclaim_runs() {
     assert_eq!(output, ARRAY_SHELL_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -6216,7 +6216,7 @@ fn bootstrap_param_shell_reclaim_mir_matches_reference() {
     let dir = temp_dir("param-shell-reclaim-mir");
     let source = param_shell_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the parameter shell reclamation fixture"
@@ -6259,7 +6259,7 @@ fn bootstrap_param_shell_reclaim_runs() {
     assert_eq!(output, PARAM_SHELL_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -6365,7 +6365,7 @@ fn bootstrap_iter_shell_reclaim_mir_matches_reference() {
     let dir = temp_dir("iter-shell-reclaim-mir");
     let source = iter_shell_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the iteration shell reclamation fixture"
@@ -6408,7 +6408,7 @@ fn bootstrap_iter_shell_reclaim_runs() {
     assert_eq!(output, ITER_SHELL_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -6519,7 +6519,7 @@ fn bootstrap_arg_shell_reclaim_mir_matches_reference() {
     let dir = temp_dir("arg-shell-reclaim-mir");
     let source = arg_shell_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the argument shell reclamation fixture"
@@ -6562,7 +6562,7 @@ fn bootstrap_arg_shell_reclaim_runs() {
     assert_eq!(output, ARG_SHELL_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -6674,7 +6674,7 @@ fn bootstrap_nested_shell_reclaim_mir_matches_reference() {
     let dir = temp_dir("nested-shell-reclaim-mir");
     let source = nested_shell_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the nested shell reclamation fixture"
@@ -6717,7 +6717,7 @@ fn bootstrap_nested_shell_reclaim_runs() {
     assert_eq!(output, NESTED_SHELL_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -6829,7 +6829,7 @@ fn bootstrap_struct_enum_array_shell_reclaim_mir_matches_reference() {
     let dir = temp_dir("struct-enum-array-shell-reclaim-mir");
     let source = struct_enum_array_shell_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the struct/enum array shell reclamation fixture"
@@ -6877,7 +6877,7 @@ fn bootstrap_struct_enum_array_shell_reclaim_runs() {
     assert_eq!(output, STRUCT_ENUM_ARRAY_SHELL_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -6984,7 +6984,7 @@ fn bootstrap_nested_struct_array_shell_reclaim_mir_matches_reference() {
     let dir = temp_dir("nested-struct-array-shell-reclaim-mir");
     let source = nested_struct_array_shell_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the nested struct array shell reclamation fixture"
@@ -7032,7 +7032,7 @@ fn bootstrap_nested_struct_array_shell_reclaim_runs() {
     assert_eq!(output, NESTED_STRUCT_ARRAY_SHELL_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -7138,7 +7138,7 @@ fn bootstrap_nested_object_reclaim_mir_matches_reference() {
     let dir = temp_dir("nested-object-reclaim-mir");
     let source = nested_object_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the nested object reclamation fixture"
@@ -7186,7 +7186,7 @@ fn bootstrap_nested_object_reclaim_runs() {
     assert_eq!(output, NESTED_OBJECT_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -7289,7 +7289,7 @@ fn bootstrap_deep_nested_object_reclaim_mir_matches_reference() {
     let dir = temp_dir("deep-nested-object-reclaim-mir");
     let source = deep_nested_object_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the deep nested object reclamation fixture"
@@ -7337,7 +7337,7 @@ fn bootstrap_deep_nested_object_reclaim_runs() {
     assert_eq!(output, DEEP_NESTED_OBJECT_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -7444,7 +7444,7 @@ fn bootstrap_nested_object_reassign_mir_matches_reference() {
     let dir = temp_dir("nested-object-reassign-mir");
     let source = nested_object_reassign_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the nested object reassignment fixture"
@@ -7492,7 +7492,7 @@ fn bootstrap_nested_object_reassign_runs() {
     assert_eq!(output, NESTED_OBJECT_REASSIGN_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -7606,7 +7606,7 @@ fn bootstrap_nested_field_reassign_mir_matches_reference() {
     let dir = temp_dir("nested-object-reassign-mir");
     let source = nested_field_reassign_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the nested field reassignment fixture"
@@ -7654,7 +7654,7 @@ fn bootstrap_nested_field_reassign_runs() {
     assert_eq!(output, NESTED_FIELD_REASSIGN_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -7769,7 +7769,7 @@ fn bootstrap_nested_field_path_reassign_mir_matches_reference() {
     let dir = temp_dir("nested-field-path-reassign-mir");
     let source = nested_field_path_reassign_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the nested field path reassignment fixture"
@@ -7817,7 +7817,7 @@ fn bootstrap_nested_field_path_reassign_runs() {
     assert_eq!(output, NESTED_FIELD_PATH_REASSIGN_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -7931,7 +7931,7 @@ fn bootstrap_nested_field_escape_mir_matches_reference() {
     let dir = temp_dir("nested-field-escape-mir");
     let source = nested_field_escape_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the nested field escape fixture"
@@ -7979,7 +7979,7 @@ fn bootstrap_nested_field_escape_runs() {
     assert_eq!(output, NESTED_FIELD_ESCAPE_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -8093,7 +8093,7 @@ fn bootstrap_match_payload_escape_mir_matches_reference() {
     let dir = temp_dir("match-payload-escape-mir");
     let source = match_payload_escape_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the match payload escape fixture"
@@ -8141,7 +8141,7 @@ fn bootstrap_match_payload_escape_runs() {
     assert_eq!(output, MATCH_PAYLOAD_ESCAPE_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -8255,7 +8255,7 @@ fn bootstrap_borrow_root_escape_mir_matches_reference() {
     let dir = temp_dir("borrow-root-escape-mir");
     let source = borrow_root_escape_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the borrow root escape fixture"
@@ -8303,7 +8303,7 @@ fn bootstrap_borrow_root_escape_runs() {
     assert_eq!(output, BORROW_ROOT_ESCAPE_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -8418,7 +8418,7 @@ fn bootstrap_payload_extract_escape_mir_matches_reference() {
     let dir = temp_dir("payload-extract-escape-mir");
     let source = payload_extract_escape_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the payload extract escape fixture"
@@ -8466,7 +8466,7 @@ fn bootstrap_payload_extract_escape_runs() {
     assert_eq!(output, PAYLOAD_EXTRACT_ESCAPE_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -8580,7 +8580,7 @@ fn bootstrap_call_arg_escape_mir_matches_reference() {
     let dir = temp_dir("call-arg-escape-mir");
     let source = call_arg_escape_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the call arg escape fixture"
@@ -8628,7 +8628,7 @@ fn bootstrap_call_arg_escape_runs() {
     assert_eq!(output, CALL_ARG_ESCAPE_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -8742,7 +8742,7 @@ fn bootstrap_container_escape_mir_matches_reference() {
     let dir = temp_dir("container-escape-mir");
     let source = container_escape_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the container escape fixture"
@@ -8790,7 +8790,7 @@ fn bootstrap_container_escape_runs() {
     assert_eq!(output, CONTAINER_ESCAPE_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -8905,7 +8905,7 @@ fn bootstrap_nested_field_write_escape_mir_matches_reference() {
     let dir = temp_dir("nested-field-write-escape-mir");
     let source = nested_field_write_escape_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the nested field write escape fixture"
@@ -8953,7 +8953,7 @@ fn bootstrap_nested_field_write_escape_runs() {
     assert_eq!(output, NESTED_FIELD_WRITE_ESCAPE_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -9068,7 +9068,7 @@ fn bootstrap_copy_field_escape_mir_matches_reference() {
     let dir = temp_dir("copy-field-escape-mir");
     let source = copy_field_escape_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the copy field escape fixture"
@@ -9116,7 +9116,7 @@ fn bootstrap_copy_field_escape_runs() {
     assert_eq!(output, COPY_FIELD_ESCAPE_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -9230,7 +9230,7 @@ fn bootstrap_map_field_projection_escape_mir_matches_reference() {
     let dir = temp_dir("map-field-projection-escape-mir");
     let source = map_field_projection_escape_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the map field projection escape fixture"
@@ -9278,7 +9278,7 @@ fn bootstrap_map_field_projection_escape_runs() {
     assert_eq!(output, MAP_FIELD_PROJECTION_ESCAPE_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -9391,7 +9391,7 @@ fn bootstrap_generic_call_arg_escape_mir_matches_reference() {
     let dir = temp_dir("generic-call-arg-escape-mir");
     let source = generic_call_arg_escape_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the generic call argument escape fixture"
@@ -9439,7 +9439,7 @@ fn bootstrap_generic_call_arg_escape_runs() {
     assert_eq!(output, GENERIC_CALL_ARG_ESCAPE_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -9552,7 +9552,7 @@ fn bootstrap_array_field_return_mir_matches_reference() {
     let dir = temp_dir("array-field-return-mir");
     let source = array_field_return_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the array field return fixture"
@@ -9600,7 +9600,7 @@ fn bootstrap_array_field_return_runs() {
     assert_eq!(output, ARRAY_FIELD_RETURN_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -9714,7 +9714,7 @@ fn bootstrap_array_payload_return_mir_matches_reference() {
     let dir = temp_dir("array-payload-return-mir");
     let source = array_payload_return_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the array payload return fixture"
@@ -9762,7 +9762,7 @@ fn bootstrap_array_payload_return_runs() {
     assert_eq!(output, ARRAY_PAYLOAD_RETURN_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -9874,7 +9874,7 @@ fn bootstrap_call_array_shell_reclaim_mir_matches_reference() {
     let dir = temp_dir("call-array-shell-reclaim-mir");
     let source = call_array_shell_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the call array shell reclaim fixture"
@@ -9922,7 +9922,7 @@ fn bootstrap_call_array_shell_reclaim_runs() {
     assert_eq!(output, CALL_ARRAY_SHELL_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -10034,7 +10034,7 @@ fn bootstrap_indirect_call_array_shell_reclaim_mir_matches_reference() {
     let dir = temp_dir("indirect-call-array-shell-reclaim-mir");
     let source = indirect_call_array_shell_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the indirect call array shell reclaim fixture"
@@ -10082,7 +10082,7 @@ fn bootstrap_indirect_call_array_shell_reclaim_runs() {
     assert_eq!(output, INDIRECT_CALL_ARRAY_SHELL_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -10195,7 +10195,7 @@ fn bootstrap_payload_extract_array_shell_reclaim_mir_matches_reference() {
     let dir = temp_dir("payload-extract-array-shell-reclaim-mir");
     let source = payload_extract_array_shell_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the payload extract array shell reclaim fixture"
@@ -10243,7 +10243,7 @@ fn bootstrap_payload_extract_array_shell_reclaim_runs() {
     assert_eq!(output, PAYLOAD_EXTRACT_ARRAY_SHELL_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -10356,7 +10356,7 @@ fn bootstrap_payload_extract_clone_shell_reclaim_mir_matches_reference() {
     let dir = temp_dir("payload-extract-clone-shell-reclaim-mir");
     let source = payload_extract_clone_shell_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the payload extract clone shell reclaim fixture"
@@ -10404,7 +10404,7 @@ fn bootstrap_payload_extract_clone_shell_reclaim_runs() {
     assert_eq!(output, PAYLOAD_EXTRACT_CLONE_SHELL_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -10517,7 +10517,7 @@ fn bootstrap_discarded_array_shell_reclaim_mir_matches_reference() {
     let dir = temp_dir("discarded-array-shell-reclaim-mir");
     let source = discarded_array_shell_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the discarded array shell reclaim fixture"
@@ -10565,7 +10565,7 @@ fn bootstrap_discarded_array_shell_reclaim_runs() {
     assert_eq!(output, DISCARDED_ARRAY_SHELL_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -10679,7 +10679,7 @@ fn bootstrap_discarded_object_temp_reclaim_mir_matches_reference() {
     let dir = temp_dir("discarded-object-temp-reclaim-mir");
     let source = discarded_object_temp_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the discarded object temp reclaim fixture"
@@ -10727,7 +10727,7 @@ fn bootstrap_discarded_object_temp_reclaim_runs() {
     assert_eq!(output, DISCARDED_OBJECT_TEMP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -10841,7 +10841,7 @@ fn bootstrap_discarded_payload_object_reclaim_mir_matches_reference() {
     let dir = temp_dir("discarded-payload-object-reclaim-mir");
     let source = discarded_payload_object_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the discarded payload object reclaim fixture"
@@ -10889,7 +10889,7 @@ fn bootstrap_discarded_payload_object_reclaim_runs() {
     assert_eq!(output, DISCARDED_PAYLOAD_OBJECT_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -11005,7 +11005,7 @@ fn bootstrap_discarded_payload_enum_temp_reclaim_mir_matches_reference() {
     let dir = temp_dir("discarded-payload-enum-temp-reclaim-mir");
     let source = discarded_payload_enum_temp_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the discarded payload enum temp reclaim fixture"
@@ -11053,7 +11053,7 @@ fn bootstrap_discarded_payload_enum_temp_reclaim_runs() {
     assert_eq!(output, DISCARDED_PAYLOAD_ENUM_TEMP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -11168,7 +11168,7 @@ fn bootstrap_discarded_payload_map_reclaim_mir_matches_reference() {
     let dir = temp_dir("discarded-payload-map-reclaim-mir");
     let source = discarded_payload_map_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the discarded payload map reclaim fixture"
@@ -11216,7 +11216,7 @@ fn bootstrap_discarded_payload_map_reclaim_runs() {
     assert_eq!(output, DISCARDED_PAYLOAD_MAP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -11331,7 +11331,7 @@ fn bootstrap_payload_extract_map_binding_reclaim_mir_matches_reference() {
     let dir = temp_dir("payload-extract-map-binding-reclaim-mir");
     let source = payload_extract_map_binding_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the payload extract map binding reclaim fixture"
@@ -11379,7 +11379,7 @@ fn bootstrap_payload_extract_map_binding_reclaim_runs() {
     assert_eq!(output, PAYLOAD_EXTRACT_MAP_BINDING_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -11494,7 +11494,7 @@ fn bootstrap_call_arg_map_temp_reclaim_mir_matches_reference() {
     let dir = temp_dir("call-arg-map-temp-reclaim-mir");
     let source = call_arg_map_temp_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the call arg map temp reclaim fixture"
@@ -11542,7 +11542,7 @@ fn bootstrap_call_arg_map_temp_reclaim_runs() {
     assert_eq!(output, CALL_ARG_MAP_TEMP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -11657,7 +11657,7 @@ fn bootstrap_method_receiver_map_temp_reclaim_mir_matches_reference() {
     let dir = temp_dir("method-receiver-map-temp-reclaim-mir");
     let source = method_receiver_map_temp_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the method receiver map temp reclaim fixture"
@@ -11705,7 +11705,7 @@ fn bootstrap_method_receiver_map_temp_reclaim_runs() {
     assert_eq!(output, METHOD_RECEIVER_MAP_TEMP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -11819,7 +11819,7 @@ fn bootstrap_chained_payload_receiver_enum_reclaim_mir_matches_reference() {
     let dir = temp_dir("chained-payload-receiver-enum-reclaim-mir");
     let source = chained_payload_receiver_enum_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the chained payload receiver enum reclaim fixture"
@@ -11867,7 +11867,7 @@ fn bootstrap_chained_payload_receiver_enum_reclaim_runs() {
     assert_eq!(output, CHAINED_PAYLOAD_RECEIVER_ENUM_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -11980,7 +11980,7 @@ fn bootstrap_method_result_map_temp_reclaim_mir_matches_reference() {
     let dir = temp_dir("method-result-map-temp-reclaim-mir");
     let source = method_result_map_temp_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the method result map temp reclaim fixture"
@@ -12028,7 +12028,7 @@ fn bootstrap_method_result_map_temp_reclaim_runs() {
     assert_eq!(output, METHOD_RESULT_MAP_TEMP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -12142,7 +12142,7 @@ fn bootstrap_binding_payload_enum_reclaim_mir_matches_reference() {
     let dir = temp_dir("binding-payload-enum-reclaim-mir");
     let source = binding_payload_enum_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the binding payload enum reclaim fixture"
@@ -12190,7 +12190,7 @@ fn bootstrap_binding_payload_enum_reclaim_runs() {
     assert_eq!(output, BINDING_PAYLOAD_ENUM_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -12302,7 +12302,7 @@ fn bootstrap_array_receiver_temp_reclaim_mir_matches_reference() {
     let dir = temp_dir("array-receiver-temp-reclaim-mir");
     let source = array_receiver_temp_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the array receiver temp reclaim fixture"
@@ -12350,7 +12350,7 @@ fn bootstrap_array_receiver_temp_reclaim_runs() {
     assert_eq!(output, ARRAY_RECEIVER_TEMP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -12463,7 +12463,7 @@ fn bootstrap_array_mut_receiver_temp_reclaim_mir_matches_reference() {
     let dir = temp_dir("array-mut-receiver-temp-reclaim-mir");
     let source = array_mut_receiver_temp_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the array mut receiver temp reclaim fixture"
@@ -12511,7 +12511,7 @@ fn bootstrap_array_mut_receiver_temp_reclaim_runs() {
     assert_eq!(output, ARRAY_MUT_RECEIVER_TEMP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -12624,7 +12624,7 @@ fn bootstrap_array_get_receiver_temp_reclaim_mir_matches_reference() {
     let dir = temp_dir("array-get-receiver-temp-reclaim-mir");
     let source = array_get_receiver_temp_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the array get receiver temp reclaim fixture"
@@ -12672,7 +12672,7 @@ fn bootstrap_array_get_receiver_temp_reclaim_runs() {
     assert_eq!(output, ARRAY_GET_RECEIVER_TEMP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -12786,7 +12786,7 @@ fn bootstrap_array_get_agg_receiver_temp_reclaim_mir_matches_reference() {
     let dir = temp_dir("array-get-agg-receiver-temp-reclaim-mir");
     let source = array_get_agg_receiver_temp_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the array get agg receiver temp reclaim fixture"
@@ -12834,7 +12834,7 @@ fn bootstrap_array_get_agg_receiver_temp_reclaim_runs() {
     assert_eq!(output, ARRAY_GET_AGG_RECEIVER_TEMP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -12949,7 +12949,7 @@ fn bootstrap_array_get_map_receiver_temp_reclaim_mir_matches_reference() {
     let dir = temp_dir("array-get-map-receiver-temp-reclaim-mir");
     let source = array_get_map_receiver_temp_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the array get map receiver temp reclaim fixture"
@@ -12997,7 +12997,7 @@ fn bootstrap_array_get_map_receiver_temp_reclaim_runs() {
     assert_eq!(output, ARRAY_GET_MAP_RECEIVER_TEMP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -13112,7 +13112,7 @@ fn bootstrap_array_get_map_agg_receiver_temp_reclaim_mir_matches_reference() {
     let dir = temp_dir("array-get-map-agg-receiver-temp-reclaim-mir");
     let source = array_get_map_agg_receiver_temp_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the array get map agg receiver temp reclaim fixture"
@@ -13160,7 +13160,7 @@ fn bootstrap_array_get_map_agg_receiver_temp_reclaim_runs() {
     assert_eq!(output, ARRAY_GET_MAP_AGG_RECEIVER_TEMP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -13277,7 +13277,7 @@ fn bootstrap_array_get_nested_receiver_temp_reclaim_mir_matches_reference() {
     let dir = temp_dir("array-get-nested-receiver-temp-reclaim-mir");
     let source = array_get_nested_receiver_temp_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the array get nested receiver temp reclaim fixture"
@@ -13325,7 +13325,7 @@ fn bootstrap_array_get_nested_receiver_temp_reclaim_runs() {
     assert_eq!(output, ARRAY_GET_NESTED_RECEIVER_TEMP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -13441,7 +13441,7 @@ fn bootstrap_array_get_json_receiver_temp_reclaim_mir_matches_reference() {
     let dir = temp_dir("array-get-json-receiver-temp-reclaim-mir");
     let source = array_get_json_receiver_temp_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the array get JSON receiver temp reclaim fixture"
@@ -13489,7 +13489,7 @@ fn bootstrap_array_get_json_receiver_temp_reclaim_runs() {
     assert_eq!(output, ARRAY_GET_JSON_RECEIVER_TEMP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -13605,7 +13605,7 @@ fn bootstrap_nested_array_element_temp_reclaim_mir_matches_reference() {
     let dir = temp_dir("nested-array-element-temp-reclaim-mir");
     let source = nested_array_element_temp_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the nested array element temp reclaim fixture"
@@ -13653,7 +13653,7 @@ fn bootstrap_nested_array_element_temp_reclaim_runs() {
     assert_eq!(output, NESTED_ARRAY_ELEMENT_TEMP_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -13769,7 +13769,7 @@ fn bootstrap_map_new_len_infer_reclaim_mir_matches_reference() {
     let dir = temp_dir("map-new-len-infer-reclaim-mir");
     let source = map_new_len_infer_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the Map::new().len() inference fixture"
@@ -13817,7 +13817,7 @@ fn bootstrap_map_new_len_infer_reclaim_runs() {
     assert_eq!(output, MAP_NEW_LEN_INFER_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -13912,7 +13912,7 @@ fn map_new_len_inference_keeps_unannotated_binding_e4003() {
          }\n",
     )
     .expect("write negative Map inference fixture");
-    let reference = tessc()
+    let reference = tessrc()
         .arg("check")
         .arg(&source)
         .output()
@@ -13980,7 +13980,7 @@ fn bootstrap_fn_object_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("fn-object-return-reclaim-mir");
     let source = fn_object_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the function-returned object reclaim fixture"
@@ -14028,7 +14028,7 @@ fn bootstrap_fn_object_return_reclaim_runs() {
     assert_eq!(output, FN_OBJECT_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -14141,7 +14141,7 @@ fn bootstrap_try_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("try-fresh-return-reclaim-mir");
     let source = try_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the try fresh-return reclaim fixture"
@@ -14189,7 +14189,7 @@ fn bootstrap_try_fresh_return_reclaim_runs() {
     assert_eq!(output, TRY_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -14305,7 +14305,7 @@ fn bootstrap_payload_object_reclaim_mir_matches_reference() {
     let dir = temp_dir("payload-object-reclaim-mir");
     let source = payload_object_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the payload object reclaim fixture"
@@ -14353,7 +14353,7 @@ fn bootstrap_payload_object_reclaim_runs() {
     assert_eq!(output, PAYLOAD_OBJECT_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -14465,7 +14465,7 @@ fn bootstrap_trait_default_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("trait-default-fresh-return-reclaim-mir");
     let source = trait_default_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the trait default fresh return reclaim fixture"
@@ -14513,7 +14513,7 @@ fn bootstrap_trait_default_fresh_return_reclaim_runs() {
     assert_eq!(output, TRAIT_DEFAULT_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -14624,7 +14624,7 @@ fn bootstrap_generic_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("generic-fresh-return-reclaim-mir");
     let source = generic_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the generic fresh return reclaim fixture"
@@ -14672,7 +14672,7 @@ fn bootstrap_generic_fresh_return_reclaim_runs() {
     assert_eq!(output, GENERIC_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -14783,7 +14783,7 @@ fn bootstrap_generic_impl_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("generic-impl-fresh-return-reclaim-mir");
     let source = generic_impl_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the generic impl fresh return reclaim fixture"
@@ -14831,7 +14831,7 @@ fn bootstrap_generic_impl_fresh_return_reclaim_runs() {
     assert_eq!(output, GENERIC_IMPL_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -14942,7 +14942,7 @@ fn bootstrap_local_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("local-fresh-return-reclaim-mir");
     let source = local_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the local fresh return reclaim fixture"
@@ -14990,7 +14990,7 @@ fn bootstrap_local_fresh_return_reclaim_runs() {
     assert_eq!(output, LOCAL_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -15101,7 +15101,7 @@ fn bootstrap_field_receiver_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("field-receiver-fresh-return-reclaim-mir");
     let source = field_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the field receiver fresh return reclaim fixture"
@@ -15149,7 +15149,7 @@ fn bootstrap_field_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, FIELD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -15259,7 +15259,7 @@ fn bootstrap_index_receiver_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("index_receiver-fresh-return-reclaim-mir");
     let source = index_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the index_receiver fresh return reclaim fixture"
@@ -15307,7 +15307,7 @@ fn bootstrap_index_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, INDEX_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -15417,7 +15417,7 @@ fn bootstrap_call_return_receiver_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("call_return_receiver-fresh-return-reclaim-mir");
     let source = call_return_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the call_return_receiver fresh return reclaim fixture"
@@ -15465,7 +15465,7 @@ fn bootstrap_call_return_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, CALL_RETURN_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -15577,7 +15577,7 @@ fn bootstrap_payload_receiver_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("payload_receiver-fresh-return-reclaim-mir");
     let source = payload_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the payload_receiver fresh return reclaim fixture"
@@ -15625,7 +15625,7 @@ fn bootstrap_payload_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, PAYLOAD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -15734,7 +15734,7 @@ fn bootstrap_loop_match_binding_receiver_fresh_return_reclaim_mir_matches_refere
     let dir = temp_dir("loop_match_binding_receiver-fresh-return-reclaim-mir");
     let source = loop_match_binding_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the loop_match_binding_receiver fresh return reclaim fixture"
@@ -15782,7 +15782,7 @@ fn bootstrap_loop_match_binding_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, LOOP_MATCH_BINDING_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -15900,7 +15900,7 @@ fn bootstrap_option_sugar_enum_ctor_receiver_fresh_return_reclaim_mir_matches_re
     let dir = temp_dir("option_sugar_enum_ctor_receiver-fresh-return-reclaim-mir");
     let source = option_sugar_enum_ctor_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the option_sugar_enum_ctor_receiver fresh return reclaim fixture"
@@ -15950,7 +15950,7 @@ fn bootstrap_option_sugar_enum_ctor_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, OPTION_SUGAR_ENUM_CTOR_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -16070,7 +16070,7 @@ fn bootstrap_try_operator_receiver_fresh_return_reclaim_mir_matches_reference(
     let dir = temp_dir("try_operator_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = try_operator_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the try_operator_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -16120,7 +16120,7 @@ fn bootstrap_try_operator_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, TRY_OPERATOR_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -16239,7 +16239,7 @@ fn bootstrap_reference_receiver_fresh_return_reclaim_mir_matches_reference(
     let dir = temp_dir("reference_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = reference_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the reference_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -16289,7 +16289,7 @@ fn bootstrap_reference_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, REFERENCE_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -16405,7 +16405,7 @@ fn bootstrap_unit_variant_path_receiver_fresh_return_reclaim_mir_matches_referen
     let dir = temp_dir("unit_variant_path_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = unit_variant_path_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the unit_variant_path_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -16455,7 +16455,7 @@ fn bootstrap_unit_variant_path_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, UNIT_VARIANT_PATH_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -16571,7 +16571,7 @@ fn bootstrap_self_type_receiver_fresh_return_reclaim_mir_matches_reference(
     let dir = temp_dir("self_type_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = self_type_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the self_type_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -16621,7 +16621,7 @@ fn bootstrap_self_type_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, SELF_TYPE_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -16735,7 +16735,7 @@ fn bootstrap_generic_receiver_fresh_return_reclaim_mir_matches_reference(
     let dir = temp_dir("generic_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = generic_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the generic_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -16785,7 +16785,7 @@ fn bootstrap_generic_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, GENERIC_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -16899,7 +16899,7 @@ fn bootstrap_alias_receiver_fresh_return_reclaim_mir_matches_reference(
     let dir = temp_dir("alias_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = alias_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the alias_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -16949,7 +16949,7 @@ fn bootstrap_alias_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, ALIAS_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -17066,7 +17066,7 @@ fn bootstrap_array_method_receiver_fresh_return_reclaim_mir_matches_reference(
     let dir = temp_dir("array_method_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = array_method_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the array method receiver fresh return reclaim fixture"
@@ -17116,7 +17116,7 @@ fn bootstrap_array_method_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, ARRAY_METHOD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -17233,7 +17233,7 @@ fn bootstrap_generic_enum_constructor_receiver_fresh_return_reclaim_mir_matches_
     let dir = temp_dir("generic_enum_constructor_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = generic_enum_constructor_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the generic enum constructor receiver fresh return reclaim fixture"
@@ -17283,7 +17283,7 @@ fn bootstrap_generic_enum_constructor_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, GENERIC_ENUM_CONSTRUCTOR_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -17400,7 +17400,7 @@ fn bootstrap_method_generic_receiver_fresh_return_reclaim_mir_matches_reference(
     let dir = temp_dir("method_generic_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = method_generic_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the method generic receiver fresh return reclaim fixture"
@@ -17450,7 +17450,7 @@ fn bootstrap_method_generic_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, METHOD_GENERIC_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -17561,7 +17561,7 @@ fn bootstrap_generic_fn_receiver_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("generic_fn_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = generic_fn_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the generic_fn_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -17609,7 +17609,7 @@ fn bootstrap_generic_fn_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, GENERIC_FN_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -17718,7 +17718,7 @@ fn bootstrap_generic_struct_literal_receiver_fresh_return_reclaim_mir_matches_re
     let dir = temp_dir("generic_struct_literal_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = generic_struct_literal_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the generic_struct_literal_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -17766,7 +17766,7 @@ fn bootstrap_generic_struct_literal_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, GENERIC_STRUCT_LITERAL_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -17875,7 +17875,7 @@ fn bootstrap_impl_generic_static_receiver_fresh_return_reclaim_mir_matches_refer
     let dir = temp_dir("impl_generic_static_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = impl_generic_static_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the impl_generic_static_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -17923,7 +17923,7 @@ fn bootstrap_impl_generic_static_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, IMPL_GENERIC_STATIC_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -18031,7 +18031,7 @@ fn bootstrap_compound_generic_fn_receiver_fresh_return_reclaim_mir_matches_refer
     let dir = temp_dir("compound_generic_fn_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = compound_generic_fn_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the compound_generic_fn_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -18079,7 +18079,7 @@ fn bootstrap_compound_generic_fn_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, COMPOUND_GENERIC_FN_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -18187,7 +18187,7 @@ fn bootstrap_compound_generic_context_receiver_fresh_return_reclaim_mir_matches_
     let dir = temp_dir("compound_generic_context_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = compound_generic_context_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the compound_generic_context_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -18235,7 +18235,7 @@ fn bootstrap_compound_generic_context_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, COMPOUND_GENERIC_CONTEXT_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -18343,7 +18343,7 @@ fn bootstrap_impl_generic_method_generic_receiver_fresh_return_reclaim_mir_match
     let dir = temp_dir("impl_generic_method_generic_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = impl_generic_method_generic_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the impl_generic_method_generic_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -18391,7 +18391,7 @@ fn bootstrap_impl_generic_method_generic_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, IMPL_GENERIC_METHOD_GENERIC_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -18498,7 +18498,7 @@ fn bootstrap_generic_enum_composite_payload_receiver_fresh_return_reclaim_mir_ma
     let dir = temp_dir("generic_enum_composite_payload_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = generic_enum_composite_payload_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the generic_enum_composite_payload_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -18546,7 +18546,7 @@ fn bootstrap_generic_enum_composite_payload_receiver_fresh_return_reclaim_runs()
     assert_eq!(output, GENERIC_ENUM_COMPOSITE_PAYLOAD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -18653,7 +18653,7 @@ fn bootstrap_fn_pointer_receiver_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("fn_pointer_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = fn_pointer_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the fn_pointer_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -18701,7 +18701,7 @@ fn bootstrap_fn_pointer_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, FN_POINTER_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -18808,7 +18808,7 @@ fn bootstrap_map_transfer_alias_boundary_mir_matches_reference() {
     let dir = temp_dir("map_transfer_alias_boundary-fresh-return-reclaim-mir");
     let source = map_transfer_alias_boundary_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the map_transfer_alias_boundary fresh return reclaim fixture"
@@ -18856,7 +18856,7 @@ fn bootstrap_map_transfer_alias_boundary_runs() {
     assert_eq!(output, MAP_TRANSFER_ALIAS_BOUNDARY_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -18963,7 +18963,7 @@ fn bootstrap_composite_generic_arg_receiver_fresh_return_reclaim_mir_matches_ref
     let dir = temp_dir("composite_generic_arg_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = composite_generic_arg_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the composite_generic_arg_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -19011,7 +19011,7 @@ fn bootstrap_composite_generic_arg_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, COMPOSITE_GENERIC_ARG_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -19118,7 +19118,7 @@ fn bootstrap_string_method_receiver_fresh_return_reclaim_mir_matches_reference()
     let dir = temp_dir("string_method_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = string_method_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the string_method_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -19166,7 +19166,7 @@ fn bootstrap_string_method_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, STRING_METHOD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -19273,7 +19273,7 @@ fn bootstrap_array_scalar_method_receiver_fresh_return_reclaim_mir_matches_refer
     let dir = temp_dir("array_scalar_method_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = array_scalar_method_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the array_scalar_method_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -19321,7 +19321,7 @@ fn bootstrap_array_scalar_method_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, ARRAY_SCALAR_METHOD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -19428,7 +19428,7 @@ fn bootstrap_option_result_primitive_method_receiver_fresh_return_reclaim_mir_ma
     let dir = temp_dir("option_result_primitive_method_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = option_result_primitive_method_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the option_result_primitive_method_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -19476,7 +19476,7 @@ fn bootstrap_option_result_primitive_method_receiver_fresh_return_reclaim_runs()
     assert_eq!(output, OPTION_RESULT_PRIMITIVE_METHOD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -19583,7 +19583,7 @@ fn bootstrap_map_method_receiver_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("map_method_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = map_method_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the map_method_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -19631,7 +19631,7 @@ fn bootstrap_map_method_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, MAP_METHOD_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -19738,7 +19738,7 @@ fn bootstrap_std_string_call_receiver_fresh_return_reclaim_mir_matches_reference
     let dir = temp_dir("std_string_call_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = std_string_call_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the std_string_call_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -19786,7 +19786,7 @@ fn bootstrap_std_string_call_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, STD_STRING_CALL_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -19893,7 +19893,7 @@ fn bootstrap_unary_operator_receiver_fresh_return_reclaim_mir_matches_reference(
     let dir = temp_dir("unary_operator_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = unary_operator_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the unary_operator_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -19941,7 +19941,7 @@ fn bootstrap_unary_operator_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, UNARY_OPERATOR_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -20048,7 +20048,7 @@ fn bootstrap_binary_operator_receiver_fresh_return_reclaim_mir_matches_reference
     let dir = temp_dir("binary_operator_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = binary_operator_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the binary_operator_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -20096,7 +20096,7 @@ fn bootstrap_binary_operator_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, BINARY_OPERATOR_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -20203,7 +20203,7 @@ fn bootstrap_cast_literal_receiver_fresh_return_reclaim_mir_matches_reference() 
     let dir = temp_dir("cast_literal_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = cast_literal_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the cast_literal_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -20251,7 +20251,7 @@ fn bootstrap_cast_literal_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, CAST_LITERAL_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -20358,7 +20358,7 @@ fn bootstrap_map_call_receiver_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("map_call_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = map_call_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the map_call_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -20406,7 +20406,7 @@ fn bootstrap_map_call_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, MAP_CALL_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -20513,7 +20513,7 @@ fn bootstrap_path_cli_call_receiver_fresh_return_reclaim_mir_matches_reference()
     let dir = temp_dir("path_cli_call_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = path_cli_call_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the path_cli_call_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -20561,7 +20561,7 @@ fn bootstrap_path_cli_call_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, PATH_CLI_CALL_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -20668,7 +20668,7 @@ fn bootstrap_fs_io_call_receiver_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("fs_io_call_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = fs_io_call_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the fs_io_call_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -20716,7 +20716,7 @@ fn bootstrap_fs_io_call_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, FS_IO_CALL_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -20823,7 +20823,7 @@ fn bootstrap_process_call_receiver_fresh_return_reclaim_mir_matches_reference() 
     let dir = temp_dir("process_call_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = process_call_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the process_call_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -20871,7 +20871,7 @@ fn bootstrap_process_call_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, PROCESS_CALL_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -20978,7 +20978,7 @@ fn bootstrap_json_call_receiver_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("json_call_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = json_call_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the json_call_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -21026,7 +21026,7 @@ fn bootstrap_json_call_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, JSON_CALL_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -21133,7 +21133,7 @@ fn bootstrap_dynlib_call_receiver_fresh_return_reclaim_mir_matches_reference() {
     let dir = temp_dir("dynlib_call_receiver_fresh_return_reclaim-fresh-return-reclaim-mir");
     let source = dynlib_call_receiver_fresh_return_reclaim_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the dynlib_call_receiver_fresh_return_reclaim fresh return reclaim fixture"
@@ -21181,7 +21181,7 @@ fn bootstrap_dynlib_call_receiver_fresh_return_reclaim_runs() {
     assert_eq!(output, DYNLIB_CALL_RECEIVER_FRESH_RETURN_RECLAIM_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)
@@ -21279,7 +21279,7 @@ fn bootstrap_map_escape_alias_boundary_extended_mir_matches_reference() {
     let dir = temp_dir("map_escape_alias_boundary_extended-fresh-return-reclaim-mir");
     let source = map_escape_alias_boundary_extended_fixture();
     let actual = emit_mir_with(compiler, &source, &dir, "boot");
-    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessc")), &source, &dir, "ref");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
     assert_eq!(
         actual, expected,
         "bootstrap MIR differs for the map_escape_alias_boundary_extended fresh return reclaim fixture"
@@ -21327,7 +21327,7 @@ fn bootstrap_map_escape_alias_boundary_extended_runs() {
     assert_eq!(output, MAP_ESCAPE_ALIAS_BOUNDARY_EXTENDED_OUTPUT);
 
     let reference_app = dir.join("reference-app");
-    let build = tessc()
+    let build = tessrc()
         .arg("build")
         .arg("-o")
         .arg(&reference_app)

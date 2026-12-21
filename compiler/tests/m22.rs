@@ -1,4 +1,4 @@
-//! v0.5 M22C: `tess test` on the MIR backend.
+//! v0.5 M22C: `tessrc test` on the MIR backend.
 //!
 //! Cases that need `as`/`cc` are skipped (never marked as passed) when the
 //! toolchain is unavailable, matching the project's probe rules.
@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tessc::{check, codegen, module};
+use tessrc::{check, codegen, module};
 
-fn tessc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tessc"))
+fn tessrc() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
 }
 
 fn fixture(relative: &str) -> PathBuf {
@@ -41,12 +41,12 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn run_test(path: &Path, extra: &[&str]) -> (i32, String, String) {
-    let output = tessc()
+    let output = tessrc()
         .arg("test")
         .arg(path)
         .args(extra)
         .output()
-        .expect("run tess test");
+        .expect("run tessrc test");
     (
         output.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
@@ -136,14 +136,14 @@ fn ordinary_build_does_not_include_tests() {
     )
     .expect("write source");
     let asm = dir.join("app.s");
-    let output = tessc()
+    let output = tessrc()
         .arg("build")
         .arg("--emit-asm")
         .arg("-o")
         .arg(dir.join("app"))
         .arg(&source)
         .output()
-        .expect("run tessc build");
+        .expect("run tessrc build");
     let text = fs::read_to_string(&asm).unwrap_or_default();
     let _ = fs::remove_dir_all(&dir);
     assert!(
@@ -182,7 +182,7 @@ fn test_runner_is_deterministic_and_rejects_unknown_case() {
     } else {
         "libtessrt.a"
     });
-    let built = tessc()
+    let built = tessrc()
         .env(
             "TESS_RUNTIME_DIR",
             Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("runtime"),

@@ -91,7 +91,7 @@ fn fmt_normalizes_file_imports_and_is_idempotent() {
     let target = dir.join("modules.tess");
     fs::copy(fixture("fmt/modules.tess"), &target).expect("copy fixture");
 
-    let (code, _, stderr) = output_of(tessc().arg("fmt").arg(&target));
+    let (code, _, stderr) = output_of(tessrc().arg("fmt").arg(&target));
     assert_eq!(code, 0, "{stderr}");
     let formatted = normalize(&fs::read_to_string(&target).expect("read formatted"));
     let expected = normalize(
@@ -99,7 +99,7 @@ fn fmt_normalizes_file_imports_and_is_idempotent() {
     );
     assert_eq!(formatted, expected);
 
-    let (code, _, stderr) = output_of(tessc().arg("fmt").arg(&target));
+    let (code, _, stderr) = output_of(tessrc().arg("fmt").arg(&target));
     assert_eq!(code, 0, "{stderr}");
     let again = normalize(&fs::read_to_string(&target).expect("read formatted"));
     assert_eq!(again, formatted, "fmt must be idempotent");

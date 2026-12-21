@@ -1,6 +1,6 @@
 // Tess runtime — core panic reporting (v0.5 M21D).
 //
-// Compiled by `tessc build-runtime`. Panic output mirrors
+// Compiled by `tessrc build-runtime`. Panic output mirrors
 // `compiler/src/runtime.c`:
 //
 //   * human mode: `panic[R1xxx]: message`, optional `--> file:line:col`,
