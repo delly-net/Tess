@@ -7,3 +7,4 @@ demo/**/*.exe
 output/
 dist/
 runtime/prebuilt/
+deploy/debain/packages
