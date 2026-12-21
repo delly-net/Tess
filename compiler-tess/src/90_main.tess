@@ -3512,35 +3512,158 @@ pub fn dap_is_launch(body: String) -> Bool {
     return value.starts_with("\"launch\"");
 }
 
+pub fn dap_is_json_space(byte: Int) -> Bool {
+    return byte == 32 || byte == 9 || byte == 10 || byte == 13;
+}
+
+/// Offset of the `{` opening the top-level `arguments` object, or -1.
+pub fn dap_arguments_object_open(text: String) -> Int {
+    let len = text.len();
+    var depth = 0;
+    var index = 0;
+    var in_string = false;
+    while (index < len) {
+        let byte = string::byte_at(text, index);
+        if (in_string) {
+            if (byte == 92) {
+                index = index + 2;
+                continue;
+            }
+            if (byte == 34) {
+                in_string = false;
+            }
+            index = index + 1;
+            continue;
+        }
+        if (byte == 34) {
+            if (depth == 1 && index + 11 <= len
+                && string::byte_slice(text, index, index + 11) == "\"arguments\"") {
+                var cursor = index + 11;
+                while (cursor < len && dap_is_json_space(string::byte_at(text, cursor))) {
+                    cursor = cursor + 1;
+                }
+                if (cursor < len && string::byte_at(text, cursor) == 58) {
+                    cursor = cursor + 1;
+                    while (cursor < len && dap_is_json_space(string::byte_at(text, cursor))) {
+                        cursor = cursor + 1;
+                    }
+                    if (cursor < len && string::byte_at(text, cursor) == 123) {
+                        return cursor;
+                    }
+                }
+            }
+            in_string = true;
+        } else if (byte == 123) {
+            depth = depth + 1;
+        } else if (byte == 125) {
+            depth = depth - 1;
+        }
+        index = index + 1;
+    }
+    return -1;
+}
+
+/// Offset of the `}` matching the `{` at `open`, skipping string literals.
+pub fn dap_matching_brace(text: String, open: Int) -> Int {
+    let len = text.len();
+    var depth = 0;
+    var index = open;
+    var in_string = false;
+    while (index < len) {
+        let byte = string::byte_at(text, index);
+        if (in_string) {
+            if (byte == 92) {
+                index = index + 2;
+                continue;
+            }
+            if (byte == 34) {
+                in_string = false;
+            }
+        } else if (byte == 34) {
+            in_string = true;
+        } else if (byte == 123) {
+            depth = depth + 1;
+        } else if (byte == 125) {
+            depth = depth - 1;
+            if (depth == 0) {
+                return index;
+            }
+        }
+        index = index + 1;
+    }
+    return -1;
+}
+
+/// JSON fields to inject (program/args) inside a launch arguments object.
+pub fn dap_launch_fields(existing: String, program: String, args: [String]) -> String {
+    var fields = "";
+    if (string::byte_find(existing, "\"program\"") < 0) {
+        fields = "\"program\":" + json_quoted(program);
+    }
+    if (args.len() > 0 && string::byte_find(existing, "\"args\"") < 0) {
+        if (fields != "") {
+            fields = fields + ",";
+        }
+        fields = fields + "\"args\":[";
+        var i = 0;
+        while (i < args.len()) {
+            if (i > 0) {
+                fields = fields + ",";
+            }
+            fields = fields + json_quoted(args[i]);
+            i = i + 1;
+        }
+        fields = fields + "]";
+    }
+    return fields;
+}
+
+/// Rewrite a `launch` request so `program`/`args` land inside `arguments`.
 pub fn dap_rewrite_launch(body: String, program: String, args: [String]) -> String {
     if (!dap_is_launch(body)) {
         return body;
     }
-    let open = string::byte_find(body, "{");
-    if (open < 0) {
-        return body;
-    }
-    var injection = "";
-    if (string::byte_find(body, "\"program\"") < 0) {
-        injection = injection + "\"program\":" + json_quoted(program) + ",";
-    }
-    if (args.len() > 0 && string::byte_find(body, "\"args\"") < 0) {
-        injection = injection + "\"args\":[";
-        var i = 0;
-        while (i < args.len()) {
-            if (i > 0) {
-                injection = injection + ",";
-            }
-            injection = injection + json_quoted(args[i]);
-            i = i + 1;
+    let open = dap_arguments_object_open(body);
+    if (open >= 0) {
+        let close = dap_matching_brace(body, open);
+        if (close < 0) {
+            return body;
         }
-        injection = injection + "],";
+        let existing = string::byte_slice(body, open, close);
+        let fields = dap_launch_fields(existing, program, args);
+        if (fields == "") {
+            return body;
+        }
+        var injection = fields + ",";
+        let inner = string::byte_slice(body, open + 1, close);
+        if (inner.trim() == "") {
+            injection = fields;
+        }
+        return string::byte_slice(body, 0, open + 1) + injection
+            + string::byte_slice(body, open + 1, body.len());
     }
-    if (injection == "") {
+    // No `arguments` object: add one before the top-level closing brace.
+    var close = body.len() - 1;
+    while (close >= 0 && string::byte_at(body, close) != 125) {
+        close = close - 1;
+    }
+    if (close < 0) {
         return body;
     }
-    return string::byte_slice(body, 0, open + 1) + injection
-        + string::byte_slice(body, open + 1, body.len());
+    let fields = dap_launch_fields("", program, args);
+    if (fields == "") {
+        return body;
+    }
+    var before_end = close;
+    while (before_end > 0 && dap_is_json_space(string::byte_at(body, before_end - 1))) {
+        before_end = before_end - 1;
+    }
+    var separator = ",";
+    if (before_end > 0 && string::byte_at(body, before_end - 1) == 123) {
+        separator = "";
+    }
+    return string::byte_slice(body, 0, before_end) + separator
+        + "\"arguments\":{" + fields + "}" + string::byte_slice(body, close, body.len());
 }
 
 pub fn dap_write_frame(handle: Int, body: String) -> Bool {

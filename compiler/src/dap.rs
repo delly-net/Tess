@@ -320,6 +320,11 @@ fn write_message<W: Write>(out: &mut W, body: &[u8]) -> io::Result<()> {
 }
 
 /// Rewrite a `launch` request so the adapter debugs the built Tess binary.
+///
+/// The injected `program`/`args` fields belong inside the request's
+/// `arguments` object; inserting them into the top-level request object is
+/// ignored by `lldb-dap` (launch fails with "`program` ... should be
+/// provided").
 fn rewrite_launch(body: &[u8], target: &LaunchTarget) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(body) else {
         return body.to_vec();
@@ -327,34 +332,147 @@ fn rewrite_launch(body: &[u8], target: &LaunchTarget) -> Vec<u8> {
     if !request_is_launch(text) {
         return body.to_vec();
     }
-    let Some(open) = text.find('{') else {
-        return body.to_vec();
-    };
-    let mut injection = String::new();
-    if !text.contains("\"program\"") {
-        injection.push_str(&format!(
-            "\"program\":{},",
+    match arguments_object_open(text) {
+        Some(open) => {
+            let Some(close) = matching_brace(text, open) else {
+                return body.to_vec();
+            };
+            let existing = &text[open..close];
+            let fields = launch_fields(existing, target);
+            if fields.is_empty() {
+                return body.to_vec();
+            }
+            let inner = &text[open + 1..close];
+            let injection = if inner.trim().is_empty() {
+                fields
+            } else {
+                format!("{fields},")
+            };
+            let mut out = String::with_capacity(body.len() + injection.len());
+            out.push_str(&text[..=open]);
+            out.push_str(&injection);
+            out.push_str(&text[open + 1..]);
+            out.into_bytes()
+        }
+        None => {
+            // No `arguments` object: add one carrying the injected fields.
+            let Some(close) = text.rfind('}') else {
+                return body.to_vec();
+            };
+            let fields = launch_fields("", target);
+            if fields.is_empty() {
+                return body.to_vec();
+            }
+            let before = text[..close].trim_end();
+            let separator = if before.ends_with('{') { "" } else { "," };
+            let mut out = String::with_capacity(text.len() + fields.len() + 20);
+            out.push_str(before);
+            out.push_str(separator);
+            out.push_str("\"arguments\":{");
+            out.push_str(&fields);
+            out.push('}');
+            out.push_str(&text[close..]);
+            out.into_bytes()
+        }
+    }
+}
+
+/// JSON fields to inject for missing `program`/`args` entries.
+fn launch_fields(existing: &str, target: &LaunchTarget) -> String {
+    let mut fields: Vec<String> = Vec::new();
+    if !existing.contains("\"program\"") {
+        fields.push(format!(
+            "\"program\":{}",
             json_string(&target.program.to_string_lossy())
         ));
     }
-    if !target.args.is_empty() && !text.contains("\"args\"") {
-        injection.push_str("\"args\":[");
-        for (index, arg) in target.args.iter().enumerate() {
-            if index > 0 {
-                injection.push(',');
+    if !target.args.is_empty() && !existing.contains("\"args\"") {
+        let items: Vec<String> = target.args.iter().map(|arg| json_string(arg)).collect();
+        fields.push(format!("\"args\":[{}]", items.join(",")));
+    }
+    fields.join(",")
+}
+
+/// Offset of the `{` opening the top-level `arguments` object, if any.
+fn arguments_object_open(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let key = b"\"arguments\"";
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    let mut in_string = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if byte == b'\\' {
+                index += 2;
+                continue;
             }
-            injection.push_str(&json_string(arg));
+            if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
         }
-        injection.push_str("],");
+        match byte {
+            b'"' => {
+                if depth == 1 && bytes[index..].starts_with(key) {
+                    let mut cursor = index + key.len();
+                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                        cursor += 1;
+                    }
+                    if cursor < bytes.len() && bytes[cursor] == b':' {
+                        cursor += 1;
+                        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                            cursor += 1;
+                        }
+                        if cursor < bytes.len() && bytes[cursor] == b'{' {
+                            return Some(cursor);
+                        }
+                    }
+                }
+                in_string = true;
+            }
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        index += 1;
     }
-    if injection.is_empty() {
-        return body.to_vec();
+    None
+}
+
+/// Offset of the `}` matching the `{` at `open`, skipping string literals.
+fn matching_brace(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut index = open;
+    let mut in_string = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == b'"' {
+                in_string = false;
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        index += 1;
     }
-    let mut out = String::with_capacity(body.len() + injection.len());
-    out.push_str(&text[..=open]);
-    out.push_str(&injection);
-    out.push_str(&text[open + 1..]);
-    out.into_bytes()
+    None
 }
 
 fn request_is_launch(text: &str) -> bool {
@@ -399,8 +517,38 @@ mod tests {
         };
         let body = br#"{"seq":1,"type":"request","command":"launch","arguments":{"cwd":"."}}"#;
         let text = String::from_utf8(rewrite_launch(body, &target)).unwrap();
-        assert!(text.contains("\"program\":\"C:/tmp/program.exe\""));
-        assert!(text.contains("\"args\":[\"--flag\",\"a b\"]"));
+        assert_eq!(
+            text,
+            r#"{"seq":1,"type":"request","command":"launch","arguments":{"program":"C:/tmp/program.exe","args":["--flag","a b"],"cwd":"."}}"#
+        );
+    }
+
+    #[test]
+    fn rewrites_launch_with_empty_arguments() {
+        let target = LaunchTarget {
+            program: PathBuf::from("C:/tmp/program.exe"),
+            args: vec!["--flag".to_string()],
+        };
+        let body = br#"{"seq":1,"type":"request","command":"launch","arguments":{}}"#;
+        let text = String::from_utf8(rewrite_launch(body, &target)).unwrap();
+        assert_eq!(
+            text,
+            r#"{"seq":1,"type":"request","command":"launch","arguments":{"program":"C:/tmp/program.exe","args":["--flag"]}}"#
+        );
+    }
+
+    #[test]
+    fn rewrites_launch_without_arguments_object() {
+        let target = LaunchTarget {
+            program: PathBuf::from("C:/tmp/program.exe"),
+            args: vec![],
+        };
+        let body = br#"{"seq":1,"type":"request","command":"launch"}"#;
+        let text = String::from_utf8(rewrite_launch(body, &target)).unwrap();
+        assert_eq!(
+            text,
+            r#"{"seq":1,"type":"request","command":"launch","arguments":{"program":"C:/tmp/program.exe"}}"#
+        );
     }
 
     #[test]
