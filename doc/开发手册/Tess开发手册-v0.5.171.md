@@ -4,758 +4,1548 @@
 | --- | --- |
 | 文档名称 | Tess 开发手册 |
 | 适用版本 | v0.5.171（Windows 资源版本 0.5.171.0） |
-| 版本事实源 | `compiler/Cargo.toml` 的 `version` 字段 |
 | 编写日期 | 2026-12-22 |
-| 读者对象 | 参与 Tess 语言、编译器、自举端、runtime、工具链与打包发布的开发者 |
-| 文档定位 | 完整开发手册：项目概览、仓库结构、架构与流水线、环境搭建与构建、测试与验收、双端镜像流程、版本与文档同步、打包发布、排障要点 |
+| 读者对象 | 使用 Tess 语言开发程序的人类开发者与 AI Agent |
+| 文档定位 | Tess 语言使用指南：语言语法、类型系统、标准库、编写→检查→编译→运行→测试→调试的完整开发流程，编译命令以 `tessc` 为主 |
 
-> 说明：本手册依据 v0.5.171 仓库现状与项目规范整理。涉及“未交付 / 已知限制 / 泄漏安全边界”的内容按当前实现如实记载，不得据本手册推断尚未实现的能力。语言语义的最终事实源是 `design/grammar/Tess基础语法规范.md`，行为的事实基准是 `cargo test` 与 `compiler-tess/verify.sh`（Windows 为 `verify.ps1`）。
-
----
-
-## 1. 项目概览
-
-### 1.1 Tess 是什么
-
-Tess 是一门静态类型、提前编译（AOT）的编程语言，面向 AI 编写、阅读与修复代码的可靠性设计：
-
-- **零歧义语法**：显式 `{}` 块、强制 `;`、条件必须加括号；禁止自动分号插入（ASI）与缩进语义；没有宏、重载、隐式转换、继承、truthiness、`null`、异常与隐式返回。
-- **全量静态类型**：函数体类型全量推导，签名与字段显式声明，泛型单态化，`Option`/`Result` 配合 `?` 传播错误。
-- **AOT 原生代码生成**：源程序经目标无关 MIR、自研 x86-64 后端、自研汇编器与目标文件写入器，由自研链接器 `tess-link` 链接 Tess runtime 归档为原生可执行文件；不依赖 LLVM、`clang`、GNU `as`、`cc`，没有解释器与运行期 JIT。
-- **可预期的内存管理**：`String` 采用 ARC 引用计数 + 值语义；动态数组采用引用计数缓冲 + 写时复制（COW）；MIR 后端为字符串、数组缓冲/外壳、`Map`、结构体/枚举对象本体与 fresh 临时值插入回收点，未证明/逃逸路径按“宁泄漏不悬垂”保留。
-- **结构化诊断**：稳定错误码分段、1-based 行列区间、确定性排序；支持人类可读与 JSON Lines（`--diagnostics=json`）两种输出。
-- **完整工具链**：`check`、`build`、`run`、`test`、`fmt`、`doc`、`dap`，以及 `abi`、`res`、`stdlib`、`build-runtime`、`link` 等子命令。
-- **双实现**：Rust 参考编译器 `tessrc` 与用 Tess 自身编写的自举编译器 `tessc`，两者在错误码 + 行列区间上保持一致，目标产物 `.mir`/`.s`/`.o`/`.so` 逐字节一致。
-
-### 1.2 仓库组成
-
-| 组成 | 位置 | 说明 |
-| --- | --- | --- |
-| Rust 参考编译器（`tessrc`） | `compiler/` | crate 名 `tessrc`，二进制 `tessrc`，附 `tess-link`、`tess-res`、`tess-objdump`；Rust 2021，零第三方 crate 依赖 |
-| 自举编译器（`tessc`） | `compiler-tess/` | 用 Tess 编写的编译器模块图，根模块 `src/90_main.tess`，由 `tessrc` 构建为 `build/tessc[.exe]` |
-| Tess runtime | `runtime/` | `runtime/core/*.tess`（Tess 编写的核心 runtime）、`runtime/platform/{linux,windows}` 平台垫片、`runtime/prebuilt/<triple>` 预构建归档 |
-| 语言规范与计划 | `design/` | `design/grammar/Tess基础语法规范.md` 与 `design/plan/v0.2~v0.5升级计划.md` |
-| 示例工程 | `demo/` | `demo/hello`、`demo/clib`（C ABI cdylib 及 Rust/Python/C# 消费端） |
-| 打包部署脚本 | `deploy/` | `deploy/debain/build-deb.sh`（Linux deb）、`deploy/win64/build-msi.ps1`（Windows MSI） |
-| 文档 | `README.md`、`README.zh-CN.md`、`compiler/README.md`、`compiler-tess/README.md`、`doc/` | 根 README 中英双份；`doc/开发手册/` 存放本手册 |
-
-### 1.3 术语表
-
-| 术语 | 含义 |
-| --- | --- |
-| 参考端 / Rust 端 | `compiler/` 下的 Rust 实现（`tessrc`），语义与行为基准 |
-| 自举端 / Tess 端 | `compiler-tess/` 下用 Tess 编写的实现（`tessc`） |
-| 双端镜像 | 参考端与自举端同名同序实现同一逻辑，产出的 `.mir`/`.s`/`.o`/`.so` 逐字节一致 |
-| MIR | 目标无关中间表示（v0.5 M18），含文本格式、校验器与确定性打印 |
-| fresh 返回证明 | 判定函数/方法返回值是否为新构造对象（可转移所有权）的不动点证明机制 |
-| 切片（slice） | v0.5 中以小步方式交付的增量任务，通常伴随定向夹具与版本提升 |
-| `84_version.tess` | 自举端版本片段，由 `compiler-tess/build.sh` 从 `compiler/Cargo.toml` 自动生成，禁止手改 |
-| 生成物 / 产物 | 目标文件、可执行文件、归档、MSI/DEB、`tessres` 等构建产物，不入库、禁手改 |
-| 宿主 | 运行编译器/测试的操作系统环境（Linux x86-64 或 Windows x86-64） |
+> 使用说明：本手册只讲**怎么用 Tess 编写、编译和运行程序**。语言语义的最终依据是《Tess 基础语法规范》（`design/grammar/Tess基础语法规范.md`）；所有编译、运行、测试、格式化与文档命令统一使用 `tessc`。本手册不介绍编译器项目自身源码。
 
 ---
 
-## 2. 仓库结构
+## 目录
 
-### 2.1 顶层目录
-
-```text
-Tess/
-├── compiler/                 # Rust 参考编译器 crate `tessrc`
-│   ├── Cargo.toml            # 版本事实源
-│   ├── Cargo.lock
-│   ├── build.rs              # 仅声明 rerun-if-changed（不再链接 LLVM）
-│   ├── README.md             # 参考编译器构建、CLI 与支持范围说明
-│   ├── src/                  # 编译器源码
-│   └── tests/                # 集成测试与 fixtures
-├── compiler-tess/            # Tess 自举编译器（模块图根 src/90_main.tess）
-│   ├── src/*.tess            # 自举源码片段
-│   ├── resources/tess.rc     # Windows 图标与 VERSIONINFO 资源脚本
-│   ├── build.sh / build.ps1  # 构建 tessc（Linux / Windows）
-│   ├── verify.sh / verify.ps1 / verify_stage2.sh / verify_v04.sh
-│   ├── README.md
-│   └── build/                # 构建产物（gitignore）
-├── runtime/
-│   ├── core/                 # Tess 编写的 core runtime 模块（*.tess）
-│   ├── platform/linux/       # Linux 平台垫片（汇编）
-│   ├── platform/windows/     # Windows 平台垫片（汇编）
-│   └── prebuilt/             # 预构建 runtime 归档（gitignore，按 triple 分目录）
-├── design/
-│   ├── grammar/Tess基础语法规范.md
-│   ├── plan/v0.2升级计划.md … v0.5升级计划.md
-│   └── icon/                 # logo（svg/png/ico）
-├── demo/
-│   ├── hello/                # Hello-world 示例
-│   └── clib/                 # C ABI cdylib 示例与 Rust/Python/C# 消费端
-├── deploy/
-│   ├── debain/build-deb.sh   # Debian 打包脚本（目录名拼写沿用 debain）
-│   └── win64/build-msi.ps1   # Windows x64 MSI 打包脚本
-├── doc/开发手册/             # 开发手册（md + docx）
-├── README.md / README.zh-CN.md
-└── LICENSE                   # MIT
-```
-
-### 2.2 `compiler/src` 源码地图（Rust 参考端）
-
-| 文件 | 职责 |
-| --- | --- |
-| `main.rs` / `lib.rs` | `tessrc` 入口；库入口 `check_source` / `check_source_typed` / `check_source_full` |
-| `cli.rs` | 子命令与参数解析：`check`/`build`/`run`/`test`/`fmt`/`doc`/`dap`/`abi`/`res`/`stdlib`/`build-runtime`/`link` 等 |
-| `span.rs` / `token.rs` / `lexer.rs` | span（1-based 行列）、33 个关键字与 token、词法分析（E1xxx） |
-| `ast.rs` / `parser.rs` | AST 定义与递归下降解析（E2xxx） |
-| `module.rs` | v0.4 文件引入：模块图加载、路径规范化、`pub` 可见性、符号改写（E3002/E3005/E3007–E3011） |
-| `ty.rs` / `check.rs` | 类型模型 `Ty`、环境收集、名称解析、HM 类型推导、泛型/trait、`match` 穷尽性、借用保守检查、`TypeTable`（E3xxx–E6xxx） |
-| `diagnostic.rs` / `json.rs` | 诊断结构、人类可读与 JSON Lines 渲染、确定性排序去重 |
-| `mir.rs` / `mir/verify.rs` | v0.5 MIR 数据模型、确定性文本打印、校验器 |
-| `lower.rs` | AST → MIR 降级（M23A–M23C），含内存回收、fresh 返回证明、泛型单态化等 |
-| `backend/x86_64.rs` | 自研 x86-64 后端（System V 与 Win64 ABI），栈槽式指令选择与 AT&T 汇编发射 |
-| `asm/mod.rs` | AT&T 子集解析与 x86-64 机器码编码、重定位 |
-| `obj/{elf,coff,pe,archive,mod}.rs` | ELF64 / COFF x64 / PE32+ 只读解析，目标文件写入与确定性 `ar` 归档读写 |
-| `link/{elf,pe,mod}.rs` | 自研链接器 `tess-link`：ELF64（`ET_EXEC`/`ET_DYN`、PLT/GOT、libc 白名单）与 PE32+（exe/DLL、`.pdata`/`.xdata`、`.rsrc`） |
-| `codegen.rs` | MIR → 汇编/目标文件 → 调 `tess-link` 与 runtime 归档的总装（含 `--emit-*`、`--debug`、`--lib`） |
-| `debug.rs` | 自研 DWARF 4 调试信息（`.debug_abbrev`/`.debug_info`/`.debug_line`/`.debug_str`/`.debug_loc`、`.eh_frame`，ELF 与 PE 共用） |
-| `dap.rs` | DAP 代理（`lldb-dap`，改写 `launch` 参数） |
-| `fmt.rs` / `doc.rs` | token 级格式化与 `///` 文档注释生成 Markdown/HTML |
-| `abi.rs` / `cdylib.rs` / `plugin.rs` / `bridge.rs` | C ABI 清单校验/generate、cdylib 导出包装、L2 插件与 MIR 桥接 |
-| `res.rs` | 自研资源编译器：`ICON`/`VERSIONINFO` → COFF `.rsrc` |
-| `bin/tess-link.rs`、`bin/tess-res.rs`、`bin/tess-objdump.rs` | 链接器、资源编译器、只读对象查看器 |
-
-### 2.3 `compiler-tess/src` 源码地图（自举端）
-
-| 文件 | 职责 |
-| --- | --- |
-| `00_prelude.tess` | 公共类型与助手 |
-| `10_token.tess` / `30_lexer.tess` / `20_diag.tess` | token、词法分析、诊断（镜像 `lexer.rs` 等） |
-| `15_ast.tess` / `40_parser.tess` / `45_ast_parser.tess` | AST、递归下降语法分析与 AST 物化（`--syntax-only` 不改 `40_parser.tess` 口径） |
-| `46_modules.tess` | 模块图与 `pub` 可见性（镜像 `module.rs`） |
-| `50_json.tess` | JSON 序列化助手 |
-| `55_fmt.tess` / `58_doc.tess` | 格式化与文档生成镜像 |
-| `60_ty.tess` / `70_sema.tess` | 类型与语义检查（镜像 `check.rs` / `ty.rs`） |
-| `80_codegen.tess` | 仅保留共享的 `CgOptions`/`CgExtern`/`cg_pick_str`，LLVM IR 死代码已于 M24 裁剪 |
-| `84_version.tess` | 版本片段（`build.sh` 生成，禁止手改） |
-| `87_abi.tess` / `88_cdylib.tess` | C ABI 清单与 cdylib 镜像 |
-| `87_plugin.tess` / `89_bridge.tess` | 插件与 MIR 桥接镜像 |
-| `90_main.tess` | CLI 驱动与模块图根，含 `runtime_specs()` 等运行时表 |
-| `100_mir.tess` / `110_lower.tess` | MIR 模型/打印/校验与 AST→MIR 降级（双端镜像重点） |
-| `120_target.tess` / `130_asm.tess` | 目标/ABI/布局表与 x86-64 汇编发射 |
-| `140_encode.tess` / `150_obj.tess` | 机器码编码、ELF64/COFF 目标文件与归档写入 |
-
-### 2.4 `runtime/` 结构
-
-- `runtime/core/*.tess`：`array`、`cli`、`dynlib`、`ffi`、`format`、`fs`、`io`、`json`、`map`、`mem`、`panic`、`path`、`plugin`、`process`、`string` 等 Tess 编写的 core runtime 模块，由 `build-runtime` 编译并归档为 `libtessrt.a`（Linux）或 `tessrt.lib`（Windows）。
-- `runtime/platform/linux`、`runtime/platform/windows`：平台垫片汇编（`shim.s`/`start.s`、`ffi_guard.s`、`plugin_os.s` 等），提供 syscall 或 kernel32 API 接线。
-- `runtime/prebuilt/<triple>/`：预构建归档（`x86_64-unknown-linux-gnu/libtessrt.a`、`x86_64-pc-windows-msvc/tessrt.lib`），不纳入 git（见 `.gitignore`）。
-- 默认构建链路不再编译 `runtime.c`；`runtime.c` 与内嵌 runtime 路径已在 v0.5 M24 删除。
-
-### 2.5 测试与夹具目录
-
-```text
-compiler/tests/
-├── frontend.rs / codegen.rs / backend.rs / obj.rs / link.rs
-├── m3.rs / m4.rs / m5.rs … m17.rs / m21.rs / m22*.rs / m23a.rs … m23d.rs / m23d_windows.rs
-├── mir.rs / cdylib_consumer*.py / shared_probe.py / support/memguard.rs
-├── fixtures/          # ok / err / types / run / fmt / doc / test / semantics / m23a / m23c / ...
-└── v04_fixtures/      # v0.4 多文件模块夹具
-```
+1. [快速开始](#1-快速开始)
+2. [Tess 语言定位与设计原则](#2-tess-语言定位与设计原则)
+3. [词法与基础语法](#3-词法与基础语法)
+4. [类型系统](#4-类型系统)
+5. [声明：常量、结构体、枚举、trait、函数](#5-声明常量结构体枚举trait函数)
+6. [语句、控制流与表达式](#6-语句控制流与表达式)
+7. [标准库与内建能力](#7-标准库与内建能力)
+8. [内存与执行模型](#8-内存与执行模型)
+9. [使用 tessc 编译与工具链](#9-使用-tessc-编译与工具链)
+10. [多文件项目与模块](#10-多文件项目与模块)
+11. [测试与调试](#11-测试与调试)
+12. [高级能力：C ABI 动态库、插件与 unsafe](#12-高级能力c-abi-动态库插件与-unsafe)
+13. [诊断与排障](#13-诊断与排障)
+14. [完整示例程序集](#14-完整示例程序集)
+15. [附录：AI 与人类速查](#15-附录ai-与人类速查)
 
 ---
 
-## 3. 架构与编译流水线
+## 1. 快速开始
 
-### 3.1 总体流水线
+### 1.1 获取 tessc
 
-```text
-源文件（.tess）
-  │  模块图加载（import "x.tess" as x; / import std::name; / plugin::<别名>）
-  ▼
-词法分析（lexer） ── E1xxx
-  ▼
-语法分析（parser，递归下降、错误恢复） ── E2xxx
-  ▼
-AST 物化
-  ▼
-语义检查（名称解析、类型推导、泛型单态化校验、trait、借用、match 穷尽性） ── E3xxx–E6xxx
-  ▼
-AST → MIR 降级（lower，含 ARC/COW/Map/对象/数组外壳回收、fresh 返回证明、测试块降级） ── E4008/E4020/E4003
-  ▼
-MIR 校验器 + 确定性 .mir 文本
-  ▼
-x86-64 后端（System V / Win64，栈槽式寄存器分配、AT&T 汇编） ── .s
-  ▼
-自研汇编器编码 + 目标文件写入器（ELF64 .o / COFF .obj；确定性布局）
-  ▼
-tess-link + runtime 归档（libtessrt.a / tessrt.lib）
-  ▼
-原生可执行文件（ELF64 ET_EXEC / PE32+） 或共享库（ET_DYN .so / PE32+ DLL）
-```
-
-可在任一点停下来的诊断/检查选项：`--syntax-only`（停在语法）、`--emit-mir`（写 `.mir`）、`--emit-asm`（写 `.s`）、`--emit-obj`（写目标文件），配合 `--no-link` 只产出到该阶段。
-
-### 3.2 双端实现映射（修改时必须成对查看）
-
-| 关注点 | Rust 参考端 | Tess 自举端 |
-| --- | --- | --- |
-| 词法 | `compiler/src/lexer.rs`、`token.rs` | `10_token.tess`、`30_lexer.tess` |
-| 语法 / AST | `parser.rs`、`ast.rs` | `15_ast.tess`、`40_parser.tess`、`45_ast_parser.tess` |
-| 模块图 | `module.rs` | `46_modules.tess` |
-| 语义检查 | `check.rs`、`ty.rs` | `60_ty.tess`、`70_sema.tess` |
-| MIR 模型/打印/校验 | `mir.rs`、`mir/verify.rs` | `100_mir.tess` |
-| AST→MIR 降级 | `lower.rs` | `110_lower.tess` |
-| 目标/ABI/汇编 | `backend/x86_64.rs` | `120_target.tess`、`130_asm.tess` |
-| 编码/目标文件 | `asm/mod.rs`、`obj/*.rs` | `140_encode.tess`、`150_obj.tess` |
-| C ABI / cdylib | `abi.rs`、`cdylib.rs`、`gen_abi*` | `87_abi.tess`、`88_cdylib.tess` |
-| 插件桥接 | `plugin.rs`、`bridge.rs` | `87_plugin.tess`、`89_bridge.tess` |
-| CLI 与运行时表 | `cli.rs` | `90_main.tess` |
-| 版本 | `Cargo.toml`、`cli.rs` 文案 | `84_version.tess`（生成）、`90_main.tess` 文案 |
-
-**镜像铁律**：双端同名同序，函数与分支顺序一致；未支持构造统一以 `E4008`/`E4020` 失败闭合，不落半成品 `.mir`；不新增 MIR 指令、`Ty`、`MirTy`、runtime 符号或 ABI 的切片必须保持既有指令集不变；自举端改动后必须重跑双端对拍（`.mir`/`.s`/`.o`/`.so` 逐字节），不能只跑定向单测。
-
-### 3.3 MIR 与后端要点
-
-- **MIR**：目标无关、确定性文本格式；字符串池按首次出现编号，函数按符号排序；拥有 SSA 校验（重复定义、分支目标、使用前定义）。测试块降级为 `tess_test_<index>`，由测试包装按 `argv[1]` 分派。
-- **架构**：当前仅 x86-64，目标三元组 `x86_64-unknown-linux-gnu`（System V）与 `x86_64-pc-windows-msvc`（Win64）；其它目标以 `E4020` 失败闭合。
-- **后端**：栈槽式寄存器分配，暂不做内联/标量替换/逃逸分析（优化留待 v0.6）；每个 MIR 块唯一终结；Win64 遵守 32 字节 shadow space + `%rsp` 16 字节对齐；帧 > 4 KiB 的 Win64 函数在序言内联逐页栈探测（仅用 `%r11`，不改 `%rsp`，`.pdata`/`UNWIND_INFO` 的 `alloc.offset == prolog_size`）且不引入 `__chkstk`。
-- **目标文件与链接器**：自研写入器产出 ELF64 `ET_REL` 与 COFF x64；COFF `TimeDateStamp = 0`；`tess-link` 支持静态 `ET_EXEC`、共享库 `ET_DYN`（延迟 PLT 绑定、`R_X86_64_RELATIVE`）、PE32+ 可执行文件与 DLL（`.edata`、`.pdata`/`.xdata`、`.reloc`、`.rsrc`）。
-- **libc 导入白名单**：`dlopen`/`dlsym`/`dlerror`/`dlclose`/`longjmp`（以及 cdylib 所需的 `setjmp` 等受控符号），纯 Tess 程序保持静态且无 libc；白名单外符号失败闭合。
-- **资源编译**：Windows 图标/VERSIONINFO 由 `tess-res`（`tessrc res`）编译为 COFF `.rsrc` 对象，经 `--link-object` 合并；`--link-arg` 被自研链接器以 `E4020` 拒绝。
-
-### 3.4 Runtime 与标准库
-
-- **core runtime** 使用 Tess 源码 + `unsafe` 内建原语编写，平台差异封装在 `runtime/platform/*` 垫片汇编中；`build-runtime` 重建归档，`--rebuild-runtime` 供 build/run/test 触发自动重建。
-- **标准库**：`std::cli`、`std::fs`、`std::io`、`std::process`、`std::path`、`std::string`、`std::vec`、`std::map`、`std::json`（不透明 `Json`，仅有 `parse`/`stringify`，节点不回收）、`std::dynlib`（检查 API）。
-- **可配置标准库根**：`--stdlib-dir <绝对路径>`（可重复，出现即替代 `TESS_STDLIB`）或 `TESS_STDLIB`（`;` 分隔，忽略空段、去重保序）；`import std::<name>;` 在内置模块之外查找 `<根>/<name>.tess`；不扫描 cwd/PATH/安装目录；根缺失退 2，多根命中 `E3009`，未找到/三段路径/非 `pub` 报 `E3005`。
-- **C ABI 与插件**（v0.3）：`tess.toml` 导出清单、`<name>.h` 与 `<name>.tessabi.json`（FNV-1a 内容哈希，确定性生成）、`abi verify`/`abi diff`；插件 `dynamic`/`static` 双模式，`R1101`–`R1105` 运行期错误；`abi verify --library` 静态读取 ELF/PE 导出表与内嵌清单，不执行库。
-
-### 3.5 诊断体系
-
-| 分段 | 含义 | 示例 |
-| --- | --- | --- |
-| `E1xxx` | 词法错误 | `E1001` 非法字符、`E1002` 未闭合字符串、`E1009` 未闭合原始字符串 |
-| `E2xxx` | 语法错误 | `E2001` 缺少 `;`、`E2009` 条件缺括号 |
-| `E3xxx` | 名称解析 | `E3001` 未定义标识符、`E3005` 模块成员缺失、`E3009` 多标准库根 |
-| `E4xxx` | 类型推导与检查 | `E4001` 类型不匹配、`E4003` 推导不唯一、`E4006` 方法不存在、`E4008` 不支持构造、`E4020` 链接/目标/选项不支持 |
-| `E5xxx` | 可变性与借用 | `E5001` 可变借用冲突、`E5002` 对不可变位置赋值、`E5003` 引用出现在非参数位置 |
-| `E6xxx` | `match` 穷尽性 | `E6001` 未穷尽 |
-| `E9xxx` | FFI / 动态库契约 | `E9001`–`E9008` |
-| `R1xxx` | 运行期 panic | `R1001` 溢出/收窄转换越界/NaN、`R1002` 数组越界、`R1003` panic/除零 |
-| `R11xx` | 动态库运行期 | `R1101`–`R1105` |
-
-- span 为 1-based 行列区间；诊断按 `(line, column, code)` 确定性排序并去重；错误前缀统一为 `tess`。
-- JSON Lines 字段：`code`、`severity`、`message`、`span`（`file` + `start`/`end` 的 `line`/`column`）、`notes`、`fixes`。
-- 无错误时输出走 stdout，有错误时诊断走 stderr；`--check` 类命令按退出码表达结果。
-
----
-
-## 4. 环境搭建与构建
-
-### 4.1 环境要求
-
-| 依赖 | 说明 |
-| --- | --- |
-| Rust 工具链（edition 2021） | 构建 `tessrc` 及其配套二进制；无需 LLVM/clang/`as`/`cc` |
-| Linux x86-64 或 Windows x86-64 宿主 | 两平台均为已支持宿主；跨目标生成按 `E4020` 失败闭合 |
-| `lldb-dap`（可选） | 仅 `tessrc dap` / `tessc dap` 需要；优先 `TESS_LLDB_DAP`，其次 `PATH`；缺失时 `dap` 以退出码 2 报错，相关测试打印 `skipping` |
-| `dpkg-deb`（可选） | 仅 Linux deb 打包 |
-| Windows 内置工具（可选） | MSI 打包只需 `makecab.exe`、WindowsInstaller COM、`msi.dll`、`msiexec.exe` |
-
-### 4.2 构建 Rust 参考编译器
+Tess 工具链随发行包安装（Windows MSI 安装包或 Linux `.deb` 包）。安装后确认 `tessc` 可执行：
 
 ```bash
-cd compiler
-cargo build
-cargo test --no-fail-fast -- --test-threads=1
-
-# 常用验证
-cargo run --bin tessrc -- --version
-cargo run --bin tessrc -- check tests/fixtures/types/ok
-cargo run --bin tessrc -- run ../demo/hello/hello.tess
-cargo run --bin tessrc -- build --emit-asm -o hello ../demo/hello/hello.tess
+tessc --version
+# tessc 0.5.171 (M0-M17 toolchain)
 ```
 
-发布构建（打包脚本所用）：
+运行时会用到 `tess-link` 链接器与 Tess runtime 归档（`libtessrt.a` / `tessrt.lib`），发行包安装脚本已配置好对应环境变量；如果自行放置这些文件，可用下表环境变量显式指定：
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `TESS_LINK` | 指定 `tess-link` 可执行文件路径 |
+| `TESS_RUNTIME_ARCHIVE` | 指定 runtime 归档（`libtessrt.a` 或 `tessrt.lib`）路径 |
+| `TESS_RUNTIME_DIR` | 指定 runtime 目录 |
+| `TESS_STDLIB` | 指定标准库根目录 |
+| `TESS_LLDB_DAP` | 指定 `tessc dap` 使用的 `lldb-dap` 路径 |
+
+### 1.2 第一个程序
+
+新建 `hello.tess`：
+
+```tess
+fn main() -> Unit {
+    print("Hello, Tess!");
+    return;
+}
+```
+
+检查、运行、编译一步到位：
 
 ```bash
-cargo build --manifest-path compiler/Cargo.toml --release --locked \
-    --bin tessrc --bin tess-link --bin tess-res --bin tess-objdump
+tessc check hello.tess      # 词法 + 语法 + 语义检查
+tessc run hello.tess        # 编译并立即运行，输出：Hello, Tess!
+tessc build hello.tess      # 编译为原生可执行文件 hello（Windows 为 hello.exe）
 ```
 
-> 提示：`cargo run --` 默认运行默认二进制 `tessrc`；也可显式写 `cargo run --bin tessrc -- ...`。
+### 1.3 开发闭环
 
-### 4.3 构建自举编译器 `tessc`
+无论是人类还是 AI，推荐的 Tess 开发循环都是：
 
-自举编译器以 `compiler-tess/src/90_main.tess` 为模块图根，由已构建的 `tessrc` 编译。
+```text
+编写 .tess 源码
+  → tessc check --diagnostics=json <file>   （结构化诊断，定位错误）
+  → tessc fmt <file>                        （规范格式化）
+  → tessc test <file>                       （运行 test 块）
+  → tessc run <file> [-- args...]           （端到端运行验证）
+  → tessc build -o <out> <file>             （产出可执行文件）
+```
 
-**Linux（`compiler-tess/build.sh`）**：
+- 退出码统一约定：`0` 成功，`1` 编译错误或测试失败，`2` 参数 / IO / 工具链错误；`run` 透传被运行程序自身的退出码。
+- AI 可全程读取 JSON Lines 诊断（`--diagnostics=json`、`--json-errors`、`tessc test --format=json`）完成自我修正。
+
+---
+
+## 2. Tess 语言定位与设计原则
+
+### 2.1 Tess 是什么
+
+Tess 是一门静态类型、提前编译（AOT）的系统级编程语言，主要面向 AI 编写、阅读与修复代码，主要用于构建 CLI 程序。它的设计目标是：**在不依赖项目私有约定的前提下，以最少的歧义让人类与 AI 正确编写和阅读代码。**
+
+- **零歧义语法**：`{}` 显式块、强制 `;`、条件必须加括号；没有自动分号插入（ASI）、缩进语义、宏、重载、隐式转换、继承、truthiness、`null`、异常、隐式返回。
+- **全量静态类型**：函数签名与字段显式声明，函数体局部变量与表达式全量推导；泛型在编译期单态化。
+- **AOT 原生执行**：编译为原生可执行文件（Linux x86-64 ELF64、Windows x86-64 PE32+），没有解释器与 JIT。
+- **可预期内存管理**：值语义 + ARC 引用计数 + 写时复制（COW）；无 GC。
+- **结构化诊断**：稳定错误码、1-based 行列区间、确定性排序，支持人类可读与 JSON Lines 两种输出。
+
+### 2.2 十条硬规则
+
+| 编号 | 规则 |
+| --- | --- |
+| R1 | 所有代码块用 `{}` 界定，缩进不参与语义 |
+| R2 | 所有声明、控制结构以关键字开头 |
+| R3 | 语句强制以 `;` 结束，禁止自动分号插入 |
+| R4 | 所有条件强制加括号：`if (c)`、`while (c)`、`match (v)`、`for (x in xs)` |
+| R5 | 只有一种规范写法：格式化器输出即唯一规范格式 |
+| R6 | 禁止隐式转换、重载、宏、隐式返回、truthiness、空值、异常 |
+| R7 | 函数签名全量显式类型；函数体内局部变量全量推导 |
+| R8 | 编译器输出结构化诊断（错误码 + span + 修复建议，可 JSON） |
+| R9 | 语法规则与关键字数量受控，语言本体可放进一个上下文窗口 |
+| R10 | 单文件即模块；跨文件只通过显式 `import` 与 `pub` |
+
+### 2.3 与主流语言差异（避免惯性写法）
+
+| 惯性写法 | Tess 写法 |
+| --- | --- |
+| `if x > 0 {` | `if (x > 0) {` |
+| 省略分号 | 每条语句以 `;` 结束（块状语句以 `}` 结束） |
+| `x = a ? b : c` | 用 `var` + `if` 或 `match` |
+| `try/catch` | `Result` + `?` |
+| `null` | `T?`（`Option<T>`）+ `match` |
+| `print("a" + x)` 隐式转字符串 | `format("a{}", x)` |
+| 省略返回类型 | 显式 `-> Unit` / `-> Int` |
+| 函数重载 | 唯一函数名 |
+| 可变全局变量 | 顶层 `const`；状态通过参数传递 |
+| 尾表达式隐式返回 | 必须显式写 `return` |
+| `a < b < c` 链式比较 | `(a < b) && (b < c)` |
+| `i++` / 三元运算符 | 不支持，写 `i += 1;` / `if` |
+
+---
+
+## 3. 词法与基础语法
+
+### 3.1 源文件与注释
+
+- 编码 UTF-8（无 BOM），扩展名 `.tess`，换行为 `\n` 或 `\r\n`。
+- 一个 `.tess` 文件就是一个模块，没有模块声明语句。
+
+```tess
+// 行注释
+
+/*
+   块注释，可嵌套
+   /* 嵌套示例 */
+*/
+
+/// 文档注释：紧贴其后的顶层声明，供 `tessc doc` 生成 API 文档
+```
+
+### 3.2 标识符与关键字
+
+- 标识符仅允许 ASCII 字母、数字、下划线，不能以数字开头；大小写敏感；**禁止 Unicode 标识符**。
+- 命名约定：类型/trait/枚举变体用 `PascalCase`；函数/变量/字段/模块用 `snake_case`；常量用 `UPPER_SNAKE_CASE`。
+- 关键字共 33 个，不可用作标识符：
+
+```text
+import pub const type struct enum trait impl fn let var return
+if else while for in match case default break continue true false
+none some ok err self where test unsafe as
+```
+
+- 内置类型名（`Unit`、`Bool`、`Int`、`Int64`、`UInt8`、`Float64`、`Char`、`String`、`Option`、`Result`、`Self` 等）是保留类型名，不能用于声明用户类型。
+
+### 3.3 字面量
+
+```tess
+// 整数（默认 Int = Int64）
+42
+0xFF
+0b1010
+0o755
+1_000_000
+42u8
+0xFFu64
+
+// 浮点（默认 Float64；必须有小数点或指数）
+3.14
+1.0e9
+2.5f32
+
+// 布尔与字符
+true
+false
+'a'
+'\n'
+
+// 字符串（UTF-8）
+"hello"
+"line\nbreak"
+"路径 / path"
+r"C:\temp\no_escape"   // 原始字符串：反斜杠不转义，不能包含 "
+
+// 数组与 Unit
+[1, 2, 3]
+[]
+[0; 5]        // 长度为 5、元素均为 0 的数组
+()
+```
+
+- 字符串支持转义：`\n`、`\r`、`\t`、`\\`、`\"`、`\'`、`\0`、`\u{1F600}`。
+- **没有字符串插值**；拼接用 `+`，格式化用 `format("模板 {}", 值)`。
+- Map 没有字面量语法，用 `Map::new()` / `map::new()` 构造。
+
+### 3.4 运算符与优先级
+
+| 类别 | 运算符 |
+| --- | --- |
+| 算术 | `+` `-` `*` `/` `%` |
+| 比较 | `==` `!=` `<` `<=` `>` `>=`（不可链式） |
+| 逻辑 | `&&` `\|\|` `!`（短路） |
+| 位运算 | `&` `\|` `^` `~` `<<` `>>`（仅整数） |
+| 赋值 | `=` `+=` `-=` `*=` `/=` `%=` |
+| 其他 | `->` `=>` `::` `.` `?` `..` `as` `as!` |
+
+优先级从低到高：`||` → `&&` → `== !=` → 比较 → `|` → `^` → `&` → 移位 → `+ -` → `* / %` → `as` → 前缀 `- + ! ~ & &var` → 后缀 `()` `[]` `.` `?`。
+
+- `&&`、`||` 短路求值；按位运算只作用于整数。
+- 无运算符重载、无自增自减、无三元运算符、无逗号表达式。
+- `as` 是唯一显式数值转换（数值类型之间、整数与 `Char` 之间）；窄化越界会 panic。`as!` 仅在 `unsafe` 块内可用。
+
+### 3.5 语句终止与块
+
+- 块一律用 `{}`，缩进无语义。
+- 除块状语句（`if` / `while` / `for` / `match` / `test` / `impl` / `struct` / `enum` / `trait` 等以 `}` 结尾的结构）外，每条语句必须以 `;` 结束。
+- 一行只写一条语句；格式化器负责统一空格与换行。
+
+---
+
+## 4. 类型系统
+
+### 4.1 内置类型
+
+| 类型 | 说明 |
+| --- | --- |
+| `Unit` | 空类型，唯一值 `()` |
+| `Bool` | `true` / `false` |
+| `Int` | 默认整数，等价 `Int64` |
+| `Int8` `Int16` `Int32` `Int64` | 有符号整数 |
+| `UInt8` `UInt16` `UInt32` `UInt64` | 无符号整数 |
+| `Float32` `Float64` | IEEE-754 浮点 |
+| `Char` | Unicode 标量值 |
+| `String` | UTF-8 不可变字符串（值语义，底层 ARC） |
+| `[T]` | 动态数组（值语义，底层引用计数缓冲 + COW） |
+| `[T; N]` | 定长数组（内联值） |
+| `T?` | `Option<T>` 语法糖（`some(v)` / `none`） |
+| `Result<T, E>` | 成功或错误（`ok(v)` / `err(e)`） |
+| `fn(A, B) -> C` | 函数值 / lambda |
+| `&T` / `&var T` | 只读 / 可变借用（仅限函数参数） |
+| `Map<K, V>` | 内置键值映射（键限 `Int`/`String`，值限标量与 `String`） |
+
+### 4.2 类型语法
+
+```text
+type      = 类型路径 [ "<" 类型 { "," 类型 } ">" ]
+          | "[" 类型 [ ";" 整数 ] "]"
+          | "&" [ "var" ] 类型
+          | "fn" "(" [ 类型 { "," 类型 } ] ")" "->" 类型
+          | "(" ")" ;
+类型路径  = IDENT { "::" IDENT } | "Self" ;
+```
+
+- 引用 `&T` / `&var T` 只能作为函数参数类型，不能作为字段、局部变量或返回值类型。
+- `T?` 是 `Option<T>` 的语法糖；`Option`、`Result` 由预置库提供。
+
+### 4.3 类型推导与显式声明
+
+- 函数签名、结构体字段、常量**必须显式写类型**；函数体内局部变量与表达式**全量推导**。
+- 字面量默认：整数 → `Int`，浮点 → `Float64`，字符串 → `String`，字符 → `Char`。
+- 空数组 `[]`、`none`、`Map::new()` 等无信息表达式必须由上下文（标注、参数、返回值）给出唯一类型，否则报 `E4003`。
+- 推导不唯一时报错，绝不猜测；此时请添加类型标注：
+  
+```tess
+let xs: [Int] = [];
+let m: Map<String, Int> = Map::new();
+let v: Int? = none;
+```
+
+### 4.4 可变性
+
+| 位置 | 默认 | 可变写法 |
+| --- | --- | --- |
+| 局部绑定 | 不可变（`let`） | `var` |
+| 结构体字段 | 不可变 | `var` 字段，且绑定必须为 `var` |
+| 函数参数 | 不可变 | 通过 `&var T` 借用修改 |
+| 全局常量 | 不可变 | 无（`const`） |
+
+- 赋值只能作用于 `var` 绑定或 `var` 字段 / 数组元素。
+- 同一作用域禁止重复声明；内层作用域允许遮蔽（shadowing）。
+
+### 4.5 显式转换
+
+- 数值类型之间用 `as` 转换：`let b = 300 as UInt8;`（窄化越界运行期 panic）。
+- 整数与 `Char` 之间用 `as` 转换。
+- 字符串与整数：`"42".parse_int()` 返回 `Int?`；整数转字符串用 `.to_string()` 或 `format("{}", n)`。
+- 没有隐式数值提升：`1 + 2.0` 是编译错误，需显式写 `1 as Float64 + 2.0`。
+
+---
+
+## 5. 声明：常量、结构体、枚举、trait、函数
+
+顶层只允许声明，不允许 `let`/`var` 或任意语句。可见性用 `pub` 控制（跨模块导入要求被引符号为 `pub`）。
+
+### 5.1 常量与类型别名
+
+```tess
+pub const MAX_RETRY: Int = 3;
+type Paths = [String];
+```
+
+常量必须有显式类型与可在编译期求值的初始化表达式。
+
+### 5.2 结构体
+
+```tess
+pub struct Point {
+    pub x: Int,
+    pub y: Int,
+}
+
+pub struct Config {
+    pub var verbose: Bool = false,   // 可变字段必须显式 var，可带默认值
+    pub name: String,
+}
+```
+
+- 字段默认私有、不可变；对外可见写 `pub`，可写用 `var`。
+- 字段之间用逗号分隔，允许尾逗号。
+- 构造用结构体字面量：`let p = Point { x: 1, y: 2 };`（带默认值的字段可省略）。
+- 字段访问 `p.x`；修改 `p.x = 3;`（要求 `p` 是 `var` 绑定且字段是 `var`）。
+
+### 5.3 枚举与模式匹配
+
+```tess
+pub enum Token {
+    Ident(String),
+    Number(Int),
+    Plus,
+    Minus,
+}
+```
+
+- 枚举是带标签的联合；变体可有 0..n 个载荷。
+- 构造：`Token::Ident("a")`、`Token::Plus`。
+- `match` 对枚举、`Option`、`Result` 必须穷尽，或提供 `default` 臂，否则报 `E6001`。
+
+### 5.4 trait 与 impl
+
+```tess
+pub trait Show {
+    fn show(self: &Self) -> String;
+
+    // 默认方法：impl 未提供同名方法时按实现类型实例化
+    fn shout(self: &Self) -> String {
+        return self.show() + "!";
+    }
+}
+
+impl Show for Point {
+    fn show(self: &Self) -> String {
+        return format("({}, {})", self.x, self.y);
+    }
+}
+
+impl Point {
+    pub fn move_by(self: &var Self, dx: Int, dy: Int) -> Unit {
+        self.x += dx;
+        self.y += dy;
+        return;
+    }
+}
+```
+
+- `impl Type { ... }` 添加固有方法；`impl Trait for Type { ... }` 实现 trait。
+- 接收者显式写为 `self: Self`（按值）、`self: &Self`（只读借用）或 `self: &var Self`（可变借用）；方法调用点自动借用。
+- 支持方法级泛型（`fn echo<T>(self: &Self, item: T) -> T`）、`impl<T> Type<T>` 级泛型和泛型 trait impl（`impl<T, A> Trait<A> for Type<T>`）。
+- 无继承、无动态分派；trait 在编译期静态约束与单态化。
+
+### 5.5 函数
+
+```tess
+fn add(a: Int, b: Int) -> Int {
+    return a + b;
+}
+
+pub fn max<T: Ord>(a: T, b: T) -> T {
+    if (a > b) {
+        return a;
+    } else {
+        return b;
+    }
+}
+
+pub fn sum_all<T: Add + Zero>(items: [T]) -> T where T: Zero {
+    var total = T::zero();
+    for (item in items) {
+        total = total + item;
+    }
+    return total;
+}
+```
+
+- **参数类型与返回类型必须显式写出**；无返回值写 `-> Unit`，并显式 `return;`。
+- 无函数重载、无默认参数、无可变参数、无隐式返回。
+- 泛型约束两种写法等价：内联 `fn f<T: Show>(...)` 或 `where T: Show`，两者都写会报错。
+- 泛型在编译期单态化，运行期无类型擦除。
+- 程序入口 `main` 两种签名：
+  - `fn main() -> Unit`：正常返回退出码 `0`；
+  - `fn main() -> Result<Unit, Error>`：返回 `ok(())` 退出码 `0`，返回 `err(e)` 时打印结构化错误并退出码 `1`。
+
+### 5.6 错误处理
+
+- 无异常、无 `throw`、无 `try/catch`。
+- 可恢复错误用 `Result<T, E>`；可空值用 `Option<T>`（`T?`）。
+- 构造：`ok(v)`、`err(Error::new("消息"))`、`some(v)`、`none`。
+- 预置 `Error` 结构体：`Error { code: Int, message: String }`，构造 `Error::new(message: String) -> Error`。
+
+```tess
+fn read_config(path: String) -> Result<String, Error> {
+    let text = fs::read_text(path)?;   // 失败时提前 return err(e)
+    return ok(text);
+}
+```
+
+- `?` 仅用于 `Result<T, E>`（所在函数返回 `Result<_, E>`）与 `Option<T>`（所在函数返回 `Option<_>`）。
+- `?` 之后不允许直接链式调用，需要时先绑定变量或加括号。
+
+---
+
+## 6. 语句、控制流与表达式
+
+### 6.1 绑定与赋值
+
+```tess
+let x = 10;              // 不可变，类型推导为 Int
+var count = 0;           // 可变
+count += 1;
+let label: String = "ok"; // 允许显式标注
+
+let mut_arr = [1, 2, 3];
+mut_arr[0] = 9;          // 元素赋值
+```
+
+- `let` 不可变；`var` 可变。
+- 复合赋值：`+=` `-=` `*=` `/=` `%=`（对数组元素同样可用）。
+- 没有自增/自减运算符。
+
+### 6.2 if
+
+```tess
+if (retries > MAX_RETRY) {
+    print("give up");
+} else if (retries == 0) {
+    print("first try");
+} else {
+    retries += 1;
+}
+```
+
+- 条件必须是 `Bool`，无 truthiness（`if (1)` 是编译错误）。
+- `if` 是语句，不是表达式；需要值时先声明 `var` 再在分支内赋值，或用 `match`。
+
+### 6.3 while
+
+```tess
+var i = 0;
+while (i < 10) {
+    i += 1;
+    if (i == 5) {
+        continue;
+    }
+    if (i == 8) {
+        break;
+    }
+}
+```
+
+### 6.4 for
+
+```tess
+for (name in names) {
+    print(name);
+}
+
+for (i in 0..10) {            // 左闭右开区间 [0, 10)
+    print(format("{}", i));
+}
+```
+
+- 可迭代对象：数组 `[T]`、整数区间 `Int..Int`、以及实现 `Iterable<T>` 的类型。
+- 循环变量不可变；需要修改请在循环体内新建 `var`。
+
+### 6.5 match
+
+```tess
+match (token) {
+    case Ident(name) => {
+        print(name);
+    }
+    case Number(n) => {
+        print(format("{}", n));
+    }
+    case Plus => {
+        print("+");
+    }
+    case Minus => {
+        print("-");
+    }
+}
+```
+
+- `case` 后裸标识符是**绑定模式**（绑定新变量），不是常量比较；比较字面量请直接写 `case 0 => { ... }`。
+- 支持嵌套模式。
+
+```tess
+match (opt) {
+    case some(v) => {
+        print(format("value={}", v));
+    }
+    case none => {
+        print("empty");
+    }
+}
+```
+
+- 分支之间不需要逗号或分号；块自身即终止。
+- 通配模式 `_` 与 `default => { ... }` 可兜底。
+
+### 6.6 lambda 与函数值
+
+```tess
+let double = fn (x: Int) -> Int {
+    return x * 2;
+};
+let y = double(21);
+```
+
+- lambda 语法：`fn (参数: 类型, ...) -> 返回类型 { ... }`。
+- 参数与返回类型必须显式书写。
+- lambda **只按值捕获**外部变量，不允许引用捕获。
+
+### 6.7 函数指针类型
+
+```tess
+fn apply(f: fn(Int) -> Int, x: Int) -> Int {
+    return f(x);
+}
+```
+
+---
+
+## 7. 标准库与内建能力
+
+### 7.1 预置（prelude，自动可用）
+
+| 名称 | 签名 / 用法 | 说明 |
+| --- | --- | --- |
+| `print` | `print(text: String) -> Unit` | 输出到标准输出 |
+| `eprint` | `eprint(text: String) -> Unit` | 输出到标准错误 |
+| `eprintln` | `eprintln(text: String) -> Unit` | 输出到标准错误并换行 |
+| `format` | `format(template: String, args...) -> String` | 模板占位 `{}`，字面花括号写 `{{` / `}}` |
+| `assert` | `assert(cond: Bool, message: String) -> Unit` | 条件为假时 panic（R1003） |
+| `panic` | `panic(message: String) -> Unit` | 主动终止（R1003） |
+| `dbg` | `dbg(value) -> 同类型` | 打印「文件:行 表达式 = 值」并返回原值 |
+| `some` / `none` | `some(v)` / `none` | 构造 `Option<T>` |
+| `ok` / `err` | `ok(v)` / `err(e)` | 构造 `Result<T, E>` |
+
+### 7.2 内建类型方法（无需 import）
+
+**String**
+
+| 方法 | 返回类型 | 说明 |
+| --- | --- | --- |
+| `len()` / `is_empty()` | `Int` / `Bool` | 字节长度 / 是否为空 |
+| `contains(s)` / `starts_with(s)` / `ends_with(s)` | `Bool` | 内容判断 |
+| `split(sep)` | `[String]` | 按分隔符拆分 |
+| `chars()` | `[String]` | 逐字符拆分 |
+| `trim()` | `String` | 去除首尾空白 |
+| `to_upper()` / `to_lower()` | `String` | 大小写转换 |
+| `to_string()` | `String` | 返回自身（统一 `.to_string()` 写法） |
+| `parse_int()` | `Int?` | 解析整数，失败返回 `none` |
+
+**数组 `[T]`**
+
+| 方法 | 返回类型 | 说明 |
+| --- | --- | --- |
+| `len()` / `is_empty()` | `Int` / `Bool` | 长度 / 是否为空 |
+| `push(v)` | `Unit` | 末尾追加 |
+| `pop()` | `T?` | 弹出末尾元素 |
+| `get(i)` | `T?` | 安全下标访问，越界或负下标返回 `none` |
+| `set(i, v)` | `Unit` | 设置元素（越界 panic） |
+| `contains(v)` | `Bool` | 是否包含 |
+| `slice(start, end)` | `[T]` | 左闭右开切片 |
+| `sort()` | `Unit` | 原地排序 |
+
+**Option `T?`**：`is_some()`、`is_none()`、`unwrap()`、`unwrap_or(default)`、`ok_or(error)`。
+
+**Result `T, E`**：`is_ok()`、`is_err()`、`unwrap()`、`unwrap_err()`。
+
+**数值与基础类型**：`to_string()`、`abs()`、`sqrt()`（浮点）。
+
+**Map `<K, V>`**
+
+```tess
+import std::map;
+
+let scores: Map<String, Int> = Map::new();
+scores.insert("alice", 90);
+let value = scores.get("alice");   // Int?
+if (scores.len() > 0) {
+    print(format("count={}", scores.len()));
+}
+```
+
+方法：`insert(k, v)`、`get(k) -> V?`、`remove(k)`、`len()`、`keys() -> [K]`；`Map::new()` 或 `map::new()` 构造。
+
+限制（当前版本）：键类型限 `Int` / `String`；值类型限 `Int` / `UInt8` / `Bool` / `Float64` / `Char` / `String`；其他组合在编译期报 `E4008`。
+
+### 7.3 需显式 `import` 的模块
+
+| 模块 | 主要接口 |
+| --- | --- |
+| `std::cli` | `args() -> [String]`、`env(name: String) -> String?`、`exit(code: Int) -> Unit` |
+| `std::fs` | `read_text(path) -> Result<String, Error>`、`write_text(path, text)`、`write_bytes(path, [UInt8])`、`copy(from, to)`、`exists(path) -> Bool`、`is_dir(path) -> Bool`、`remove(path)`、`list_dir(path) -> Result<[String], Error>` |
+| `std::io` | `read_line() -> Result<String, Error>`、`stdin()` / `stdout()` / `stderr() -> Result<Int, Error>`、`write(handle, text)`、`flush(handle)` |
+| `std::process` | `run(program, args) -> Result<Output, Error>`（`Output { code: Int, stdout: String, stderr: String }`）、`spawn`、`poll`、`read`、`write`、`wait`、`close_stdin`、`stdin_read`、`stdout_write` |
+| `std::path` | `join(a, b)`、`basename(path)`、`dirname(path)`、`extension(path) -> String?` |
+| `std::string` | 模块限定字节函数：`byte_slice(text, start, end)`、`byte_find(text, needle)`、`byte_at(text, index)` |
+| `std::vec` | 数组方法（`len`/`push`/`set`/`pop`/`get`/`contains`/`slice`/`sort`）的模块限定形式：`vec::push(xs, v)` 等 |
+| `std::map` | `Map<K, V>`：`new()`、`insert()`、`get()`、`remove()`、`len()`、`keys()` |
+| `std::json` | `parse(text) -> Result<Json, Error>`、`stringify(value) -> String`（`Json` 为不透明节点） |
+| `std::dynlib` | 动态库加载与符号查询：`open(path)`、`close(module)`、`abi_version(module)`、`info(module)`、`has_symbol(module, name)`、`last_error(module)` |
+
+导入与调用：
+
+```tess
+import std::cli;
+import std::fs;
+import std::path;
+
+fn main() -> Result<Unit, Error> {
+    let args = cli::args();
+    if (args.len() < 2) {
+        eprintln("usage: show <file>");
+        return err(Error::new("missing argument"));
+    }
+    let full = path::join("data", args[1]);
+    let text = fs::read_text(full)?;
+    print(text);
+    return ok(());
+}
+```
+
+> 注意：`std::json::parse` 解析出的 `Json` 节点和部分逃逸/别名场景下的堆对象按「泄漏安全」边界保留，长时间循环中反复构造这类对象可能保留内存（见第 8 章）。
+
+---
+
+## 8. 内存与执行模型
+
+### 8.1 值语义与 ARC / COW
+
+- 语言层面所有类型都是**值语义**：赋值、传参、返回都产生逻辑副本，不产生可观察别名。
+- `struct`、`enum`、定长数组内联存储。
+- `String` 与 `[T]` 使用引用计数 + 写时复制（COW）：只读共享不复制，写入且引用计数大于 1 时先复制。
+- 无 tracing GC，无 GC 停顿。
+
+```tess
+var a = [1, 2, 3];
+let b = a;          // 逻辑副本
+a.push(4);          // 写入时触发复制，b 仍是 [1, 2, 3]
+```
+
+### 8.2 借用（仅限函数参数）
+
+```tess
+pub fn length(text: &String) -> Int {
+    return text.len();
+}
+
+pub fn append_all(target: &var [String], items: [String]) -> Unit {
+    for (item in items) {
+        target.push(item);
+    }
+    return;
+}
+
+fn main() -> Unit {
+    var names = ["a"];
+    append_all(&var names, ["b", "c"]);
+    let label = "tess";
+    print(format("{} {}", length(&label), names.len()));
+    return;
+}
+```
+
+规则：
+
+1. `&T` 只读借用，`&var T` 可变借用。
+2. 借用只能出现在函数参数中：不能绑定到局部变量、不能存入结构体/数组、不能作为返回值。
+3. 同一实参在一次调用中不能同时被 `&` 与 `&var` 借用；同一调用内及跨语句的活跃借用冲突报 `E5001`。
+4. 借用生命周期等于该次函数调用，函数返回后失效；不需要生命周期标注。
+5. `&T` / `&var T` 自动解引用访问字段与方法。
+6. `&[T]` 使用 `for` 迭代时元素按值产出（字符串/数组底层缓冲 COW 共享）。
+
+### 8.3 安全边界
+
+- 默认不产生未定义行为：
+  - 整数溢出：运行期 panic（R1001）；
+  - 数组越界：运行期 panic（R1002）；
+  - 除零：运行期 panic；
+  - `as` 窄化越界：运行期 panic；
+  - 无空值：`Option` 必须显式解包。
+- 内存回收边界：编译器对局部构造且未逃逸的对象（字符串、数组缓冲/外壳、`Map`、结构体/枚举对象本体等）在作用域、重赋值、返回与早退点插入回收；逃逸/别名值、未能证明 new 的返回值、自引用类型环与 `std::json` 节点按「宁泄漏不悬垂」保留。编写长循环程序时，避免把大对象到处传引用或存入容器即可避免这类保留。
+
+### 8.4 入口与退出
+
+- 入口为 `main`（签名见 5.5）。
+- `std::cli::exit(code)` 可显式退出并返回退出码。
+- 当前为单线程模型；无并发/async 语法。
+- 运行期错误以 `panic[Rxxxx]: ...` 结构化报告输出（含源位置与调用栈），退出码 `1`。
+
+---
+
+## 9. 使用 tessc 编译与工具链
+
+### 9.1 命令总览
+
+```text
+tessc <check|build|run|test|fmt|doc|dap|abi|stdlib|build-runtime> [选项] <文件...>
+tessc -h | --help
+tessc -V | --version
+```
+
+| 子命令 | 作用 | 典型用法 |
+| --- | --- | --- |
+| `check` | 词法、语法、语义检查，不产出代码 | `tessc check src/main.tess` |
+| `build` | 编译为原生可执行文件（或共享库） | `tessc build -o hello hello.tess` |
+| `run` | 编译并立即运行，透传程序参数与退出码 | `tessc run hello.tess -- arg1 arg2` |
+| `test` | 编译并运行 `test` 块（默认 TAP） | `tessc test --format=json tests/` |
+| `fmt` | 按唯一规范格式格式化源码 | `tessc fmt src/`、`tessc fmt --check src/` |
+| `doc` | 从 `///` 注释生成 Markdown/HTML API 文档 | `tessc doc --format=md -o docs/ src/` |
+| `dap` | 以 DAP 在 stdio 上提供调试服务 | `tessc dap hello.tess -- arg1` |
+| `abi` | ABI 清单校验与差异比较 | `tessc abi verify out/tess_clib.tessabi.json` |
+| `stdlib` | 查看标准库根目录或解析某模块 | `tessc stdlib`、`tessc stdlib std::fs` |
+| `build-runtime` | 从 runtime 源码构建 `libtessrt.a`（仅 Linux x86-64 宿主） | `tessc build-runtime -o libtessrt.a` |
+
+`check` / `test` / `fmt` / `doc` 接受文件或目录（目录会递归检查 `.tess` 文件）；`build` / `run` 只接受单个源文件。
+
+### 9.2 check：检查
 
 ```bash
-# 在仓库根目录执行；默认使用 compiler/target/debug/tessrc
-compiler-tess/build.sh
-
-# 或显式指定参考编译器
-TESS__TESSRC=/path/to/tessrc compiler-tess/build.sh
+tessc check hello.tess
+tessc check --diagnostics=json src/        # JSON Lines 诊断，供 AI/工具消费
+tessc check --syntax-only hello.tess       # 只做词法 + 语法，跳过语义检查
 ```
 
-`build.sh` 的职责：
+- 成功时输出 `checked N file(s): no errors`，退出码 `0`；有错误时退出码 `1`。
+- `--diagnostics=json` 输出 JSON Lines（字段 `code`、`severity`、`message`、`span`、`notes`、`fixes`），不输出汇总行。
 
-1. 校验 `tessrc` 存在（默认 `<root>/compiler/target/debug/tessrc`，可用 `TESS__TESSRC` 覆盖），缺失退 2；
-2. 从 `compiler/Cargo.toml` 读取版本，按四段式（如 `0.5.171.0`）**重新生成** `src/84_version.tess`；
-3. 调用 `tessrc build -o compiler-tess/build/tessc src/90_main.tess`；
-4. 用 `build/tessc --diag-digest src/90_main.tess` 自检，要求零诊断。
+### 9.3 build：编译
 
-**Windows（`compiler-tess/build.ps1`）**：
+```bash
+tessc build hello.tess                 # 输出 hello（Windows 为 hello.exe）
+tessc build -o build/app src/app.tess  # 指定输出路径
+tessc build --debug hello.tess         # 生成 DWARF 调试信息（-O0）
+tessc build --json-errors hello.tess   # 运行期 panic 也输出 JSON Lines
+```
 
-```powershell
-# 默认：查找/必要时构建 debug tessrc，编译资源并产出 build/tessc.exe
-powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\build.ps1
+常用选项：
 
-# 最小构建（跳过图标/VERSIONINFO 资源）
-powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\build.ps1 -NoResources
+| 选项 | 说明 |
+| --- | --- |
+| `-o, --output <path>` | 输出可执行文件路径 |
+| `--debug` | 生成 DWARF 行表与变量信息（`-O0`），供调试器使用 |
+| `--json-errors` | 运行期 panic 以 JSON Lines 输出 |
+| `--emit-mir` | 写出 `<stem>.mir`（目标无关 MIR 文本） |
+| `--emit-asm` | 写出 `<stem>.s`（x86-64 AT&T 汇编） |
+| `--emit-obj` | 写出 `<stem>.o`（Linux ELF64）或 `<stem>.obj`（Windows COFF） |
+| `--no-link` | 停在 MIR/汇编/目标文件阶段（需与 `--emit-*` 同用） |
+| `--lib` | 以 `tess.toml` 构建 C ABI 共享库（见第 12 章） |
+| `--manifest <path>` | 指定 `tess.toml` 路径（默认当前目录 `tess.toml`） |
+| `--plugin-mode=dynamic\|static` | 插件构建模式（见第 12 章） |
+| `--stdlib-dir <dir>` | 追加标准库根目录（可重复，绝对路径） |
 
-# 指定参考编译器与输出
-powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\build.ps1 -Tessrc C:\path\tessrc.exe -Output C:\out\tessc.exe
+中间产物示例：
+
+```bash
+tessc build --emit-mir --no-link hello.tess   # 产出 hello.mir
+tessc build --emit-asm --no-link hello.tess   # 产出 hello.s
+tessc build --emit-obj --no-link hello.tess   # 产出 hello.o / hello.obj
 ```
 
 注意：
 
-- `build.ps1` 支持 `-Tessrc`（默认读 `TESS__TESSRC`，否则 `compiler/target/debug/tessrc.exe`）、`-Output`、`-NoResources`；默认在 Windows 上用 `tessrc res` 把 `resources/tess.rc` + `design/icon/tess.ico` 编成 `build/tessc.obj` 再以 `--link-object` 合并。
-- `build.ps1` **不负责**重新生成 `84_version.tess` 与自检（这些由 `build.sh` 负责）；跨平台改版本时请确保 `84_version.tess` 已由 `build.sh` 在正确版本上重新生成，不能手改。
-- 自举端构建与运行 `tessc` 需要 `TESS_LINK` 与 `TESS_RUNTIME_ARCHIVE`/`TESS_RUNTIME_DIR` 指向自研链接器与对应平台的 runtime 归档。
+- 当前只支持宿主目标（Linux x86-64 / Windows x86-64），跨目标构建报 `E4020`。
+- `--emit-llvm` / `--llvm-only` 已在 v0.5 移除，使用 `--emit-mir` / `--emit-asm` / `--emit-obj` 替代。
+- 自举构建路径不接受 `--link-arg`（报 `E4020`）。
+- 产物路径以 `-o` 的文件名主干为准。
 
-### 4.4 环境变量
-
-| 变量 | 用途 |
-| --- | --- |
-| `TESS__TESSRC` | 指定构建 `tessc` 时使用的 `tessrc` 路径（`build.sh`/`build.ps1`/打包脚本读取） |
-| `TESS_LINK` | 指定自举编译器（及必要时的链接路径）使用的自研 `tess-link` 路径 |
-| `TESS_RUNTIME_ARCHIVE` | 覆盖链接时使用的 runtime 归档（`libtessrt.a`/`tessrt.lib`） |
-| `TESS_RUNTIME_DIR` | 指定 runtime 目录（安装包 wrapper 会注入该变量；运行时按 `TESS_RUNTIME_DIR` → 可执行同级 `runtime/` 解析） |
-| `TESS_LLDB_DAP` | 显式指定 `lldb-dap` 路径（`dap` 命令优先使用） |
-| `TESS_STDLIB` | `;` 分隔的标准库根目录列表（`--stdlib-dir` 出现时被替代） |
-| `TESS_AS` / `TESS_CC` / `TESS_CLANG` | 历史回退变量，已在 v0.5 移除；测试会把它们设为失效值以固化“不回退”基线 |
-
-> Windows 下运行测试时，如 `TMP`/`TEMP` 指向含非 ASCII 的路径可能导致自举/夹具异常，建议指向仓库内 ASCII 临时目录（项目注意事项中的约定）。
-
-### 4.5 运行示例
+### 9.4 run：编译并运行
 
 ```bash
-# hello
-cd compiler
-cargo run -- run ../demo/hello/hello.tess
-
-# C ABI 示例（Windows）
-compiler-tess\build.ps1
-cd demo\clib
-.\build.ps1
-python python/add_demo.py
-cargo run --manifest-path rust/Cargo.toml
-dotnet run --project csharp
+tessc run hello.tess
+tessc run --json-errors app.tess -- --verbose input.txt   # -- 之后是程序参数
+tessc run -o keep app.tess                                # 保留可执行文件到 keep
 ```
 
-C ABI 示例当前仅在 Windows 验证；Unix 脚本已提供但仓库内尚未验证，详见 `demo/clib/README.md`。
+- `tessc run` 默认在临时目录构建运行并在退出后删除可执行文件；`-o` 则保留到指定路径。
+- 程序退出码透传给调用者；编译失败返回 `1`，工具链/参数错误返回 `2`。
 
----
-
-## 5. CLI 工具链速览
-
-### 5.1 子命令
-
-| 命令 | 说明 |
-| --- | --- |
-| `tessrc check <file\|dir>` | 词法、语法与语义检查。`--syntax-only` 停在语法；`--diagnostics=json` 输出 JSON Lines |
-| `tessrc build <file>` | 经 MIR 与自研 x86-64 后端编译为原生可执行文件。支持 `-o`、`--emit-mir`、`--emit-asm`、`--emit-obj`、`--no-link`、`--debug`、`--json-errors`、`--link-object`、`--rebuild-runtime` |
-| `tessrc check --lib [--manifest <path>]` | 校验 `tess.toml` 导出清单与 FFI 安全签名，不产代码 |
-| `tessrc build --lib [--manifest <path>] [-o <dir>]` | 构建 C ABI 共享库（`.dll`/`.so`），并生成 `<name>.h` 与 `<name>.tessabi.json` |
-| `tessrc build --plugin-mode=dynamic\|static <file>` | 构建插件宿主；CLI 覆盖 `[build] plugin-mode`，默认 `dynamic` |
-| `tessrc abi verify <file.tessabi.json> [--library <path>]` | 校验 schema、ABI 版本与 FNV-1a 内容哈希；带 `--library` 时静态读取 ELF/PE 导出表与内嵌清单（不加载库） |
-| `tessrc abi diff <a.json> <b.json>` | 对比两份 ABI 清单的导出差异 |
-| `tessrc res <script.rc> [-o <out.obj>]` | 把 `ICON`/`VERSIONINFO` 受限资源脚本编译为 COFF `.rsrc` 对象 |
-| `tessrc run <file> [-- args...]` | 构建并运行，透传参数与程序退出码 |
-| `tessrc test <file\|dir>` | 在独立子进程运行 `test` 块，默认 TAP，`--format=json` 输出 JSON Lines |
-| `tessrc fmt <file\|dir>` | token 级规范格式化；`--check` 只报告将被修改的文件 |
-| `tessrc doc <file\|dir>` | 从 `///` 注释生成 Markdown 或 HTML（`--format=html`、`-o <dir>`） |
-| `tessrc dap <file> [-- args...]` | 构建带调试信息的产物并代理 `lldb-dap`，改写 `launch` 配置（仅读 `arguments` 内 `program`/`args`/`launchCommands`） |
-| `tessrc stdlib [std::<name>]` | 打印标准库根与模块解析结果 |
-| `tessrc build-runtime` | 重建当前目标平台 runtime 归档；`--target x86_64-pc-windows-msvc` 在 Windows 产出 `tessrt.lib`；非 Linux 的某些目标报 `E4020` |
-| `tessrc link ...` / `tess-link ...` | 自研链接器入口（`--entry`、`--print-map`、`--shared` 等） |
-| `tessrc --version` / `--diag-digest <root>` | 版本输出；自举端/参考端诊断摘要（用于自检零诊断） |
-| `tess-objdump` | 只读目标文件/归档查看器 |
-
-### 5.2 选项与行为约定
-
-- `--emit-mir` / `--emit-asm` / `--emit-obj`：输出 `<stem>.mir` / `<stem>.s` / `<stem>.o`（Windows COFF 为 `.obj`）；与 `--no-link` 组合时停在对应阶段。
-- `--debug`：生成 DWARF 4 调试信息（ELF 与 PE 均支持）；**自举端 Windows `--debug` 未支持，报 `E4020`**。
-- `--link-object <obj>`：可重复，合并额外目标文件（如 `tessrc res` 的 `.rsrc`）；`--link-arg` 已被自研链接器以 `E4020` 拒绝（仅历史路径保留报错语义）。
-- `--json-errors`：panic 输出 JSON Lines（含位置与帧栈）。
-- `--target`：仅支持 `x86_64-unknown-linux-gnu` 与 `x86_64-pc-windows-msvc`；其他目标 `E4020`。
-- `--stdlib-dir <dir>`：只接受绝对路径，可重复；出现即替代 `TESS_STDLIB`。
-- `--format=json`（`test`）/`--diagnostics=json`（`check` 等）：机器可读输出，用于 AI/工具链闭环。
-
-### 5.3 退出码
-
-| 命令 | 0 | 1 | 2 |
-| --- | --- | --- | --- |
-| `check` | 无错误 | 编译错误 | 参数/IO 错误 |
-| `build` | 成功 | 编译错误 | 参数/IO/工具链错误 |
-| `run` | — | 透传程序退出码（panic 为 1） | 同 build |
-| `test` | 全部通过 | 存在失败或编译错误 | 参数/IO/工具链错误 |
-| `fmt` | 成功/无需修改 | 解析/IO 错误或 `--check` 发现未格式化 | 参数错误 |
-| `doc` | 生成成功 | 编译错误 | 参数/IO 错误 |
-| `dap` | 透传适配器退出码 | — | `lldb-dap` 缺失或启动失败 |
-| `stdlib` | 解析成功 | 模块未找到 | 参数/根缺失 |
-
-### 5.4 产物命名与位置
-
-- 默认构建产物：`build/tess[.exe]`（脚本/测试中常见 `-o` 显式指定）。
-- 自举编译器产物：`compiler-tess/build/tessc[.exe]`；资源中间件 `compiler-tess/build/tessc.obj`。
-- Rust 二进制：`compiler/target/{debug,release}/tessrc[.exe]`、`tess-link[.exe]`、`tess-res[.exe]`、`tess-objdump[.exe]`。
-- 安装包：`deploy/debain/output/tess-<version>.deb`、`deploy/win64/output/tess-<version>-x64.msi`。
-- 上述构建产物、归档、`tess.res`/`tess.obj`、`output/`、`dist/`、`runtime/prebuilt/` 等均不入库（见 `.gitignore`）。
-
----
-
-## 6. 测试与验收
-
-### 6.1 提交前必做检查
+### 9.5 fmt：格式化
 
 ```bash
-# Rust 参考端（8GB 环境必须单线程，避免多个自举/大夹具并发吃满内存）
-cd compiler
-cargo test --no-fail-fast -- --test-threads=1
-
-# 编译检查与自举自检（示例）
-cargo run --bin tessrc -- check 90_main.tess 路径按实际调整
-compiler-tess/build.sh        # Linux：含 84 版本重生成 + tessc --diag-digest 自检
+tessc fmt src/main.tess      # 原地格式化
+tessc fmt src/               # 格式化目录下所有 .tess 文件
+tessc fmt --check src/       # 只报告会被修改的文件，不改写；有差异退出码 1
 ```
 
-验收要点：
+- `tessc fmt` 输出即唯一规范格式；提交前或 AI 生成后建议先 `tessc fmt` 再 `check`。
 
-- `cargo test --no-fail-fast -- --test-threads=1` 全部通过（或如实记录宿主门槛导致的跳过/失败，不得记为通过）；
-- `tessc check`/`tessrc check` 对应源码零诊断；自举 `--diag-digest` 自检零诊断；
-- 确定性产物两遍运行逐字节一致（`cmp`/哈希）；
-- 改动夹具时同步 Win64 自检内嵌源码（`compiler-tess/tests/*_win64.tess` 等），逐字一致。
+### 9.6 doc：生成 API 文档
 
-### 6.2 测试套件分层
+```bash
+tessc doc -o docs/ src/                 # 默认生成 Markdown
+tessc doc --format=html -o docs/ src/   # 生成 HTML
+```
 
-| 测试 | 覆盖 |
+从顶层声明前的 `///` 文档注释生成文档。示例：
+
+```tess
+/// 两数相加。
+pub fn add(a: Int, b: Int) -> Int {
+    return a + b;
+}
+```
+
+### 9.7 退出码速查
+
+| 退出码 | 含义 |
 | --- | --- |
-| `frontend.rs` | M0/M1 语法与语义 fixtures、CLI 退出码、JSON Lines、`--syntax-only` |
-| `codegen.rs` / `backend.rs` | M2–M3 端到端与 M19 MIR 后端（hello/算术/控制流/结构体/枚举/数组） |
-| `obj.rs` | M20 汇编器编码（含 GNU `as` 字节对照，可选）、目标文件与归档、`tess-objdump`、COFF `.pdata`、确定性 |
-| `link.rs` | M22A/M22B `tess-link` 静态与 libc 动态导入、负例（未定义/重复符号）、确定性 |
-| `m3.rs` / `m4.rs` / `m5.rs`–`m17.rs` | 语言端到端、工具链、COW、自举前端一致性、ABI 产物、模块图/标准库根 |
-| `m21.rs` | unsafe 内建、`build-runtime`、分配器、字符串/数组/panic/io/path/fs/cli/process/ffi/plugin |
-| `m22*.rs` | M22 各切片：自研 DWARF、`tessrc test`、Linux 共享库/cdylib、插件桥接、PE/COFF 链接、资源、Windows DLL/文件系统/进程/调试与异常表等 |
-| `m23a.rs`–`m23d.rs` | 自举 MIR/汇编/目标文件双端逐字节对拍、cdylib/插件桥接镜像、stage1→2→3 固定点、run 语料基线 |
-| `m23c.rs` / `m23d_windows.rs` | Windows 宿主上的 M23C/M23D 双端对拍与 Win64 自检驱动、固定点 |
-| `mir.rs` | MIR 文本打印与校验器 |
+| `0` | 成功 |
+| `1` | 编译错误、测试失败、或程序自身返回 `1` |
+| `2` | 参数错误、IO 错误、工具链错误（含 `E4020` 能力边界） |
 
-### 6.3 夹具约定
+### 9.8 产物与常见布局
 
-- 正例与负例成对：每项特性有正例，每个关键错误码有负例；**不得放宽黄金值或删除负例**。
-- 负例断言稳定错误码（必要时断言行列区间）；双端一致性契约按“错误码 + 行列区间”比较，消息文本允许差异。
-- 内存回收夹具成对：`*_reclaim.tess`（功能/回收语义）+ `*_memory.tess`（受限内存，1M 次循环、128 MiB 上限、单线程），并配 `m23c_selfcheck_*_win64.tess` 内嵌源码；夹具内嵌 Win64 源码必须与主夹具逐字一致。
-- 测试中缺工具（例如无 `lldb-dap`、Windows 宿主上的 Linux-only 用例）打印 `skipping` 或显示 0 tests，**不记通过**；需要在真实 Linux x86-64 宿主复跑并记录。
-
-### 6.4 确定性验收
-
-- 生成物排序、两遍生成逐字节一致（`.mir`/`.s`/`.o`/`.obj`/`.so`/`.dll`/归档/头文件/清单）。
-- 禁止时间戳、随机 build-id、绝对路径进入产物；COFF `TimeDateStamp = 0`；PE/ELF 布局按固定规则排序。
-- 版本与路径变化不得改变产物字节（除源文件名等已声明差异）。
-- 验收方式：同输入运行两次并 `cmp`/`sha256sum`；必要时对 stage1/stage2/stage3 固定点做逐字节比对（sha256 仅记录，不作为相等标准）。
-
-### 6.5 自举验收与 memory guard
-
-- `compiler-tess/verify.sh`（Linux）与 `verify.ps1`（Windows）：
-  - `verify.sh`：先 `build.sh` 构建 `tessc`，再 `cargo build --bins`，串行运行 `m5`–`m17` 等测试、`verify_v04.sh`、ABI 产物双端字节对比与负例；
-  - `verify.ps1`：Windows 对应脚本，包含 M5–M17 一致性、v0.4 双端对照与 C ABI 产物校验（PowerShell 5.1 安全）；需预留内存 ≥ 6144 MiB；
-  - `verify_stage2.sh`：Linux 自举固定点（stage1→stage2→stage3）与 run 语料基线，需 Linux x86-64，可用内存 × 0.8 ≥ 4 GiB，否则 memguard 退出 2；
-  - `verify_v04.sh`：v0.4 模块图双端诊断与运行对照。
-- `compiler/tests/support/memguard.rs`：Windows 用 Job Object、Linux 用 `RLIMIT_AS`，预留 20% 可用内存作为安全余量；**不得修改或放宽预算**。
-- 8 GiB 开发机经验：`cargo test`、`m23c`、`m23d`、stage 与自举运行一律 `--test-threads=1`；`bench::performance_gate` 默认 ignored，需 `--ignored` 运行，基线文件 `compiler/target/bench-baseline.txt` 不入库。
-
-### 6.6 平台差异与验收口径
-
-- **Linux x86-64**：固定点 stage1→2→3、`verify_stage2.sh`、Linux 专属 m23c/m23d 用例的权威宿主；
-- **Windows x86-64**：`m23d_windows.rs` 与 `verify.ps1`；`m23d.rs` 等 Linux-only 套件在 Windows 上 0 tests，**必须到 Linux 宿主复跑后才可勾选/宣称通过**；
-- Windows 自举 `--debug` 返回 `E4020`；DAP 握手成功不代表 Windows 自举调试已支持；
-- 缺 WSL/Docker/SSH 等外部 Linux 宿主时，如实记录宿主证据与阻塞原因，不提前勾选依赖外部门槛的条目；Windows 全绿 ≠ Linux 通过。
+```text
+hello.tess  ──tessc build──▶  hello(.exe)
+            ──tessc build --emit-mir --no-link──▶  hello.mir
+            ──tessc build --emit-asm --no-link──▶  hello.s
+            ──tessc build --emit-obj --no-link──▶  hello.o（Windows：hello.obj）
+```
 
 ---
 
-## 7. 双端镜像开发流程
+## 10. 多文件项目与模块
 
-### 7.1 标准工作流（以一次特性/修复切片为例）
+### 10.1 模块规则
 
-1. **明确范围与边界**：确定是否新增 MIR 指令/`Ty`/runtime 符号/ABI（默认不新增）；列出需要双端镜像的文件与夹具。
-2. **先改 Rust 参考端**：
-   - 语义/诊断：`check.rs`、`ty.rs`；
-   - 降级与回收：`lower.rs`（必要时 `mir.rs`、`mir/verify.rs`）；
-   - 后端/编码/目标文件：`backend/x86_64.rs`、`asm/mod.rs`、`obj/*.rs`、`link/*.rs`；
-   - CLI/工具链：`cli.rs`、`codegen.rs`、`debug.rs` 等。
-3. **镜像自举端**：按同名同序原则修改 `compiler-tess/src/*`（常见：`70_sema.tess`、`110_lower.tess`、`100_mir.tess`、`130_asm.tess`、`140_encode.tess`、`150_obj.tess`、`90_main.tess`）。新结构体字段/声明结构（如 `DImpl` 新字段）需同步涉及 `40_parser`/`46_modules`/`58_doc`/`88_cdylib`/`89_bridge`/`90_main`，否则 `tessc check 90_main.tess` 失败。
-4. **新增/更新夹具**：
-   - 功能夹具：`compiler/tests/fixtures/...`（正例 + 负例断言错误码）；
-   - M23C：夹具 + `*_memory.tess`（1M 循环 / 128 MiB）+ `m23c_selfcheck_*_win64.tess`，并接入 `m23c.rs` 与 `m23d_windows.rs`（通常各加定向断言）；
-   - 若修改了语法或行为，评估是否需要更新 `README.md`/`README.zh-CN.md`、语法规范与升级计划 §17/§18 回显。
-5. **定向回归**：先跑 `cargo test --test <相关测试> -- --test-threads=1`、自举 `build`/`check` 双端对拍（`--emit-mir`/`--emit-asm`/`--emit-obj` 两遍 `cmp`）。
-6. **双端一致性验证**：确认 `.mir`/`.s`/`.o`/`.so` 逐字节一致（Windows 宿主由 `m23d_windows.rs`/`m23c.rs` 的 Win64 自检或手工对拍覆盖；注意自举源码改动必须重跑 `m23d_windows` 固定点与双端对拍，不能只跑定向单测）。
-7. **版本与文档同步**：按第 8 节六处同步升版；纯文档不升版。
-8. **收口**：提交前 `cargo test --no-fail-fast -- --test-threads=1`、`tessrc check`、自举 `--diag-digest` 零诊断；报告真实结果（跳过/失败如实标注）。
+- **一个 `.tess` 文件就是一个模块**，没有模块声明语句。
+- 模块路径：`src/app/util.tess` → 逻辑模块名 `app::util`；`src/main.tess` 为根模块。
+- 跨模块引用必须 `import`，且被引符号必须声明为 `pub`。
+- 不支持重导出（`pub import` 报 `E3005`）；导入别名在文件内唯一（`E3008`）。
+- 同一模块内符号可直接引用；非根模块顶层名带模块限定（如 `math::Point`），根模块保留裸名。
+- 被导入模块的 `test` 块不会导出、不会被运行。
 
-### 7.2 双端易错点清单
+### 10.2 文件引入语法
 
-- `lower.rs` 与 `110_lower.tess`：逃逸判定、快照槽、释放顺序必须同名同序；漏改一处即导致 `.mir` 不一致或可回收路径泄漏/悬垂。
-- fresh 返回证明：`FreshReturnCtx`/`FreshTypeTables` 与自举端 `fresh_*` 系列函数成对；证明不足时保守泄漏，不误放行；`DeclInfo` 的 `fresh_functions`/`fresh_methods`、`MirFnSig`/`MirMethodSig` 的 `fresh` 字段双端顺序一致。
-- 新增 `Ty`/`MirTy`/MIR 指令/runtime 符号/ABI 需专项计划；默认切片禁止扩散。
-- AST span 取构造返回的 span（如 `parse_if()`），不能取 `cur_span()`，否则 `source_loc` 行号偏移、固定点不一致。
-- 自举端 `84_version.tess` 仅由 `build.sh` 生成；`tess.rc` 版本四段需同步。
-- 字符串/数组/Map 回收相关修改须符合“宁泄漏不可悬垂”；未列回收边界不得宣称全量回收。
-- 修改夹具时同步内嵌 Win64 自检源码；不得放宽黄金值或删负例。
+```tess
+import "math.tess" as math;
+```
 
-### 7.3 常见改动落点速查
+- 路径**相对于引用文件所在目录**；只接受 `/` 分隔，必须以 `.tess` 结尾；禁止绝对路径与反斜杠。
+- 规范化后相同路径只加载一次；循环导入报 `E3007`。
+- 使用别名调用：`math::add(1, 2)`。
 
-| 改动类型 | Rust 端 | 自举端 |
+示例：
+
+```tess
+// math.tess
+pub fn add(a: Int, b: Int) -> Int {
+    return a + b;
+}
+```
+
+```tess
+// main.tess
+import "math.tess" as math;
+
+fn main() -> Unit {
+    print(format("{}", math::add(1, 2)));
+    return;
+}
+```
+
+```bash
+tessc check main.tess
+tessc run main.tess      # 输出 3
+```
+
+### 10.3 标准库导入
+
+```tess
+import std::cli;
+import std::fs;
+```
+
+- 导入后以模块最后一段为前缀调用：`cli::args()`、`fs::read_text(...)`。
+- 标准库目录查找：内置路径优先；可用 `--stdlib-dir` 或 `TESS_STDLIB` 追加；多根歧义报 `E3009`；`tessc stdlib` 查看当前根。
+
+### 10.4 `tess.toml`（共享库 / 插件项目）
+
+普通可执行程序不需要 `tess.toml`；构建 C ABI 动态库或插件宿主时使用：
+
+```toml
+[package]
+name = "tess_clib"
+version = "0.1.0"
+
+[lib]
+kind = "cdylib"
+root = "src/add.tess"
+abi = "c"
+abi-version = 1
+
+[lib.exports]
+add = { symbol = "tess_clib_add" }
+```
+
+- `tessc check --lib [--manifest tess.toml]`：校验清单与导出签名，不产出代码。
+- `tessc build --lib [--manifest tess.toml] [-o <dir>]`：构建共享库并生成 `<name>.h` 与 `<name>.tessabi.json`。
+
+---
+
+## 11. 测试与调试
+
+### 11.1 内建测试块
+
+```tess
+fn add(a: Int, b: Int) -> Int {
+    return a + b;
+}
+
+test "add works" {
+    assert(add(1, 2) == 3, "1 + 2");
+}
+
+test "option unwrap" {
+    let value: Int? = some(7);
+    match (value) {
+        case some(v) => {
+            assert(v == 7, "value");
+        }
+        case none => {
+            panic("expected some");
+        }
+    }
+}
+```
+
+运行测试：
+
+```bash
+tessc test hello.tess                 # 默认 TAP 输出
+tessc test --format=json hello.tess   # JSON Lines 输出，便于 AI/CI 解析
+tessc test tests/                     # 递归运行目录下 .tess 文件中的 test 块
+```
+
+- 每个 `test` 块在独立编译的测试程序中按源码顺序运行；失败不中断后续用例；退出码 `1` 表示有失败。
+- `test` 声明只能出现在顶层；导入的其他模块的 `test` 不运行。
+- 测试左值、负数场景时可使用 `assert(cond, "说明")`；`assert` 失败以 `panic[R1003]` 报告。
+
+### 11.2 调试输出
+
+- `dbg(expr)`：打印 `文件:行 表达式 = 值` 并返回原值，可嵌套在表达式中临时使用。
+- `print` / `eprintln` 输出到标准输出 / 标准错误。
+
+### 11.3 运行期错误与 JSON 错误
+
+默认 panic 输出人类可读报告：
+
+```text
+panic[R1002]: index out of bounds: index 5, length 3
+  --> src/main.tess:8:12
+   |
+   | let item = items[5];
+```
+
+使用 `--json-errors` 时以 JSON Lines 输出：
+
+```bash
+tessc run --json-errors app.tess
+tessc build --json-errors -o app app.tess
+```
+
+常用运行期错误码：`R1001` 整数溢出、`R1002` 数组越界、`R1003` panic / 断言失败；动态库相关 `R1101`–`R1105`。
+
+### 11.4 使用 DAP 调试
+
+```bash
+tessc build --debug -o app app.tess
+tessc dap app.tess -- arg1 arg2
+```
+
+- `tessc dap <file>` 构建带调试信息（DWARF 4 行表与局部变量）的产物，在 stdio 上提供 DAP 服务。
+- 需要本机有 `lldb-dap`；可用环境变量 `TESS_LLDB_DAP` 指定其路径。
+- 可在任何可执行行设置断点、单步、查看栈帧与局部变量。
+- 注意：`--debug` 暂不支持共享库（`--lib`）与插件桥接构建，会报 `E4020`。
+
+---
+
+## 12. 高级能力：C ABI 动态库、插件与 unsafe
+
+### 12.1 构建 C ABI 动态库
+
+1. 编写导出函数（根模块，`pub fn`，非泛型、非 `impl` 方法）：
+
+```tess
+pub fn add(a: Int, b: Int) -> Int {
+    return a + b;
+}
+```
+
+2. 在 `tess.toml` 中登记导出：
+
+```toml
+[package]
+name = "tess_clib"
+version = "0.1.0"
+
+[lib]
+kind = "cdylib"
+root = "src/add.tess"
+abi = "c"
+abi-version = 1
+
+[lib.exports]
+add = { symbol = "tess_clib_add" }
+```
+
+3. 校验并构建：
+
+```bash
+tessc check --lib
+tessc build --lib -o build/
+```
+
+产物（位于输出目录）：共享库（`.so` / `.dll`）、`<name>.h` 头文件、`<name>.tessabi.json` ABI 清单。
+
+4. 校验 ABI 清单：
+
+```bash
+tessc abi verify build/tess_clib.tessabi.json
+tessc abi verify build/tess_clib.tessabi.json --library build/libtess_clib.so
+tessc abi diff old.tessabi.json new.tessabi.json
+```
+
+C ABI 约定要点：
+
+- 标量映射为同宽 C 整数/浮点；`&String` → `TessStrView`、`&[T]` → `TessSliceView`、`&Struct` → `const Struct*`；返回 `String` / `[T]` 为不透明句柄（由 `tess_abi_*_release` 释放）。
+- 导出函数统一返回 `TessStatus`：`0` 成功、`1` panic、`2` 边界参数非法、`3` 返回 `err(e)`、`4` 内部错误；`Result<T, Error>` 的成功值经 `out_*` 出参返回；`tess_abi_last_error()` 返回错误 JSON（每次调用开始清空）。
+- 导出目标必须属于受支持的 FFI 签名子集；否则报 `E9001` / `E9002` 等。
+
+### 12.2 L2 插件
+
+- 宿主在 `tess.toml` 的 `[plugins.<别名>]` 中声明：`abi`（必需，指向 `<name>.tessabi.json`）、`source`（`static` 模式必需）、`path`（`dynamic` 模式使用）。
+- 宿主源码写 `import plugin::<别名>;` 后按普通模块调用插件函数；失败经 `Result` 的 `R11xx` 传播。
+- 两种构建模式（同一构建不得混用）：
+
+```bash
+tessc build --plugin-mode=dynamic host.tess   # 产出宿主 exe + 插件库，运行期惰性加载
+tessc build --plugin-mode=static host.tess    # 把插件源码直接编入单个可执行文件
+tessc run --plugin-mode=dynamic host.tess
+```
+
+- 也可在 `tess.toml` 的 `[build]` 中设置默认 `plugin-mode`，命令行参数优先。
+- `dynamic` 模式运行期错误：`R1101` 库加载失败、`R1102` 符号缺失、`R1103` ABI 不符、`R1104` 插件 panic、`R1105` 安全策略拒绝。
+
+### 12.3 动态库加载：`std::dynlib`
+
+```tess
+import std::dynlib;
+
+fn main() -> Result<Unit, Error> {
+    var module = dynlib::open("./plugin.so")?;
+    let has = dynlib::has_symbol(&module, "my_symbol")?;
+    print(format("{}", has));
+    dynlib::close(&var module);
+    return ok(());
+}
+```
+
+常用函数：`open(path) -> Result<Module, Error>`、`close(&var Module)`、`abi_version(&Module) -> Result<Int, Error>`、`info(&Module) -> Result<String, Error>`、`has_symbol(&Module, name) -> Result<Bool, Error>`、`last_error(&Module) -> String`。
+
+### 12.4 `unsafe` 与内存内建
+
+`unsafe { ... }` 块内可使用底层内存内建（普通代码中调用会报 `E4008`）：
+
+| 内建 | 签名 | 作用 |
 | --- | --- | --- |
-| 新增诊断/错误码 | `check.rs`、`diagnostic.rs` | `70_sema.tess`、`20_diag.tess` |
-| 表达式类型/推断 | `check.rs`、`ty.rs` | `60_ty.tess`、`70_sema.tess` |
-| 降级/回收/泛型单态化 | `lower.rs` | `110_lower.tess` |
-| MIR 文本/校验 | `mir.rs`、`mir/verify.rs` | `100_mir.tess` |
-| ABI/寄存器/栈帧 | `backend/x86_64.rs` | `120_target.tess`、`130_asm.tess` |
-| 机器码/重定位 | `asm/mod.rs` | `140_encode.tess` |
-| 目标文件/归档 | `obj/*.rs` | `150_obj.tess` |
-| 链接/PE/ELF 输出 | `link/*.rs` | `90_main.tess` 调用自研 `tess-link`（自举端不重写链接器） |
-| CLI/选项 | `cli.rs` | `90_main.tess` |
-| cdylib/插件桥接 | `cdylib.rs`、`bridge.rs`、`plugin.rs` | `88_cdylib.tess`、`89_bridge.tess`、`87_plugin.tess` |
+| `ptr_from_int` | `(Int) -> Int` | 整数转指针 |
+| `ptr_to_int` | `(Int) -> Int` | 指针转整数 |
+| `ptr_add` | `(Int, Int) -> Int` | 指针偏移 |
+| `load_u8` / `store_u8` | `(Int) -> Int` / `(Int, Int) -> Unit` | 单字节读写 |
+| `load_i64` / `store_i64` | `(Int) -> Int` / `(Int, Int) -> Unit` | 8 字节读写 |
+| `memcpy` / `memmove` / `memset` | `(Int, Int, Int) -> Unit` | 内存复制 / 移动 / 填充 |
+
+`unsafe` 块还可以使用 `as!` 跳过数值转换范围检查。使用原则：仅在确有必要的底层代码中使用，块尽量小，并注明原因；所有越界、对齐、生命周期正确性由调用者负责。
 
 ---
 
-## 8. 版本与文档同步
+## 13. 诊断与排障
 
-### 8.1 版本号事实源
+### 13.1 错误码分段
 
-- 唯一事实源：`compiler/Cargo.toml` 的 `version`（当前 `0.5.171`）。
-- 四段版本：`0.5.171.0`（用于 Windows VERSIONINFO 与自举端 `84_version.tess`）。
-- 打包脚本（deb/MSI）只读 `compiler/Cargo.toml`，不得硬编码版本号。
-
-### 8.2 升版同步清单（六处）
-
-1. `compiler/Cargo.toml` 的 `version`；
-2. `compiler/Cargo.lock`（仅 `tessrc` 包版本随 Cargo 变更）；
-3. `compiler-tess/build.sh` 经运行重新生成 `compiler-tess/src/84_version.tess`（**禁止手改**，且 `build.sh` 校验版本一致性）；
-4. `compiler-tess/resources/tess.rc` 的 `FILEVERSION`/`PRODUCTVERSION`（四段式，如 `0, 5, 171, 0`，共四段，含文件/产品版本字符串）；
-5. 双 README（`README.md`/`README.zh-CN.md`）与子 README（`compiler/README.md`、`compiler-tess/README.md`）中的版本/能力描述；
-6. `compiler/tests/m23d.rs` 与 `compiler/tests/m23d_windows.rs` 的版本断言，以及语法规范与升级计划（`design/plan/v0.5升级计划.md`）中的核验段/回显。
-
-补充：
-
-- `compiler-tess/src/90_main.tess` 的 CLI usage/version/错误前缀文案需与 `cli.rs` 同步；
-- `.gitattributes` 固定 LF 行尾；版本同步后可运行 `git diff --check` 确认无空白/行尾问题；
-- 升版后需重新构建资源（`tessrc res` → `--link-object`）并复跑受版本断言影响的测试；
-- 纯文档改动**不升版**，只做 `git diff`/`git diff --check` 核验。
-
-### 8.3 文档与代码一致性规则
-
-- 公共接口（语法、类型、CLI、诊断、标准库行为）变化必须同步：
-  - `design/grammar/Tess基础语法规范.md`；
-  - `README.md` 与 `README.zh-CN.md`（中英手工同步，章节锚点/表格/CLI 表逐行一致，不新增顶级章节、不重排）；
-  - 对应子 README（`compiler/README.md`、`compiler-tess/README.md`）；
-  - `design/plan/v0.5升级计划.md` 的 §16/§17/§18 待办与完成记录（未完成不勾选，泄漏边界不得写成“已完全回收”）。
-- 文档只写已交付行为；未交付（如 PDB、捕获外层变量的 lambda、trait 对象/动态派发、`std::json` 访问器、递归类型环 Map 叶子回收等）必须明确标注为未实现/限制。
-- 生成物禁手改：`84_version.tess` 由 `build.sh` 重建；runtime 相关生成物改后运行 `compiler-tess/build.sh` 与 `build-runtime`（或 `--rebuild-runtime`）。
-- 历史版本片段 `85_runtime_src.tess` 已删除，不再生成；文档与脚本中不得恢复 `LLVM`/`clang`/`runtime.c`/`as`/`cc` 当前路径描述。
-
----
-
-## 9. 打包与发布
-
-### 9.1 Linux deb 包
-
-脚本：`deploy/debain/build-deb.sh`（目录名拼写 `debain` 沿用，勿擅改）。
-
-- 前置条件：Linux x86-64（`amd64`）、`dpkg-deb`、已安装 Rust 工具链、预构建 `runtime/prebuilt/x86_64-unknown-linux-gnu/libtessrt.a`（且不旧于 runtime 源码）。
-- 流程：
-  1. 从 `compiler/Cargo.toml` 读取版本（失败退 2）；
-  2. `cargo build --release --locked --bin tessrc --bin tess-link`；
-  3. 以 `TESS__TESSRC=<release tessrc>` 调用 `compiler-tess/build.sh` 生成 `tessc`；
-  4. 组装 staging：`/usr/bin` wrapper、`/usr/lib/tess/bin` 真实二进制（`tessrc`/`tessc`/`tess-link` 等）、`/usr/lib/tess/runtime`（runtime 源码与归档）；
-  5. 校正 mtime（runtime 源文件归零、`libtessrt.a` 最新），`dpkg-deb --root-owner-group --build`；
-  6. `trap` 清理临时文件，失败非 0 且不产半成品。
-- 产物：`deploy/debain/output/tess-<version>.deb`（`output/` 与 `packages/` 已 gitignore）。
-- 安装后 wrapper：未设置 `TESS_RUNTIME_DIR`/`TESS_LINK` 时注入默认 `/usr/lib/tess/runtime`、`/usr/lib/tess/bin/tess-link`；用户显式环境变量优先。
-- 已知验证范围：仅 amd64、仅验证解包后 `tessrc`/`tessc --version` 与 hello；未做真实 `dpkg -i` 与其它架构，元数据/权限未复核。
-
-### 9.2 Windows MSI 包
-
-脚本：`deploy/win64/build-msi.ps1`。
-
-- 前置条件：Windows x64、PowerShell 5.1 兼容（脚本注释与输出用 ASCII）、内置 `makecab.exe`、WindowsInstaller COM、`msi.dll` P/Invoke、`msiexec.exe`；不引入 WiX 或网络下载，缺工具/文件显式非 0 退出。
-- 参数：`-Configuration Release|Debug`（默认 Release）、`-Output <msi>`、`-SkipBuild`（复用已构建产物）、`-KeepStaging`、`-Manufacturer`（默认 `delly-net`）。
-- 流程：`cargo build --release --locked` 构建 `tessrc`/`tess-link`/`tess-res`/`tess-objdump` → 经 `TESS__TESSRC` 调用 `compiler-tess/build.ps1` 生成 `tessc.exe` → 运行 `tessc --diag-digest compiler-tess/src/90_main.tess` 自检 → 组装 staging（五个 exe + runtime/core、runtime/platform、`runtime/prebuilt/x86_64-pc-windows-msvc/tessrt.lib` + `README.md`/`README.zh-CN.md`/`LICENSE`）→ makecab 生成单 CAB（`MaxDiskSize=0`、LZX）→ 手建 MSI 表（标准动作序列、`_Streams`、SummaryInformation、确定性 GUID + 固定 UpgradeCode + `RemoveExistingProducts` UI）→ `msiexec /a` 校验。
-- 产物：`deploy/win64/output/tess-<version>-x64.msi`；staging 在 `deploy/win64/packages/staging`（`-KeepStaging` 可保留）；`output/` 与 `packages/` 均不入库。
-- 安装模式：
-  - 默认每用户：`ALLUSERS=2` + `MSIINSTALLPERUSER=1`，安装到 `%LOCALAPPDATA%\Programs\Tess`（无需管理员）；
-  - 每机器：`ALLUSERS=1`（或 `MSIINSTALLPERUSER=""`），安装到 `Program Files\Tess`（需管理员）。
-- 安装内容与运行环境：写入 `TESS_RUNTIME_DIR`、`TESS_LINK`、`TESS_RUNTIME_ARCHIVE`；`PATH` 追加 `[~];[INSTALLDIR]` 并在卸载时恢复/移除；不残留 `HKCU Software\Tess` 等。
-- 安装后依赖关系：runtime 解析 `TESS_RUNTIME_DIR` → 可执行同级 `runtime/`；`tessc` 需 `TESS_LINK` 与 `TESS_RUNTIME_ARCHIVE`/`TESS_RUNTIME_DIR`；安装根须与 `runtime/` 同级；`tessrc` 进程内链接无需 `tess-link`。
-- 归档时间戳约定：runtime 源 2000-01-01、`tessrt.lib` 2000-01-02，避免只读安装目录触发归档重建。
-- 已知验证范围：仅 Windows x64；每机器全流程需管理员会话；纯打包不升版、不改生成物。
-
-### 9.3 发布前检查
-
-- 版本同步六处全部核对一致；`tessrc --version` 与 `tessc --version` 输出一致（四段式）。
-- 两份安装包脚本在对应宿主上完整跑通，且产物版本号与文件名一致。
-- 不提交任何产物/归档到 git；`git status` 干净仅含预期源码/文档变更。
-
----
-
-## 10. 内存模型与回收边界
-
-### 10.1 基本模型
-
-- **String**：ARC 引用计数 + 值语义，拥有值作用域内 retain/release；immortal 字符串有特殊处理。
-- **数组**：16 字节外壳 `TessArray { len, data }` + 引用计数缓冲；写时复制（`push`/`set`/`sort`/下标赋值前 `ensure_unique`）；`[String]` 缓冲归零时逐元素释放字符串。
-- **Map**：运行期对象带引用计数（头 40B，rc 偏移 32），插入序稳定；键/值字符串随插入/替换/删除 retain/release。
-- **对象块**：结构体/枚举/`Option`/`Result` 对象本体，新构造且未逃逸时可在作用域退出/重赋值/`break`/`continue` 回收。
-- **嵌套对象/数组外壳**：按所有权槽表（`nested_*` 数组、Map 快照、对象槽）精确跟踪，逃逸按槽/按路径前缀移除；无法精确解析时回退保守泄漏。
-
-### 10.2 fresh 返回证明
-
-- 对同模块非泛型函数、具体 `impl` 方法、trait 默认方法、泛型函数/方法/impl 级泛型方法、接收者形态（字段/下标/调用结果/载荷提取/循环与模式绑定/运算符/字面量/类型转换/模块限定调用等）逐步扩展的不动点证明：返回值若为新构造对象或转发已证明 fresh 的调用，则所有权转移给调用方，调用方按作用域回收对象本体。
-- 证明不足（返回别名、未证明调用、泛型类型参数、非 fresh `?`、`unsafe` 阻断、重赋值/遮蔽污染等）一律保守：保持泄漏安全，不释放。
-- 相关表：`DeclInfo.fresh_functions`/`fresh_methods`、`MirFnSig`/`MirMethodSig` 的 `fresh`、`FreshReturnCtx`/`FreshTypeTables`（`fresh_functions`/`fresh_methods`/`fresh_generic_functions`/`fresh_generic_methods`/`impl_generic_methods`）；自举端同名同序镜像。
-
-### 10.3 明确保留（不回收/泄漏安全）的边界
-
-- 自引用/递归类型环、递归环中的 Map 叶子；
-- `std::json` 节点及其解码字符串、`[String]` 的缓冲按进程生命周期保留；
-- `Call`/方法结果中未证明 fresh 的对象本体、未证明返回别名；
-- lambda 参数外壳（不克隆、不释放）；
-- 列表未覆盖的更深深嵌套/嵌套数组内层缓冲等（以 `design/plan/v0.5升级计划.md` §18 待办与代码注释为准）；
-- 部分容器投影/借用/非 fresh 接收者的数组外壳与临时值按保守路径保留。
-
-**总原则**：宁可泄漏，不可悬垂；只释放“已拥有且可证明不会仍被引用”的值；未明确列入回收清单的路径不得对外宣称已全量回收。MIR 后端不做 ARC 插入以外的通用优化，回收依赖降级阶段的显式释放点。
-
----
-
-## 11. 排障与常见问题
-
-### 11.1 构建与自举
-
-| 现象 | 原因与处理 |
-| --- | --- |
-| `tessrc not found: ...` | `compiler-tess/build.sh`/`build.ps1` 未找到参考编译器：先在 `compiler/` 执行 `cargo build`，或设置 `TESS__TESSRC` 指向已构建的 `tessrc[.exe]` |
-| 自举端构建时找不到 `tess-link` / runtime 归档 | 构建 `tessc` 或其产物需要 `TESS_LINK`、`TESS_RUNTIME_ARCHIVE`（Linux `prebuilt/x86_64-unknown-linux-gnu/libtessrt.a`、Windows `prebuilt/x86_64-pc-windows-msvc/tessrt.lib`），或 `TESS_RUNTIME_DIR` 布局正确 |
-| 版本号不一致导致 m22l/m23d 失败 | 升版后重新运行 `build.sh` 生成 `84_version.tess`，同步 `tess.rc` 四段并重建资源/`tessc`；不要手改 `84_version.tess` |
-| Windows 下缺少资源相关报错 | `build.ps1` 默认嵌入 `resources/tess.rc` 与 `design/icon/tess.ico`；排查路径或加 `-NoResources` 做最小构建（确认不是代码问题） |
-| Windows 上 `84_version.tess` 未更新 | `build.ps1` 不会重生成它；需由 `build.sh`（Git Bash/WSL/Linux）重新生成，或在正确版本上重新产出后再构建 |
-| `--link-arg` 报 `E4020` | 自研链接器不再接受原始链接参数；额外目标文件改用 `--link-object`（可重复），例如 `tessrc res` 产出的 `.rsrc` 对象 |
-| 回退相关旧环境变量无效 | `TESS_AS`/`TESS_CC`/`TESS_CLANG`/旧 `--emit-llvm`/`--llvm-only` 已移除或明文失败（退出 2）；不要试图恢复 clang/as/cc 回退 |
-| 大规模重构后需要全仓库替换 | 按区域替换（如 CLI 文案、Cargo 包名、`CARGO_BIN_EXE_*`、脚本路径），禁用全仓库无差别 `sed`；改后检索旧名并 `git diff --check` |
-
-### 11.2 测试与内存
-
-| 现象 | 原因与处理 |
-| --- | --- |
-| m23c/m23d/stage/自举测试 OOM 或超时 | 8 GiB 环境必须单线程：`cargo test --no-fail-fast -- --test-threads=1`；关闭并发自举进程；确认 `memguard.rs` 预算未被修改 |
-| m23d 5 项因内存门槛失败（约 1.6 GiB 可用 < 4 GiB） | 并非真实回归，属宿主内存限制；`stage1→2→3` 需可用内存 × 0.8 ≥ 4 GiB，`verify.ps1` 需 ≥ 6144 MiB；如实记录 skipped，不勾选、不记通过、不放宽门槛 |
-| Windows 上某些测试 0 tests | 这些是 Linux-only 用例（如 `m23d.rs`），Windows 宿主不会替代 Linux 验收；需在 Linux x86-64 宿主复跑并记录证据 |
-| 行尾/空白导致黄金文件不匹配 | 仓库用 `.gitattributes` 固定 LF；检查本地 CRLF 转换；必要时 `git add --renormalize .` 后重新核对（但不要放宽黄金值） |
-| 自举源码改动后定向单测通过但后续全量失败 | 自举改动（如 `90_main.tess`）需重跑 `m23d_windows` 固定点与双端对拍，不能只跑定向单测 |
-| Windows `TMP`/`TEMP` 含非 ASCII 路径导致奇怪失败 | 将 `TMP`/`TEMP` 指向仓库内或纯 ASCII 临时目录后重试 |
-| `bench::performance_gate` 不运行 | 默认 `#[ignore]`，需 `--ignored` 且本地有基线文件 `compiler/target/bench-baseline.txt`（不入库） |
-
-### 11.3 DAP 与调试
-
-- `tessrc dap` / `tessc dap` 依赖 `lldb-dap`：优先 `TESS_LLDB_DAP`，否则 `PATH`；缺失时命令退 2，测试打印 `skipping`。验证 DAP 修复时需确认验证输出不含 `skipping`，且实际会话完成 `initialize → launch → setBreakpoints → configurationDone → stopped → stackTrace` 并退出 0。
-- DAP 参数改写严格作用于 `launch` 配置的 `arguments` 内 `program`/`args`/`launchCommands`。
-- 自举端 Windows `--debug` 仍报 `E4020`；Windows `--debug` 仅参考端支持（PE 内嵌 DWARF 4，无 PDB）；DAP 握手成功不等于自举 Windows 调试已支持。
-
-### 11.4 诊断定位技巧
-
-```bash
-# JSON 诊断（机读）
-cargo run --bin tessrc -- check --diagnostics=json <file-or-dir>
-# 只到语法阶段（避免语义/类型干扰）
-cargo run --bin tessrc -- check --syntax-only <file-or-dir>
-# 输出中间产物并停在该阶段
-cargo run --bin tessrc -- build --emit-mir --no-link -o /tmp/out <file.tess>
-cargo run --bin tessrc -- build --emit-asm --no-link -o /tmp/out <file.tess>
-cargo run --bin tessrc -- build --emit-obj --no-link -o /tmp/out <file.tess>
-# 只读查看目标文件
-cargo run --bin tess-objdump -- <file.o>
-# 自举端诊断摘要（构建脚本自检用）
-compiler-tess/build/tessc --diag-digest compiler-tess/src/90_main.tess
-```
-
-常见错误码速查：
-
-| 错误码 | 常见原因 |
-| --- | --- |
-| `E2001` | 缺少 `;` |
-| `E3001` | 未定义标识符/变体/成员、未知模块成员（如误用未注册的 std 调用） |
-| `E3005` | 标准库或模块成员缺失（含 `import std::<name>;` 未解析、非 `pub`） |
-| `E3009` | 多个标准库根同时命中同一模块 |
-| `E4003` | 类型推导不唯一（典型：未标注的 `let m = Map::new();` 接收者推断） |
-| `E4006` | 方法不存在（如未支持的内置方法/接收者类型） |
-| `E4008` | 运算/转换/代码生成不支持（未交付语言构造、失败闭合） |
-| `E4020` | 目标/链接选项/平台未支持（如自举 Windows `--debug`、`--link-arg`、非支持的 target、`build-runtime` 非 Linux 目标） |
-| `E5001` / `E5002` / `E5003` | 借用冲突 / 不可变位置写入 / 引用出现在非参数位置 |
-| `E6001` | `match` 未穷尽 |
-| `R1001` / `R1002` / `R1003` | 溢出或非法收窄转换 / 数组越界 / panic 或除零 |
-
----
-
-## 12. 附录：常用命令速查
-
-```bash
-# ── Rust 参考端 ──────────────────────────────────────────────
-cd compiler
-cargo build
-cargo test --no-fail-fast -- --test-threads=1
-cargo run --bin tessrc -- check tests/fixtures/types/ok
-cargo run --bin tessrc -- check --diagnostics=json <path>
-cargo run --bin tessrc -- run ../demo/hello/hello.tess
-cargo run --bin tessrc -- test tests/fixtures/test/ok.tess
-cargo run --bin tessrc -- fmt --check tests/fixtures/fmt/messy.expected.tess
-cargo run --bin tessrc -- build --debug --emit-asm -o hello ../demo/hello/hello.tess
-cargo run --bin tessrc -- abi verify dist/math/math.tessabi.json --library dist/math/math.so
-
-# ── 自举端（Linux）──────────────────────────────────────────
-compiler-tess/build.sh
-compiler-tess/verify.sh
-compiler-tess/verify_v04.sh
-bash compiler-tess/verify_stage2.sh
-TESS_LINK=$PWD/compiler/target/debug/tess-link \
-TESS_RUNTIME_ARCHIVE=$PWD/runtime/prebuilt/x86_64-unknown-linux-gnu/libtessrt.a \
-  compiler-tess/build/tessc --version
-
-# ── 自举端（Windows PowerShell）─────────────────────────────
-powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\build.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\verify.ps1
-# 固定点 / Windows 自检相关测试（串行）
-cargo test --test m23d_windows -- --test-threads=1
-
-# ── 打包 ─────────────────────────────────────────────────────
-bash deploy/debain/build-deb.sh
-powershell -NoProfile -ExecutionPolicy Bypass -File deploy\win64\build-msi.ps1
-```
-
----
-
-## 13. 参考文档索引
-
-| 文档 | 路径 | 用途 |
+| 区间 | 类别 | 示例 |
 | --- | --- | --- |
-| 根 README（中文） | `README.zh-CN.md` | 语言特性、快速开始、CLI、能力总览、贡献入口 |
-| 根 README（英文） | `README.md` | 与中文 README 手工同步 |
-| 语言规范 | `design/grammar/Tess基础语法规范.md` | 词法、语法、类型系统、内存模型、诊断与标准库的最终语义事实源 |
-| 参考编译器说明 | `compiler/README.md` | 构建、CLI、目录结构、测试、v0.3/v0.4 说明 |
-| 自举编译器说明 | `compiler-tess/README.md` | 自举能力、切片记录、限制与验收 |
-| v0.5 升级计划 | `design/plan/v0.5升级计划.md` | MIR、后端、链接器、runtime、M23/M24 里程碑与 §16–§18 待办/完成回显 |
-| C ABI 示例 | `demo/clib/README.md` | cdylib 导出与 Rust/Python/C# 消费端构建说明 |
-| Windows 打包脚本 | `deploy/win64/build-msi.ps1` | MSI 构建流程与安装模式说明（脚本头注释） |
-| Linux 打包脚本 | `deploy/debain/build-deb.sh` | deb 构建流程与安装布局（脚本头注释） |
+| E1xxx | 词法错误 | E1001 非法字符、E1002 未闭合字符串 |
+| E2xxx | 语法错误 | E2001 缺少 `;`、E2002 缺少 `{` |
+| E3xxx | 名称解析 / 模块 | E3001 未定义标识符、E3002 私有符号不可见、E3007 循环导入、E3008 别名冲突、E3009 标准库多根歧义 |
+| E4xxx | 类型 / 推导 / 后端边界 | E4001 类型不匹配、E4002 参数数量、E4003 推导不唯一、E4006 无此方法、E4008 未支持构造、E4009 不可调用、E4020 目标/链接能力不支持 |
+| E5xxx | 借用 / 可变性 | E5001 借用冲突、E5002 对不可变值赋值、E5003 借用存储/约束不满足 |
+| E6xxx | 穷尽性 | E6001 match 未穷尽 |
+| E7xxx | 常量求值 | E7001 常量表达式不可求值 |
+| E8xxx | lint / 风格 | E8001 命名风格、E8002 未使用变量 |
+| E9xxx | FFI / 动态库 | E9001 导出目标非法、E9002 FFI 不安全类型、E9007/E9008 插件静态源码/模式不符 |
+| R1xxx | 运行期错误 | R1001 整数溢出、R1002 越界、R1003 panic |
+| R11xx | 动态库运行期 | R1101 加载失败、R1102 符号缺失、R1103 ABI 不符、R1104 插件 panic、R1105 安全策略拒绝 |
+
+### 13.2 人类可读诊断
+
+```text
+error[E4001]: type mismatch in function argument
+  --> src/main.tess:12:18
+   |
+12 |     let count = add("3", 4);
+   |                      ^^^ expected `Int`, found `String`
+   |
+help: convert explicitly with `as` or use a numeric literal
+```
+
+诊断包含：错误码、稳定消息、1-based 行列区间、期望/实际说明与修复建议（`fixes`）。错误输出按源位置确定性排序。
+
+### 13.3 JSON Lines 诊断
+
+`tessc check --diagnostics=json` 每行一个 JSON 对象：
+
+```json
+{"code":"E4001","severity":"error","message":"type mismatch in function argument","span":{"file":"src/main.tess","start":{"line":12,"column":18},"end":{"line":12,"column":23}},"notes":[{"kind":"expected","text":"Int"},{"kind":"found","text":"String"}],"fixes":[{"kind":"replace","span":{"line":12,"column":18,"end":23},"text":"3"}]}
+```
+
+固定字段：`code`、`severity`、`message`、`span`、`notes`、`fixes`。`fixes` 为空表示需人工判断修复方式。
+
+AI 工作流建议：
+
+```bash
+tessc check --diagnostics=json src/main.tess   # 读取 JSON 诊断并逐条修复
+tessc fmt src/main.tess                        # 规范化
+tessc test --format=json src/main.tess         # 机读测试结果
+```
+
+### 13.4 常见错误与修复
+
+| 现象 | 原因 | 修复 |
+| --- | --- | --- |
+| `E2001` 缺少 `;` | 语句末尾漏分号（块状语句除外） | 补 `;` |
+| `E2002` / 条件相关 | 条件没加括号、缺 `{}` | 写 `if (cond) { ... }` |
+| `E4001` 类型不匹配 | `Int` 与 `Float64` 混算、字符串与数值混用 | 显式 `as` 或 `format("{}", x)` |
+| `E4003` 推导不唯一 | `[]`、`none`、`Map::new()` 缺少上下文类型 | 加变量类型标注或参数类型标注 |
+| `E4006` 无此方法 | 方法名拼错或该类型不支持 | 对照第 7 章方法表 |
+| `E4008` 未支持构造 | 使用了当前降级/运行时未支持的语言构造（如 `Map` 键值类型不受支持、unsafe 内建在 `unsafe` 块外） | 调整类型或放进 `unsafe` 块 |
+| `E5002` 对不可变值赋值 | 对 `let` 绑定或不可变字段赋值 | 改为 `var` / `var` 字段 |
+| `E5001` 借用冲突 | 同一调用同时 `&` 与 `&var` 借用同一值，或活跃借用冲突 | 拆分调用或先复制 |
+| `E6001` match 未穷尽 | 未覆盖所有变体且无 `default` | 补齐分支或加 `default` |
+| `E3002` 私有符号 | 模块外引用未标 `pub` 的符号 | 给声明加 `pub` |
+| `E3007` 循环导入 | 文件相互 `import` | 提取公共模块打破环 |
+| `E4020` 能力边界 | 跨目标构建、给 `build` 传 `--link-arg`、对 `--lib`/插件用 `--debug` 等 | 使用宿主目标；去掉不支持的选项 |
+| 运行期 `R1001` 溢出 | 整数运算溢出 | 检查边界或用更宽类型（如 `Int64` / `UInt64`） |
+| 运行期 `R1002` 越界 | 下标越界或负下标 | 先用 `.get(i)` 安全访问，或检查长度 |
+
+### 13.5 常见问题
+
+- **`tessc` 找不到链接器或 runtime**：确认发行包安装完整，或设置 `TESS_LINK`、`TESS_RUNTIME_ARCHIVE`。
+- **`parse_int()` 返回 `none`**：输入含空白或非数字；先 `.trim()` 再解析。
+- **`Map::new()` 报推导失败**：为空映射加类型标注 `let m: Map<String, Int> = Map::new();`。
+- **`tessc test` 没有运行导入模块的测试**：只有根文件的 `test` 块会被运行，把用例放到被 `tessc test` 选中的文件里。
+- **长循环内存上涨**：避免在循环中反复构造并转移逃逸的对象（如把 `std::json` 节点存入长生命周期容器）；详见第 8 章回收边界。
 
 ---
 
-*本手册由项目仓库事实整理，版本 v0.5.171；后续版本请以 `compiler/Cargo.toml` 为准并随版本同步更新。*
+## 14. 完整示例程序集
+
+### 14.1 Hello CLI
+
+```tess
+fn main() -> Unit {
+    print("Hello, Tess!");
+    return;
+}
+```
+
+```bash
+tessc run hello.tess
+```
+
+### 14.2 参数解析与退出码
+
+```tess
+import std::cli;
+
+fn main() -> Result<Unit, Error> {
+    let args = cli::args();
+    if (args.len() < 2) {
+        eprintln("usage: greet <name>");
+        return err(Error::new("missing argument"));
+    }
+    let name = args[1];
+    print(format("Hello, {}!", name));
+    return ok(());
+}
+```
+
+```bash
+tessc run greet.tess -- Tess    # 输出 Hello, Tess!
+```
+
+### 14.3 文件复制（错误传播）
+
+```tess
+import std::cli;
+import std::fs;
+
+fn main() -> Result<Unit, Error> {
+    let args = cli::args();
+    if (args.len() != 3) {
+        eprintln("usage: copy <src> <dst>");
+        return err(Error::new("invalid arguments"));
+    }
+    let src = args[1];
+    let dst = args[2];
+    fs::copy(src, dst)?;
+    print(format("copied {} -> {}", src, dst));
+    return ok(());
+}
+```
+
+### 14.4 子命令 + 枚举 + match
+
+```tess
+import std::cli;
+import std::fs;
+
+enum Command {
+    Read(String),
+    Write(String, String),
+    Help,
+}
+
+fn parse(args: [String]) -> Result<Command, Error> {
+    if (args.len() < 2) {
+        return ok(Command::Help);
+    }
+    let verb = args[1];
+    if (verb == "read") {
+        if (args.len() != 3) {
+            return err(Error::new("read needs a path"));
+        }
+        return ok(Command::Read(args[2]));
+    }
+    if (verb == "write") {
+        if (args.len() != 4) {
+            return err(Error::new("write needs path and content"));
+        }
+        return ok(Command::Write(args[2], args[3]));
+    }
+    return ok(Command::Help);
+}
+
+fn run(command: Command) -> Result<Unit, Error> {
+    match (command) {
+        case Read(path) => {
+            let text = fs::read_text(path)?;
+            print(text);
+        }
+        case Write(path, content) => {
+            fs::write_text(path, content)?;
+            print("written");
+        }
+        case Help => {
+            eprintln("usage: tool read <path> | tool write <path> <content>");
+        }
+    }
+    return ok(());
+}
+
+fn main() -> Result<Unit, Error> {
+    let command = parse(cli::args())?;
+    return run(command);
+}
+```
+
+### 14.5 泛型 + trait + 测试
+
+```tess
+trait Summary {
+    fn summary(self: &Self) -> String;
+
+    // 默认方法：impl 省略时按具体 Self 实例化
+    fn banner(self: &Self) -> String {
+        return format("== {} ==", self.summary());
+    }
+}
+
+struct Report {
+    pub title: String,
+    pub lines: Int,
+}
+
+impl Summary for Report {
+    fn summary(self: &Self) -> String {
+        return format("{}: {} lines", self.title, self.lines);
+    }
+}
+
+fn print_all<T: Summary>(items: [T]) -> Unit {
+    for (item in items) {
+        print(item.summary());
+    }
+    return;
+}
+
+test "summary format" {
+    let report = Report { title: "daily", lines: 12 };
+    assert(report.summary() == "daily: 12 lines", "summary");
+    assert(report.banner() == "== daily: 12 lines ==", "banner");
+}
+```
+
+```bash
+tessc test report.tess
+```
+
+### 14.6 借用与 COW
+
+```tess
+fn total_length(texts: &[String]) -> Int {
+    var total = 0;
+    for (text in texts) {
+        total += text.len();
+    }
+    return total;
+}
+
+fn main() -> Unit {
+    let texts = ["ab", "cde"];
+    print(format("{}", total_length(&texts)));
+    return;
+}
+```
+
+### 14.7 数组与方法
+
+```tess
+fn main() -> Unit {
+    var xs = [3, 1, 2];
+    xs.push(4);
+    xs.sort();
+    let second = xs.get(1);      // Int?
+    match (second) {
+        case some(v) => {
+            print(format("second={}", v));
+        }
+        case none => {
+            print("missing");
+        }
+    }
+    for (x in xs) {
+        print(format("{}", x));
+    }
+    return;
+}
+```
+
+### 14.8 模块化项目
+
+```text
+project/
+├── main.tess
+└── util/
+    └── math.tess
+```
+
+```tess
+// util/math.tess
+pub fn square(x: Int) -> Int {
+    return x * x;
+}
+```
+
+```tess
+// main.tess
+import "util/math.tess" as math;
+
+fn main() -> Unit {
+    print(format("{}", math::square(5)));
+    return;
+}
+```
+
+```bash
+tessc check main.tess
+tessc fmt main.tess util/math.tess
+tessc run main.tess        # 输出 25
+```
+
+---
+
+## 15. 附录：AI 与人类速查
+
+### 15.1 语法规则清单
+
+```text
+1. 文件 = 模块；顶层只有 import/const/type/struct/enum/trait/impl/fn/test。
+2. 声明以关键字开头；可见性用 pub；方法在 impl 块。
+3. 函数签名全量类型；体内局部变量推导；返回显式 return。
+4. 语句以 ; 结束；块状语句以 } 结束，不加 ;。
+5. 条件一律加括号：if (c) / while (c) / match (v) / for (x in xs)。
+6. 块一律用 {}；缩进无语义。
+7. 变量：let 不可变 / var 可变；赋值仅对 var。
+8. 无隐式转换；数值转换用 as；无 truthiness；条件必须 Bool。
+9. 错误用 Result + ?；可空用 T? + match；无异常、无 null。
+10. enum 的 match 必须穷尽；模式中裸标识符是绑定。
+11. 借用仅限函数参数：&T / &var T；生命周期不外溢。
+12. 无宏、无重载、无运算符重载、无继承、无链式比较。
+13. 格式化器唯一格式：一行一语句，空格固定。
+14. 诊断可 JSON：--diagnostics=json；错误码 E*/R* 稳定。
+```
+
+### 15.2 关键字与保留字
+
+```text
+关键字（33）：
+import pub const type struct enum trait impl fn let var return
+if else while for in match case default break continue true false
+none some ok err self where test unsafe as
+
+保留类型名：
+Unit Bool Int Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64
+Float32 Float64 Char String Option Result Self Map Json Module Output
+```
+
+### 15.3 tessc 常用命令速查
+
+```bash
+# 检查
+tessc check hello.tess
+tessc check --diagnostics=json src/
+tessc check --syntax-only hello.tess
+
+# 编译
+tessc build hello.tess
+tessc build -o build/app src/main.tess
+tessc build --debug -o app app.tess
+tessc build --json-errors -o app app.tess
+tessc build --emit-mir --no-link hello.tess
+tessc build --emit-asm --no-link hello.tess
+tessc build --emit-obj --no-link hello.tess
+
+# 运行
+tessc run hello.tess
+tessc run app.tess -- --verbose input.txt
+tessc run --json-errors app.tess
+
+# 测试 / 格式化 / 文档
+tessc test hello.tess
+tessc test --format=json tests/
+tessc fmt src/
+tessc fmt --check src/
+tessc doc -o docs/ src/
+tessc doc --format=html -o docs/ src/
+
+# 调试
+tessc dap app.tess -- arg1
+
+# 共享库 / 插件
+tessc check --lib
+tessc build --lib -o build/
+tessc abi verify build/tess_clib.tessabi.json
+tessc build --plugin-mode=dynamic host.tess
+tessc build --plugin-mode=static host.tess
+
+# 其他
+tessc stdlib
+tessc stdlib std::fs
+tessc --version
+```
+
+### 15.4 标准库速查
+
+**预置**：`print` `eprint` `eprintln` `format` `assert` `panic` `dbg` `some` `none` `ok` `err` `Option` `Result` `Error`
+
+**`import std::...` 模块与函数**：
+
+```text
+std::cli      args() env(name) exit(code)
+std::fs       read_text write_text write_bytes copy exists is_dir remove list_dir
+std::io       read_line stdin stdout stderr write flush
+std::process  run spawn poll read write wait close_stdin stdin_read stdout_write
+std::path     join basename dirname extension
+std::string   byte_slice byte_find byte_at
+std::vec      len push set pop get contains slice sort（模块限定形式）
+std::map      new insert get remove len keys
+std::json     parse stringify
+std::dynlib   open close abi_version info has_symbol last_error
+```
+
+**String 方法**：`len` `is_empty` `contains` `starts_with` `ends_with` `split` `chars` `trim` `to_upper` `to_lower` `to_string` `parse_int`
+
+**数组方法**：`len` `is_empty` `push` `pop` `get` `set` `contains` `slice` `sort`
+
+**Option 方法**：`is_some` `is_none` `unwrap` `unwrap_or` `ok_or`
+
+**Result 方法**：`is_ok` `is_err` `unwrap` `unwrap_err`
+
+**Map 方法**：`insert` `get` `remove` `len` `keys`
+
+### 15.5 错误码速查
+
+```text
+E1xxx 词法      E2xxx 语法      E3xxx 名称解析 / 模块
+E4xxx 类型/推导/后端边界        E5xxx 借用/可变性
+E6xxx 穷尽性    E7xxx 常量求值  E8xxx lint/风格
+E9xxx FFI/动态库
+R1xxx 运行期    R11xx 动态库运行期
+```
+
+### 15.6 AI 使用建议
+
+1. **先读签名**：调用任何函数先看签名（显式类型是 Tess 的接口契约），不要凭其他语言经验猜。
+2. **写显式风格**：每条语句分号、条件括号、显式 `return`、显式 `-> Unit`、显式类型标注去歧义。
+3. **闭环验证**：每次修改后运行 `tessc check --diagnostics=json <file>` → 修复 → `tessc fmt <file>` → `tessc test <file>` → `tessc run <file>`。
+4. **信任诊断**：错误码稳定、span 精确、`fixes` 给出可直接套用的替换；优先按诊断修复而不是猜测。
+5. **不要用被禁止的惯性写法**：无 `null`（用 `T?`）、无异常（用 `Result` + `?`）、无重载、无宏、无三元、无隐式转换、无链式比较。
+6. **格式化是唯一规范**：AI 生成代码后统一 `tessc fmt`，避免格式差异干扰 diff 与审阅。
+7. **注意能力边界**：`Map` 键值类型受限、`std::json` 仅 `parse`/`stringify`、`unsafe` 内建仅在 `unsafe` 块内可用；遇到 `E4008` / `E4020` 表示当前版本未支持该构造或能力，需改写方案或使用替代路径。
