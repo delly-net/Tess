@@ -1,0 +1,15 @@
+.mir mir-v1
+.target x86_64-pc-windows-msvc
+
+.string .Lstr0 = "Hello, Tess!"
+
+.func tess_fn_main () -> unit {
+bb0:
+  source_loc 1:1..4:2
+  source_loc 2:5..2:27
+  v0 = const string str(.Lstr0)
+  call print(v0) -> unit
+  v1 = const unit unit
+  source_loc 3:5..3:12
+  return
+}
