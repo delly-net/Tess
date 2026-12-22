@@ -1,0 +1,2 @@
+extern fn bad(text: String) -> Int;
+fn main() -> Unit { return; }

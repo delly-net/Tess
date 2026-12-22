@@ -215,7 +215,8 @@ fn rejects_undefined_symbols() {
         print_map: false,
         shared: false,
         exports: Vec::new(),
-    })
+    
+        allow_imports: Vec::new(),})
     .expect_err("undefined symbol must fail");
     assert!(output.contains("undefined symbol"), "{output}");
     assert!(output.contains("missing"), "{output}");
@@ -238,7 +239,8 @@ fn links_libc_import_dynamically_and_runs() {
         print_map: false,
         shared: false,
         exports: Vec::new(),
-    })
+    
+        allow_imports: Vec::new(),})
     .expect("dynamic link");
     assert_eq!(summary.dynamic_imports, vec!["dlerror".to_string()]);
     assert!(
@@ -275,7 +277,8 @@ fn links_dlopen_and_calls_into_libc() {
         print_map: false,
         shared: false,
         exports: Vec::new(),
-    })
+    
+        allow_imports: Vec::new(),})
     .expect("dynamic link");
     assert_eq!(summary.dynamic_imports, vec!["dlopen".to_string()]);
 
@@ -304,7 +307,8 @@ fn dynamic_link_output_is_deterministic() {
             print_map: false,
             shared: false,
             exports: Vec::new(),
-        })
+        
+            allow_imports: Vec::new(),})
         .expect("dynamic link");
     }
     assert_eq!(
@@ -377,7 +381,8 @@ fn links_runtime_plugin_os_dynamically() {
         print_map: false,
         shared: false,
         exports: Vec::new(),
-    })
+    
+        allow_imports: Vec::new(),})
     .expect("dynamic plugin link");
     assert_eq!(
         summary.dynamic_imports,
@@ -411,7 +416,8 @@ fn static_program_has_no_interp() {
         print_map: false,
         shared: false,
         exports: Vec::new(),
-    })
+    
+        allow_imports: Vec::new(),})
     .expect("static link");
     assert!(summary.dynamic_imports.is_empty());
     let bytes = fs::read(&executable).expect("read executable");
@@ -434,7 +440,8 @@ fn rejects_duplicate_strong_symbols() {
         print_map: false,
         shared: false,
         exports: Vec::new(),
-    })
+    
+        allow_imports: Vec::new(),})
     .expect_err("duplicate symbol must fail");
     assert!(output.contains("duplicate symbol"), "{output}");
     assert!(output.contains("dup"), "{output}");
@@ -453,7 +460,8 @@ fn rejects_unsupported_targets_with_e4020() {
         print_map: false,
         shared: false,
         exports: Vec::new(),
-    })
+    
+        allow_imports: Vec::new(),})
     .expect_err("unsupported target must fail");
     assert!(output.starts_with("E4020"), "{output}");
 }

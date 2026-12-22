@@ -235,7 +235,8 @@ fn link_dynamic(inputs: Vec<PathBuf>, output: &Path, shared: bool) -> tessrc::li
         print_map: false,
         shared,
         exports: Vec::new(),
-    })
+    
+        allow_imports: Vec::new(),})
     .expect("self-hosted link")
 }
 

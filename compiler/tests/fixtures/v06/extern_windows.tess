@@ -1,0 +1,15 @@
+extern fn GetCurrentProcessId() -> Int;
+extern fn GetTickCount64() -> Int;
+
+fn main() -> Unit {
+    var pid: Int = 0;
+    var first: Int = 0;
+    var second: Int = 0;
+    unsafe {
+        pid = GetCurrentProcessId();
+        first = GetTickCount64();
+        second = GetTickCount64();
+    };
+    print(format("{} {}", pid > 0, second >= first));
+    return;
+}

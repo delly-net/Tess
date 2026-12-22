@@ -120,7 +120,8 @@ fn link_objects(label: &str, objects: &[Vec<u8>]) -> (PathBuf, Vec<u8>) {
         print_map: false,
         shared: false,
         exports: Vec::new(),
-    })
+    
+        allow_imports: Vec::new(),})
     .expect("link PE image");
     let bytes = fs::read(&output).expect("read PE image");
     (dir, bytes)

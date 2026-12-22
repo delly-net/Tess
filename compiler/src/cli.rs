@@ -122,6 +122,7 @@ struct Options {
     print_map: bool,
     shared: bool,
     exports: Vec<String>,
+    allow_imports: Vec<String>,
 }
 
 fn run(args: &[String]) -> Result<u8, String> {
@@ -194,6 +195,18 @@ fn run(args: &[String]) -> Result<u8, String> {
                 options
                     .exports
                     .push(arg["--export=".len()..].to_string());
+            }
+            "--allow-import" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing value for `--allow-import`".to_string())?;
+                options.allow_imports.push(value.clone());
+            }
+            _ if arg.starts_with("--allow-import=") => {
+                options
+                    .allow_imports
+                    .push(arg["--allow-import=".len()..].to_string());
             }
             "--target" => {
                 index += 1;
@@ -946,12 +959,13 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
         return Ok(plugin_status);
     }
 
-    let build_options = linked_codegen_options(
+    let mut build_options = linked_codegen_options(
         options,
         &source_path,
         &checked.loaded.graph.module_ids,
         &checked.plugins,
     )?;
+    build_options.extern_imports = checked.loaded.graph.lowered.extern_imports();
     match codegen::build_executable_typed_with(
         &checked.loaded.graph.lowered,
         &checked.table,
@@ -1625,6 +1639,7 @@ fn run_link(paths: &[String], options: &Options) -> Result<u8, String> {
         print_map: options.print_map,
         shared: options.shared,
         exports: options.exports.clone(),
+        allow_imports: options.allow_imports.clone(),
     };
     match crate::link::link(&link_options) {
         Ok(summary) => {
@@ -1694,12 +1709,13 @@ fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
         "program"
     });
 
-    let build_options = linked_codegen_options(
+    let mut build_options = linked_codegen_options(
         options,
         &source_path,
         &checked.loaded.graph.module_ids,
         &checked.plugins,
     )?;
+    build_options.extern_imports = checked.loaded.graph.lowered.extern_imports();
     let build_result = codegen::build_executable_typed_with(
         &checked.loaded.graph.lowered,
         &checked.table,
@@ -1832,12 +1848,13 @@ fn run_test(paths: &[String], options: &Options) -> Result<u8, String> {
         fs::create_dir_all(&temp_dir)
             .map_err(|err| format!("cannot create {}: {err}", temp_dir.display()))?;
         let executable = temp_dir.join(if cfg!(windows) { "tests.exe" } else { "tests" });
-        let build_options = linked_codegen_options(
+        let mut build_options = linked_codegen_options(
             options,
             &suite.file,
             &loaded.graph.module_ids,
             &PluginContext::default(),
         )?;
+        build_options.extern_imports = loaded.graph.lowered.extern_imports();
         let build = codegen::build_test_executable_with(
             &loaded.graph.lowered,
             &suite.table,
@@ -1959,6 +1976,7 @@ fn codegen_options(
                 specs: plugins.specs.clone(),
             }),
         runtime_archive: None,
+        extern_imports: Vec::new(),
     }
 }
 
@@ -2410,6 +2428,7 @@ fn run_build_lib(options: &Options) -> Result<u8, String> {
         extern_symbols: HashMap::new(),
         plugin: None,
         runtime_archive: None,
+        extern_imports: Vec::new(),
     };
 
     match codegen::build_shared_library_typed_with(

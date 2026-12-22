@@ -156,9 +156,16 @@ impl AstParser {
         return ast::Program { decls: decls };
     }
 
+    pub fn check_extern(self: &Self) -> Bool {
+        return self.check("ident") && self.tokens[self.pos].text == "extern";
+    }
+
     pub fn parse_top_decl(self: &var Self) -> ast::Decl? {
         let is_pub = self.eat("pub");
         let kind = self.peek_kind();
+        if (self.check_extern()) {
+            return self.parse_extern_decl(is_pub);
+        }
         if (kind == "import") {
             return self.parse_import(is_pub);
         }
@@ -527,9 +534,59 @@ impl AstParser {
             ret: ret,
             where_preds: where_preds,
             body: body,
+            is_extern: false,
             span: span,
         };
         return some(decl);
+    }
+
+    /// Parse `extern fn name(params) -> Ret;` (v0.6.1). `extern` is a
+    /// contextual identifier; the body is an empty block and calls lower to
+    /// the bare C symbol name.
+    pub fn parse_extern_decl(self: &var Self, is_pub: Bool) -> ast::Decl? {
+        let start = self.cur_span();
+        self.bump(); // extern
+        if (!self.expect("fn")) {
+            return none;
+        }
+        let name = self.expect_ident()?;
+        var generics: [ast::GenericParam] = [];
+        if (self.check("<")) {
+            generics = self.parse_generics();
+        }
+        let params = self.parse_param_list();
+        let ret = self.parse_optional_return_type();
+        var where_preds: [ast::WherePred] = [];
+        if (self.eat("where")) {
+            where_preds = self.parse_where_clause();
+        }
+        if (self.check("{")) {
+            self.failed = true;
+            let body = self.parse_block();
+        } else {
+            if (!self.expect(";")) {
+                return none;
+            }
+        }
+        let span = ast::span_merge(start, self.prev_span());
+        let stmts: [ast::Stmt] = [];
+        let body = ast::Block { stmts: stmts, span: span };
+        let decl = ast::FnDecl {
+            name: name,
+            is_pub: is_pub,
+            generics: generics,
+            params: params,
+            ret: ret,
+            where_preds: where_preds,
+            body: body,
+            is_extern: true,
+            span: span,
+        };
+        return some(ast::Decl {
+            kind: ast::DeclKind::DFn(decl),
+            is_pub: is_pub,
+            span: span,
+        });
     }
 
     pub fn parse_test(self: &var Self) -> ast::Decl? {

@@ -72,7 +72,8 @@ fn link_inputs(
         print_map: false,
         shared,
         exports: exports.iter().map(|name| name.to_string()).collect(),
-    })
+    
+        allow_imports: Vec::new(),})
     .and_then(|summary| {
         Ok(Linked {
             dir: dir.clone(),

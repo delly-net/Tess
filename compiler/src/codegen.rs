@@ -97,6 +97,9 @@ pub struct CodegenOptions {
     /// Since v0.5 M24 the transitional `as`+`cc` path and `runtime.c` no
     /// longer exist; a missing archive fails closed with `E4020`.
     pub runtime_archive: Option<PathBuf>,
+    /// System-library symbols declared with `extern fn` (v0.6.1); forwarded
+    /// to the linker's import allowlist.
+    pub extern_imports: Vec<String>,
 }
 
 /// `generate_llvm` is retained for API compatibility. LLVM IR generation was
@@ -558,6 +561,8 @@ fn self_hosted_link(
         print_map: false,
         shared: false,
         exports: Vec::new(),
+    
+        allow_imports: options.extern_imports.clone(),
     };
     let result = crate::link::link(&link_options)
         .map_err(|message| BuildError::Message(format!("tess-link: error: {message}")));

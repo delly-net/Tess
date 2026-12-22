@@ -242,7 +242,8 @@ pub(crate) fn build(
         print_map: false,
         shared: true,
         exports: CDYLIB_EXPORTS.iter().map(|name| name.to_string()).collect(),
-    };
+    
+        allow_imports: Vec::new(),};
     let result = crate::link::link(&link_options)
         .map_err(|message| BuildError::Message(format!("tess-link: error: {message}")));
     let _ = fs::remove_dir_all(&temp_dir);

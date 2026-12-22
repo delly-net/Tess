@@ -150,6 +150,10 @@ impl Parser {
             Visibility::Private
         };
 
+        if self.check(TokenKind::Ident) && self.tokens[self.pos].text == "extern" {
+            return self.parse_extern_decl(visibility).map(Decl::Fn);
+        }
+
         match self.peek_kind() {
             TokenKind::KwImport => self.parse_import(visibility).map(Decl::Import),
             TokenKind::KwConst => self.parse_const(visibility).map(Decl::Const),
@@ -507,7 +511,60 @@ impl Parser {
             ret,
             where_clause,
             body,
+            is_extern: false,
             span: start.merge(self.prev_span()),
+        })
+    }
+
+    /// Parse `extern fn name(params) -> Ret;` (v0.6.1). `extern` is a
+    /// contextual identifier, not a keyword, so the 33-keyword table stays
+    /// unchanged. Extern declarations have no body; a `{` is rejected.
+    fn parse_extern_decl(&mut self, visibility: Visibility) -> Option<FnDecl> {
+        let start = self.bump().span; // extern
+        if self.eat(TokenKind::KwFn).is_none() {
+            let found = self.found();
+            self.error(
+                "E2007",
+                format!("expected `fn` after `extern`, found {found}"),
+            );
+            return None;
+        }
+        let name = self.expect_ident("expected function name")?;
+        let generics = if self.check(TokenKind::Lt) {
+            Some(self.parse_generics())
+        } else {
+            None
+        };
+        let params = self.parse_param_list();
+        let ret = self.parse_optional_return_type();
+        let where_clause = if self.eat(TokenKind::KwWhere).is_some() {
+            Some(self.parse_where_clause())
+        } else {
+            None
+        };
+        if self.check(TokenKind::LBrace) {
+            self.error(
+                "E2007",
+                "extern function declarations must end with `;` (no body)",
+            );
+            let _ = self.parse_block();
+        } else {
+            self.expect_semi();
+        }
+        let span = start.merge(self.prev_span());
+        Some(FnDecl {
+            visibility,
+            name,
+            generics,
+            params,
+            ret,
+            where_clause,
+            body: Block {
+                stmts: Vec::new(),
+                span,
+            },
+            is_extern: true,
+            span,
         })
     }
 

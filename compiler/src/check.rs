@@ -145,6 +145,9 @@ struct FnInfo {
     ret: Ty,
     span: Span,
     visibility: Visibility,
+    /// `extern fn` system-library declaration (v0.6.1): calls must be inside
+    /// an `unsafe` block and lower to the bare C symbol name.
+    is_extern: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -605,6 +608,7 @@ impl Checker {
                     ret: error_ty.clone(),
                     span: Span::default(),
                     visibility: Visibility::Public,
+                    is_extern: false,
                 },
                 self_ty: error_ty,
             }],
@@ -1145,6 +1149,9 @@ impl Checker {
                         continue;
                     }
                     let info = self.build_fn_info(item, None);
+                    if item.is_extern {
+                        self.check_extern_signature(item, &info);
+                    }
                     self.functions.insert(name, info);
                 }
                 Decl::Const(item) => {
@@ -1499,6 +1506,53 @@ impl Checker {
     // Signature construction
     // -----------------------------------------------------------------------
 
+    /// Validate an `extern fn` system-library declaration (v0.6.1): no
+    /// generics or `where` clause, and only the scalar FFI subset `Int` /
+    /// `Float64` (plus `Unit` as the return type).
+    fn check_extern_signature(&mut self, decl: &FnDecl, info: &FnInfo) {
+        let name = &decl.name.name;
+        if decl.generics.is_some() || decl.where_clause.is_some() {
+            self.error(
+                "E9002",
+                format!("extern function `{name}` must not be generic"),
+                decl.name.span,
+            );
+        }
+        for (param, decl_param) in info.params.iter().zip(decl.params.iter()) {
+            if !is_extern_ffi_type(&param.ty) {
+                let span = decl_param.ty.as_ref().map(|ty| ty.span).unwrap_or(decl_param.span);
+                self.error(
+                    "E9002",
+                    format!(
+                        "FFI-unsafe type `{}` in extern function `{name}` parameter `{}`",
+                        param.ty, param.name
+                    ),
+                    span,
+                );
+            }
+        }
+        if !matches!(info.ret, Ty::Unit) && !is_extern_ffi_type(&info.ret) {
+            self.error(
+                "E9002",
+                format!(
+                    "FFI-unsafe return type `{}` in extern function `{name}`",
+                    info.ret
+                ),
+                decl.ret.span,
+            );
+        }
+    }
+
+    fn check_extern_call(&mut self, info: &FnInfo, name: &str, span: Span) {
+        if info.is_extern && self.unsafe_depth == 0 {
+            self.error(
+                "E4008",
+                format!("extern function `{name}` is only allowed inside an `unsafe` block"),
+                span,
+            );
+        }
+    }
+
     fn build_fn_info(&mut self, decl: &FnDecl, self_ty: Option<&Ty>) -> FnInfo {
         let generics = generics_of(&decl.generics);
         let bounds = bounds_of(&decl.generics, decl.where_clause.as_ref());
@@ -1528,6 +1582,7 @@ impl Checker {
             ret,
             span: decl.span,
             visibility: decl.visibility,
+            is_extern: decl.is_extern,
         }
     }
 
@@ -1574,6 +1629,7 @@ impl Checker {
             ret,
             span: decl.span,
             visibility: decl.visibility,
+            is_extern: decl.is_extern,
         }
     }
 
@@ -1604,6 +1660,7 @@ impl Checker {
             ret,
             span: sig.span,
             visibility: Visibility::Public,
+            is_extern: false,
         }
     }
 
@@ -1638,7 +1695,7 @@ impl Checker {
                 }
                 Decl::Fn(item) => {
                     self.current_module = module_owner(&item.name.name);
-                    if self.externs.contains(&item.name.name) {
+                    if item.is_extern || self.externs.contains(&item.name.name) {
                         continue;
                     }
                     if let Some(info) = self.functions.get(&item.name.name).cloned() {
@@ -1729,6 +1786,7 @@ impl Checker {
                         ret: Ty::Unit,
                         span: item.span,
                         visibility: Visibility::Public,
+                        is_extern: false,
                     };
                     self.check_fn(&info, &item.body, None);
                 }
@@ -2539,8 +2597,9 @@ impl Checker {
             if let Some(ty) = self.consts.get(name) {
                 return ty.clone();
             }
-            if let Some(info) = self.functions.get(name) {
-                return fn_ty(info);
+            if let Some(info) = self.functions.get(name).cloned() {
+                self.check_extern_call(&info, name, path.span);
+                return fn_ty(&info);
             }
             self.error("E3001", format!("undefined identifier `{name}`"), path.span);
             return Ty::Error;
@@ -2559,6 +2618,7 @@ impl Checker {
                 .and_then(|members| members.get(&key))
                 .cloned()
             {
+                self.check_extern_call(&info, &key, path.span);
                 return fn_ty(&info);
             }
             self.error(
@@ -2715,6 +2775,7 @@ impl Checker {
                 return self.call_value(var.ty, args, span);
             }
             if let Some(info) = self.functions.get(&name).cloned() {
+                self.check_extern_call(&info, &name, span);
                 return self.call_fn(&info, args, span);
             }
             self.error("E3001", format!("undefined function `{name}`"), path.span);
@@ -2734,6 +2795,7 @@ impl Checker {
                 .and_then(|members| members.get(&key))
                 .cloned()
             {
+                self.check_extern_call(&info, &key, span);
                 return self.call_fn(&info, args, span);
             }
             self.error(
@@ -4164,6 +4226,11 @@ fn module_owner(name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Scalar types allowed in `extern fn` system-library signatures (v0.6.1).
+fn is_extern_ffi_type(ty: &Ty) -> bool {
+    matches!(ty, Ty::Int(IntTy::I64) | Ty::Float(FloatTy::F64))
+}
+
 fn simple_fn(params: Vec<Ty>, ret: Ty) -> FnInfo {
     let params = params
         .into_iter()
@@ -4180,6 +4247,7 @@ fn simple_fn(params: Vec<Ty>, ret: Ty) -> FnInfo {
         ret,
         span: Span::default(),
         visibility: Visibility::Public,
+        is_extern: false,
     }
 }
 
@@ -4202,6 +4270,7 @@ fn generic_fn(generics: Vec<&str>, params: Vec<Ty>, ret: Ty) -> FnInfo {
         ret,
         span: Span::default(),
         visibility: Visibility::Public,
+        is_extern: false,
     }
 }
 

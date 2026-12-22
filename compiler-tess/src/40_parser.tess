@@ -163,9 +163,17 @@ impl Parser {
         return;
     }
 
+    pub fn check_extern(self: &Self) -> Bool {
+        return self.check("ident") && self.tokens[self.pos].text == "extern";
+    }
+
     pub fn parse_top_decl(self: &var Self) -> Unit {
         let public = self.eat("pub");
         let kind = self.peek_kind();
+        if (self.check_extern()) {
+            self.parse_extern_decl();
+            return;
+        }
         if (kind == "import") {
             self.parse_import();
         } else if (kind == "const") {
@@ -397,6 +405,31 @@ impl Parser {
             self.parse_where_clause();
         }
         self.parse_block();
+        return;
+    }
+
+    /// Parse `extern fn name(params) -> Ret;` (v0.6.1). `extern` is a
+    /// contextual identifier, not a keyword; extern declarations have no body.
+    pub fn parse_extern_decl(self: &var Self) -> Unit {
+        self.bump(); // extern
+        self.expect("fn", "E2007", "expected `fn` after `extern`");
+        if (!self.expect_ident("expected function name")) {
+            return;
+        }
+        if (self.check("<")) {
+            self.parse_generics();
+        }
+        self.parse_param_list();
+        self.parse_optional_return_type();
+        if (self.eat("where")) {
+            self.parse_where_clause();
+        }
+        if (self.check("{")) {
+            self.error("E2007", "extern function declarations must end with `;` (no body)");
+            self.parse_block();
+        } else {
+            self.expect_semi();
+        }
         return;
     }
 

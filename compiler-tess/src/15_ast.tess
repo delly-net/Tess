@@ -254,6 +254,9 @@ pub struct FnDecl {
     pub var ret: TypeExpr,
     pub var where_preds: [WherePred],
     pub var body: Block,
+    /// `extern fn` system-library declaration (v0.6.1): empty body, calls
+    /// lower to the bare C symbol name.
+    pub var is_extern: Bool,
     pub var span: Span,
 }
 

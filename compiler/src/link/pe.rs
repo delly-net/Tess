@@ -303,8 +303,8 @@ impl ResolveCtx<'_> {
                 section_offset: offset + location.value,
             });
         }
-        let import = import_name_for(name)?;
-        let index = *self.import_index.get(import)?;
+        let key = name.strip_prefix("__imp_").unwrap_or(name);
+        let index = *self.import_index.get(key)?;
         if name.starts_with("__imp_") {
             Some(Resolved::Import {
                 va: IMAGE_BASE + self.iat_rva + 8 * index as u64,
@@ -435,11 +435,13 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         if defined.contains_key(&name) {
             continue;
         }
-        match import_name_for(&name) {
-            Some(import) => {
-                imports.insert(import.to_string());
-            }
-            None => hard_missing.push(name),
+        let bare = name.strip_prefix("__imp_").unwrap_or(&name);
+        if let Some(import) = import_name_for(&name) {
+            imports.insert(import.to_string());
+        } else if options.allow_imports.iter().any(|allowed| allowed == bare) {
+            imports.insert(bare.to_string());
+        } else {
+            hard_missing.push(name);
         }
     }
     if !hard_missing.is_empty() {

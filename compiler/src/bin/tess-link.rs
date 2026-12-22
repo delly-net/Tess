@@ -61,6 +61,18 @@ fn run(args: &[String]) -> Result<u8, String> {
             }
             "--print-map" => options.print_map = true,
             "--shared" => options.shared = true,
+            "--allow-import" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing value for `--allow-import`".to_string())?;
+                options.allow_imports.push(value.clone());
+            }
+            _ if arg.starts_with("--allow-import=") => {
+                options
+                    .allow_imports
+                    .push(arg["--allow-import=".len()..].to_string());
+            }
             "--export" => {
                 index += 1;
                 let value = args
@@ -117,6 +129,8 @@ fn print_help() {
            --shared                Emit an ET_DYN Linux shared object (M22F)
            --export <symbol>       Also export this symbol from an archive member (M22G/M23D)
                                    or a PE32+ Windows DLL (M22K)
+           --allow-import <symbol> Allow an undefined system-library import (v0.6.1);
+                                   repeatable (libc.so.6 / kernel32.dll)
            --print-map             Print the resolved symbol map
 "
     );

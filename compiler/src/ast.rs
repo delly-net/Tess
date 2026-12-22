@@ -83,6 +83,33 @@ pub enum Decl {
     Test(TestDecl),
 }
 
+impl Program {
+    /// Bare C symbol names of `extern fn` system-library declarations
+    /// (v0.6.1), sorted and de-duplicated. The linker allows these undefined
+    /// references through the platform import tables.
+    pub fn extern_imports(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .decls
+            .iter()
+            .filter_map(|decl| match decl {
+                Decl::Fn(function) if function.is_extern => Some(
+                    function
+                        .name
+                        .name
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(function.name.name.as_str())
+                        .to_string(),
+                ),
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+}
+
 impl Decl {
     pub fn span(&self) -> Span {
         match self {
@@ -256,6 +283,9 @@ pub struct FnDecl {
     pub ret: TypeExpr,
     pub where_clause: Option<WhereClause>,
     pub body: Block,
+    /// `extern fn` declaration of a system-library function (v0.6.1): the body
+    /// is empty and calls lower to the bare C symbol name.
+    pub is_extern: bool,
     pub span: Span,
 }
 

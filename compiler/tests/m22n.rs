@@ -130,7 +130,8 @@ fn build_dll(
         print_map: false,
         shared: true,
         exports: Vec::new(),
-    })
+    
+        allow_imports: Vec::new(),})
     .expect("link DLL");
     library
 }
@@ -352,7 +353,8 @@ fn executable_image_is_not_a_library() {
         print_map: false,
         shared: false,
         exports: Vec::new(),
-    })
+    
+        allow_imports: Vec::new(),})
     .expect("link executable");
     let manifest = dir.join("math.tessabi.json");
     fs::write(&manifest, &artifacts.manifest_json).expect("write manifest");

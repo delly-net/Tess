@@ -1,0 +1,5 @@
+extern fn GetCurrentProcessId() -> Int;
+fn main() -> Unit {
+    let pid = GetCurrentProcessId();
+    return;
+}

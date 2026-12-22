@@ -626,7 +626,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.5.171.0"),
+        stage1_version.contains("0.6.1.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -12253,4 +12253,113 @@ fn bootstrap_map_escape_alias_boundary_extended_matches_reference_and_runs() {
         stderr(&run)
     );
     assert_eq!(text(&run), MAP_ESCAPE_ALIAS_BOUNDARY_EXTENDED_OUTPUT);
+}
+
+// v0.6.1: `extern fn` system-library declarations lower to the bare C symbol
+// on both compilers, the linker imports the declared symbol from kernel32.dll,
+// and calls outside `unsafe` / with unsupported FFI types fail closed.
+#[test]
+fn bootstrap_extern_system_library_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    // The bootstrap CLI handles only ASCII paths; keep temp outputs inside the
+    // repository (the user profile path contains non-ASCII characters).
+    let dir = repo_root()
+        .join("compiler")
+        .join("target")
+        .join(format!("tmp-extern-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create extern test dir");
+    let source = repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("v06")
+        .join("extern_windows.tess");
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap extern emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference extern emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the extern system library fixture"
+        );
+    }
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap extern build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let run = run_exe(&app, &dir);
+    assert!(
+        run.status.success(),
+        "bootstrap extern app failed: {}",
+        stderr(&run)
+    );
+    assert_eq!(text(&run), "true true");
+
+    let outside = repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("v06")
+        .join("err_extern_outside_unsafe.tess");
+    let outside_check = Command::new(compiler)
+        .arg("check")
+        .arg(&outside)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap check");
+    assert!(!outside_check.status.success());
+    let outside_message = format!("{}{}", text(&outside_check), stderr(&outside_check));
+    assert!(
+        outside_message.contains("E4008"),
+        "missing E4008:\n{outside_message}"
+    );
+
+    let bad_type = repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("v06")
+        .join("err_extern_bad_type.tess");
+    let bad_check = Command::new(compiler)
+        .arg("check")
+        .arg(&bad_type)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap check");
+    assert!(!bad_check.status.success());
+    let bad_message = format!("{}{}", text(&bad_check), stderr(&bad_check));
+    assert!(
+        bad_message.contains("E9002"),
+        "missing E9002:\n{bad_message}"
+    );
 }

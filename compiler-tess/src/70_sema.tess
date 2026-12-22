@@ -52,6 +52,9 @@ pub struct FnInfo {
     pub var params: [ParamInfo],
     pub var ret: ty::Ty,
     pub var span: ast::Span,
+    /// `extern fn` system-library declaration (v0.6.1): calls must be inside
+    /// an `unsafe` block and lower to the bare C symbol name.
+    pub var is_extern: Bool,
 }
 
 pub struct MethodDef {
@@ -1053,6 +1056,7 @@ pub fn simple_fn(name: String, params: [ty::Ty], ret: ty::Ty) -> FnInfo {
         params: infos,
         ret: ret,
         span: ast::span_new(0, 0, 0, 0),
+        is_extern: false,
     };
 }
 
@@ -1074,6 +1078,7 @@ pub fn generic_fn(name: String, generics: [String], params: [ty::Ty], ret: ty::T
         params: infos,
         ret: ret,
         span: ast::span_new(0, 0, 0, 0),
+        is_extern: false,
     };
 }
 
@@ -1337,6 +1342,7 @@ impl Checker {
             params: new_params,
             ret: error_ty,
             span: ast::span_new(0, 0, 0, 0),
+            is_extern: false,
         };
         let new_methods: [MethodDef] = [MethodDef {
             name: "new",
@@ -2293,6 +2299,9 @@ impl Checker {
                         continue;
                     }
                     let info = self.build_fn_info(decl, ty::Ty::TErr, false);
+                    if (decl.is_extern) {
+                        self.check_extern_signature(decl, info);
+                    }
                     self.functions.push(info);
                 }
                 case DConst(name, ty_expr, _) => {
@@ -2411,6 +2420,7 @@ impl Checker {
                                                             params: params,
                                                             ret: subst_named(base.info.ret, subst),
                                                             span: base.info.span,
+                                                            is_extern: false,
                                                         },
                                                         self_ty: self_ty,
                                                         is_pub: true,
@@ -2645,6 +2655,83 @@ impl Checker {
     // Signatures
     // ----------------------------------------------------------------
 
+    /// Scalar types allowed in `extern fn` system-library signatures (v0.6.1).
+    pub fn is_extern_ffi_type(ty: ty::Ty) -> Bool {
+        match (ty) {
+            case TInt(name) => {
+                return name == "Int64";
+            }
+            case TFloat(name) => {
+                return name == "Float64";
+            }
+            default => {
+                return false;
+            }
+        }
+    }
+
+    /// Validate an `extern fn` declaration (v0.6.1): no generics or `where`
+    /// clause, and only `Int` / `Float64` parameters and returns (plus
+    /// `Unit` returns). Mirrors `check.rs::check_extern_signature`.
+    pub fn check_extern_signature(self: &var Self, decl: ast::FnDecl, info: FnInfo) -> Unit {
+        let name = decl.name.name;
+        if (decl.generics.len() > 0 || decl.where_preds.len() > 0) {
+            self.error(
+                "E9002",
+                "extern function `" + name + "` must not be generic",
+                decl.name.span,
+            );
+        }
+        var i = 0;
+        while (i < info.params.len() && i < decl.params.len()) {
+            if (!Checker::is_extern_ffi_type(info.params[i].ty)) {
+                var span = decl.params[i].span;
+                match (decl.params[i].ty) {
+                    case some(ty_expr) => {
+                        span = ty_expr.span;
+                    }
+                    case none => {}
+                }
+                self.error(
+                    "E9002",
+                    "FFI-unsafe type `" + ty::ty_display(info.params[i].ty)
+                        + "` in extern function `" + name + "` parameter `"
+                        + info.params[i].name + "`",
+                    span,
+                );
+            }
+            i = i + 1;
+        }
+        var ret_is_unit = false;
+        match (info.ret) {
+            case TUnit => {
+                ret_is_unit = true;
+            }
+            default => {}
+        }
+        if (!ret_is_unit && !Checker::is_extern_ffi_type(info.ret)) {
+            self.error(
+                "E9002",
+                "FFI-unsafe return type `" + ty::ty_display(info.ret)
+                    + "` in extern function `" + name + "`",
+                decl.ret.span,
+            );
+        }
+        return;
+    }
+
+    /// Reject calls to `extern fn` functions outside an `unsafe` block.
+    pub fn check_extern_call(self: &var Self, info: FnInfo, name: String, span: ast::Span) -> Unit {
+        if (info.is_extern && self.unsafe_depth == 0) {
+            self.error(
+                "E4008",
+                "extern function `" + name + "` is only allowed inside an `unsafe` block",
+                span,
+            );
+        }
+        return;
+    }
+
     pub fn build_fn_info(self: &var Self, decl: ast::FnDecl, self_ty: ty::Ty, has_self: Bool) -> FnInfo {
         let generics = generics_of(decl.generics);
         let bounds = bounds_of(decl.generics, decl.where_preds);
@@ -2681,6 +2768,7 @@ impl Checker {
             params: params,
             ret: ret,
             span: decl.span,
+            is_extern: decl.is_extern,
         };
     }
 
@@ -2749,6 +2837,7 @@ impl Checker {
             params: params,
             ret: ret,
             span: decl.span,
+            is_extern: decl.is_extern,
         };
     }
 
@@ -2779,6 +2868,7 @@ impl Checker {
             params: params,
             ret: ret,
             span: sig.span,
+            is_extern: false,
         };
     }
 
@@ -2821,9 +2911,10 @@ impl Checker {
                 }
                 case DFn(decl) => {
                     self.cur_module = Checker::module_prefix(decl.name.name);
-                    if (contains_str(self.externs, decl.name.name)) {
-                        // Compiler-generated extern (plugin bridge): the
-                        // signature is registered, the empty body is skipped.
+                    if (decl.is_extern || contains_str(self.externs, decl.name.name)) {
+                        // Compiler-generated extern (plugin bridge) or a
+                        // system-library `extern fn`: the signature is
+                        // registered, the empty body is skipped.
                     } else {
                         match (self.find_fn(decl.name.name)) {
                             case some(info) => {
@@ -2888,6 +2979,7 @@ impl Checker {
                                                 params: base.info.params,
                                                 ret: base.info.ret,
                                                 span: base.info.span,
+                                                is_extern: false,
                                             };
                                             self.check_fn(info, body, ty::Ty::TGeneric("Self"), true);
                                         }
@@ -3882,6 +3974,7 @@ impl Checker {
             }
             match (self.find_fn(name)) {
                 case some(info) => {
+                    self.check_extern_call(info, name, path.span);
                     return fn_ty(info);
                 }
                 case none => {}
@@ -3895,6 +3988,7 @@ impl Checker {
                 let key = path_tail(path, 1);
                 match (self.find_module_fn(module, key)) {
                     case some(info) => {
+                        self.check_extern_call(info, key, path.span);
                         return fn_ty(info);
                     }
                     case none => {}
@@ -4072,6 +4166,7 @@ impl Checker {
             }
             match (self.find_fn(name)) {
                 case some(info) => {
+                    self.check_extern_call(info, name, span);
                     return self.call_fn(info, args, span);
                 }
                 case none => {}
@@ -4086,6 +4181,7 @@ impl Checker {
                 let key = path_tail(path, 1);
                 match (self.find_module_fn(module, key)) {
                     case some(info) => {
+                        self.check_extern_call(info, key, span);
                         return self.call_fn(info, args, span);
                     }
                     case none => {}
@@ -4536,6 +4632,7 @@ impl Checker {
                     params: params,
                     ret: substituted_ret,
                     span: def.info.span,
+                    is_extern: false,
                 };
                 let inst = self.instantiate_fn(scoped);
                 if (inst.params.len() == 0) {

@@ -218,7 +218,8 @@ units_invalid:
         print_map: false,
         shared: false,
         exports: Vec::new(),
-    })
+    
+        allow_imports: Vec::new(),})
     .expect("link console encode probe");
 
     let (code, stdout, stderr) = run_program(&exe);

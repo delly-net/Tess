@@ -795,6 +795,35 @@ pub fn remove_if_exists(path: String) -> Unit {
     return;
 }
 
+/// Collect bare C symbol names of `extern fn` declarations (v0.6.1).
+pub fn collect_extern_imports(
+    path: String,
+    roots: mods::ModStdRoots,
+    setup: &var PluginHostSetup,
+) -> [String] {
+    var loaded = mods::mod_load_graph(path, roots);
+    if (setup.defs.len() > 0) {
+        loaded = mods::mod_load_graph_with_plugins(path, roots, setup.defs);
+    }
+    var names: [String] = [];
+    var i = 0;
+    while (i < loaded.graph.lowered.decls.len()) {
+        match (loaded.graph.lowered.decls[i].kind) {
+            case DFn(function) => {
+                if (function.is_extern) {
+                    let bare = lower::extern_symbol_name(function.name.name);
+                    if (lower::find_symbol_index(names, bare) < 0) {
+                        names.push(bare);
+                    }
+                }
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return names;
+}
+
 pub fn build_file(
     path: String,
     output: String,
@@ -860,7 +889,8 @@ pub fn build_file(
             return false;
         }
     }
-    let linked = link_with_tess_link(obj_path, target);
+    let allow_imports = collect_extern_imports(path, roots, setup);
+    let linked = link_with_tess_link(obj_path, target, allow_imports);
     if (!emit_obj) {
         remove_if_exists(obj_path);
     }
@@ -924,7 +954,7 @@ pub fn find_runtime_archive() -> String {
 }
 
 /// M23C: link a self-hosted object with `tess-link` and the runtime archive.
-pub fn link_with_tess_link(obj_path: String, exe_path: String) -> Bool {
+pub fn link_with_tess_link(obj_path: String, exe_path: String, allow_imports: [String]) -> Bool {
     let runtime = find_runtime_archive();
     if (runtime == "") {
         eprintln("tessc: cannot find the runtime archive; set TESS_RUNTIME_ARCHIVE or build runtime/prebuilt/" + host_target_triple());
@@ -934,6 +964,12 @@ pub fn link_with_tess_link(obj_path: String, exe_path: String) -> Bool {
     var args: [String] = [];
     args.push("-o");
     args.push(exe_path);
+    var a = 0;
+    while (a < allow_imports.len()) {
+        args.push("--allow-import");
+        args.push(allow_imports[a]);
+        a = a + 1;
+    }
     args.push(obj_path);
     args.push(runtime);
     match (process::run(linker, args)) {

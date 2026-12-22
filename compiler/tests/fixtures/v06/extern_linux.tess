@@ -1,0 +1,13 @@
+extern fn getpid() -> Int;
+extern fn getppid() -> Int;
+
+fn main() -> Unit {
+    var pid: Int = 0;
+    var parent: Int = 0;
+    unsafe {
+        pid = getpid();
+        parent = getppid();
+    };
+    print(format("{} {}", pid > 0, parent > 0));
+    return;
+}

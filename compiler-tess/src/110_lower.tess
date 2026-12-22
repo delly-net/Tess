@@ -256,6 +256,20 @@ pub struct MirFnSig {
     /// True when the function body always returns a freshly constructed
     /// object (v0.5 M23C 92nd slice).
     pub var fresh: Bool,
+    /// True for `extern fn` system-library declarations (v0.6.1); calls use
+    /// the bare C symbol name.
+    pub var is_extern: Bool,
+}
+
+/// Bare C symbol of an `extern fn` declaration: the last `::` segment.
+pub fn extern_symbol_name(name: String) -> String {
+    var current = name;
+    var at = string::byte_find(current, "::");
+    while (at >= 0) {
+        current = string::byte_slice(current, at + 2, current.len());
+        at = string::byte_find(current, "::");
+    }
+    return current;
 }
 
 /// One rigid generic parameter substitution (`T` -> concrete MIR type),
@@ -1168,6 +1182,7 @@ pub fn default_method_decl(sig: ast::FnSig, body: ast::Block) -> ast::FnDecl {
         ret: sig.ret,
         where_preds: no_where,
         body: body,
+        is_extern: false,
         span: sig.span,
     };
 }
@@ -13998,7 +14013,11 @@ pub fn lower_call(
                 match (find_sig(self.sigs, name)) {
                     case some(sig) => {
                         ret = some(sig.ret);
-                        symbol = "tess_fn_" + sig.name;
+                        if (sig.is_extern) {
+                            symbol = extern_symbol_name(sig.name);
+                        } else {
+                            symbol = "tess_fn_" + sig.name;
+                        }
                         param_tys = sig.params;
                     }
                     case none => {
@@ -19673,6 +19692,7 @@ pub fn collect_sigs(program: ast::Program) -> [MirFnSig] {
                                 params: params,
                                 ret: ret,
                                 fresh: false,
+                                is_extern: function.is_extern,
                             });
                         }
                     }
@@ -19954,8 +19974,9 @@ pub fn lower_program_impl_ex(
     while (i < program.decls.len()) {
         match (program.decls[i].kind) {
             case DFn(function) => {
-                if (find_symbol_index(externs, function.name.name) >= 0) {
-                    // Compiler-injected extern: no definition in this object.
+                if (function.is_extern || find_symbol_index(externs, function.name.name) >= 0) {
+                    // Compiler-injected extern or `extern fn` declaration: no
+                    // definition in this object.
                     i = i + 1;
                     continue;
                 }
@@ -20080,6 +20101,7 @@ pub fn lower_program_impl_ex(
                                                 ret: default_method.sig.ret,
                                                 where_preds: no_where,
                                                 body: default_method.body,
+                                                is_extern: false,
                                                 span: default_method.sig.span,
                                             };
                                             var lower = lower_new(sigs, mir::MirTy::MUnit,

@@ -64,7 +64,8 @@ fn link_inputs(
         print_map: false,
         shared,
         exports: Vec::new(),
-    })
+    
+        allow_imports: Vec::new(),})
     .and_then(|summary| Ok((fs::read(&output).expect("read linked image"), summary)));
     (dir, result)
 }

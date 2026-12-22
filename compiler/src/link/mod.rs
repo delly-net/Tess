@@ -49,6 +49,11 @@ pub struct LinkOptions {
     /// Extra symbols to pull from archives and export from a shared object
     /// (M22G cdylib ABI helpers). Ignored for executable links.
     pub exports: Vec<String>,
+    /// User-declared system-library symbols (`extern fn`, v0.6.1). Undefined
+    /// references to these names are allowed through the platform import
+    /// tables (`libc.so.6` on Linux, `kernel32.dll` on Windows) in addition to
+    /// the built-in runtime allowlist.
+    pub allow_imports: Vec<String>,
 }
 
 /// Result of a successful link.
@@ -325,7 +330,7 @@ fn link_elf(options: &LinkOptions) -> Result<LinkSummary, String> {
     let mut dynamic_imports: Vec<String> = Vec::new();
     let mut hard_missing: Vec<String> = Vec::new();
     for name in missing {
-        if is_libc_import(&name) {
+        if is_libc_import(&name) || options.allow_imports.iter().any(|allowed| allowed == &name) {
             dynamic_imports.push(name);
         } else {
             hard_missing.push(name);

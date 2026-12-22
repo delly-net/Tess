@@ -130,7 +130,7 @@ fn lower_program_impl(
     for decl in &program.decls {
         match decl {
             Decl::Fn(function) => {
-                if extern_names.contains(&function.name.name) {
+                if function.is_extern || extern_names.contains(&function.name.name) {
                     continue;
                 }
                 // Generic free functions are lowered on demand at their call
@@ -373,6 +373,8 @@ struct DeclInfo {
     /// expression produces a freshly constructed object (v0.5 M23C 92nd
     /// slice).
     fresh_methods: HashSet<String>,
+    /// `extern fn` declarations (v0.6.1): declaration name -> bare C symbol.
+    extern_functions: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -489,6 +491,18 @@ impl DeclInfo {
                         .insert(item.name.name.clone(), item.generics.is_some());
                     info.function_returns
                         .insert(item.name.name.clone(), item.ret.clone());
+                    if item.is_extern {
+                        let bare = item
+                            .name
+                            .name
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(item.name.name.as_str())
+                            .to_string();
+                        info.extern_functions
+                            .insert(item.name.name.clone(), bare);
+                        continue;
+                    }
                     if item.generics.is_some() {
                         info.generic_functions
                             .insert(item.name.name.clone(), item.clone());
@@ -3100,6 +3114,7 @@ fn default_method_decl(sig: &FnSig, body: &Block) -> FnDecl {
         ret: sig.ret.clone(),
         where_clause: None,
         body: body.clone(),
+        is_extern: false,
         span: sig.span,
     }
 }
@@ -8858,7 +8873,20 @@ impl<'a> Lowerer<'a> {
                     .last()
                     .map(|segment| segment.name.as_str())
                     .unwrap_or_default();
+                let extern_key = path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
                 if let Some(mapped) = self
+                    .decls
+                    .extern_functions
+                    .get(&extern_key)
+                    .or_else(|| self.decls.extern_functions.get(bare))
+                {
+                    symbol = mapped.clone();
+                } else if let Some(mapped) = self
                     .extern_symbols
                     .get(&symbol)
                     .or_else(|| self.extern_symbols.get(bare))
