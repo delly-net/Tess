@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=gbk">
+<title>10. 多文件项目与模块 - Tess 开发手册（v0.6.1）</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="nav"><a href="ch09.html">&larr; 9. 使用 tessc 编译与工具链</a>　|　<a href="index.html">目录</a>　|　<a href="ch11.html">11. 测试与调试 &rarr;</a></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.1）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 10 / 15 章</div></div>
+<h1><a name="10-多文件项目与模块"></a>10. 多文件项目与模块</h1>
+<h2><a name="101-模块规则"></a>10.1 模块规则</h2>
+<ul>
+<li><strong>一个 <code>.tess</code> 文件就是一个模块</strong>，没有模块声明语句。</li>
+<li>模块路径：<code>src/app/util.tess</code> → 逻辑模块名 <code>app::util</code>；<code>src/main.tess</code> 为根模块。</li>
+<li>跨模块引用必须 <code>import</code>，且被引符号必须声明为 <code>pub</code>。</li>
+<li>不支持重导出（<code>pub import</code> 报 <code>E3005</code>）；导入别名在文件内唯一（<code>E3008</code>）。</li>
+<li>同一模块内符号可直接引用；非根模块顶层名带模块限定（如 <code>math::Point</code>），根模块保留裸名。</li>
+<li>被导入模块的 <code>test</code> 块不会导出、不会被运行。</li>
+</ul>
+<h2><a name="102-文件引入语法"></a>10.2 文件引入语法</h2>
+<pre><code class="language-tess">import "math.tess" as math;</code></pre>
+<ul>
+<li>路径<strong>相对于引用文件所在目录</strong>；只接受 <code>/</code> 分隔，必须以 <code>.tess</code> 结尾；禁止绝对路径与反斜杠。</li>
+<li>规范化后相同路径只加载一次；循环导入报 <code>E3007</code>。</li>
+<li>使用别名调用：<code>math::add(1, 2)</code>。</li>
+</ul>
+<p>示例：</p>
+<pre><code class="language-tess">// math.tess
+pub fn add(a: Int, b: Int) -&gt; Int {
+    return a + b;
+}</code></pre>
+<pre><code class="language-tess">// main.tess
+import "math.tess" as math;
+
+fn main() -&gt; Unit {
+    print(format("{}", math::add(1, 2)));
+    return;
+}</code></pre>
+<pre><code class="language-bash">tessc check main.tess
+tessc run main.tess      # 输出 3</code></pre>
+<h2><a name="103-标准库导入"></a>10.3 标准库导入</h2>
+<pre><code class="language-tess">import std::cli;
+import std::fs;</code></pre>
+<ul>
+<li>导入后以模块最后一段为前缀调用：<code>cli::args()</code>、<code>fs::read_text(...)</code>。</li>
+<li>标准库目录查找：内置路径优先；可用 <code>--stdlib-dir</code> 或 <code>TESS_STDLIB</code> 追加；多根歧义报 <code>E3009</code>；<code>tessc stdlib</code> 查看当前根。</li>
+</ul>
+<h2><a name="104-tesstoml共享库--插件项目"></a>10.4 <code>tess.toml</code>（共享库 / 插件项目）</h2>
+<p>普通可执行程序不需要 <code>tess.toml</code>；构建 C ABI 动态库或插件宿主时使用：</p>
+<pre><code class="language-toml">[package]
+name = "tess_clib"
+version = "0.1.0"
+
+[lib]
+kind = "cdylib"
+root = "src/add.tess"
+abi = "c"
+abi-version = 1
+
+[lib.exports]
+add = { symbol = "tess_clib_add" }</code></pre>
+<ul>
+<li><code>tessc check --lib [--manifest tess.toml]</code>：校验清单与导出签名，不产出代码。</li>
+<li><code>tessc build --lib [--manifest tess.toml] [-o &lt;dir&gt;]</code>：构建共享库并生成 <code>&lt;name&gt;.h</code> 与 <code>&lt;name&gt;.tessabi.json</code>。</li>
+</ul>
+<hr>
+<div class="nav nav-bottom"><a href="ch09.html">&larr; 9. 使用 tessc 编译与工具链</a>　|　<a href="index.html">目录</a>　|　<a href="ch11.html">11. 测试与调试 &rarr;</a></div>
+</body>
+</html>

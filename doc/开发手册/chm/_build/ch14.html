@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=gbk">
+<title>14. 完整示例程序集 - Tess 开发手册（v0.6.1）</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="nav"><a href="ch13.html">&larr; 13. 诊断与排障</a>　|　<a href="index.html">目录</a>　|　<a href="ch15.html">15. 附录：AI 与人类速查 &rarr;</a></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.1）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 14 / 15 章</div></div>
+<h1><a name="14-完整示例程序集"></a>14. 完整示例程序集</h1>
+<h2><a name="141-hello-cli"></a>14.1 Hello CLI</h2>
+<pre><code class="language-tess">fn main() -&gt; Unit {
+    print("Hello, Tess!");
+    return;
+}</code></pre>
+<pre><code class="language-bash">tessc run hello.tess</code></pre>
+<h2><a name="142-参数解析与退出码"></a>14.2 参数解析与退出码</h2>
+<pre><code class="language-tess">import std::cli;
+
+fn main() -&gt; Result&lt;Unit, Error&gt; {
+    let args = cli::args();
+    if (args.len() &lt; 2) {
+        eprintln("usage: greet &lt;name&gt;");
+        return err(Error::new("missing argument"));
+    }
+    let name = args[1];
+    print(format("Hello, {}!", name));
+    return ok(());
+}</code></pre>
+<pre><code class="language-bash">tessc run greet.tess -- Tess    # 输出 Hello, Tess!</code></pre>
+<h2><a name="143-文件复制错误传播"></a>14.3 文件复制（错误传播）</h2>
+<pre><code class="language-tess">import std::cli;
+import std::fs;
+
+fn main() -&gt; Result&lt;Unit, Error&gt; {
+    let args = cli::args();
+    if (args.len() != 3) {
+        eprintln("usage: copy &lt;src&gt; &lt;dst&gt;");
+        return err(Error::new("invalid arguments"));
+    }
+    let src = args[1];
+    let dst = args[2];
+    fs::copy(src, dst)?;
+    print(format("copied {} -&gt; {}", src, dst));
+    return ok(());
+}</code></pre>
+<h2><a name="144-子命令--枚举--match"></a>14.4 子命令 + 枚举 + match</h2>
+<pre><code class="language-tess">import std::cli;
+import std::fs;
+
+enum Command {
+    Read(String),
+    Write(String, String),
+    Help,
+}
+
+fn parse(args: [String]) -&gt; Result&lt;Command, Error&gt; {
+    if (args.len() &lt; 2) {
+        return ok(Command::Help);
+    }
+    let verb = args[1];
+    if (verb == "read") {
+        if (args.len() != 3) {
+            return err(Error::new("read needs a path"));
+        }
+        return ok(Command::Read(args[2]));
+    }
+    if (verb == "write") {
+        if (args.len() != 4) {
+            return err(Error::new("write needs path and content"));
+        }
+        return ok(Command::Write(args[2], args[3]));
+    }
+    return ok(Command::Help);
+}
+
+fn run(command: Command) -&gt; Result&lt;Unit, Error&gt; {
+    match (command) {
+        case Read(path) =&gt; {
+            let text = fs::read_text(path)?;
+            print(text);
+        }
+        case Write(path, content) =&gt; {
+            fs::write_text(path, content)?;
+            print("written");
+        }
+        case Help =&gt; {
+            eprintln("usage: tool read &lt;path&gt; | tool write &lt;path&gt; &lt;content&gt;");
+        }
+    }
+    return ok(());
+}
+
+fn main() -&gt; Result&lt;Unit, Error&gt; {
+    let command = parse(cli::args())?;
+    return run(command);
+}</code></pre>
+<h2><a name="145-泛型--trait--测试"></a>14.5 泛型 + trait + 测试</h2>
+<pre><code class="language-tess">trait Summary {
+    fn summary(self: &amp;Self) -&gt; String;
+
+    // 默认方法：impl 省略时按具体 Self 实例化
+    fn banner(self: &amp;Self) -&gt; String {
+        return format("== {} ==", self.summary());
+    }
+}
+
+struct Report {
+    pub title: String,
+    pub lines: Int,
+}
+
+impl Summary for Report {
+    fn summary(self: &amp;Self) -&gt; String {
+        return format("{}: {} lines", self.title, self.lines);
+    }
+}
+
+fn print_all&lt;T: Summary&gt;(items: [T]) -&gt; Unit {
+    for (item in items) {
+        print(item.summary());
+    }
+    return;
+}
+
+test "summary format" {
+    let report = Report { title: "daily", lines: 12 };
+    assert(report.summary() == "daily: 12 lines", "summary");
+    assert(report.banner() == "== daily: 12 lines ==", "banner");
+}</code></pre>
+<pre><code class="language-bash">tessc test report.tess</code></pre>
+<h2><a name="146-借用与-cow"></a>14.6 借用与 COW</h2>
+<pre><code class="language-tess">fn total_length(texts: &amp;[String]) -&gt; Int {
+    var total = 0;
+    for (text in texts) {
+        total += text.len();
+    }
+    return total;
+}
+
+fn main() -&gt; Unit {
+    let texts = ["ab", "cde"];
+    print(format("{}", total_length(&amp;texts)));
+    return;
+}</code></pre>
+<h2><a name="147-数组与方法"></a>14.7 数组与方法</h2>
+<pre><code class="language-tess">fn main() -&gt; Unit {
+    var xs = [3, 1, 2];
+    xs.push(4);
+    xs.sort();
+    let second = xs.get(1);      // Int?
+    match (second) {
+        case some(v) =&gt; {
+            print(format("second={}", v));
+        }
+        case none =&gt; {
+            print("missing");
+        }
+    }
+    for (x in xs) {
+        print(format("{}", x));
+    }
+    return;
+}</code></pre>
+<h2><a name="148-模块化项目"></a>14.8 模块化项目</h2>
+<pre><code class="language-text">project/
+├── main.tess
+└── util/
+    └── math.tess</code></pre>
+<pre><code class="language-tess">// util/math.tess
+pub fn square(x: Int) -&gt; Int {
+    return x * x;
+}</code></pre>
+<pre><code class="language-tess">// main.tess
+import "util/math.tess" as math;
+
+fn main() -&gt; Unit {
+    print(format("{}", math::square(5)));
+    return;
+}</code></pre>
+<pre><code class="language-bash">tessc check main.tess
+tessc fmt main.tess util/math.tess
+tessc run main.tess        # 输出 25</code></pre>
+<h2><a name="149-系统库调用linux-x86-64"></a>14.9 系统库调用（Linux x86-64）</h2>
+<pre><code class="language-tess">extern fn getpid() -&gt; Int;
+
+fn main() -&gt; Unit {
+    var pid: Int = 0;
+    unsafe {
+        pid = getpid();
+    };
+    print(format("{}", pid &gt; 0));
+    return;
+}</code></pre>
+<pre><code class="language-bash">tessc run pid.tess        # 输出 true（Linux x86-64；Windows 见 12.5 节示例）</code></pre>
+<hr>
+<div class="nav nav-bottom"><a href="ch13.html">&larr; 13. 诊断与排障</a>　|　<a href="index.html">目录</a>　|　<a href="ch15.html">15. 附录：AI 与人类速查 &rarr;</a></div>
+</body>
+</html>

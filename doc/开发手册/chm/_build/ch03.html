@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=gbk">
+<title>3. 词法与基础语法 - Tess 开发手册（v0.6.1）</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="nav"><a href="ch02.html">&larr; 2. Tess 语言定位与设计原则</a>　|　<a href="index.html">目录</a>　|　<a href="ch04.html">4. 类型系统 &rarr;</a></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.1）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 3 / 15 章</div></div>
+<h1><a name="3-词法与基础语法"></a>3. 词法与基础语法</h1>
+<h2><a name="31-源文件与注释"></a>3.1 源文件与注释</h2>
+<ul>
+<li>编码 UTF-8（无 BOM），扩展名 <code>.tess</code>，换行为 <code>\n</code> 或 <code>\r\n</code>。</li>
+<li>一个 <code>.tess</code> 文件就是一个模块，没有模块声明语句。</li>
+</ul>
+<pre><code class="language-tess">// 行注释
+
+/*
+   块注释，可嵌套
+   /* 嵌套示例 */
+*/
+
+/// 文档注释：紧贴其后的顶层声明，供 `tessc doc` 生成 API 文档</code></pre>
+<h2><a name="32-标识符与关键字"></a>3.2 标识符与关键字</h2>
+<ul>
+<li>标识符仅允许 ASCII 字母、数字、下划线，不能以数字开头；大小写敏感；<strong>禁止 Unicode 标识符</strong>。</li>
+<li>命名约定：类型/trait/枚举变体用 <code>PascalCase</code>；函数/变量/字段/模块用 <code>snake_case</code>；常量用 <code>UPPER_SNAKE_CASE</code>。</li>
+<li>关键字共 33 个，不可用作标识符：</li>
+</ul>
+<pre><code class="language-text">import pub const type struct enum trait impl fn let var return
+if else while for in match case default break continue true false
+none some ok err self where test unsafe as</code></pre>
+<ul>
+<li><code>extern</code> 是<strong>上下文标识符</strong>而非关键字：它只用于顶层的 <code>extern fn</code> 系统库声明（见 12.5 节），关键字表仍为 33 个。</li>
+</ul>
+<ul>
+<li>内置类型名（<code>Unit</code>、<code>Bool</code>、<code>Int</code>、<code>Int64</code>、<code>UInt8</code>、<code>Float64</code>、<code>Char</code>、<code>String</code>、<code>Option</code>、<code>Result</code>、<code>Self</code> 等）是保留类型名，不能用于声明用户类型。</li>
+</ul>
+<h2><a name="33-字面量"></a>3.3 字面量</h2>
+<pre><code class="language-tess">// 整数（默认 Int = Int64）
+42
+0xFF
+0b1010
+0o755
+1_000_000
+42u8
+0xFFu64
+
+// 浮点（默认 Float64；必须有小数点或指数）
+3.14
+1.0e9
+2.5f32
+
+// 布尔与字符
+true
+false
+'a'
+'\n'
+
+// 字符串（UTF-8）
+"hello"
+"line\nbreak"
+"路径 / path"
+r"C:\temp\no_escape"   // 原始字符串：反斜杠不转义，不能包含 "
+
+// 数组与 Unit
+[1, 2, 3]
+[]
+[0; 5]        // 长度为 5、元素均为 0 的数组
+()</code></pre>
+<ul>
+<li>字符串支持转义：<code>\n</code>、<code>\r</code>、<code>\t</code>、<code>\\</code>、<code>\"</code>、<code>\'</code>、<code>\0</code>、<code>\u{1F600}</code>。</li>
+<li><strong>没有字符串插值</strong>；拼接用 <code>+</code>，格式化用 <code>format("模板 {}", 值)</code>。</li>
+<li>Map 没有字面量语法，用 <code>Map::new()</code> / <code>map::new()</code> 构造。</li>
+</ul>
+<h2><a name="34-运算符与优先级"></a>3.4 运算符与优先级</h2>
+<table><thead><tr><th>类别</th><th>运算符</th></tr></thead><tbody><tr><td>算术</td><td><code>+</code> <code>-</code> <code>*</code> <code>/</code> <code>%</code></td></tr><tr><td>比较</td><td><code>==</code> <code>!=</code> <code>&lt;</code> <code>&lt;=</code> <code>&gt;</code> <code>&gt;=</code>（不可链式）</td></tr><tr><td>逻辑</td><td><code>&amp;&amp;</code> <code>\|\|</code> <code>!</code>（短路）</td></tr><tr><td>位运算</td><td><code>&amp;</code> <code>\|</code> <code>^</code> <code>~</code> <code>&lt;&lt;</code> <code>&gt;&gt;</code>（仅整数）</td></tr><tr><td>赋值</td><td><code>=</code> <code>+=</code> <code>-=</code> <code>*=</code> <code>/=</code> <code>%=</code></td></tr><tr><td>其他</td><td><code>-&gt;</code> <code>=&gt;</code> <code>::</code> <code>.</code> <code>?</code> <code>..</code> <code>as</code> <code>as!</code></td></tr></tbody></table>
+<p>优先级从低到高：<code>||</code> → <code>&amp;&amp;</code> → <code>== !=</code> → 比较 → <code>|</code> → <code>^</code> → <code>&amp;</code> → 移位 → <code>+ -</code> → <code>* / %</code> → <code>as</code> → 前缀 <code>- + ! ~ &amp; &amp;var</code> → 后缀 <code>()</code> <code>[]</code> <code>.</code> <code>?</code>。</p>
+<ul>
+<li><code>&amp;&amp;</code>、<code>||</code> 短路求值；按位运算只作用于整数。</li>
+<li>无运算符重载、无自增自减、无三元运算符、无逗号表达式。</li>
+<li><code>as</code> 是唯一显式数值转换（数值类型之间、整数与 <code>Char</code> 之间）；窄化越界会 panic。<code>as!</code> 仅在 <code>unsafe</code> 块内可用。</li>
+</ul>
+<h2><a name="35-语句终止与块"></a>3.5 语句终止与块</h2>
+<ul>
+<li>块一律用 <code>{}</code>，缩进无语义。</li>
+<li>除块状语句（<code>if</code> / <code>while</code> / <code>for</code> / <code>match</code> / <code>test</code> / <code>impl</code> / <code>struct</code> / <code>enum</code> / <code>trait</code> 等以 <code>}</code> 结尾的结构）外，每条语句必须以 <code>;</code> 结束。</li>
+<li>一行只写一条语句；格式化器负责统一空格与换行。</li>
+</ul>
+<hr>
+<div class="nav nav-bottom"><a href="ch02.html">&larr; 2. Tess 语言定位与设计原则</a>　|　<a href="index.html">目录</a>　|　<a href="ch04.html">4. 类型系统 &rarr;</a></div>
+</body>
+</html>

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=gbk">
+<title>2. Tess 语言定位与设计原则 - Tess 开发手册（v0.6.1）</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="nav"><a href="ch01.html">&larr; 1. 快速开始</a>　|　<a href="index.html">目录</a>　|　<a href="ch03.html">3. 词法与基础语法 &rarr;</a></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.1）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 2 / 15 章</div></div>
+<h1><a name="2-tess-语言定位与设计原则"></a>2. Tess 语言定位与设计原则</h1>
+<h2><a name="21-tess-是什么"></a>2.1 Tess 是什么</h2>
+<p>Tess 是一门静态类型、提前编译（AOT）的系统级编程语言，主要面向 AI 编写、阅读与修复代码，主要用于构建 CLI 程序。它的设计目标是：<strong>在不依赖项目私有约定的前提下，以最少的歧义让人类与 AI 正确编写和阅读代码。</strong></p>
+<ul>
+<li><strong>零歧义语法</strong>：<code>{}</code> 显式块、强制 <code>;</code>、条件必须加括号；没有自动分号插入（ASI）、缩进语义、宏、重载、隐式转换、继承、truthiness、<code>null</code>、异常、隐式返回。</li>
+<li><strong>全量静态类型</strong>：函数签名与字段显式声明，函数体局部变量与表达式全量推导；泛型在编译期单态化。</li>
+<li><strong>AOT 原生执行</strong>：编译为原生可执行文件（Linux x86-64 ELF64、Windows x86-64 PE32+），没有解释器与 JIT。</li>
+<li><strong>可预期内存管理</strong>：值语义 + ARC 引用计数 + 写时复制（COW）；无 GC。</li>
+<li><strong>结构化诊断</strong>：稳定错误码、1-based 行列区间、确定性排序，支持人类可读与 JSON Lines 两种输出。</li>
+</ul>
+<h2><a name="22-十条硬规则"></a>2.2 十条硬规则</h2>
+<table><thead><tr><th>编号</th><th>规则</th></tr></thead><tbody><tr><td>R1</td><td>所有代码块用 <code>{}</code> 界定，缩进不参与语义</td></tr><tr><td>R2</td><td>所有声明、控制结构以关键字开头</td></tr><tr><td>R3</td><td>语句强制以 <code>;</code> 结束，禁止自动分号插入</td></tr><tr><td>R4</td><td>所有条件强制加括号：<code>if (c)</code>、<code>while (c)</code>、<code>match (v)</code>、<code>for (x in xs)</code></td></tr><tr><td>R5</td><td>只有一种规范写法：格式化器输出即唯一规范格式</td></tr><tr><td>R6</td><td>禁止隐式转换、重载、宏、隐式返回、truthiness、空值、异常</td></tr><tr><td>R7</td><td>函数签名全量显式类型；函数体内局部变量全量推导</td></tr><tr><td>R8</td><td>编译器输出结构化诊断（错误码 + span + 修复建议，可 JSON）</td></tr><tr><td>R9</td><td>语法规则与关键字数量受控，语言本体可放进一个上下文窗口</td></tr><tr><td>R10</td><td>单文件即模块；跨文件只通过显式 <code>import</code> 与 <code>pub</code></td></tr></tbody></table>
+<h2><a name="23-与主流语言差异避免惯性写法"></a>2.3 与主流语言差异（避免惯性写法）</h2>
+<table><thead><tr><th>惯性写法</th><th>Tess 写法</th></tr></thead><tbody><tr><td><code>if x &gt; 0 {</code></td><td><code>if (x &gt; 0) {</code></td></tr><tr><td>省略分号</td><td>每条语句以 <code>;</code> 结束（块状语句以 <code>}</code> 结束）</td></tr><tr><td><code>x = a ? b : c</code></td><td>用 <code>var</code> + <code>if</code> 或 <code>match</code></td></tr><tr><td><code>try/catch</code></td><td><code>Result</code> + <code>?</code></td></tr><tr><td><code>null</code></td><td><code>T?</code>（<code>Option&lt;T&gt;</code>）+ <code>match</code></td></tr><tr><td><code>print("a" + x)</code> 隐式转字符串</td><td><code>format("a{}", x)</code></td></tr><tr><td>省略返回类型</td><td>显式 <code>-&gt; Unit</code> / <code>-&gt; Int</code></td></tr><tr><td>函数重载</td><td>唯一函数名</td></tr><tr><td>可变全局变量</td><td>顶层 <code>const</code>；状态通过参数传递</td></tr><tr><td>尾表达式隐式返回</td><td>必须显式写 <code>return</code></td></tr><tr><td><code>a &lt; b &lt; c</code> 链式比较</td><td><code>(a &lt; b) &amp;&amp; (b &lt; c)</code></td></tr><tr><td><code>i++</code> / 三元运算符</td><td>不支持，写 <code>i += 1;</code> / <code>if</code></td></tr></tbody></table>
+<hr>
+<div class="nav nav-bottom"><a href="ch01.html">&larr; 1. 快速开始</a>　|　<a href="index.html">目录</a>　|　<a href="ch03.html">3. 词法与基础语法 &rarr;</a></div>
+</body>
+</html>

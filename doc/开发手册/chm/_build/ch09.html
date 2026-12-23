@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=gbk">
+<title>9. 使用 tessc 编译与工具链 - Tess 开发手册（v0.6.1）</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="nav"><a href="ch08.html">&larr; 8. 内存与执行模型</a>　|　<a href="index.html">目录</a>　|　<a href="ch10.html">10. 多文件项目与模块 &rarr;</a></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.1）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 9 / 15 章</div></div>
+<h1><a name="9-使用-tessc-编译与工具链"></a>9. 使用 tessc 编译与工具链</h1>
+<h2><a name="91-命令总览"></a>9.1 命令总览</h2>
+<pre><code class="language-text">tessc &lt;check|build|run|test|fmt|doc|dap|abi|stdlib|build-runtime&gt; [选项] &lt;文件...&gt;
+tessc -h | --help
+tessc -V | --version</code></pre>
+<table><thead><tr><th>子命令</th><th>作用</th><th>典型用法</th></tr></thead><tbody><tr><td><code>check</code></td><td>词法、语法、语义检查，不产出代码</td><td><code>tessc check src/main.tess</code></td></tr><tr><td><code>build</code></td><td>编译为原生可执行文件（或共享库）</td><td><code>tessc build -o hello hello.tess</code></td></tr><tr><td><code>run</code></td><td>编译并立即运行，透传程序参数与退出码</td><td><code>tessc run hello.tess -- arg1 arg2</code></td></tr><tr><td><code>test</code></td><td>编译并运行 <code>test</code> 块（默认 TAP）</td><td><code>tessc test --format=json tests/</code></td></tr><tr><td><code>fmt</code></td><td>按唯一规范格式格式化源码</td><td><code>tessc fmt src/</code>、<code>tessc fmt --check src/</code></td></tr><tr><td><code>doc</code></td><td>从 <code>///</code> 注释生成 Markdown/HTML API 文档</td><td><code>tessc doc --format=md -o docs/ src/</code></td></tr><tr><td><code>dap</code></td><td>以 DAP 在 stdio 上提供调试服务</td><td><code>tessc dap hello.tess -- arg1</code></td></tr><tr><td><code>abi</code></td><td>ABI 清单校验与差异比较</td><td><code>tessc abi verify out/tess_clib.tessabi.json</code></td></tr><tr><td><code>stdlib</code></td><td>查看标准库根目录或解析某模块</td><td><code>tessc stdlib</code>、<code>tessc stdlib std::fs</code></td></tr><tr><td><code>build-runtime</code></td><td>从 runtime 源码构建 <code>libtessrt.a</code>（仅 Linux x86-64 宿主）</td><td><code>tessc build-runtime -o libtessrt.a</code></td></tr></tbody></table>
+<p><code>check</code> / <code>test</code> / <code>fmt</code> / <code>doc</code> 接受文件或目录（目录会递归检查 <code>.tess</code> 文件）；<code>build</code> / <code>run</code> 只接受单个源文件。</p>
+<h2><a name="92-check检查"></a>9.2 check：检查</h2>
+<pre><code class="language-bash">tessc check hello.tess
+tessc check --diagnostics=json src/        # JSON Lines 诊断，供 AI/工具消费
+tessc check --syntax-only hello.tess       # 只做词法 + 语法，跳过语义检查</code></pre>
+<ul>
+<li>成功时输出 <code>checked N file(s): no errors</code>，退出码 <code>0</code>；有错误时退出码 <code>1</code>。</li>
+<li><code>--diagnostics=json</code> 输出 JSON Lines（字段 <code>code</code>、<code>severity</code>、<code>message</code>、<code>span</code>、<code>notes</code>、<code>fixes</code>），不输出汇总行。</li>
+</ul>
+<h2><a name="93-build编译"></a>9.3 build：编译</h2>
+<pre><code class="language-bash">tessc build hello.tess                 # 输出 hello（Windows 为 hello.exe）
+tessc build -o build/app src/app.tess  # 指定输出路径
+tessc build --debug hello.tess         # 生成 DWARF 调试信息（-O0）
+tessc build --json-errors hello.tess   # 运行期 panic 也输出 JSON Lines</code></pre>
+<p>常用选项：</p>
+<table><thead><tr><th>选项</th><th>说明</th></tr></thead><tbody><tr><td><code>-o, --output &lt;path&gt;</code></td><td>输出可执行文件路径</td></tr><tr><td><code>--debug</code></td><td>生成 DWARF 行表与变量信息（<code>-O0</code>），供调试器使用</td></tr><tr><td><code>--json-errors</code></td><td>运行期 panic 以 JSON Lines 输出</td></tr><tr><td><code>--emit-mir</code></td><td>写出 <code>&lt;stem&gt;.mir</code>（目标无关 MIR 文本）</td></tr><tr><td><code>--emit-asm</code></td><td>写出 <code>&lt;stem&gt;.s</code>（x86-64 AT&amp;T 汇编）</td></tr><tr><td><code>--emit-obj</code></td><td>写出 <code>&lt;stem&gt;.o</code>（Linux ELF64）或 <code>&lt;stem&gt;.obj</code>（Windows COFF）</td></tr><tr><td><code>--no-link</code></td><td>停在 MIR/汇编/目标文件阶段（需与 <code>--emit-*</code> 同用）</td></tr><tr><td><code>--lib</code></td><td>以 <code>tess.toml</code> 构建 C ABI 共享库（见第 12 章）</td></tr><tr><td><code>--manifest &lt;path&gt;</code></td><td>指定 <code>tess.toml</code> 路径（默认当前目录 <code>tess.toml</code>）</td></tr><tr><td><code>--plugin-mode=dynamic\|static</code></td><td>插件构建模式（见第 12 章）</td></tr><tr><td><code>--stdlib-dir &lt;dir&gt;</code></td><td>追加标准库根目录（可重复，绝对路径）</td></tr></tbody></table>
+<p>中间产物示例：</p>
+<pre><code class="language-bash">tessc build --emit-mir --no-link hello.tess   # 产出 hello.mir
+tessc build --emit-asm --no-link hello.tess   # 产出 hello.s
+tessc build --emit-obj --no-link hello.tess   # 产出 hello.o / hello.obj</code></pre>
+<p>注意：</p>
+<ul>
+<li>当前只支持宿主目标（Linux x86-64 / Windows x86-64），跨目标构建报 <code>E4020</code>。</li>
+<li><code>--emit-llvm</code> / <code>--llvm-only</code> 已在 v0.5 移除，使用 <code>--emit-mir</code> / <code>--emit-asm</code> / <code>--emit-obj</code> 替代。</li>
+<li>自举构建路径不接受 <code>--link-arg</code>（报 <code>E4020</code>）。</li>
+<li>产物路径以 <code>-o</code> 的文件名主干为准。</li>
+</ul>
+<h2><a name="94-run编译并运行"></a>9.4 run：编译并运行</h2>
+<pre><code class="language-bash">tessc run hello.tess
+tessc run --json-errors app.tess -- --verbose input.txt   # -- 之后是程序参数
+tessc run -o keep app.tess                                # 保留可执行文件到 keep</code></pre>
+<ul>
+<li><code>tessc run</code> 默认在临时目录构建运行并在退出后删除可执行文件；<code>-o</code> 则保留到指定路径。</li>
+<li>程序退出码透传给调用者；编译失败返回 <code>1</code>，工具链/参数错误返回 <code>2</code>。</li>
+</ul>
+<h2><a name="95-fmt格式化"></a>9.5 fmt：格式化</h2>
+<pre><code class="language-bash">tessc fmt src/main.tess      # 原地格式化
+tessc fmt src/               # 格式化目录下所有 .tess 文件
+tessc fmt --check src/       # 只报告会被修改的文件，不改写；有差异退出码 1</code></pre>
+<ul>
+<li><code>tessc fmt</code> 输出即唯一规范格式；提交前或 AI 生成后建议先 <code>tessc fmt</code> 再 <code>check</code>。</li>
+</ul>
+<h2><a name="96-doc生成-api-文档"></a>9.6 doc：生成 API 文档</h2>
+<pre><code class="language-bash">tessc doc -o docs/ src/                 # 默认生成 Markdown
+tessc doc --format=html -o docs/ src/   # 生成 HTML</code></pre>
+<p>从顶层声明前的 <code>///</code> 文档注释生成文档。示例：</p>
+<pre><code class="language-tess">/// 两数相加。
+pub fn add(a: Int, b: Int) -&gt; Int {
+    return a + b;
+}</code></pre>
+<h2><a name="97-退出码速查"></a>9.7 退出码速查</h2>
+<table><thead><tr><th>退出码</th><th>含义</th></tr></thead><tbody><tr><td><code>0</code></td><td>成功</td></tr><tr><td><code>1</code></td><td>编译错误、测试失败、或程序自身返回 <code>1</code></td></tr><tr><td><code>2</code></td><td>参数错误、IO 错误、工具链错误（含 <code>E4020</code> 能力边界）</td></tr></tbody></table>
+<h2><a name="98-产物与常见布局"></a>9.8 产物与常见布局</h2>
+<pre><code class="language-text">hello.tess  ──tessc build──&#9654;  hello(.exe)
+            ──tessc build --emit-mir --no-link──&#9654;  hello.mir
+            ──tessc build --emit-asm --no-link──&#9654;  hello.s
+            ──tessc build --emit-obj --no-link──&#9654;  hello.o（Windows：hello.obj）</code></pre>
+<hr>
+<div class="nav nav-bottom"><a href="ch08.html">&larr; 8. 内存与执行模型</a>　|　<a href="index.html">目录</a>　|　<a href="ch10.html">10. 多文件项目与模块 &rarr;</a></div>
+</body>
+</html>

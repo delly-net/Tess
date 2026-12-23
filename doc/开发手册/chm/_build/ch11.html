@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=gbk">
+<title>11. 测试与调试 - Tess 开发手册（v0.6.1）</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="nav"><a href="ch10.html">&larr; 10. 多文件项目与模块</a>　|　<a href="index.html">目录</a>　|　<a href="ch12.html">12. 高级能力：C ABI 动态库、插件与 unsafe &rarr;</a></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.1）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 11 / 15 章</div></div>
+<h1><a name="11-测试与调试"></a>11. 测试与调试</h1>
+<h2><a name="111-内建测试块"></a>11.1 内建测试块</h2>
+<pre><code class="language-tess">fn add(a: Int, b: Int) -&gt; Int {
+    return a + b;
+}
+
+test "add works" {
+    assert(add(1, 2) == 3, "1 + 2");
+}
+
+test "option unwrap" {
+    let value: Int? = some(7);
+    match (value) {
+        case some(v) =&gt; {
+            assert(v == 7, "value");
+        }
+        case none =&gt; {
+            panic("expected some");
+        }
+    }
+}</code></pre>
+<p>运行测试：</p>
+<pre><code class="language-bash">tessc test hello.tess                 # 默认 TAP 输出
+tessc test --format=json hello.tess   # JSON Lines 输出，便于 AI/CI 解析
+tessc test tests/                     # 递归运行目录下 .tess 文件中的 test 块</code></pre>
+<ul>
+<li>每个 <code>test</code> 块在独立编译的测试程序中按源码顺序运行；失败不中断后续用例；退出码 <code>1</code> 表示有失败。</li>
+<li><code>test</code> 声明只能出现在顶层；导入的其他模块的 <code>test</code> 不运行。</li>
+<li>测试左值、负数场景时可使用 <code>assert(cond, "说明")</code>；<code>assert</code> 失败以 <code>panic[R1003]</code> 报告。</li>
+</ul>
+<h2><a name="112-调试输出"></a>11.2 调试输出</h2>
+<ul>
+<li><code>dbg(expr)</code>：打印 <code>文件:行 表达式 = 值</code> 并返回原值，可嵌套在表达式中临时使用。</li>
+<li><code>print</code> / <code>eprintln</code> 输出到标准输出 / 标准错误。</li>
+</ul>
+<h2><a name="113-运行期错误与-json-错误"></a>11.3 运行期错误与 JSON 错误</h2>
+<p>默认 panic 输出人类可读报告：</p>
+<pre><code class="language-text">panic[R1002]: index out of bounds: index 5, length 3
+  --&gt; src/main.tess:8:12
+   |
+   | let item = items[5];</code></pre>
+<p>使用 <code>--json-errors</code> 时以 JSON Lines 输出：</p>
+<pre><code class="language-bash">tessc run --json-errors app.tess
+tessc build --json-errors -o app app.tess</code></pre>
+<p>常用运行期错误码：<code>R1001</code> 整数溢出、<code>R1002</code> 数组越界、<code>R1003</code> panic / 断言失败；动态库相关 <code>R1101</code>–<code>R1105</code>。</p>
+<h2><a name="114-使用-dap-调试"></a>11.4 使用 DAP 调试</h2>
+<pre><code class="language-bash">tessc build --debug -o app app.tess
+tessc dap app.tess -- arg1 arg2</code></pre>
+<ul>
+<li><code>tessc dap &lt;file&gt;</code> 构建带调试信息（DWARF 4 行表与局部变量）的产物，在 stdio 上提供 DAP 服务。</li>
+<li>需要本机有 <code>lldb-dap</code>；可用环境变量 <code>TESS_LLDB_DAP</code> 指定其路径。</li>
+<li>可在任何可执行行设置断点、单步、查看栈帧与局部变量。</li>
+<li>注意：<code>--debug</code> 暂不支持共享库（<code>--lib</code>）与插件桥接构建，会报 <code>E4020</code>。</li>
+</ul>
+<hr>
+<div class="nav nav-bottom"><a href="ch10.html">&larr; 10. 多文件项目与模块</a>　|　<a href="index.html">目录</a>　|　<a href="ch12.html">12. 高级能力：C ABI 动态库、插件与 unsafe &rarr;</a></div>
+</body>
+</html>

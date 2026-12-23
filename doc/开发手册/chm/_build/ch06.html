@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=gbk">
+<title>6. 语句、控制流与表达式 - Tess 开发手册（v0.6.1）</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="nav"><a href="ch05.html">&larr; 5. 声明：常量、结构体、枚举、trait、函数</a>　|　<a href="index.html">目录</a>　|　<a href="ch07.html">7. 标准库与内建能力 &rarr;</a></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.1）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 6 / 15 章</div></div>
+<h1><a name="6-语句控制流与表达式"></a>6. 语句、控制流与表达式</h1>
+<h2><a name="61-绑定与赋值"></a>6.1 绑定与赋值</h2>
+<pre><code class="language-tess">let x = 10;              // 不可变，类型推导为 Int
+var count = 0;           // 可变
+count += 1;
+let label: String = "ok"; // 允许显式标注
+
+let mut_arr = [1, 2, 3];
+mut_arr[0] = 9;          // 元素赋值</code></pre>
+<ul>
+<li><code>let</code> 不可变；<code>var</code> 可变。</li>
+<li>复合赋值：<code>+=</code> <code>-=</code> <code>*=</code> <code>/=</code> <code>%=</code>（对数组元素同样可用）。</li>
+<li>没有自增/自减运算符。</li>
+</ul>
+<h2><a name="62-if"></a>6.2 if</h2>
+<pre><code class="language-tess">if (retries &gt; MAX_RETRY) {
+    print("give up");
+} else if (retries == 0) {
+    print("first try");
+} else {
+    retries += 1;
+}</code></pre>
+<ul>
+<li>条件必须是 <code>Bool</code>，无 truthiness（<code>if (1)</code> 是编译错误）。</li>
+<li><code>if</code> 是语句，不是表达式；需要值时先声明 <code>var</code> 再在分支内赋值，或用 <code>match</code>。</li>
+</ul>
+<h2><a name="63-while"></a>6.3 while</h2>
+<pre><code class="language-tess">var i = 0;
+while (i &lt; 10) {
+    i += 1;
+    if (i == 5) {
+        continue;
+    }
+    if (i == 8) {
+        break;
+    }
+}</code></pre>
+<h2><a name="64-for"></a>6.4 for</h2>
+<pre><code class="language-tess">for (name in names) {
+    print(name);
+}
+
+for (i in 0..10) {            // 左闭右开区间 [0, 10)
+    print(format("{}", i));
+}</code></pre>
+<ul>
+<li>可迭代对象：数组 <code>[T]</code>、整数区间 <code>Int..Int</code>、以及实现 <code>Iterable&lt;T&gt;</code> 的类型。</li>
+<li>循环变量不可变；需要修改请在循环体内新建 <code>var</code>。</li>
+</ul>
+<h2><a name="65-match"></a>6.5 match</h2>
+<pre><code class="language-tess">match (token) {
+    case Ident(name) =&gt; {
+        print(name);
+    }
+    case Number(n) =&gt; {
+        print(format("{}", n));
+    }
+    case Plus =&gt; {
+        print("+");
+    }
+    case Minus =&gt; {
+        print("-");
+    }
+}</code></pre>
+<ul>
+<li><code>case</code> 后裸标识符是<strong>绑定模式</strong>（绑定新变量），不是常量比较；比较字面量请直接写 <code>case 0 =&gt; { ... }</code>。</li>
+<li>支持嵌套模式。</li>
+</ul>
+<pre><code class="language-tess">match (opt) {
+    case some(v) =&gt; {
+        print(format("value={}", v));
+    }
+    case none =&gt; {
+        print("empty");
+    }
+}</code></pre>
+<ul>
+<li>分支之间不需要逗号或分号；块自身即终止。</li>
+<li>通配模式 <code>_</code> 与 <code>default =&gt; { ... }</code> 可兜底。</li>
+</ul>
+<h2><a name="66-lambda-与函数值"></a>6.6 lambda 与函数值</h2>
+<pre><code class="language-tess">let double = fn (x: Int) -&gt; Int {
+    return x * 2;
+};
+let y = double(21);</code></pre>
+<ul>
+<li>lambda 语法：<code>fn (参数: 类型, ...) -&gt; 返回类型 { ... }</code>。</li>
+<li>参数与返回类型必须显式书写。</li>
+<li>lambda <strong>只按值捕获</strong>外部变量，不允许引用捕获。</li>
+</ul>
+<h2><a name="67-函数指针类型"></a>6.7 函数指针类型</h2>
+<pre><code class="language-tess">fn apply(f: fn(Int) -&gt; Int, x: Int) -&gt; Int {
+    return f(x);
+}</code></pre>
+<hr>
+<div class="nav nav-bottom"><a href="ch05.html">&larr; 5. 声明：常量、结构体、枚举、trait、函数</a>　|　<a href="index.html">目录</a>　|　<a href="ch07.html">7. 标准库与内建能力 &rarr;</a></div>
+</body>
+</html>

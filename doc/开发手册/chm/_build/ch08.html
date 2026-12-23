@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=gbk">
+<title>8. 内存与执行模型 - Tess 开发手册（v0.6.1）</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="nav"><a href="ch07.html">&larr; 7. 标准库与内建能力</a>　|　<a href="index.html">目录</a>　|　<a href="ch09.html">9. 使用 tessc 编译与工具链 &rarr;</a></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.1）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 8 / 15 章</div></div>
+<h1><a name="8-内存与执行模型"></a>8. 内存与执行模型</h1>
+<h2><a name="81-值语义与-arc--cow"></a>8.1 值语义与 ARC / COW</h2>
+<ul>
+<li>语言层面所有类型都是<strong>值语义</strong>：赋值、传参、返回都产生逻辑副本，不产生可观察别名。</li>
+<li><code>struct</code>、<code>enum</code>、定长数组内联存储。</li>
+<li><code>String</code> 与 <code>[T]</code> 使用引用计数 + 写时复制（COW）：只读共享不复制，写入且引用计数大于 1 时先复制。</li>
+<li>无 tracing GC，无 GC 停顿。</li>
+</ul>
+<pre><code class="language-tess">var a = [1, 2, 3];
+let b = a;          // 逻辑副本
+a.push(4);          // 写入时触发复制，b 仍是 [1, 2, 3]</code></pre>
+<h2><a name="82-借用仅限函数参数"></a>8.2 借用（仅限函数参数）</h2>
+<pre><code class="language-tess">pub fn length(text: &amp;String) -&gt; Int {
+    return text.len();
+}
+
+pub fn append_all(target: &amp;var [String], items: [String]) -&gt; Unit {
+    for (item in items) {
+        target.push(item);
+    }
+    return;
+}
+
+fn main() -&gt; Unit {
+    var names = ["a"];
+    append_all(&amp;var names, ["b", "c"]);
+    let label = "tess";
+    print(format("{} {}", length(&amp;label), names.len()));
+    return;
+}</code></pre>
+<p>规则：</p>
+<ol>
+<li><code>&amp;T</code> 只读借用，<code>&amp;var T</code> 可变借用。</li>
+<li>借用只能出现在函数参数中：不能绑定到局部变量、不能存入结构体/数组、不能作为返回值。</li>
+<li>同一实参在一次调用中不能同时被 <code>&amp;</code> 与 <code>&amp;var</code> 借用；同一调用内及跨语句的活跃借用冲突报 <code>E5001</code>。</li>
+<li>借用生命周期等于该次函数调用，函数返回后失效；不需要生命周期标注。</li>
+<li><code>&amp;T</code> / <code>&amp;var T</code> 自动解引用访问字段与方法。</li>
+<li><code>&amp;[T]</code> 使用 <code>for</code> 迭代时元素按值产出（字符串/数组底层缓冲 COW 共享）。</li>
+</ol>
+<h2><a name="83-安全边界"></a>8.3 安全边界</h2>
+<ul>
+<li>默认不产生未定义行为：<ul><li>整数溢出：运行期 panic（R1001）；</li><li>数组越界：运行期 panic（R1002）；</li><li>除零：运行期 panic；</li><li><code>as</code> 窄化越界：运行期 panic；</li><li>无空值：<code>Option</code> 必须显式解包。</li></ul></li>
+<li>内存回收边界：编译器对局部构造且未逃逸的对象（字符串、数组缓冲/外壳、<code>Map</code>、结构体/枚举对象本体等）在作用域、重赋值、返回与早退点插入回收；逃逸/别名值、未能证明 new 的返回值、自引用类型环与 <code>std::json</code> 节点按「宁泄漏不悬垂」保留。编写长循环程序时，避免把大对象到处传引用或存入容器即可避免这类保留。</li>
+</ul>
+<h2><a name="84-入口与退出"></a>8.4 入口与退出</h2>
+<ul>
+<li>入口为 <code>main</code>（签名见 5.5）。</li>
+<li><code>std::cli::exit(code)</code> 可显式退出并返回退出码。</li>
+<li>当前为单线程模型；无并发/async 语法。</li>
+<li>运行期错误以 <code>panic[Rxxxx]: ...</code> 结构化报告输出（含源位置与调用栈），退出码 <code>1</code>。</li>
+</ul>
+<hr>
+<div class="nav nav-bottom"><a href="ch07.html">&larr; 7. 标准库与内建能力</a>　|　<a href="index.html">目录</a>　|　<a href="ch09.html">9. 使用 tessc 编译与工具链 &rarr;</a></div>
+</body>
+</html>

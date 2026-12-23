@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=gbk">
+<title>5. 声明：常量、结构体、枚举、trait、函数 - Tess 开发手册（v0.6.1）</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="nav"><a href="ch04.html">&larr; 4. 类型系统</a>　|　<a href="index.html">目录</a>　|　<a href="ch06.html">6. 语句、控制流与表达式 &rarr;</a></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.1）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 5 / 15 章</div></div>
+<h1><a name="5-声明常量结构体枚举trait函数"></a>5. 声明：常量、结构体、枚举、trait、函数</h1>
+<p>顶层只允许声明，不允许 <code>let</code>/<code>var</code> 或任意语句。可见性用 <code>pub</code> 控制（跨模块导入要求被引符号为 <code>pub</code>）。</p>
+<h2><a name="51-常量与类型别名"></a>5.1 常量与类型别名</h2>
+<pre><code class="language-tess">pub const MAX_RETRY: Int = 3;
+type Paths = [String];</code></pre>
+<p>常量必须有显式类型与可在编译期求值的初始化表达式。</p>
+<h2><a name="52-结构体"></a>5.2 结构体</h2>
+<pre><code class="language-tess">pub struct Point {
+    pub x: Int,
+    pub y: Int,
+}
+
+pub struct Config {
+    pub var verbose: Bool = false,   // 可变字段必须显式 var，可带默认值
+    pub name: String,
+}</code></pre>
+<ul>
+<li>字段默认私有、不可变；对外可见写 <code>pub</code>，可写用 <code>var</code>。</li>
+<li>字段之间用逗号分隔，允许尾逗号。</li>
+<li>构造用结构体字面量：<code>let p = Point { x: 1, y: 2 };</code>（带默认值的字段可省略）。</li>
+<li>字段访问 <code>p.x</code>；修改 <code>p.x = 3;</code>（要求 <code>p</code> 是 <code>var</code> 绑定且字段是 <code>var</code>）。</li>
+</ul>
+<h2><a name="53-枚举与模式匹配"></a>5.3 枚举与模式匹配</h2>
+<pre><code class="language-tess">pub enum Token {
+    Ident(String),
+    Number(Int),
+    Plus,
+    Minus,
+}</code></pre>
+<ul>
+<li>枚举是带标签的联合；变体可有 0..n 个载荷。</li>
+<li>构造：<code>Token::Ident("a")</code>、<code>Token::Plus</code>。</li>
+<li><code>match</code> 对枚举、<code>Option</code>、<code>Result</code> 必须穷尽，或提供 <code>default</code> 臂，否则报 <code>E6001</code>。</li>
+</ul>
+<h2><a name="54-trait-与-impl"></a>5.4 trait 与 impl</h2>
+<pre><code class="language-tess">pub trait Show {
+    fn show(self: &amp;Self) -&gt; String;
+
+    // 默认方法：impl 未提供同名方法时按实现类型实例化
+    fn shout(self: &amp;Self) -&gt; String {
+        return self.show() + "!";
+    }
+}
+
+impl Show for Point {
+    fn show(self: &amp;Self) -&gt; String {
+        return format("({}, {})", self.x, self.y);
+    }
+}
+
+impl Point {
+    pub fn move_by(self: &amp;var Self, dx: Int, dy: Int) -&gt; Unit {
+        self.x += dx;
+        self.y += dy;
+        return;
+    }
+}</code></pre>
+<ul>
+<li><code>impl Type { ... }</code> 添加固有方法；<code>impl Trait for Type { ... }</code> 实现 trait。</li>
+<li>接收者显式写为 <code>self: Self</code>（按值）、<code>self: &amp;Self</code>（只读借用）或 <code>self: &amp;var Self</code>（可变借用）；方法调用点自动借用。</li>
+<li>支持方法级泛型（<code>fn echo&lt;T&gt;(self: &amp;Self, item: T) -&gt; T</code>）、<code>impl&lt;T&gt; Type&lt;T&gt;</code> 级泛型和泛型 trait impl（<code>impl&lt;T, A&gt; Trait&lt;A&gt; for Type&lt;T&gt;</code>）。</li>
+<li>无继承、无动态分派；trait 在编译期静态约束与单态化。</li>
+</ul>
+<h2><a name="55-函数"></a>5.5 函数</h2>
+<pre><code class="language-tess">fn add(a: Int, b: Int) -&gt; Int {
+    return a + b;
+}
+
+pub fn max&lt;T: Ord&gt;(a: T, b: T) -&gt; T {
+    if (a &gt; b) {
+        return a;
+    } else {
+        return b;
+    }
+}
+
+pub fn sum_all&lt;T: Add + Zero&gt;(items: [T]) -&gt; T where T: Zero {
+    var total = T::zero();
+    for (item in items) {
+        total = total + item;
+    }
+    return total;
+}</code></pre>
+<ul>
+<li><strong>参数类型与返回类型必须显式写出</strong>；无返回值写 <code>-&gt; Unit</code>，并显式 <code>return;</code>。</li>
+<li>无函数重载、无默认参数、无可变参数、无隐式返回。</li>
+<li>泛型约束两种写法等价：内联 <code>fn f&lt;T: Show&gt;(...)</code> 或 <code>where T: Show</code>，两者都写会报错。</li>
+<li>泛型在编译期单态化，运行期无类型擦除。</li>
+<li>程序入口 <code>main</code> 两种签名：<ul><li><code>fn main() -&gt; Unit</code>：正常返回退出码 <code>0</code>；</li><li><code>fn main() -&gt; Result&lt;Unit, Error&gt;</code>：返回 <code>ok(())</code> 退出码 <code>0</code>，返回 <code>err(e)</code> 时打印结构化错误并退出码 <code>1</code>。</li></ul></li>
+</ul>
+<h2><a name="56-错误处理"></a>5.6 错误处理</h2>
+<ul>
+<li>无异常、无 <code>throw</code>、无 <code>try/catch</code>。</li>
+<li>可恢复错误用 <code>Result&lt;T, E&gt;</code>；可空值用 <code>Option&lt;T&gt;</code>（<code>T?</code>）。</li>
+<li>构造：<code>ok(v)</code>、<code>err(Error::new("消息"))</code>、<code>some(v)</code>、<code>none</code>。</li>
+<li>预置 <code>Error</code> 结构体：<code>Error { code: Int, message: String }</code>，构造 <code>Error::new(message: String) -&gt; Error</code>。</li>
+</ul>
+<pre><code class="language-tess">fn read_config(path: String) -&gt; Result&lt;String, Error&gt; {
+    let text = fs::read_text(path)?;   // 失败时提前 return err(e)
+    return ok(text);
+}</code></pre>
+<ul>
+<li><code>?</code> 仅用于 <code>Result&lt;T, E&gt;</code>（所在函数返回 <code>Result&lt;_, E&gt;</code>）与 <code>Option&lt;T&gt;</code>（所在函数返回 <code>Option&lt;_&gt;</code>）。</li>
+<li><code>?</code> 之后不允许直接链式调用，需要时先绑定变量或加括号。</li>
+</ul>
+<hr>
+<div class="nav nav-bottom"><a href="ch04.html">&larr; 4. 类型系统</a>　|　<a href="index.html">目录</a>　|　<a href="ch06.html">6. 语句、控制流与表达式 &rarr;</a></div>
+</body>
+</html>

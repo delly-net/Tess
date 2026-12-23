@@ -1,0 +1,535 @@
+<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML//EN">
+<HTML><HEAD>
+<META http-equiv="Content-Type" content="text/html; charset=gbk">
+</HEAD><BODY>
+<UL>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="1. 快速开始">
+  <param name="Local" value="ch01.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="1.1 获取 tessc">
+  <param name="Local" value="ch01.html#11-获取-tessc">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="1.2 第一个程序">
+  <param name="Local" value="ch01.html#12-第一个程序">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="1.3 开发闭环">
+  <param name="Local" value="ch01.html#13-开发闭环">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="10. 多文件项目与模块">
+  <param name="Local" value="ch10.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="10.1 模块规则">
+  <param name="Local" value="ch10.html#101-模块规则">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="10.2 文件引入语法">
+  <param name="Local" value="ch10.html#102-文件引入语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="10.3 标准库导入">
+  <param name="Local" value="ch10.html#103-标准库导入">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="10.4 `tess.toml`（共享库 / 插件项目）">
+  <param name="Local" value="ch10.html#104-tesstoml共享库--插件项目">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="11. 测试与调试">
+  <param name="Local" value="ch11.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="11.1 内建测试块">
+  <param name="Local" value="ch11.html#111-内建测试块">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="11.2 调试输出">
+  <param name="Local" value="ch11.html#112-调试输出">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="11.3 运行期错误与 JSON 错误">
+  <param name="Local" value="ch11.html#113-运行期错误与-json-错误">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="11.4 使用 DAP 调试">
+  <param name="Local" value="ch11.html#114-使用-dap-调试">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="12. 高级能力：C ABI 动态库、插件与 unsafe">
+  <param name="Local" value="ch12.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="12.1 构建 C ABI 动态库">
+  <param name="Local" value="ch12.html#121-构建-c-abi-动态库">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="12.2 L2 插件">
+  <param name="Local" value="ch12.html#122-l2-插件">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="12.3 动态库加载：`std::dynlib`">
+  <param name="Local" value="ch12.html#123-动态库加载stddynlib">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="12.4 `unsafe` 与内存内建">
+  <param name="Local" value="ch12.html#124-unsafe-与内存内建">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="12.5 系统库调用：`extern fn`">
+  <param name="Local" value="ch12.html#125-系统库调用extern-fn">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="13. 诊断与排障">
+  <param name="Local" value="ch13.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="13.1 错误码分段">
+  <param name="Local" value="ch13.html#131-错误码分段">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="13.2 人类可读诊断">
+  <param name="Local" value="ch13.html#132-人类可读诊断">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="13.3 JSON Lines 诊断">
+  <param name="Local" value="ch13.html#133-json-lines-诊断">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="13.4 常见错误与修复">
+  <param name="Local" value="ch13.html#134-常见错误与修复">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="13.5 常见问题">
+  <param name="Local" value="ch13.html#135-常见问题">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14. 完整示例程序集">
+  <param name="Local" value="ch14.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.1 Hello CLI">
+  <param name="Local" value="ch14.html#141-hello-cli">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.2 参数解析与退出码">
+  <param name="Local" value="ch14.html#142-参数解析与退出码">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.3 文件复制（错误传播）">
+  <param name="Local" value="ch14.html#143-文件复制错误传播">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.4 子命令 + 枚举 + match">
+  <param name="Local" value="ch14.html#144-子命令--枚举--match">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.5 泛型 + trait + 测试">
+  <param name="Local" value="ch14.html#145-泛型--trait--测试">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.6 借用与 COW">
+  <param name="Local" value="ch14.html#146-借用与-cow">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.7 数组与方法">
+  <param name="Local" value="ch14.html#147-数组与方法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.8 模块化项目">
+  <param name="Local" value="ch14.html#148-模块化项目">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.9 系统库调用（Linux x86-64）">
+  <param name="Local" value="ch14.html#149-系统库调用linux-x86-64">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="15. 附录：AI 与人类速查">
+  <param name="Local" value="ch15.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="15.1 语法规则清单">
+  <param name="Local" value="ch15.html#151-语法规则清单">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="15.2 关键字与保留字">
+  <param name="Local" value="ch15.html#152-关键字与保留字">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="15.3 tessc 常用命令速查">
+  <param name="Local" value="ch15.html#153-tessc-常用命令速查">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="15.4 标准库速查">
+  <param name="Local" value="ch15.html#154-标准库速查">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="15.5 错误码速查">
+  <param name="Local" value="ch15.html#155-错误码速查">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="15.6 AI 使用建议">
+  <param name="Local" value="ch15.html#156-ai-使用建议">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="2. Tess 语言定位与设计原则">
+  <param name="Local" value="ch02.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="2.1 Tess 是什么">
+  <param name="Local" value="ch02.html#21-tess-是什么">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="2.2 十条硬规则">
+  <param name="Local" value="ch02.html#22-十条硬规则">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="2.3 与主流语言差异（避免惯性写法）">
+  <param name="Local" value="ch02.html#23-与主流语言差异避免惯性写法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="3. 词法与基础语法">
+  <param name="Local" value="ch03.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="3.1 源文件与注释">
+  <param name="Local" value="ch03.html#31-源文件与注释">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="3.2 标识符与关键字">
+  <param name="Local" value="ch03.html#32-标识符与关键字">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="3.3 字面量">
+  <param name="Local" value="ch03.html#33-字面量">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="3.4 运算符与优先级">
+  <param name="Local" value="ch03.html#34-运算符与优先级">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="3.5 语句终止与块">
+  <param name="Local" value="ch03.html#35-语句终止与块">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="4. 类型系统">
+  <param name="Local" value="ch04.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="4.1 内置类型">
+  <param name="Local" value="ch04.html#41-内置类型">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="4.2 类型语法">
+  <param name="Local" value="ch04.html#42-类型语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="4.3 类型推导与显式声明">
+  <param name="Local" value="ch04.html#43-类型推导与显式声明">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="4.4 可变性">
+  <param name="Local" value="ch04.html#44-可变性">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="4.5 显式转换">
+  <param name="Local" value="ch04.html#45-显式转换">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="5. 声明：常量、结构体、枚举、trait、函数">
+  <param name="Local" value="ch05.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="5.1 常量与类型别名">
+  <param name="Local" value="ch05.html#51-常量与类型别名">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="5.2 结构体">
+  <param name="Local" value="ch05.html#52-结构体">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="5.3 枚举与模式匹配">
+  <param name="Local" value="ch05.html#53-枚举与模式匹配">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="5.4 trait 与 impl">
+  <param name="Local" value="ch05.html#54-trait-与-impl">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="5.5 函数">
+  <param name="Local" value="ch05.html#55-函数">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="5.6 错误处理">
+  <param name="Local" value="ch05.html#56-错误处理">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="6. 语句、控制流与表达式">
+  <param name="Local" value="ch06.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="6.1 绑定与赋值">
+  <param name="Local" value="ch06.html#61-绑定与赋值">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="6.2 if">
+  <param name="Local" value="ch06.html#62-if">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="6.3 while">
+  <param name="Local" value="ch06.html#63-while">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="6.4 for">
+  <param name="Local" value="ch06.html#64-for">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="6.5 match">
+  <param name="Local" value="ch06.html#65-match">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="6.6 lambda 与函数值">
+  <param name="Local" value="ch06.html#66-lambda-与函数值">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="6.7 函数指针类型">
+  <param name="Local" value="ch06.html#67-函数指针类型">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="7. 标准库与内建能力">
+  <param name="Local" value="ch07.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="7.1 预置（prelude，自动可用）">
+  <param name="Local" value="ch07.html#71-预置prelude自动可用">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="7.2 内建类型方法（无需 import）">
+  <param name="Local" value="ch07.html#72-内建类型方法无需-import">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="7.3 需显式 `import` 的模块">
+  <param name="Local" value="ch07.html#73-需显式-import-的模块">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="8. 内存与执行模型">
+  <param name="Local" value="ch08.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="8.1 值语义与 ARC / COW">
+  <param name="Local" value="ch08.html#81-值语义与-arc--cow">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="8.2 借用（仅限函数参数）">
+  <param name="Local" value="ch08.html#82-借用仅限函数参数">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="8.3 安全边界">
+  <param name="Local" value="ch08.html#83-安全边界">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="8.4 入口与退出">
+  <param name="Local" value="ch08.html#84-入口与退出">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="9. 使用 tessc 编译与工具链">
+  <param name="Local" value="ch09.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="9.1 命令总览">
+  <param name="Local" value="ch09.html#91-命令总览">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="9.2 check：检查">
+  <param name="Local" value="ch09.html#92-check检查">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="9.3 build：编译">
+  <param name="Local" value="ch09.html#93-build编译">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="9.4 run：编译并运行">
+  <param name="Local" value="ch09.html#94-run编译并运行">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="9.5 fmt：格式化">
+  <param name="Local" value="ch09.html#95-fmt格式化">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="9.6 doc：生成 API 文档">
+  <param name="Local" value="ch09.html#96-doc生成-api-文档">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="9.7 退出码速查">
+  <param name="Local" value="ch09.html#97-退出码速查">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="9.8 产物与常见布局">
+  <param name="Local" value="ch09.html#98-产物与常见布局">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="as">
+  <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="assert">
+  <param name="Local" value="ch07.html#7-标准库与内建能力">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="Bool">
+  <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="build">
+  <param name="Local" value="ch09.html#9-使用-tessc-编译与工具链">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="Char">
+  <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="check">
+  <param name="Local" value="ch09.html#9-使用-tessc-编译与工具链">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="contains">
+  <param name="Local" value="ch07.html#7-标准库与内建能力">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="default">
+  <param name="Local" value="ch05.html#5-声明常量结构体枚举trait函数">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="E4008">
+  <param name="Local" value="ch07.html#7-标准库与内建能力">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="E4020">
+  <param name="Local" value="ch09.html#9-使用-tessc-编译与工具链">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="E9002">
+  <param name="Local" value="ch12.html#12-高级能力c-abi-动态库插件与-unsafe">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="eprintln">
+  <param name="Local" value="ch07.html#7-标准库与内建能力">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="extern">
+  <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="fixes">
+  <param name="Local" value="ch09.html#9-使用-tessc-编译与工具链">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="Float64">
+  <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="get">
+  <param name="Local" value="ch07.html#7-标准库与内建能力">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="if">
+  <param name="Local" value="ch02.html#2-tess-语言定位与设计原则">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="import">
+  <param name="Local" value="ch02.html#2-tess-语言定位与设计原则">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="Int">
+  <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="Int64">
+  <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="len">
+  <param name="Local" value="ch07.html#7-标准库与内建能力">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="let">
+  <param name="Local" value="ch04.html#4-类型系统">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="Map">
+  <param name="Local" value="ch08.html#8-内存与执行模型">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="match">
+  <param name="Local" value="ch02.html#2-tess-语言定位与设计原则">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="none">
+  <param name="Local" value="ch04.html#4-类型系统">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="null">
+  <param name="Local" value="ch02.html#2-tess-语言定位与设计原则">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="Option">
+  <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="print">
+  <param name="Local" value="ch07.html#7-标准库与内建能力">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="pub">
+  <param name="Local" value="ch02.html#2-tess-语言定位与设计原则">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="Result">
+  <param name="Local" value="ch02.html#2-tess-语言定位与设计原则">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="run">
+  <param name="Local" value="ch01.html#1-快速开始">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="std::json">
+  <param name="Local" value="ch07.html#7-标准库与内建能力">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="String">
+  <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="tessc">
+  <param name="Local" value="index.html">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="test">
+  <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="UInt8">
+  <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="Unit">
+  <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="unsafe">
+  <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="var">
+  <param name="Local" value="ch02.html#2-tess-语言定位与设计原则">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="where">
+  <param name="Local" value="ch12.html#12-高级能力c-abi-动态库插件与-unsafe">
+  </OBJECT>
+</UL>
+</BODY></HTML>

@@ -1,0 +1,36 @@
+[OPTIONS]
+Compatibility=1.1 or later
+Compiled file=tess_dev_manual.chm
+Contents file=index.hhc
+Index file=index.hhk
+Default topic=index.html
+Default Window=tesshelp
+Display compile progress=No
+Full-text search=Yes
+Binary Index=Yes
+Language=0x804 Chinese (Simplified)
+Title=Tess 开发手册（v0.6.1）
+
+[WINDOWS]
+tesshelp="Tess 开发手册（v0.6.1）","index.hhc","index.hhk","index.html","index.html",,,,,0x23520,,0x1046,[20,20,1320,860],0x0,0x0,0,0
+
+[FILES]
+index.html
+style.css
+index.hhc
+index.hhk
+ch01.html
+ch02.html
+ch03.html
+ch04.html
+ch05.html
+ch06.html
+ch07.html
+ch08.html
+ch09.html
+ch10.html
+ch11.html
+ch12.html
+ch13.html
+ch14.html
+ch15.html
