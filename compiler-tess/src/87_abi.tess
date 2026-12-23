@@ -43,6 +43,7 @@ pub struct AbiPlugin {
     pub var abi: String,
     pub var path: String,
     pub var source: String,
+    pub var tlb: String,
     pub var sha256: String,
     pub var mode: String,
     pub var line: Int,
@@ -581,6 +582,7 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
                 abi: "",
                 path: "",
                 source: "",
+                tlb: "",
                 sha256: "",
                 mode: "",
                 line: table_lines[t],
@@ -603,6 +605,10 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
             case some(e) => { plugins[t].source = abi_unquote(e.value); }
             case none => {}
         }
+        match (abi_find_entry(entries, table_name, "tlb")) {
+            case some(e) => { plugins[t].tlb = abi_unquote(e.value); }
+            case none => {}
+        }
         match (abi_find_entry(entries, table_name, "sha256")) {
             case some(e) => { plugins[t].sha256 = abi_unquote(e.value); }
             case none => {}
@@ -623,11 +629,11 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
                     + plugins[p].mode + "`; v0.3 only supports `lazy`",
                 plugins[p].line, 1));
         }
-        if (plugins[p].abi == "") {
+        if (plugins[p].abi == "" && plugins[p].tlb == "") {
             diags.push(abi_error("E9005",
                 "plugin `" + plugins[p].alias + "` is missing `abi` (a `.tessabi.json` path)",
                 plugins[p].line, 1));
-        } else if (!plugins[p].abi.ends_with(".tessabi.json")) {
+        } else if (plugins[p].abi != "" && !plugins[p].abi.ends_with(".tessabi.json")) {
             diags.push(abi_error("E9005",
                 "plugin `" + plugins[p].alias + "` `abi` must point to a `.tessabi.json` file",
                 plugins[p].line, 1));
@@ -644,6 +650,13 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
                 || plugins[p].source.contains("..") || !plugins[p].source.ends_with(".tess"))) {
             diags.push(abi_error("E9007",
                 "plugin `" + plugins[p].alias + "` `source` must be a relative `.tess` file without `..`",
+                plugins[p].line, 1));
+        }
+        if (plugins[p].tlb != ""
+            && (plugins[p].tlb.starts_with("/") || plugins[p].tlb.starts_with("\\")
+                || plugins[p].tlb.contains("..") || !plugins[p].tlb.ends_with(".tlb"))) {
+            diags.push(abi_error("E9007",
+                "plugin `" + plugins[p].alias + "` `tlb` must be a relative `.tlb` file without `..`",
                 plugins[p].line, 1));
         }
         if (plugins[p].sha256 != "" && plugins[p].sha256.len() != 64) {
@@ -1969,6 +1982,8 @@ pub struct AbiPluginSpec {
     pub var abi_display: String,
     pub var source_path: String,
     pub var source_display: String,
+    pub var tlb_path: String,
+    pub var tlb_display: String,
     pub var lib_path: String,
     pub var sha256: String,
     pub var api_key: String,

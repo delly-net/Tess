@@ -566,6 +566,8 @@ pub struct PluginSection {
     pub path: Option<String>,
     /// Static source root (`source`), also usable by dynamic auto-build.
     pub source: Option<String>,
+    /// Prebuilt Tess Library archive (`tlb`, v0.6.6).
+    pub tlb: Option<String>,
     /// Reserved optional file digest for dynamic loading (R1105).
     pub sha256: Option<String>,
     pub mode: Option<String>,
@@ -759,7 +761,7 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                 for entry in &table.entries {
                     if !matches!(
                         entry.key.as_str(),
-                        "abi" | "path" | "source" | "mode" | "sha256"
+                        "abi" | "path" | "source" | "tlb" | "mode" | "sha256"
                     ) {
                         diagnostics.push(AbiDiagnostic::source(
                             Diagnostic::error(
@@ -792,11 +794,32 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                         ));
                     }
                 }
+                let tlb_path = string_entry(table, "tlb");
+                if let Some(path) = &tlb_path {
+                    if path.starts_with('/')
+                        || path.starts_with('\\')
+                        || path.contains("..")
+                        || !path.ends_with(".tlb")
+                    {
+                        diagnostics.push(AbiDiagnostic::source(
+                            Diagnostic::error(
+                                "E9007",
+                                format!(
+                                    "plugin `{alias}` `tlb` `{path}` must be a relative `.tlb` file that does not escape its directory"
+                                ),
+                                table.span,
+                            ),
+                            file,
+                            source,
+                        ));
+                    }
+                }
                 manifest.plugins.push(PluginSection {
                     alias: alias.to_string(),
                     abi: string_entry(table, "abi"),
                     path: string_entry(table, "path"),
                     source: source_path,
+                    tlb: tlb_path,
                     sha256: string_entry(table, "sha256"),
                     mode: string_entry(table, "mode"),
                     span: table.span,
@@ -833,7 +856,7 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                 source,
             )),
         }
-        if plugin.abi.as_deref().unwrap_or("").is_empty() {
+        if plugin.abi.as_deref().unwrap_or("").is_empty() && plugin.tlb.is_none() {
             diagnostics.push(AbiDiagnostic::source(
                 Diagnostic::error(
                     "E9005",
@@ -846,11 +869,12 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                 file,
                 source,
             ));
-        } else if !plugin
-            .abi
-            .as_deref()
-            .unwrap_or("")
-            .ends_with(".tessabi.json")
+        } else if !plugin.abi.as_deref().unwrap_or("").is_empty()
+            && !plugin
+                .abi
+                .as_deref()
+                .unwrap_or("")
+                .ends_with(".tessabi.json")
         {
             diagnostics.push(AbiDiagnostic::source(
                 Diagnostic::error(

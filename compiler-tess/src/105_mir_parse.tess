@@ -766,6 +766,35 @@ impl MirParser {
         return some(regs);
     }
 
+    /// Call symbol up to the argument list (allows module-qualified `::`
+    /// names, v0.6.6 `.tlb` round-trips).
+    pub fn call_symbol(self: &var Self) -> String? {
+        self.skip_ws();
+        if (self.error != "") {
+            return none;
+        }
+        if (self.eof()) {
+            self.fail("unexpected end of line");
+            return none;
+        }
+        let start = self.pos;
+        while (self.pos < self.chars.len() && !is_space_text(self.chars[self.pos])
+            && self.chars[self.pos] != "(") {
+            self.pos = self.pos + 1;
+        }
+        if (self.pos == start) {
+            self.fail("expected a call symbol");
+            return none;
+        }
+        var out = "";
+        var i = start;
+        while (i < self.pos) {
+            out = out + self.chars[i];
+            i = i + 1;
+        }
+        return some(out);
+    }
+
     pub fn reg_list_paren(self: &var Self) -> [Int]? {
         var regs: [Int] = [];
         if (!self.expect_char("(", "expected `(` before argument list")) {
@@ -1173,7 +1202,7 @@ impl MirParser {
         if (first == "call" || first == "runtime_call") {
             match (self.word()) { case some(_) => {} case none => { return none; } }
             var symbol = "";
-            match (self.token()) { case some(v) => { symbol = v; } case none => { return none; } }
+            match (self.call_symbol()) { case some(v) => { symbol = v; } case none => { return none; } }
             var args: [Int] = [];
             match (self.reg_list_paren()) {
                 case some(value) => { args = value; }
@@ -1239,7 +1268,7 @@ impl MirParser {
                 case none => { return none; }
             }
             var symbol = "";
-            match (self.token()) { case some(v) => { symbol = v; } case none => { return none; } }
+            match (self.call_symbol()) { case some(v) => { symbol = v; } case none => { return none; } }
             return some(mir::MirInstr::IGlobalAddr(dst, ty, symbol));
         }
         if (op == "load") {
@@ -1386,7 +1415,7 @@ impl MirParser {
         }
         if (op == "call" || op == "runtime_call") {
             var symbol = "";
-            match (self.token()) { case some(v) => { symbol = v; } case none => { return none; } }
+            match (self.call_symbol()) { case some(v) => { symbol = v; } case none => { return none; } }
             var args: [Int] = [];
             match (self.reg_list_paren()) {
                 case some(value) => { args = value; }
@@ -1598,11 +1627,11 @@ impl MirParser {
         self.load_line(rest, header_line);
         var export = false;
         var symbol = "";
-        match (self.token()) {
+        match (self.call_symbol()) {
             case some(first) => {
                 if (first == "pub") {
                     export = true;
-                    match (self.token()) {
+                    match (self.call_symbol()) {
                         case some(value) => { symbol = value; }
                         case none => { return MirFuncStep { succeeded: false, next: start }; }
                     }

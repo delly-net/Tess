@@ -72,6 +72,7 @@ pub mod plugin;
 pub mod res;
 pub mod span;
 pub mod target;
+pub mod tlb;
 pub mod token;
 pub mod ty;
 

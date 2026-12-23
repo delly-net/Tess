@@ -249,6 +249,8 @@ tessrc build --plugin-mode=static  host.tess  # 单个 exe，插件源码编入
 
 编译器根据 `.tessabi.json` 重建 `plugin::<别名>` 调用面，无需新增语法即可保持类型安全。`dynamic` 在首次调用时惰性加载，失败给出 `R1101`/`R1102`/`R1103`/`R1104`；`static` 把插件源码加入宿主模块图并只产一个可执行文件。缺项一律以 `E9007`/`E9008` 失败，不静默回退。
 
+自 v0.6.6 起插件编译先产出 `.mb`（MIR 二进制压缩容器），再打包为 `.tlb`（Tess 专用库，确定性 STORE zip，固定 1980-01-01 时间戳）：内含 `tlb.json`、`<别名>.tessabi.json`、`<别名>.h`、`plugin.mb` 以及 `src/` 下入口 `.tess` 与其模块图中全部相关源码；引用其它 `.tlb` 时仅在 `tlb.json` 的 `references` 中记录引用信息。宿主清单可用 `tlb = "dist/<别名>/<别名>.tlb"` 替代 `source`/`abi` 引用预构建库：`static`（单文件）编译解包 `.tlb` 内全部 `.tess` 源码组合编译为单个可执行文件；`dynamic`（非单文件）编译由 `.tlb` 中的 `plugin.mb` 生成 `.dll`/`.so` 再由主程序调用。损坏或不匹配目标的 `.tlb` 以 `E9007` 失败闭合，不落半成品。
+
 ### C ABI 示例：从 Rust、Python、C# 调用 Tess
 
 [`demo/clib/`](demo/clib/) 用 Tess 编写 `add`，由自举编译器构建为 cdylib，并由 Rust、Python、C# 三个消费端在运行时加载同一个库：

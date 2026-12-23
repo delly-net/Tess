@@ -22,12 +22,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "delly-net"
       VALUE "FileDescription", "Tess Language Compiler"
-      VALUE "FileVersion", "0.6.5.0"
+      VALUE "FileVersion", "0.6.6.0"
       VALUE "InternalName", "tessc"
       VALUE "LegalCopyright", "Copyright (c) delly-net"
       VALUE "OriginalFilename", "tessc.exe"
       VALUE "ProductName", "Tess Language"
-      VALUE "ProductVersion", "0.6.5.0"
+      VALUE "ProductVersion", "0.6.6.0"
     END
   END
   BLOCK "VarFileInfo"

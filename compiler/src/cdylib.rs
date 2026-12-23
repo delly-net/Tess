@@ -38,6 +38,7 @@ use crate::backend;
 use crate::check::TypeTable;
 use crate::codegen::{BuildError, CodegenOptions};
 use crate::mir::{
+    MirProgram,
     BlockId, CastKind, CmpPred, Const, MirBlock, MirFunction, MirInstr, MirLocal, MirParam, MirTy,
     SlotId, Terminator, VReg,
 };
@@ -61,15 +62,7 @@ const MSG_CHAR: &str = "Char parameter is not a Unicode scalar";
 const MSG_STR: &str = "string view length must be non-negative";
 const MSG_SLICE: &str = "slice length must be non-negative";
 
-/// Build a Linux x86-64 shared object from `artifacts.exports` (M22G).
-pub(crate) fn build(
-    program: &Program,
-    table: &TypeTable,
-    output: &Path,
-    emit_asm: bool,
-    options: &CodegenOptions,
-    artifacts: &AbiArtifacts,
-) -> Result<PathBuf, BuildError> {
+fn validate_shared_request(options: &CodegenOptions, target: &str) -> Result<bool, BuildError> {
     if options.plugin.is_some() {
         return Err(BuildError::Message(
             "E4008: cdylib builds must not request a plugin bridge (M22H)".to_string(),
@@ -86,14 +79,25 @@ pub(crate) fn build(
                 .to_string(),
         ));
     }
-    let target = crate::plugin::target_triple();
     let windows_target = target == "x86_64-pc-windows-msvc";
     if !windows_target && target != "x86_64-unknown-linux-gnu" {
         return Err(BuildError::Message(format!(
             "E4020: cdylib code generation supports x86_64 Linux and Windows only; target `{target}` is on the M22 migration list"
         )));
     }
+    Ok(windows_target)
+}
 
+/// Lower a plugin program to a cdylib MIR module (internal functions plus C
+/// ABI wrappers and `tess_abi_version`). v0.6.6: shared with the `.mb`/`.tlb`
+/// plugin pipeline so the compiled MIR can be packaged and rebuilt later.
+pub(crate) fn lower_cdylib_mir(
+    program: &Program,
+    table: &TypeTable,
+    artifacts: &AbiArtifacts,
+    target: &str,
+) -> Result<MirProgram, BuildError> {
+    let windows_target = target == "x86_64-pc-windows-msvc";
     let mut module =
         crate::lower::lower_program(program, table, target).map_err(BuildError::Diagnostics)?;
     for function in &mut module.functions {
@@ -180,15 +184,73 @@ pub(crate) fn build(
         }
         return Err(BuildError::Message(message));
     }
+    Ok(module)
+}
 
-    let mut assembly = backend::x86_64::emit_module(&module, options.json_errors)
-        .map_err(|message| BuildError::Message(format!("E4008: {message}")))?;
-    append_abi_info(
-        &mut assembly,
+/// Build a shared object from `artifacts.exports` (M22G/M22Q).
+pub(crate) fn build(
+    program: &Program,
+    table: &TypeTable,
+    output: &Path,
+    emit_asm: bool,
+    options: &CodegenOptions,
+    artifacts: &AbiArtifacts,
+) -> Result<PathBuf, BuildError> {
+    let target = crate::plugin::target_triple();
+    validate_shared_request(options, target)?;
+    let module = lower_cdylib_mir(program, table, artifacts, target)?;
+    build_shared_from_mir(
+        &module,
         &artifacts.manifest_json,
-        &used_messages,
-        windows_target,
-    );
+        output,
+        emit_asm,
+        options,
+        target,
+    )
+}
+
+/// Recompute which invalid-argument message labels the emitted assembly uses.
+/// The labels are fixed; this keeps the `.mb` round-trip identical to the
+/// direct pipeline without storing extra metadata.
+fn messages_used_by_assembly(assembly: &str) -> BTreeSet<&'static str> {
+    let mut messages: BTreeSet<&'static str> = BTreeSet::new();
+    for message in [MSG_BOOL, MSG_CHAR, MSG_STR, MSG_SLICE] {
+        if assembly.contains(message_label(message)) {
+            messages.insert(message);
+        }
+    }
+    messages
+}
+
+/// Emit assembly, assemble and link a shared library from a cdylib MIR module
+/// (v0.6.6). Used both by the direct plugin build and when rebuilding from a
+/// `.tlb` archive's `plugin.mb`.
+pub(crate) fn build_shared_from_mir(
+    module: &MirProgram,
+    manifest_json: &str,
+    output: &Path,
+    emit_asm: bool,
+    options: &CodegenOptions,
+    target: &str,
+) -> Result<PathBuf, BuildError> {
+    let windows_target = validate_shared_request(options, target)?;
+    let errors = module.verify();
+    if !errors.is_empty() {
+        let mut message = format!(
+            "internal MIR verification failed for cdylib ({} error(s)):",
+            errors.len()
+        );
+        for error in errors.iter().take(8) {
+            message.push_str("\n  ");
+            message.push_str(&error.to_string());
+        }
+        return Err(BuildError::Message(message));
+    }
+
+    let mut assembly = backend::x86_64::emit_module(module, options.json_errors)
+        .map_err(|message| BuildError::Message(format!("E4008: {message}")))?;
+    let messages = messages_used_by_assembly(&assembly);
+    append_abi_info(&mut assembly, manifest_json, &messages, windows_target);
 
     if emit_asm {
         let path = output.with_extension("s");
@@ -242,8 +304,8 @@ pub(crate) fn build(
         print_map: false,
         shared: true,
         exports: CDYLIB_EXPORTS.iter().map(|name| name.to_string()).collect(),
-    
-        allow_imports: Vec::new(),};
+        allow_imports: Vec::new(),
+    };
     let result = crate::link::link(&link_options)
         .map_err(|message| BuildError::Message(format!("tess-link: error: {message}")));
     let _ = fs::remove_dir_all(&temp_dir);

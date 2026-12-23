@@ -1,0 +1,648 @@
+/// Tess Library (`.tlb`) container (v0.6.6): the bootstrap mirror of
+/// `compiler/src/tlb.rs`.
+///
+/// A `.tlb` archive is a deterministic STORE zip holding `tlb.json`,
+/// `<alias>.tessabi.json`, `<alias>.h`, `plugin.mb` and every related source
+/// file under `src/`. Entries are sorted by name, stored without compression
+/// and carry a fixed DOS timestamp (1980-01-01 00:00). Dependencies on other
+/// `.tlb` files are recorded as reference information in `tlb.json`.
+///
+/// Layout follows the Rust implementation byte for byte; byte arrays are used
+/// internally because the bootstrap has no in-memory bytes-to-String
+/// constructor (conversions go through a temporary file).
+
+import std::fs;
+import std::path;
+import std::string;
+
+fn tlb_schema() -> String { return "tess-tlb/1"; }
+fn tlb_meta_name() -> String { return "tlb.json"; }
+fn tlb_mb_name() -> String { return "plugin.mb"; }
+fn tlb_src_prefix() -> String { return "src/"; }
+
+pub struct TlbEntry {
+    pub var name: String,
+    pub var data: [UInt8],
+}
+
+pub struct TlbZipResult {
+    pub var valid: Bool,
+    pub var error: String,
+    pub var names: [String],
+    pub var datas: [[UInt8]],
+}
+
+pub struct TlbArchive {
+    pub var valid: Bool,
+    pub var error: String,
+    pub var alias: String,
+    pub var target: String,
+    pub var entry: String,
+    pub var abi_version: Int,
+    pub var hash: String,
+    pub var mb: [UInt8],
+    pub var contract: [UInt8],
+    pub var header: [UInt8],
+    pub var source_names: [String],
+    pub var source_datas: [[UInt8]],
+}
+
+fn tlb_empty_zip(error: String) -> TlbZipResult {
+    var names: [String] = [];
+    var datas: [[UInt8]] = [];
+    return TlbZipResult { valid: false, error: error, names: names, datas: datas };
+}
+
+pub fn tlb_archive_empty(error: String) -> TlbArchive {
+    var empty: [UInt8] = [];
+    var names: [String] = [];
+    var datas: [[UInt8]] = [];
+    return TlbArchive {
+        valid: false,
+        error: error,
+        alias: "",
+        target: "",
+        entry: "",
+        abi_version: 0,
+        hash: "",
+        mb: empty,
+        contract: empty,
+        header: empty,
+        source_names: names,
+        source_datas: datas,
+    };
+}
+
+pub fn tlb_bytes_of(text: String) -> [UInt8] {
+    var out: [UInt8] = [];
+    var i = 0;
+    while (i < text.len()) {
+        out.push((string::byte_at(text, i) & 255) as UInt8);
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn tlb_bytes_to_string(bytes: [UInt8], temp_path: String) -> String {
+    match (fs::write_bytes(temp_path, bytes)) {
+        case ok(_) => {}
+        case err(_) => { return ""; }
+    }
+    var text = "";
+    match (fs::read_text(temp_path)) {
+        case ok(value) => { text = value; }
+        case err(_) => { text = ""; }
+    }
+    match (fs::remove(temp_path)) {
+        case ok(_) => {}
+        case err(_) => {}
+    }
+    return text;
+}
+
+pub fn tlb_crc32(bytes: [UInt8]) -> Int {
+    var crc = 4294967295;
+    var i = 0;
+    while (i < bytes.len()) {
+        crc = crc ^ (bytes[i] as Int);
+        var bit = 0;
+        while (bit < 8) {
+            if ((crc & 1) != 0) {
+                crc = (crc >> 1) ^ 3988292384;
+            } else {
+                crc = crc >> 1;
+            }
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    return (crc ^ 4294967295) & 4294967295;
+}
+
+fn tlb_push_u16(out: &var [UInt8], value: Int) -> Unit {
+    out.push((value & 255) as UInt8);
+    out.push(((value >> 8) & 255) as UInt8);
+    return;
+}
+
+fn tlb_push_u32(out: &var [UInt8], value: Int) -> Unit {
+    out.push((value & 255) as UInt8);
+    out.push(((value >> 8) & 255) as UInt8);
+    out.push(((value >> 16) & 255) as UInt8);
+    out.push(((value >> 24) & 255) as UInt8);
+    return;
+}
+
+fn tlb_push_bytes(out: &var [UInt8], bytes: [UInt8]) -> Unit {
+    var i = 0;
+    while (i < bytes.len()) {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    return;
+}
+
+fn tlb_safe_name(name: String) -> Bool {
+    if (name == "" || name.starts_with("/") || name.ends_with("/")) {
+        return false;
+    }
+    if (name.contains("\\")) {
+        return false;
+    }
+    let parts = name.split("/");
+    var i = 0;
+    while (i < parts.len()) {
+        if (parts[i] == "" || parts[i] == "." || parts[i] == "..") {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tlb_nth_name(entries: [TlbEntry], index: Int) -> String {
+    return entries[index].name;
+}
+
+/// Sort entries by name (insertion sort, deterministic).
+fn tlb_sort_entries(entries: [TlbEntry]) -> [TlbEntry] {
+    var sorted: [TlbEntry] = [];
+    var i = 0;
+    while (i < entries.len()) {
+        let item = entries[i];
+        var at = sorted.len();
+        var placed = false;
+        var probe = 0;
+        while (probe < sorted.len()) {
+            if (!placed && item.name < sorted[probe].name) {
+                at = probe;
+                placed = true;
+            }
+            probe = probe + 1;
+        }
+        if (!placed) {
+            sorted.push(item);
+        } else {
+            var rebuilt: [TlbEntry] = [];
+            var j = 0;
+            while (j < sorted.len()) {
+                if (j == at) {
+                    rebuilt.push(item);
+                }
+                rebuilt.push(sorted[j]);
+                j = j + 1;
+            }
+            sorted = rebuilt;
+        }
+        i = i + 1;
+    }
+    return sorted;
+}
+
+/// Write a deterministic STORE zip archive (method 0, UTF-8 flag, fixed DOS
+/// timestamp 1980-01-01 00:00).
+pub fn tlb_zip_store(entries: [TlbEntry]) -> [UInt8] {
+    let sorted = tlb_sort_entries(entries);
+    var out: [UInt8] = [];
+    var central: [UInt8] = [];
+    var i = 0;
+    while (i < sorted.len()) {
+        let name_bytes = tlb_bytes_of(sorted[i].name);
+        let data = sorted[i].data;
+        let crc = tlb_crc32(data);
+        let offset = out.len();
+        tlb_push_u32(&var out, 67324752); // 0x04034b50
+        tlb_push_u16(&var out, 20);
+        tlb_push_u16(&var out, 2048); // UTF-8 flag
+        tlb_push_u16(&var out, 0);
+        tlb_push_u16(&var out, 0);
+        tlb_push_u16(&var out, 33); // DOS date 1980-01-01
+        tlb_push_u32(&var out, crc);
+        tlb_push_u32(&var out, data.len());
+        tlb_push_u32(&var out, data.len());
+        tlb_push_u16(&var out, name_bytes.len());
+        tlb_push_u16(&var out, 0);
+        tlb_push_bytes(&var out, name_bytes);
+        tlb_push_bytes(&var out, data);
+
+        tlb_push_u32(&var central, 33639248); // 0x02014b50
+        tlb_push_u16(&var central, 20);
+        tlb_push_u16(&var central, 20);
+        tlb_push_u16(&var central, 2048);
+        tlb_push_u16(&var central, 0);
+        tlb_push_u16(&var central, 0);
+        tlb_push_u16(&var central, 33);
+        tlb_push_u32(&var central, crc);
+        tlb_push_u32(&var central, data.len());
+        tlb_push_u32(&var central, data.len());
+        tlb_push_u16(&var central, name_bytes.len());
+        tlb_push_u16(&var central, 0);
+        tlb_push_u16(&var central, 0);
+        tlb_push_u16(&var central, 0);
+        tlb_push_u16(&var central, 0);
+        tlb_push_u32(&var central, 0);
+        tlb_push_u32(&var central, offset);
+        tlb_push_bytes(&var central, name_bytes);
+        i = i + 1;
+    }
+    let central_offset = out.len();
+    tlb_push_bytes(&var out, central);
+    tlb_push_u32(&var out, 101010256); // 0x06054b50
+    tlb_push_u16(&var out, 0);
+    tlb_push_u16(&var out, 0);
+    tlb_push_u16(&var out, sorted.len());
+    tlb_push_u16(&var out, sorted.len());
+    tlb_push_u32(&var out, central.len());
+    tlb_push_u32(&var out, central_offset);
+    tlb_push_u16(&var out, 0);
+    return out;
+}
+
+fn tlb_read_u16(bytes: [UInt8], at: Int) -> Int {
+    if (at + 2 > bytes.len()) {
+        return -1;
+    }
+    return (bytes[at] as Int) + ((bytes[at + 1] as Int) << 8);
+}
+
+fn tlb_read_u32(bytes: [UInt8], at: Int) -> Int {
+    if (at + 4 > bytes.len()) {
+        return -1;
+    }
+    return (bytes[at] as Int) + ((bytes[at + 1] as Int) << 8)
+        + ((bytes[at + 2] as Int) << 16) + ((bytes[at + 3] as Int) << 24);
+}
+
+fn tlb_slice_bytes(bytes: [UInt8], start: Int, length: Int) -> [UInt8] {
+    var out: [UInt8] = [];
+    var i = 0;
+    while (i < length) {
+        if (start + i >= 0 && start + i < bytes.len()) {
+            out.push(bytes[start + i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tlb_bytes_prefix(bytes: [UInt8], start: Int, length: Int) -> String {
+    var text = "";
+    var i = 0;
+    while (i < length) {
+        let byte = bytes[start + i] as Int;
+        if (byte < 0 || byte > 127) {
+            return "";
+        }
+        text = text + (byte as Char).to_string();
+        i = i + 1;
+    }
+    return text;
+}
+
+/// Read a STORE zip archive, validating signatures, CRC-32, sizes and names.
+pub fn tlb_zip_read(bytes: [UInt8]) -> TlbZipResult {
+    if (bytes.len() < 22) {
+        return tlb_empty_zip("zip archive too short");
+    }
+    var eocd = -1;
+    var at = bytes.len() - 22;
+    while (at >= 0) {
+        if (tlb_read_u32(bytes, at) == 101010256) {
+            eocd = at;
+            break;
+        } else {
+            at = at - 1;
+        }
+    }
+    if (eocd < 0) {
+        return tlb_empty_zip("zip end-of-central-directory record not found");
+    }
+    let disk = tlb_read_u16(bytes, eocd + 4);
+    let cd_disk = tlb_read_u16(bytes, eocd + 6);
+    let entries_disk = tlb_read_u16(bytes, eocd + 8);
+    let entries_total = tlb_read_u16(bytes, eocd + 10);
+    let cd_size = tlb_read_u32(bytes, eocd + 12);
+    let cd_offset = tlb_read_u32(bytes, eocd + 16);
+    let comment_len = tlb_read_u16(bytes, eocd + 20);
+    if (disk != 0 || cd_disk != 0 || entries_disk != entries_total) {
+        return tlb_empty_zip("multi-disk zip archives are not supported");
+    }
+    if (eocd + 22 + comment_len != bytes.len()) {
+        return tlb_empty_zip("zip archive has trailing bytes after its directory");
+    }
+    if (cd_offset < 0 || cd_size < 0 || cd_offset + cd_size > bytes.len()) {
+        return tlb_empty_zip("zip central directory out of range");
+    }
+    let cd_end = cd_offset + cd_size;
+    var names: [String] = [];
+    var datas: [[UInt8]] = [];
+    var cursor = cd_offset;
+    var e = 0;
+    while (e < entries_total) {
+        if (cursor + 46 > bytes.len() || tlb_read_u32(bytes, cursor) != 33639248) {
+            return tlb_empty_zip("invalid zip central directory entry");
+        }
+        let method = tlb_read_u16(bytes, cursor + 10);
+        let crc = tlb_read_u32(bytes, cursor + 16);
+        let compressed = tlb_read_u32(bytes, cursor + 20);
+        let uncompressed = tlb_read_u32(bytes, cursor + 24);
+        let name_len = tlb_read_u16(bytes, cursor + 28);
+        let extra_len = tlb_read_u16(bytes, cursor + 30);
+        let entry_comment = tlb_read_u16(bytes, cursor + 32);
+        if (name_len < 0 || cursor + 46 + name_len + extra_len + entry_comment > cd_end) {
+            return tlb_empty_zip("zip central directory entry truncated");
+        }
+        let name = tlb_bytes_prefix(bytes, cursor + 46, name_len);
+        if (!tlb_safe_name(name)) {
+            return tlb_empty_zip("unsafe zip entry name `" + name + "`");
+        }
+        if (method != 0) {
+            return tlb_empty_zip("zip entry `" + name + "` uses unsupported compression method");
+        }
+        if (compressed != uncompressed || compressed < 0) {
+            return tlb_empty_zip("zip entry `" + name + "` has mismatched sizes");
+        }
+        let local_offset = tlb_read_u32(bytes, cursor + 42);
+        if (local_offset < 0 || tlb_read_u32(bytes, local_offset) != 67324752) {
+            return tlb_empty_zip("zip entry `" + name + "` has an invalid local header");
+        }
+        let local_name_len = tlb_read_u16(bytes, local_offset + 26);
+        let local_extra_len = tlb_read_u16(bytes, local_offset + 28);
+        if (local_name_len != name_len) {
+            return tlb_empty_zip("zip entry `" + name + "` local name mismatch");
+        }
+        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        if (data_start + compressed > bytes.len()) {
+            return tlb_empty_zip("zip entry `" + name + "` data out of range");
+        }
+        let data = tlb_slice_bytes(bytes, data_start, compressed);
+        let actual = tlb_crc32(data);
+        if (actual != crc) {
+            return tlb_empty_zip("zip entry `" + name + "` CRC mismatch");
+        }
+        var i = 0;
+        var duplicate = false;
+        while (i < names.len()) {
+            if (names[i] == name) {
+                duplicate = true;
+            }
+            i = i + 1;
+        }
+        if (duplicate) {
+            return tlb_empty_zip("duplicate zip entry `" + name + "`");
+        }
+        names.push(name);
+        datas.push(data);
+        cursor = cursor + 46 + name_len + extra_len + entry_comment;
+        e = e + 1;
+    }
+    if (cursor != cd_end) {
+        return tlb_empty_zip("zip central directory size mismatch");
+    }
+    return TlbZipResult { valid: true, error: "", names: names, datas: datas };
+}
+
+fn tlb_json_string_field(text: String, key: String) -> String {
+    let needle = "\"" + key + "\": \"";
+    let start = string::byte_find(text, needle);
+    if (start < 0) {
+        return "";
+    }
+    var cursor = start + needle.len();
+    var out = "";
+    while (cursor < text.len()) {
+        let byte = string::byte_at(text, cursor);
+        if (byte == 34) {
+            return out;
+        }
+        if (byte == 92 && cursor + 1 < text.len()) {
+            cursor = cursor + 1;
+            let escaped = string::byte_at(text, cursor);
+            if (escaped == 110) {
+                out = out + "\n";
+            } else if (escaped == 114) {
+                out = out + "\r";
+            } else if (escaped == 116) {
+                out = out + "\t";
+            } else {
+                out = out + (escaped as Char).to_string();
+            }
+        } else {
+            out = out + (byte as Char).to_string();
+        }
+        cursor = cursor + 1;
+    }
+    return "";
+}
+
+fn tlb_json_int_field(text: String, key: String) -> Int {
+    let needle = "\"" + key + "\": ";
+    let start = string::byte_find(text, needle);
+    if (start < 0) {
+        return -1;
+    }
+    var cursor = start + needle.len();
+    var digits = "";
+    while (cursor < text.len()) {
+        let byte = string::byte_at(text, cursor);
+        if (byte >= 48 && byte <= 57) {
+            digits = digits + (byte as Char).to_string();
+        } else {
+            cursor = text.len();
+        }
+        cursor = cursor + 1;
+    }
+    if (digits == "") {
+        return -1;
+    }
+    var value = 0;
+    var i = 0;
+    while (i < digits.len()) {
+        value = value * 10 + (string::byte_at(digits, i) - 48);
+        i = i + 1;
+    }
+    return value;
+}
+
+fn tlb_meta_json(alias: String, target: String, entry: String, abi_version: Int,
+    hash: String, files: [String], ref_aliases: [String], ref_paths: [String],
+    ref_hashes: [String]) -> String {
+    var out = "{\n";
+    out = out + "  \"schema\": \"" + tlb_schema() + "\",\n";
+    out = out + "  \"alias\": \"" + alias + "\",\n";
+    out = out + "  \"target\": \"" + target + "\",\n";
+    out = out + "  \"entry\": \"" + entry + "\",\n";
+    out = out + "  \"abiVersion\": " + abi_version.to_string() + ",\n";
+    out = out + "  \"hash\": \"" + hash + "\",\n";
+    out = out + "  \"files\": [";
+    var i = 0;
+    while (i < files.len()) {
+        if (i > 0) {
+            out = out + ", ";
+        }
+        out = out + "\"" + files[i] + "\"";
+        i = i + 1;
+    }
+    out = out + "],\n";
+    out = out + "  \"references\": [";
+    i = 0;
+    while (i < ref_aliases.len()) {
+        if (i > 0) {
+            out = out + ", ";
+        }
+        out = out + "{\"alias\": \"" + ref_aliases[i] + "\", \"path\": \"" + ref_paths[i]
+            + "\", \"hash\": \"" + ref_hashes[i] + "\"}";
+        i = i + 1;
+    }
+    out = out + "]\n}\n";
+    return out;
+}
+
+/// Pack a `.tlb` archive from compiled plugin artifacts (mirror of
+/// `tlb::pack_tlb`).
+pub fn tlb_pack(alias: String, target: String, entry_rel: String, abi_version: Int,
+    hash: String, abi_json: String, header: String, mb: [UInt8],
+    source_names: [String], source_texts: [String],
+    ref_aliases: [String], ref_paths: [String], ref_hashes: [String]) -> [UInt8] {
+    let entry_name = tlb_src_prefix() + entry_rel;
+    var entries: [TlbEntry] = [];
+    var e = 0;
+    while (e < source_names.len()) {
+        let rel = source_names[e];
+        if (rel == entry_rel) {
+            entries.push(TlbEntry { name: entry_name, data: tlb_bytes_of(source_texts[e]) });
+        } else if (tlb_safe_name(rel)) {
+            entries.push(TlbEntry { name: tlb_src_prefix() + rel,
+                data: tlb_bytes_of(source_texts[e]) });
+        }
+        e = e + 1;
+    }
+    entries.push(TlbEntry { name: alias + ".tessabi.json", data: tlb_bytes_of(abi_json) });
+    entries.push(TlbEntry { name: alias + ".h", data: tlb_bytes_of(header) });
+    entries.push(TlbEntry { name: tlb_mb_name(), data: mb });
+    var files: [String] = [];
+    var i = 0;
+    while (i < entries.len()) {
+        files.push(entries[i].name);
+        i = i + 1;
+    }
+    files.push(tlb_meta_name());
+    files = tlb_sort_strings(files);
+    let meta = tlb_meta_json(alias, target, entry_name, abi_version, hash, files,
+        ref_aliases, ref_paths, ref_hashes);
+    entries.push(TlbEntry { name: tlb_meta_name(), data: tlb_bytes_of(meta) });
+    return tlb_zip_store(entries);
+}
+
+fn tlb_sort_strings(items: [String]) -> [String] {
+    var sorted: [String] = [];
+    var i = 0;
+    while (i < items.len()) {
+        let item = items[i];
+        var at = sorted.len();
+        var placed = false;
+        var probe = 0;
+        while (probe < sorted.len()) {
+            if (!placed && item < sorted[probe]) {
+                at = probe;
+                placed = true;
+            }
+            probe = probe + 1;
+        }
+        if (!placed) {
+            sorted.push(item);
+        } else {
+            var rebuilt: [String] = [];
+            var j = 0;
+            while (j < sorted.len()) {
+                if (j == at) {
+                    rebuilt.push(item);
+                }
+                rebuilt.push(sorted[j]);
+                j = j + 1;
+            }
+            sorted = rebuilt;
+        }
+        i = i + 1;
+    }
+    return sorted;
+}
+
+fn tlb_find(zip: TlbZipResult, name: String) -> Int {
+    var i = 0;
+    while (i < zip.names.len()) {
+        if (zip.names[i] == name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Unpack and validate a `.tlb` file. `temp_path` is a scratch file used to
+/// convert extracted UTF-8 byte arrays into `String` values.
+pub fn tlb_unpack_file(path: String, temp_path: String) -> TlbArchive {
+    var raw = "";
+    match (fs::read_text(path)) {
+        case ok(text) => { raw = text; }
+        case err(error) => {
+            return tlb_archive_empty("cannot read " + path + ": " + error.message);
+        }
+    }
+    let zip = tlb_zip_read(tlb_bytes_of(raw));
+    if (!zip.valid) {
+        return tlb_archive_empty(zip.error);
+    }
+    let meta_index = tlb_find(zip, tlb_meta_name());
+    if (meta_index < 0) {
+        return tlb_archive_empty("tlb archive is missing `tlb.json`");
+    }
+    let meta_text = tlb_bytes_to_string(zip.datas[meta_index], temp_path);
+    if (meta_text == "") {
+        return tlb_archive_empty("tlb.json is empty or unreadable");
+    }
+    let schema = tlb_json_string_field(meta_text, "schema");
+    if (schema != tlb_schema()) {
+        return tlb_archive_empty("unsupported tlb schema `" + schema + "`");
+    }
+    let alias = tlb_json_string_field(meta_text, "alias");
+    let target = tlb_json_string_field(meta_text, "target");
+    let entry = tlb_json_string_field(meta_text, "entry");
+    let hash = tlb_json_string_field(meta_text, "hash");
+    let abi_version = tlb_json_int_field(meta_text, "abiVersion");
+    if (alias == "" || target == "" || !entry.starts_with(tlb_src_prefix()) || hash == ""
+        || abi_version < 0) {
+        return tlb_archive_empty("tlb.json is missing required fields");
+    }
+    let mb_index = tlb_find(zip, tlb_mb_name());
+    let contract_index = tlb_find(zip, alias + ".tessabi.json");
+    let header_index = tlb_find(zip, alias + ".h");
+    let entry_index = tlb_find(zip, entry);
+    if (mb_index < 0 || contract_index < 0 || header_index < 0 || entry_index < 0) {
+        return tlb_archive_empty("tlb archive is missing declared files");
+    }
+    var source_names: [String] = [];
+    var source_datas: [[UInt8]] = [];
+    var i = 0;
+    while (i < zip.names.len()) {
+        let name = zip.names[i];
+        if (name.starts_with(tlb_src_prefix()) && name.ends_with(".tess")) {
+            source_names.push(string::byte_slice(name, tlb_src_prefix().len(), name.len()));
+            source_datas.push(zip.datas[i]);
+        }
+        i = i + 1;
+    }
+    var archive = tlb_archive_empty("");
+    archive.valid = true;
+    archive.alias = alias;
+    archive.target = target;
+    archive.entry = entry;
+    archive.abi_version = abi_version;
+    archive.hash = hash;
+    archive.mb = zip.datas[mb_index];
+    archive.contract = zip.datas[contract_index];
+    archive.header = zip.datas[header_index];
+    archive.source_names = source_names;
+    archive.source_datas = source_datas;
+    return archive;
+}

@@ -519,7 +519,7 @@ fn load_plugin_defs(options: &Options) -> Result<LoadedPlugins, String> {
         }
         if !manifest.plugins.is_empty() {
             let mode = crate::plugin::resolve_mode(options.plugin_mode.as_deref(), &manifest)?;
-            let setup = crate::plugin::load_plugins(
+            let mut setup = crate::plugin::load_plugins(
                 &manifest_dir,
                 &manifest,
                 &manifest_display,
@@ -531,23 +531,39 @@ fn load_plugin_defs(options: &Options) -> Result<LoadedPlugins, String> {
             }
             ctx.mode = Some(mode);
             ctx.manifest_dir = Some(manifest_dir.clone());
-            ctx.specs = setup.specs;
-            for spec in &ctx.specs {
+            for spec in &mut setup.specs {
+                let mut static_path: Option<PathBuf> = None;
+                let mut static_display: Option<String> = None;
+                if mode == crate::plugin::PluginMode::Static {
+                    if spec.source_path.is_some() {
+                        static_path = spec.source_path.clone();
+                        static_display = spec.source_display.clone();
+                    } else if let Some(tlb_path) = &spec.tlb_path {
+                        // v0.6.6: single-file (static) builds unpack every
+                        // packaged `.tess` source from the `.tlb` archive and
+                        // compile them together with the host module graph.
+                        let bytes = fs::read(tlb_path).map_err(|err| {
+                            format!("cannot read {}: {err}", tlb_path.display())
+                        })?;
+                        let archive = crate::tlb::unpack_tlb(&bytes)?;
+                        let dist_root = options
+                            .output
+                            .clone()
+                            .unwrap_or_else(|| manifest_dir.join("dist"));
+                        let extract_dir = dist_root.join(&spec.alias).join("src");
+                        let entry = crate::tlb::extract_sources(&archive, &extract_dir)?;
+                        static_display = Some(entry.to_string_lossy().to_string());
+                        static_path = Some(entry);
+                    }
+                }
                 defs.push(module::PluginModuleDef {
                     alias: spec.alias.clone(),
                     surface_source: crate::plugin::surface_source(&spec.contract, &spec.alias),
-                    static_source: if mode == crate::plugin::PluginMode::Static {
-                        spec.source_path.clone()
-                    } else {
-                        None
-                    },
-                    static_display: if mode == crate::plugin::PluginMode::Static {
-                        spec.source_display.clone()
-                    } else {
-                        None
-                    },
+                    static_source: static_path,
+                    static_display,
                 });
             }
+            ctx.specs = setup.specs;
         } else if let Some(mode) = options.plugin_mode.as_deref() {
             crate::plugin::PluginMode::parse(mode).ok_or_else(|| {
                 format!("`--plugin-mode` must be `dynamic` or `static`, found `{mode}`")
@@ -730,7 +746,65 @@ fn run_check(paths: &[String], options: &Options) -> Result<u8, String> {
     Ok(if error_count == 0 { 0 } else { 1 })
 }
 
-/// Build dynamic plugins that only have `source` and generate the C bridge.
+/// Collect every non-stdlib source file in a plugin's module graph, with
+/// paths relative to the entry file's directory (v0.6.6 `.tlb` packaging).
+fn collect_plugin_sources(
+    graph: &module::ModuleGraph,
+    entry: &Path,
+) -> Vec<(String, String)> {
+    let entry_dir = entry.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    let entry_name = entry
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "source.tess".to_string());
+    let mut sources: Vec<(String, String)> = Vec::new();
+    for unit in &graph.units {
+        if unit.stdlib_root.is_some() || unit.physical.as_os_str().is_empty() {
+            continue;
+        }
+        let relative = unit
+            .physical
+            .strip_prefix(&entry_dir)
+            .ok()
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| {
+                unit.physical
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            });
+        if relative.is_empty() || relative.starts_with("../") || relative.contains("..") {
+            continue;
+        }
+        if sources.iter().any(|(existing, _)| existing == &relative) {
+            continue;
+        }
+        sources.push((relative, unit.source.clone()));
+    }
+    if !sources.iter().any(|(relative, _)| relative == &entry_name) {
+        if let Ok(text) = fs::read_to_string(entry) {
+            sources.push((entry_name, text));
+        }
+    }
+    sources.sort_by(|left, right| left.0.cmp(&right.0));
+    sources
+}
+
+/// Relative path of a `.tlb` file for reference records (forward slashes).
+fn tlb_reference_path(manifest_dir: &Path, path: &Path) -> String {
+    path.strip_prefix(manifest_dir)
+        .ok()
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default()
+        })
+}
+
+/// Build dynamic plugins: compile the source to `.mb`, pack the `.tlb` Tess
+/// Library archive, then rebuild the `.dll`/`.so` from the archive's `.mb`.
+/// Plugins declared only by `tlb` skip straight to the `.mb` rebuild (v0.6.6).
 fn prepare_plugins(
     checked: &mut CheckedProgram,
     options: &Options,
@@ -741,7 +815,8 @@ fn prepare_plugins(
     };
     if mode == crate::plugin::PluginMode::Static {
         // The bridge is generated as MIR during code generation (M22H); the
-        // bundled plugin source is already part of the module graph.
+        // bundled plugin source (or unpacked `.tlb` sources) is already part
+        // of the module graph.
         return Ok(0);
     }
     let manifest_dir = checked
@@ -749,95 +824,202 @@ fn prepare_plugins(
         .manifest_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from("."));
+    let target = crate::plugin::target_triple();
     for index in 0..checked.plugins.specs.len() {
         if checked.plugins.specs[index].lib_path.is_some() {
             continue;
         }
         let alias = checked.plugins.specs[index].alias.clone();
         let contract = checked.plugins.specs[index].contract.clone();
-        let Some(source_path) = checked.plugins.specs[index].source_path.clone() else {
-            return Err(format!(
-                "plugin `{alias}` needs `path` or `source` in dynamic mode"
-            ));
-        };
-        let source_display = source_path.to_string_lossy().to_string();
-        let source = fs::read_to_string(&source_path)
-            .map_err(|err| format!("cannot read {source_display}: {err}"))?;
-        let loaded = module::load_graph(&source_path, roots)?;
-        let (loaded, table, diagnostics) =
-            analyze_loaded(loaded, &std::collections::HashSet::new());
-        if print_module_diagnostics(&diagnostics, &loaded.graph, options.json) > 0 {
-            return Ok(1);
-        }
-        let manifest = crate::plugin::contract_manifest(&alias, &contract);
-        let (exports, structs, abi_diagnostics) = abi::validate_lib(
-            &manifest,
-            &loaded.graph.lowered,
-            &source_display,
-            &source,
-            &source_display,
-            &source,
-        );
-        if print_abi_diagnostics(&abi_diagnostics, options.json) > 0 {
-            return Ok(1);
-        }
-        let artifacts = abi::generate_artifacts(&manifest, exports, structs);
-        // Auto-built plugins are loaded from the library just produced, so the
-        // bridge must pass the generated contract hash/version rather than a
-        // stale checked-in `.tessabi.json` (M22H). Explicit `path` plugins keep
-        // the manifest values.
-        checked.plugins.specs[index].contract.hash = artifacts.hash.clone();
-        checked.plugins.specs[index].contract.abi_version = artifacts.abi_version;
         let dist_root = options
             .output
             .clone()
             .unwrap_or_else(|| manifest_dir.join("dist"));
         let package_dir = dist_root.join(&alias);
-        let lib_dir = package_dir.join(crate::plugin::target_triple());
+        let lib_dir = package_dir.join(target);
         fs::create_dir_all(&lib_dir)
             .map_err(|err| format!("cannot create {}: {err}", lib_dir.display()))?;
-        fs::write(dist_root.join("tess_abi.h"), &artifacts.abi_header)
-            .map_err(|err| format!("cannot write tess_abi.h: {err}"))?;
-        fs::write(
-            package_dir.join(&artifacts.header_file_name),
-            &artifacts.header,
-        )
-        .map_err(|err| format!("cannot write {}: {err}", artifacts.header_file_name))?;
-        fs::write(
-            package_dir.join(&artifacts.manifest_file_name),
-            &artifacts.manifest_json,
-        )
-        .map_err(|err| format!("cannot write {}: {err}", artifacts.manifest_file_name))?;
         let lib_path = lib_dir.join(format!("{}.{}", alias, crate::plugin::library_ext()));
+
         let plugin_options = CodegenOptions {
             debug: options.debug,
             json_errors: options.json_errors,
-            source_file: source_display.clone(),
+            source_file: format!("<plugin {alias}>"),
             link_args: options.link_args.clone(),
             cdylib: true,
-            module_ids: loaded.graph.module_ids.clone(),
             ..CodegenOptions::default()
         };
-        codegen::build_shared_library_typed_with(
-            &loaded.graph.lowered,
-            &table,
-            &source_path,
-            &lib_path,
-            options.emit_asm,
-            &plugin_options,
-            &artifacts,
-        )
-        .map_err(|error| match error {
-            codegen::BuildError::Diagnostics(diagnostics) => {
-                let mapped = diagnostics
-                    .into_iter()
-                    .map(|diagnostic| loaded.graph.map_lowered_diagnostic(diagnostic))
-                    .collect::<Vec<_>>();
-                print_module_diagnostics(&mapped, &loaded.graph, options.json);
-                "plugin code generation failed".to_string()
+
+        if let Some(source_path) = checked.plugins.specs[index].source_path.clone() {
+            let source_display = source_path.to_string_lossy().to_string();
+            let source = fs::read_to_string(&source_path)
+                .map_err(|err| format!("cannot read {source_display}: {err}"))?;
+            let loaded = module::load_graph(&source_path, roots)?;
+            let (loaded, table, diagnostics) =
+                analyze_loaded(loaded, &std::collections::HashSet::new());
+            if print_module_diagnostics(&diagnostics, &loaded.graph, options.json) > 0 {
+                return Ok(1);
             }
-            codegen::BuildError::Message(message) => message,
-        })?;
+            let manifest = crate::plugin::contract_manifest(&alias, &contract);
+            let (exports, structs, abi_diagnostics) = abi::validate_lib(
+                &manifest,
+                &loaded.graph.lowered,
+                &source_display,
+                &source,
+                &source_display,
+                &source,
+            );
+            if print_abi_diagnostics(&abi_diagnostics, options.json) > 0 {
+                return Ok(1);
+            }
+            let artifacts = abi::generate_artifacts(&manifest, exports, structs);
+            // Auto-built plugins are loaded from the library just produced, so
+            // the bridge must pass the generated contract hash/version rather
+            // than a stale checked-in `.tessabi.json` (M22H).
+            checked.plugins.specs[index].contract.hash = artifacts.hash.clone();
+            checked.plugins.specs[index].contract.abi_version = artifacts.abi_version;
+            fs::write(dist_root.join("tess_abi.h"), &artifacts.abi_header)
+                .map_err(|err| format!("cannot write tess_abi.h: {err}"))?;
+            fs::write(
+                package_dir.join(&artifacts.header_file_name),
+                &artifacts.header,
+            )
+            .map_err(|err| format!("cannot write {}: {err}", artifacts.header_file_name))?;
+            fs::write(
+                package_dir.join(&artifacts.manifest_file_name),
+                &artifacts.manifest_json,
+            )
+            .map_err(|err| format!("cannot write {}: {err}", artifacts.manifest_file_name))?;
+
+            // v0.6.6: plugin compilation targets `.mb` first, then packs the
+            // `.tlb` archive (sources + contract + header + compiled MIR).
+            let module = match crate::cdylib::lower_cdylib_mir(
+                &loaded.graph.lowered,
+                &table,
+                &artifacts,
+                target,
+            ) {
+                Ok(module) => module,
+                Err(error) => {
+                    return match error {
+                        BuildError::Diagnostics(diagnostics) => {
+                            let mapped = diagnostics
+                                .into_iter()
+                                .map(|diagnostic| {
+                                    loaded.graph.map_lowered_diagnostic(diagnostic)
+                                })
+                                .collect::<Vec<_>>();
+                            print_module_diagnostics(&mapped, &loaded.graph, options.json);
+                            Ok(1)
+                        }
+                        BuildError::Message(message) => Err(message),
+                    };
+                }
+            };
+            let rendered = module.render();
+            let mb_bytes = crate::mir::binary::encode(&rendered);
+            let sources = collect_plugin_sources(&loaded.graph, &source_path);
+            let entry_rel = source_path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "source.tess".to_string());
+            let references: Vec<crate::tlb::TlbReference> = checked
+                .plugins
+                .specs
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .filter_map(|(_, spec)| {
+                    spec.tlb_path.as_ref().map(|path| crate::tlb::TlbReference {
+                        alias: spec.alias.clone(),
+                        path: tlb_reference_path(&manifest_dir, path),
+                        hash: spec.contract.hash.clone(),
+                    })
+                })
+                .collect();
+            let tlb_bytes = crate::tlb::pack_tlb(
+                &alias,
+                target,
+                &entry_rel,
+                artifacts.abi_version,
+                &artifacts.hash,
+                artifacts.manifest_json.as_bytes(),
+                artifacts.header.as_bytes(),
+                &mb_bytes,
+                &sources,
+                &references,
+            )?;
+            let tlb_path = package_dir.join(format!("{alias}.tlb"));
+            fs::write(&tlb_path, &tlb_bytes)
+                .map_err(|err| format!("cannot write {}: {err}", tlb_path.display()))?;
+            println!("built {}", tlb_path.display());
+
+            // Non-single-file (dynamic) builds turn the archive's `.mb` back
+            // into the host shared library.
+            let decoded = crate::mir::binary::decode(&mb_bytes)
+                .map_err(|message| format!("{}: {message}", tlb_path.display()))?;
+            let parsed = crate::mir::parse::parse_program(&decoded)
+                .map_err(|message| format!("{}: {message}", tlb_path.display()))?;
+            crate::cdylib::build_shared_from_mir(
+                &parsed,
+                &artifacts.manifest_json,
+                &lib_path,
+                options.emit_asm,
+                &plugin_options,
+                target,
+            )
+            .map_err(build_error_message)?;
+        } else if let Some(tlb_path) = checked.plugins.specs[index].tlb_path.clone() {
+            // v0.6.6: a prebuilt `.tlb` supplies the contract and compiled MIR.
+            let bytes = fs::read(&tlb_path)
+                .map_err(|err| format!("cannot read {}: {err}", tlb_path.display()))?;
+            let archive = crate::tlb::unpack_tlb(&bytes)?;
+            let mb_bytes = archive
+                .entry(crate::tlb::TLB_MB)
+                .ok_or_else(|| format!("{} is missing `plugin.mb`", tlb_path.display()))?;
+            let decoded = crate::mir::binary::decode(mb_bytes)
+                .map_err(|message| format!("{}: {message}", tlb_path.display()))?;
+            let parsed = crate::mir::parse::parse_program(&decoded)
+                .map_err(|message| format!("{}: {message}", tlb_path.display()))?;
+            if parsed.target != target {
+                return Err(format!(
+                    "E4020: plugin `{alias}` tlb MIR targets `{}`, expected `{target}`",
+                    parsed.target
+                ));
+            }
+            let manifest_json = archive
+                .entry(&format!("{alias}.tessabi.json"))
+                .ok_or_else(|| format!("{} is missing `{alias}.tessabi.json`", tlb_path.display()))?
+                .to_vec();
+            let header = archive
+                .entry(&format!("{alias}.h"))
+                .ok_or_else(|| format!("{} is missing `{alias}.h`", tlb_path.display()))?
+                .to_vec();
+            fs::write(package_dir.join(format!("{alias}.h")), header)
+                .map_err(|err| format!("cannot write {alias}.h: {err}"))?;
+            fs::write(
+                package_dir.join(format!("{alias}.tessabi.json")),
+                &manifest_json,
+            )
+            .map_err(|err| format!("cannot write {alias}.tessabi.json: {err}"))?;
+            let manifest_text = String::from_utf8(manifest_json)
+                .map_err(|_| format!("{}.tessabi.json is not UTF-8", tlb_path.display()))?;
+            checked.plugins.specs[index].contract.hash = archive.meta.hash.clone();
+            checked.plugins.specs[index].contract.abi_version = archive.meta.abi_version;
+            crate::cdylib::build_shared_from_mir(
+                &parsed,
+                &manifest_text,
+                &lib_path,
+                options.emit_asm,
+                &plugin_options,
+                target,
+            )
+            .map_err(build_error_message)?;
+        } else {
+            return Err(format!(
+                "plugin `{alias}` needs `path`, `source` or `tlb` in dynamic mode"
+            ));
+        }
         println!("built {}", lib_path.display());
         let absolute = fs::canonicalize(&lib_path).unwrap_or(lib_path);
         checked.plugins.specs[index].lib_path = Some(absolute);

@@ -154,9 +154,9 @@ fn parse_function(
     strings: &HashMap<String, String>,
 ) -> Result<(MirFunction, usize), String> {
     let mut line = Line::new(header, header_line);
-    let first = line.token()?;
+    let first = line.symbol_word()?;
     let (export, symbol) = if first == "pub" {
-        (true, line.token()?)
+        (true, line.symbol_word()?)
     } else {
         (false, first)
     };
@@ -1195,8 +1195,26 @@ impl Line {
         Ok(regs)
     }
 
+    /// A symbol word up to whitespace or `(`; allows module-qualified `::`
+    /// names (v0.6.6 `.tlb` round-trips).
+    fn symbol_word(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.chars.len()
+            && self.chars[self.pos] != '('
+            && !self.chars[self.pos].is_whitespace()
+        {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(self.error("expected a symbol".to_string()));
+        }
+        Ok(self.chars[start..self.pos].iter().collect())
+    }
+
     fn call_parts(&mut self) -> Result<(String, Vec<VReg>, MirTy), String> {
-        let symbol = self.token()?;
+        let symbol = self.symbol_word()?;
+        self.skip_ws();
         let args = self.reg_list_paren()?;
         self.expect_arrow()?;
         let ret = self.parse_ty()?;

@@ -67,6 +67,9 @@ pub struct PluginSpec {
     pub abi_display: String,
     pub source_path: Option<PathBuf>,
     pub source_display: Option<String>,
+    /// Prebuilt `.tlb` Tess Library archive (v0.6.6).
+    pub tlb_path: Option<PathBuf>,
+    pub tlb_display: Option<String>,
     /// Dynamic library path (explicit `path`, or the auto-build target).
     pub lib_path: Option<PathBuf>,
     /// Optional SHA-256 digest verified before dynamic loading (R1105).
@@ -111,22 +114,29 @@ pub fn load_plugins(
             ));
         };
 
-        if plugin.abi.as_deref().unwrap_or("").is_empty() {
+        if plugin.abi.as_deref().unwrap_or("").is_empty() && plugin.tlb.is_none() {
             // `parse_manifest` already reports E9005 for the missing field.
             failed = true;
         }
-        if mode == PluginMode::Static && plugin.source.is_none() {
+        if mode == PluginMode::Static && plugin.source.is_none() && plugin.tlb.is_none() {
             error(
                 "E9007",
-                format!("plugin `{}` requires `source` in static mode", plugin.alias),
+                format!(
+                    "plugin `{}` requires `source` or `tlb` in static mode",
+                    plugin.alias
+                ),
             );
             failed = true;
         }
-        if mode == PluginMode::Dynamic && plugin.path.is_none() && plugin.source.is_none() {
+        if mode == PluginMode::Dynamic
+            && plugin.path.is_none()
+            && plugin.source.is_none()
+            && plugin.tlb.is_none()
+        {
             error(
                 "E9008",
                 format!(
-                    "plugin `{}` requires `path` or `source` in dynamic mode",
+                    "plugin `{}` requires `path`, `source` or `tlb` in dynamic mode",
                     plugin.alias
                 ),
             );
@@ -147,18 +157,102 @@ pub fn load_plugins(
             failed = true;
         }
 
-        let abi_path = manifest_dir.join(&abi_text);
-        let abi_source = match fs::read_to_string(&abi_path) {
-            Ok(source) => source,
-            Err(err) => {
-                if !abi_text.is_empty() {
+        // v0.6.6: a `.tlb` archive can supply the contract when `abi` is omitted.
+        let tlb_path = plugin.tlb.as_ref().map(|tlb| manifest_dir.join(tlb));
+        let tlb_display = tlb_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string());
+        let tlb_archive = match &tlb_path {
+            Some(path) => match fs::read(path) {
+                Ok(bytes) => match crate::tlb::unpack_tlb(&bytes) {
+                    Ok(archive) => {
+                        if archive.meta.alias != plugin.alias {
+                            error(
+                                "E9007",
+                                format!(
+                                    "plugin `{}` tlb archive declares alias `{}`",
+                                    plugin.alias, archive.meta.alias
+                                ),
+                            );
+                            failed = true;
+                        }
+                        if archive.meta.target != target_triple() {
+                            error(
+                                "E9007",
+                                format!(
+                                    "plugin `{}` tlb targets `{}`, expected `{}`",
+                                    plugin.alias,
+                                    archive.meta.target,
+                                    target_triple()
+                                ),
+                            );
+                            failed = true;
+                        }
+                        Some(archive)
+                    }
+                    Err(message) => {
+                        error(
+                            "E9007",
+                            format!(
+                                "plugin `{}` has an invalid `{}`: {message}",
+                                plugin.alias,
+                                plugin.tlb.as_deref().unwrap_or("tlb")
+                            ),
+                        );
+                        failed = true;
+                        None
+                    }
+                },
+                Err(err) => {
+                    error(
+                        "E9007",
+                        format!(
+                            "plugin `{}` cannot read `{}`: {err}",
+                            plugin.alias,
+                            plugin.tlb.as_deref().unwrap_or("tlb")
+                        ),
+                    );
+                    failed = true;
+                    None
+                }
+            },
+            None => None,
+        };
+
+        let abi_path = if abi_text.is_empty() {
+            tlb_path.clone().unwrap_or_default()
+        } else {
+            manifest_dir.join(&abi_text)
+        };
+        let abi_source = if abi_text.is_empty() {
+            match &tlb_archive {
+                Some(archive) => match archive.entry(&format!("{}.tessabi.json", plugin.alias)) {
+                    Some(bytes) => String::from_utf8_lossy(bytes).to_string(),
+                    None => {
+                        error(
+                            "E9005",
+                            format!(
+                                "plugin `{}` tlb archive is missing `{}.tessabi.json`",
+                                plugin.alias, plugin.alias
+                            ),
+                        );
+                        failed = true;
+                        String::new()
+                    }
+                },
+                None => String::new(),
+            }
+        } else {
+            match fs::read_to_string(&abi_path) {
+                Ok(source) => source,
+                Err(err) => {
                     error(
                         "E9005",
                         format!("plugin `{}` cannot read `{abi_text}`: {err}", plugin.alias),
                     );
+                    failed = true;
+                    String::new()
                 }
-                failed = true;
-                String::new()
             }
         };
         let contract = if abi_source.is_empty() {
@@ -248,6 +342,8 @@ pub fn load_plugins(
             abi_display,
             source_path,
             source_display,
+            tlb_path,
+            tlb_display,
             lib_path,
             sha256: plugin.sha256.clone(),
             static_unit: None,
