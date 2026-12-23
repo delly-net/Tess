@@ -327,6 +327,98 @@ pub fn build_executable_typed(
     )
 }
 
+/// Generate x86-64 assembly from a parsed `.mir` program (v0.6.3).
+///
+/// The `.mir` text is already typed MIR, so the frontend/lowering is skipped;
+/// the program is verified, checked against the host target and emitted
+/// through the same backend used by `.tess` builds. Unsupported inputs fail
+/// closed with an `E4020`/`E4008` message (the CLI maps it to exit code 2).
+pub fn generate_assembly_from_mir(
+    module: &crate::mir::MirProgram,
+    options: &CodegenOptions,
+) -> Result<String, String> {
+    if options.debug {
+        return Err("E4020: `--debug` is not supported for `.mir` inputs".to_string());
+    }
+    if options.plugin.is_some() {
+        return Err("E4020: plugin builds are not supported for `.mir` inputs".to_string());
+    }
+    let target = crate::plugin::target_triple();
+    if module.target != target {
+        return Err(format!(
+            "E4020: `.mir` target `{}` does not match the host target `{target}`",
+            module.target
+        ));
+    }
+    let errors = module.verify();
+    if !errors.is_empty() {
+        let mut message = format!(
+            "E4008: MIR verification failed ({} error(s)):",
+            errors.len()
+        );
+        for error in errors.iter().take(20) {
+            message.push_str("\n  ");
+            message.push_str(&error.to_string());
+        }
+        return Err(message);
+    }
+    backend::x86_64::emit_program_with_source(module, options.json_errors, &options.source_file)
+        .map_err(|message| format!("E4008: {message}"))
+}
+
+/// Write assembly generated from a parsed `.mir` program (v0.6.3).
+pub fn emit_assembly_file_from_mir(
+    module: &crate::mir::MirProgram,
+    output: &Path,
+    options: &CodegenOptions,
+) -> Result<PathBuf, BuildError> {
+    let assembly = generate_assembly_from_mir(module, options).map_err(BuildError::Message)?;
+    fs::write(output, assembly)
+        .map_err(|err| BuildError::Message(format!("cannot write {}: {err}", output.display())))?;
+    Ok(output.to_path_buf())
+}
+
+/// Assemble a parsed `.mir` program into an ELF64/COFF object (v0.6.3).
+pub fn emit_object_file_from_mir(
+    module: &crate::mir::MirProgram,
+    output: &Path,
+    options: &CodegenOptions,
+) -> Result<PathBuf, BuildError> {
+    let assembly = generate_assembly_from_mir(module, options).map_err(BuildError::Message)?;
+    let (object, _debug_info) =
+        crate::asm::assemble_with_debug(&assembly, crate::obj::ObjectFormat::host())
+            .map_err(|message| BuildError::Message(format!("tess-asm: error: {message}")))?;
+    let bytes = object
+        .write()
+        .map_err(|message| BuildError::Message(format!("tess-obj: error: {message}")))?;
+    fs::write(output, bytes)
+        .map_err(|err| BuildError::Message(format!("cannot write {}: {err}", output.display())))?;
+    Ok(output.to_path_buf())
+}
+
+/// Build a native executable from a parsed `.mir` program (v0.6.3).
+pub fn build_executable_from_mir(
+    module: &crate::mir::MirProgram,
+    output: &Path,
+    emit_asm: bool,
+    options: &CodegenOptions,
+) -> Result<PathBuf, BuildError> {
+    if options.cdylib {
+        return Err(BuildError::Message(
+            "E4008: cdylib builds are not supported for `.mir` inputs".to_string(),
+        ));
+    }
+    if options.runtime_archive.is_none() {
+        return Err(BuildError::Message(
+            "E4020: executable builds require the self-hosted runtime archive (`libtessrt.a` / `tessrt.lib`); \
+             the `as`/`cc` and `runtime.c` fallback was removed in v0.5 M24"
+                .to_string(),
+        ));
+    }
+    let assembly = generate_assembly_from_mir(module, options).map_err(BuildError::Message)?;
+    build_assembly(&assembly, output, emit_asm, options)
+}
+
 /// Build a native executable: MIR -> assembly -> `as` -> `cc`.
 pub fn build_executable_typed_with(
     program: &Program,

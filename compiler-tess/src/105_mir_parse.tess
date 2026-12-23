@@ -1,0 +1,1860 @@
+/// Tess MIR text parser (v0.6.3): the bootstrap mirror of
+/// `compiler/src/mir/parse.rs`.
+///
+/// `tessc build <file.mir>` reads a mir-v1 `.mir` file (the output of
+/// `--emit-mir`) back into a `mir::MirProgram`. The accepted grammar is
+/// exactly the text produced by `mir::mir_render`; parsing is strict and
+/// reports line-numbered errors. Structural/SSA invariants are checked
+/// afterwards by `mir::mir_verify`.
+
+import "100_mir.tess" as mir;
+import "140_encode.tess" as encode;
+import "15_ast.tess" as ast;
+
+pub struct MirParseResult {
+    pub var succeeded: Bool,
+    pub var error: String,
+    pub var program: mir::MirProgram,
+}
+
+pub struct MirFuncStep {
+    pub var succeeded: Bool,
+    pub var next: Int,
+}
+
+struct MirParser {
+    pub var program: mir::MirProgram,
+    pub var strings: [String],
+    pub var chars: [String],
+    pub var pos: Int,
+    pub var line_no: Int,
+    pub var error: String,
+    pub var target_seen: Bool,
+}
+
+fn fail_result(message: String) -> MirParseResult {
+    return MirParseResult {
+        succeeded: false,
+        error: message,
+        program: mir::mir_program_new(""),
+    };
+}
+
+fn strip_cr(line: String) -> String {
+    if (line.ends_with("\r")) {
+        var out = "";
+        let chars = line.chars();
+        var i = 0;
+        while (i + 1 < chars.len()) {
+            out = out + chars[i];
+            i = i + 1;
+        }
+        return out;
+    }
+    return line;
+}
+
+fn drop_last_char(text: String) -> String {
+    let chars = text.chars();
+    var out = "";
+    var i = 0;
+    while (i + 1 < chars.len()) {
+        out = out + chars[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn drop_first_chars(text: String, count: Int) -> String {
+    let chars = text.chars();
+    var out = "";
+    var i = count;
+    while (i < chars.len()) {
+        out = out + chars[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn is_space_text(ch: String) -> Bool {
+    return " \t\r\n".contains(ch);
+}
+
+fn is_token_delim(ch: String) -> Bool {
+    return ch == "," || ch == "(" || ch == ")" || ch == "[" || ch == "]"
+        || ch == "{" || ch == "}" || ch == ":" || ch == ";" || ch == "+"
+        || ch == "=";
+}
+
+fn is_ident_char(ch: String) -> Bool {
+    return "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(ch);
+}
+
+pub fn mir_parse_program(text: String) -> MirParseResult {
+    var p = MirParser {
+        program: mir::mir_program_new(""),
+        strings: [],
+        chars: [],
+        pos: 0,
+        line_no: 0,
+        error: "",
+        target_seen: false,
+    };
+    let raw_lines = text.split("\n");
+    var index = 0;
+    var header_checked = false;
+    while (index < raw_lines.len()) {
+        let raw = strip_cr(raw_lines[index]);
+        let current_line = index + 1;
+        index = index + 1;
+        let trimmed = raw.trim();
+        if (trimmed == "") {
+            continue;
+        }
+        if (!header_checked) {
+            header_checked = true;
+            if (trimmed != ".mir mir-v1") {
+                return fail_result("line " + current_line.to_string()
+                    + ": unsupported schema `" + trimmed + "` (expected `.mir mir-v1`)");
+            }
+            continue;
+        }
+        if (trimmed.starts_with(".target ")) {
+            if (p.target_seen) {
+                return fail_result("line " + current_line.to_string()
+                    + ": duplicate `.target` directive");
+            }
+            let target = drop_first_chars(trimmed, 8).trim();
+            if (target == "") {
+                return fail_result("line " + current_line.to_string()
+                    + ": `.target` requires a triple");
+            }
+            p.program.target = target;
+            p.target_seen = true;
+            continue;
+        }
+        if (trimmed.starts_with(".string ")) {
+            p.load_line(drop_first_chars(trimmed, 8), current_line);
+            var name = "";
+            match (p.token()) {
+                case some(value) => { name = value; }
+                case none => { return fail_result(p.error); }
+            }
+            if (!p.expect_char("=", "expected `=` in `.string` directive")) {
+                return fail_result(p.error);
+            }
+            var value = "";
+            match (p.string_literal()) {
+                case some(text_value) => { value = text_value; }
+                case none => { return fail_result(p.error); }
+            }
+            p.skip_ws();
+            if (!p.eof()) {
+                p.fail("unexpected trailing text in `.string` directive");
+                return fail_result(p.error);
+            }
+            let expected = ".Lstr" + p.strings.len().to_string();
+            if (name != expected) {
+                p.fail("unexpected string symbol `" + name + "` (expected `" + expected + "`)");
+                return fail_result(p.error);
+            }
+            p.strings.push(value);
+            continue;
+        }
+        if (trimmed.starts_with(".global ")) {
+            p.load_line(drop_first_chars(trimmed, 8), current_line);
+            var export = false;
+            var symbol = "";
+            match (p.token()) {
+                case some(first) => {
+                    if (first == "pub") {
+                        export = true;
+                        match (p.token()) {
+                            case some(value) => { symbol = value; }
+                            case none => { return fail_result(p.error); }
+                        }
+                    } else {
+                        symbol = first;
+                    }
+                }
+                case none => { return fail_result(p.error); }
+            }
+            if (!p.expect_char(":", "expected `:` in `.global` directive")) {
+                return fail_result(p.error);
+            }
+            var ty = mir::MirTy::MUnit;
+            match (p.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return fail_result(p.error); }
+            }
+            if (!p.expect_char("=", "expected `=` in `.global` directive")) {
+                return fail_result(p.error);
+            }
+            var init = mir::Const::CUnit;
+            match (p.parse_const(ty)) {
+                case some(value) => { init = value; }
+                case none => { return fail_result(p.error); }
+            }
+            p.skip_ws();
+            if (!p.eof()) {
+                p.fail("unexpected trailing text in `.global` directive");
+                return fail_result(p.error);
+            }
+            p.program.globals.push(mir::MirGlobal {
+                symbol: symbol,
+                ty: ty,
+                init: init,
+                export: export,
+            });
+            continue;
+        }
+        if (trimmed.starts_with(".extern ")) {
+            p.load_line(drop_first_chars(trimmed, 8), current_line);
+            var symbol = "";
+            match (p.token()) {
+                case some(value) => { symbol = value; }
+                case none => { return fail_result(p.error); }
+            }
+            if (!p.expect_char("(", "expected `(` in `.extern` directive")) {
+                return fail_result(p.error);
+            }
+            var params: [mir::MirTy] = [];
+            match (p.parse_ty_list()) {
+                case some(list) => { params = list; }
+                case none => { return fail_result(p.error); }
+            }
+            if (!p.expect_char(")", "expected `)` in `.extern` directive")) {
+                return fail_result(p.error);
+            }
+            if (!p.expect_arrow()) {
+                return fail_result(p.error);
+            }
+            var ret = mir::MirTy::MUnit;
+            match (p.parse_ty()) {
+                case some(value) => { ret = value; }
+                case none => { return fail_result(p.error); }
+            }
+            p.skip_ws();
+            if (!p.eof()) {
+                p.fail("unexpected trailing text in `.extern` directive");
+                return fail_result(p.error);
+            }
+            p.program.externs.push(mir::MirExtern {
+                symbol: symbol,
+                params: params,
+                ret: ret,
+            });
+            continue;
+        }
+        if (trimmed.starts_with(".func ")) {
+            let step = p.parse_function(drop_first_chars(trimmed, 6), current_line,
+                raw_lines, index);
+            if (!step.succeeded) {
+                return fail_result(p.error);
+            }
+            index = step.next;
+            continue;
+        }
+        return fail_result("line " + current_line.to_string()
+            + ": unexpected top-level text `" + trimmed + "`");
+    }
+    if (!p.target_seen) {
+        return fail_result("missing `.target` directive");
+    }
+    return MirParseResult {
+        succeeded: true,
+        error: "",
+        program: p.program,
+    };
+}
+
+impl MirParser {
+    pub fn load_line(self: &var Self, text: String, line_no: Int) -> Unit {
+        self.chars = text.chars();
+        self.pos = 0;
+        self.line_no = line_no;
+        return;
+    }
+
+    pub fn fail(self: &var Self, message: String) -> Unit {
+        if (self.error == "") {
+            self.error = "line " + self.line_no.to_string() + ": " + message;
+        }
+        return;
+    }
+
+    pub fn eof(self: &Self) -> Bool {
+        return self.pos >= self.chars.len();
+    }
+
+    pub fn rest(self: &Self) -> String {
+        var out = "";
+        var i = self.pos;
+        while (i < self.chars.len()) {
+            out = out + self.chars[i];
+            i = i + 1;
+        }
+        return out;
+    }
+
+    pub fn skip_ws(self: &var Self) -> Unit {
+        while (self.pos < self.chars.len() && is_space_text(self.chars[self.pos])) {
+            self.pos = self.pos + 1;
+        }
+        return;
+    }
+
+    pub fn peek(self: &Self) -> String {
+        if (self.pos >= self.chars.len()) {
+            return "";
+        }
+        return self.chars[self.pos];
+    }
+
+    pub fn peek_is(self: &Self, ch: String) -> Bool {
+        return self.peek() == ch;
+    }
+
+    pub fn eat_char(self: &var Self, ch: String) -> Bool {
+        self.skip_ws();
+        if (self.eof()) {
+            return false;
+        }
+        if (self.chars[self.pos] != ch) {
+            return false;
+        }
+        self.pos = self.pos + 1;
+        return true;
+    }
+
+    pub fn expect_char(self: &var Self, ch: String, what: String) -> Bool {
+        self.skip_ws();
+        if (self.error != "") {
+            return false;
+        }
+        if (self.eof() || self.chars[self.pos] != ch) {
+            self.fail(what + " (found `" + self.rest() + "`)");
+            return false;
+        }
+        self.pos = self.pos + 1;
+        return true;
+    }
+
+    pub fn eat_prefix(self: &var Self, prefix: String) -> Bool {
+        self.skip_ws();
+        let wanted = prefix.chars();
+        if (self.pos + wanted.len() > self.chars.len()) {
+            return false;
+        }
+        var i = 0;
+        while (i < wanted.len()) {
+            if (self.chars[self.pos + i] != wanted[i]) {
+                return false;
+            }
+            i = i + 1;
+        }
+        self.pos = self.pos + wanted.len();
+        return true;
+    }
+
+    pub fn expect_arrow(self: &var Self) -> Bool {
+        self.skip_ws();
+        if (!self.eat_prefix("->")) {
+            self.fail("expected `->`");
+            return false;
+        }
+        return true;
+    }
+
+    pub fn word(self: &var Self) -> String? {
+        self.skip_ws();
+        if (self.error != "") {
+            return none;
+        }
+        if (self.eof()) {
+            self.fail("unexpected end of line");
+            return none;
+        }
+        let start = self.pos;
+        while (self.pos < self.chars.len() && !is_space_text(self.chars[self.pos])) {
+            self.pos = self.pos + 1;
+        }
+        var out = "";
+        var i = start;
+        while (i < self.pos) {
+            out = out + self.chars[i];
+            i = i + 1;
+        }
+        return some(out);
+    }
+
+    pub fn token(self: &var Self) -> String? {
+        self.skip_ws();
+        if (self.error != "") {
+            return none;
+        }
+        if (self.eof()) {
+            self.fail("unexpected end of line");
+            return none;
+        }
+        let start = self.pos;
+        while (self.pos < self.chars.len()) {
+            let ch = self.chars[self.pos];
+            if (is_space_text(ch) || is_token_delim(ch)) {
+                break;
+            }
+            self.pos = self.pos + 1;
+        }
+        if (self.pos == start) {
+            self.fail("expected a token, found `" + self.rest() + "`");
+            return none;
+        }
+        var out = "";
+        var i = start;
+        while (i < self.pos) {
+            out = out + self.chars[i];
+            i = i + 1;
+        }
+        return some(out);
+    }
+
+    pub fn peek_word(self: &Self) -> String {
+        var pos = self.pos;
+        while (pos < self.chars.len() && is_space_text(self.chars[pos])) {
+            pos = pos + 1;
+        }
+        var out = "";
+        while (pos < self.chars.len() && !is_space_text(self.chars[pos])) {
+            out = out + self.chars[pos];
+            pos = pos + 1;
+        }
+        return out;
+    }
+
+    pub fn ident_word(self: &var Self) -> String {
+        self.skip_ws();
+        let start = self.pos;
+        while (self.pos < self.chars.len() && is_ident_char(self.chars[self.pos])) {
+            self.pos = self.pos + 1;
+        }
+        var out = "";
+        var i = start;
+        while (i < self.pos) {
+            out = out + self.chars[i];
+            i = i + 1;
+        }
+        return out;
+    }
+
+    pub fn angle_name(self: &var Self) -> String? {
+        let start = self.pos;
+        var depth = 1;
+        while (self.pos < self.chars.len()) {
+            let ch = self.chars[self.pos];
+            if (ch == "<") {
+                depth = depth + 1;
+            } else if (ch == ">") {
+                depth = depth - 1;
+                if (depth == 0) {
+                    var out = "";
+                    var i = start;
+                    while (i < self.pos) {
+                        out = out + self.chars[i];
+                        i = i + 1;
+                    }
+                    self.pos = self.pos + 1;
+                    return some(out);
+                }
+            }
+            self.pos = self.pos + 1;
+        }
+        self.fail("unterminated `<...>` type name");
+        return none;
+    }
+
+    pub fn parse_ty(self: &var Self) -> mir::MirTy? {
+        self.skip_ws();
+        if (self.error != "") {
+            return none;
+        }
+        if (self.eat_prefix("ptr<")) {
+            var inner = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { inner = value; }
+                case none => { return none; }
+            }
+            if (!self.expect_char(">", "expected `>` after pointer pointee")) {
+                return none;
+            }
+            return some(mir::MirTy::MPtr(inner));
+        }
+        if (self.eat_prefix("fnptr(")) {
+            var params: [mir::MirTy] = [];
+            self.skip_ws();
+            if (!self.peek_is(")")) {
+                var more = true;
+                while (more) {
+                    var item = mir::MirTy::MUnit;
+                    match (self.parse_ty()) {
+                        case some(value) => { item = value; }
+                        case none => { return none; }
+                    }
+                    params.push(item);
+                    self.skip_ws();
+                    if (self.eat_char(",")) {
+                        continue;
+                    }
+                    more = false;
+                }
+            }
+            if (!self.expect_char(")", "expected `)` in `fnptr` type")) {
+                return none;
+            }
+            if (!self.expect_arrow()) {
+                return none;
+            }
+            var ret = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ret = value; }
+                case none => { return none; }
+            }
+            return some(mir::MirTy::MFnPtr(params, ret));
+        }
+        if (self.eat_prefix("struct<")) {
+            var name = "";
+            match (self.angle_name()) {
+                case some(value) => { name = value; }
+                case none => { return none; }
+            }
+            return some(mir::MirTy::MStruct(name));
+        }
+        if (self.eat_prefix("enum<")) {
+            var name = "";
+            match (self.angle_name()) {
+                case some(value) => { name = value; }
+                case none => { return none; }
+            }
+            return some(mir::MirTy::MEnum(name));
+        }
+        if (self.eat_char("[")) {
+            var inner = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { inner = value; }
+                case none => { return none; }
+            }
+            self.skip_ws();
+            if (self.eat_char(";")) {
+                var len = 0;
+                match (self.unsigned_int()) {
+                    case some(value) => { len = value; }
+                    case none => { return none; }
+                }
+                if (!self.expect_char("]", "expected `]` in array type")) {
+                    return none;
+                }
+                return some(mir::MirTy::MArrayN(inner, len));
+            }
+            if (!self.expect_char("]", "expected `]` in array type")) {
+                return none;
+            }
+            return some(mir::MirTy::MArray(inner));
+        }
+        let word = self.ident_word();
+        if (word == "unit") { return some(mir::MirTy::MUnit); }
+        if (word == "bool") { return some(mir::MirTy::MBool); }
+        if (word == "char") { return some(mir::MirTy::MChar); }
+        if (word == "i8") { return some(mir::MirTy::MI8); }
+        if (word == "i16") { return some(mir::MirTy::MI16); }
+        if (word == "i32") { return some(mir::MirTy::MI32); }
+        if (word == "i64") { return some(mir::MirTy::MI64); }
+        if (word == "u8") { return some(mir::MirTy::MU8); }
+        if (word == "u16") { return some(mir::MirTy::MU16); }
+        if (word == "u32") { return some(mir::MirTy::MU32); }
+        if (word == "u64") { return some(mir::MirTy::MU64); }
+        if (word == "f32") { return some(mir::MirTy::MF32); }
+        if (word == "f64") { return some(mir::MirTy::MF64); }
+        if (word == "string") { return some(mir::MirTy::MString); }
+        self.fail("unknown type `" + word + "` (found `" + self.rest() + "`)");
+        return none;
+    }
+
+    pub fn parse_ty_list(self: &var Self) -> [mir::MirTy]? {
+        var params: [mir::MirTy] = [];
+        self.skip_ws();
+        if (self.peek_is(")")) {
+            return some(params);
+        }
+        var more = true;
+        while (more) {
+            var item = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { item = value; }
+                case none => { return none; }
+            }
+            params.push(item);
+            self.skip_ws();
+            if (self.eat_char(",")) {
+                continue;
+            }
+            more = false;
+        }
+        return some(params);
+    }
+
+    pub fn reg(self: &var Self) -> Int? {
+        var token = "";
+        match (self.token()) {
+            case some(value) => { token = value; }
+            case none => { return none; }
+        }
+        if (!token.starts_with("v")) {
+            self.fail("expected `v<number>`, found `" + token + "`");
+            return none;
+        }
+        let digits = drop_first_chars(token, 1);
+        match (digits.parse_int()) {
+            case some(value) => {
+                if (value < 0) {
+                    self.fail("invalid virtual register `" + token + "`");
+                    return none;
+                }
+                return some(value);
+            }
+            case none => {
+                self.fail("invalid virtual register `" + token + "`");
+                return none;
+            }
+        }
+    }
+
+    pub fn block(self: &var Self) -> Int? {
+        var token = "";
+        match (self.token()) {
+            case some(value) => { token = value; }
+            case none => { return none; }
+        }
+        if (!token.starts_with("bb")) {
+            self.fail("expected `bb<number>`, found `" + token + "`");
+            return none;
+        }
+        let digits = drop_first_chars(token, 2);
+        match (digits.parse_int()) {
+            case some(value) => {
+                if (value < 0) {
+                    self.fail("invalid block label `" + token + "`");
+                    return none;
+                }
+                return some(value);
+            }
+            case none => {
+                self.fail("invalid block label `" + token + "`");
+                return none;
+            }
+        }
+    }
+
+    pub fn slot(self: &var Self) -> Int? {
+        var token = "";
+        match (self.token()) {
+            case some(value) => { token = value; }
+            case none => { return none; }
+        }
+        if (!token.starts_with("slot")) {
+            self.fail("expected `slot<number>`, found `" + token + "`");
+            return none;
+        }
+        let digits = drop_first_chars(token, 4);
+        match (digits.parse_int()) {
+            case some(value) => {
+                if (value < 0) {
+                    self.fail("invalid slot `" + token + "`");
+                    return none;
+                }
+                return some(value);
+            }
+            case none => {
+                self.fail("invalid slot `" + token + "`");
+                return none;
+            }
+        }
+    }
+
+    pub fn signed_int(self: &var Self) -> Int? {
+        var token = "";
+        match (self.token()) {
+            case some(value) => { token = value; }
+            case none => { return none; }
+        }
+        var negative = false;
+        var text = token;
+        if (text.starts_with("-")) {
+            negative = true;
+            text = drop_first_chars(text, 1);
+        }
+        if (text == "") {
+            self.fail("invalid integer `" + token + "`");
+            return none;
+        }
+        match (text.parse_int()) {
+            case some(value) => {
+                if (negative) {
+                    return some(0 - value);
+                }
+                return some(value);
+            }
+            case none => {
+                // i64 minimum is printed as -9223372036854775808: its magnitude cannot fit a positive Int, so derive it from i64 max.
+                if (negative && text == "9223372036854775808") {
+                    return some(0 - 9223372036854775807 - 1);
+                }
+                self.fail("invalid integer `" + token + "`");
+                return none;
+            }
+        }
+    }
+
+    pub fn unsigned_int(self: &var Self) -> Int? {
+        var token = "";
+        match (self.token()) {
+            case some(value) => { token = value; }
+            case none => { return none; }
+        }
+        if (token.starts_with("-")) {
+            self.fail("invalid unsigned integer `" + token + "`");
+            return none;
+        }
+        match (token.parse_int()) {
+            case some(value) => {
+                if (value < 0) {
+                    self.fail("invalid unsigned integer `" + token + "`");
+                    return none;
+                }
+                return some(value);
+            }
+            case none => {
+                self.fail("invalid unsigned integer `" + token + "`");
+                return none;
+            }
+        }
+    }
+
+    pub fn reg_list(self: &var Self) -> [Int]? {
+        var regs: [Int] = [];
+        if (!self.expect_char("[", "expected `[` before register list")) {
+            return none;
+        }
+        self.skip_ws();
+        if (!self.peek_is("]")) {
+            var more = true;
+            while (more) {
+                var item = 0;
+                match (self.reg()) {
+                    case some(value) => { item = value; }
+                    case none => { return none; }
+                }
+                regs.push(item);
+                self.skip_ws();
+                if (self.eat_char(",")) {
+                    continue;
+                }
+                more = false;
+            }
+        }
+        if (!self.expect_char("]", "expected `]` after register list")) {
+            return none;
+        }
+        return some(regs);
+    }
+
+    pub fn reg_list_paren(self: &var Self) -> [Int]? {
+        var regs: [Int] = [];
+        if (!self.expect_char("(", "expected `(` before argument list")) {
+            return none;
+        }
+        self.skip_ws();
+        if (!self.peek_is(")")) {
+            var more = true;
+            while (more) {
+                var item = 0;
+                match (self.reg()) {
+                    case some(value) => { item = value; }
+                    case none => { return none; }
+                }
+                regs.push(item);
+                self.skip_ws();
+                if (self.eat_char(",")) {
+                    continue;
+                }
+                more = false;
+            }
+        }
+        if (!self.expect_char(")", "expected `)` after argument list")) {
+            return none;
+        }
+        return some(regs);
+    }
+
+    pub fn parse_span(self: &var Self) -> ast::Span? {
+        var token = "";
+        match (self.word()) {
+            case some(value) => { token = value; }
+            case none => { return none; }
+        }
+        let parts = token.split("..");
+        if (parts.len() != 2) {
+            self.fail("invalid source location `" + token + "`");
+            return none;
+        }
+        let start_parts = parts[0].split(":");
+        let end_parts = parts[1].split(":");
+        if (start_parts.len() != 2 || end_parts.len() != 2) {
+            self.fail("invalid source location `" + token + "`");
+            return none;
+        }
+        var start_line = 0;
+        var start_col = 0;
+        var end_line = 0;
+        var end_col = 0;
+        match (start_parts[0].parse_int()) {
+            case some(value) => { start_line = value; }
+            case none => { self.fail("invalid source line in `" + token + "`"); return none; }
+        }
+        match (start_parts[1].parse_int()) {
+            case some(value) => { start_col = value; }
+            case none => { self.fail("invalid source column in `" + token + "`"); return none; }
+        }
+        match (end_parts[0].parse_int()) {
+            case some(value) => { end_line = value; }
+            case none => { self.fail("invalid source line in `" + token + "`"); return none; }
+        }
+        match (end_parts[1].parse_int()) {
+            case some(value) => { end_col = value; }
+            case none => { self.fail("invalid source column in `" + token + "`"); return none; }
+        }
+        return some(ast::span_new(start_line, start_col, end_line, end_col));
+    }
+
+    pub fn escape_char(self: &var Self) -> String? {
+        if (self.eof()) {
+            self.fail("unterminated escape sequence");
+            return none;
+        }
+        let ch = self.chars[self.pos];
+        self.pos = self.pos + 1;
+        if (ch == "n") { return some("\n"); }
+        if (ch == "r") { return some("\r"); }
+        if (ch == "t") { return some("\t"); }
+        if (ch == "0") { return some("\0"); }
+        if (ch == "\\") { return some("\\"); }
+        if (ch == "\"") { return some("\""); }
+        if (ch == "'") { return some("'"); }
+        if (ch == "u") {
+            if (!self.eat_char("{")) {
+                self.fail("expected `{` after `\\u`");
+                return none;
+            }
+            var digits = "";
+            while (!self.eof() && self.peek() != "}") {
+                digits = digits + self.chars[self.pos];
+                self.pos = self.pos + 1;
+            }
+            if (digits == "" || !self.eat_char("}")) {
+                self.fail("invalid `\\u{...}` escape");
+                return none;
+            }
+            var code = -1;
+            match (encode::parse_integer("0x" + digits)) {
+                case some(value) => { code = value; }
+                case none => {
+                    self.fail("invalid unicode escape `" + digits + "`");
+                    return none;
+                }
+            }
+            if (code == 0) {
+                return some("\0");
+            }
+            self.fail("unsupported unicode escape `\\u{" + digits + "}` in `.mir` parser");
+            return none;
+        }
+        self.fail("unknown escape sequence `\\" + ch + "`");
+        return none;
+    }
+
+    pub fn string_literal(self: &var Self) -> String? {
+        if (!self.expect_char("\"", "expected `\"` to start a string literal")) {
+            return none;
+        }
+        var out = "";
+        while (true) {
+            if (self.eof()) {
+                self.fail("unterminated string literal");
+                return none;
+            }
+            let ch = self.chars[self.pos];
+            self.pos = self.pos + 1;
+            if (ch == "\"") {
+                return some(out);
+            }
+            if (ch == "\\") {
+                var escaped = "";
+                match (self.escape_char()) {
+                    case some(value) => { escaped = value; }
+                    case none => { return none; }
+                }
+                out = out + escaped;
+            } else {
+                out = out + ch;
+            }
+        }
+        return some(out);
+    }
+
+    pub fn char_literal(self: &var Self) -> String? {
+        if (!self.expect_char("'", "expected `'` to start a char literal")) {
+            return none;
+        }
+        if (self.eof()) {
+            self.fail("unterminated char literal");
+            return none;
+        }
+        let ch = self.chars[self.pos];
+        self.pos = self.pos + 1;
+        var value = ch;
+        if (ch == "\\") {
+            match (self.escape_char()) {
+                case some(escaped) => { value = escaped; }
+                case none => { return none; }
+            }
+        } else if (ch == "'") {
+            self.fail("empty char literal");
+            return none;
+        }
+        if (!self.expect_char("'", "expected closing `'` of char literal")) {
+            return none;
+        }
+        return some(value);
+    }
+
+    pub fn parse_hex_bits(self: &var Self, token: String, prefix: String) -> Int? {
+        if (!token.starts_with(prefix)) {
+            self.fail("invalid float constant `" + token + "`");
+            return none;
+        }
+        let digits = drop_first_chars(token, prefix.chars().len());
+        if (digits == "") {
+            self.fail("invalid float bits `" + token + "`");
+            return none;
+        }
+        match (encode::parse_integer("0x" + digits)) {
+            case some(value) => { return some(value); }
+            case none => {
+                self.fail("invalid float bits `" + token + "`");
+                return none;
+            }
+        }
+    }
+
+    pub fn parse_const(self: &var Self, ty: mir::MirTy) -> mir::Const? {
+        self.skip_ws();
+        if (self.error != "") {
+            return none;
+        }
+        match (ty) {
+            case MUnit => {
+                var word = "";
+                match (self.word()) {
+                    case some(value) => { word = value; }
+                    case none => { return none; }
+                }
+                if (word != "unit") {
+                    self.fail("expected const `unit`, found `" + word + "`");
+                    return none;
+                }
+                return some(mir::Const::CUnit);
+            }
+            case MBool => {
+                var word = "";
+                match (self.word()) {
+                    case some(value) => { word = value; }
+                    case none => { return none; }
+                }
+                if (word == "true") { return some(mir::Const::CBool(true)); }
+                if (word == "false") { return some(mir::Const::CBool(false)); }
+                self.fail("invalid bool constant `" + word + "`");
+                return none;
+            }
+            case MChar => {
+                var ch = "";
+                match (self.char_literal()) {
+                    case some(value) => { ch = value; }
+                    case none => { return none; }
+                }
+                return some(mir::Const::CChar(ch));
+            }
+            case MI8 => { return self.parse_signed_const(ty, -128, 127); }
+            case MI16 => { return self.parse_signed_const(ty, -32768, 32767); }
+            case MI32 => { return self.parse_signed_const(ty, -2147483648, 2147483647); }
+            case MI64 => { return self.parse_signed_const(ty, 0, 0); }
+            case MU8 => { return self.parse_unsigned_const(ty, 255); }
+            case MU16 => { return self.parse_unsigned_const(ty, 65535); }
+            case MU32 => { return self.parse_unsigned_const(ty, 4294967295); }
+            case MU64 => { return self.parse_unsigned_const(ty, 0); }
+            case MF32 => {
+                var token = "";
+                match (self.word()) {
+                    case some(value) => { token = value; }
+                    case none => { return none; }
+                }
+                var bits = 0;
+                match (self.parse_hex_bits(token, "f32:0x")) {
+                    case some(value) => { bits = value; }
+                    case none => { return none; }
+                }
+                return some(mir::Const::CF32(bits));
+            }
+            case MF64 => {
+                var token = "";
+                match (self.word()) {
+                    case some(value) => { token = value; }
+                    case none => { return none; }
+                }
+                var bits = 0;
+                match (self.parse_hex_bits(token, "f64:0x")) {
+                    case some(value) => { bits = value; }
+                    case none => { return none; }
+                }
+                return some(mir::Const::CF64(bits));
+            }
+            case MString => {
+                self.skip_ws();
+                if (self.peek_is("\"")) {
+                    var text = "";
+                    match (self.string_literal()) {
+                        case some(value) => { text = value; }
+                        case none => { return none; }
+                    }
+                    return some(mir::Const::CStr(text));
+                }
+                if (!self.eat_prefix("str(")) {
+                    self.fail("invalid string constant `" + self.rest() + "`");
+                    return none;
+                }
+                var name = "";
+                match (self.token()) {
+                    case some(value) => { name = value; }
+                    case none => { return none; }
+                }
+                if (!self.expect_char(")", "expected `)` after string symbol")) {
+                    return none;
+                }
+                let idx = string_symbol_index(name);
+                if (idx < 0 || idx >= self.strings.len()) {
+                    self.fail("unknown string symbol `" + name + "`");
+                    return none;
+                }
+                return some(mir::Const::CStr(self.strings[idx]));
+            }
+            default => {
+                self.fail("cannot have a constant of this type");
+                return none;
+            }
+        }
+    }
+
+    pub fn parse_signed_const(self: &var Self, ty: mir::MirTy,
+        min_value: Int, max_value: Int) -> mir::Const? {
+        var value = 0;
+        match (self.signed_int()) {
+            case some(number) => { value = number; }
+            case none => { return none; }
+        }
+        let is_i64 = min_value == 0 && max_value == 0;
+        if (!is_i64 && (value < min_value || value > max_value)) {
+            self.fail("integer constant " + value.to_string() + " does not fit "
+                + mir::mir_ty_text(ty));
+            return none;
+        }
+        return some(mir::Const::CInt(value));
+    }
+
+    pub fn parse_unsigned_const(self: &var Self, ty: mir::MirTy,
+        max_value: Int) -> mir::Const? {
+        var value = 0;
+        match (self.unsigned_int()) {
+            case some(number) => { value = number; }
+            case none => { return none; }
+        }
+        if (max_value != 0 && value > max_value) {
+            self.fail("integer constant " + value.to_string() + " does not fit "
+                + mir::mir_ty_text(ty));
+            return none;
+        }
+        return some(mir::Const::CUInt(value));
+    }
+
+    pub fn parse_instr(self: &var Self) -> mir::MirInstr? {
+        self.skip_ws();
+        let first = self.peek_word();
+        if (first == "source_loc") {
+            match (self.word()) { case some(_) => {} case none => { return none; } }
+            var span = ast::span_new(0, 0, 0, 0);
+            match (self.parse_span()) {
+                case some(value) => { span = value; }
+                case none => { return none; }
+            }
+            return some(mir::MirInstr::ISourceLoc(span));
+        }
+        if (first == "store") {
+            match (self.word()) { case some(_) => {} case none => { return none; } }
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var ptr = 0;
+            match (self.reg()) { case some(v) => { ptr = v; } case none => { return none; } }
+            if (!self.expect_char(",", "expected `,` in `store`")) { return none; }
+            var value = 0;
+            match (self.reg()) { case some(v) => { value = v; } case none => { return none; } }
+            return some(mir::MirInstr::IStore(ty, ptr, value));
+        }
+        if (first == "field_set") {
+            match (self.word()) { case some(_) => {} case none => { return none; } }
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var base = 0;
+            match (self.reg()) { case some(v) => { base = v; } case none => { return none; } }
+            if (!self.expect_char("+", "expected `+` in `field_set`")) { return none; }
+            var offset = 0;
+            match (self.signed_int()) { case some(v) => { offset = v; } case none => { return none; } }
+            if (!self.expect_char(",", "expected `,` in `field_set`")) { return none; }
+            var value = 0;
+            match (self.reg()) { case some(v) => { value = v; } case none => { return none; } }
+            return some(mir::MirInstr::IFieldSet(ty, base, offset, value));
+        }
+        if (first == "array_set") {
+            match (self.word()) { case some(_) => {} case none => { return none; } }
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var array = 0;
+            match (self.reg()) { case some(v) => { array = v; } case none => { return none; } }
+            if (!self.expect_char(",", "expected `,` in `array_set`")) { return none; }
+            var index = 0;
+            match (self.reg()) { case some(v) => { index = v; } case none => { return none; } }
+            if (!self.expect_char(",", "expected `,` in `array_set`")) { return none; }
+            var value = 0;
+            match (self.reg()) { case some(v) => { value = v; } case none => { return none; } }
+            return some(mir::MirInstr::IArraySet(ty, array, index, value));
+        }
+        if (first == "memcpy" || first == "memmove" || first == "memset") {
+            match (self.word()) { case some(_) => {} case none => { return none; } }
+            var dst = 0;
+            match (self.reg()) { case some(v) => { dst = v; } case none => { return none; } }
+            if (!self.expect_char(",", "expected `,` in memory instruction")) { return none; }
+            var second = 0;
+            match (self.reg()) { case some(v) => { second = v; } case none => { return none; } }
+            if (!self.expect_char(",", "expected `,` in memory instruction")) { return none; }
+            var third = 0;
+            match (self.reg()) { case some(v) => { third = v; } case none => { return none; } }
+            if (first == "memcpy") {
+                return some(mir::MirInstr::IMemCopy(dst, second, third));
+            }
+            if (first == "memmove") {
+                return some(mir::MirInstr::IMemMove(dst, second, third));
+            }
+            return some(mir::MirInstr::IMemSet(dst, second, third));
+        }
+        if (first == "call" || first == "runtime_call") {
+            match (self.word()) { case some(_) => {} case none => { return none; } }
+            var symbol = "";
+            match (self.token()) { case some(v) => { symbol = v; } case none => { return none; } }
+            var args: [Int] = [];
+            match (self.reg_list_paren()) {
+                case some(value) => { args = value; }
+                case none => { return none; }
+            }
+            if (!self.expect_arrow()) { return none; }
+            var ret = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ret = value; }
+                case none => { return none; }
+            }
+            if (first == "call") {
+                return some(mir::MirInstr::ICall(none, symbol, args, ret));
+            }
+            return some(mir::MirInstr::IRuntimeCall(none, symbol, args, ret));
+        }
+
+        // Assignment form: `<dst> = <op> ...`
+        var dst = 0;
+        match (self.reg()) { case some(v) => { dst = v; } case none => { return none; } }
+        if (!self.expect_char("=", "expected `=` after destination register")) {
+            return none;
+        }
+        var op = "";
+        match (self.word()) { case some(v) => { op = v; } case none => { return none; } }
+        if (op == "const") {
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var value = mir::Const::CUnit;
+            match (self.parse_const(ty)) {
+                case some(v) => { value = v; }
+                case none => { return none; }
+            }
+            return some(mir::MirInstr::IConst(dst, ty, value));
+        }
+        if (op == "copy") {
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var src = 0;
+            match (self.reg()) { case some(v) => { src = v; } case none => { return none; } }
+            return some(mir::MirInstr::ICopy(dst, ty, src));
+        }
+        if (op == "stack_addr") {
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var slot_value = 0;
+            match (self.slot()) { case some(v) => { slot_value = v; } case none => { return none; } }
+            return some(mir::MirInstr::IStackAddr(dst, ty, slot_value));
+        }
+        if (op == "global_addr") {
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var symbol = "";
+            match (self.token()) { case some(v) => { symbol = v; } case none => { return none; } }
+            return some(mir::MirInstr::IGlobalAddr(dst, ty, symbol));
+        }
+        if (op == "load") {
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var ptr = 0;
+            match (self.reg()) { case some(v) => { ptr = v; } case none => { return none; } }
+            return some(mir::MirInstr::ILoad(dst, ty, ptr));
+        }
+        if (op == "ptr_offset") {
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var base = 0;
+            match (self.reg()) { case some(v) => { base = v; } case none => { return none; } }
+            if (!self.expect_char(",", "expected `,` in `ptr_offset`")) { return none; }
+            var offset = 0;
+            match (self.signed_int()) { case some(v) => { offset = v; } case none => { return none; } }
+            return some(mir::MirInstr::IPtrOffset(dst, ty, base, offset));
+        }
+        if (op == "neg" || op == "not" || op == "bitnot") {
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var value = 0;
+            match (self.reg()) { case some(v) => { value = v; } case none => { return none; } }
+            var unop = mir::UnOp::UNeg;
+            if (op == "not") { unop = mir::UnOp::UNot; }
+            if (op == "bitnot") { unop = mir::UnOp::UBitNot; }
+            return some(mir::MirInstr::IUnary(dst, ty, unop, value));
+        }
+        if (op == "struct_new") {
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var fields: [Int] = [];
+            match (self.reg_list()) {
+                case some(value) => { fields = value; }
+                case none => { return none; }
+            }
+            return some(mir::MirInstr::IStructNew(dst, ty, fields));
+        }
+        if (op == "field_get") {
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var base = 0;
+            match (self.reg()) { case some(v) => { base = v; } case none => { return none; } }
+            if (!self.expect_char("+", "expected `+` in `field_get`")) { return none; }
+            var offset = 0;
+            match (self.signed_int()) { case some(v) => { offset = v; } case none => { return none; } }
+            return some(mir::MirInstr::IFieldGet(dst, ty, base, offset));
+        }
+        if (op == "enum_new") {
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var tag_word = "";
+            match (self.word()) { case some(v) => { tag_word = v; } case none => { return none; } }
+            if (tag_word != "tag") {
+                self.fail("expected `tag` in `enum_new`, found `" + tag_word + "`");
+                return none;
+            }
+            var tag = 0;
+            match (self.unsigned_int()) { case some(v) => { tag = v; } case none => { return none; } }
+            var payload: [Int] = [];
+            match (self.reg_list()) {
+                case some(value) => { payload = value; }
+                case none => { return none; }
+            }
+            return some(mir::MirInstr::IEnumNew(dst, ty, tag, payload));
+        }
+        if (op == "enum_tag") {
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var value = 0;
+            match (self.reg()) { case some(v) => { value = v; } case none => { return none; } }
+            return some(mir::MirInstr::IEnumTag(dst, ty, value));
+        }
+        if (op == "enum_payload") {
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var value = 0;
+            match (self.reg()) { case some(v) => { value = v; } case none => { return none; } }
+            if (!self.expect_char(",", "expected `,` in `enum_payload`")) { return none; }
+            var index = 0;
+            match (self.unsigned_int()) { case some(v) => { index = v; } case none => { return none; } }
+            return some(mir::MirInstr::IEnumPayload(dst, ty, value, index));
+        }
+        if (op == "array_new") {
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var elems: [Int] = [];
+            match (self.reg_list()) {
+                case some(value) => { elems = value; }
+                case none => { return none; }
+            }
+            return some(mir::MirInstr::IArrayNew(dst, ty, elems));
+        }
+        if (op == "array_len") {
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var array = 0;
+            match (self.reg()) { case some(v) => { array = v; } case none => { return none; } }
+            return some(mir::MirInstr::IArrayLen(dst, ty, array));
+        }
+        if (op == "array_get") {
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var array = 0;
+            match (self.reg()) { case some(v) => { array = v; } case none => { return none; } }
+            if (!self.expect_char(",", "expected `,` in `array_get`")) { return none; }
+            var index = 0;
+            match (self.reg()) { case some(v) => { index = v; } case none => { return none; } }
+            return some(mir::MirInstr::IArrayGet(dst, ty, array, index));
+        }
+        if (op == "call" || op == "runtime_call") {
+            var symbol = "";
+            match (self.token()) { case some(v) => { symbol = v; } case none => { return none; } }
+            var args: [Int] = [];
+            match (self.reg_list_paren()) {
+                case some(value) => { args = value; }
+                case none => { return none; }
+            }
+            if (!self.expect_arrow()) { return none; }
+            var ret = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ret = value; }
+                case none => { return none; }
+            }
+            if (op == "call") {
+                return some(mir::MirInstr::ICall(some(dst), symbol, args, ret));
+            }
+            return some(mir::MirInstr::IRuntimeCall(some(dst), symbol, args, ret));
+        }
+        if (op == "call_indirect") {
+            if (!self.eat_prefix("fn(")) {
+                self.fail("expected `fn(` in `call_indirect`");
+                return none;
+            }
+            var params: [mir::MirTy] = [];
+            match (self.parse_ty_list()) {
+                case some(value) => { params = value; }
+                case none => { return none; }
+            }
+            if (!self.expect_char(")", "expected `)` in `call_indirect`")) { return none; }
+            if (!self.expect_arrow()) { return none; }
+            var ret = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ret = value; }
+                case none => { return none; }
+            }
+            var callee = 0;
+            match (self.reg()) { case some(v) => { callee = v; } case none => { return none; } }
+            var args: [Int] = [];
+            match (self.reg_list_paren()) {
+                case some(value) => { args = value; }
+                case none => { return none; }
+            }
+            return some(mir::MirInstr::ICallIndirect(some(dst), callee, args, params, ret));
+        }
+        if (op.starts_with("cmp.")) {
+            let suffix = drop_first_chars(op, 4);
+            var pred = mir::CmpPred::CEq;
+            if (suffix == "eq") { pred = mir::CmpPred::CEq; }
+            else if (suffix == "ne") { pred = mir::CmpPred::CNe; }
+            else if (suffix == "lt") { pred = mir::CmpPred::CLt; }
+            else if (suffix == "le") { pred = mir::CmpPred::CLe; }
+            else if (suffix == "gt") { pred = mir::CmpPred::CGt; }
+            else if (suffix == "ge") { pred = mir::CmpPred::CGe; }
+            else {
+                self.fail("unknown comparison `" + suffix + "`");
+                return none;
+            }
+            var ty = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ty = value; }
+                case none => { return none; }
+            }
+            var lhs = 0;
+            match (self.reg()) { case some(v) => { lhs = v; } case none => { return none; } }
+            if (!self.expect_char(",", "expected `,` in comparison")) { return none; }
+            var rhs = 0;
+            match (self.reg()) { case some(v) => { rhs = v; } case none => { return none; } }
+            return some(mir::MirInstr::ICompare(dst, ty, pred, lhs, rhs));
+        }
+        if (op.starts_with("cast.")) {
+            let suffix = drop_first_chars(op, 5);
+            var kind = mir::CastKind::KTrunc;
+            if (suffix == "trunc") { kind = mir::CastKind::KTrunc; }
+            else if (suffix == "sext") { kind = mir::CastKind::KSExt; }
+            else if (suffix == "zext") { kind = mir::CastKind::KZExt; }
+            else if (suffix == "bitcast") { kind = mir::CastKind::KBitcast; }
+            else if (suffix == "int_to_float") { kind = mir::CastKind::KIntToFloat; }
+            else if (suffix == "float_to_int") { kind = mir::CastKind::KFloatToInt; }
+            else {
+                self.fail("unknown cast kind `" + suffix + "`");
+                return none;
+            }
+            var from = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { from = value; }
+                case none => { return none; }
+            }
+            if (!self.expect_arrow()) { return none; }
+            var to = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { to = value; }
+                case none => { return none; }
+            }
+            var value = 0;
+            match (self.reg()) { case some(v) => { value = v; } case none => { return none; } }
+            return some(mir::MirInstr::ICast(dst, from, to, kind, value));
+        }
+        // Binary arithmetic / bitwise instruction, optionally `.checked`.
+        var checked = false;
+        var base = op;
+        if (base.ends_with(".checked")) {
+            checked = true;
+            base = drop_last_n_chars(base, 8);
+        }
+        var binop = mir::BinOp::BAdd;
+        var known = true;
+        if (base == "add") { binop = mir::BinOp::BAdd; }
+        else if (base == "sub") { binop = mir::BinOp::BSub; }
+        else if (base == "mul") { binop = mir::BinOp::BMul; }
+        else if (base == "div") { binop = mir::BinOp::BDiv; }
+        else if (base == "rem") { binop = mir::BinOp::BRem; }
+        else if (base == "and") { binop = mir::BinOp::BAnd; }
+        else if (base == "or") { binop = mir::BinOp::BOr; }
+        else if (base == "xor") { binop = mir::BinOp::BXor; }
+        else if (base == "shl") { binop = mir::BinOp::BShl; }
+        else if (base == "shr") { binop = mir::BinOp::BShr; }
+        else { known = false; }
+        if (!known) {
+            self.fail("unknown instruction `" + op + "`");
+            return none;
+        }
+        if (checked && !mir::bin_op_is_checked(binop)) {
+            self.fail("`.checked` is not valid on `" + mir::bin_op_name(binop) + "`");
+            return none;
+        }
+        var ty = mir::MirTy::MUnit;
+        match (self.parse_ty()) {
+            case some(value) => { ty = value; }
+            case none => { return none; }
+        }
+        var lhs = 0;
+        match (self.reg()) { case some(v) => { lhs = v; } case none => { return none; } }
+        if (!self.expect_char(",", "expected `,` in binary instruction")) { return none; }
+        var rhs = 0;
+        match (self.reg()) { case some(v) => { rhs = v; } case none => { return none; } }
+        return some(mir::MirInstr::IBinary(dst, ty, binop, lhs, rhs, checked));
+    }
+
+    pub fn parse_term(self: &var Self) -> mir::MirTerm? {
+        var word = "";
+        match (self.word()) { case some(v) => { word = v; } case none => { return none; } }
+        if (word == "br") {
+            var target = 0;
+            match (self.block()) { case some(v) => { target = v; } case none => { return none; } }
+            return some(mir::MirTerm::TGoto(target));
+        }
+        if (word == "cond_br") {
+            var cond = 0;
+            match (self.reg()) { case some(v) => { cond = v; } case none => { return none; } }
+            if (!self.expect_char(",", "expected `,` in `cond_br`")) { return none; }
+            var yes = 0;
+            match (self.block()) { case some(v) => { yes = v; } case none => { return none; } }
+            if (!self.expect_char(",", "expected `,` in `cond_br`")) { return none; }
+            var no = 0;
+            match (self.block()) { case some(v) => { no = v; } case none => { return none; } }
+            return some(mir::MirTerm::TCondBr(cond, yes, no));
+        }
+        if (word == "switch") {
+            var value = 0;
+            match (self.reg()) { case some(v) => { value = v; } case none => { return none; } }
+            if (!self.expect_char(",", "expected `,` in `switch`")) { return none; }
+            var fallback = 0;
+            match (self.block()) { case some(v) => { fallback = v; } case none => { return none; } }
+            if (!self.expect_char("[", "expected `[` in `switch`")) { return none; }
+            var cases: [mir::MirCase] = [];
+            self.skip_ws();
+            if (!self.peek_is("]")) {
+                var more = true;
+                while (more) {
+                    var case_value = 0;
+                    match (self.signed_int()) {
+                        case some(v) => { case_value = v; }
+                        case none => { return none; }
+                    }
+                    self.skip_ws();
+                    if (!self.eat_prefix("=>")) {
+                        self.fail("expected `=>` in `switch`");
+                        return none;
+                    }
+                    var target = 0;
+                    match (self.block()) { case some(v) => { target = v; } case none => { return none; } }
+                    cases.push(mir::MirCase { value: case_value, target: target });
+                    self.skip_ws();
+                    if (self.eat_char(",")) {
+                        continue;
+                    }
+                    more = false;
+                }
+            }
+            if (!self.expect_char("]", "expected `]` in `switch`")) { return none; }
+            return some(mir::MirTerm::TSwitch(value, fallback, cases));
+        }
+        if (word == "return") {
+            self.skip_ws();
+            if (self.eof()) {
+                return some(mir::MirTerm::TReturn(none));
+            }
+            var value = 0;
+            match (self.reg()) { case some(v) => { value = v; } case none => { return none; } }
+            return some(mir::MirTerm::TReturn(some(value)));
+        }
+        if (word == "unreachable") {
+            return some(mir::MirTerm::TUnreachable);
+        }
+        self.fail("unknown terminator `" + word + "`");
+        return none;
+    }
+
+    pub fn parse_function(self: &var Self, rest: String, header_line: Int,
+        raw_lines: [String], start: Int) -> MirFuncStep {
+        self.load_line(rest, header_line);
+        var export = false;
+        var symbol = "";
+        match (self.token()) {
+            case some(first) => {
+                if (first == "pub") {
+                    export = true;
+                    match (self.token()) {
+                        case some(value) => { symbol = value; }
+                        case none => { return MirFuncStep { succeeded: false, next: start }; }
+                    }
+                } else {
+                    symbol = first;
+                }
+            }
+            case none => { return MirFuncStep { succeeded: false, next: start }; }
+        }
+        if (!self.expect_char("(", "expected `(` in `.func` header")) {
+            return MirFuncStep { succeeded: false, next: start };
+        }
+        var params: [mir::MirParam] = [];
+        self.skip_ws();
+        if (!self.peek_is(")")) {
+            var more = true;
+            while (more) {
+                var ty = mir::MirTy::MUnit;
+                match (self.parse_ty()) {
+                    case some(value) => { ty = value; }
+                    case none => { return MirFuncStep { succeeded: false, next: start }; }
+                }
+                var reg = 0;
+                match (self.reg()) {
+                    case some(value) => { reg = value; }
+                    case none => { return MirFuncStep { succeeded: false, next: start }; }
+                }
+                params.push(mir::MirParam { reg: reg, ty: ty, name: "" });
+                self.skip_ws();
+                if (self.eat_char(",")) {
+                    continue;
+                }
+                more = false;
+            }
+        }
+        if (!self.expect_char(")", "expected `)` in `.func` header")) {
+            return MirFuncStep { succeeded: false, next: start };
+        }
+        if (!self.expect_arrow()) {
+            return MirFuncStep { succeeded: false, next: start };
+        }
+        var ret_ty = mir::MirTy::MUnit;
+        match (self.parse_ty()) {
+            case some(value) => { ret_ty = value; }
+            case none => { return MirFuncStep { succeeded: false, next: start }; }
+        }
+        if (!self.expect_char("{", "expected `{` in `.func` header")) {
+            return MirFuncStep { succeeded: false, next: start };
+        }
+        self.skip_ws();
+        if (!self.eof()) {
+            self.fail("unexpected trailing text in `.func` header");
+            return MirFuncStep { succeeded: false, next: start };
+        }
+
+        var blocks: [mir::MirBlock] = [];
+        var locals: [mir::MirLocal] = [];
+        var has_block = false;
+        var terminated = false;
+        var block = mir::MirBlock {
+            label: 0,
+            instrs: [],
+            term: mir::MirTerm::TUnreachable,
+        };
+        var has_span = false;
+        var span = ast::span_new(0, 0, 0, 0);
+        var closed = false;
+        var index = start;
+        while (index < raw_lines.len()) {
+            let raw = strip_cr(raw_lines[index]);
+            let number = index + 1;
+            index = index + 1;
+            let trimmed = raw.trim();
+            if (trimmed == "") {
+                continue;
+            }
+            if (trimmed == "}") {
+                closed = true;
+                break;
+            }
+            if (trimmed.starts_with(".local ")) {
+                self.load_line(drop_first_chars(trimmed, 7), number);
+                var slot_value = 0;
+                match (self.slot()) {
+                    case some(value) => { slot_value = value; }
+                    case none => { return MirFuncStep { succeeded: false, next: index }; }
+                }
+                if (!self.expect_char(":", "expected `:` in `.local` directive")) {
+                    return MirFuncStep { succeeded: false, next: index };
+                }
+                var local_ty = mir::MirTy::MUnit;
+                match (self.parse_ty()) {
+                    case some(value) => { local_ty = value; }
+                    case none => { return MirFuncStep { succeeded: false, next: index }; }
+                }
+                self.skip_ws();
+                var name = "";
+                if (self.eat_char(";")) {
+                    name = self.rest().trim();
+                } else if (!self.eof()) {
+                    self.fail("unexpected text in `.local` directive");
+                    return MirFuncStep { succeeded: false, next: index };
+                }
+                locals.push(mir::MirLocal { slot: slot_value, ty: local_ty, name: name });
+                continue;
+            }
+            if (trimmed.ends_with(":") && trimmed.starts_with("bb")) {
+                let body = drop_first_chars(drop_last_char(trimmed), 2);
+                var label = 0;
+                var label_ok = true;
+                if (body == "") {
+                    label_ok = false;
+                } else {
+                    match (body.parse_int()) {
+                        case some(value) => {
+                            if (value < 0) { label_ok = false; } else { label = value; }
+                        }
+                        case none => { label_ok = false; }
+                    }
+                }
+                if (!label_ok) {
+                    self.line_no = number;
+                    self.fail("invalid block label `" + drop_last_char(trimmed) + "`");
+                    return MirFuncStep { succeeded: false, next: index };
+                }
+                if (has_block) {
+                    if (!terminated) {
+                        self.line_no = number;
+                        self.fail("block bb" + block.label.to_string() + " has no terminator");
+                        return MirFuncStep { succeeded: false, next: index };
+                    }
+                    blocks.push(block);
+                }
+                block = mir::MirBlock {
+                    label: label,
+                    instrs: [],
+                    term: mir::MirTerm::TUnreachable,
+                };
+                has_block = true;
+                terminated = false;
+                continue;
+            }
+            if (!has_block) {
+                self.line_no = number;
+                self.fail("instruction outside a basic block");
+                return MirFuncStep { succeeded: false, next: index };
+            }
+            if (terminated) {
+                self.line_no = number;
+                self.fail("text after the terminator of block bb" + block.label.to_string());
+                return MirFuncStep { succeeded: false, next: index };
+            }
+            self.load_line(trimmed, number);
+            let first = self.peek_word();
+            if (first == "br" || first == "cond_br" || first == "switch"
+                || first == "return" || first == "unreachable") {
+                var term_opt: mir::MirTerm? = none;
+                match (self.parse_term()) {
+                    case some(term_value) => { term_opt = some(term_value); }
+                    case none => { return MirFuncStep { succeeded: false, next: index }; }
+                }
+                self.skip_ws();
+                if (!self.eof()) {
+                    self.fail("unexpected trailing text after terminator");
+                    return MirFuncStep { succeeded: false, next: index };
+                }
+                match (term_opt) {
+                    case some(term_value) => {
+                        block.term = term_value;
+                        terminated = true;
+                    }
+                    case none => { return MirFuncStep { succeeded: false, next: index }; }
+                }
+                continue;
+            }
+            let instr_opt = self.parse_instr();
+            match (instr_opt) {
+                case some(instr) => {
+                    self.skip_ws();
+                    if (!self.eof()) {
+                        self.fail("unexpected trailing text `" + self.rest() + "`");
+                        return MirFuncStep { succeeded: false, next: index };
+                    }
+                    match (instr) {
+                        case ISourceLoc(span_value) => {
+                            if (!has_span) {
+                                span = span_value;
+                                has_span = true;
+                            }
+                        }
+                        default => {}
+                    }
+                    block.instrs.push(instr);
+                }
+                case none => { return MirFuncStep { succeeded: false, next: index }; }
+            }
+        }
+        if (!closed) {
+            self.line_no = header_line;
+            self.fail("function `" + symbol + "` is missing its closing `}`");
+            return MirFuncStep { succeeded: false, next: index };
+        }
+        if (has_block) {
+            if (!terminated) {
+                self.line_no = header_line;
+                self.fail("block bb" + block.label.to_string() + " has no terminator");
+                return MirFuncStep { succeeded: false, next: index };
+            }
+            blocks.push(block);
+        }
+        if (blocks.len() == 0) {
+            self.line_no = header_line;
+            self.fail("function `" + symbol + "` has no basic blocks");
+            return MirFuncStep { succeeded: false, next: index };
+        }
+        self.program.functions.push(mir::MirFunction {
+            symbol: symbol,
+            params: params,
+            ret: ret_ty,
+            blocks: blocks,
+            locals: locals,
+            span: span,
+            export: export,
+        });
+        return MirFuncStep { succeeded: true, next: index };
+    }
+}
+
+fn drop_last_n_chars(text: String, count: Int) -> String {
+    let chars = text.chars();
+    var limit = chars.len() - count;
+    if (limit < 0) { limit = 0; }
+    var out = "";
+    var i = 0;
+    while (i < limit) {
+        out = out + chars[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+fn trim_colon(text: String) -> String {
+    return drop_last_char(text);
+}
+
+fn string_symbol_index(name: String) -> Int {
+    if (!name.starts_with(".Lstr")) {
+        return -1;
+    }
+    let digits = drop_first_chars(name, 5);
+    match (digits.parse_int()) {
+        case some(value) => { return value; }
+        case none => { return -1; }
+    }
+}

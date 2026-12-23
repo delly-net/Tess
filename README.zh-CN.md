@@ -147,7 +147,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\verify.ps1
 | 命令 | 说明 |
 | --- | --- |
 | `tessrc check <file\|dir>` | 词法、语法与语义检查。`--syntax-only` 停在语法阶段；`--diagnostics=json` 输出 JSON Lines。 |
-| `tessrc build <file>` | 经 MIR 与自研 x86-64 后端编译为原生可执行文件（Linux x86-64 由 `tessrc link` + `libtessrt.a` 链接；Windows x86-64 自 M22M 起由 `tessrc link` + `tessrt.lib` 链接，`tessrc link` 也可输出 PE/COFF 可执行文件与 DLL）。支持 `-o`、`--emit-mir`、`--emit-asm`、`--emit-obj`、`--no-link`、`--debug`、`--json-errors`、`--link-object`；遗留 `--link-arg` 被自研链接器以 `E4020` 拒绝。 |
+| `tessrc build <file>` | 经 MIR 与自研 x86-64 后端编译为原生可执行文件（Linux x86-64 由 `tessrc link` + `libtessrt.a` 链接；Windows x86-64 自 M22M 起由 `tessrc link` + `tessrt.lib` 链接，`tessrc link` 也可输出 PE/COFF 可执行文件与 DLL）。支持 `-o`、`--emit-mir`、`--emit-asm`、`--emit-obj`、`--no-link`、`--debug`、`--json-errors`、`--link-object`；遗留 `--link-arg` 被自研链接器以 `E4020` 拒绝。自 v0.6.3 起 `build` 也接受 `.mir`（mir-v1）中间表示文件：严格解析并校验后直接经后端生成可执行文件（支持 `--emit-asm`/`--emit-obj`/`--no-link`），解析或校验失败以退出码 2 结束且不落半成品产物；自举 `tessc build` 同步支持。 |
 | `tessrc check --lib [--manifest <path>]` | 校验 `tess.toml` 导出清单与 FFI 安全签名，不产出代码。 |
 | `tessrc build --lib [--manifest <path>] [-o <dir>]` | 构建 C ABI 共享库（`.dll`/`.so`/`.dylib`），并生成 `<name>.h` 与 `<name>.tessabi.json` 契约。 |
 | `tessrc build --plugin-mode=dynamic\|static <file>` | 构建宿主：`dynamic` 产 exe + 插件库并惰性加载，`static` 把插件源码编入单个 exe；CLI 覆盖 `[build] plugin-mode`，默认 `dynamic`。 |

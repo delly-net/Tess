@@ -858,6 +858,18 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
     if options.lib {
         return run_build_lib(options);
     }
+    if paths.len() == 1
+        && Path::new(&paths[0])
+            .extension()
+            .and_then(|ext| ext.to_str())
+            == Some("mir")
+    {
+        let mir_path = PathBuf::from(&paths[0]);
+        if !mir_path.is_file() {
+            return Err(format!("not a source file: {}", mir_path.display()));
+        }
+        return run_build_mir(&mir_path, options);
+    }
     let source_path = single_source(paths)?;
     let roots = stdlib_roots(options)?;
     let Some(mut checked) = load_and_check(&source_path, options, &roots)? else {
@@ -1013,6 +1025,101 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
             Ok(1)
         }
         Err(BuildError::Message(message)) => Err(message),
+    }
+}
+
+/// v0.6.3: `build <file.mir>` compiles a mir-v1 intermediate representation
+/// file through the self-hosted backend without running the frontend.
+///
+/// Parsing, MIR verification and backend/toolchain failures are reported on
+/// stderr and exit with status 2; no partial object or executable is written.
+fn run_build_mir(source_path: &Path, options: &Options) -> Result<u8, String> {
+    if options.emit_mir {
+        return Err("E4020: `--emit-mir` is not supported for `.mir` inputs".to_string());
+    }
+    if options.manifest.is_some() || options.plugin_mode.is_some() {
+        return Err("E4020: manifests and plugins are not supported for `.mir` inputs".to_string());
+    }
+    if options.debug {
+        return Err("E4020: `--debug` is not supported for `.mir` inputs".to_string());
+    }
+    let host_target = crate::plugin::target_triple();
+    if let Some(target) = &options.target {
+        if target != host_target {
+            return Err(format!(
+                "E4020: `.mir` builds target the host `{host_target}` only (requested `{target}`)"
+            ));
+        }
+    }
+    if options.no_link && !options.emit_asm && !options.emit_obj {
+        return Err(
+            "`--no-link` requires `--emit-asm` or `--emit-obj` for `.mir` inputs".to_string(),
+        );
+    }
+    let source = fs::read_to_string(source_path)
+        .map_err(|err| format!("cannot read {}: {err}", source_path.display()))?;
+    let module = crate::mir::parse::parse_program(&source)
+        .map_err(|message| format!("{}: {message}", source_path.display()))?;
+    let errors = module.verify();
+    if !errors.is_empty() {
+        let mut message = format!(
+            "{}: MIR verification failed ({} error(s)):",
+            source_path.display(),
+            errors.len()
+        );
+        for error in errors.iter().take(20) {
+            message.push_str("\n  ");
+            message.push_str(&error.to_string());
+        }
+        return Err(message);
+    }
+
+    let output = options
+        .output
+        .clone()
+        .unwrap_or_else(|| default_output(source_path));
+    let empty_plugins = PluginContext {
+        mode: None,
+        specs: Vec::new(),
+        externs: HashMap::new(),
+        manifest_dir: None,
+    };
+    let mut build_options = codegen_options(options, source_path, &HashMap::new(), &empty_plugins);
+    if !options.no_link {
+        build_options.runtime_archive = Some(ensure_runtime_archive(options)?);
+    }
+
+    if options.emit_obj {
+        let object_path = output.with_extension(crate::obj::ObjectFormat::host().extension());
+        codegen::emit_object_file_from_mir(&module, &object_path, &build_options)
+            .map_err(build_error_message)?;
+        println!("emitted {}", object_path.display());
+    }
+    if options.no_link {
+        if options.emit_asm && !options.emit_obj {
+            let asm_path = output.with_extension("s");
+            codegen::emit_assembly_file_from_mir(&module, &asm_path, &build_options)
+                .map_err(build_error_message)?;
+            println!("emitted {}", asm_path.display());
+        }
+        return Ok(0);
+    }
+    match codegen::build_executable_from_mir(&module, &output, options.emit_asm, &build_options) {
+        Ok(output) => {
+            println!("built {}", output.display());
+            Ok(0)
+        }
+        Err(error) => Err(build_error_message(error)),
+    }
+}
+
+fn build_error_message(error: BuildError) -> String {
+    match error {
+        BuildError::Diagnostics(diagnostics) => diagnostics
+            .first()
+            .map(|diagnostic| format!("{}: {}", diagnostic.code, diagnostic.message))
+            .unwrap_or_else(|| "code generation failed".to_string()),
+        BuildError::Message(message) => message,
     }
 }
 
@@ -2692,7 +2799,7 @@ fn print_help() {
            tessrc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
            tessrc build [-o <output>] [--link-object <path>]... [--emit-asm] [--emit-mir] [--emit-obj]
                        [--no-link] [--rebuild-runtime] [--debug] [--json-errors] [--manifest <path>]
-                       [--plugin-mode=dynamic|static] <file.tess>
+                       [--plugin-mode=dynamic|static] <file.tess|file.mir>
            tessrc run [--debug] [--json-errors] [--manifest <path>]
                      [--plugin-mode=dynamic|static] <file.tess> [-- <program args>...]
            tessrc test [--format=tap|json] <file-or-directory>...

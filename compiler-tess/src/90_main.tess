@@ -18,6 +18,7 @@ import "87_plugin.tess" as plug;
 import "88_cdylib.tess" as cdl;
 import "89_bridge.tess" as brg;
 import "100_mir.tess" as mir;
+import "105_mir_parse.tess" as mirparse;
 import "110_lower.tess" as lower;
 import "120_target.tess" as target;
 import "130_asm.tess" as asm;
@@ -284,7 +285,25 @@ pub fn with_exe(path: String) -> String {
 }
 
 pub fn default_output(path: String) -> String {
-    return with_exe(strip_tess_suffix(path));
+    return with_exe(strip_input_suffix(path));
+}
+
+pub fn strip_input_suffix(path: String) -> String {
+    if (path.ends_with(".tess")) {
+        return strip_tess_suffix(path);
+    }
+    if (path.ends_with(".mir")) {
+        let chars = path.chars();
+        var limit = chars.len() - 4;
+        var out = "";
+        var i = 0;
+        while (i < limit) {
+            out = out + chars[i];
+            i = i + 1;
+        }
+        return out;
+    }
+    return path;
 }
 
 /// M23A: `<output-stem>.mir`, matching the reference compiler's
@@ -647,6 +666,139 @@ pub fn analyze_obj_root(
             return false;
         }
     }
+}
+
+/// v0.6.3: write the host object (ELF64 on Linux, COFF x64 on Windows) for an
+/// emitted assembly text. Returns an empty string on success or an error.
+pub fn write_host_object(assembled: String, obj_path: String) -> String {
+    var object = obj::obj_error("");
+    if (host_target_triple() == "x86_64-pc-windows-msvc") {
+        object = obj::write_coff(assembled);
+    } else {
+        object = obj::write_elf(assembled);
+    }
+    if (object.error != "") {
+        return object.error;
+    }
+    match (fs::write_bytes(obj_path, object.bytes)) {
+        case ok(_) => { return ""; }
+        case err(error) => {
+            return "cannot write " + obj_path + ": " + error.message;
+        }
+    }
+    return "";
+}
+
+/// v0.6.3: compile a mir-v1 `.mir` file through the self-hosted backend.
+///
+/// Returns the process exit code: parse errors, MIR verification failures,
+/// target mismatches and unsupported options exit with status 2 and write no
+/// partial artifact; a link failure exits with status 1 (matching the regular
+/// build path).
+pub fn build_mir_file(
+    path: String,
+    output: String,
+    emit_asm: Bool,
+    emit_obj: Bool,
+    no_link: Bool,
+    link_args: [String],
+) -> Int {
+    if (!fs::exists(path)) {
+        eprintln("tessc: path not found: " + path);
+        return 2;
+    }
+    var source = "";
+    match (fs::read_text(path)) {
+        case ok(text) => { source = text; }
+        case err(error) => {
+            eprintln(format("tessc: cannot read {}: {}", path, error.message));
+            return 2;
+        }
+    }
+    let parsed = mirparse::mir_parse_program(source);
+    if (!parsed.succeeded) {
+        eprintln("tessc: " + path + ": " + parsed.error);
+        return 2;
+    }
+    let errors = mir::mir_verify(parsed.program);
+    if (errors.len() > 0) {
+        eprintln("tessc: " + path + ": MIR verification failed ("
+            + errors.len().to_string() + " error(s)):");
+        var i = 0;
+        while (i < errors.len() && i < 20) {
+            eprintln("tessc:   " + errors[i]);
+            i = i + 1;
+        }
+        return 2;
+    }
+    if (parsed.program.target != host_target_triple()) {
+        eprintln("tessc: E4020: `.mir` target `" + parsed.program.target
+            + "` does not match the host target `" + host_target_triple() + "`");
+        return 2;
+    }
+    if (no_link && !emit_asm && !emit_obj) {
+        eprintln("tessc: `--no-link` requires `--emit-asm` or `--emit-obj` for `.mir` inputs");
+        return 2;
+    }
+    if (!no_link && link_args.len() > 0) {
+        eprintln("tessc: E4020: the bootstrap build path does not accept --link-arg; use --emit-obj --no-link (M23C)");
+        return 2;
+    }
+    var target = output;
+    if (target == "") {
+        target = default_output(path);
+    }
+    target = with_exe(target);
+    let emitted = asm::emit_program_with_source(parsed.program, false, false, path);
+    if (emitted.errors.len() > 0) {
+        var e = 0;
+        while (e < emitted.errors.len()) {
+            eprintln("tessc: " + emitted.errors[e]);
+            e = e + 1;
+        }
+        return 2;
+    }
+    if (emit_asm) {
+        let asm_path = asm_output_path(target);
+        match (fs::write_text(asm_path, emitted.text)) {
+            case ok(_) => { print("emitted " + asm_path + "\n"); }
+            case err(error) => {
+                eprintln(format("tessc: cannot write {}: {}", asm_path, error.message));
+                return 2;
+            }
+        }
+    }
+    var object_ready = false;
+    let obj_path = obj_output_path(target);
+    if (emit_obj) {
+        let write_error = write_host_object(emitted.text, obj_path);
+        if (write_error != "") {
+            eprintln("tessc: " + write_error);
+            return 2;
+        }
+        print("emitted " + obj_path + "\n");
+        object_ready = true;
+    }
+    if (no_link) {
+        return 0;
+    }
+    if (!object_ready) {
+        let write_error = write_host_object(emitted.text, obj_path);
+        if (write_error != "") {
+            eprintln("tessc: " + write_error);
+            return 2;
+        }
+    }
+    var allow_imports: [ExternImportBind] = [];
+    let linked = link_with_tess_link(obj_path, target, allow_imports);
+    if (!emit_obj) {
+        remove_if_exists(obj_path);
+    }
+    if (!linked) {
+        return 1;
+    }
+    print("built " + target + "\n");
+    return 0;
 }
 
 /// M23D third slice: lower a host program for the self-hosted plugin bridge.
@@ -1791,7 +1943,7 @@ pub fn usage() -> Unit {
     print("\n");
     print("Commands:\n");
     print("  check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...\n");
-    print("  build [-o <output>] [--link-arg <arg>]... [--emit-mir] [--emit-asm] [--emit-obj] [--no-link] [--debug] [--json-errors] <file.tess>\n");
+    print("  build [-o <output>] [--link-arg <arg>]... [--emit-mir] [--emit-asm] [--emit-obj] [--no-link] [--debug] [--json-errors] <file.tess|file.mir>\n");
     print("  run   [-o <output>] [--link-arg <arg>]... [--debug] [--json-errors] <file.tess> [-- <program args>...]\n");
     print("  test  [--format=tap|json] <file-or-directory>...\n");
     print("  fmt   [--check] <file-or-directory>...\n");
@@ -2144,6 +2296,32 @@ pub fn main() -> Unit {
         if (no_link && !emit_mir && !emit_asm && !emit_obj) {
             eprintln("tessc: `--no-link` requires `--emit-mir`, `--emit-asm` or `--emit-obj`");
             cli::exit(2);
+            return;
+        }
+        if (path.ends_with(".mir")) {
+            if (debug) {
+                eprintln("tessc: E4020: `--debug` is not supported for `.mir` inputs");
+                cli::exit(2);
+                return;
+            }
+            if (emit_mir) {
+                eprintln("tessc: E4020: `--emit-mir` is not supported for `.mir` inputs");
+                cli::exit(2);
+                return;
+            }
+            if (manifest != "" || plugin_mode != "") {
+                eprintln("tessc: E4020: manifests and plugins are not supported for `.mir` inputs");
+                cli::exit(2);
+                return;
+            }
+            if (target != "" && target != host_target_triple()) {
+                eprintln("tessc: E4020: `.mir` builds target the host `" + host_target_triple()
+                    + "` only (requested `" + target + "`)");
+                cli::exit(2);
+                return;
+            }
+            let code = build_mir_file(path, output, emit_asm, emit_obj, no_link, link_args);
+            cli::exit(code);
             return;
         }
         var setup = plugin_setup(manifest_path, manifest != "", plugin_mode, json, digest, roots, link_args, emit_asm, true);

@@ -16,6 +16,7 @@ Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/gr
   - 内置：`print`/`eprint`/`eprintln`/`format`/`panic`/`assert`；String 方法 `len`/`contains`/`starts_with`/`ends_with`/`trim`/`to_upper`/`to_lower`/`to_string`；M5 增加 `String + String` 拼接与 `chars()`。
   - 运行时：`String` 采用 ARC 引用计数 + 值语义；编译器在作用域退出、重赋值、`return`/`break`/`continue` 处插入 retain/release。
   - `tessrc build` 产出原生可执行文件，`tessrc run` 构建后运行并透传退出码；旧 `tess` 别名二进制已移除。
+- **v0.6.3 `.mir` 构建输入**：新增 `src/mir/parse.rs`（mir-v1 文本解析器，与 `MirProgram::render` 互逆）并在 `codegen.rs`/`cli.rs` 接入 `tessrc build <file.mir>`：解析→MIR 校验→目标一致性检查→后端汇编/目标文件/链接，支持 `-o`/`--emit-asm`/`--emit-obj`/`--no-link`/`--link-object`/`--json-errors`；解析或校验失败以退出码 2 结束且不写半成品产物；`--debug`/`--emit-mir`/插件/清单输入显式拒绝（`E4020`）。同时修正 `.mir` 打印的字符串池编号（`str(.LstrN)` 与排序后的 `.string` 表一致），使渲染→解析→再渲染逐字节往返。
 - **M18 目标无关 MIR（v0.5 初始切片）**：新增 `mir`（`MirTy`、基本块、SSA 虚拟寄存器、终结符与确定性 `.mir` 文本）、`mir::verify`（定义支配、基本块终结、跳转目标、操作数类型与调用签名）与 `lower`（AST→MIR）。`tessrc build --emit-mir` 先写 `<output>.mir` 再继续既有流程；`--no-link` 在最高请求产物处停止。
   - 降级覆盖：非泛型函数与 impl 方法、标量/`String`/数组/结构体/枚举、`let`/`var`/赋值/复合赋值、`if`/`while`/`for`（区间与数组）、`match`（字面量、`none`、变体与单载荷绑定）、字段/索引、一元/二元运算、`as` 转换、数组/结构体字面量、引用 `&x`。
   - 泛型自由函数按调用点实参类型推断并单态化（`tess_fn_<name>__<sanitized args>`，程序级去重、深度优先前序追加），trait 方法按具体 `impl` 静态派发；`?` 传播与非捕获闭包已支持。尚未覆盖：捕获外层变量的闭包、泛型 `impl` 方法与泛型 trait 默认方法（报 `E4008`，不做静默降级）。

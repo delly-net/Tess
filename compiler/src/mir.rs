@@ -656,8 +656,10 @@ impl MirProgram {
         out.push_str(&self.target);
         out.push_str("\n\n");
 
-        // String pool: de-duplicated and sorted by content.
-        let mut strings: BTreeMap<&str, usize> = BTreeMap::new();
+        // String pool: de-duplicated and sorted by content. The symbol index
+        // (`str(.LstrN)`) must match the sorted `.string` listing, so assign
+        // indices after sorting rather than in first-use order.
+        let mut collected: BTreeMap<&str, ()> = BTreeMap::new();
         for function in &self.functions {
             for block in &function.blocks {
                 for instr in &block.instrs {
@@ -666,12 +668,17 @@ impl MirProgram {
                         ..
                     } = instr
                     {
-                        let next = strings.len();
-                        strings.entry(text.as_str()).or_insert(next);
+                        collected.insert(text.as_str(), ());
                     }
                 }
             }
         }
+        let strings: BTreeMap<&str, usize> = collected
+            .keys()
+            .copied()
+            .enumerate()
+            .map(|(index, text)| (text, index))
+            .collect();
         if !strings.is_empty() {
             for (index, (text, _)) in strings.iter().enumerate() {
                 out.push_str(&format!(".string .Lstr{index} = {}\n", quote_string(text)));
@@ -1011,6 +1018,7 @@ fn escape_char(ch: char) -> String {
     }
 }
 
+pub mod parse;
 pub mod verify;
 
 #[cfg(test)]

@@ -941,7 +941,7 @@ pub fn mir_render(program: MirProgram) -> String {
     let functions = sorted_functions(program.functions);
     var f = 0;
     while (f < functions.len()) {
-        parts.push(render_function(functions[f], strings));
+        parts.push(render_function(functions[f], sorted_strings));
         if (f + 1 < functions.len()) {
             parts.push("\n");
         }
