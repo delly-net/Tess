@@ -2,17 +2,17 @@
 <html lang="zh-CN">
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=gbk">
-<title>1. 快速开始 - Tess 开发手册（v0.6.1）</title>
+<title>1. 快速开始 - Tess 开发手册（v0.6.6）</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="nav"><a href="index.html">目录</a>　|　<a href="ch02.html">2. Tess 语言定位与设计原则 &rarr;</a></div>
-<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.1）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 1 / 15 章</div></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.6）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 1 / 15 章</div></div>
 <h1><a name="1-快速开始"></a>1. 快速开始</h1>
 <h2><a name="11-获取-tessc"></a>1.1 获取 tessc</h2>
 <p>Tess 工具链随发行包安装（Windows MSI 安装包或 Linux <code>.deb</code> 包）。安装后确认 <code>tessc</code> 可执行：</p>
 <pre><code class="language-bash">tessc --version
-# tessc 0.6.1 (M0-M17 toolchain)</code></pre>
+# tessc 0.6.6 (M0-M17 toolchain)</code></pre>
 <p>运行时会用到 <code>tess-link</code> 链接器与 Tess runtime 归档（<code>libtessrt.a</code> / <code>tessrt.lib</code>），发行包安装脚本已配置好对应环境变量；如果自行放置这些文件，可用下表环境变量显式指定：</p>
 <table><thead><tr><th>环境变量</th><th>作用</th></tr></thead><tbody><tr><td><code>TESS_LINK</code></td><td>指定 <code>tess-link</code> 可执行文件路径</td></tr><tr><td><code>TESS_RUNTIME_ARCHIVE</code></td><td>指定 runtime 归档（<code>libtessrt.a</code> 或 <code>tessrt.lib</code>）路径</td></tr><tr><td><code>TESS_RUNTIME_DIR</code></td><td>指定 runtime 目录</td></tr><tr><td><code>TESS_STDLIB</code></td><td>指定标准库根目录</td></tr><tr><td><code>TESS_LLDB_DAP</code></td><td>指定 <code>tessc dap</code> 使用的 <code>lldb-dap</code> 路径</td></tr></tbody></table>
 <h2><a name="12-第一个程序"></a>1.2 第一个程序</h2>

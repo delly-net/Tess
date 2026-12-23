@@ -2,12 +2,12 @@
 <html lang="zh-CN">
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=gbk">
-<title>14. 完整示例程序集 - Tess 开发手册（v0.6.1）</title>
+<title>14. 完整示例程序集 - Tess 开发手册（v0.6.6）</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="nav"><a href="ch13.html">&larr; 13. 诊断与排障</a>　|　<a href="index.html">目录</a>　|　<a href="ch15.html">15. 附录：AI 与人类速查 &rarr;</a></div>
-<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.1）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 14 / 15 章</div></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.6）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 14 / 15 章</div></div>
 <h1><a name="14-完整示例程序集"></a>14. 完整示例程序集</h1>
 <h2><a name="141-hello-cli"></a>14.1 Hello CLI</h2>
 <pre><code class="language-tess">fn main() -&gt; Unit {
@@ -194,6 +194,95 @@ fn main() -&gt; Unit {
     return;
 }</code></pre>
 <pre><code class="language-bash">tessc run pid.tess        # 输出 true（Linux x86-64；Windows 见 12.5 节示例）</code></pre>
+<h2><a name="1410-第三方库调用windows--linux"></a>14.10 第三方库调用（Windows / Linux）</h2>
+<p>在 <code>extern</code> 与 <code>fn</code> 之间写库名，即可绑定第三方 <code>.dll</code>/<code>.so</code>（v0.6.2）。</p>
+<p>Windows x86-64（<code>user32.dll</code>）：</p>
+<pre><code class="language-tess">extern fn GetCurrentProcessId() -&gt; Int;
+extern "user32.dll" fn GetDoubleClickTime() -&gt; Int;
+
+fn main() -&gt; Unit {
+    var pid: Int = 0;
+    var ticks: Int = 0;
+    unsafe {
+        pid = GetCurrentProcessId();
+        ticks = GetDoubleClickTime();
+    };
+    print(format("{} {}", pid &gt; 0, ticks &gt; 0));
+    return;
+}</code></pre>
+<pre><code class="language-bash">tessc run user32.tess     # 输出 true true（Windows x86-64；需可定位 user32.dll）</code></pre>
+<p>Linux x86-64（<code>libm.so.6</code>）：</p>
+<pre><code class="language-tess">extern fn getpid() -&gt; Int;
+extern "libm.so.6" fn cos(x: Float64) -&gt; Float64;
+
+fn main() -&gt; Unit {
+    var pid: Int = 0;
+    var value: Float64 = 0.0;
+    unsafe {
+        pid = getpid();
+        value = cos(0.0);
+    };
+    print(format("{} {}", pid &gt; 0, value &gt; 0.9));
+    return;
+}</code></pre>
+<pre><code class="language-bash">tessc run libm.tess       # 输出 true true（Linux x86-64；需可定位 libm.so.6）</code></pre>
+<p>第三方库需位于系统加载器搜索路径（Windows 可执行文件目录/PATH，Linux 默认库目录/<code>LD_LIBRARY_PATH</code>）；Linux 产物不写 RPATH，库名不能带路径（否则报 <code>E9009</code>）。</p>
+<h2><a name="1411-中间表示与-mb-复用构建v063--v065"></a>14.11 中间表示与 <code>.mb</code> 复用构建（v0.6.3 / v0.6.5）</h2>
+<pre><code class="language-bash"># 1. 从源码导出 MIR 文本与二进制压缩容器
+tessc build --emit-mir --no-link hello.tess    # hello.mir
+tessc build --emit-mb --no-link hello.tess     # hello.mb
+
+# 2. 直接用 MIR / .mb 编译（不经过前端）
+tessc build hello.mir -o hello_from_mir
+tessc build hello.mb  -o hello_from_mb
+
+# 3. 也可以只产出汇编或目标文件
+tessc build hello.mb --emit-asm --no-link      # 产出 hello.s
+tessc build hello.mb --emit-obj --no-link      # 产出 hello.o / hello.obj</code></pre>
+<ul>
+<li><code>.mir</code> 与 <code>.mb</code> 解码后的文本严格 1:1 对映，两种输入生成的程序行为一致。</li>
+<li>文件头的 <code>.target</code> 必须与 <code>--target</code>（默认宿主）一致，否则 <code>E4020</code>；<code>--emit-mir</code>/<code>--emit-mb</code>/<code>--debug</code>/清单/插件选项对 MIR 输入不可用（<code>E4020</code>）。</li>
+<li>容器损坏或 MIR 校验失败时退出码为 <code>2</code>，不会留下半成品可执行文件。</li>
+</ul>
+<h2><a name="1412-交叉编译到另一操作系统v064"></a>14.12 交叉编译到另一操作系统（v0.6.4）</h2>
+<pre><code class="language-bash">tessc targets                                    # 查看目标三元组与宿主标记
+tessc build --target x86_64-pc-windows-msvc -o build/hello.exe hello.tess   # 在 Linux 上编出 Windows 可执行文件
+tessc build --target x86_64-unknown-linux-gnu -o build/hello hello.tess     # 在 Windows 上编出 Linux 可执行文件
+
+# 为交叉目标准备 runtime 归档
+tessc build-runtime --target x86_64-pc-windows-msvc -o tessrt.lib
+tessc build-runtime --target x86_64-unknown-linux-gnu -o libtessrt.a</code></pre>
+<ul>
+<li>交叉产物按目标格式输出：Linux 为 ELF64（<code>.o</code>），Windows 为 PE32+ / COFF（<code>.exe</code>、<code>.obj</code>）。</li>
+<li><code>run</code> / <code>test</code> / <code>build --lib</code> 与插件桥接仅支持宿主目标；在非宿主目标上使用会报 <code>E4020</code>（退出码 <code>2</code>）。</li>
+<li>交叉产物需复制到目标系统上运行验证。</li>
+</ul>
+<h2><a name="1413-tlb-预构建插件库v066"></a>14.13 <code>.tlb</code> 预构建插件库（v0.6.6）</h2>
+<p>项目布局：</p>
+<pre><code class="language-text">project/
+├── tess.toml
+├── host.tess
+└── math/
+    └── src/math.tess</code></pre>
+<p>首次构建（源码 + 契约）：</p>
+<pre><code class="language-toml">[build]
+plugin-mode = "dynamic"
+
+[plugins.math]
+abi = "math.tessabi.json"
+source = "math/src/math.tess"</code></pre>
+<pre><code class="language-bash">tessc build --plugin-mode=dynamic host.tess
+# 产出 dist/math/math.tlb、dist/math/math.tessabi.json、dist/math/math.h
+# 以及 dist/math/&lt;target&gt;/math.dll（或 .so）</code></pre>
+<p>改为只引用预构建 <code>.tlb</code>（不再需要 <code>source</code> 与 <code>abi</code>）：</p>
+<pre><code class="language-toml">[plugins.math]
+tlb = "dist/math/math.tlb"</code></pre>
+<pre><code class="language-bash">tessc build --plugin-mode=dynamic host.tess   # 由 .tlb 的 plugin.mb 生成动态库，宿主惰性加载
+tessc build --plugin-mode=static host.tess    # 解包 .tlb 内全部 .tess 源码，与宿主编成单个可执行文件</code></pre>
+<ul>
+<li><code>.tlb</code> 内含 <code>tlb.json</code>、<code>math.tessabi.json</code>、<code>math.h</code>、<code>plugin.mb</code> 与 <code>src/</code> 下全部源码，是确定性 STORE zip。</li>
+<li><code>.tlb</code> 损坏、目标不匹配或缺文件时报 <code>E9007</code>，不落半成品产物。</li>
+</ul>
 <hr>
 <div class="nav nav-bottom"><a href="ch13.html">&larr; 13. 诊断与排障</a>　|　<a href="index.html">目录</a>　|　<a href="ch15.html">15. 附录：AI 与人类速查 &rarr;</a></div>
 </body>

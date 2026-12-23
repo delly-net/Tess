@@ -2,19 +2,19 @@
 <html lang="zh-CN">
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=gbk">
-<title>9. 使用 tessc 编译与工具链 - Tess 开发手册（v0.6.1）</title>
+<title>9. 使用 tessc 编译与工具链 - Tess 开发手册（v0.6.6）</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="nav"><a href="ch08.html">&larr; 8. 内存与执行模型</a>　|　<a href="index.html">目录</a>　|　<a href="ch10.html">10. 多文件项目与模块 &rarr;</a></div>
-<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.1）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 9 / 15 章</div></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.6）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 9 / 15 章</div></div>
 <h1><a name="9-使用-tessc-编译与工具链"></a>9. 使用 tessc 编译与工具链</h1>
 <h2><a name="91-命令总览"></a>9.1 命令总览</h2>
-<pre><code class="language-text">tessc &lt;check|build|run|test|fmt|doc|dap|abi|stdlib|build-runtime&gt; [选项] &lt;文件...&gt;
+<pre><code class="language-text">tessc &lt;check|build|run|test|fmt|doc|dap|abi|stdlib|build-runtime|targets&gt; [选项] &lt;文件...&gt;
 tessc -h | --help
 tessc -V | --version</code></pre>
-<table><thead><tr><th>子命令</th><th>作用</th><th>典型用法</th></tr></thead><tbody><tr><td><code>check</code></td><td>词法、语法、语义检查，不产出代码</td><td><code>tessc check src/main.tess</code></td></tr><tr><td><code>build</code></td><td>编译为原生可执行文件（或共享库）</td><td><code>tessc build -o hello hello.tess</code></td></tr><tr><td><code>run</code></td><td>编译并立即运行，透传程序参数与退出码</td><td><code>tessc run hello.tess -- arg1 arg2</code></td></tr><tr><td><code>test</code></td><td>编译并运行 <code>test</code> 块（默认 TAP）</td><td><code>tessc test --format=json tests/</code></td></tr><tr><td><code>fmt</code></td><td>按唯一规范格式格式化源码</td><td><code>tessc fmt src/</code>、<code>tessc fmt --check src/</code></td></tr><tr><td><code>doc</code></td><td>从 <code>///</code> 注释生成 Markdown/HTML API 文档</td><td><code>tessc doc --format=md -o docs/ src/</code></td></tr><tr><td><code>dap</code></td><td>以 DAP 在 stdio 上提供调试服务</td><td><code>tessc dap hello.tess -- arg1</code></td></tr><tr><td><code>abi</code></td><td>ABI 清单校验与差异比较</td><td><code>tessc abi verify out/tess_clib.tessabi.json</code></td></tr><tr><td><code>stdlib</code></td><td>查看标准库根目录或解析某模块</td><td><code>tessc stdlib</code>、<code>tessc stdlib std::fs</code></td></tr><tr><td><code>build-runtime</code></td><td>从 runtime 源码构建 <code>libtessrt.a</code>（仅 Linux x86-64 宿主）</td><td><code>tessc build-runtime -o libtessrt.a</code></td></tr></tbody></table>
-<p><code>check</code> / <code>test</code> / <code>fmt</code> / <code>doc</code> 接受文件或目录（目录会递归检查 <code>.tess</code> 文件）；<code>build</code> / <code>run</code> 只接受单个源文件。</p>
+<table><thead><tr><th>子命令</th><th>作用</th><th>典型用法</th></tr></thead><tbody><tr><td><code>check</code></td><td>词法、语法、语义检查，不产出代码</td><td><code>tessc check src/main.tess</code></td></tr><tr><td><code>build</code></td><td>编译为原生可执行文件（或共享库）；接受 <code>.tess</code> / <code>.mir</code> / <code>.mb</code> 输入</td><td><code>tessc build -o hello hello.tess</code></td></tr><tr><td><code>run</code></td><td>编译并立即运行，透传程序参数与退出码</td><td><code>tessc run hello.tess -- arg1 arg2</code></td></tr><tr><td><code>test</code></td><td>编译并运行 <code>test</code> 块（默认 TAP）</td><td><code>tessc test --format=json tests/</code></td></tr><tr><td><code>fmt</code></td><td>按唯一规范格式格式化源码</td><td><code>tessc fmt src/</code>、<code>tessc fmt --check src/</code></td></tr><tr><td><code>doc</code></td><td>从 <code>///</code> 注释生成 Markdown/HTML API 文档</td><td><code>tessc doc --format=md -o docs/ src/</code></td></tr><tr><td><code>dap</code></td><td>以 DAP 在 stdio 上提供调试服务</td><td><code>tessc dap hello.tess -- arg1</code></td></tr><tr><td><code>abi</code></td><td>ABI 清单校验与差异比较</td><td><code>tessc abi verify out/tess_clib.tessabi.json</code></td></tr><tr><td><code>stdlib</code></td><td>查看标准库根目录或解析某模块</td><td><code>tessc stdlib</code>、<code>tessc stdlib std::fs</code></td></tr><tr><td><code>build-runtime</code></td><td>从 runtime 源码构建 <code>libtessrt.a</code>（Linux）或 <code>tessrt.lib</code>（Windows）；可用 <code>--target</code> 指定目标</td><td><code>tessc build-runtime -o libtessrt.a</code></td></tr><tr><td><code>targets</code></td><td>列出受支持的目标三元组及其产物格式，并标注宿主 <code>[host]</code></td><td><code>tessc targets</code></td></tr></tbody></table>
+<p><code>check</code> / <code>test</code> / <code>fmt</code> / <code>doc</code> 接受文件或目录（目录会递归检查 <code>.tess</code> 文件）；<code>build</code> / <code>run</code> 只接受单个文件。<code>build</code> 的输入可为 <code>.tess</code> 源码、<code>.mir</code>（<code>mir-v1</code> 文本 MIR）或 <code>.mb</code>（MIR 二进制压缩容器），详见 9.9 节；跨 OS 目标通过 <code>--target</code> 指定，详见 9.10 节。</p>
 <h2><a name="92-check检查"></a>9.2 check：检查</h2>
 <pre><code class="language-bash">tessc check hello.tess
 tessc check --diagnostics=json src/        # JSON Lines 诊断，供 AI/工具消费
@@ -27,16 +27,20 @@ tessc check --syntax-only hello.tess       # 只做词法 + 语法，跳过语义检查</code
 <pre><code class="language-bash">tessc build hello.tess                 # 输出 hello（Windows 为 hello.exe）
 tessc build -o build/app src/app.tess  # 指定输出路径
 tessc build --debug hello.tess         # 生成 DWARF 调试信息（-O0）
-tessc build --json-errors hello.tess   # 运行期 panic 也输出 JSON Lines</code></pre>
+tessc build --json-errors hello.tess   # 运行期 panic 也输出 JSON Lines
+tessc build hello.mir                  # 编译 MIR 文本文件（v0.6.3）
+tessc build hello.mb                   # 编译 MIR 二进制压缩容器（v0.6.5）</code></pre>
 <p>常用选项：</p>
-<table><thead><tr><th>选项</th><th>说明</th></tr></thead><tbody><tr><td><code>-o, --output &lt;path&gt;</code></td><td>输出可执行文件路径</td></tr><tr><td><code>--debug</code></td><td>生成 DWARF 行表与变量信息（<code>-O0</code>），供调试器使用</td></tr><tr><td><code>--json-errors</code></td><td>运行期 panic 以 JSON Lines 输出</td></tr><tr><td><code>--emit-mir</code></td><td>写出 <code>&lt;stem&gt;.mir</code>（目标无关 MIR 文本）</td></tr><tr><td><code>--emit-asm</code></td><td>写出 <code>&lt;stem&gt;.s</code>（x86-64 AT&amp;T 汇编）</td></tr><tr><td><code>--emit-obj</code></td><td>写出 <code>&lt;stem&gt;.o</code>（Linux ELF64）或 <code>&lt;stem&gt;.obj</code>（Windows COFF）</td></tr><tr><td><code>--no-link</code></td><td>停在 MIR/汇编/目标文件阶段（需与 <code>--emit-*</code> 同用）</td></tr><tr><td><code>--lib</code></td><td>以 <code>tess.toml</code> 构建 C ABI 共享库（见第 12 章）</td></tr><tr><td><code>--manifest &lt;path&gt;</code></td><td>指定 <code>tess.toml</code> 路径（默认当前目录 <code>tess.toml</code>）</td></tr><tr><td><code>--plugin-mode=dynamic\|static</code></td><td>插件构建模式（见第 12 章）</td></tr><tr><td><code>--stdlib-dir &lt;dir&gt;</code></td><td>追加标准库根目录（可重复，绝对路径）</td></tr></tbody></table>
+<table><thead><tr><th>选项</th><th>说明</th></tr></thead><tbody><tr><td><code>-o, --output &lt;path&gt;</code></td><td>输出可执行文件路径</td></tr><tr><td><code>--target &lt;triple&gt;</code></td><td>目标三元组：<code>x86_64-unknown-linux-gnu</code> 或 <code>x86_64-pc-windows-msvc</code>；默认宿主，支持跨 OS 编译（v0.6.4，见 9.10 节）</td></tr><tr><td><code>--debug</code></td><td>生成 DWARF 行表与变量信息（<code>-O0</code>），供调试器使用</td></tr><tr><td><code>--json-errors</code></td><td>运行期 panic 以 JSON Lines 输出</td></tr><tr><td><code>--emit-mir</code></td><td>写出 <code>&lt;stem&gt;.mir</code>（目标无关 MIR 文本）</td></tr><tr><td><code>--emit-mb</code></td><td>写出 <code>&lt;stem&gt;.mb</code>（MIR 二进制压缩容器，v0.6.5，见 9.9 节）</td></tr><tr><td><code>--emit-asm</code></td><td>写出 <code>&lt;stem&gt;.s</code>（x86-64 AT&amp;T 汇编）</td></tr><tr><td><code>--emit-obj</code></td><td>写出 <code>&lt;stem&gt;.o</code>（Linux ELF64）或 <code>&lt;stem&gt;.obj</code>（Windows COFF）</td></tr><tr><td><code>--no-link</code></td><td>停在 MIR/汇编/目标文件阶段（需与 <code>--emit-*</code> 同用；<code>.mir</code>/<code>.mb</code> 输入需配 <code>--emit-asm</code> 或 <code>--emit-obj</code>）</td></tr><tr><td><code>--lib</code></td><td>以 <code>tess.toml</code> 构建 C ABI 共享库（见第 12 章）</td></tr><tr><td><code>--manifest &lt;path&gt;</code></td><td>指定 <code>tess.toml</code> 路径（默认当前目录 <code>tess.toml</code>）</td></tr><tr><td><code>--plugin-mode=dynamic\|static</code></td><td>插件构建模式（见第 12 章）</td></tr><tr><td><code>--stdlib-dir &lt;dir&gt;</code></td><td>追加标准库根目录（可重复，绝对路径）</td></tr></tbody></table>
 <p>中间产物示例：</p>
 <pre><code class="language-bash">tessc build --emit-mir --no-link hello.tess   # 产出 hello.mir
+tessc build --emit-mb --no-link hello.tess    # 产出 hello.mb
 tessc build --emit-asm --no-link hello.tess   # 产出 hello.s
 tessc build --emit-obj --no-link hello.tess   # 产出 hello.o / hello.obj</code></pre>
 <p>注意：</p>
 <ul>
-<li>当前只支持宿主目标（Linux x86-64 / Windows x86-64），跨目标构建报 <code>E4020</code>。</li>
+<li>v0.6.4 起 <code>build</code> 支持跨 OS 目标（两个 x86-64 三元组互编，见 9.10 节）；<code>run</code> / <code>test</code> / <code>build --lib</code> 与插件桥接仍仅接受宿主目标，非宿主或未知目标报 <code>E4020</code>（退出码 2）。</li>
+<li><code>.mir</code> / <code>.mb</code> 输入（v0.6.3 / v0.6.5）拒绝 <code>--emit-mir</code>、<code>--emit-mb</code>、<code>--debug</code>、<code>--lib</code> 清单与插件选项（报 <code>E4020</code>）；解析、校验或容器损坏时退出码 2，且不落半成品产物（详见 9.9 节）。</li>
 <li><code>--emit-llvm</code> / <code>--llvm-only</code> 已在 v0.5 移除，使用 <code>--emit-mir</code> / <code>--emit-asm</code> / <code>--emit-obj</code> 替代。</li>
 <li>自举构建路径不接受 <code>--link-arg</code>（报 <code>E4020</code>）。</li>
 <li>产物路径以 <code>-o</code> 的文件名主干为准。</li>
@@ -69,8 +73,53 @@ pub fn add(a: Int, b: Int) -&gt; Int {
 <h2><a name="98-产物与常见布局"></a>9.8 产物与常见布局</h2>
 <pre><code class="language-text">hello.tess  ──tessc build──&#9654;  hello(.exe)
             ──tessc build --emit-mir --no-link──&#9654;  hello.mir
+            ──tessc build --emit-mb --no-link──&#9654;  hello.mb
             ──tessc build --emit-asm --no-link──&#9654;  hello.s
             ──tessc build --emit-obj --no-link──&#9654;  hello.o（Windows：hello.obj）</code></pre>
+<ul>
+<li>目标为 Linux x86-64 时可执行文件为 ELF64，目标为 Windows x86-64 时为 PE32+（<code>COFF</code> 目标文件 <code>.obj</code>）；跨目标构建时 <code>.s</code>/<code>.o</code>/<code>.obj</code>/可执行文件均按 <code>--target</code> 指定的目标格式生成。</li>
+<li><code>--target</code> 只影响 <code>build</code> / <code>build-runtime</code> / <code>link</code>；<code>build-runtime --target</code> 产出对应目标的 runtime 归档（<code>libtessrt.a</code> 或 <code>tessrt.lib</code>）。</li>
+</ul>
+<h2><a name="99-中间表示输入与-mb-压缩容器"></a>9.9 中间表示输入与 <code>.mb</code> 压缩容器</h2>
+<h2><a name="mir-文本-mirv063"></a><code>.mir</code> 文本 MIR（v0.6.3）</h2>
+<p><code>tessc build --emit-mir</code> 生成的 <code>.mir</code> 是目标无关的文本 MIR（首行 <code>.mir mir-v1</code>，随后 <code>.target &lt;三元组&gt;</code>）。v0.6.3 起 <code>build</code> 可直接以 <code>.mir</code> 为输入，跳过前端直接经验证与后端生成目标代码：</p>
+<pre><code class="language-bash">tessc build --emit-mir --no-link hello.tess     # 产出 hello.mir
+tessc build hello.mir                            # 由 MIR 文本生成可执行文件
+tessc build hello.mir --emit-asm --no-link       # 由 MIR 产出汇编
+tessc build hello.mir --emit-obj --no-link       # 由 MIR 产出目标文件</code></pre>
+<ul>
+<li>解析器对 <code>mir-v1</code> 做严格解析与结构校验；<code>.mir</code> 头部 <code>.target</code> 必须与所选目标（<code>--target</code>，默认宿主）一致，否则报 <code>E4020</code>。</li>
+<li>解析或验证失败时以退出码 <code>2</code> 结束，且不落半成品产物。</li>
+<li><code>.mir</code> 输入支持 <code>--emit-asm</code>、<code>--emit-obj</code>、<code>--no-link</code>（需与 <code>--emit-asm</code> 或 <code>--emit-obj</code> 同用）与 <code>--target</code>；拒绝 <code>--emit-mir</code>、<code>--emit-mb</code>、<code>--debug</code>、<code>--lib</code> 清单与插件选项（<code>E4020</code>）。</li>
+</ul>
+<h2><a name="mb-二进制压缩容器v065"></a><code>.mb</code> 二进制压缩容器（v0.6.5）</h2>
+<p><code>.mb</code> 是 <code>.mir</code> 文本的二进制压缩容器，仅用于减小文件体积：</p>
+<pre><code class="language-bash">tessc build --emit-mb --no-link hello.tess    # 产出 hello.mb
+tessc build hello.mb                           # 由 .mb 生成可执行文件
+tessc build hello.mb --emit-asm --no-link      # 由 .mb 产出汇编</code></pre>
+<ul>
+<li>容器结构：<code>TMB1</code> 魔数、容器版本、原始 <code>.mir</code> 长度、FNV-1a 32 位校验、负载长度与确定性 LZSS 压缩负载。</li>
+<li>解码逐字节还原原始 <code>.mir</code> 文本（与 <code>.mir</code> 严格 1:1 对映），<code>build &lt;file.mb&gt;</code> 复用 <code>.mir</code> 输入链路；选项限制、目标校验与失败闭合行为同 <code>.mir</code> 输入。</li>
+<li>损坏的 <code>.mb</code>（魔数、校验、长度不符等）以退出码 <code>2</code> 失败，不落半成品产物。</li>
+</ul>
+<h2><a name="910-交叉编译与目标--target"></a>9.10 交叉编译与目标（<code>--target</code>）</h2>
+<p>v0.6.4 起 <code>tessc</code> 支持在两个 x86-64 目标之间跨 OS 编译：</p>
+<pre><code class="language-bash">tessc targets                                  # 列出受支持目标三元组，宿主标注 [host]
+tessc build --target x86_64-pc-windows-msvc -o hello.exe hello.tess    # 在 Linux 上编出 Windows 可执行文件
+tessc build --target x86_64-unknown-linux-gnu -o hello hello.tess      # 在 Windows 上编出 Linux 可执行文件
+tessc build --target x86_64-pc-windows-msvc --emit-obj --no-link hello.tess
+tessc build-runtime --target x86_64-pc-windows-msvc -o tessrt.lib</code></pre>
+<table><thead><tr><th>目标三元组</th><th>产物格式</th><th>说明</th></tr></thead><tbody><tr><td><code>x86_64-unknown-linux-gnu</code></td><td>ELF64（可执行文件 / <code>.o</code> / <code>libtessrt.a</code>）</td><td>宿主之一（Linux x86-64）</td></tr><tr><td><code>x86_64-pc-windows-msvc</code></td><td>PE32+ / COFF（<code>.exe</code> / <code>.obj</code> / <code>tessrt.lib</code>）</td><td>宿主之一（Windows x86-64）</td></tr></tbody></table>
+<p><code>tessc targets</code> 输出示例（每行一个三元组与对象格式，宿主行带 <code>[host]</code> 标记）：</p>
+<pre><code class="language-text">x86_64-unknown-linux-gnu  elf64-x86-64
+x86_64-pc-windows-msvc  coff-x86-64  [host]</code></pre>
+<p>能力边界：</p>
+<ul>
+<li>支持交叉目标的子命令与选项：<code>build</code>（含 <code>--emit-mir</code>/<code>--emit-asm</code>/<code>--emit-obj</code>、<code>--no-link</code> 与 <code>.mir</code>/<code>.mb</code> 输入）、<code>build-runtime</code>、<code>link</code>。</li>
+<li><strong>仅宿主目标</strong>：<code>run</code>、<code>test</code>、<code>build --lib</code> 与插件桥接构建；在非宿主目标下报 <code>E4020</code> 并以退出码 <code>2</code> 结束。</li>
+<li>未知目标（如 macOS、aarch64）报 <code>E4020</code>。</li>
+<li>交叉编译产物只保证结构与字节级确定性（双端实现产出一致），<strong>未在目标系统实机运行</strong>；需要在目标系统上验证时把产物复制过去运行。</li>
+</ul>
 <hr>
 <div class="nav nav-bottom"><a href="ch08.html">&larr; 8. 内存与执行模型</a>　|　<a href="index.html">目录</a>　|　<a href="ch10.html">10. 多文件项目与模块 &rarr;</a></div>
 </body>

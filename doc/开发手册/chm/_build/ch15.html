@@ -2,15 +2,15 @@
 <html lang="zh-CN">
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=gbk">
-<title>15. 附录：AI 与人类速查 - Tess 开发手册（v0.6.1）</title>
+<title>15. 附录：AI 与人类速查 - Tess 开发手册（v0.6.6）</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="nav"><a href="ch14.html">&larr; 14. 完整示例程序集</a>　|　<a href="index.html">目录</a></div>
-<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.1）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 15 / 15 章</div></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.6）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 15 / 15 章</div></div>
 <h1><a name="15-附录ai-与人类速查"></a>15. 附录：AI 与人类速查</h1>
 <h2><a name="151-语法规则清单"></a>15.1 语法规则清单</h2>
-<pre><code class="language-text">1. 文件 = 模块；顶层只有 import/const/type/struct/enum/trait/impl/fn/test（`extern fn` 为无函数体的顶层函数声明）。
+<pre><code class="language-text">1. 文件 = 模块；顶层只有 import/const/type/struct/enum/trait/impl/fn/test（`extern [ "库名" ] fn` 为无函数体的顶层函数声明）。
 2. 声明以关键字开头；可见性用 pub；方法在 impl 块。
 3. 函数签名全量类型；体内局部变量推导；返回显式 return。
 4. 语句以 ; 结束；块状语句以 } 结束，不加 ;。
@@ -35,7 +35,7 @@ Unit Bool Int Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64
 Float32 Float64 Char String Option Result Self Map Json Module Output
 
 上下文标识符（非关键字）：
-extern（仅用于顶层 extern fn 系统库声明）</code></pre>
+extern（仅用于顶层 extern [ "库名" ] fn 外部函数声明）</code></pre>
 <h2><a name="153-tessc-常用命令速查"></a>15.3 tessc 常用命令速查</h2>
 <pre><code class="language-bash"># 检查
 tessc check hello.tess
@@ -48,8 +48,15 @@ tessc build -o build/app src/main.tess
 tessc build --debug -o app app.tess
 tessc build --json-errors -o app app.tess
 tessc build --emit-mir --no-link hello.tess
+tessc build --emit-mb --no-link hello.tess
 tessc build --emit-asm --no-link hello.tess
 tessc build --emit-obj --no-link hello.tess
+tessc build hello.mir -o hello_from_mir
+tessc build hello.mb -o hello_from_mb
+tessc build --target x86_64-pc-windows-msvc -o hello.exe hello.tess
+tessc build --target x86_64-unknown-linux-gnu -o hello hello.tess
+tessc targets
+tessc build-runtime --target x86_64-unknown-linux-gnu -o libtessrt.a
 
 # 运行
 tessc run hello.tess
@@ -100,7 +107,7 @@ std::dynlib   open close abi_version info has_symbol last_error</code></pre>
 <pre><code class="language-text">E1xxx 词法      E2xxx 语法      E3xxx 名称解析 / 模块
 E4xxx 类型/推导/后端边界        E5xxx 借用/可变性
 E6xxx 穷尽性    E7xxx 常量求值  E8xxx lint/风格
-E9xxx FFI/动态库
+E9xxx FFI/动态库（E9007 插件/.tlb 失败、E9008 清单缺项、E9009 extern 库名非法）
 R1xxx 运行期    R11xx 动态库运行期</code></pre>
 <h2><a name="156-ai-使用建议"></a>15.6 AI 使用建议</h2>
 <ol>
@@ -110,7 +117,7 @@ R1xxx 运行期    R11xx 动态库运行期</code></pre>
 <li><strong>信任诊断</strong>：错误码稳定、span 精确、<code>fixes</code> 给出可直接套用的替换；优先按诊断修复而不是猜测。</li>
 <li><strong>不要用被禁止的惯性写法</strong>：无 <code>null</code>（用 <code>T?</code>）、无异常（用 <code>Result</code> + <code>?</code>）、无重载、无宏、无三元、无隐式转换、无链式比较。</li>
 <li><strong>格式化是唯一规范</strong>：AI 生成代码后统一 <code>tessc fmt</code>，避免格式差异干扰 diff 与审阅。</li>
-<li><strong>注意能力边界</strong>：<code>Map</code> 键值类型受限、<code>std::json</code> 仅 <code>parse</code>/<code>stringify</code>、<code>unsafe</code> 内建仅在 <code>unsafe</code> 块内可用；<code>extern fn</code> 系统库调用仅支持 <code>Int</code>/<code>Float64</code>/<code>Unit</code> 签名、须在 <code>unsafe</code> 块内调用，且仅限 Linux x86-64（<code>libc.so.6</code>）与 Windows x86-64（<code>kernel32.dll</code>）；遇到 <code>E4008</code> / <code>E4020</code> 表示当前版本未支持该构造或能力，需改写方案或使用替代路径。</li>
+<li><strong>注意能力边界</strong>：<code>Map</code> 键值类型受限、<code>std::json</code> 仅 <code>parse</code>/<code>stringify</code>、<code>unsafe</code> 内建仅在 <code>unsafe</code> 块内可用；<code>extern fn</code> / <code>extern "库名" fn</code> 外部函数调用仅支持 <code>Int</code>/<code>Float64</code>/<code>Unit</code> 签名、须在 <code>unsafe</code> 块内调用，库名须为不含路径/<code>:</code>/空白的纯库名（非法报 <code>E9009</code>）；省略库名时默认 Linux x86-64 <code>libc.so.6</code>、Windows x86-64 <code>kernel32.dll</code>，写库名可绑定第三方 <code>.dll</code>/<code>.so</code>（多库导入，运行期由系统加载器定位）；仅支持 Linux x86-64 与 Windows x86-64 两个目标，<code>--target</code> 可跨 OS 编译但 <code>run</code>/<code>test</code>/<code>--lib</code>/插件桥接仅宿主；<code>build</code> 接受 <code>.tess</code>/<code>.mir</code>/<code>.mb</code> 输入，MIR 输入不支持 <code>--emit-mir</code>/<code>--emit-mb</code>/<code>--debug</code>/清单与插件（<code>E4020</code>），且 <code>.target</code> 须与 <code>--target</code> 一致；插件可打包为 <code>.tlb</code> 并以 <code>tlb = "..."</code> 引用（损坏/目标不匹配报 <code>E9007</code>）；遇到 <code>E4008</code> / <code>E4020</code> 表示当前版本未支持该构造或能力，需改写方案或使用替代路径。</li>
 </ol>
 <div class="nav nav-bottom"><a href="ch14.html">&larr; 14. 完整示例程序集</a>　|　<a href="index.html">目录</a></div>
 </body>

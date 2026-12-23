@@ -2,12 +2,12 @@
 <html lang="zh-CN">
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=gbk">
-<title>7. 标准库与内建能力 - Tess 开发手册（v0.6.1）</title>
+<title>7. 标准库与内建能力 - Tess 开发手册（v0.6.6）</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="nav"><a href="ch06.html">&larr; 6. 语句、控制流与表达式</a>　|　<a href="index.html">目录</a>　|　<a href="ch08.html">8. 内存与执行模型 &rarr;</a></div>
-<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.1）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 7 / 15 章</div></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.6）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 7 / 15 章</div></div>
 <h1><a name="7-标准库与内建能力"></a>7. 标准库与内建能力</h1>
 <h2><a name="71-预置prelude自动可用"></a>7.1 预置（prelude，自动可用）</h2>
 <table><thead><tr><th>名称</th><th>签名 / 用法</th><th>说明</th></tr></thead><tbody><tr><td><code>print</code></td><td><code>print(text: String) -&gt; Unit</code></td><td>输出到标准输出</td></tr><tr><td><code>eprint</code></td><td><code>eprint(text: String) -&gt; Unit</code></td><td>输出到标准错误</td></tr><tr><td><code>eprintln</code></td><td><code>eprintln(text: String) -&gt; Unit</code></td><td>输出到标准错误并换行</td></tr><tr><td><code>format</code></td><td><code>format(template: String, args...) -&gt; String</code></td><td>模板占位 <code>{}</code>，字面花括号写 <code>{{</code> / <code>}}</code></td></tr><tr><td><code>assert</code></td><td><code>assert(cond: Bool, message: String) -&gt; Unit</code></td><td>条件为假时 panic（R1003）</td></tr><tr><td><code>panic</code></td><td><code>panic(message: String) -&gt; Unit</code></td><td>主动终止（R1003）</td></tr><tr><td><code>dbg</code></td><td><code>dbg(value) -&gt; 同类型</code></td><td>打印「文件:行 表达式 = 值」并返回原值</td></tr><tr><td><code>some</code> / <code>none</code></td><td><code>some(v)</code> / <code>none</code></td><td>构造 <code>Option&lt;T&gt;</code></td></tr><tr><td><code>ok</code> / <code>err</code></td><td><code>ok(v)</code> / <code>err(e)</code></td><td>构造 <code>Result&lt;T, E&gt;</code></td></tr></tbody></table>

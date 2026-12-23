@@ -2,12 +2,12 @@
 <html lang="zh-CN">
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=gbk">
-<title>12. 高级能力：C ABI 动态库、插件与 unsafe - Tess 开发手册（v0.6.1）</title>
+<title>12. 高级能力：C ABI 动态库、插件与 unsafe - Tess 开发手册（v0.6.6）</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="nav"><a href="ch11.html">&larr; 11. 测试与调试</a>　|　<a href="index.html">目录</a>　|　<a href="ch13.html">13. 诊断与排障 &rarr;</a></div>
-<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.1）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 12 / 15 章</div></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.6）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 12 / 15 章</div></div>
 <h1><a name="12-高级能力c-abi-动态库插件与-unsafe"></a>12. 高级能力：C ABI 动态库、插件与 unsafe</h1>
 <h2><a name="121-构建-c-abi-动态库"></a>12.1 构建 C ABI 动态库</h2>
 <ol>
@@ -51,7 +51,7 @@ tessc abi diff old.tessabi.json new.tessabi.json</code></pre>
 </ul>
 <h2><a name="122-l2-插件"></a>12.2 L2 插件</h2>
 <ul>
-<li>宿主在 <code>tess.toml</code> 的 <code>[plugins.&lt;别名&gt;]</code> 中声明：<code>abi</code>（必需，指向 <code>&lt;name&gt;.tessabi.json</code>）、<code>source</code>（<code>static</code> 模式必需）、<code>path</code>（<code>dynamic</code> 模式使用）。</li>
+<li>宿主在 <code>tess.toml</code> 的 <code>[plugins.&lt;别名&gt;]</code> 中声明：<code>abi</code>（指向 <code>&lt;name&gt;.tessabi.json</code>；引用 <code>tlb</code> 时可省略）、<code>source</code>（<code>static</code> 模式使用，或供自动构建）、<code>path</code>（<code>dynamic</code> 模式使用）、<code>tlb</code>（v0.6.6，引用预构建 <code>.tlb</code> 专用库，可替代 <code>source</code>/<code>abi</code>）。</li>
 <li>宿主源码写 <code>import plugin::&lt;别名&gt;;</code> 后按普通模块调用插件函数；失败经 <code>Result</code> 的 <code>R11xx</code> 传播。</li>
 <li>两种构建模式（同一构建不得混用）：</li>
 </ul>
@@ -61,6 +61,22 @@ tessc run --plugin-mode=dynamic host.tess</code></pre>
 <ul>
 <li>也可在 <code>tess.toml</code> 的 <code>[build]</code> 中设置默认 <code>plugin-mode</code>，命令行参数优先。</li>
 <li><code>dynamic</code> 模式运行期错误：<code>R1101</code> 库加载失败、<code>R1102</code> 符号缺失、<code>R1103</code> ABI 不符、<code>R1104</code> 插件 panic、<code>R1105</code> 安全策略拒绝。</li>
+</ul>
+<h2><a name="tlb-专用库打包v066"></a><code>.tlb</code> 专用库打包（v0.6.6）</h2>
+<p>v0.6.6 起插件编译先产出 <code>.mb</code>（MIR 二进制压缩容器，见 9.9 节），再把所有相关文件打包为 <code>.tlb</code>（Tess Library）专用库归档，输出到 <code>dist/&lt;别名&gt;/&lt;别名&gt;.tlb</code>：</p>
+<table><thead><tr><th>归档内条目</th><th>说明</th></tr></thead><tbody><tr><td><code>tlb.json</code></td><td>元数据：<code>schema</code>（<code>tess-tlb/1</code>）、<code>alias</code>、<code>target</code>、<code>entry</code>、内容哈希、文件清单 <code>files</code> 与依赖记录 <code>references</code></td></tr><tr><td><code>&lt;别名&gt;.tessabi.json</code></td><td>插件 ABI 契约（宿主据此重建 <code>plugin::&lt;别名&gt;</code> 调用面）</td></tr><tr><td><code>&lt;别名&gt;.h</code></td><td>生成的 C 头文件</td></tr><tr><td><code>plugin.mb</code></td><td>编译后的插件 MIR（含 cdylib 导出包装）</td></tr><tr><td><code>src/&lt;相对路径&gt;.tess</code></td><td>入口 <code>.tess</code> 及其模块图中的全部源码文件</td></tr></tbody></table>
+<ul>
+<li><code>.tlb</code> 是确定性 zip：条目按名称排序、以 STORE（不压缩）方式存储、固定 DOS 时间戳 1980-01-01 00:00；相同输入两次构建逐字节一致。</li>
+<li>对其它 <code>.tlb</code> 的依赖只以引用形式记录在 <code>tlb.json</code> 的 <code>references</code> 中，不把被引用库的内容嵌入本归档。</li>
+<li>宿主清单可改用 <code>tlb</code> 引用预构建库，不再需要 <code>source</code>/<code>abi</code>：</li>
+</ul>
+<pre><code class="language-toml">[plugins.math]
+tlb = "dist/math/math.tlb"</code></pre>
+<ul>
+<li><code>static</code>（单文件）构建：解包 <code>.tlb</code> 中全部 <code>.tess</code> 源码，与宿主一起组合编译为单个可执行文件。</li>
+<li><code>dynamic</code>（非单文件）构建：直接读取 <code>.tlb</code> 的 <code>plugin.mb</code>，生成 <code>.dll</code>/<code>.so</code> 后供宿主惰性加载。</li>
+<li>只有 <code>tlb</code> 的清单项在 <code>dynamic</code> 模式下跳过源码编译，直接由 <code>plugin.mb</code> 重建动态库。</li>
+<li>损坏的 <code>.tlb</code>（非法 zip、条目缺失、哈希不符）、目标不匹配（<code>plugin.mb</code> 的 <code>.target</code> 与所选目标不同）或缺少 <code>plugin.mb</code>/契约文件时以 <code>E9007</code> 失败闭合，不落半成品产物；清单缺 <code>source</code>/<code>tlb</code>/<code>path</code> 等必需项报 <code>E9008</code>。</li>
 </ul>
 <h2><a name="123-动态库加载stddynlib"></a>12.3 动态库加载：<code>std::dynlib</code></h2>
 <pre><code class="language-tess">import std::dynlib;
@@ -77,8 +93,9 @@ fn main() -&gt; Result&lt;Unit, Error&gt; {
 <p><code>unsafe { ... }</code> 块内可使用底层内存内建（普通代码中调用会报 <code>E4008</code>）：</p>
 <table><thead><tr><th>内建</th><th>签名</th><th>作用</th></tr></thead><tbody><tr><td><code>ptr_from_int</code></td><td><code>(Int) -&gt; Int</code></td><td>整数转指针</td></tr><tr><td><code>ptr_to_int</code></td><td><code>(Int) -&gt; Int</code></td><td>指针转整数</td></tr><tr><td><code>ptr_add</code></td><td><code>(Int, Int) -&gt; Int</code></td><td>指针偏移</td></tr><tr><td><code>load_u8</code> / <code>store_u8</code></td><td><code>(Int) -&gt; Int</code> / <code>(Int, Int) -&gt; Unit</code></td><td>单字节读写</td></tr><tr><td><code>load_i64</code> / <code>store_i64</code></td><td><code>(Int) -&gt; Int</code> / <code>(Int, Int) -&gt; Unit</code></td><td>8 字节读写</td></tr><tr><td><code>memcpy</code> / <code>memmove</code> / <code>memset</code></td><td><code>(Int, Int, Int) -&gt; Unit</code></td><td>内存复制 / 移动 / 填充</td></tr></tbody></table>
 <p><code>unsafe</code> 块还可以使用 <code>as!</code> 跳过数值转换范围检查。使用原则：仅在确有必要的底层代码中使用，块尽量小，并注明原因；所有越界、对齐、生命周期正确性由调用者负责。</p>
-<h2><a name="125-系统库调用extern-fn"></a>12.5 系统库调用：<code>extern fn</code></h2>
-<p>v0.6.1 起可在顶层声明系统库（C 符号）函数，并在 <code>unsafe</code> 块内调用。Linux x86-64 示例：</p>
+<h2><a name="125-外部库调用extern-fn-与-extern-库名-fn"></a>12.5 外部库调用：<code>extern fn</code> 与 <code>extern "库名" fn</code></h2>
+<p>v0.6.1 起可在顶层声明系统库（C 符号）函数，并在 <code>unsafe</code> 块内调用；v0.6.2 起可在 <code>extern</code> 与 <code>fn</code> 之间写可选的字符串字面量，把外部符号绑定到指定的第三方 <code>.dll</code>（Windows）或 <code>.so</code>（Linux）；省略库名时沿用默认平台映射（Linux <code>libc.so.6</code>、Windows <code>kernel32.dll</code>）。</p>
+<p>Linux x86-64 系统库示例：</p>
 <pre><code class="language-tess">extern fn getpid() -&gt; Int;
 extern fn getppid() -&gt; Int;
 
@@ -92,7 +109,7 @@ fn main() -&gt; Unit {
     print(format("{} {}", pid &gt; 0, parent &gt; 0));
     return;
 }</code></pre>
-<p>Windows x86-64 示例：</p>
+<p>Windows x86-64 系统库示例：</p>
 <pre><code class="language-tess">extern fn GetCurrentProcessId() -&gt; Int;
 extern fn GetTickCount64() -&gt; Int;
 
@@ -108,9 +125,37 @@ fn main() -&gt; Unit {
     print(format("{} {}", pid &gt; 0, second &gt;= first));
     return;
 }</code></pre>
+<p>第三方库示例（Windows x86-64，绑定 <code>user32.dll</code>）：</p>
+<pre><code class="language-tess">extern fn GetCurrentProcessId() -&gt; Int;
+extern "user32.dll" fn GetDoubleClickTime() -&gt; Int;
+
+fn main() -&gt; Unit {
+    var pid: Int = 0;
+    var ticks: Int = 0;
+    unsafe {
+        pid = GetCurrentProcessId();
+        ticks = GetDoubleClickTime();
+    };
+    print(format("{} {}", pid &gt; 0, ticks &gt; 0));
+    return;
+}</code></pre>
+<p>第三方库示例（Linux x86-64，绑定 <code>libm.so.6</code>）：</p>
+<pre><code class="language-tess">extern fn getpid() -&gt; Int;
+extern "libm.so.6" fn cos(x: Float64) -&gt; Float64;
+
+fn main() -&gt; Unit {
+    var pid: Int = 0;
+    var value: Float64 = 0.0;
+    unsafe {
+        pid = getpid();
+        value = cos(0.0);
+    };
+    print(format("{} {}", pid &gt; 0, value &gt; 0.9));
+    return;
+}</code></pre>
 <p>规则与边界：</p>
-<table><thead><tr><th>项目</th><th>规则</th></tr></thead><tbody><tr><td>声明语法</td><td>顶层 <code>extern fn name(params) -&gt; Ret;</code>，以 <code>;</code> 结尾、<strong>没有函数体</strong>；写成 <code>{ ... }</code> 或 <code>extern</code> 后缺 <code>fn</code> 报 <code>E2007</code></td></tr><tr><td>标识符</td><td><code>extern</code> 是上下文标识符，不是关键字，关键字仍 33 个</td></tr><tr><td>签名类型</td><td>参数仅支持 <code>Int</code>、<code>Float64</code>；返回仅支持 <code>Int</code>、<code>Float64</code> 或 <code>Unit</code>；<code>String</code>、指针、结构体、变参、回调等报 <code>E9002</code></td></tr><tr><td>泛型</td><td><code>extern fn</code> 不允许泛型参数与 <code>where</code> 约束，否则报 <code>E9002</code></td></tr><tr><td>调用位置</td><td>只能在 <code>unsafe { ... }</code> 块内调用，块外调用报 <code>E4008</code></td></tr><tr><td>降级与链接</td><td>调用降级为对裸 C 符号名的直接调用；链接器仅放行程序显式声明的符号导入：Linux x86-64 从 <code>libc.so.6</code> 动态导入，Windows x86-64 从 <code>kernel32.dll</code> 导入（<code>tessc</code> 自动把声明的符号传给 <code>tess-link</code>，无需手工加链接参数）</td></tr><tr><td>平台与库边界</td><td>仅支持上述两个平台与系统库；不宣称支持其他系统库或其他平台</td></tr></tbody></table>
-<p>注意：不要声明 <code>printf</code> 这类变参函数，也不要用 <code>extern fn</code> 传递或返回 <code>String</code>、结构体、指针或回调；这些不在受支持的 FFI 子集内。</p>
+<table><thead><tr><th>项目</th><th>规则</th></tr></thead><tbody><tr><td>声明语法</td><td>顶层 <code>extern [ "库名" ] fn name(params) -&gt; Ret;</code>，以 <code>;</code> 结尾、<strong>没有函数体</strong>；写成 <code>{ ... }</code> 或 <code>extern</code> 后缺 <code>fn</code> 报 <code>E2007</code></td></tr><tr><td>标识符</td><td><code>extern</code> 是上下文标识符，不是关键字，关键字仍 33 个</td></tr><tr><td>库名绑定（v0.6.2）</td><td><code>extern</code> 与 <code>fn</code> 之间的字符串字面量指定第三方库，如 <code>extern "user32.dll" fn ...;</code>；库名须非空、非 <code>.</code>/<code>..</code>、不含 <code>/</code>、<code>\</code>、<code>:</code> 或空白，否则报 <code>E9009</code>；省略时保持默认平台映射（Linux <code>libc.so.6</code>、Windows <code>kernel32.dll</code>）</td></tr><tr><td>签名类型</td><td>参数仅支持 <code>Int</code>、<code>Float64</code>；返回仅支持 <code>Int</code>、<code>Float64</code> 或 <code>Unit</code>；<code>String</code>、指针、结构体、变参、回调等报 <code>E9002</code></td></tr><tr><td>泛型</td><td><code>extern fn</code> 不允许泛型参数与 <code>where</code> 约束，否则报 <code>E9002</code></td></tr><tr><td>调用位置</td><td>只能在 <code>unsafe { ... }</code> 块内调用，块外调用报 <code>E4008</code></td></tr><tr><td>降级与链接</td><td>调用降级为对裸 C 符号名的直接调用；链接器按声明的库名生成多库导入（ELF 多个 <code>DT_NEEDED</code> 条目，Windows PE 每个 DLL 一个导入描述符），仅放行程序显式声明的符号，不扩大系统库白名单；同一符号绑定到多个不同库时链接报错（<code>tessc</code> 自动把库名与符号传给 <code>tess-link</code>，无需手工加链接参数）</td></tr><tr><td>运行期库查找</td><td>Linux 产物不写 RPATH 与绝对路径，<code>.so</code> 由系统加载器按默认搜索路径或 <code>LD_LIBRARY_PATH</code> 定位；Windows <code>.dll</code> 按系统加载器默认顺序（可执行文件目录、PATH 等）定位；其余合法性交给链接/加载阶段</td></tr><tr><td>平台与库边界</td><td>仅支持 Linux x86-64 与 Windows x86-64；不宣称支持其他平台</td></tr></tbody></table>
+<p>注意：不要声明 <code>printf</code> 这类变参函数，也不要用 <code>extern fn</code> 传递或返回 <code>String</code>、结构体、指针或回调；这些不在受支持的 FFI 子集内。第三方库若不位于默认搜索路径，需要放入系统加载器可检索的位置（或配置 <code>LD_LIBRARY_PATH</code> / <code>PATH</code> 等）。</p>
 <hr>
 <div class="nav nav-bottom"><a href="ch11.html">&larr; 11. 测试与调试</a>　|　<a href="index.html">目录</a>　|　<a href="ch13.html">13. 诊断与排障 &rarr;</a></div>
 </body>

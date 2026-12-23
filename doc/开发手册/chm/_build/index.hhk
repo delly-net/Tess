@@ -80,8 +80,8 @@
   <param name="Local" value="ch12.html#124-unsafe-与内存内建">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
-  <param name="Name" value="12.5 系统库调用：`extern fn`">
-  <param name="Local" value="ch12.html#125-系统库调用extern-fn">
+  <param name="Name" value="12.5 外部库调用：`extern fn` 与 `extern &quot;库名&quot; fn`">
+  <param name="Local" value="ch12.html#125-外部库调用extern-fn-与-extern-库名-fn">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="13. 诊断与排障">
@@ -114,6 +114,22 @@
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="14.1 Hello CLI">
   <param name="Local" value="ch14.html#141-hello-cli">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.10 第三方库调用（Windows / Linux）">
+  <param name="Local" value="ch14.html#1410-第三方库调用windows--linux">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.11 中间表示与 `.mb` 复用构建（v0.6.3 / v0.6.5）">
+  <param name="Local" value="ch14.html#1411-中间表示与-mb-复用构建v063--v065">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.12 交叉编译到另一操作系统（v0.6.4）">
+  <param name="Local" value="ch14.html#1412-交叉编译到另一操作系统v064">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.13 `.tlb` 预构建插件库（v0.6.6）">
+  <param name="Local" value="ch14.html#1413-tlb-预构建插件库v066">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="14.2 参数解析与退出码">
@@ -344,6 +360,10 @@
   <param name="Local" value="ch09.html#91-命令总览">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="9.10 交叉编译与目标（`--target`）">
+  <param name="Local" value="ch09.html#910-交叉编译与目标--target">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
   <param name="Name" value="9.2 check：检查">
   <param name="Local" value="ch09.html#92-check检查">
   </OBJECT>
@@ -370,6 +390,26 @@
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="9.8 产物与常见布局">
   <param name="Local" value="ch09.html#98-产物与常见布局">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="9.9 中间表示输入与 `.mb` 压缩容器">
+  <param name="Local" value="ch09.html#99-中间表示输入与-mb-压缩容器">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="`.mb` 二进制压缩容器（v0.6.5）">
+  <param name="Local" value="ch09.html#mb-二进制压缩容器v065">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="`.mir` 文本 MIR（v0.6.3）">
+  <param name="Local" value="ch09.html#mir-文本-mirv063">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="`.tlb` 专用库打包（v0.6.6）">
+  <param name="Local" value="ch12.html#tlb-专用库打包v066">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="abi">
+  <param name="Local" value="ch09.html#9-使用-tessc-编译与工具链">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="as">
@@ -404,6 +444,10 @@
   <param name="Local" value="ch05.html#5-声明常量结构体枚举trait函数">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="dynamic">
+  <param name="Local" value="ch10.html#10-多文件项目与模块">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
   <param name="Name" value="E4008">
   <param name="Local" value="ch07.html#7-标准库与内建能力">
   </OBJECT>
@@ -413,6 +457,18 @@
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="E9002">
+  <param name="Local" value="ch12.html#12-高级能力c-abi-动态库插件与-unsafe">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="E9007">
+  <param name="Local" value="ch10.html#10-多文件项目与模块">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="E9008">
+  <param name="Local" value="ch10.html#10-多文件项目与模块">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="E9009">
   <param name="Local" value="ch12.html#12-高级能力c-abi-动态库插件与-unsafe">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
@@ -430,6 +486,10 @@
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="Float64">
   <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="fn">
+  <param name="Local" value="ch12.html#12-高级能力c-abi-动态库插件与-unsafe">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="get">
@@ -450,6 +510,10 @@
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="Int64">
   <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="LD_LIBRARY_PATH">
+  <param name="Local" value="ch12.html#12-高级能力c-abi-动态库插件与-unsafe">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="len">
@@ -480,6 +544,10 @@
   <param name="Local" value="ch03.html#3-词法与基础语法">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="path">
+  <param name="Local" value="ch10.html#10-多文件项目与模块">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
   <param name="Name" value="print">
   <param name="Local" value="ch07.html#7-标准库与内建能力">
   </OBJECT>
@@ -496,6 +564,14 @@
   <param name="Local" value="ch01.html#1-快速开始">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="source">
+  <param name="Local" value="ch10.html#10-多文件项目与模块">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="static">
+  <param name="Local" value="ch12.html#12-高级能力c-abi-动态库插件与-unsafe">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
   <param name="Name" value="std::json">
   <param name="Local" value="ch07.html#7-标准库与内建能力">
   </OBJECT>
@@ -510,6 +586,10 @@
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="test">
   <param name="Local" value="ch03.html#3-词法与基础语法">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="tlb">
+  <param name="Local" value="ch10.html#10-多文件项目与模块">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="UInt8">

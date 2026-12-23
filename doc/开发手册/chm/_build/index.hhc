@@ -4,7 +4,7 @@
 </HEAD><BODY>
 <UL>
 <LI> <OBJECT type="text/sitemap">
-  <param name="Name" value="Tess 开发手册（v0.6.1）">
+  <param name="Name" value="Tess 开发手册（v0.6.6）">
   <param name="Local" value="index.html">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
@@ -236,6 +236,22 @@
   <param name="Name" value="9.8 产物与常见布局">
   <param name="Local" value="ch09.html#98-产物与常见布局">
   </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="9.9 中间表示输入与 `.mb` 压缩容器">
+  <param name="Local" value="ch09.html#99-中间表示输入与-mb-压缩容器">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="`.mir` 文本 MIR（v0.6.3）">
+  <param name="Local" value="ch09.html#mir-文本-mirv063">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="`.mb` 二进制压缩容器（v0.6.5）">
+  <param name="Local" value="ch09.html#mb-二进制压缩容器v065">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="9.10 交叉编译与目标（`--target`）">
+  <param name="Local" value="ch09.html#910-交叉编译与目标--target">
+  </OBJECT>
 </UL>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="10. 多文件项目与模块">
@@ -295,6 +311,10 @@
   <param name="Local" value="ch12.html#122-l2-插件">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="`.tlb` 专用库打包（v0.6.6）">
+  <param name="Local" value="ch12.html#tlb-专用库打包v066">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
   <param name="Name" value="12.3 动态库加载：`std::dynlib`">
   <param name="Local" value="ch12.html#123-动态库加载stddynlib">
   </OBJECT>
@@ -303,8 +323,8 @@
   <param name="Local" value="ch12.html#124-unsafe-与内存内建">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
-  <param name="Name" value="12.5 系统库调用：`extern fn`">
-  <param name="Local" value="ch12.html#125-系统库调用extern-fn">
+  <param name="Name" value="12.5 外部库调用：`extern fn` 与 `extern &quot;库名&quot; fn`">
+  <param name="Local" value="ch12.html#125-外部库调用extern-fn-与-extern-库名-fn">
   </OBJECT>
 </UL>
 <LI> <OBJECT type="text/sitemap">
@@ -373,6 +393,22 @@
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="14.9 系统库调用（Linux x86-64）">
   <param name="Local" value="ch14.html#149-系统库调用linux-x86-64">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.10 第三方库调用（Windows / Linux）">
+  <param name="Local" value="ch14.html#1410-第三方库调用windows--linux">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.11 中间表示与 `.mb` 复用构建（v0.6.3 / v0.6.5）">
+  <param name="Local" value="ch14.html#1411-中间表示与-mb-复用构建v063--v065">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.12 交叉编译到另一操作系统（v0.6.4）">
+  <param name="Local" value="ch14.html#1412-交叉编译到另一操作系统v064">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="14.13 `.tlb` 预构建插件库（v0.6.6）">
+  <param name="Local" value="ch14.html#1413-tlb-预构建插件库v066">
   </OBJECT>
 </UL>
 <LI> <OBJECT type="text/sitemap">
