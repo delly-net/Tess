@@ -101,6 +101,19 @@ pub struct CodegenOptions {
     /// its optional declared library; forwarded to the linker's import
     /// allowlist.
     pub extern_imports: Vec<crate::ast::ExternImport>,
+    /// Target triple selected with `--target` (v0.6.4). `None` selects the
+    /// host target. The target drives the MIR `.target` line, the backend ABI,
+    /// the object container format and the linker path.
+    pub target: Option<String>,
+}
+
+impl CodegenOptions {
+    /// Resolve the selected target triple into its [`crate::target::TargetSpec`].
+    ///
+    /// `None` means the host target; unknown triples fail closed with `E4020`.
+    pub fn resolved_target(&self) -> Result<crate::target::TargetSpec, String> {
+        crate::target::TargetSpec::resolve(self.target.as_deref())
+    }
 }
 
 /// `generate_llvm` is retained for API compatibility. LLVM IR generation was
@@ -156,7 +169,10 @@ pub fn generate_test_runner_with(
     table: &TypeTable,
     options: &CodegenOptions,
 ) -> Result<String, Vec<Diagnostic>> {
-    let module = lower::lower_test_program(program, table, &crate::plugin::target_triple())?;
+    let target = options
+        .resolved_target()
+        .map_err(|message| vec![Diagnostic::error("E4020", message, program.span)])?;
+    let module = lower::lower_test_program(program, table, target.triple)?;
     let errors = module.verify();
     if !errors.is_empty() {
         let mut message = format!(
@@ -189,7 +205,10 @@ pub fn generate_assembly(
     table: &TypeTable,
     options: &CodegenOptions,
 ) -> Result<String, Vec<Diagnostic>> {
-    let target = crate::plugin::target_triple();
+    let target = options
+        .resolved_target()
+        .map_err(|message| vec![Diagnostic::error("E4020", message, program.span)])?;
+    let target_triple = target.triple;
     if options.plugin.is_some() && options.debug {
         return Err(vec![Diagnostic::error(
             "E4020",
@@ -198,19 +217,19 @@ pub fn generate_assembly(
         )]);
     }
     let mut module = if options.debug {
-        lower::lower_program_debug(program, table, &target)?
+        lower::lower_program_debug(program, table, target_triple)?
     } else if options.plugin.is_some() {
         let externs: std::collections::HashSet<String> =
             options.extern_symbols.keys().cloned().collect();
         lower::lower_program_with_externs(
             program,
             table,
-            &target,
+            target_triple,
             &externs,
             &options.extern_symbols,
         )?
     } else {
-        lower::lower_program(program, table, &target)?
+        lower::lower_program(program, table, target_triple)?
     };
     let mut extra = String::new();
     if let Some(plugin) = &options.plugin {
@@ -218,7 +237,7 @@ pub fn generate_assembly(
             &mut module,
             plugin,
             program.span,
-            target.contains("windows"),
+            target.is_windows(),
         )
         .map_err(|error| match error {
             BuildError::Diagnostics(diagnostics) => diagnostics,
@@ -264,9 +283,10 @@ pub fn emit_object_file(
     output: &Path,
     options: &CodegenOptions,
 ) -> Result<PathBuf, BuildError> {
+    let target = options.resolved_target().map_err(BuildError::Message)?;
     let assembly = generate_assembly(program, table, options).map_err(BuildError::Diagnostics)?;
     let (mut object, debug_info) =
-        crate::asm::assemble_with_debug(&assembly, crate::obj::ObjectFormat::host())
+        crate::asm::assemble_with_debug(&assembly, target.object_format)
             .map_err(|message| BuildError::Message(format!("tess-asm: error: {message}")))?;
     if options.debug {
         crate::debug::attach(&mut object, &debug_info)
@@ -343,11 +363,11 @@ pub fn generate_assembly_from_mir(
     if options.plugin.is_some() {
         return Err("E4020: plugin builds are not supported for `.mir` inputs".to_string());
     }
-    let target = crate::plugin::target_triple();
-    if module.target != target {
+    let target = options.resolved_target()?;
+    if module.target != target.triple {
         return Err(format!(
-            "E4020: `.mir` target `{}` does not match the host target `{target}`",
-            module.target
+            "E4020: `.mir` target `{}` does not match the selected target `{}`",
+            module.target, target.triple
         ));
     }
     let errors = module.verify();
@@ -384,9 +404,10 @@ pub fn emit_object_file_from_mir(
     output: &Path,
     options: &CodegenOptions,
 ) -> Result<PathBuf, BuildError> {
+    let target = options.resolved_target().map_err(BuildError::Message)?;
     let assembly = generate_assembly_from_mir(module, options).map_err(BuildError::Message)?;
     let (object, _debug_info) =
-        crate::asm::assemble_with_debug(&assembly, crate::obj::ObjectFormat::host())
+        crate::asm::assemble_with_debug(&assembly, target.object_format)
             .map_err(|message| BuildError::Message(format!("tess-asm: error: {message}")))?;
     let bytes = object
         .write()
@@ -523,11 +544,13 @@ pub fn build_test_executable_with(
         .iter()
         .filter(|decl| matches!(decl, crate::ast::Decl::Test(_)))
         .count();
-    let target = crate::plugin::target_triple();
+    let target = options
+        .resolved_target()
+        .map_err(|message| BuildError::Message(message))?;
     let module = if options.debug {
-        lower::lower_test_program_debug(program, table, &target)
+        lower::lower_test_program_debug(program, table, target.triple)
     } else {
-        lower::lower_test_program(program, table, &target)
+        lower::lower_test_program(program, table, target.triple)
     }
     .map_err(BuildError::Diagnostics)?;
     let errors = module.verify();
@@ -611,8 +634,9 @@ fn self_hosted_link(
                 .to_string(),
         ));
     }
+    let target = options.resolved_target().map_err(BuildError::Message)?;
     let (mut object, debug_info) =
-        crate::asm::assemble_with_debug(assembly, crate::obj::ObjectFormat::host())
+        crate::asm::assemble_with_debug(assembly, target.object_format)
             .map_err(|message| BuildError::Message(format!("tess-asm: error: {message}")))?;
     if options.debug {
         crate::debug::attach(&mut object, &debug_info)
@@ -642,7 +666,11 @@ fn self_hosted_link(
             .map(|dir| dir.join(output))
             .unwrap_or_else(|_| output.to_path_buf())
     };
-    let target = crate::plugin::target_triple().to_string();
+    let target = options
+        .resolved_target()
+        .map_err(BuildError::Message)?
+        .triple
+        .to_string();
     let mut inputs = vec![object_path];
     inputs.extend(options.link_objects.iter().cloned());
     inputs.push(archive.to_path_buf());

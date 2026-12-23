@@ -1866,15 +1866,7 @@ fn json_ret(ty: &AbiTy) -> Json {
 }
 
 fn target_triple() -> &'static str {
-    if cfg!(all(target_arch = "x86_64", target_os = "windows")) {
-        "x86_64-pc-windows-msvc"
-    } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-        "aarch64-apple-darwin"
-    } else if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-        "x86_64-unknown-linux-gnu"
-    } else {
-        "unknown-unknown-unknown"
-    }
+    crate::target::TargetSpec::host_triple()
 }
 
 /// Build all M10/M11 artifacts. `abi_version` and package metadata come from

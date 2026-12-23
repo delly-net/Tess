@@ -18,7 +18,7 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<u8, String> {
     let mut options = LinkOptions {
-        target: tessrc::plugin::target_triple().to_string(),
+        target: tessrc::target::TargetSpec::host_triple().to_string(),
         ..LinkOptions::default()
     };
     let mut index = 0;

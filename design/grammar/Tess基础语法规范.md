@@ -741,7 +741,7 @@ pub fn append_all(target: &var [String], items: [String]) -> Unit {
   → 链接（自研 `tess-link` + Tess runtime 归档）
 ```
 
-- 默认输出**单个可执行文件**（Linux x86-64 ELF64、Windows x86-64 PE32+）；当前仅支持宿主目标，跨目标构建报 `E4020`。
+- 默认输出**单个可执行文件**（Linux x86-64 ELF64、Windows x86-64 PE32+）；`--target` 可选 `x86_64-unknown-linux-gnu` 或 `x86_64-pc-windows-msvc`（缺省宿主），v0.6.4 起两个目标间支持跨 OS 编译（`build`/`build-runtime`/`link`），其他目标报 `E4020`；`run`/`test` 仅接受宿主目标。
 - 优化级别：`-O0`（调试）、`-O2`（默认发布）。调试信息用 DWARF。
 - 目标：中型 CLI 项目前端编译 < 1.5s；二进制启动 < 5ms；运行时性能目标为同功能 Rust 的 1.0–1.2 倍以内。
 

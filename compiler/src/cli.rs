@@ -40,6 +40,7 @@ enum Subcommand {
     BuildRuntime,
     Link,
     Res,
+    Targets,
 }
 
 impl Subcommand {
@@ -57,6 +58,7 @@ impl Subcommand {
             "build-runtime" => Subcommand::BuildRuntime,
             "link" => Subcommand::Link,
             "res" => Subcommand::Res,
+            "targets" => Subcommand::Targets,
             _ => return None,
         })
     }
@@ -75,6 +77,7 @@ impl Subcommand {
             Subcommand::BuildRuntime => "build-runtime",
             Subcommand::Link => "link",
             Subcommand::Res => "res",
+            Subcommand::Targets => "targets",
         }
     }
 }
@@ -351,6 +354,7 @@ fn run(args: &[String]) -> Result<u8, String> {
         && command != Subcommand::Dap
         && command != Subcommand::Stdlib
         && command != Subcommand::BuildRuntime
+        && command != Subcommand::Targets
         && !lib_build
     {
         return Err(format!(
@@ -372,6 +376,7 @@ fn run(args: &[String]) -> Result<u8, String> {
         Subcommand::BuildRuntime => run_build_runtime(&options),
         Subcommand::Link => run_link(&paths, &options),
         Subcommand::Res => run_res(&paths, &options),
+        Subcommand::Targets => run_targets(),
     }
 }
 
@@ -855,6 +860,7 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
     if let Some(code) = rebuild_runtime_if_requested(options)? {
         return Ok(code);
     }
+    let target = crate::target::TargetSpec::resolve(options.target.as_deref())?;
     if options.lib {
         return run_build_lib(options);
     }
@@ -879,17 +885,17 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
     let output = options
         .output
         .clone()
-        .unwrap_or_else(|| default_output(&source_path));
+        .unwrap_or_else(|| target.output_path(&source_path));
 
     // M18: optionally emit the target-independent MIR before assembly.
     if options.emit_mir {
-        let target = crate::plugin::target_triple();
+        let target = target.triple;
         let externs: std::collections::HashSet<String> =
             checked.plugins.externs.keys().cloned().collect();
         match crate::lower::lower_program_with_externs(
             &checked.loaded.graph.lowered,
             &checked.table,
-            &target,
+            target,
             &externs,
             &checked.plugins.externs,
         ) {
@@ -924,7 +930,7 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
     // M20: optionally encode the assembly into an ELF64/COFF object with the
     // self-hosted assembler and object writer.
     if options.emit_obj {
-        let object_path = output.with_extension(crate::obj::ObjectFormat::host().extension());
+        let object_path = output.with_extension(target.object_ext());
         match codegen::emit_object_file(
             &checked.loaded.graph.lowered,
             &checked.table,
@@ -984,6 +990,13 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
         return Ok(0);
     }
 
+    if checked.plugins.mode.is_some() && !target.is_host() {
+        return Err(format!(
+            "E4020: plugin bridge builds target the host `{}` only (requested `{}`)",
+            crate::target::TargetSpec::host_triple(),
+            target.triple
+        ));
+    }
     let plugin_status = prepare_plugins(&mut checked, options, &roots)?;
     if plugin_status != 0 {
         return Ok(plugin_status);
@@ -1044,13 +1057,7 @@ fn run_build_mir(source_path: &Path, options: &Options) -> Result<u8, String> {
         return Err("E4020: `--debug` is not supported for `.mir` inputs".to_string());
     }
     let host_target = crate::plugin::target_triple();
-    if let Some(target) = &options.target {
-        if target != host_target {
-            return Err(format!(
-                "E4020: `.mir` builds target the host `{host_target}` only (requested `{target}`)"
-            ));
-        }
-    }
+    let target = crate::target::TargetSpec::resolve(options.target.as_deref())?;
     if options.no_link && !options.emit_asm && !options.emit_obj {
         return Err(
             "`--no-link` requires `--emit-asm` or `--emit-obj` for `.mir` inputs".to_string(),
@@ -1060,6 +1067,12 @@ fn run_build_mir(source_path: &Path, options: &Options) -> Result<u8, String> {
         .map_err(|err| format!("cannot read {}: {err}", source_path.display()))?;
     let module = crate::mir::parse::parse_program(&source)
         .map_err(|message| format!("{}: {message}", source_path.display()))?;
+    if module.target != target.triple {
+        return Err(format!(
+            "E4020: `.mir` target `{}` does not match the selected target `{}` (host is `{host_target}`)",
+            module.target, target.triple
+        ));
+    }
     let errors = module.verify();
     if !errors.is_empty() {
         let mut message = format!(
@@ -1077,7 +1090,7 @@ fn run_build_mir(source_path: &Path, options: &Options) -> Result<u8, String> {
     let output = options
         .output
         .clone()
-        .unwrap_or_else(|| default_output(source_path));
+        .unwrap_or_else(|| target.output_path(source_path));
     let empty_plugins = PluginContext {
         mode: None,
         specs: Vec::new(),
@@ -1090,7 +1103,7 @@ fn run_build_mir(source_path: &Path, options: &Options) -> Result<u8, String> {
     }
 
     if options.emit_obj {
-        let object_path = output.with_extension(crate::obj::ObjectFormat::host().extension());
+        let object_path = output.with_extension(target.object_ext());
         codegen::emit_object_file_from_mir(&module, &object_path, &build_options)
             .map_err(build_error_message)?;
         println!("emitted {}", object_path.display());
@@ -1152,35 +1165,12 @@ fn build_runtime_archive(
     explicit_output: Option<PathBuf>,
     announce: bool,
 ) -> Result<u8, String> {
-    let target = options
-        .target
-        .clone()
-        .unwrap_or_else(|| crate::plugin::target_triple().to_string());
-    let windows_target = target == "x86_64-pc-windows-msvc";
-    let host_supports_target = if windows_target {
-        cfg!(all(target_arch = "x86_64", target_os = "windows"))
-    } else {
-        cfg!(all(target_arch = "x86_64", target_os = "linux"))
-    };
-    let known_target = windows_target || target == "x86_64-unknown-linux-gnu";
-    if !known_target || !host_supports_target {
-        return Err(format!(
-            "E4020: `build-runtime` supports `x86_64-unknown-linux-gnu` on a Linux x86-64 host \
-             and `x86_64-pc-windows-msvc` on a Windows x86-64 host only (requested `{target}`); \
-             cross-compilation is not supported"
-        ));
-    }
-    let platform = if windows_target { "windows" } else { "linux" };
-    let object_format = if windows_target {
-        crate::obj::ObjectFormat::CoffX64
-    } else {
-        crate::obj::ObjectFormat::Elf64
-    };
-    let archive_name = if windows_target {
-        "tessrt.lib"
-    } else {
-        "libtessrt.a"
-    };
+    let target_spec = crate::target::TargetSpec::resolve(options.target.as_deref())?;
+    let target = target_spec.triple.to_string();
+    let windows_target = target_spec.is_windows();
+    let platform = target_spec.platform_dir();
+    let object_format = target_spec.object_format;
+    let archive_name = target_spec.archive_name();
 
     let runtime_dir = runtime_dir()?;
     let shim = runtime_dir.join("platform").join(platform).join("shim.s");
@@ -1645,29 +1635,10 @@ fn runtime_dir() -> Result<PathBuf, String> {
 /// archive. Rebuilds are silent: the stable build stdout keeps only the
 /// `emitted`/`built` lines.
 fn ensure_runtime_archive(options: &Options) -> Result<PathBuf, String> {
-    let target = options
-        .target
-        .clone()
-        .unwrap_or_else(|| crate::plugin::target_triple().to_string());
-    let windows_target = target == "x86_64-pc-windows-msvc";
-    let host_supports_target = if windows_target {
-        cfg!(all(target_arch = "x86_64", target_os = "windows"))
-    } else {
-        cfg!(all(target_arch = "x86_64", target_os = "linux"))
-    };
-    let known_target = windows_target || target == "x86_64-unknown-linux-gnu";
-    if !known_target || !host_supports_target {
-        return Err(format!(
-            "E4020: the self-hosted link path supports `x86_64-unknown-linux-gnu` on a Linux x86-64 host \
-             and `x86_64-pc-windows-msvc` on a Windows x86-64 host only (requested `{target}`)"
-        ));
-    }
-    let platform = if windows_target { "windows" } else { "linux" };
-    let archive_name = if windows_target {
-        "tessrt.lib"
-    } else {
-        "libtessrt.a"
-    };
+    let target_spec = crate::target::TargetSpec::resolve(options.target.as_deref())?;
+    let target = target_spec.triple.to_string();
+    let platform = target_spec.platform_dir();
+    let archive_name = target_spec.archive_name();
     let dir = runtime_dir()?;
     let archive = dir.join("prebuilt").join(&target).join(archive_name);
     if archive_is_fresh(&dir, platform, &archive) {
@@ -1826,6 +1797,7 @@ fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
     if let Some(code) = rebuild_runtime_if_requested(options)? {
         return Ok(code);
     }
+    reject_cross_execution("run", options)?;
     let source_path = single_source(paths)?;
     let roots = stdlib_roots(options)?;
     let Some(mut checked) = load_and_check(&source_path, options, &roots)? else {
@@ -1903,6 +1875,7 @@ fn run_test(paths: &[String], options: &Options) -> Result<u8, String> {
     if let Some(code) = rebuild_runtime_if_requested(options)? {
         return Ok(code);
     }
+    reject_cross_execution("test", options)?;
     let test_format = TestFormat::parse(options.format.as_deref().unwrap_or("tap"))?;
     let files = collect_tess_files(paths)?;
     if files.is_empty() {
@@ -2117,6 +2090,7 @@ fn codegen_options(
             }),
         runtime_archive: None,
         extern_imports: Vec::new(),
+        target: options.target.clone(),
     }
 }
 
@@ -2498,6 +2472,37 @@ fn print_abi_diagnostics(diagnostics: &[abi::AbiDiagnostic], json: bool) -> usiz
     errors
 }
 
+fn host_only_target(operation: &str, options: &Options) -> Result<(), String> {
+    let target = crate::target::TargetSpec::resolve(options.target.as_deref())?;
+    if !target.is_host() {
+        return Err(format!(
+            "E4020: `{operation}` targets the host `{}` only (requested `{}`)",
+            crate::target::TargetSpec::host_triple(),
+            target.triple
+        ));
+    }
+    Ok(())
+}
+
+/// `run`/`test` execute the produced binary, which is only possible for the
+/// host target; cross-target execution fails closed with `E4020` (exit 2).
+fn reject_cross_execution(operation: &str, options: &Options) -> Result<(), String> {
+    let target = crate::target::TargetSpec::resolve(options.target.as_deref())?;
+    if !target.is_host() {
+        return Err(format!(
+            "E4020: `{operation}` cannot execute a cross-target binary for `{}` on host `{}`; use `build --target` to produce it",
+            target.triple,
+            crate::target::TargetSpec::host_triple()
+        ));
+    }
+    Ok(())
+}
+
+fn run_targets() -> Result<u8, String> {
+    print!("{}", crate::target::supported_targets_listing());
+    Ok(0)
+}
+
 fn run_check_lib(options: &Options) -> Result<u8, String> {
     let (project, diagnostics) = load_lib_project(options)?;
     let errors = print_abi_diagnostics(&diagnostics, options.json);
@@ -2512,16 +2517,11 @@ fn run_check_lib(options: &Options) -> Result<u8, String> {
 }
 
 fn library_extension() -> &'static str {
-    if cfg!(windows) {
-        "dll"
-    } else if cfg!(target_os = "macos") {
-        "dylib"
-    } else {
-        "so"
-    }
+    crate::target::TargetSpec::host().library_ext()
 }
 
 fn run_build_lib(options: &Options) -> Result<u8, String> {
+    host_only_target("build --lib", options)?;
     let (project, diagnostics) = load_lib_project(options)?;
     let errors = print_abi_diagnostics(&diagnostics, options.json);
     if errors > 0 {
@@ -2569,6 +2569,7 @@ fn run_build_lib(options: &Options) -> Result<u8, String> {
         plugin: None,
         runtime_archive: None,
         extern_imports: Vec::new(),
+        target: None,
     };
 
     match codegen::build_shared_library_typed_with(
@@ -2720,14 +2721,6 @@ fn single_source(paths: &[String]) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn default_output(source: &Path) -> PathBuf {
-    if cfg!(windows) {
-        source.with_extension("exe")
-    } else {
-        source.with_extension("")
-    }
-}
-
 fn print_diagnostics(
     diagnostics: &[crate::diagnostic::Diagnostic],
     display: &str,
@@ -2797,12 +2790,13 @@ fn print_help() {
 
          Usage:
            tessrc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
-           tessrc build [-o <output>] [--link-object <path>]... [--emit-asm] [--emit-mir] [--emit-obj]
+           tessrc build [-o <output>] [--target <triple>] [--link-object <path>]... [--emit-asm] [--emit-mir] [--emit-obj]
                        [--no-link] [--rebuild-runtime] [--debug] [--json-errors] [--manifest <path>]
                        [--plugin-mode=dynamic|static] <file.tess|file.mir>
            tessrc run [--debug] [--json-errors] [--manifest <path>]
                      [--plugin-mode=dynamic|static] <file.tess> [-- <program args>...]
            tessrc test [--format=tap|json] <file-or-directory>...
+           tessrc targets
            tessrc fmt [--check] <file-or-directory>...
            tessrc doc [--format=md|html] [-o <dir>] <file-or-directory>...
            tessrc dap [<file.tess>] [-- <program args>...]
@@ -2838,7 +2832,7 @@ fn print_help() {
            --manifest <path>        Manifest path for `--lib` or host plugins (default `tess.toml`)
            --plugin-mode=MODE       `build`/`run`: dynamic|static (overrides `[build] plugin-mode`)
            --library <path>         `abi verify`: statically read ELF `.so` or PE DLL exports (M22I/M22N)
-           --target <triple>        `build-runtime`/`link`: target triple (M22A/M22K: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc)
+           --target <triple>        `build`/`build-runtime`/`link`: target triple (`x86_64-unknown-linux-gnu` or `x86_64-pc-windows-msvc`; default host; cross-OS builds supported; `run`/`test` accept the host only)
            --entry <symbol>         `link`: entry symbol (default `_start`; DLLs have no default entry, M22A/M22K)
            --shared                 `link`: emit a Linux `.so` (`ET_DYN`, M22F) or Windows `.dll` (`IMAGE_FILE_DLL` + `.edata` exports, M22K)
            --export <symbol>        `link`: also export this symbol from an archive member (M22G/M23D)

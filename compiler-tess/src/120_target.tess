@@ -189,3 +189,78 @@ pub fn main_frame_bytes(abi: TargetAbi) -> Int {
 pub fn align16(value: Int) -> Int {
     return (value + 15) - ((value + 15) % 16);
 }
+
+/// Target description helpers (v0.6.4): the bootstrap mirror of
+/// `compiler/src/target.rs::TargetSpec`. Target selection is driven by the
+/// selected triple (`--target`, default host), not by host-only checks.
+
+pub const TARGET_LINUX_X86_64: String = "x86_64-unknown-linux-gnu";
+pub const TARGET_WINDOWS_X86_64: String = "x86_64-pc-windows-msvc";
+
+/// True when `triple` is one of the supported x86-64 targets.
+pub fn target_known(triple: String) -> Bool {
+    if (triple == TARGET_LINUX_X86_64 || triple == TARGET_WINDOWS_X86_64) {
+        return true;
+    }
+    return false;
+}
+
+/// `E4020` message for an unsupported target triple.
+pub fn target_error(triple: String) -> String {
+    return "E4020: unsupported target `" + triple + "`; supported targets are `"
+        + TARGET_LINUX_X86_64 + "` and `" + TARGET_WINDOWS_X86_64 + "`";
+}
+
+/// True when the target produces Windows PE/COFF artifacts.
+pub fn target_is_windows(triple: String) -> Bool {
+    return triple == TARGET_WINDOWS_X86_64;
+}
+
+/// `runtime/platform/<dir>` directory for the target.
+pub fn target_platform_dir(triple: String) -> String {
+    if (target_is_windows(triple)) {
+        return "windows";
+    }
+    return "linux";
+}
+
+/// Prebuilt runtime archive file name for the target.
+pub fn target_archive_name(triple: String) -> String {
+    if (target_is_windows(triple)) {
+        return "tessrt.lib";
+    }
+    return "libtessrt.a";
+}
+
+/// Object-file extension (without the leading dot) for the target.
+pub fn target_object_ext(triple: String) -> String {
+    if (target_is_windows(triple)) {
+        return "obj";
+    }
+    return "o";
+}
+
+/// Shared-library extension for the target.
+pub fn target_library_ext(triple: String) -> String {
+    if (target_is_windows(triple)) {
+        return "dll";
+    }
+    return "so";
+}
+
+/// Deterministic `tessc targets` listing (v0.6.4): mirrors
+/// `compiler/src/target.rs::supported_targets_listing`.
+pub fn target_listing(host: String) -> String {
+    var out = "";
+    out = out + TARGET_LINUX_X86_64 + "  elf64-x86-64";
+    if (host == TARGET_LINUX_X86_64) {
+        out = out + "  [host]";
+    }
+    out = out + "\n";
+    out = out + TARGET_WINDOWS_X86_64 + "  coff-x86-64";
+    if (host == TARGET_WINDOWS_X86_64) {
+        out = out + "  [host]";
+    }
+    out = out + "\n";
+    return out;
+}

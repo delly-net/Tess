@@ -205,7 +205,6 @@ struct SharedTables {
 
 const PAGE: u64 = 0x1000;
 const BASE_ADDRESS: u64 = 0x400000;
-const HOST_TARGET: &str = "x86_64-unknown-linux-gnu";
 
 /// Linux interpreter used by dynamically linked executables.
 const INTERP_PATH: &[u8] = b"/lib64/ld-linux-x86-64.so.2\0";
@@ -276,8 +275,16 @@ fn declared_import_library(
 }
 
 /// Link the configured inputs, dispatching on the target triple.
+///
+/// v0.6.4: output format is driven by `--target` ([`crate::target::TargetSpec`])
+/// rather than the host platform, so a Linux ELF or Windows PE image can be
+/// produced from either host.
 pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
-    if options.target.contains("windows") {
+    if options.target.is_empty() {
+        return link_elf(options);
+    }
+    let spec = crate::target::TargetSpec::parse(&options.target)?;
+    if spec.is_windows() {
         return pe::link(options);
     }
     link_elf(options)
@@ -1613,9 +1620,10 @@ fn validate_target(target: &str) -> Result<(), String> {
     if target.is_empty() {
         return Ok(());
     }
-    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) || target != HOST_TARGET {
+    if target != crate::target::LINUX_X86_64_TRIPLE {
         return Err(format!(
-            "E4020: `tess-link` currently supports the `x86_64-unknown-linux-gnu` ELF target (static executables, libc dynamic imports and shared objects) on a Linux x86-64 host only (requested `{target}`); PE/COFF and cross targets are M22 follow-up work"
+            "E4020: the ELF linker supports `{}` only (requested `{target}`)",
+            crate::target::LINUX_X86_64_TRIPLE
         ));
     }
     Ok(())

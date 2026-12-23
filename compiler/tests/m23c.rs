@@ -657,25 +657,25 @@ fn unsafe_builtin_outside_unsafe_is_rejected() {
 }
 
 #[test]
-fn build_runtime_rejects_non_host_target() {
+fn build_runtime_rejects_unknown_target() {
     let compiler = bootstrap_compiler();
     let dir = temp_dir("rt-target");
     let output = dir.join("tessrt.lib");
     let result = Command::new(compiler)
         .arg("build-runtime")
         .arg("--target")
-        .arg("x86_64-pc-windows-msvc")
+        .arg("aarch64-apple-darwin")
         .arg("-o")
         .arg(&output)
         .env("PATH", "")
         .env("TESS_RUNTIME_DIR", repo_root().join("runtime"))
         .output()
         .expect("run bootstrap build-runtime");
-    assert_eq!(result.status.code(), Some(2), "non-host target must exit 2");
+    assert_eq!(result.status.code(), Some(2), "unknown target must exit 2");
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(
         stderr.contains("E4020"),
-        "expected E4020 for non-host target, got: {stderr}"
+        "expected E4020 for unknown target, got: {stderr}"
     );
     assert!(!output.exists(), "no archive must be written on failure");
 }

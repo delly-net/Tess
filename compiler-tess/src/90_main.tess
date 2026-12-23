@@ -288,6 +288,30 @@ pub fn default_output(path: String) -> String {
     return with_exe(strip_input_suffix(path));
 }
 
+/// Executable suffix for a selected target triple (v0.6.4): `.exe` for
+/// Windows targets, empty for Linux targets.
+pub fn target_exe_suffix(triple: String) -> String {
+    if (target::target_is_windows(triple)) {
+        return ".exe";
+    }
+    return "";
+}
+
+/// Append the target executable suffix when it is missing.
+pub fn with_exe_for_target(path: String, triple: String) -> String {
+    let suffix = target_exe_suffix(triple);
+    if (suffix != "" && path.ends_with(suffix)) {
+        return path;
+    }
+    return path + suffix;
+}
+
+/// Default output path for a selected target triple (mirrors
+/// `TargetSpec::output_path` in `compiler/src/target.rs`).
+pub fn default_output_for_target(path: String, triple: String) -> String {
+    return with_exe_for_target(strip_input_suffix(path), triple);
+}
+
 pub fn strip_input_suffix(path: String) -> String {
     if (path.ends_with(".tess")) {
         return strip_tess_suffix(path);
@@ -361,6 +385,7 @@ pub fn analyze_mir_root(
     digest: Bool,
     options: cg::CgOptions,
     setup: &var PluginHostSetup,
+    selected_target: String,
 ) -> Bool {
     var loaded = mods::mod_load_graph(path, roots);
     if (setup.defs.len() > 0) {
@@ -389,7 +414,7 @@ pub fn analyze_mir_root(
         );
         return false;
     }
-    let lowered = plugin_lower_host(loaded.graph.lowered, host_target_triple(),
+    let lowered = plugin_lower_host(loaded.graph.lowered, selected_target,
         setup, false, graph_line_units(loaded.graph));
     if (lowered.error != "") {
         eprintln("tessc: " + lowered.error);
@@ -450,6 +475,7 @@ pub fn analyze_asm_root(
     digest: Bool,
     options: cg::CgOptions,
     setup: &var PluginHostSetup,
+    selected_target: String,
 ) -> Bool {
     var loaded = mods::mod_load_graph(path, roots);
     if (setup.defs.len() > 0) {
@@ -482,7 +508,7 @@ pub fn analyze_asm_root(
         eprintln("tessc: E4020: debug information is not supported for plugin bridge builds yet");
         return false;
     }
-    let lowered = plugin_lower_host(loaded.graph.lowered, host_target_triple(),
+    let lowered = plugin_lower_host(loaded.graph.lowered, selected_target,
         setup, true, graph_line_units(loaded.graph));
     if (lowered.error != "") {
         eprintln("tessc: " + lowered.error);
@@ -511,9 +537,9 @@ pub fn analyze_asm_root(
     }
 }
 
-/// M23B: `<output-stem>.o` on Linux and `<output-stem>.obj` on Windows,
-/// matching the reference compiler's `ObjectFormat::host().extension()`.
-pub fn obj_output_path(target: String) -> String {
+/// M23B: `<output-stem>.o` for Linux targets and `<output-stem>.obj` for
+/// Windows targets (v0.6.4: selected target, not host).
+pub fn obj_output_path(target: String, selected_target: String) -> String {
     let chars = target.chars();
     var last_sep = -1;
     var last_dot = -1;
@@ -538,10 +564,7 @@ pub fn obj_output_path(target: String) -> String {
         out = out + chars[i];
         i = i + 1;
     }
-    if (host_target_triple() == "x86_64-pc-windows-msvc") {
-        return out + ".obj";
-    }
-    return out + ".o";
+    return out + "." + target::target_object_ext(selected_target);
 }
 
 /// M23B: lower the checked root module to MIR, emit assembly, encode it and
@@ -556,14 +579,14 @@ pub fn analyze_obj_root(
     options: cg::CgOptions,
     setup: &var PluginHostSetup,
     announce: Bool,
+    selected_target: String,
 ) -> Bool {
     if (options.debug) {
         eprintln("tessc: E4020: bootstrap --emit-obj does not support --debug yet");
         return false;
     }
-    let host_target = host_target_triple();
-    if (host_target != "x86_64-unknown-linux-gnu" && host_target != "x86_64-pc-windows-msvc") {
-        eprintln("tessc: E4020: bootstrap --emit-obj supports x86_64-unknown-linux-gnu and x86_64-pc-windows-msvc only");
+    if (!target::target_known(selected_target)) {
+        eprintln("tessc: " + target::target_error(selected_target));
         return false;
     }
     var loaded = mods::mod_load_graph(path, roots);
@@ -599,7 +622,7 @@ pub fn analyze_obj_root(
     }
     var emitted = asm::AsmOutput { text: "", errors: [] };
     if (setup.externs.len() > 0 && !options.test_mode) {
-        let plugin_lowered = plugin_lower_host(loaded.graph.lowered, host_target, setup, true,
+        let plugin_lowered = plugin_lower_host(loaded.graph.lowered, selected_target, setup, true,
             graph_line_units(loaded.graph));
         if (plugin_lowered.error != "") {
             eprintln("tessc: " + plugin_lowered.error);
@@ -613,13 +636,13 @@ pub fn analyze_obj_root(
         // also localises `source_loc` lines, so the bootstrap's self-build
         // matches the reference byte for byte.
         let line_units = graph_line_units(loaded.graph);
-        var lowered = lower::lower_program_with_lines(loaded.graph.lowered, host_target,
+        var lowered = lower::lower_program_with_lines(loaded.graph.lowered, selected_target,
             line_units);
         if (options.test_mode) {
             // M23C second slice: root `test` blocks become `tess_test_<index>`
             // and the backend emits the `argv[1]` dispatch wrapper.
             lowered = lower::lower_program_with_tests_and_lines(loaded.graph.lowered,
-                host_target, line_units);
+                selected_target, line_units);
         }
         if (!lowered.succeeded) {
             var i = 0;
@@ -645,7 +668,7 @@ pub fn analyze_obj_root(
         return false;
     }
     var object = obj::obj_error("");
-    if (host_target == "x86_64-pc-windows-msvc") {
+    if (target::target_is_windows(selected_target)) {
         object = obj::write_coff(emitted.text);
     } else {
         object = obj::write_elf(emitted.text);
@@ -668,11 +691,12 @@ pub fn analyze_obj_root(
     }
 }
 
-/// v0.6.3: write the host object (ELF64 on Linux, COFF x64 on Windows) for an
-/// emitted assembly text. Returns an empty string on success or an error.
-pub fn write_host_object(assembled: String, obj_path: String) -> String {
+/// v0.6.4: write the object for the selected target (ELF64 for Linux targets,
+/// COFF x64 for Windows targets) from an emitted assembly text. Returns an
+/// empty string on success or an error.
+pub fn write_object_for_target(assembled: String, obj_path: String, selected_target: String) -> String {
     var object = obj::obj_error("");
-    if (host_target_triple() == "x86_64-pc-windows-msvc") {
+    if (target::target_is_windows(selected_target)) {
         object = obj::write_coff(assembled);
     } else {
         object = obj::write_elf(assembled);
@@ -702,7 +726,16 @@ pub fn build_mir_file(
     emit_obj: Bool,
     no_link: Bool,
     link_args: [String],
+    requested_target: String,
 ) -> Int {
+    var selected_target = requested_target;
+    if (selected_target == "") {
+        selected_target = host_target_triple();
+    }
+    if (!target::target_known(selected_target)) {
+        eprintln("tessc: " + target::target_error(selected_target));
+        return 2;
+    }
     if (!fs::exists(path)) {
         eprintln("tessc: path not found: " + path);
         return 2;
@@ -731,9 +764,10 @@ pub fn build_mir_file(
         }
         return 2;
     }
-    if (parsed.program.target != host_target_triple()) {
+    if (parsed.program.target != selected_target) {
         eprintln("tessc: E4020: `.mir` target `" + parsed.program.target
-            + "` does not match the host target `" + host_target_triple() + "`");
+            + "` does not match the selected target `" + selected_target
+            + "` (host is `" + host_target_triple() + "`)");
         return 2;
     }
     if (no_link && !emit_asm && !emit_obj) {
@@ -746,9 +780,10 @@ pub fn build_mir_file(
     }
     var target = output;
     if (target == "") {
-        target = default_output(path);
+        target = default_output_for_target(path, selected_target);
+    } else {
+        target = with_exe_for_target(target, selected_target);
     }
-    target = with_exe(target);
     let emitted = asm::emit_program_with_source(parsed.program, false, false, path);
     if (emitted.errors.len() > 0) {
         var e = 0;
@@ -769,9 +804,9 @@ pub fn build_mir_file(
         }
     }
     var object_ready = false;
-    let obj_path = obj_output_path(target);
+    let obj_path = obj_output_path(target, selected_target);
     if (emit_obj) {
-        let write_error = write_host_object(emitted.text, obj_path);
+        let write_error = write_object_for_target(emitted.text, obj_path, selected_target);
         if (write_error != "") {
             eprintln("tessc: " + write_error);
             return 2;
@@ -783,14 +818,14 @@ pub fn build_mir_file(
         return 0;
     }
     if (!object_ready) {
-        let write_error = write_host_object(emitted.text, obj_path);
+        let write_error = write_object_for_target(emitted.text, obj_path, selected_target);
         if (write_error != "") {
             eprintln("tessc: " + write_error);
             return 2;
         }
     }
     var allow_imports: [ExternImportBind] = [];
-    let linked = link_with_tess_link(obj_path, target, allow_imports);
+    let linked = link_with_tess_link(obj_path, target, allow_imports, selected_target);
     if (!emit_obj) {
         remove_if_exists(obj_path);
     }
@@ -1013,19 +1048,35 @@ pub fn build_file(
     link_args: [String],
     roots: mods::ModStdRoots,
     setup: &var PluginHostSetup,
+    requested_target: String,
 ) -> Bool {
+    var selected_target = requested_target;
+    if (selected_target == "") {
+        selected_target = host_target_triple();
+    }
+    if (!target::target_known(selected_target)) {
+        eprintln("tessc: " + target::target_error(selected_target));
+        return false;
+    }
     if (options.debug && setup.specs.len() > 0) {
         eprintln("tessc: E4020: debug information is not supported for plugin bridge builds yet");
         return false;
     }
+    if (setup.specs.len() > 0 && selected_target != host_target_triple()) {
+        eprintln("tessc: E4020: plugin bridge builds target the host `"
+            + host_target_triple() + "` only (requested `" + selected_target + "`)");
+        return false;
+    }
     var target = output;
     if (target == "") {
-        target = default_output(path);
+        target = default_output_for_target(path, selected_target);
+    } else {
+        target = with_exe_for_target(target, selected_target);
     }
-    target = with_exe(target);
     if (emit_mir) {
         let mir_path = mir_output_path(target);
-        let mir_ok = analyze_mir_root(path, mir_path, roots, json, digest, options, setup);
+        let mir_ok = analyze_mir_root(path, mir_path, roots, json, digest, options, setup,
+            selected_target);
         if (!mir_ok) {
             return false;
         }
@@ -1033,14 +1084,16 @@ pub fn build_file(
     var object_ready = false;
     if (emit_asm) {
         let asm_path = asm_output_path(target);
-        let asm_ok = analyze_asm_root(path, asm_path, roots, json, digest, options, setup);
+        let asm_ok = analyze_asm_root(path, asm_path, roots, json, digest, options, setup,
+            selected_target);
         if (!asm_ok) {
             return false;
         }
     }
     if (emit_obj) {
-        let obj_path = obj_output_path(target);
-        let obj_ok = analyze_obj_root(path, obj_path, roots, json, digest, options, setup, true);
+        let obj_path = obj_output_path(target, selected_target);
+        let obj_ok = analyze_obj_root(path, obj_path, roots, json, digest, options, setup, true,
+            selected_target);
         if (!obj_ok) {
             return false;
         }
@@ -1058,14 +1111,15 @@ pub fn build_file(
         eprintln("tessc: E4020: the bootstrap build path does not accept --link-arg; use --emit-obj --no-link (M23C)");
         return false;
     }
-    let obj_path = obj_output_path(target);
+    let obj_path = obj_output_path(target, selected_target);
     if (!object_ready) {
-        if (!analyze_obj_root(path, obj_path, roots, json, digest, options, setup, false)) {
+        if (!analyze_obj_root(path, obj_path, roots, json, digest, options, setup, false,
+                selected_target)) {
             return false;
         }
     }
     let allow_imports = collect_extern_imports(path, roots, setup);
-    let linked = link_with_tess_link(obj_path, target, allow_imports);
+    let linked = link_with_tess_link(obj_path, target, allow_imports, selected_target);
     if (!emit_obj) {
         remove_if_exists(obj_path);
     }
@@ -1090,27 +1144,24 @@ pub fn find_tess_link_path() -> String {
 }
 
 pub fn runtime_archive_name() -> String {
-    if (host_target_triple() == "x86_64-pc-windows-msvc") {
-        return "tessrt.lib";
-    }
-    return "libtessrt.a";
+    return target::target_archive_name(host_target_triple());
 }
 
-pub fn runtime_archive_candidate(prefix: String) -> String {
-    let triple = host_target_triple();
-    return path::join(prefix + "runtime/prebuilt/" + triple, runtime_archive_name());
+pub fn runtime_archive_candidate(prefix: String, triple: String) -> String {
+    return path::join(prefix + "runtime/prebuilt/" + triple, target::target_archive_name(triple));
 }
 
-pub fn find_runtime_archive() -> String {
+pub fn find_runtime_archive(triple: String) -> String {
+    let host = host_target_triple();
     let configured = tool_env("TESS_RUNTIME_ARCHIVE");
-    if (configured != "" && fs::exists(configured)) {
+    if (triple == host && configured != "" && fs::exists(configured)) {
         return configured;
     }
     let configured_dir = tool_env("TESS_RUNTIME_DIR");
     if (configured_dir != "") {
         let candidate = path::join(
-            path::join(configured_dir, "prebuilt" + "/" + host_target_triple()),
-            runtime_archive_name(),
+            path::join(configured_dir, "prebuilt" + "/" + triple),
+            target::target_archive_name(triple),
         );
         if (fs::exists(candidate)) {
             return candidate;
@@ -1119,7 +1170,7 @@ pub fn find_runtime_archive() -> String {
     let prefixes: [String] = ["", "../", "../../"];
     var index = 0;
     while (index < prefixes.len()) {
-        let candidate = runtime_archive_candidate(prefixes[index]);
+        let candidate = runtime_archive_candidate(prefixes[index], triple);
         if (fs::exists(candidate)) {
             return candidate;
         }
@@ -1128,17 +1179,26 @@ pub fn find_runtime_archive() -> String {
     return "";
 }
 
-/// M23C: link a self-hosted object with `tess-link` and the runtime archive.
-pub fn link_with_tess_link(obj_path: String, exe_path: String, allow_imports: [ExternImportBind]) -> Bool {
-    let runtime = find_runtime_archive();
+/// M23C: link a self-hosted object with `tess-link` and the runtime archive
+/// for the selected target (v0.6.4: `--target <triple>` is forwarded so the
+/// linker chooses the ELF or PE output path from the target, not the host).
+pub fn link_with_tess_link(
+    obj_path: String,
+    exe_path: String,
+    allow_imports: [ExternImportBind],
+    selected_target: String,
+) -> Bool {
+    let runtime = find_runtime_archive(selected_target);
     if (runtime == "") {
-        eprintln("tessc: cannot find the runtime archive; set TESS_RUNTIME_ARCHIVE or build runtime/prebuilt/" + host_target_triple());
+        eprintln("tessc: cannot find the runtime archive; set TESS_RUNTIME_ARCHIVE or build runtime/prebuilt/" + selected_target);
         return false;
     }
     let linker = find_tess_link_path();
     var args: [String] = [];
     args.push("-o");
     args.push(exe_path);
+    args.push("--target");
+    args.push(selected_target);
     var a = 0;
     while (a < allow_imports.len()) {
         if (allow_imports[a].library != "") {
@@ -1347,15 +1407,19 @@ pub fn runtime_source_dir() -> String {
 /// code: 0 success, 1 compile diagnostics, 2 toolchain/IO/target errors.
 pub fn run_build_runtime(output: String, requested_target: String, json_errors: Bool) -> Int {
     let host = host_target_triple();
-    var target = requested_target;
-    if (target == "") {
-        target = host;
+    var chosen = requested_target;
+    if (chosen == "") {
+        chosen = host;
     }
-    if (target != "x86_64-unknown-linux-gnu" || host != "x86_64-unknown-linux-gnu") {
-        eprintln("tessc: E4020: bootstrap `build-runtime` supports `x86_64-unknown-linux-gnu` on a Linux x86-64 host only (requested `"
-            + target + "`)");
+    if (!target::target_known(chosen)) {
+        eprintln("tessc: " + target::target_error(chosen));
         return 2;
     }
+    let selected_target = chosen;
+    let windows_target = target::target_is_windows(selected_target);
+    let object_ext = target::target_object_ext(selected_target);
+    let platform_dir = target::target_platform_dir(selected_target);
+    let archive_name = target::target_archive_name(selected_target);
     let dir = runtime_source_dir();
     if (dir == "") {
         eprintln("tessc: cannot find the runtime source tree; set TESS_RUNTIME_DIR or run from the repository root");
@@ -1389,7 +1453,7 @@ pub fn run_build_runtime(output: String, requested_target: String, json_errors: 
                 json_errors, false);
             return 1;
         }
-        let lowered = lower::lower_program_with_externs(loaded.graph.lowered, target, spec.surfaces);
+        let lowered = lower::lower_program_with_externs(loaded.graph.lowered, selected_target, spec.surfaces);
         if (!lowered.succeeded) {
             var e = 0;
             while (e < lowered.errors.len()) {
@@ -1418,29 +1482,39 @@ pub fn run_build_runtime(output: String, requested_target: String, json_errors: 
             }
             return 1;
         }
-        let object = obj::write_elf(emitted.text);
+        var object = obj::obj_error("");
+        if (windows_target) {
+            object = obj::write_coff(emitted.text);
+        } else {
+            object = obj::write_elf(emitted.text);
+        }
         if (object.error != "") {
             eprintln("tessc: " + object.error);
             return 2;
         }
         let stem = strip_tess_suffix(spec.file);
-        members.push(obj::ArchiveMember { name: stem + ".o", data: object.bytes });
+        members.push(obj::ArchiveMember { name: stem + "." + object_ext, data: object.bytes });
         i = i + 1;
     }
 
-    let platform = path::join(path::join(dir, "platform"), "linux");
+    let platform = path::join(path::join(dir, "platform"), platform_dir);
     let shims: [String] = ["shim", "ffi_guard", "plugin_os", "start"];
     var s = 0;
     while (s < shims.len()) {
         let source = path::join(platform, shims[s] + ".s");
         match (fs::read_text(source)) {
             case ok(text) => {
-                let object = obj::write_elf(text);
+                var object = obj::obj_error("");
+                if (windows_target) {
+                    object = obj::write_coff(text);
+                } else {
+                    object = obj::write_elf(text);
+                }
                 if (object.error != "") {
                     eprintln("tessc: " + object.error);
                     return 2;
                 }
-                members.push(obj::ArchiveMember { name: shims[s] + ".o", data: object.bytes });
+                members.push(obj::ArchiveMember { name: shims[s] + "." + object_ext, data: object.bytes });
             }
             case err(error) => {
                 eprintln(format("tessc: cannot read {}: {}", source, error.message));
@@ -1450,7 +1524,12 @@ pub fn run_build_runtime(output: String, requested_target: String, json_errors: 
         s = s + 1;
     }
 
-    let archive = obj::write_archive(members);
+    var archive = obj::obj_error("");
+    if (windows_target) {
+        archive = obj::write_coff_archive(members);
+    } else {
+        archive = obj::write_archive(members);
+    }
     if (archive.error != "") {
         eprintln("tessc: " + archive.error);
         return 2;
@@ -1458,8 +1537,8 @@ pub fn run_build_runtime(output: String, requested_target: String, json_errors: 
     var destination = output;
     if (destination == "") {
         destination = path::join(
-            path::join(path::join(dir, "prebuilt"), target),
-            "libtessrt.a",
+            path::join(path::join(dir, "prebuilt"), selected_target),
+            archive_name,
         );
     }
     let parent = path::dirname(destination);
@@ -1545,7 +1624,7 @@ pub fn run_file(
         externs: [],
         bridge: "",
     };
-    if (!build_file(path, target, false, false, false, false, json, digest, false, options, link_args, roots, setup)) {
+    if (!build_file(path, target, false, false, false, false, json, digest, false, options, link_args, roots, setup, "")) {
         if (cleanup) {
             remove_if_exists(target);
         }
@@ -1665,7 +1744,7 @@ pub fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int,
         bridge: "",
     };
     var test_setup = plugin_setup_empty();
-    if (!build_file(suite.file, exe, false, false, false, false, json, false, false, options, [], roots, &var test_setup)) {
+    if (!build_file(suite.file, exe, false, false, false, false, json, false, false, options, [], roots, &var test_setup, "")) {
         remove_if_exists(exe);
         var x = 0;
         while (x < suite.names.len()) {
@@ -1939,11 +2018,11 @@ pub fn usage() -> Unit {
     print("tessc " + ver::compiler_version() + " — Tess bootstrap compiler (M0-M17)\n");
     print("\n");
     print("Usage:\n");
-    print("  tessc <check|build|run|test|fmt|doc|dap|abi|build-runtime> [options] <file...>\n");
+    print("  tessc <check|build|run|test|fmt|doc|dap|abi|build-runtime|targets> [options] <file...>\n");
     print("\n");
     print("Commands:\n");
     print("  check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...\n");
-    print("  build [-o <output>] [--link-arg <arg>]... [--emit-mir] [--emit-asm] [--emit-obj] [--no-link] [--debug] [--json-errors] <file.tess|file.mir>\n");
+    print("  build [-o <output>] [--target <triple>] [--link-arg <arg>]... [--emit-mir] [--emit-asm] [--emit-obj] [--no-link] [--debug] [--json-errors] <file.tess|file.mir>\n");
     print("  run   [-o <output>] [--link-arg <arg>]... [--debug] [--json-errors] <file.tess> [-- <program args>...]\n");
     print("  test  [--format=tap|json] <file-or-directory>...\n");
     print("  fmt   [--check] <file-or-directory>...\n");
@@ -1951,9 +2030,10 @@ pub fn usage() -> Unit {
     print("  dap   [<file.tess>] [-- <program args>...]\n");
     print("  abi   verify <file.tessabi.json> | diff <a.json> <b.json>\n");
     print("  stdlib [std::<name>]   Print standard-library roots or resolve one module\n");
+    print("  targets               List the supported target triples (host marked [host])\n");
     print("  build-runtime [-o <archive>] [--target <triple>]\n");
     print("                          Compile runtime/core/*.tess and platform shims into a deterministic\n");
-    print("                          `libtessrt.a` (v0.5 M23C third slice; Linux x86-64 host only)\n");
+    print("                          `libtessrt.a`/`tessrt.lib` for the selected target (default host; v0.6.4 cross-OS)\n");
     print("\n");
     print("Options:\n");
     print("  -h, --help              Print this help\n");
@@ -1965,7 +2045,7 @@ pub fn usage() -> Unit {
     print("  --link-arg <arg>        Extra argument for the `clang` link step (repeatable)\n");
     print("  --emit-mir              Write `<output-stem>.mir` (v0.5 M23A core subset)\n");
     print("  --emit-asm              Write `<output-stem>.s` (v0.5 M23B core subset, Linux SysV/Win64)\n");
-    print("  --emit-obj              Write `<output-stem>.o`/`.obj` (v0.5 M23B ELF64 or Win64 COFF, host target)\n");
+    print("  --emit-obj              Write `<output-stem>.o`/`.obj` (v0.5 M23B ELF64 or Win64 COFF, selected target)\n");
     print("  --no-link               Stop after the requested MIR/assembly/object artifact (requires --emit-mir, --emit-asm or --emit-obj)\n");
     print("  --debug                 Emit DWARF line tables and compile at -O0\n");
     print("  --json-errors           Report runtime panics as JSON Lines (§7.3)\n");
@@ -1977,7 +2057,7 @@ pub fn usage() -> Unit {
     print("  --plugin-mode=dynamic|static\n");
     print("                          `build`/`run`: plugin build mode (overrides `[build] plugin-mode`)\n");
     print("  --stdlib-dir <dir>      Standard-library root (repeatable; absolute path only)\n");
-    print("  --target <triple>       `build-runtime` target (host `x86_64-unknown-linux-gnu` only)\n");
+    print("  --target <triple>       `build`/`build-runtime` target (`x86_64-unknown-linux-gnu` or `x86_64-pc-windows-msvc`; default host; cross-OS builds supported; `run`/`test` accept the host only)\n");
     print("  --diag-digest           Internal: print one `<code> <line> <col> <end_line> <end_col>`\n");
     print("                          line per diagnostic for the M5/M6 consistency tests;\n");
     print("                          not intended for normal use (bootstrap only)\n");
@@ -2073,7 +2153,7 @@ pub fn main() -> Unit {
     var mode = "check";
     var output = "";
     var format = "";
-    var target = "";
+    var cli_target = "";
     var files: [String] = [];
     var passthrough: [String] = [];
     var link_args: [String] = [];
@@ -2165,10 +2245,10 @@ pub fn main() -> Unit {
         } else if (arg == "--target") {
             i = i + 1;
             if (i < args.len()) {
-                target = args[i];
+                cli_target = args[i];
             }
         } else if (arg.starts_with("--target=")) {
-            target = strip_prefix(arg, "--target=");
+            cli_target = strip_prefix(arg, "--target=");
         } else if (arg == "--link-arg") {
             i = i + 1;
             if (i < args.len()) {
@@ -2184,7 +2264,8 @@ pub fn main() -> Unit {
             return;
         } else if (arg == "check" || arg == "build" || arg == "run"
             || arg == "test" || arg == "fmt" || arg == "doc" || arg == "dap"
-            || arg == "abi" || arg == "stdlib" || arg == "build-runtime") {
+            || arg == "abi" || arg == "stdlib" || arg == "build-runtime"
+            || arg == "targets") {
             mode = arg;
         } else if (arg.starts_with("-")) {
             eprintln(format("tessc: unknown option `{}`", arg));
@@ -2203,13 +2284,35 @@ pub fn main() -> Unit {
         cli::exit(2);
         return;
     }
+    // v0.6.4: target validation mirrors `TargetSpec::resolve` in the Rust
+    // reference compiler; `run`/`test` execute the produced binary and accept
+    // the host target only, and `build --lib` stays host-scoped.
+    if (cli_target != "" && !target::target_known(cli_target)) {
+        eprintln("tessc: " + target::target_error(cli_target));
+        cli::exit(2);
+        return;
+    }
+    if ((mode == "run" || mode == "test") && cli_target != "" && cli_target != host_target_triple()) {
+        eprintln("tessc: E4020: `" + mode + "` cannot execute a cross-target binary for `"
+            + cli_target + "` on host `" + host_target_triple()
+            + "`; use `build --target` to produce it");
+        cli::exit(2);
+        return;
+    }
+    if (mode == "build" && lib_flag && cli_target != "" && cli_target != host_target_triple()) {
+        eprintln("tessc: E4020: `build --lib` targets the host `" + host_target_triple()
+            + "` only (requested `" + cli_target + "`)");
+        cli::exit(2);
+        return;
+    }
     if (mode == "abi") {
         if (files.len() < 1) {
             eprintln("tessc: usage: abi verify <file.tessabi.json> | diff <a.json> <b.json>");
             cli::exit(2);
             return;
         }
-    } else if (mode != "dap" && mode != "stdlib" && mode != "build-runtime" && !lib_mode) {
+    } else if (mode != "dap" && mode != "stdlib" && mode != "build-runtime"
+        && mode != "targets" && !lib_mode) {
         if (files.len() == 0) {
             eprintln("tessc: missing input file or directory");
             usage();
@@ -2224,8 +2327,13 @@ pub fn main() -> Unit {
         }
     }
 
+    if (mode == "targets") {
+        print(target::target_listing(host_target_triple()));
+        return;
+    }
+
     if (mode == "build-runtime") {
-        cli::exit(run_build_runtime(output, target, json_errors));
+        cli::exit(run_build_runtime(output, cli_target, json_errors));
         return;
     }
 
@@ -2314,13 +2422,7 @@ pub fn main() -> Unit {
                 cli::exit(2);
                 return;
             }
-            if (target != "" && target != host_target_triple()) {
-                eprintln("tessc: E4020: `.mir` builds target the host `" + host_target_triple()
-                    + "` only (requested `" + target + "`)");
-                cli::exit(2);
-                return;
-            }
-            let code = build_mir_file(path, output, emit_asm, emit_obj, no_link, link_args);
+            let code = build_mir_file(path, output, emit_asm, emit_obj, no_link, link_args, cli_target);
             cli::exit(code);
             return;
         }
@@ -2338,7 +2440,7 @@ pub fn main() -> Unit {
             externs: [],
             bridge: "",
         };
-        if (!build_file(path, output, emit_mir, emit_asm, emit_obj, no_link, json, digest, true, options, link_args, roots, &var setup)) {
+        if (!build_file(path, output, emit_mir, emit_asm, emit_obj, no_link, json, digest, true, options, link_args, roots, &var setup, cli_target)) {
             cli::exit(1);
             return;
         }
@@ -3281,7 +3383,7 @@ pub fn abi_object_ext() -> String {
 /// M23D: link a self-hosted cdylib object with `tess-link --shared`, the
 /// runtime archive and the fixed `tess_abi_*` export list (M22G).
 pub fn link_shared_with_tess_link(obj_path: String, lib_path: String) -> Bool {
-    let runtime = find_runtime_archive();
+    let runtime = find_runtime_archive(host_target_triple());
     if (runtime == "") {
         eprintln("tessc: cannot find the runtime archive; set TESS_RUNTIME_ARCHIVE or build runtime/prebuilt/" + host_target_triple());
         return false;
@@ -4017,7 +4119,7 @@ pub fn dap_build_debug(source: String, output: String, roots: mods::ModStdRoots)
         bridge: "",
     };
     var setup = plugin_setup_empty();
-    return build_file(source, output, false, false, false, false, false, false, false, options, [], roots, &var setup);
+    return build_file(source, output, false, false, false, false, false, false, false, options, [], roots, &var setup, "");
 }
 
 pub fn dap_proxy(lldb: String, has_program: Bool, program: String, program_args: [String]) -> Int {

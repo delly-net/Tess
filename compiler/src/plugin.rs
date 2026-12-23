@@ -443,20 +443,15 @@ fn export_signature(export: &ExportInfo) -> String {
 // Synthetic wrapper module (Tess source)
 // ---------------------------------------------------------------------------
 
-/// Current target triple used in `path = ".../{target}/..."`.
+/// Current host target triple used in `path = ".../{target}/..."`.
+///
+/// Delegates to [`crate::target::TargetSpec::host_triple`] (v0.6.4); plugin
+/// artifacts stay host-scoped while the compiler itself supports `--target`.
 pub fn target_triple() -> &'static str {
-    if cfg!(all(target_arch = "x86_64", target_os = "windows")) {
-        "x86_64-pc-windows-msvc"
-    } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-        "aarch64-apple-darwin"
-    } else if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-        "x86_64-unknown-linux-gnu"
-    } else {
-        "unknown-unknown-unknown"
-    }
+    crate::target::TargetSpec::host_triple()
 }
 
-/// Shared-library extension for the current platform.
+/// Shared-library extension for the host platform.
 pub fn library_ext() -> &'static str {
     if cfg!(windows) {
         "dll"

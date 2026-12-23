@@ -364,15 +364,39 @@ fn windows_boundaries_fail_closed() {
 
     // M22T: PE debug information is now produced (see `tests/m22t.rs`).
 
-    // Cross-target runtime builds are rejected.
+    // v0.6.4: cross-OS runtime builds are supported (stage A+B), so a Windows
+    // host builds the Linux GNU archive; unknown targets still fail closed.
+    let cross_runtime = dir.join("linux.a");
     let output = self_hosted_command(&dir, &repo_runtime())
         .arg("build-runtime")
         .arg("--target")
         .arg("x86_64-unknown-linux-gnu")
         .arg("-o")
-        .arg(dir.join("linux.a"))
+        .arg(&cross_runtime)
         .output()
         .expect("run cross build-runtime");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "cross build-runtime failed: {stderr}"
+    );
+    let archive = fs::read(&cross_runtime).expect("read cross runtime archive");
+    assert!(archive.starts_with(b"!<arch>\n"), "expected GNU archive");
+    assert!(
+        tessrc::obj::archive::read_archive(&archive)
+            .expect("parse GNU archive")
+            .iter()
+            .any(|member| member.name == "start.o"),
+        "cross runtime archive must contain start.o"
+    );
+    let output = self_hosted_command(&dir, &repo_runtime())
+        .arg("build-runtime")
+        .arg("--target")
+        .arg("aarch64-apple-darwin")
+        .arg("-o")
+        .arg(dir.join("unknown.a"))
+        .output()
+        .expect("run unknown target build-runtime");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
     assert!(stderr.contains("E4020"), "stderr: {stderr}");

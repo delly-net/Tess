@@ -1163,9 +1163,6 @@ fn dll_name_for(output: &Path) -> String {
 }
 
 fn validate_target(target: &str) -> Result<(), String> {
-    if !cfg!(target_arch = "x86_64") {
-        return Err("E4020: PE output requires an x86-64 host".to_string());
-    }
     if target.is_empty() || target == HOST_TARGET {
         return Ok(());
     }

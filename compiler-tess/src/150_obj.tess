@@ -1547,3 +1547,281 @@ pub fn write_coff_object(object: encode::EncObject) -> ObjBytes {
 
     return ObjBytes { bytes: file, error: "" };
 }
+
+// ---------------------------------------------------------------------------
+// Deterministic COFF (Microsoft) archive writer (v0.6.4)
+//
+// Mirror of `compiler/src/obj/archive.rs::write_coff_archive`: members are
+// sorted by name, metadata is zeroed, two `/` linker members carry the
+// big-endian/little-endian symbol offsets, long member names live in a `//`
+// table, and symbols come from each member's COFF symbol table (global symbols
+// with a non-zero section number).
+
+pub fn coff_byte_is_control(value: Int) -> Bool {
+    if (value < 32 || value == 127) {
+        return true;
+    }
+    return false;
+}
+
+pub fn coff_byte_is_space(value: Int) -> Bool {
+    if (value == 32 || value == 9 || value == 10 || value == 11 || value == 12 || value == 13) {
+        return true;
+    }
+    return false;
+}
+
+pub fn coff_name_has_control(name: String) -> Bool {
+    var i = 0;
+    while (i < name.len()) {
+        if (coff_byte_is_control(string::byte_at(name, i) & 255)) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+pub fn coff_name_fits_header(name: String) -> Bool {
+    if (name.len() > 15) {
+        return false;
+    }
+    var i = 0;
+    while (i < name.len()) {
+        let value = string::byte_at(name, i) & 255;
+        if (value == 47 || coff_byte_is_space(value) || coff_byte_is_control(value)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+pub fn coff_collect_symbols(
+    data: [UInt8],
+    member: Int,
+    members: &var [Int],
+    starts: &var [Int],
+    lengths: &var [Int],
+) -> String {
+    if (data.len() < 20) {
+        return "truncated COFF header";
+    }
+    let machine = read_u16_at(data, 0);
+    if (machine != 0x8664) {
+        return "unsupported COFF machine";
+    }
+    let section_count = read_u16_at(data, 2);
+    if (20 + section_count * 40 > data.len()) {
+        return "truncated section header";
+    }
+    let sym_ptr = read_u32_at(data, 8);
+    let sym_count = read_u32_at(data, 12);
+    if (sym_ptr < 0 || sym_count < 0) {
+        return "invalid COFF symbol table";
+    }
+    let sym_end = sym_ptr + sym_count * 18;
+    if (sym_end > data.len()) {
+        return "truncated symbol";
+    }
+    var str_size = 4;
+    if (sym_end + 4 <= data.len()) {
+        str_size = read_u32_at(data, sym_end);
+    }
+    var str_end = sym_end + str_size;
+    if (str_end > data.len()) {
+        str_end = data.len();
+    }
+    var index = 0;
+    while (index < sym_count) {
+        let base = sym_ptr + index * 18;
+        let section_number = read_u16_at(data, base + 12);
+        let storage_class = data[base + 16] as Int;
+        let aux = data[base + 17] as Int;
+        let n0 = data[base] as Int;
+        let n1 = data[base + 1] as Int;
+        let n2 = data[base + 2] as Int;
+        let n3 = data[base + 3] as Int;
+        var start = 0;
+        var length = 0;
+        if (n0 == 0 && n1 == 0 && n2 == 0 && n3 == 0) {
+            let offset = read_u32_at(data, base + 4);
+            let pos = sym_end + offset;
+            if (sym_end + str_size > data.len() || offset < 0 || pos >= str_end) {
+                return "COFF long symbol name offset " + offset.to_string() + " is out of range";
+            }
+            var end = pos;
+            while (end < str_end && (data[end] as Int) != 0) {
+                end = end + 1;
+            }
+            start = pos;
+            length = end - pos;
+        } else {
+            var end = base;
+            while (end < base + 8 && (data[end] as Int) != 0) {
+                end = end + 1;
+            }
+            start = base;
+            length = end - base;
+        }
+        if (storage_class == 2 && section_number > 0 && length > 0) {
+            members.push(member);
+            starts.push(start);
+            lengths.push(length);
+        }
+        index = index + aux + 1;
+    }
+    return "";
+}
+
+pub fn append_member_range(out: &var [UInt8], data: [UInt8], start: Int, length: Int) -> Unit {
+    var k = start;
+    let stop = start + length;
+    while (k < stop) {
+        out.push(data[k]);
+        k = k + 1;
+    }
+    return;
+}
+
+pub fn write_coff_named_member(out: &var [UInt8], name: String, data: [UInt8]) -> Unit {
+    push_field(out, name, 16);
+    push_field(out, "0", 12);
+    push_field(out, "0", 6);
+    push_field(out, "0", 6);
+    push_field(out, "0", 8);
+    push_field(out, data.len().to_string(), 10);
+    push_byte(out, 96);
+    push_byte(out, 10);
+    append_bytes(out, data);
+    if (data.len() % 2 == 1) {
+        push_byte(out, 10);
+    }
+    return;
+}
+
+pub fn write_coff_archive(members: [ArchiveMember]) -> ObjBytes {
+    var sorted = members;
+    var a = 1;
+    while (a < sorted.len()) {
+        var b = a;
+        while (b > 0) {
+            if (sorted[b].name < sorted[b - 1].name) {
+                let tmp = sorted[b - 1];
+                sorted.set(b - 1, sorted[b]);
+                sorted.set(b, tmp);
+            }
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    var longnames: [UInt8] = [];
+    var header_names: [String] = [];
+    var i = 0;
+    while (i < sorted.len()) {
+        let name = sorted[i].name;
+        if (name.len() == 0) {
+            return obj_error("archive member name is empty");
+        }
+        if (coff_name_has_control(name)) {
+            return obj_error("archive member name `" + name + "` contains a control character");
+        }
+        if (coff_name_fits_header(name)) {
+            header_names.push(name + "/");
+        } else {
+            if (longnames.len() % 2 == 1) {
+                longnames.push(0);
+            }
+            let offset = longnames.len();
+            append_bytes(&var longnames, text_bytes(name));
+            longnames.push(0);
+            header_names.push("/" + offset.to_string());
+        }
+        i = i + 1;
+    }
+    var sym_members: [Int] = [];
+    var sym_starts: [Int] = [];
+    var sym_lengths: [Int] = [];
+    i = 0;
+    while (i < sorted.len()) {
+        let error = coff_collect_symbols(sorted[i].data, i, &var sym_members,
+            &var sym_starts, &var sym_lengths);
+        if (error != "") {
+            return obj_error("cannot index archive member `" + sorted[i].name + "`: " + error);
+        }
+        i = i + 1;
+    }
+    var names_size = 0;
+    var t = 0;
+    while (t < sym_lengths.len()) {
+        names_size = names_size + sym_lengths[t] + 1;
+        t = t + 1;
+    }
+    let sym_count = sym_lengths.len();
+    let first_size = 4 + sym_count * 4 + names_size;
+    let second_size = 4 + sym_count * 4 + sym_count * 2 + names_size;
+    var offset = 8 + ar_member_size(first_size) + ar_member_size(second_size);
+    if (longnames.len() > 0) {
+        offset = offset + ar_member_size(longnames.len());
+    }
+    var member_offsets: [Int] = [];
+    var m = 0;
+    while (m < sorted.len()) {
+        member_offsets.push(offset);
+        offset = offset + ar_member_size(sorted[m].data.len());
+        m = m + 1;
+    }
+    var first: [UInt8] = [];
+    push_u32_be(&var first, sym_count);
+    var q = 0;
+    while (q < sym_count) {
+        push_u32_be(&var first, member_offsets[sym_members[q]]);
+        q = q + 1;
+    }
+    q = 0;
+    while (q < sym_count) {
+        append_member_range(&var first, sorted[sym_members[q]].data,
+            sym_starts[q], sym_lengths[q]);
+        first.push(0);
+        q = q + 1;
+    }
+    var second: [UInt8] = [];
+    push_u32(&var second, sym_count);
+    q = 0;
+    while (q < sym_count) {
+        push_u32(&var second, member_offsets[sym_members[q]]);
+        q = q + 1;
+    }
+    q = 0;
+    while (q < sym_count) {
+        push_u16(&var second, sym_members[q] + 1);
+        q = q + 1;
+    }
+    q = 0;
+    while (q < sym_count) {
+        append_member_range(&var second, sorted[sym_members[q]].data,
+            sym_starts[q], sym_lengths[q]);
+        second.push(0);
+        q = q + 1;
+    }
+    var bytes: [UInt8] = [];
+    push_byte(&var bytes, 33);
+    push_byte(&var bytes, 60);
+    push_byte(&var bytes, 97);
+    push_byte(&var bytes, 114);
+    push_byte(&var bytes, 99);
+    push_byte(&var bytes, 104);
+    push_byte(&var bytes, 62);
+    push_byte(&var bytes, 10);
+    write_coff_named_member(&var bytes, "/", first);
+    write_coff_named_member(&var bytes, "/", second);
+    if (longnames.len() > 0) {
+        write_coff_named_member(&var bytes, "//", longnames);
+    }
+    m = 0;
+    while (m < sorted.len()) {
+        write_coff_named_member(&var bytes, header_names[m], sorted[m].data);
+        m = m + 1;
+    }
+    return ObjBytes { bytes: bytes, error: "" };
+}
