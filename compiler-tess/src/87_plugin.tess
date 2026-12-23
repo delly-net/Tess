@@ -51,27 +51,6 @@ pub fn plugin_sanitize(text: String) -> String {
     return out;
 }
 
-pub fn plugin_expand_path(path: String) -> String {
-    var text = path;
-    var out = "";
-    var keep = true;
-    while (keep) {
-        let t = string::byte_find(text, "{target}");
-        let e = string::byte_find(text, "{ext}");
-        if (t < 0 && e < 0) {
-            out = out + text;
-            keep = false;
-        } else if (t >= 0 && (e < 0 || t < e)) {
-            out = out + string::byte_slice(text, 0, t) + plugin_target();
-            text = string::byte_slice(text, t + 8, text.len());
-        } else {
-            out = out + string::byte_slice(text, 0, e) + plugin_ext();
-            text = string::byte_slice(text, e + 5, text.len());
-        }
-    }
-    return out;
-}
-
 pub fn plugin_c_string(text: String) -> String {
     let chars = text.chars();
     var out = "\"";

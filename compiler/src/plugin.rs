@@ -129,14 +129,13 @@ pub fn load_plugins(
             failed = true;
         }
         if mode == PluginMode::Dynamic
-            && plugin.path.is_none()
             && plugin.source.is_none()
             && plugin.tlb.is_none()
         {
             error(
                 "E9008",
                 format!(
-                    "plugin `{}` requires `path`, `source` or `tlb` in dynamic mode",
+                    "plugin `{}` requires `source` or `tlb` in dynamic mode",
                     plugin.alias
                 ),
             );
@@ -308,14 +307,9 @@ pub fn load_plugins(
             }
         }
 
-        let lib_path = if mode == PluginMode::Dynamic {
-            plugin
-                .path
-                .as_ref()
-                .map(|path| manifest_dir.join(expand_plugin_path(path)))
-        } else {
-            None
-        };
+        // Dynamic builds always materialise the shared library from `source`
+        // or `tlb` (v0.6.7); `prepare_plugins` fills `lib_path` after building.
+        let lib_path: Option<PathBuf> = None;
 
         let Some(contract) = contract else {
             continue;
@@ -556,11 +550,6 @@ pub fn library_ext() -> &'static str {
     } else {
         "so"
     }
-}
-
-fn expand_plugin_path(path: &str) -> String {
-    path.replace("{target}", target_triple())
-        .replace("{ext}", library_ext())
 }
 
 /// Stable module key for the synthetic API module of `alias`.

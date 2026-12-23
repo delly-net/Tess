@@ -2201,7 +2201,8 @@ pub fn usage() -> Unit {
     print("  --lib                   Build/check a cdylib from `tess.toml`\n");
     print("  --manifest <path>       Manifest path (default tess.toml; host plugins use the same file)\n");
     print("  --plugin-mode=dynamic|static\n");
-    print("                          `build`/`run`: plugin build mode (overrides `[build] plugin-mode`)\n");
+    print("                          `build`/`run`: plugin build mode (overrides `[build] plugin-mode`);\n");
+    print("                          `build --plugin-mode=dynamic <plugin-source.tess>` writes <stem>.tlb\n");
     print("  --stdlib-dir <dir>      Standard-library root (repeatable; absolute path only)\n");
     print("  --target <triple>       `build`/`build-runtime` target (`x86_64-unknown-linux-gnu` or `x86_64-pc-windows-msvc`; default host; cross-OS builds supported; `run`/`test` accept the host only)\n");
     print("  --diag-digest           Internal: print one `<code> <line> <col> <end_line> <end_col>`\n");
@@ -2433,6 +2434,11 @@ pub fn main() -> Unit {
         cli::exit(2);
         return;
     }
+    if (plugin_mode != "" && plugin_mode != "dynamic" && plugin_mode != "static") {
+        eprintln("tessc: `--plugin-mode` must be `dynamic` or `static`, found `" + plugin_mode + "`");
+        cli::exit(2);
+        return;
+    }
     // v0.6.4: target validation mirrors `TargetSpec::resolve` in the Rust
     // reference compiler; `run`/`test` execute the produced binary and accept
     // the host target only, and `build --lib` stays host-scoped.
@@ -2603,6 +2609,17 @@ pub fn main() -> Unit {
             }
             let code = build_mb_file(path, output, emit_asm, emit_obj, no_link, link_args, cli_target);
             cli::exit(code);
+            return;
+        }
+        let plugin_lib_code = plugin_library_build_command(path, manifest, manifest != "",
+            plugin_mode, output, json, digest, roots);
+        if (plugin_lib_code != -1) {
+            cli::exit(plugin_lib_code);
+            return;
+        }
+        if (plugin_mode != "" && !plugin_source_has_main(path, roots)) {
+            eprintln("tessc: E4020: `--plugin-mode` input is neither a declared plugin source or `[lib] root` nor a host program with `main`");
+            cli::exit(2);
             return;
         }
         var setup = plugin_setup(manifest_path, manifest != "", plugin_mode, json, digest, roots, link_args, emit_asm, true);
@@ -3569,6 +3586,9 @@ pub fn plugin_setup(
         if (explicit) {
             eprintln("tessc: manifest not found: " + path_text);
             setup.status = 2;
+        } else if (cli_mode != "") {
+            eprintln("tessc: E4020: `--plugin-mode` requires a `tess.toml` manifest declaring `[plugins.<alias>]`");
+            setup.status = 2;
         }
         return setup;
     }
@@ -3601,6 +3621,10 @@ pub fn plugin_setup(
     }
     setup.mode = mode;
     if (manifest.plugins.len() == 0) {
+        if (cli_mode != "") {
+            eprintln("tessc: E4020: `--plugin-mode` requires `[plugins.<alias>]` entries in " + path_text);
+            setup.status = 2;
+        }
         return setup;
     }
     let manifest_dir = path::dirname(path_text);
@@ -3616,9 +3640,9 @@ pub fn plugin_setup(
                 item.line, 1));
             item_ok = false;
         }
-        if (mode == "dynamic" && item.path == "" && item.source == "" && item.tlb == "") {
+        if (mode == "dynamic" && item.source == "" && item.tlb == "") {
             diags.push(abi::abi_error("E9008",
-                "plugin `" + item.alias + "` requires `path`, `source` or `tlb` in dynamic mode",
+                "plugin `" + item.alias + "` requires `source` or `tlb` in dynamic mode",
                 item.line, 1));
             item_ok = false;
         }
@@ -3698,9 +3722,7 @@ pub fn plugin_setup(
         }
         var lib_path = "";
         if (mode == "dynamic") {
-            if (item.path != "") {
-                lib_path = plugin_join(manifest_dir, plug::plugin_expand_path(item.path));
-            } else if (source_path != "" || item.tlb != "") {
+            if (source_path != "" || item.tlb != "") {
                 lib_path = plugin_join(manifest_dir, "dist/" + item.alias + "/"
                     + host_target_triple() + "/" + item.alias + "." + abi_library_ext());
             }
@@ -3727,7 +3749,7 @@ pub fn plugin_setup(
                     item.line, 1));
             }
         }
-        if (build_libs && mode == "dynamic" && lib_path != "" && item.path == "") {
+        if (build_libs && mode == "dynamic" && lib_path != "") {
             var ref_aliases: [String] = [];
             var ref_paths: [String] = [];
             var ref_hashes: [String] = [];
@@ -3786,7 +3808,10 @@ pub fn plugin_setup(
                         "plugin `" + item.alias + "` could not be built from `tlb`",
                         item.line, 1));
                 }
-            } else {
+            } else if (source_path != "") {
+                // Freshly generated contract values for source builds; a
+                // `.tlb` reference keeps the contract parsed from `abi` or the
+                // archive (v0.6.7: explicit `abi` participates in ABI checks).
                 spec.contract.hash = lib.hash;
                 spec.contract.abi_version = lib.abi_version;
             }
@@ -3850,6 +3875,418 @@ pub fn plugin_setup(
         setup.bundled = plugin_sort_lines(setup.bundled);
     }
     return setup;
+}
+
+// ---------------------------------------------------------------------------
+// v0.6.7: standalone plugin library (`.tlb`) builds
+// ---------------------------------------------------------------------------
+
+pub struct PluginRefs {
+    pub var aliases: [String],
+    pub var paths: [String],
+    pub var hashes: [String],
+}
+
+fn plugin_norm_path(text: String) -> String {
+    var out = plugin_slash(text);
+    var keep = true;
+    while (keep) {
+        if (out.starts_with("./")) {
+            out = string::byte_slice(out, 2, out.len());
+        } else if (out == ".") {
+            out = "";
+            keep = false;
+        } else {
+            keep = false;
+        }
+    }
+    return out;
+}
+
+fn plugin_same_path(a: String, b: String) -> Bool {
+    return plugin_norm_path(a) == plugin_norm_path(b);
+}
+
+/// `<stem>.tlb` next to the source file, or the explicit `-o` file/directory.
+pub fn plugin_tlb_output_path(source_path: String, output: String) -> String {
+    let source_norm = plugin_slash(source_path);
+    let base = path::basename(source_norm);
+    var stem = base;
+    if (base.ends_with(".tess")) {
+        stem = string::byte_slice(base, 0, base.len() - 5);
+    }
+    let dir = path::dirname(source_norm);
+    var fallback = stem + ".tlb";
+    if (dir != "" && dir != ".") {
+        fallback = path::join(dir, stem + ".tlb");
+    }
+    if (output == "") {
+        return fallback;
+    }
+    if (output.ends_with(".tlb")) {
+        return output;
+    }
+    if (fs::is_dir(output) || output.ends_with("/") || output.ends_with("\\")) {
+        return path::join(output, stem + ".tlb");
+    }
+    return output + ".tlb";
+}
+
+/// Reference records for other `[plugins.*]` entries that reference a `.tlb`.
+pub fn plugin_manifest_tlb_refs(manifest: abi::AbiManifest, manifest_dir: String,
+    exclude_alias: String) -> PluginRefs {
+    var aliases: [String] = [];
+    var paths: [String] = [];
+    var hashes: [String] = [];
+    var i = 0;
+    while (i < manifest.plugins.len()) {
+        let item = manifest.plugins[i];
+        if (item.alias != exclude_alias && item.tlb != "") {
+            var hash = "";
+            let tlb_path = plugin_join(manifest_dir, item.tlb);
+            let archive = tlb::tlb_unpack_file(tlb_path,
+                plugin_join(manifest_dir, ".tess-tlb-ref-" + item.alias));
+            if (archive.valid) {
+                hash = archive.hash;
+            }
+            aliases.push(item.alias);
+            paths.push(item.tlb);
+            hashes.push(hash);
+        }
+        i = i + 1;
+    }
+    return PluginRefs { aliases: aliases, paths: paths, hashes: hashes };
+}
+
+pub fn plugin_program_has_main(program: ast::Program) -> Bool {
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DFn(function) => {
+                if (!function.is_extern && function.name.name == "main") {
+                    return true;
+                }
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+pub fn plugin_source_has_main(path: String, roots: mods::ModStdRoots) -> Bool {
+    let loaded = mods::mod_load_graph(path, roots);
+    if (loaded.root_error != "" || loaded.diagnostics.len() > 0) {
+        // Let the regular build path report syntax/graph diagnostics.
+        return true;
+    }
+    return plugin_program_has_main(loaded.graph.lowered);
+}
+
+/// Compile one manifest plugin source to a `.tlb` archive only (no `dist/`,
+/// no `.dll`/`.so`). Mirrors the Rust standalone plugin library build.
+pub fn plugin_build_tlb_only(spec: abi::AbiPluginSpec, manifest_dir: String,
+    roots: mods::ModStdRoots, json: Bool, digest: Bool,
+    ref_aliases: [String], ref_paths: [String], ref_hashes: [String],
+    out_path: String) -> Int {
+    let target = host_target_triple();
+    if (target != "x86_64-unknown-linux-gnu" && target != "x86_64-pc-windows-msvc") {
+        eprintln("tessc: E4020: the self-hosted bootstrap plugin library build supports x86_64 Linux and Windows only; target `"
+            + target + "` is on the migration list");
+        return 1;
+    }
+    let windows = target == "x86_64-pc-windows-msvc";
+    let source = spec.source_path;
+    let loaded = mods::mod_load_graph(source, roots);
+    if (loaded.root_error != "") {
+        eprintln("tessc: " + loaded.root_error);
+        return 1;
+    }
+    var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
+    if (entries.len() > 0) {
+        print_entries(loaded.graph, sort_entries(entries), json, digest);
+        return 1;
+    }
+    let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
+    if (sema.diagnostics.len() > 0) {
+        print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
+            json, digest);
+        return 1;
+    }
+    let manifest = plugin_contract_manifest(spec);
+    var diags: [tok::Diagnostic] = [];
+    var manifest_diags: [tok::Diagnostic] = [];
+    let exports = abi::abi_build_exports(manifest, loaded.graph.lowered, &var diags,
+        &var manifest_diags);
+    if (manifest_diags.len() > 0 || diags.len() > 0) {
+        var all: [tok::Diagnostic] = [];
+        var i = 0;
+        while (i < diags.len()) {
+            all.push(diags[i]);
+            i = i + 1;
+        }
+        i = 0;
+        while (i < manifest_diags.len()) {
+            all.push(manifest_diags[i]);
+            i = i + 1;
+        }
+        print_diagnostics(source, diagx::sort_diagnostics(all), json, digest);
+        return 1;
+    }
+    let used = abi_collect_used(exports);
+    let structs = abi::abi_layout_structs(loaded.graph.lowered, used, &var diags);
+    if (diags.len() > 0) {
+        print_diagnostics(source, diagx::sort_diagnostics(diags), json, digest);
+        return 1;
+    }
+    let artifacts = abi::abi_generate(manifest, exports, structs, target);
+    let lowered = lower::lower_program_with_lines(loaded.graph.lowered, target,
+        graph_line_units(loaded.graph));
+    if (!lowered.succeeded) {
+        var le = 0;
+        while (le < lowered.errors.len()) {
+            eprintln("tessc: " + lowered.errors[le]);
+            le = le + 1;
+        }
+        return 1;
+    }
+    var module = lowered.program;
+    let built_cdl = cdl::cdl_build(&var module, exports, artifacts.manifest_json,
+        artifacts.abi_version, ast::span_new(1, 1, 1, 1), windows);
+    if (built_cdl.error != "") {
+        eprintln("tessc: " + built_cdl.error);
+        return 1;
+    }
+    let mir_text = mir::mir_render(module);
+    let mb_bytes = mb::mb_encode(mir_text);
+    let sources = plugin_collect_sources(loaded.graph, source);
+    let entry_rel = path::basename(plugin_slash(source));
+    let tlb_bytes = tlb::tlb_pack(spec.alias, target, entry_rel, artifacts.abi_version,
+        artifacts.hash, artifacts.manifest_json, artifacts.header, mb_bytes,
+        sources.names, sources.texts, ref_aliases, ref_paths, ref_hashes);
+    let parent = path::dirname(plugin_slash(out_path));
+    if (parent != "" && parent != ".") {
+        abi_mkdir(parent);
+    }
+    match (fs::write_bytes(out_path, tlb_bytes)) {
+        case ok(_) => {
+            print("built " + out_path + "\n");
+            return 0;
+        }
+        case err(error) => {
+            eprintln(format("tessc: cannot write {}: {}", out_path, error.message));
+            return 2;
+        }
+    }
+}
+
+/// Build a `.tlb` from the manifest `[lib]` root (`build --plugin-mode=dynamic
+/// <root.tess>`). Mirrors the Rust `[lib] root` standalone build.
+pub fn plugin_build_tlb_from_lib(manifest_path: String, manifest_dir: String,
+    path: String, output: String, json: Bool, digest: Bool,
+    roots: mods::ModStdRoots) -> Int {
+    let target = host_target_triple();
+    if (target != "x86_64-unknown-linux-gnu" && target != "x86_64-pc-windows-msvc") {
+        eprintln("tessc: E4020: the self-hosted bootstrap plugin library build supports x86_64 Linux and Windows only; target `"
+            + target + "` is on the migration list");
+        return 1;
+    }
+    let windows = target == "x86_64-pc-windows-msvc";
+    var manifest_source = "";
+    match (fs::read_text(manifest_path)) {
+        case ok(text) => { manifest_source = text; }
+        case err(error) => {
+            eprintln(format("tessc: cannot read {}: {}", manifest_path, error.message));
+            return 2;
+        }
+    }
+    var manifest_diags: [tok::Diagnostic] = [];
+    let manifest = abi::abi_parse_manifest(manifest_source, &var manifest_diags);
+    let structural = abi_structural_diags(manifest);
+    var si = 0;
+    while (si < structural.len()) {
+        manifest_diags.push(structural[si]);
+        si = si + 1;
+    }
+    manifest_diags = diagx::sort_diagnostics(manifest_diags);
+    if (manifest_diags.len() > 0) {
+        print_diagnostics(manifest_path, manifest_diags, json, digest);
+        return 1;
+    }
+    let dir = path::dirname(manifest_path);
+    var root_path = manifest.root;
+    if (dir != "" && dir != ".") {
+        root_path = path::join(dir, manifest.root);
+    }
+    let loaded = mods::mod_load_graph(root_path, roots);
+    if (loaded.root_error != "") {
+        eprintln("tessc: " + loaded.root_error);
+        return 2;
+    }
+    var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
+    if (entries.len() > 0) {
+        print_entries(loaded.graph, sort_entries(entries), json, digest);
+        return 1;
+    }
+    let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
+    if (sema.diagnostics.len() > 0) {
+        print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
+            json, digest);
+        return 1;
+    }
+    var diags: [tok::Diagnostic] = [];
+    var export_diags: [tok::Diagnostic] = [];
+    let exports = abi::abi_build_exports(manifest, loaded.graph.lowered, &var diags,
+        &var export_diags);
+    if (export_diags.len() > 0 || diags.len() > 0) {
+        var all: [tok::Diagnostic] = [];
+        var i = 0;
+        while (i < diags.len()) {
+            all.push(diags[i]);
+            i = i + 1;
+        }
+        i = 0;
+        while (i < export_diags.len()) {
+            all.push(export_diags[i]);
+            i = i + 1;
+        }
+        print_diagnostics(root_path, diagx::sort_diagnostics(all), json, digest);
+        return 1;
+    }
+    let used = abi_collect_used(exports);
+    let structs = abi::abi_layout_structs(loaded.graph.lowered, used, &var diags);
+    if (diags.len() > 0) {
+        print_diagnostics(root_path, diagx::sort_diagnostics(diags), json, digest);
+        return 1;
+    }
+    let artifacts = abi::abi_generate(manifest, exports, structs, target);
+    let lowered = lower::lower_program_with_lines(loaded.graph.lowered, target,
+        graph_line_units(loaded.graph));
+    if (!lowered.succeeded) {
+        var le = 0;
+        while (le < lowered.errors.len()) {
+            eprintln("tessc: " + lowered.errors[le]);
+            le = le + 1;
+        }
+        return 1;
+    }
+    var module = lowered.program;
+    let built_cdl = cdl::cdl_build(&var module, exports,
+        artifacts.manifest_json, artifacts.abi_version,
+        ast::span_new(1, 1, 1, 1), windows);
+    if (built_cdl.error != "") {
+        eprintln("tessc: " + built_cdl.error);
+        return 1;
+    }
+    let mir_text = mir::mir_render(module);
+    let mb_bytes = mb::mb_encode(mir_text);
+    let sources = plugin_collect_sources(loaded.graph, path);
+    let entry_rel = path::basename(plugin_slash(path));
+    let refs = plugin_manifest_tlb_refs(manifest, manifest_dir, artifacts.package);
+    let tlb_bytes = tlb::tlb_pack(artifacts.package, target, entry_rel,
+        artifacts.abi_version, artifacts.hash, artifacts.manifest_json,
+        artifacts.header, mb_bytes, sources.names, sources.texts, refs.aliases,
+        refs.paths, refs.hashes);
+    let out_path = plugin_tlb_output_path(path, output);
+    let parent = path::dirname(plugin_slash(out_path));
+    if (parent != "" && parent != ".") {
+        abi_mkdir(parent);
+    }
+    match (fs::write_bytes(out_path, tlb_bytes)) {
+        case ok(_) => {
+            print("built " + out_path + "\n");
+            return 0;
+        }
+        case err(error) => {
+            eprintln(format("tessc: cannot write {}: {}", out_path, error.message));
+            return 2;
+        }
+    }
+}
+
+/// v0.6.7: manifest-driven standalone plugin library build. Returns -1 when the
+/// input is an ordinary host program (the regular build path continues).
+pub fn plugin_library_build_command(path: String, manifest_path: String,
+    explicit: Bool, cli_mode: String, output: String, json: Bool, digest: Bool,
+    roots: mods::ModStdRoots) -> Int {
+    var path_text = manifest_path;
+    if (!explicit) {
+        path_text = "tess.toml";
+    }
+    if (!fs::exists(path_text)) {
+        if (cli_mode != "") {
+            eprintln("tessc: E4020: `--plugin-mode` requires a `tess.toml` manifest declaring `[plugins.<alias>]`");
+            return 2;
+        }
+        return -1;
+    }
+    var source = "";
+    match (fs::read_text(path_text)) {
+        case ok(text) => { source = text; }
+        case err(error) => {
+            eprintln(format("tessc: cannot read {}: {}", path_text, error.message));
+            return 2;
+        }
+    }
+    var manifest_diags: [tok::Diagnostic] = [];
+    let manifest = abi::abi_parse_manifest(source, &var manifest_diags);
+    if (manifest_diags.len() > 0) {
+        // The regular plugin setup path reports manifest diagnostics once.
+        return -1;
+    }
+    var mode = "dynamic";
+    if (cli_mode != "") {
+        mode = cli_mode;
+    } else if (manifest.plugin_mode != "") {
+        mode = manifest.plugin_mode;
+    }
+    let manifest_dir = path::dirname(path_text);
+    var matched_alias = "";
+    var pi = 0;
+    while (pi < manifest.plugins.len()) {
+        let item = manifest.plugins[pi];
+        if (item.source != ""
+            && plugin_same_path(plugin_join(manifest_dir, item.source), path)) {
+            matched_alias = item.alias;
+        }
+        pi = pi + 1;
+    }
+    if (matched_alias != "") {
+        if (mode != "dynamic") {
+            eprintln("tessc: E4020: standalone plugin library builds require `--plugin-mode=dynamic`");
+            return 2;
+        }
+        var setup = plugin_setup(path_text, true, cli_mode, json, digest, roots, [], false, false);
+        if (setup.status != 0) {
+            return setup.status;
+        }
+        var si = 0;
+        while (si < setup.specs.len()) {
+            if (setup.specs[si].alias == matched_alias) {
+                let refs = plugin_manifest_tlb_refs(manifest, manifest_dir, matched_alias);
+                let out_path = plugin_tlb_output_path(path, output);
+                return plugin_build_tlb_only(setup.specs[si], manifest_dir, roots,
+                    json, digest, refs.aliases, refs.paths, refs.hashes, out_path);
+            }
+            si = si + 1;
+        }
+        eprintln("tessc: E4020: plugin `" + matched_alias + "` has no loaded contract for standalone build");
+        return 2;
+    }
+    if (manifest.root != ""
+        && plugin_same_path(plugin_join(manifest_dir, manifest.root), path)) {
+        if (mode != "dynamic") {
+            eprintln("tessc: E4020: standalone plugin library builds require `--plugin-mode=dynamic`");
+            return 2;
+        }
+        return plugin_build_tlb_from_lib(path_text, manifest_dir, path, output,
+            json, digest, roots);
+    }
+    if (cli_mode != "" && manifest.plugins.len() == 0) {
+        eprintln("tessc: E4020: `--plugin-mode` requires `[plugins.<alias>]` entries in " + path_text);
+        return 2;
+    }
+    return -1;
 }
 
 pub fn plugin_sort_lines(items: [String]) -> [String] {

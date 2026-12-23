@@ -1,0 +1,470 @@
+//! v0.6.7 integration tests: standalone plugin library `.tlb` builds and the
+//! `.tlb`-only dynamic plugin reference.
+//!
+//! `build --plugin-mode=dynamic <plugin-source.tess>` compiles a manifest
+//! declared plugin `source` (or `[lib] root`) to `<stem>.tlb` next to the
+//! source without requiring `main`; `[plugins.<alias>]` no longer accepts the
+//! removed `path` key.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tessrc::tlb;
+
+#[path = "support/memguard.rs"]
+mod memguard;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn plugin_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("plugins")
+        .join("dyn")
+}
+
+fn cdylib_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("cdylib")
+        .join("math")
+}
+
+fn temp_project(label: &str, source: &Path) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "tess-v067-plugin-{label}-{}-{stamp}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    copy_dir(source, &dir);
+    dir
+}
+
+fn copy_dir(source: &Path, target: &Path) {
+    fs::create_dir_all(target).expect("create target");
+    for entry in fs::read_dir(source).expect("read dir") {
+        let entry = entry.expect("entry");
+        let path = entry.path();
+        let destination = target.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir(&path, &destination);
+        } else {
+            fs::copy(&path, &destination).expect("copy file");
+        }
+    }
+}
+
+fn tessrc(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tessrc"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run tessrc")
+}
+
+fn run_exe(path: &Path, dir: &Path) -> Output {
+    Command::new(path)
+        .current_dir(dir)
+        .output()
+        .expect("run exe")
+}
+
+fn output_text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+    .replace("\r\n", "\n")
+}
+
+fn native_backend_available() -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))
+}
+
+#[test]
+fn plugin_source_builds_standalone_tlb_without_main() {
+    if !native_backend_available() {
+        return;
+    }
+    let dir = temp_project("standalone", &plugin_fixture());
+    let build = tessrc(
+        &dir,
+        &["build", "--plugin-mode=dynamic", "math/src/math.tess"],
+    );
+    assert!(
+        build.status.success(),
+        "standalone plugin build failed: {}",
+        output_text(&build)
+    );
+    let tlb_path = dir.join("math").join("src").join("math.tlb");
+    assert!(
+        tlb_path.is_file(),
+        "expected `{}`, stdout: {}",
+        tlb_path.display(),
+        output_text(&build)
+    );
+    assert!(
+        !dir.join("dist").exists(),
+        "standalone plugin build must not create dist/"
+    );
+    let archive =
+        tlb::unpack_tlb(&fs::read(&tlb_path).expect("read tlb")).expect("valid tlb archive");
+    assert_eq!(archive.meta.alias, "math");
+    assert_eq!(archive.meta.entry, "src/math.tess");
+    assert!(archive.entry("plugin.mb").is_some(), "plugin.mb missing");
+    assert!(
+        archive.entry("math.tessabi.json").is_some(),
+        "contract missing"
+    );
+    assert!(archive.entry("math.h").is_some(), "header missing");
+    assert!(
+        archive.entry("src/math.tess").is_some(),
+        "entry source missing"
+    );
+
+    let first = fs::read(&tlb_path).expect("read first tlb");
+    let again = tessrc(
+        &dir,
+        &["build", "--plugin-mode=dynamic", "math/src/math.tess"],
+    );
+    assert!(again.status.success(), "second build failed");
+    let second = fs::read(&tlb_path).expect("read second tlb");
+    assert_eq!(first, second, "standalone tlb must be deterministic");
+}
+
+#[test]
+fn standalone_tlb_can_be_referenced_by_host() {
+    if !native_backend_available() {
+        return;
+    }
+    let dir = temp_project("tlb-ref", &plugin_fixture());
+    let build = tessrc(
+        &dir,
+        &["build", "--plugin-mode=dynamic", "math/src/math.tess"],
+    );
+    assert!(
+        build.status.success(),
+        "standalone build failed: {}",
+        output_text(&build)
+    );
+    fs::write(
+        dir.join("tess.toml"),
+        "[package]\nname = \"host\"\nversion = \"0.3.0\"\n\n[build]\nplugin-mode = \"dynamic\"\n\n\
+         [plugins.math]\ntlb = \"math/src/math.tlb\"\n",
+    )
+    .expect("write manifest");
+    let host = tessrc(&dir, &["build", "host/src/main.tess"]);
+    assert!(
+        host.status.success(),
+        "host build from standalone tlb failed: {}",
+        output_text(&host)
+    );
+    let exe = dir.join("host").join("src").join(format!(
+        "main{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let run = run_exe(&exe, &dir);
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
+        "3\nHello, 4!\n7\n"
+    );
+}
+
+#[test]
+fn lib_root_builds_standalone_tlb() {
+    if !native_backend_available() {
+        return;
+    }
+    let dir = temp_project("lib-root", &cdylib_fixture());
+    let build = tessrc(&dir, &["build", "--plugin-mode=dynamic", "src/math.tess"]);
+    assert!(
+        build.status.success(),
+        "lib-root standalone build failed: {}",
+        output_text(&build)
+    );
+    let tlb_path = dir.join("src").join("math.tlb");
+    assert!(tlb_path.is_file(), "src/math.tlb missing");
+    assert!(!dir.join("dist").exists(), "must not create dist/");
+    let archive =
+        tlb::unpack_tlb(&fs::read(&tlb_path).expect("read tlb")).expect("valid tlb");
+    assert_eq!(archive.meta.alias, "math");
+    assert_eq!(archive.meta.entry, "src/math.tess");
+    let contract = String::from_utf8(
+        archive
+            .entry("math.tessabi.json")
+            .expect("contract")
+            .to_vec(),
+    )
+    .expect("contract utf8");
+    assert!(contract.contains("\"schema\": \"tess-abi/1\""));
+
+    let custom = tessrc(
+        &dir,
+        &[
+            "build",
+            "--plugin-mode=dynamic",
+            "-o",
+            "out/custom.tlb",
+            "src/math.tess",
+        ],
+    );
+    assert!(
+        custom.status.success(),
+        "custom output failed: {}",
+        output_text(&custom)
+    );
+    assert!(dir.join("out").join("custom.tlb").is_file());
+}
+
+#[test]
+fn plugin_mode_failures_are_explicit() {
+    let dir = std::env::temp_dir().join(format!(
+        "tess-v067-plugin-no-manifest-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::copy(
+        plugin_fixture().join("math").join("src").join("math.tess"),
+        dir.join("math.tess"),
+    )
+    .expect("copy source");
+
+    let no_manifest = tessrc(&dir, &["build", "--plugin-mode=dynamic", "math.tess"]);
+    assert_eq!(
+        no_manifest.status.code(),
+        Some(2),
+        "expected exit 2: {}",
+        output_text(&no_manifest)
+    );
+    let combined = output_text(&no_manifest);
+    assert!(combined.contains("E4020"), "expected E4020: {combined}");
+    assert!(
+        combined.contains("--plugin-mode"),
+        "expected plugin-mode hint: {combined}"
+    );
+    assert!(
+        !combined.contains("E3001"),
+        "must not report missing main: {combined}"
+    );
+
+    let invalid = tessrc(&dir, &["build", "--plugin-mode=xxx", "math.tess"]);
+    assert_eq!(
+        invalid.status.code(),
+        Some(2),
+        "expected exit 2: {}",
+        output_text(&invalid)
+    );
+    let combined = output_text(&invalid);
+    assert!(
+        combined.contains("`--plugin-mode` must be `dynamic` or `static`"),
+        "expected plugin-mode value error: {combined}"
+    );
+}
+
+#[test]
+fn manifest_path_field_is_rejected() {
+    let dir = temp_project("path-removed", &plugin_fixture());
+    let manifest = fs::read_to_string(dir.join("tess.toml"))
+        .expect("manifest")
+        .replace(
+            "source = \"math/src/math.tess\"",
+            "path = \"dist/math/math.dll\"",
+        );
+    fs::write(dir.join("tess.toml"), manifest).expect("write manifest");
+    let output = tessrc(
+        &dir,
+        &["check", "--manifest", "tess.toml", "host/src/main.tess"],
+    );
+    assert!(
+        !output.status.success(),
+        "path manifest must fail: {}",
+        output_text(&output)
+    );
+    let combined = output_text(&output);
+    assert!(combined.contains("E9004"), "expected E9004: {combined}");
+    assert!(
+        combined.contains("unknown key `path`"),
+        "expected unknown key path: {combined}"
+    );
+}
+
+#[test]
+fn unmatched_plugin_mode_input_without_main_reports_e4020() {
+    let dir = temp_project("unmatched", &plugin_fixture());
+    fs::write(
+        dir.join("host").join("src").join("nomain.tess"),
+        "fn helper() -> Int {\n    return 1;\n}\n",
+    )
+    .expect("write helper source");
+    let output = tessrc(
+        &dir,
+        &[
+            "build",
+            "--plugin-mode=dynamic",
+            "host/src/nomain.tess",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "expected exit 2: {}",
+        output_text(&output)
+    );
+    let combined = output_text(&output);
+    assert!(combined.contains("E4020"), "expected E4020: {combined}");
+    assert!(
+        combined.contains("--plugin-mode"),
+        "expected plugin-mode message: {combined}"
+    );
+    assert!(
+        !combined.contains("E3001"),
+        "must not report missing main: {combined}"
+    );
+    assert!(
+        !dir.join("host").join("src").join(format!(
+            "nomain{}",
+            std::env::consts::EXE_SUFFIX
+        ))
+        .exists(),
+        "no executable may be written"
+    );
+
+    let static_build = tessrc(
+        &dir,
+        &["build", "--plugin-mode=static", "math/src/math.tess"],
+    );
+    assert_eq!(
+        static_build.status.code(),
+        Some(2),
+        "expected exit 2: {}",
+        output_text(&static_build)
+    );
+    assert!(
+        output_text(&static_build).contains("E4020"),
+        "expected E4020 for static standalone build: {}",
+        output_text(&static_build)
+    );
+}
+
+fn runtime_dir() -> PathBuf {
+    repo_root().join("runtime")
+}
+
+fn bootstrap_compiler(skip: &mut bool) -> Option<&'static Path> {
+    static BUILT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let built = BUILT.get_or_init(|| {
+        let cap = memguard::budget_for(1536, "v06_plugin_lib bootstrap")?;
+        let dir = std::env::temp_dir().join(format!(
+            "tess-v067-plugin-boot-{}",
+            std::process::id()
+        ));
+        let output = dir.join(if cfg!(windows) { "tessc.exe" } else { "tessc" });
+        let entry = repo_root()
+            .join("compiler-tess")
+            .join("src")
+            .join("90_main.tess");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
+        command.arg("build").arg("-o").arg(&output).arg(&entry);
+        command.env("TESS_RUNTIME_DIR", runtime_dir());
+        let result = memguard::output_limited(&mut command, cap).expect("run tessrc build");
+        assert!(
+            result.status.success(),
+            "bootstrap build failed:\n{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Some(output)
+    });
+    if built.is_none() {
+        *skip = true;
+    }
+    built.as_deref()
+}
+
+#[test]
+fn bootstrap_standalone_tlb_matches_reference() {
+    let mut skip = false;
+    let Some(compiler) = bootstrap_compiler(&mut skip) else {
+        eprintln!("skipped bootstrap_standalone_tlb_matches_reference: memory budget");
+        return;
+    };
+    let ref_dir = temp_project("parity-ref", &plugin_fixture());
+    let boot_dir = temp_project("parity-boot", &plugin_fixture());
+    let ref_build = Command::new(env!("CARGO_BIN_EXE_tessrc"))
+        .args(["build", "--plugin-mode=dynamic", "math/src/math.tess"])
+        .current_dir(&ref_dir)
+        .output()
+        .expect("reference standalone build");
+    assert!(
+        ref_build.status.success(),
+        "reference build failed: {}{}",
+        String::from_utf8_lossy(&ref_build.stdout),
+        String::from_utf8_lossy(&ref_build.stderr)
+    );
+    let boot_build = Command::new(compiler)
+        .args(["build", "--plugin-mode=dynamic", "math/src/math.tess"])
+        .current_dir(&boot_dir)
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_DIR", runtime_dir())
+        .output()
+        .expect("bootstrap standalone build");
+    assert!(
+        boot_build.status.success(),
+        "bootstrap build failed: {}{}",
+        String::from_utf8_lossy(&boot_build.stdout),
+        String::from_utf8_lossy(&boot_build.stderr)
+    );
+    let ref_tlb = fs::read(ref_dir.join("math").join("src").join("math.tlb"))
+        .expect("reference tlb");
+    let boot_tlb = fs::read(boot_dir.join("math").join("src").join("math.tlb"))
+        .expect("bootstrap tlb");
+    assert_eq!(
+        ref_tlb, boot_tlb,
+        "tessrc and tessc standalone `.tlb` must be byte-identical"
+    );
+
+    let entry = repo_root()
+        .join("compiler-tess")
+        .join("src")
+        .join("90_main.tess");
+    let digest = Command::new(compiler)
+        .arg("--diag-digest")
+        .arg(&entry)
+        .env("PATH", "")
+        .output()
+        .expect("run --diag-digest");
+    assert!(
+        digest.status.success(),
+        "bootstrap self-check failed:\n{}{}",
+        String::from_utf8_lossy(&digest.stdout),
+        String::from_utf8_lossy(&digest.stderr)
+    );
+    assert!(
+        digest.stdout.is_empty(),
+        "bootstrap self-check reported diagnostics:\n{}",
+        String::from_utf8_lossy(&digest.stdout)
+    );
+}

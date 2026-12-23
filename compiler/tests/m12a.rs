@@ -112,9 +112,28 @@ fn check_does_not_load_plugin() {
         return;
     }
     let dir = temp_project("check");
-    let mut manifest = fs::read_to_string(dir.join("tess.toml")).expect("manifest");
-    manifest.push_str("path = \"missing/math.dll\"\n");
+    // Build once so the `.tlb` archive and shared library exist.
+    let build = tessrc(
+        &dir,
+        &["build", "--manifest", "tess.toml", "host/src/main.tess"],
+    );
+    assert!(
+        build.status.success(),
+        "plugin build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let manifest = fs::read_to_string(dir.join("tess.toml"))
+        .expect("manifest")
+        .replace("source = \"math/src/math.tess\"", "tlb = \"dist/math/math.tlb\"");
     fs::write(dir.join("tess.toml"), manifest).expect("write manifest");
+    let target = if cfg!(windows) {
+        "x86_64-pc-windows-msvc"
+    } else if cfg!(target_os = "macos") {
+        "aarch64-apple-darwin"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    let _ = fs::remove_dir_all(dir.join("dist").join("math").join(target));
     let output = tessrc(
         &dir,
         &["check", "--manifest", "tess.toml", "host/src/main.tess"],
@@ -132,18 +151,19 @@ fn missing_library_reports_r1101() {
         return;
     }
     let dir = temp_project("r1101");
-    let manifest = fs::read_to_string(dir.join("tess.toml"))
-        .expect("manifest")
-        .replace(
-            "source = \"math/src/math.tess\"",
-            "path = \"missing/math.dll\"",
-        );
-    fs::write(dir.join("tess.toml"), manifest).expect("write manifest");
     let build = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/catch.tess"],
     );
     assert!(build.status.success(), "build failed");
+    let target = if cfg!(windows) {
+        "x86_64-pc-windows-msvc"
+    } else if cfg!(target_os = "macos") {
+        "aarch64-apple-darwin"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    let _ = fs::remove_dir_all(dir.join("dist").join("math").join(target));
     let run = run_exe(&exe(&dir, "catch"), &dir);
     assert_eq!(text(&run), "code=1101\n");
 }
@@ -164,25 +184,23 @@ fn abi_version_mismatch_reports_r1103() {
         "plugin build failed: {}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let (target, ext) = if cfg!(windows) {
-        ("x86_64-pc-windows-msvc", "dll")
-    } else {
-        ("x86_64-unknown-linux-gnu", "so")
-    };
-    // v0.5 M24: keep the prebuilt library (`path`) so the host build does not
-    // regenerate the contract and silently restore abiVersion=1.
-    let manifest = fs::read_to_string(dir.join("tess.toml")).expect("manifest");
-    let patched = manifest.replace(
-        "source = \"math/src/math.tess\"",
-        &format!("path = \"dist/math/{target}/math.{ext}\""),
+    let generated = fs::read_to_string(dir.join("dist/math/math.tessabi.json"))
+        .expect("generated contract");
+    assert!(
+        generated.contains("\"abiVersion\": 1"),
+        "unexpected generated contract"
     );
-    assert!(patched.contains("path = "), "manifest patch failed");
-    fs::write(dir.join("tess.toml"), patched).expect("write manifest");
-
-    let contract_path = dir.join("math.tessabi.json");
-    let mut contract = fs::read_to_string(&contract_path).expect("contract");
-    contract = contract.replace("\"abiVersion\": 1", "\"abiVersion\": 2");
-    fs::write(&contract_path, contract).expect("write contract");
+    fs::write(
+        dir.join("math.tessabi.json"),
+        generated.replace("\"abiVersion\": 1", "\"abiVersion\": 2"),
+    )
+    .expect("write bumped contract");
+    // Reference the archive and keep the explicit `abi` contract so the host
+    // bridge expects abiVersion=2 while the archive-built library reports 1.
+    let manifest = fs::read_to_string(dir.join("tess.toml"))
+        .expect("manifest")
+        .replace("source = \"math/src/math.tess\"", "tlb = \"dist/math/math.tlb\"");
+    fs::write(dir.join("tess.toml"), manifest).expect("write manifest");
     let build = tessrc(
         &dir,
         &["build", "--manifest", "tess.toml", "host/src/catch.tess"],
@@ -217,7 +235,7 @@ fn plugin_panic_reports_r1104() {
 }
 
 #[test]
-fn dynamic_requires_path_or_source_e9008() {
+fn dynamic_requires_source_or_tlb_e9008() {
     let dir = temp_project("e9008");
     let manifest = fs::read_to_string(dir.join("tess.toml"))
         .expect("manifest")
@@ -295,23 +313,7 @@ fn sha256_mismatch_reports_r1105() {
         &["build", "--manifest", "tess.toml", "host/src/main.tess"],
     );
     assert!(built.status.success(), "plugin build failed");
-    let target = if cfg!(windows) {
-        "x86_64-pc-windows-msvc"
-    } else if cfg!(target_os = "macos") {
-        "aarch64-apple-darwin"
-    } else {
-        "x86_64-unknown-linux-gnu"
-    };
-    let ext = if cfg!(windows) {
-        "dll"
-    } else if cfg!(target_os = "macos") {
-        "dylib"
-    } else {
-        "so"
-    };
-    let manifest = format!(
-        "[package]\nname = \"host\"\nversion = \"0.3.0\"\n\n[build]\nplugin-mode = \"dynamic\"\n\n[plugins.math]\nabi = \"math.tessabi.json\"\npath = \"dist/math/{target}/math.{ext}\"\nsha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n"
-    );
+    let manifest = "[package]\nname = \"host\"\nversion = \"0.3.0\"\n\n[build]\nplugin-mode = \"dynamic\"\n\n[plugins.math]\ntlb = \"dist/math/math.tlb\"\nsha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n";
     fs::write(dir.join("tess.toml"), manifest).expect("write manifest");
     let build = tessrc(
         &dir,

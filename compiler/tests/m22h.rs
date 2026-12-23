@@ -197,15 +197,8 @@ fn plugin_panic_is_reported_in_both_modes() {
 
 #[test]
 fn plugin_error_codes_round_trip() {
-    // R1101: the declared library path is missing.
+    // R1101: the generated shared library is missing at run time.
     let missing = temp_project("r1101");
-    let manifest = fs::read_to_string(missing.join("tess.toml"))
-        .expect("manifest")
-        .replace(
-            "source = \"math/src/math.tess\"",
-            "path = \"missing/math.dll\"",
-        );
-    fs::write(missing.join("tess.toml"), manifest).expect("write manifest");
     let build = tessrc(
         &missing,
         &["build", "--manifest", "tess.toml", "host/src/catch.tess"],
@@ -215,13 +208,19 @@ fn plugin_error_codes_round_trip() {
         "R1101 build failed: {}",
         stderr(&build)
     );
+    let _ = fs::remove_dir_all(
+        missing
+            .join("dist")
+            .join("math")
+            .join("x86_64-unknown-linux-gnu"),
+    );
     assert_eq!(
         text(&run_exe(&exe(&missing, "catch"), &missing)),
         "code=1101\n"
     );
 
-    // R1103: build a real library, then declare a different ABI version while
-    // keeping the generated hash so the version check is the failing one.
+    // R1103: build a real library, then declare a different ABI version via
+    // the explicit `abi` contract while referencing the `.tlb` archive.
     let version = temp_project("r1103");
     let build = tessrc(
         &version,
@@ -247,7 +246,7 @@ fn plugin_error_codes_round_trip() {
         version.join("tess.toml"),
         "[package]\nname = \"host\"\nversion = \"0.3.0\"\n\n[build]\nplugin-mode = \"dynamic\"\n\n\
          [plugins.math]\nabi = \"math.tessabi.json\"\n\
-         path = \"dist/math/x86_64-unknown-linux-gnu/math.so\"\n",
+         tlb = \"dist/math/math.tlb\"\n",
     )
     .expect("write manifest");
     let build = tessrc(
@@ -278,8 +277,7 @@ fn plugin_error_codes_round_trip() {
     fs::write(
         digest.join("tess.toml"),
         "[package]\nname = \"host\"\nversion = \"0.3.0\"\n\n[build]\nplugin-mode = \"dynamic\"\n\n\
-         [plugins.math]\nabi = \"math.tessabi.json\"\n\
-         path = \"dist/math/x86_64-unknown-linux-gnu/math.so\"\n\
+         [plugins.math]\ntlb = \"dist/math/math.tlb\"\n\
          sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n",
     )
     .expect("write manifest");

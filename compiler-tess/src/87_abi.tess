@@ -41,7 +41,6 @@ pub struct AbiExportEntry {
 pub struct AbiPlugin {
     pub var alias: String,
     pub var abi: String,
-    pub var path: String,
     pub var source: String,
     pub var tlb: String,
     pub var sha256: String,
@@ -580,7 +579,6 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
             plugins.push(AbiPlugin {
                 alias: alias,
                 abi: "",
-                path: "",
                 source: "",
                 tlb: "",
                 sha256: "",
@@ -593,12 +591,23 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
     t = 0;
     while (t < plugins.len()) {
         let table_name = "plugins." + plugins[t].alias;
+        // v0.6.7: reject unknown keys (most importantly the removed `path`)
+        // in `[plugins.<alias>]`, mirroring the Rust E9004 diagnostic.
+        var ek = 0;
+        while (ek < entries.len()) {
+            if (entries[ek].table == table_name) {
+                let k = entries[ek].key;
+                if (k != "abi" && k != "source" && k != "tlb" && k != "sha256"
+                    && k != "mode") {
+                    diags.push(abi_error("E9004",
+                        "unknown key `" + k + "` in `[" + table_name + "]`",
+                        entries[ek].line, entries[ek].col));
+                }
+            }
+            ek = ek + 1;
+        }
         match (abi_find_entry(entries, table_name, "abi")) {
             case some(e) => { plugins[t].abi = abi_unquote(e.value); }
-            case none => {}
-        }
-        match (abi_find_entry(entries, table_name, "path")) {
-            case some(e) => { plugins[t].path = abi_unquote(e.value); }
             case none => {}
         }
         match (abi_find_entry(entries, table_name, "source")) {
@@ -636,13 +645,6 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
         } else if (plugins[p].abi != "" && !plugins[p].abi.ends_with(".tessabi.json")) {
             diags.push(abi_error("E9005",
                 "plugin `" + plugins[p].alias + "` `abi` must point to a `.tessabi.json` file",
-                plugins[p].line, 1));
-        }
-        if (plugins[p].path != ""
-            && (plugins[p].path.starts_with("/") || plugins[p].path.starts_with("\\")
-                || plugins[p].path.contains(".."))) {
-            diags.push(abi_error("E9005",
-                "plugin `" + plugins[p].alias + "` path must be relative and must not escape its directory",
                 plugins[p].line, 1));
         }
         if (plugins[p].source != ""

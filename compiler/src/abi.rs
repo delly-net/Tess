@@ -563,7 +563,6 @@ pub struct LibSection {
 pub struct PluginSection {
     pub alias: String,
     pub abi: Option<String>,
-    pub path: Option<String>,
     /// Static source root (`source`), also usable by dynamic auto-build.
     pub source: Option<String>,
     /// Prebuilt Tess Library archive (`tlb`, v0.6.6).
@@ -761,7 +760,7 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                 for entry in &table.entries {
                     if !matches!(
                         entry.key.as_str(),
-                        "abi" | "path" | "source" | "tlb" | "mode" | "sha256"
+                        "abi" | "source" | "tlb" | "mode" | "sha256"
                     ) {
                         diagnostics.push(AbiDiagnostic::source(
                             Diagnostic::error(
@@ -817,7 +816,6 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                 manifest.plugins.push(PluginSection {
                     alias: alias.to_string(),
                     abi: string_entry(table, "abi"),
-                    path: string_entry(table, "path"),
                     source: source_path,
                     tlb: tlb_path,
                     sha256: string_entry(table, "sha256"),
@@ -888,22 +886,6 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                 file,
                 source,
             ));
-        }
-        if let Some(path) = &plugin.path {
-            if path.starts_with('/') || path.starts_with('\\') || path.contains("..") {
-                diagnostics.push(AbiDiagnostic::source(
-                    Diagnostic::error(
-                        "E9005",
-                        format!(
-                            "plugin `{}` path `{path}` must be relative and must not escape its directory",
-                            plugin.alias
-                        ),
-                        plugin.span,
-                    ),
-                    file,
-                    source,
-                ));
-            }
         }
     }
 

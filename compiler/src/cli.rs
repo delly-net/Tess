@@ -351,6 +351,16 @@ fn run(args: &[String]) -> Result<u8, String> {
     }
 
     let command = command.unwrap_or(Subcommand::Check);
+    if let Some(mode) = options.plugin_mode.as_deref() {
+        if !matches!(command, Subcommand::Build | Subcommand::Run) {
+            return Err("`--plugin-mode` is only accepted by `build` and `run`".to_string());
+        }
+        if crate::plugin::PluginMode::parse(mode).is_none() {
+            return Err(format!(
+                "`--plugin-mode` must be `dynamic` or `static`, found `{mode}`"
+            ));
+        }
+    }
     let lib_build = options.lib && matches!(command, Subcommand::Check | Subcommand::Build);
     if paths.is_empty()
         && command != Subcommand::Dap
@@ -564,11 +574,16 @@ fn load_plugin_defs(options: &Options) -> Result<LoadedPlugins, String> {
                 });
             }
             ctx.specs = setup.specs;
-        } else if let Some(mode) = options.plugin_mode.as_deref() {
-            crate::plugin::PluginMode::parse(mode).ok_or_else(|| {
-                format!("`--plugin-mode` must be `dynamic` or `static`, found `{mode}`")
-            })?;
+        } else if options.plugin_mode.is_some() {
+            return Err(format!(
+                "E4020: `--plugin-mode` requires `[plugins.<alias>]` entries in `{manifest_display}`"
+            ));
         }
+    } else if options.plugin_mode.is_some() {
+        return Err(
+            "E4020: `--plugin-mode` requires a `tess.toml` manifest declaring `[plugins.<alias>]`"
+                .to_string(),
+        );
     }
     Ok(LoadedPlugins { ctx, defs, failed })
 }
@@ -802,6 +817,343 @@ fn tlb_reference_path(manifest_dir: &Path, path: &Path) -> String {
         })
 }
 
+/// True when the root AST declares a non-extern `main` function.
+fn program_has_main(program: &crate::ast::Program) -> bool {
+    program.decls.iter().any(|decl| match decl {
+        crate::ast::Decl::Fn(function) => {
+            function.name.name == "main" && !function.is_extern
+        }
+        _ => false,
+    })
+}
+
+fn normalize_lexical_path(path: &Path) -> String {
+    let mut text = path.to_string_lossy().replace('\\', "/");
+    while let Some(rest) = text.strip_prefix("./") {
+        text = rest.to_string();
+    }
+    text
+}
+
+fn same_source_path(input: &Path, declared: &Path) -> bool {
+    match (fs::canonicalize(input), fs::canonicalize(declared)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => normalize_lexical_path(input) == normalize_lexical_path(declared),
+    }
+}
+
+/// Output path for a standalone plugin library build: `<stem>.tlb` next to the
+/// source file, or the explicit `-o` file/directory.
+fn standalone_tlb_output_path(source_path: &Path, options: &Options) -> PathBuf {
+    let stem = source_path
+        .file_stem()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "plugin".to_string());
+    let default = source_path.with_file_name(format!("{stem}.tlb"));
+    let Some(output) = &options.output else {
+        return default;
+    };
+    let text = output.to_string_lossy();
+    if text.ends_with(".tlb") {
+        return output.clone();
+    }
+    if output.is_dir() || text.ends_with('/') || text.ends_with('\\') {
+        return output.join(format!("{stem}.tlb"));
+    }
+    PathBuf::from(format!("{text}.tlb"))
+}
+
+/// Reference records for `.tlb` archives listed by other `[plugins.*]` items.
+fn manifest_tlb_references(
+    manifest: &abi::Manifest,
+    manifest_dir: &Path,
+    exclude_alias: &str,
+) -> Vec<crate::tlb::TlbReference> {
+    let mut references = Vec::new();
+    for plugin in &manifest.plugins {
+        if plugin.alias == exclude_alias {
+            continue;
+        }
+        let Some(tlb_rel) = plugin.tlb.as_deref() else {
+            continue;
+        };
+        let tlb_path = manifest_dir.join(tlb_rel);
+        let hash = fs::read(&tlb_path)
+            .ok()
+            .and_then(|bytes| crate::tlb::unpack_tlb(&bytes).ok())
+            .map(|archive| archive.meta.hash)
+            .unwrap_or_default();
+        references.push(crate::tlb::TlbReference {
+            alias: plugin.alias.clone(),
+            path: tlb_rel.to_string(),
+            hash,
+        });
+    }
+    references
+}
+
+/// v0.6.7: manifest-driven standalone plugin library build. When `build
+/// --plugin-mode=dynamic <file.tess>` names a declared plugin `source` or the
+/// `[lib] root`, compile only `<stem>.tlb` next to the source (no `main`
+/// required, no `dist/` shared library). Returns `None` when the input is an
+/// ordinary host program.
+fn try_build_plugin_library(
+    source_path: &Path,
+    options: &Options,
+) -> Result<Option<u8>, String> {
+    let manifest_path = options
+        .manifest
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("tess.toml"));
+    if !manifest_path.is_file() {
+        if options.plugin_mode.is_some() {
+            return Err(
+                "E4020: `--plugin-mode` requires a `tess.toml` manifest declaring `[plugins.<alias>]`"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    }
+    let manifest_display = manifest_path.to_string_lossy().to_string();
+    let manifest_source = fs::read_to_string(&manifest_path)
+        .map_err(|err| format!("cannot read {manifest_display}: {err}"))?;
+    let (manifest, manifest_diagnostics) =
+        abi::parse_manifest(&manifest_source, &manifest_display);
+    let Some(manifest) = manifest else {
+        return Ok(None);
+    };
+    if !manifest_diagnostics.is_empty() {
+        // Let the regular build path report manifest diagnostics once.
+        return Ok(None);
+    }
+    let manifest_dir = manifest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mode = crate::plugin::resolve_mode(options.plugin_mode.as_deref(), &manifest)?;
+
+    let mut matched_plugin: Option<&abi::PluginSection> = None;
+    for plugin in &manifest.plugins {
+        if let Some(rel) = &plugin.source {
+            if same_source_path(source_path, &manifest_dir.join(rel)) {
+                matched_plugin = Some(plugin);
+            }
+        }
+    }
+    if let Some(plugin) = matched_plugin {
+        if mode != crate::plugin::PluginMode::Dynamic {
+            return Err(
+                "E4020: standalone plugin library builds require `--plugin-mode=dynamic`"
+                    .to_string(),
+            );
+        }
+        let status = build_plugin_library_from_source(
+            source_path,
+            options,
+            plugin,
+            &manifest,
+            &manifest_dir,
+            &manifest_display,
+            &manifest_source,
+            mode,
+        )?;
+        return Ok(Some(status));
+    }
+
+    if let Some(root) = manifest.lib.as_ref().and_then(|lib| lib.root.as_deref()) {
+        if same_source_path(source_path, &manifest_dir.join(root)) {
+            if mode != crate::plugin::PluginMode::Dynamic {
+                return Err(
+                    "E4020: standalone plugin library builds require `--plugin-mode=dynamic`"
+                        .to_string(),
+                );
+            }
+            let status = build_plugin_library_from_lib(source_path, options)?;
+            return Ok(Some(status));
+        }
+    }
+
+    if options.plugin_mode.is_some() && manifest.plugins.is_empty() {
+        return Err(format!(
+            "E4020: `--plugin-mode` requires `[plugins.<alias>]` entries in `{manifest_display}`"
+        ));
+    }
+    Ok(None)
+}
+
+fn build_plugin_library_from_source(
+    source_path: &Path,
+    options: &Options,
+    plugin: &abi::PluginSection,
+    manifest: &abi::Manifest,
+    manifest_dir: &Path,
+    manifest_display: &str,
+    manifest_source: &str,
+    mode: crate::plugin::PluginMode,
+) -> Result<u8, String> {
+    let setup = crate::plugin::load_plugins(
+        manifest_dir,
+        manifest,
+        manifest_display,
+        manifest_source,
+        mode,
+    );
+    if print_abi_diagnostics(&setup.diagnostics, options.json) > 0 {
+        return Ok(1);
+    }
+    let Some(spec) = setup
+        .specs
+        .iter()
+        .find(|spec| spec.alias == plugin.alias)
+    else {
+        return Err(format!(
+            "E4020: plugin `{}` has no loaded contract for standalone build",
+            plugin.alias
+        ));
+    };
+    let roots = stdlib_roots(options)?;
+    let loaded = module::load_graph(source_path, &roots)?;
+    let (loaded, table, diagnostics) =
+        analyze_loaded(loaded, &std::collections::HashSet::new());
+    if print_module_diagnostics(&diagnostics, &loaded.graph, options.json) > 0 {
+        return Ok(1);
+    }
+    let source_display = source_path.to_string_lossy().to_string();
+    let source_text = fs::read_to_string(source_path)
+        .map_err(|err| format!("cannot read {source_display}: {err}"))?;
+    let contract_manifest = crate::plugin::contract_manifest(&spec.alias, &spec.contract);
+    let (exports, structs, abi_diagnostics) = abi::validate_lib(
+        &contract_manifest,
+        &loaded.graph.lowered,
+        &source_display,
+        &source_text,
+        &source_display,
+        &source_text,
+    );
+    if print_abi_diagnostics(&abi_diagnostics, options.json) > 0 {
+        return Ok(1);
+    }
+    let artifacts = abi::generate_artifacts(&contract_manifest, exports, structs);
+    let target = crate::plugin::target_triple();
+    let module = match crate::cdylib::lower_cdylib_mir(
+        &loaded.graph.lowered,
+        &table,
+        &artifacts,
+        target,
+    ) {
+        Ok(module) => module,
+        Err(BuildError::Diagnostics(diagnostics)) => {
+            let mapped = diagnostics
+                .into_iter()
+                .map(|diagnostic| loaded.graph.map_lowered_diagnostic(diagnostic))
+                .collect::<Vec<_>>();
+            print_module_diagnostics(&mapped, &loaded.graph, options.json);
+            return Ok(1);
+        }
+        Err(BuildError::Message(message)) => return Err(message),
+    };
+    let rendered = module.render();
+    let mb_bytes = crate::mir::binary::encode(&rendered);
+    let sources = collect_plugin_sources(&loaded.graph, source_path);
+    let entry_rel = source_path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "source.tess".to_string());
+    let references = manifest_tlb_references(manifest, manifest_dir, &spec.alias);
+    let tlb_bytes = crate::tlb::pack_tlb(
+        &spec.alias,
+        target,
+        &entry_rel,
+        artifacts.abi_version,
+        &artifacts.hash,
+        artifacts.manifest_json.as_bytes(),
+        artifacts.header.as_bytes(),
+        &mb_bytes,
+        &sources,
+        &references,
+    )?;
+    let out_path = standalone_tlb_output_path(source_path, options);
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+        }
+    }
+    fs::write(&out_path, &tlb_bytes)
+        .map_err(|err| format!("cannot write {}: {err}", out_path.display()))?;
+    println!("built {}", out_path.display());
+    Ok(0)
+}
+
+fn build_plugin_library_from_lib(
+    source_path: &Path,
+    options: &Options,
+) -> Result<u8, String> {
+    let (project, diagnostics) = load_lib_project(options)?;
+    if print_abi_diagnostics(&diagnostics, options.json) > 0 {
+        return Ok(1);
+    }
+    let artifacts = abi::generate_artifacts(
+        &project.manifest,
+        project.exports.clone(),
+        project.structs.clone(),
+    );
+    let target = crate::plugin::target_triple();
+    let module = match crate::cdylib::lower_cdylib_mir(
+        &project.program,
+        &project.table,
+        &artifacts,
+        target,
+    ) {
+        Ok(module) => module,
+        Err(BuildError::Diagnostics(diagnostics)) => {
+            print_diagnostics(
+                &diagnostics,
+                &project.source_path.to_string_lossy(),
+                &project.source,
+                options.json,
+            );
+            return Ok(1);
+        }
+        Err(BuildError::Message(message)) => return Err(message),
+    };
+    let rendered = module.render();
+    let mb_bytes = crate::mir::binary::encode(&rendered);
+    let entry_rel = source_path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "source.tess".to_string());
+    let references = manifest_tlb_references(
+        &project.manifest,
+        &project.manifest_dir,
+        &artifacts.package_name,
+    );
+    let tlb_bytes = crate::tlb::pack_tlb(
+        &artifacts.package_name,
+        target,
+        &entry_rel,
+        artifacts.abi_version,
+        &artifacts.hash,
+        artifacts.manifest_json.as_bytes(),
+        artifacts.header.as_bytes(),
+        &mb_bytes,
+        &project.sources,
+        &references,
+    )?;
+    let out_path = standalone_tlb_output_path(source_path, options);
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+        }
+    }
+    fs::write(&out_path, &tlb_bytes)
+        .map_err(|err| format!("cannot write {}: {err}", out_path.display()))?;
+    println!("built {}", out_path.display());
+    Ok(0)
+}
+
 /// Build dynamic plugins: compile the source to `.mb`, pack the `.tlb` Tess
 /// Library archive, then rebuild the `.dll`/`.so` from the archive's `.mb`.
 /// Plugins declared only by `tlb` skip straight to the `.mb` rebuild (v0.6.6).
@@ -1004,8 +1356,6 @@ fn prepare_plugins(
             .map_err(|err| format!("cannot write {alias}.tessabi.json: {err}"))?;
             let manifest_text = String::from_utf8(manifest_json)
                 .map_err(|_| format!("{}.tessabi.json is not UTF-8", tlb_path.display()))?;
-            checked.plugins.specs[index].contract.hash = archive.meta.hash.clone();
-            checked.plugins.specs[index].contract.abi_version = archive.meta.abi_version;
             crate::cdylib::build_shared_from_mir(
                 &parsed,
                 &manifest_text,
@@ -1017,7 +1367,7 @@ fn prepare_plugins(
             .map_err(build_error_message)?;
         } else {
             return Err(format!(
-                "plugin `{alias}` needs `path`, `source` or `tlb` in dynamic mode"
+                "plugin `{alias}` needs `source` or `tlb` in dynamic mode"
             ));
         }
         println!("built {}", lib_path.display());
@@ -1064,10 +1414,21 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
         }
     }
     let source_path = single_source(paths)?;
+    if let Some(status) = try_build_plugin_library(&source_path, options)? {
+        return Ok(status);
+    }
     let roots = stdlib_roots(options)?;
     let Some(mut checked) = load_and_check(&source_path, options, &roots)? else {
         return Ok(1);
     };
+    if options.plugin_mode.is_some()
+        && !program_has_main(&checked.loaded.graph.lowered)
+    {
+        return Err(
+            "E4020: `--plugin-mode` input is neither a declared plugin source or `[lib] root` nor a host program with `main`"
+                .to_string(),
+        );
+    }
 
     let output = options
         .output
@@ -2514,6 +2875,9 @@ struct LibProject {
     module_ids: HashMap<String, u32>,
     exports: Vec<abi::ExportInfo>,
     structs: Vec<abi::StructLayout>,
+    /// Source files of the module graph, relative to the root's directory
+    /// (used by `.tlb` standalone plugin library builds).
+    sources: Vec<(String, String)>,
 }
 
 fn default_manifest(options: &Options) -> PathBuf {
@@ -2573,6 +2937,7 @@ fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagno
                 module_ids: HashMap::new(),
                 exports: Vec::new(),
                 structs: Vec::new(),
+                sources: Vec::new(),
             },
             diagnostics,
         ));
@@ -2607,6 +2972,7 @@ fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagno
                 module_ids: HashMap::new(),
                 exports: Vec::new(),
                 structs: Vec::new(),
+                sources: Vec::new(),
             },
             diagnostics,
         ));
@@ -2651,6 +3017,7 @@ fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagno
     let analysis_errors = module_diagnostics
         .iter()
         .any(|entry| matches!(entry.diagnostic.severity, Severity::Error));
+    let sources = collect_plugin_sources(&loaded.graph, &source_path);
     if analysis_errors {
         return Ok((
             LibProject {
@@ -2664,6 +3031,7 @@ fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagno
                 module_ids: loaded.graph.module_ids,
                 exports: Vec::new(),
                 structs: Vec::new(),
+                sources,
             },
             diagnostics,
         ));
@@ -2691,6 +3059,7 @@ fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagno
             module_ids: loaded.graph.module_ids,
             exports,
             structs,
+            sources,
         },
         diagnostics,
     ))
@@ -3071,7 +3440,7 @@ fn print_help() {
            --format=md|html        Documentation format for `doc` (default md)
            --lib                    Build/check a cdylib from `tess.toml`
            --manifest <path>        Manifest path for `--lib` or host plugins (default `tess.toml`)
-           --plugin-mode=MODE       `build`/`run`: dynamic|static (overrides `[build] plugin-mode`)
+           --plugin-mode=MODE       `build`/`run`: dynamic|static (overrides `[build] plugin-mode`); `build --plugin-mode=dynamic <plugin-source.tess>` writes `<stem>.tlb`
            --library <path>         `abi verify`: statically read ELF `.so` or PE DLL exports (M22I/M22N)
            --target <triple>        `build`/`build-runtime`/`link`: target triple (`x86_64-unknown-linux-gnu` or `x86_64-pc-windows-msvc`; default host; cross-OS builds supported; `run`/`test` accept the host only)
            --entry <symbol>         `link`: entry symbol (default `_start`; DLLs have no default entry, M22A/M22K)

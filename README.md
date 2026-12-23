@@ -151,7 +151,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\verify.ps1
 | `tessrc targets` | List the supported target triples with the host marked `[host]`; since v0.6.4 `--target` supports cross-OS builds between `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc` (`build`/`build-runtime`/`link`; `run`/`test` accept the host target only). |
 | `tessrc check --lib [--manifest <path>]` | Validate a `tess.toml` export manifest and FFI-safe signatures without producing code. |
 | `tessrc build --lib [--manifest <path>] [-o <dir>]` | Build a C ABI shared library (`.dll`/`.so`/`.dylib`) plus the generated `<name>.h` and `<name>.tessabi.json` contract. |
-| `tessrc build --plugin-mode=dynamic\|static <file>` | Build a host that loads plugins at runtime (`dynamic`, exe + library) or bundles plugin sources into one executable (`static`). CLI overrides `[build] plugin-mode`; default is `dynamic`. |
+| `tessrc build --plugin-mode=dynamic\|static <file>` | Build a host that loads plugins at runtime (`dynamic`, exe + library) or bundles plugin sources into one executable (`static`). CLI overrides `[build] plugin-mode`; default is `dynamic`. Since v0.6.7, `build --plugin-mode=dynamic <plugin-source.tess>` matching a manifest plugin `source` or `[lib] root` builds only `<stem>.tlb` without requiring `main`. |
 | `tessrc abi verify <file.tessabi.json> [--library <path>]` | Validate schema/version/hash; with `--library`, statically read an ELF shared object's or Windows PE32+ DLL's export table and embedded ABI manifest (no C compiler, no execution). |
 | `tessrc abi diff <a.json> <b.json>` | Report added, removed, or changed exports between two ABI manifests. |
 | `tessrc res <script.rc> [-o <out.obj>]` | Compile the restricted `ICON`/`VERSIONINFO` resource script into a COFF `.rsrc` object for the PE link step (M22L; no `llvm-rc`). |
@@ -227,9 +227,9 @@ version = "0.3.0"
 plugin-mode = "dynamic"            # CLI `--plugin-mode` overrides this
 
 [plugins.math]
-abi = "dist/math/math.tessabi.json"  # required in both modes
+abi = "dist/math/math.tessabi.json"  # required in both modes (optional when `tlb` is used)
 source = "plugins/math/src/math.tess" # required for static, optional for dynamic auto-build
-path = "dist/math/{target}/math.{ext}" # dynamic only; omit when `source` builds the plugin
+tlb = "dist/math/math.tlb"            # v0.6.7: dynamic references `.tlb` archives only
 ```
 
 ```tess
@@ -243,9 +243,12 @@ fn main() -> Result<Unit, Error> {
 ```
 
 ```text
-tessrc build --plugin-mode=dynamic host.tess  # exe + plugin library
+tessrc build --plugin-mode=dynamic plugins/math/src/math.tess  # standalone plugin library -> plugins/math/src/math.tlb (no `main`)
+tessrc build --plugin-mode=dynamic host.tess  # exe + plugin library (from source or `.tlb`)
 tessrc build --plugin-mode=static  host.tess  # single exe; plugin sources bundled
 ```
+
+Since v0.6.7 a plugin library never requires `main`: when the input `.tess` file matches a manifest `[plugins.<alias>].source` or the `[lib] root`, `build --plugin-mode=dynamic` writes only `<stem>.tlb` next to the source (or `-o`). The host manifest no longer accepts `path`; `dynamic` mode references `source` or `tlb` only and materialises the `.dll`/`.so` from the archive's `plugin.mb`. Explicit `--plugin-mode` is validated up front (`dynamic`/`static`), and a missing manifest, missing `[plugins.*]`, or an unmatched input without `main` fails with `E4020`.
 
 The compiler rebuilds the `plugin::<alias>` call surface from `.tessabi.json`, so calls stay type-safe without new syntax. `dynamic` loads lazily on first call and reports `R1101`/`R1102`/`R1103`/`R1104`; `static` links the plugin source into the host module graph and produces one executable. Never fall back silently: missing inputs fail with `E9007`/`E9008`.
 

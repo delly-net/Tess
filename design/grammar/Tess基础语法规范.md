@@ -742,7 +742,7 @@ pub fn append_all(target: &var [String], items: [String]) -> Unit {
 ```
 
 - 默认输出**单个可执行文件**（Linux x86-64 ELF64、Windows x86-64 PE32+）；`--target` 可选 `x86_64-unknown-linux-gnu` 或 `x86_64-pc-windows-msvc`（缺省宿主），v0.6.4 起两个目标间支持跨 OS 编译（`build`/`build-runtime`/`link`），其他目标报 `E4020`；`run`/`test` 仅接受宿主目标。
-- 插件产物（v0.6.6）：插件编译先产出 `.mb`，再与契约、头文件及入口 `.tess` 模块图中的全部源码打包为 `.tlb`（确定性 STORE zip，含 `tlb.json`；引用其它 `.tlb` 仅记录引用信息）；宿主清单 `[plugins.<别名>]` 新增相对路径字段 `tlb = "...tlb"`（可替代 `source`/`abi`）；`static` 单文件编译解包 `.tlb` 全部 `.tess` 源码组合编译，`dynamic` 非单文件编译由 `.tlb` 内 `plugin.mb` 生成 `.dll`/`.so`；损坏或目标不匹配的 `.tlb` 以 `E9007` 失败闭合。
+- 插件产物（v0.6.6/v0.6.7）：插件编译先产出 `.mb`，再与契约、头文件及入口 `.tess` 模块图中的全部源码打包为 `.tlb`（确定性 STORE zip，含 `tlb.json`；引用其它 `.tlb` 仅记录引用信息）；宿主清单 `[plugins.<别名>]` 使用相对路径字段 `tlb = "...tlb"`（可替代 `source`/`abi`），`path` 字段自 v0.6.7 移除（出现报 `E9004`）；`static` 单文件编译解包 `.tlb` 全部 `.tess` 源码组合编译，`dynamic` 非单文件编译由 `.tlb` 内 `plugin.mb` 生成 `.dll`/`.so`，且 `dynamic` 仅接受 `source` 或 `tlb`；损坏或目标不匹配的 `.tlb` 以 `E9007` 失败闭合。v0.6.7 起插件库不要求 `main`：`build --plugin-mode=dynamic <插件源码.tess>` 若输入对应清单 `[plugins.<别名>].source` 或 `[lib] root`，仅在源文件旁（或 `-o`）产出 `<stem>.tlb`；无清单、清单无 `[plugins.*]` 或输入未匹配且无 `main` 时以 `E4020` 失败。
 - 中间表示输出：`--emit-mir` 写 `<输出stem>.mir`（mir-v1 文本）；v0.6.5 起 `--emit-mb` 写 `<输出stem>.mb`（`TMB1` 头 + LZSS 压缩的二进制容器，与 `.mir` 文本完全 1:1 对映，仅用于减小文件占用）；`build` 同时接受 `.mir` 与 `.mb` 输入（自 v0.6.3/v0.6.5），`.mb` 解码还原精确 `.mir` 文本后复用 `.mir` 构建链路，损坏容器退出码 2 且不落产物。
 - 优化级别：`-O0`（调试）、`-O2`（默认发布）。调试信息用 DWARF。
 - 目标：中型 CLI 项目前端编译 < 1.5s；二进制启动 < 5ms；运行时性能目标为同功能 Rust 的 1.0–1.2 倍以内。
@@ -767,7 +767,7 @@ pub fn append_all(target: &var [String], items: [String]) -> Unit {
 - **状态码**：`0` 成功、`1` panic、`2` 边界参数非法、`3` 导出函数返回 `err(e)`、`4` 内部错误；`tess_abi_last_error()` 返回错误 JSON，每次调用开始时清空。
 - **panic 边界**：每个导出包装安装运行期守卫，panic 转为状态 1；守卫之间的 ARC 清理可能被跳过（泄漏而非悬挂）。
 - **运行时隔离**：runtime 由 Tess 实现（`runtime/core/*.tess` + 平台垫片）；dynamic cdylib 各自链接一份 runtime 归档，`runtime.isolation = "per-library"`；static 编入宿主后整程序只链接一份 runtime，插件与宿主共享分配器与 ARC。
-- **L2 插件**：宿主在 `tess.toml` 的 `[plugins.<别名>]` 声明 `abi`（必需）、`source`（static 必需）与 `path`（dynamic）；`import plugin::<别名>;` 后按普通模块调用，失败经 `Result` 的 `R11xx` 传播。`--plugin-mode=dynamic|static` 选择运行期加载或构建期编入，同一构建不得混用。
+- **L2 插件**：宿主在 `tess.toml` 的 `[plugins.<别名>]` 声明 `abi`（有 `tlb` 时可省略）与 `source`（static 必需；dynamic 可自动构建）或 `tlb`（dynamic 引用 `.tlb` 专用库）；`import plugin::<别名>;` 后按普通模块调用，失败经 `Result` 的 `R11xx` 传播。`--plugin-mode=dynamic|static` 选择运行期加载或构建期编入，同一构建不得混用；dynamic 模式不再接受 `path`。
 
 ## 7. 调试与诊断
 
@@ -783,7 +783,7 @@ pub fn append_all(target: &var [String], items: [String]) -> Unit {
 | E6xxx | 穷尽性 | E6001 match 未穷尽 |
 | E7xxx | 常量求值 | E7001 常量表达式不可求值 |
 | E8xxx | lint/风格 | E8001 命名风格、E8002 未使用变量 |
-| E9xxx | FFI / 动态库 | E9001 导出目标非法、E9002 FFI 不安全类型、E9009 非法 extern 库名、E9007 static 源码/契约不符、E9008 构建模式与清单不匹配 |
+| E9xxx | FFI / 动态库 | E9001 导出目标非法、E9002 FFI 不安全类型、E9009 非法 extern 库名、E9007 static 源码/契约不符、E9008 构建模式与清单不匹配、E9004 清单语法/未知键（含已移除的 `[plugins.*] path`） |
 | R1xxx | 运行期错误 | R1001 整数溢出、R1002 越界、R1003 panic |
 | R11xx | 动态库运行期 | R1101 库加载失败、R1102 符号缺失、R1103 ABI 不符、R1104 插件 panic、R1105 安全策略拒绝 |
 

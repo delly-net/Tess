@@ -151,7 +151,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File compiler-tess\verify.ps1
 | `tessrc targets` | 列出受支持的目标三元组并标注宿主 `[host]`；v0.6.4 起 `--target` 支持 `x86_64-unknown-linux-gnu` 与 `x86_64-pc-windows-msvc` 之间跨 OS 编译（`build`/`build-runtime`/`link`；`run`/`test` 仅限宿主目标）。 |
 | `tessrc check --lib [--manifest <path>]` | 校验 `tess.toml` 导出清单与 FFI 安全签名，不产出代码。 |
 | `tessrc build --lib [--manifest <path>] [-o <dir>]` | 构建 C ABI 共享库（`.dll`/`.so`/`.dylib`），并生成 `<name>.h` 与 `<name>.tessabi.json` 契约。 |
-| `tessrc build --plugin-mode=dynamic\|static <file>` | 构建宿主：`dynamic` 产 exe + 插件库并惰性加载，`static` 把插件源码编入单个 exe；CLI 覆盖 `[build] plugin-mode`，默认 `dynamic`。 |
+| `tessrc build --plugin-mode=dynamic\|static <file>` | 构建宿主：`dynamic` 产 exe + 插件库并惰性加载，`static` 把插件源码编入单个 exe；CLI 覆盖 `[build] plugin-mode`，默认 `dynamic`。v0.6.7 起 `build --plugin-mode=dynamic <插件源码.tess>` 若匹配清单插件 `source` 或 `[lib] root`，仅产出 `<stem>.tlb` 且不要求 `main`。 |
 | `tessrc abi verify <file.tessabi.json> [--library <path>]` | 校验 schema、ABI 版本与 FNV-1a 内容哈希；带 `--library` 时静态读取 ELF 共享库或 Windows PE32+ DLL 的导出表与内嵌 ABI 清单（不执行/不加载库、无需 C 编译器）。 |
 | `tessrc abi diff <a.json> <b.json>` | 输出两份 ABI 清单之间新增、删除或变更的导出。 |
 | `tessrc res <script.rc> [-o <out.obj>]` | 把 `ICON`/`VERSIONINFO` 受限资源脚本编译为 COFF `.rsrc` 目标文件，供 PE 链接使用（M22L，不调用 `llvm-rc`）。 |
@@ -227,9 +227,9 @@ version = "0.3.0"
 plugin-mode = "dynamic"            # CLI `--plugin-mode` 可覆盖
 
 [plugins.math]
-abi = "dist/math/math.tessabi.json"  # 两种模式均必需
+abi = "dist/math/math.tessabi.json"  # 两种模式均必需（引用 tlb 时可省略）
 source = "plugins/math/src/math.tess" # static 必需；dynamic 可用于自动构建
-path = "dist/math/{target}/math.{ext}" # 仅 dynamic；有 source 时可省略
+tlb = "dist/math/math.tlb"            # v0.6.7：dynamic 只引用 `.tlb` 专用库
 ```
 
 ```tess
@@ -243,9 +243,12 @@ fn main() -> Result<Unit, Error> {
 ```
 
 ```text
-tessrc build --plugin-mode=dynamic host.tess  # exe + 插件库
+tessrc build --plugin-mode=dynamic plugins/math/src/math.tess  # 独立插件库 -> plugins/math/src/math.tlb（无需 `main`）
+tessrc build --plugin-mode=dynamic host.tess  # 宿主 exe + 插件库（source 或 `.tlb`）
 tessrc build --plugin-mode=static  host.tess  # 单个 exe，插件源码编入
 ```
+
+v0.6.7 起插件库不再要求 `main`：当输入 `.tess` 文件对应清单 `[plugins.<别名>].source` 或 `[lib] root` 时，`build --plugin-mode=dynamic` 只在源文件旁（或 `-o`）产出 `<stem>.tlb`。宿主清单不再接受 `path`，`dynamic` 只允许 `source` 或 `tlb`，并由 `.tlb` 内的 `plugin.mb` 生成 `.dll`/`.so`。显式 `--plugin-mode` 预先校验取值（`dynamic`/`static`）；无清单、清单无 `[plugins.*]` 或输入未匹配且无 `main` 时以 `E4020` 明确失败。
 
 编译器根据 `.tessabi.json` 重建 `plugin::<别名>` 调用面，无需新增语法即可保持类型安全。`dynamic` 在首次调用时惰性加载，失败给出 `R1101`/`R1102`/`R1103`/`R1104`；`static` 把插件源码加入宿主模块图并只产一个可执行文件。缺项一律以 `E9007`/`E9008` 失败，不静默回退。
 
