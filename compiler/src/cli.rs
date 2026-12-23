@@ -104,6 +104,7 @@ struct Options {
     syntax_only: bool,
     emit_asm: bool,
     emit_mir: bool,
+    emit_mb: bool,
     emit_obj: bool,
     no_link: bool,
     rebuild_runtime: bool,
@@ -172,6 +173,7 @@ fn run(args: &[String]) -> Result<u8, String> {
             }
             "--emit-asm" => options.emit_asm = true,
             "--emit-mir" => options.emit_mir = true,
+            "--emit-mb" => options.emit_mb = true,
             "--emit-obj" => options.emit_obj = true,
             "--no-link" => options.no_link = true,
             "--rebuild-runtime" => options.rebuild_runtime = true,
@@ -864,17 +866,20 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
     if options.lib {
         return run_build_lib(options);
     }
-    if paths.len() == 1
-        && Path::new(&paths[0])
+    if paths.len() == 1 {
+        let extension = Path::new(&paths[0])
             .extension()
-            .and_then(|ext| ext.to_str())
-            == Some("mir")
-    {
-        let mir_path = PathBuf::from(&paths[0]);
-        if !mir_path.is_file() {
-            return Err(format!("not a source file: {}", mir_path.display()));
+            .and_then(|ext| ext.to_str());
+        if extension == Some("mir") || extension == Some("mb") {
+            let mir_path = PathBuf::from(&paths[0]);
+            if !mir_path.is_file() {
+                return Err(format!("not a source file: {}", mir_path.display()));
+            }
+            if extension == Some("mb") {
+                return run_build_mb(&mir_path, options);
+            }
+            return run_build_mir(&mir_path, options);
         }
-        return run_build_mir(&mir_path, options);
     }
     let source_path = single_source(paths)?;
     let roots = stdlib_roots(options)?;
@@ -887,8 +892,9 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
         .clone()
         .unwrap_or_else(|| target.output_path(&source_path));
 
-    // M18: optionally emit the target-independent MIR before assembly.
-    if options.emit_mir {
+    // M18: optionally emit the target-independent MIR (`.mir`) and its
+    // binary compressed container (`.mb`, v0.6.5) before assembly.
+    if options.emit_mir || options.emit_mb {
         let target = target.triple;
         let externs: std::collections::HashSet<String> =
             checked.plugins.externs.keys().cloned().collect();
@@ -911,10 +917,19 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
                     }
                     return Ok(2);
                 }
-                let mir_path = output.with_extension("mir");
-                fs::write(&mir_path, module.render())
-                    .map_err(|err| format!("cannot write {}: {err}", mir_path.display()))?;
-                println!("emitted {}", mir_path.display());
+                let rendered = module.render();
+                if options.emit_mir {
+                    let mir_path = output.with_extension("mir");
+                    fs::write(&mir_path, &rendered)
+                        .map_err(|err| format!("cannot write {}: {err}", mir_path.display()))?;
+                    println!("emitted {}", mir_path.display());
+                }
+                if options.emit_mb {
+                    let mb_path = output.with_extension("mb");
+                    fs::write(&mb_path, crate::mir::binary::encode(&rendered))
+                        .map_err(|err| format!("cannot write {}: {err}", mb_path.display()))?;
+                    println!("emitted {}", mb_path.display());
+                }
             }
             Err(diagnostics) => {
                 let mapped = diagnostics
@@ -957,9 +972,10 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
 
     // `--no-link` stops after the highest requested artifact.
     if options.no_link {
-        if !options.emit_mir && !options.emit_asm && !options.emit_obj {
+        if !options.emit_mir && !options.emit_mb && !options.emit_asm && !options.emit_obj {
             return Err(
-                "`--no-link` requires `--emit-mir`, `--emit-asm` or `--emit-obj`".to_string(),
+                "`--no-link` requires `--emit-mir`, `--emit-mb`, `--emit-asm` or `--emit-obj`"
+                    .to_string(),
             );
         }
         if options.emit_asm && !options.emit_obj {
@@ -1047,29 +1063,71 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
 /// Parsing, MIR verification and backend/toolchain failures are reported on
 /// stderr and exit with status 2; no partial object or executable is written.
 fn run_build_mir(source_path: &Path, options: &Options) -> Result<u8, String> {
-    if options.emit_mir {
-        return Err("E4020: `--emit-mir` is not supported for `.mir` inputs".to_string());
-    }
-    if options.manifest.is_some() || options.plugin_mode.is_some() {
-        return Err("E4020: manifests and plugins are not supported for `.mir` inputs".to_string());
-    }
-    if options.debug {
-        return Err("E4020: `--debug` is not supported for `.mir` inputs".to_string());
-    }
-    let host_target = crate::plugin::target_triple();
-    let target = crate::target::TargetSpec::resolve(options.target.as_deref())?;
-    if options.no_link && !options.emit_asm && !options.emit_obj {
-        return Err(
-            "`--no-link` requires `--emit-asm` or `--emit-obj` for `.mir` inputs".to_string(),
-        );
-    }
+    reject_mir_input_options(".mir", options)?;
     let source = fs::read_to_string(source_path)
         .map_err(|err| format!("cannot read {}: {err}", source_path.display()))?;
     let module = crate::mir::parse::parse_program(&source)
         .map_err(|message| format!("{}: {message}", source_path.display()))?;
+    build_mir_module(source_path, module, ".mir", options)
+}
+
+/// v0.6.5: `build <file.mb>` compiles the binary compressed `.mir` container
+/// by decoding it back to the exact `.mir` text and reusing the `.mir` build
+/// path. Corrupt containers fail closed with exit code 2 and no partial
+/// artifact.
+fn run_build_mb(source_path: &Path, options: &Options) -> Result<u8, String> {
+    reject_mir_input_options(".mb", options)?;
+    let bytes = fs::read(source_path)
+        .map_err(|err| format!("cannot read {}: {err}", source_path.display()))?;
+    let source = crate::mir::binary::decode(&bytes)
+        .map_err(|message| format!("{}: {message}", source_path.display()))?;
+    let module = crate::mir::parse::parse_program(&source)
+        .map_err(|message| format!("{}: {message}", source_path.display()))?;
+    build_mir_module(source_path, module, ".mb", options)
+}
+
+/// Options that `.mir`/`.mb` inputs reject (v0.6.3/v0.6.5).
+fn reject_mir_input_options(label: &str, options: &Options) -> Result<(), String> {
+    if options.emit_mir {
+        return Err(format!(
+            "E4020: `--emit-mir` is not supported for `{label}` inputs"
+        ));
+    }
+    if options.emit_mb {
+        return Err(format!(
+            "E4020: `--emit-mb` is not supported for `{label}` inputs"
+        ));
+    }
+    if options.manifest.is_some() || options.plugin_mode.is_some() {
+        return Err(format!(
+            "E4020: manifests and plugins are not supported for `{label}` inputs"
+        ));
+    }
+    if options.debug {
+        return Err(format!(
+            "E4020: `--debug` is not supported for `{label}` inputs"
+        ));
+    }
+    if options.no_link && !options.emit_asm && !options.emit_obj {
+        return Err(format!(
+            "`--no-link` requires `--emit-asm` or `--emit-obj` for `{label}` inputs"
+        ));
+    }
+    Ok(())
+}
+
+/// Shared backend path for parsed `.mir`/`.mb` modules.
+fn build_mir_module(
+    source_path: &Path,
+    module: crate::mir::MirProgram,
+    label: &str,
+    options: &Options,
+) -> Result<u8, String> {
+    let host_target = crate::plugin::target_triple();
+    let target = crate::target::TargetSpec::resolve(options.target.as_deref())?;
     if module.target != target.triple {
         return Err(format!(
-            "E4020: `.mir` target `{}` does not match the selected target `{}` (host is `{host_target}`)",
+            "E4020: `{label}` target `{}` does not match the selected target `{}` (host is `{host_target}`)",
             module.target, target.triple
         ));
     }
@@ -2790,9 +2848,9 @@ fn print_help() {
 
          Usage:
            tessrc check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...
-           tessrc build [-o <output>] [--target <triple>] [--link-object <path>]... [--emit-asm] [--emit-mir] [--emit-obj]
+           tessrc build [-o <output>] [--target <triple>] [--link-object <path>]... [--emit-asm] [--emit-mir] [--emit-mb] [--emit-obj]
                        [--no-link] [--rebuild-runtime] [--debug] [--json-errors] [--manifest <path>]
-                       [--plugin-mode=dynamic|static] <file.tess|file.mir>
+                       [--plugin-mode=dynamic|static] <file.tess|file.mir|file.mb>
            tessrc run [--debug] [--json-errors] [--manifest <path>]
                      [--plugin-mode=dynamic|static] <file.tess> [-- <program args>...]
            tessrc test [--format=tap|json] <file-or-directory>...
@@ -2820,6 +2878,7 @@ fn print_help() {
            --link-arg <arg>        Legacy `cc` link argument; rejected with E4020 by the self-hosted linker
            --emit-asm              Also write the generated x86-64 assembly (`.s`)
            --emit-mir              Also write the target-independent MIR (`.mir`, M18)
+           --emit-mb               Also write the compressed binary MIR (`.mb`, v0.6.5)
            --emit-obj              Also write the object file (`.o`/`.obj`, M20)
            --no-link               Stop after the highest requested artifact (`--emit-*`)
            --rebuild-runtime       Rebuild `runtime/prebuilt/<triple>/libtessrt.a` first (M21F/M21H)

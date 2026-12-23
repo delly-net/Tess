@@ -1,0 +1,312 @@
+/// Tess binary compressed MIR container (`.mb`, v0.6.5): the bootstrap mirror
+/// of `compiler/src/mir/binary.rs`.
+///
+/// The container is a lossless 1:1 mapping of the rendered `.mir` text:
+/// `mb_encode` compresses the exact text bytes and `mb_decode` restores them
+/// byte for byte, so `tessc build <file.mb>` decodes back to the `.mir` text
+/// and reuses `105_mir_parse.tess`.
+///
+/// Layout (little-endian):
+///   offset  size  meaning
+///   0       4     magic `TMB1`
+///   4       1     format version (1)
+///   5       1     flags (0)
+///   6       2     reserved (0, 0)
+///   8       4     original `.mir` text length in bytes
+///   12      4     checksum (FNV-1a 32-bit of the original bytes)
+///   16      4     compressed payload length
+///   20      ...   LZSS token stream
+///
+/// Payload: token groups, each starting with a control byte whose bits (LSB
+/// first) mark match tokens (`1`, two bytes) or literal tokens (`0`, one
+/// byte). A match is the little-endian 16-bit value
+/// `((len - 3) << 12) | (dist - 1)` with `len` in 3..=18 and `dist` in 1..=4096.
+/// The compressor is a deterministic greedy encoder with a single 4096-slot
+/// 3-byte hash table.
+
+import std::string;
+
+pub struct MbDecodeResult {
+    pub var succeeded: Bool,
+    pub var error: String,
+    pub var bytes: [UInt8],
+}
+
+fn mb_decode_fail(message: String) -> MbDecodeResult {
+    var empty: [UInt8] = [];
+    return MbDecodeResult { succeeded: false, error: message, bytes: empty };
+}
+
+fn mb_read_u32(bytes: String, at: Int) -> Int {
+    let b0 = string::byte_at(bytes, at);
+    let b1 = string::byte_at(bytes, at + 1);
+    let b2 = string::byte_at(bytes, at + 2);
+    let b3 = string::byte_at(bytes, at + 3);
+    return b0 + (b1 << 8) + (b2 << 16) + (b3 << 24);
+}
+
+fn mb_push_byte(out: &var [UInt8], value: Int) -> Unit {
+    out.push((value & 255) as UInt8);
+    return;
+}
+
+fn mb_push_u32(out: &var [UInt8], value: Int) -> Unit {
+    mb_push_byte(out, value);
+    mb_push_byte(out, value >> 8);
+    mb_push_byte(out, value >> 16);
+    mb_push_byte(out, value >> 24);
+    return;
+}
+
+/// FNV-1a 32-bit checksum over the bytes of `text`.
+pub fn mb_checksum(text: String) -> Int {
+    var hash: Int = 2166136261;
+    let length = text.len();
+    var i = 0;
+    while (i < length) {
+        let byte = string::byte_at(text, i);
+        hash = (((hash ^ byte) * 16777619) & 4294967295);
+        i = i + 1;
+    }
+    return hash;
+}
+
+/// Encode `.mir` text into the deterministic `.mb` container.
+pub fn mb_encode(text: String) -> [UInt8] {
+    let length = text.len();
+    var payload: [UInt8] = [];
+    var table: [Int] = [];
+    var init = 0;
+    while (init < 4096) {
+        table.push(0 - 1);
+        init = init + 1;
+    }
+    var pos = 0;
+    var control_index = 0;
+    var bit = 8;
+    while (pos < length) {
+        if (bit == 8) {
+            control_index = payload.len();
+            payload.push(0 as UInt8);
+            bit = 0;
+        }
+        var match_len = 0;
+        var match_dist = 0;
+        if (pos + 3 <= length) {
+            let b0 = string::byte_at(text, pos);
+            let b1 = string::byte_at(text, pos + 1);
+            let b2 = string::byte_at(text, pos + 2);
+            let hash = (((b0 * 31 + b1) * 31 + b2) & 4095);
+            let candidate = table[hash];
+            table.set(hash, pos);
+            if (candidate >= 0) {
+                let dist = pos - candidate;
+                if (dist >= 1 && dist <= 4096) {
+                    var len = 0;
+                    var continuing = true;
+                    while (continuing && len < 18 && pos + len < length) {
+                        if (string::byte_at(text, candidate + len)
+                            == string::byte_at(text, pos + len)) {
+                            len = len + 1;
+                        } else {
+                            continuing = false;
+                        }
+                    }
+                    if (len >= 3) {
+                        match_len = len;
+                        match_dist = dist;
+                    }
+                }
+            }
+        }
+        if (match_len >= 3) {
+            let current = (payload[control_index] as Int);
+            payload.set(control_index, (current | (1 << bit)) as UInt8);
+            let value = ((match_len - 3) << 12) | (match_dist - 1);
+            payload.push((value & 255) as UInt8);
+            payload.push(((value >> 8) & 255) as UInt8);
+            pos = pos + match_len;
+        } else {
+            payload.push((string::byte_at(text, pos) & 255) as UInt8);
+            pos = pos + 1;
+        }
+        bit = bit + 1;
+    }
+    var out: [UInt8] = [];
+    // Magic `TMB1`.
+    out.push(84 as UInt8);
+    out.push(77 as UInt8);
+    out.push(66 as UInt8);
+    out.push(49 as UInt8);
+    out.push(1 as UInt8);
+    out.push(0 as UInt8);
+    out.push(0 as UInt8);
+    out.push(0 as UInt8);
+    mb_push_u32(&var out, length);
+    mb_push_u32(&var out, mb_checksum(text));
+    mb_push_u32(&var out, payload.len());
+    var i = 0;
+    while (i < payload.len()) {
+        out.push(payload[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// True when the decoded bytes form valid UTF-8.
+pub fn mb_valid_utf8(bytes: [UInt8]) -> Bool {
+    let length = bytes.len();
+    var i = 0;
+    while (i < length) {
+        let b = (bytes[i] as Int);
+        if (b < 128) {
+            i = i + 1;
+        } else if (b >= 194 && b <= 223) {
+            if (i + 1 >= length) { return false; }
+            let c1 = (bytes[i + 1] as Int);
+            if (c1 < 128 || c1 > 191) { return false; }
+            i = i + 2;
+        } else if (b == 224) {
+            if (i + 2 >= length) { return false; }
+            let c1 = (bytes[i + 1] as Int);
+            let c2 = (bytes[i + 2] as Int);
+            if (c1 < 160 || c1 > 191 || c2 < 128 || c2 > 191) { return false; }
+            i = i + 3;
+        } else if ((b >= 225 && b <= 236) || (b >= 238 && b <= 239)) {
+            if (i + 2 >= length) { return false; }
+            let c1 = (bytes[i + 1] as Int);
+            let c2 = (bytes[i + 2] as Int);
+            if (c1 < 128 || c1 > 191 || c2 < 128 || c2 > 191) { return false; }
+            i = i + 3;
+        } else if (b == 237) {
+            if (i + 2 >= length) { return false; }
+            let c1 = (bytes[i + 1] as Int);
+            let c2 = (bytes[i + 2] as Int);
+            if (c1 < 128 || c1 > 159 || c2 < 128 || c2 > 191) { return false; }
+            i = i + 3;
+        } else if (b == 240) {
+            if (i + 3 >= length) { return false; }
+            let c1 = (bytes[i + 1] as Int);
+            let c2 = (bytes[i + 2] as Int);
+            let c3 = (bytes[i + 3] as Int);
+            if (c1 < 144 || c1 > 191 || c2 < 128 || c2 > 191
+                || c3 < 128 || c3 > 191) { return false; }
+            i = i + 4;
+        } else if (b >= 241 && b <= 243) {
+            if (i + 3 >= length) { return false; }
+            let c1 = (bytes[i + 1] as Int);
+            let c2 = (bytes[i + 2] as Int);
+            let c3 = (bytes[i + 3] as Int);
+            if (c1 < 128 || c1 > 191 || c2 < 128 || c2 > 191
+                || c3 < 128 || c3 > 191) { return false; }
+            i = i + 4;
+        } else if (b == 244) {
+            if (i + 3 >= length) { return false; }
+            let c1 = (bytes[i + 1] as Int);
+            let c2 = (bytes[i + 2] as Int);
+            let c3 = (bytes[i + 3] as Int);
+            if (c1 < 128 || c1 > 143 || c2 < 128 || c2 > 191
+                || c3 < 128 || c3 > 191) { return false; }
+            i = i + 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Decode a `.mb` container (held as raw bytes in a String) back into the
+/// exact `.mir` text bytes. Every structural or integrity failure is reported
+/// without partial output. The caller converts the returned bytes into a
+/// `String` (the bootstrap has no in-memory bytes-to-String constructor).
+pub fn mb_decode(bytes: String) -> MbDecodeResult {
+    let length = bytes.len();
+    if (length < 20) {
+        return mb_decode_fail("invalid `.mb` file: truncated header");
+    }
+    if (string::byte_at(bytes, 0) != 84 || string::byte_at(bytes, 1) != 77
+        || string::byte_at(bytes, 2) != 66 || string::byte_at(bytes, 3) != 49) {
+        return mb_decode_fail("invalid `.mb` file: bad magic (expected `TMB1`)");
+    }
+    let version = string::byte_at(bytes, 4);
+    if (version != 1) {
+        return mb_decode_fail("unsupported `.mb` version `" + version.to_string()
+            + "` (expected `1`)");
+    }
+    let flags = string::byte_at(bytes, 5);
+    if (flags != 0) {
+        return mb_decode_fail("unsupported `.mb` flags (expected `0`)");
+    }
+    if (string::byte_at(bytes, 6) != 0 || string::byte_at(bytes, 7) != 0) {
+        return mb_decode_fail("invalid `.mb` header: reserved bytes must be zero");
+    }
+    let original_len = mb_read_u32(bytes, 8);
+    let expected_checksum = mb_read_u32(bytes, 12);
+    let payload_len = mb_read_u32(bytes, 16);
+    let file_payload = length - 20;
+    if (payload_len != file_payload) {
+        return mb_decode_fail("invalid `.mb` file: payload length mismatch (header says "
+            + payload_len.to_string() + ", file has " + file_payload.to_string() + ")");
+    }
+    var out: [UInt8] = [];
+    var cursor = 20;
+    while (out.len() < original_len) {
+        if (cursor >= length) {
+            return mb_decode_fail("truncated `.mb` token stream");
+        }
+        let control = string::byte_at(bytes, cursor);
+        cursor = cursor + 1;
+        var bit = 0;
+        while (bit < 8 && out.len() < original_len) {
+            if (((control >> bit) & 1) != 0) {
+                if (cursor + 2 > length) {
+                    return mb_decode_fail("truncated `.mb` match token");
+                }
+                let lo = string::byte_at(bytes, cursor);
+                let hi = string::byte_at(bytes, cursor + 1);
+                cursor = cursor + 2;
+                let value = lo + (hi << 8);
+                let match_len = (value >> 12) + 3;
+                let dist = (value & 4095) + 1;
+                if (dist > out.len()) {
+                    return mb_decode_fail("invalid `.mb` match distance "
+                        + dist.to_string() + " at output offset "
+                        + out.len().to_string());
+                }
+                if (out.len() + match_len > original_len) {
+                    return mb_decode_fail(
+                        "invalid `.mb` match length exceeds declared output length");
+                }
+                var copied = 0;
+                while (copied < match_len) {
+                    out.push(out[out.len() - dist]);
+                    copied = copied + 1;
+                }
+            } else {
+                if (cursor >= length) {
+                    return mb_decode_fail("truncated `.mb` literal token");
+                }
+                out.push((string::byte_at(bytes, cursor) & 255) as UInt8);
+                cursor = cursor + 1;
+            }
+            bit = bit + 1;
+        }
+    }
+    if (cursor != length) {
+        return mb_decode_fail("unexpected trailing bytes in `.mb` payload");
+    }
+    var hash = 2166136261;
+    var h = 0;
+    while (h < out.len()) {
+        let byte = (out[h] as Int);
+        hash = (((hash ^ byte) * 16777619) & 4294967295);
+        h = h + 1;
+    }
+    if (hash != expected_checksum) {
+        return mb_decode_fail("`.mb` checksum mismatch");
+    }
+    if (!mb_valid_utf8(out)) {
+        return mb_decode_fail("`.mb` payload is not valid UTF-8");
+    }
+    return MbDecodeResult { succeeded: true, error: "", bytes: out };
+}

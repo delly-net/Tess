@@ -19,6 +19,7 @@ import "88_cdylib.tess" as cdl;
 import "89_bridge.tess" as brg;
 import "100_mir.tess" as mir;
 import "105_mir_parse.tess" as mirparse;
+import "106_mir_binary.tess" as mb;
 import "110_lower.tess" as lower;
 import "120_target.tess" as target;
 import "130_asm.tess" as asm;
@@ -327,12 +328,23 @@ pub fn strip_input_suffix(path: String) -> String {
         }
         return out;
     }
+    if (path.ends_with(".mb")) {
+        let chars = path.chars();
+        var limit = chars.len() - 3;
+        var out = "";
+        var i = 0;
+        while (i < limit) {
+            out = out + chars[i];
+            i = i + 1;
+        }
+        return out;
+    }
     return path;
 }
 
-/// M23A: `<output-stem>.mir`, matching the reference compiler's
-/// `with_extension("mir")` (the `.exe` suffix is stripped first).
-pub fn mir_output_path(target: String) -> String {
+/// Replace the final path extension of `target` with `extension` (matching
+/// the reference compiler's `Path::with_extension`, which strips `.exe`).
+fn output_with_extension(target: String, extension: String) -> String {
     let chars = target.chars();
     var last_sep = -1;
     var last_dot = -1;
@@ -357,7 +369,19 @@ pub fn mir_output_path(target: String) -> String {
         out = out + chars[i];
         i = i + 1;
     }
-    return out + ".mir";
+    return out + extension;
+}
+
+/// M23A: `<output-stem>.mir`, matching the reference compiler's
+/// `with_extension("mir")` (the `.exe` suffix is stripped first).
+pub fn mir_output_path(target: String) -> String {
+    return output_with_extension(target, ".mir");
+}
+
+/// v0.6.5: `<output-stem>.mb`, matching the reference compiler's
+/// `with_extension("mb")`.
+pub fn mb_output_path(target: String) -> String {
+    return output_with_extension(target, ".mb");
 }
 
 /// Host target triple for `.target` lines (v0.5 only accepts host builds).
@@ -380,6 +404,7 @@ pub fn host_target_triple() -> String {
 pub fn analyze_mir_root(
     path: String,
     mir_path: String,
+    mb_path: String,
     roots: mods::ModStdRoots,
     json: Bool,
     digest: Bool,
@@ -421,16 +446,30 @@ pub fn analyze_mir_root(
         return false;
     }
     let text = mir::mir_render(lowered.program);
-    match (fs::write_text(mir_path, text)) {
-        case ok(_) => {
-            print("emitted " + mir_path + "\n");
-            return true;
-        }
-        case err(error) => {
-            eprintln(format("tessc: cannot write {}: {}", mir_path, error.message));
-            return false;
+    if (mir_path != "") {
+        match (fs::write_text(mir_path, text)) {
+            case ok(_) => {
+                print("emitted " + mir_path + "\n");
+            }
+            case err(error) => {
+                eprintln(format("tessc: cannot write {}: {}", mir_path, error.message));
+                return false;
+            }
         }
     }
+    if (mb_path != "") {
+        let compressed = mb::mb_encode(text);
+        match (fs::write_bytes(mb_path, compressed)) {
+            case ok(_) => {
+                print("emitted " + mb_path + "\n");
+            }
+            case err(error) => {
+                eprintln(format("tessc: cannot write {}: {}", mb_path, error.message));
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 /// M23B: `<output-stem>.s`, matching the reference compiler's
@@ -713,6 +752,25 @@ pub fn write_object_for_target(assembled: String, obj_path: String, selected_tar
     return "";
 }
 
+/// Resolve and validate the selected target plus input existence for
+/// `.mir`/`.mb` builds (v0.6.3/v0.6.5). Returns the selected triple or `""`
+/// after printing the error.
+fn resolve_mir_target(path: String, requested_target: String) -> String {
+    var selected_target = requested_target;
+    if (selected_target == "") {
+        selected_target = host_target_triple();
+    }
+    if (!target::target_known(selected_target)) {
+        eprintln("tessc: " + target::target_error(selected_target));
+        return "";
+    }
+    if (!fs::exists(path)) {
+        eprintln("tessc: path not found: " + path);
+        return "";
+    }
+    return selected_target;
+}
+
 /// v0.6.3: compile a mir-v1 `.mir` file through the self-hosted backend.
 ///
 /// Returns the process exit code: parse errors, MIR verification failures,
@@ -728,16 +786,8 @@ pub fn build_mir_file(
     link_args: [String],
     requested_target: String,
 ) -> Int {
-    var selected_target = requested_target;
+    let selected_target = resolve_mir_target(path, requested_target);
     if (selected_target == "") {
-        selected_target = host_target_triple();
-    }
-    if (!target::target_known(selected_target)) {
-        eprintln("tessc: " + target::target_error(selected_target));
-        return 2;
-    }
-    if (!fs::exists(path)) {
-        eprintln("tessc: path not found: " + path);
         return 2;
     }
     var source = "";
@@ -748,6 +798,91 @@ pub fn build_mir_file(
             return 2;
         }
     }
+    return build_mir_text(path, source, ".mir", selected_target, output, emit_asm,
+        emit_obj, no_link, link_args);
+}
+
+/// v0.6.5: compile a binary compressed `.mb` file by decoding it back to the
+/// exact `.mir` text and reusing the `.mir` build path. Corrupt containers
+/// fail closed with exit code 2 and no partial artifact.
+pub fn build_mb_file(
+    path: String,
+    output: String,
+    emit_asm: Bool,
+    emit_obj: Bool,
+    no_link: Bool,
+    link_args: [String],
+    requested_target: String,
+) -> Int {
+    let selected_target = resolve_mir_target(path, requested_target);
+    if (selected_target == "") {
+        return 2;
+    }
+    var encoded = "";
+    match (fs::read_text(path)) {
+        case ok(text) => { encoded = text; }
+        case err(error) => {
+            eprintln(format("tessc: cannot read {}: {}", path, error.message));
+            return 2;
+        }
+    }
+    let decoded = mb::mb_decode(encoded);
+    if (!decoded.succeeded) {
+        eprintln("tessc: " + path + ": " + decoded.error);
+        return 2;
+    }
+    // Convert the decoded bytes into a String through a temporary file: the
+    // bootstrap has no in-memory bytes-to-String constructor, and the runtime
+    // read/write byte APIs preserve arbitrary bytes exactly. The decoded
+    // bytes are validated UTF-8, so reading them back is lossless.
+    let temp = mb_temp_path(path);
+    match (fs::write_bytes(temp, decoded.bytes)) {
+        case ok(_) => {}
+        case err(error) => {
+            eprintln(format("tessc: cannot write {}: {}", temp, error.message));
+            return 2;
+        }
+    }
+    var source = "";
+    match (fs::read_text(temp)) {
+        case ok(text) => { source = text; }
+        case err(error) => {
+            remove_if_exists(temp);
+            eprintln(format("tessc: cannot read {}: {}", temp, error.message));
+            return 2;
+        }
+    }
+    remove_if_exists(temp);
+    return build_mir_text(path, source, ".mb", selected_target, output, emit_asm,
+        emit_obj, no_link, link_args);
+}
+
+/// Deterministic temporary path for `.mb` decoding (v0.6.5).
+fn mb_temp_path(path: String) -> String {
+    let stem = path::basename(path);
+    var candidate = path::join(temp_dir(), "tess-mb-" + stem + ".mir");
+    var n: Int = 0;
+    while (fs::exists(candidate)) {
+        n = n + 1;
+        candidate = path::join(temp_dir(),
+            "tess-mb-" + stem + "-" + n.to_string() + ".mir");
+    }
+    return candidate;
+}
+
+/// Shared `.mir`/`.mb` backend path: parse the restored text, verify, emit
+/// assembly/object and link (v0.6.5).
+fn build_mir_text(
+    path: String,
+    source: String,
+    label: String,
+    selected_target: String,
+    output: String,
+    emit_asm: Bool,
+    emit_obj: Bool,
+    no_link: Bool,
+    link_args: [String],
+) -> Int {
     let parsed = mirparse::mir_parse_program(source);
     if (!parsed.succeeded) {
         eprintln("tessc: " + path + ": " + parsed.error);
@@ -765,13 +900,14 @@ pub fn build_mir_file(
         return 2;
     }
     if (parsed.program.target != selected_target) {
-        eprintln("tessc: E4020: `.mir` target `" + parsed.program.target
+        eprintln("tessc: E4020: `" + label + "` target `" + parsed.program.target
             + "` does not match the selected target `" + selected_target
             + "` (host is `" + host_target_triple() + "`)");
         return 2;
     }
     if (no_link && !emit_asm && !emit_obj) {
-        eprintln("tessc: `--no-link` requires `--emit-asm` or `--emit-obj` for `.mir` inputs");
+        eprintln("tessc: `--no-link` requires `--emit-asm` or `--emit-obj` for `"
+            + label + "` inputs");
         return 2;
     }
     if (!no_link && link_args.len() > 0) {
@@ -1038,6 +1174,7 @@ pub fn build_file(
     path: String,
     output: String,
     emit_mir: Bool,
+    emit_mb: Bool,
     emit_asm: Bool,
     emit_obj: Bool,
     no_link: Bool,
@@ -1073,10 +1210,17 @@ pub fn build_file(
     } else {
         target = with_exe_for_target(target, selected_target);
     }
-    if (emit_mir) {
-        let mir_path = mir_output_path(target);
-        let mir_ok = analyze_mir_root(path, mir_path, roots, json, digest, options, setup,
-            selected_target);
+    if (emit_mir || emit_mb) {
+        var mir_path = "";
+        var mb_path = "";
+        if (emit_mir) {
+            mir_path = mir_output_path(target);
+        }
+        if (emit_mb) {
+            mb_path = mb_output_path(target);
+        }
+        let mir_ok = analyze_mir_root(path, mir_path, mb_path, roots, json, digest, options,
+            setup, selected_target);
         if (!mir_ok) {
             return false;
         }
@@ -1624,7 +1768,7 @@ pub fn run_file(
         externs: [],
         bridge: "",
     };
-    if (!build_file(path, target, false, false, false, false, json, digest, false, options, link_args, roots, setup, "")) {
+    if (!build_file(path, target, false, false, false, false, false, json, digest, false, options, link_args, roots, setup, "")) {
         if (cleanup) {
             remove_if_exists(target);
         }
@@ -1744,7 +1888,7 @@ pub fn run_test_suite(suite: TestSuite, format: String, index: Int, failed: Int,
         bridge: "",
     };
     var test_setup = plugin_setup_empty();
-    if (!build_file(suite.file, exe, false, false, false, false, json, false, false, options, [], roots, &var test_setup, "")) {
+    if (!build_file(suite.file, exe, false, false, false, false, false, json, false, false, options, [], roots, &var test_setup, "")) {
         remove_if_exists(exe);
         var x = 0;
         while (x < suite.names.len()) {
@@ -2022,7 +2166,7 @@ pub fn usage() -> Unit {
     print("\n");
     print("Commands:\n");
     print("  check [--diagnostics=json|human] [--syntax-only] <file-or-directory>...\n");
-    print("  build [-o <output>] [--target <triple>] [--link-arg <arg>]... [--emit-mir] [--emit-asm] [--emit-obj] [--no-link] [--debug] [--json-errors] <file.tess|file.mir>\n");
+    print("  build [-o <output>] [--target <triple>] [--link-arg <arg>]... [--emit-mir] [--emit-mb] [--emit-asm] [--emit-obj] [--no-link] [--debug] [--json-errors] <file.tess|file.mir|file.mb>\n");
     print("  run   [-o <output>] [--link-arg <arg>]... [--debug] [--json-errors] <file.tess> [-- <program args>...]\n");
     print("  test  [--format=tap|json] <file-or-directory>...\n");
     print("  fmt   [--check] <file-or-directory>...\n");
@@ -2044,9 +2188,10 @@ pub fn usage() -> Unit {
     print("  -o, --output <path>     Output path for `build` or output directory for `doc`\n");
     print("  --link-arg <arg>        Extra argument for the `clang` link step (repeatable)\n");
     print("  --emit-mir              Write `<output-stem>.mir` (v0.5 M23A core subset)\n");
+    print("  --emit-mb               Write `<output-stem>.mb` (v0.6.5 compressed binary MIR)\n");
     print("  --emit-asm              Write `<output-stem>.s` (v0.5 M23B core subset, Linux SysV/Win64)\n");
     print("  --emit-obj              Write `<output-stem>.o`/`.obj` (v0.5 M23B ELF64 or Win64 COFF, selected target)\n");
-    print("  --no-link               Stop after the requested MIR/assembly/object artifact (requires --emit-mir, --emit-asm or --emit-obj)\n");
+    print("  --no-link               Stop after the requested MIR/assembly/object artifact (requires --emit-mir, --emit-mb, --emit-asm or --emit-obj)\n");
     print("  --debug                 Emit DWARF line tables and compile at -O0\n");
     print("  --json-errors           Report runtime panics as JSON Lines (§7.3)\n");
     print("  --check                 `fmt`: report files that would change, exit 1\n");
@@ -2141,6 +2286,7 @@ pub fn main() -> Unit {
     var digest = false;
     var syntax_only = false;
     var emit_mir = false;
+    var emit_mb = false;
     var emit_asm = false;
     var emit_obj = false;
     var no_link = false;
@@ -2186,6 +2332,8 @@ pub fn main() -> Unit {
             return;
         } else if (arg == "--emit-mir") {
             emit_mir = true;
+        } else if (arg == "--emit-mb") {
+            emit_mb = true;
         } else if (arg == "--emit-asm") {
             emit_asm = true;
         } else if (arg == "--emit-obj") {
@@ -2401,8 +2549,8 @@ pub fn main() -> Unit {
             cli::exit(2);
             return;
         }
-        if (no_link && !emit_mir && !emit_asm && !emit_obj) {
-            eprintln("tessc: `--no-link` requires `--emit-mir`, `--emit-asm` or `--emit-obj`");
+        if (no_link && !emit_mir && !emit_mb && !emit_asm && !emit_obj) {
+            eprintln("tessc: `--no-link` requires `--emit-mir`, `--emit-mb`, `--emit-asm` or `--emit-obj`");
             cli::exit(2);
             return;
         }
@@ -2417,12 +2565,42 @@ pub fn main() -> Unit {
                 cli::exit(2);
                 return;
             }
+            if (emit_mb) {
+                eprintln("tessc: E4020: `--emit-mb` is not supported for `.mir` inputs");
+                cli::exit(2);
+                return;
+            }
             if (manifest != "" || plugin_mode != "") {
                 eprintln("tessc: E4020: manifests and plugins are not supported for `.mir` inputs");
                 cli::exit(2);
                 return;
             }
             let code = build_mir_file(path, output, emit_asm, emit_obj, no_link, link_args, cli_target);
+            cli::exit(code);
+            return;
+        }
+        if (path.ends_with(".mb")) {
+            if (debug) {
+                eprintln("tessc: E4020: `--debug` is not supported for `.mb` inputs");
+                cli::exit(2);
+                return;
+            }
+            if (emit_mir) {
+                eprintln("tessc: E4020: `--emit-mir` is not supported for `.mb` inputs");
+                cli::exit(2);
+                return;
+            }
+            if (emit_mb) {
+                eprintln("tessc: E4020: `--emit-mb` is not supported for `.mb` inputs");
+                cli::exit(2);
+                return;
+            }
+            if (manifest != "" || plugin_mode != "") {
+                eprintln("tessc: E4020: manifests and plugins are not supported for `.mb` inputs");
+                cli::exit(2);
+                return;
+            }
+            let code = build_mb_file(path, output, emit_asm, emit_obj, no_link, link_args, cli_target);
             cli::exit(code);
             return;
         }
@@ -2440,7 +2618,7 @@ pub fn main() -> Unit {
             externs: [],
             bridge: "",
         };
-        if (!build_file(path, output, emit_mir, emit_asm, emit_obj, no_link, json, digest, true, options, link_args, roots, &var setup, cli_target)) {
+        if (!build_file(path, output, emit_mir, emit_mb, emit_asm, emit_obj, no_link, json, digest, true, options, link_args, roots, &var setup, cli_target)) {
             cli::exit(1);
             return;
         }
@@ -4119,7 +4297,7 @@ pub fn dap_build_debug(source: String, output: String, roots: mods::ModStdRoots)
         bridge: "",
     };
     var setup = plugin_setup_empty();
-    return build_file(source, output, false, false, false, false, false, false, false, options, [], roots, &var setup, "");
+    return build_file(source, output, false, false, false, false, false, false, false, false, options, [], roots, &var setup, "");
 }
 
 pub fn dap_proxy(lldb: String, has_program: Bool, program: String, program_args: [String]) -> Int {

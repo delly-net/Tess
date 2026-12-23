@@ -742,6 +742,7 @@ pub fn append_all(target: &var [String], items: [String]) -> Unit {
 ```
 
 - 默认输出**单个可执行文件**（Linux x86-64 ELF64、Windows x86-64 PE32+）；`--target` 可选 `x86_64-unknown-linux-gnu` 或 `x86_64-pc-windows-msvc`（缺省宿主），v0.6.4 起两个目标间支持跨 OS 编译（`build`/`build-runtime`/`link`），其他目标报 `E4020`；`run`/`test` 仅接受宿主目标。
+- 中间表示输出：`--emit-mir` 写 `<输出stem>.mir`（mir-v1 文本）；v0.6.5 起 `--emit-mb` 写 `<输出stem>.mb`（`TMB1` 头 + LZSS 压缩的二进制容器，与 `.mir` 文本完全 1:1 对映，仅用于减小文件占用）；`build` 同时接受 `.mir` 与 `.mb` 输入（自 v0.6.3/v0.6.5），`.mb` 解码还原精确 `.mir` 文本后复用 `.mir` 构建链路，损坏容器退出码 2 且不落产物。
 - 优化级别：`-O0`（调试）、`-O2`（默认发布）。调试信息用 DWARF。
 - 目标：中型 CLI 项目前端编译 < 1.5s；二进制启动 < 5ms；运行时性能目标为同功能 Rust 的 1.0–1.2 倍以内。
 
