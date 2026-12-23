@@ -25,9 +25,9 @@ import tempfile
 from collections import OrderedDict
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_SRC = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "Tess开发手册-v0.6.1.md"))
+DEFAULT_SRC = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "Tess开发手册-v0.6.7.md"))
 DEFAULT_BUILD_DIR = os.path.join(SCRIPT_DIR, "_build")
-DEFAULT_OUT_CHM = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "Tess开发手册-v0.6.1.chm"))
+DEFAULT_OUT_CHM = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "Tess开发手册-v0.6.7.chm"))
 PROJECT_NAME = "tess_dev_manual"
 
 CSS = """\

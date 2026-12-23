@@ -2,12 +2,12 @@
 <html lang="zh-CN">
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=gbk">
-<title>10. 多文件项目与模块 - Tess 开发手册（v0.6.6）</title>
+<title>10. 多文件项目与模块 - Tess 开发手册（v0.6.7）</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="nav"><a href="ch09.html">&larr; 9. 使用 tessc 编译与工具链</a>　|　<a href="index.html">目录</a>　|　<a href="ch11.html">11. 测试与调试 &rarr;</a></div>
-<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.6）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 10 / 15 章</div></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.7）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 10 / 15 章</div></div>
 <h1><a name="10-多文件项目与模块"></a>10. 多文件项目与模块</h1>
 <h2><a name="101-模块规则"></a>10.1 模块规则</h2>
 <ul>
@@ -71,11 +71,12 @@ plugin-mode = "dynamic"          # dynamic | static，命令行 --plugin-mode 优先
 [plugins.math]
 abi = "dist/math/math.tessabi.json"       # 契约；引用 tlb 时可省略
 source = "plugins/math/src/math.tess"     # static 模式（或自动构建）使用
-path = "dist/math/{target}/math.{ext}"    # 仅 dynamic；有 source 时可省略
-# tlb = "dist/math/math.tlb"              # v0.6.6：引用预构建 .tlb 专用库</code></pre>
+# tlb = "dist/math/math.tlb"              # v0.6.6：引用预构建 .tlb 专用库（dynamic 只接受 source 或 tlb）</code></pre>
 <ul>
 <li>插件构建默认输出到清单所在目录的 <code>dist/&lt;别名&gt;/</code>：<code>dist/&lt;别名&gt;/&lt;别名&gt;.tessabi.json</code>、<code>dist/&lt;别名&gt;/&lt;别名&gt;.h</code>、<code>dist/&lt;别名&gt;/&lt;别名&gt;.tlb</code>，以及 <code>dynamic</code> 模式下的 <code>dist/&lt;别名&gt;/&lt;target&gt;/&lt;别名&gt;.dll</code>（Windows）或 <code>.so</code>（Linux）；可用 <code>-o &lt;dir&gt;</code> 改输出根目录。</li>
-<li><code>[plugins.&lt;别名&gt;]</code> 必须至少提供 <code>source</code>、<code>tlb</code> 或 <code>path</code> 之一（取决于构建模式）；缺项按 <code>E9007</code>/<code>E9008</code> 失败，不静默回退。</li>
+<li><code>[plugins.&lt;别名&gt;]</code> 允许键为 <code>abi</code>、<code>source</code>、<code>tlb</code>、<code>mode</code>、<code>sha256</code>；v0.6.7 起移除 <code>path</code> 字段，出现即报 <code>E9004 unknown key</code>。</li>
+<li><code>static</code> 与 <code>dynamic</code> 模式均要求 <code>source</code> 或 <code>tlb</code> 至少一项，缺项分别报 <code>E9007</code>/<code>E9008</code> 失败，不静默回退。</li>
+<li>v0.6.7 起可独立构建插件库：<code>tessc build --plugin-mode=dynamic &lt;source 指向的 .tess&gt;</code> 仅在源文件旁（或 <code>-o</code>）产出 <code>&lt;stem&gt;.tlb</code>，不要求 <code>main</code>、不写 <code>dist/</code> 与动态库。</li>
 </ul>
 <hr>
 <div class="nav nav-bottom"><a href="ch09.html">&larr; 9. 使用 tessc 编译与工具链</a>　|　<a href="index.html">目录</a>　|　<a href="ch11.html">11. 测试与调试 &rarr;</a></div>

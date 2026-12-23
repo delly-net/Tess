@@ -4,7 +4,7 @@
 </HEAD><BODY>
 <UL>
 <LI> <OBJECT type="text/sitemap">
-  <param name="Name" value="Tess 开发手册（v0.6.6）">
+  <param name="Name" value="Tess 开发手册（v0.6.7）">
   <param name="Local" value="index.html">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
@@ -315,6 +315,10 @@
   <param name="Local" value="ch12.html#tlb-专用库打包v066">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="独立插件库构建（v0.6.7）">
+  <param name="Local" value="ch12.html#独立插件库构建v067">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
   <param name="Name" value="12.3 动态库加载：`std::dynlib`">
   <param name="Local" value="ch12.html#123-动态库加载stddynlib">
   </OBJECT>
@@ -407,8 +411,8 @@
   <param name="Local" value="ch14.html#1412-交叉编译到另一操作系统v064">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
-  <param name="Name" value="14.13 `.tlb` 预构建插件库（v0.6.6）">
-  <param name="Local" value="ch14.html#1413-tlb-预构建插件库v066">
+  <param name="Name" value="14.13 `.tlb` 预构建插件库（v0.6.6 / v0.6.7）">
+  <param name="Local" value="ch14.html#1413-tlb-预构建插件库v066--v067">
   </OBJECT>
 </UL>
 <LI> <OBJECT type="text/sitemap">

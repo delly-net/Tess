@@ -1,6 +1,6 @@
 # Tess 开发手册 CHM 构建说明
 
-本目录保存从 `../Tess开发手册-v0.6.1.md` 生成 CHM 帮助文件的脚本与中间源文件，供后续版本复用。
+本目录保存从 `../Tess开发手册-v0.6.7.md` 生成 CHM 帮助文件的脚本与中间源文件，供后续版本复用。
 
 ## 目录结构
 
@@ -9,7 +9,7 @@
 | `build_chm.py` | Markdown → HTML（分章）→ `.hhp/.hhc/.hhk` → CHM 的一键构建脚本（仅依赖 Python 3 标准库） |
 | `_build/` | 脚本生成的中间源文件：`index.html`、`ch01.html`–`ch15.html`、`style.css`、`index.hhc`、`index.hhk`、`tess_dev_manual.hhp` |
 
-最终产物输出到 `../Tess开发手册-v0.6.1.chm`。
+最终产物输出到 `../Tess开发手册-v0.6.7.chm`。
 
 ## 构建方法
 

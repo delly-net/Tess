@@ -2,12 +2,12 @@
 <html lang="zh-CN">
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=gbk">
-<title>12. 高级能力：C ABI 动态库、插件与 unsafe - Tess 开发手册（v0.6.6）</title>
+<title>12. 高级能力：C ABI 动态库、插件与 unsafe - Tess 开发手册（v0.6.7）</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="nav"><a href="ch11.html">&larr; 11. 测试与调试</a>　|　<a href="index.html">目录</a>　|　<a href="ch13.html">13. 诊断与排障 &rarr;</a></div>
-<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.6）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 12 / 15 章</div></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.7）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 12 / 15 章</div></div>
 <h1><a name="12-高级能力c-abi-动态库插件与-unsafe"></a>12. 高级能力：C ABI 动态库、插件与 unsafe</h1>
 <h2><a name="121-构建-c-abi-动态库"></a>12.1 构建 C ABI 动态库</h2>
 <ol>
@@ -51,7 +51,7 @@ tessc abi diff old.tessabi.json new.tessabi.json</code></pre>
 </ul>
 <h2><a name="122-l2-插件"></a>12.2 L2 插件</h2>
 <ul>
-<li>宿主在 <code>tess.toml</code> 的 <code>[plugins.&lt;别名&gt;]</code> 中声明：<code>abi</code>（指向 <code>&lt;name&gt;.tessabi.json</code>；引用 <code>tlb</code> 时可省略）、<code>source</code>（<code>static</code> 模式使用，或供自动构建）、<code>path</code>（<code>dynamic</code> 模式使用）、<code>tlb</code>（v0.6.6，引用预构建 <code>.tlb</code> 专用库，可替代 <code>source</code>/<code>abi</code>）。</li>
+<li>宿主在 <code>tess.toml</code> 的 <code>[plugins.&lt;别名&gt;]</code> 中声明：<code>abi</code>（指向 <code>&lt;name&gt;.tessabi.json</code>；引用 <code>tlb</code> 时可省略）、<code>source</code>（<code>static</code> 模式使用，或供 <code>dynamic</code> 自动构建）、<code>tlb</code>（v0.6.6，引用预构建 <code>.tlb</code> 专用库，可替代 <code>source</code>/<code>abi</code>）。v0.6.7 起移除 <code>path</code> 字段，出现报 <code>E9004 unknown key</code>；<code>dynamic</code> 模式只接受 <code>source</code> 或 <code>tlb</code>。</li>
 <li>宿主源码写 <code>import plugin::&lt;别名&gt;;</code> 后按普通模块调用插件函数；失败经 <code>Result</code> 的 <code>R11xx</code> 传播。</li>
 <li>两种构建模式（同一构建不得混用）：</li>
 </ul>
@@ -76,7 +76,19 @@ tlb = "dist/math/math.tlb"</code></pre>
 <li><code>static</code>（单文件）构建：解包 <code>.tlb</code> 中全部 <code>.tess</code> 源码，与宿主一起组合编译为单个可执行文件。</li>
 <li><code>dynamic</code>（非单文件）构建：直接读取 <code>.tlb</code> 的 <code>plugin.mb</code>，生成 <code>.dll</code>/<code>.so</code> 后供宿主惰性加载。</li>
 <li>只有 <code>tlb</code> 的清单项在 <code>dynamic</code> 模式下跳过源码编译，直接由 <code>plugin.mb</code> 重建动态库。</li>
-<li>损坏的 <code>.tlb</code>（非法 zip、条目缺失、哈希不符）、目标不匹配（<code>plugin.mb</code> 的 <code>.target</code> 与所选目标不同）或缺少 <code>plugin.mb</code>/契约文件时以 <code>E9007</code> 失败闭合，不落半成品产物；清单缺 <code>source</code>/<code>tlb</code>/<code>path</code> 等必需项报 <code>E9008</code>。</li>
+<li>损坏的 <code>.tlb</code>（非法 zip、条目缺失、哈希不符）、目标不匹配（<code>plugin.mb</code> 的 <code>.target</code> 与所选目标不同）或缺少 <code>plugin.mb</code>/契约文件时以 <code>E9007</code> 失败闭合，不落半成品产物；清单缺 <code>source</code>/<code>tlb</code> 等必需项报 <code>E9008</code>。</li>
+<li><code>tlb</code> 分支以归档内契约重建动态库，不再覆盖清单显式声明的 <code>abi</code> 契约（v0.6.7），ABI 不符仍可由运行期 <code>R1103</code> 观测。</li>
+</ul>
+<h2><a name="独立插件库构建v067"></a>独立插件库构建（v0.6.7）</h2>
+<p>v0.6.7 起插件库不再要求 <code>main</code>：当 <code>build --plugin-mode=dynamic</code> 的输入 <code>.tess</code> 对应清单 <code>[plugins.&lt;别名&gt;].source</code> 或 <code>[lib] root</code> 时，编译器只产出 <code>&lt;stem&gt;.tlb</code>：</p>
+<pre><code class="language-bash">tessc build --plugin-mode=dynamic plugins/math/src/math.tess   # 产出 plugins/math/src/math.tlb
+tessc build --plugin-mode=dynamic -o dist/math/math.tlb plugins/math/src/math.tess</code></pre>
+<ul>
+<li>默认输出到源文件同目录的 <code>&lt;stem&gt;.tlb</code>；<code>-o</code> 以 <code>.tlb</code> 结尾时作为文件路径，为目录时产出 <code>&lt;目录&gt;/&lt;stem&gt;.tlb</code>，否则自动追加 <code>.tlb</code>。</li>
+<li>独立构建只走 <code>.tlb</code> 打包管线（生成 <code>plugin.mb</code> 并打包 <code>tlb.json</code>、契约、头文件与源码），不写 <code>dist/</code>、<code>.h</code>、<code>.tessabi.json</code> 与 <code>.dll</code>/<code>.so</code>。</li>
+<li>归档 <code>references</code> 记录清单中其它 <code>[plugins.*]</code> 引用的 <code>.tlb</code>（别名、相对路径与哈希），不内嵌被引用库内容。</li>
+<li>失败闭合：显式 <code>--plugin-mode</code> 预校验仅 <code>build</code>/<code>run</code> 接受且取值仅 <code>dynamic</code>/<code>static</code>；无 <code>tess.toml</code>、清单无 <code>[plugins.*]</code>、输入未匹配声明源码/<code>[lib] root</code> 且无 <code>main</code>、或独立插件库构建使用非 <code>dynamic</code> 模式，均报 <code>E4020</code>（退出码 2）。</li>
+<li>显式 <code>[lib] root</code> 输入同样按独立 <code>.tlb</code> 库构建处理。</li>
 </ul>
 <h2><a name="123-动态库加载stddynlib"></a>12.3 动态库加载：<code>std::dynlib</code></h2>
 <pre><code class="language-tess">import std::dynlib;

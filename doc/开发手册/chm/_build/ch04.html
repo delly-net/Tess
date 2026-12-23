@@ -2,12 +2,12 @@
 <html lang="zh-CN">
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=gbk">
-<title>4. 类型系统 - Tess 开发手册（v0.6.6）</title>
+<title>4. 类型系统 - Tess 开发手册（v0.6.7）</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="nav"><a href="ch03.html">&larr; 3. 词法与基础语法</a>　|　<a href="index.html">目录</a>　|　<a href="ch05.html">5. 声明：常量、结构体、枚举、trait、函数 &rarr;</a></div>
-<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.6）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 4 / 15 章</div></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.7）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 4 / 15 章</div></div>
 <h1><a name="4-类型系统"></a>4. 类型系统</h1>
 <h2><a name="41-内置类型"></a>4.1 内置类型</h2>
 <table><thead><tr><th>类型</th><th>说明</th></tr></thead><tbody><tr><td><code>Unit</code></td><td>空类型，唯一值 <code>()</code></td></tr><tr><td><code>Bool</code></td><td><code>true</code> / <code>false</code></td></tr><tr><td><code>Int</code></td><td>默认整数，等价 <code>Int64</code></td></tr><tr><td><code>Int8</code> <code>Int16</code> <code>Int32</code> <code>Int64</code></td><td>有符号整数</td></tr><tr><td><code>UInt8</code> <code>UInt16</code> <code>UInt32</code> <code>UInt64</code></td><td>无符号整数</td></tr><tr><td><code>Float32</code> <code>Float64</code></td><td>IEEE-754 浮点</td></tr><tr><td><code>Char</code></td><td>Unicode 标量值</td></tr><tr><td><code>String</code></td><td>UTF-8 不可变字符串（值语义，底层 ARC）</td></tr><tr><td><code>[T]</code></td><td>动态数组（值语义，底层引用计数缓冲 + COW）</td></tr><tr><td><code>[T; N]</code></td><td>定长数组（内联值）</td></tr><tr><td><code>T?</code></td><td><code>Option&lt;T&gt;</code> 语法糖（<code>some(v)</code> / <code>none</code>）</td></tr><tr><td><code>Result&lt;T, E&gt;</code></td><td>成功或错误（<code>ok(v)</code> / <code>err(e)</code>）</td></tr><tr><td><code>fn(A, B) -&gt; C</code></td><td>函数值 / lambda</td></tr><tr><td><code>&amp;T</code> / <code>&amp;var T</code></td><td>只读 / 可变借用（仅限函数参数）</td></tr><tr><td><code>Map&lt;K, V&gt;</code></td><td>内置键值映射（键限 <code>Int</code>/<code>String</code>，值限标量与 <code>String</code>）</td></tr></tbody></table>

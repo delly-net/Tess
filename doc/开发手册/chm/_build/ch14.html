@@ -2,12 +2,12 @@
 <html lang="zh-CN">
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=gbk">
-<title>14. 完整示例程序集 - Tess 开发手册（v0.6.6）</title>
+<title>14. 完整示例程序集 - Tess 开发手册（v0.6.7）</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="nav"><a href="ch13.html">&larr; 13. 诊断与排障</a>　|　<a href="index.html">目录</a>　|　<a href="ch15.html">15. 附录：AI 与人类速查 &rarr;</a></div>
-<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.6）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 14 / 15 章</div></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.7）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 14 / 15 章</div></div>
 <h1><a name="14-完整示例程序集"></a>14. 完整示例程序集</h1>
 <h2><a name="141-hello-cli"></a>14.1 Hello CLI</h2>
 <pre><code class="language-tess">fn main() -&gt; Unit {
@@ -257,7 +257,7 @@ tessc build-runtime --target x86_64-unknown-linux-gnu -o libtessrt.a</code></pre
 <li><code>run</code> / <code>test</code> / <code>build --lib</code> 与插件桥接仅支持宿主目标；在非宿主目标上使用会报 <code>E4020</code>（退出码 <code>2</code>）。</li>
 <li>交叉产物需复制到目标系统上运行验证。</li>
 </ul>
-<h2><a name="1413-tlb-预构建插件库v066"></a>14.13 <code>.tlb</code> 预构建插件库（v0.6.6）</h2>
+<h2><a name="1413-tlb-预构建插件库v066--v067"></a>14.13 <code>.tlb</code> 预构建插件库（v0.6.6 / v0.6.7）</h2>
 <p>项目布局：</p>
 <pre><code class="language-text">project/
 ├── tess.toml
@@ -274,6 +274,9 @@ source = "math/src/math.tess"</code></pre>
 <pre><code class="language-bash">tessc build --plugin-mode=dynamic host.tess
 # 产出 dist/math/math.tlb、dist/math/math.tessabi.json、dist/math/math.h
 # 以及 dist/math/&lt;target&gt;/math.dll（或 .so）</code></pre>
+<p>单独构建插件库（v0.6.7，无 <code>main</code> 也可）：</p>
+<pre><code class="language-bash">tessc build --plugin-mode=dynamic math/src/math.tess
+# 输入匹配 [plugins.math].source，产出 math/src/math.tlb</code></pre>
 <p>改为只引用预构建 <code>.tlb</code>（不再需要 <code>source</code> 与 <code>abi</code>）：</p>
 <pre><code class="language-toml">[plugins.math]
 tlb = "dist/math/math.tlb"</code></pre>
@@ -282,6 +285,7 @@ tessc build --plugin-mode=static host.tess    # 解包 .tlb 内全部 .tess 源码，与�
 <ul>
 <li><code>.tlb</code> 内含 <code>tlb.json</code>、<code>math.tessabi.json</code>、<code>math.h</code>、<code>plugin.mb</code> 与 <code>src/</code> 下全部源码，是确定性 STORE zip。</li>
 <li><code>.tlb</code> 损坏、目标不匹配或缺文件时报 <code>E9007</code>，不落半成品产物。</li>
+<li>v0.6.7 起宿主清单不再接受 <code>path</code>（出现报 <code>E9004</code>），<code>dynamic</code> 只接受 <code>source</code> 或 <code>tlb</code>；独立构建默认在源文件同目录产出 <code>&lt;stem&gt;.tlb</code>，可用 <code>-o</code> 指定文件或目录。</li>
 </ul>
 <hr>
 <div class="nav nav-bottom"><a href="ch13.html">&larr; 13. 诊断与排障</a>　|　<a href="index.html">目录</a>　|　<a href="ch15.html">15. 附录：AI 与人类速查 &rarr;</a></div>

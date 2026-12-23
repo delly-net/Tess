@@ -128,8 +128,8 @@
   <param name="Local" value="ch14.html#1412-交叉编译到另一操作系统v064">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
-  <param name="Name" value="14.13 `.tlb` 预构建插件库（v0.6.6）">
-  <param name="Local" value="ch14.html#1413-tlb-预构建插件库v066">
+  <param name="Name" value="14.13 `.tlb` 预构建插件库（v0.6.6 / v0.6.7）">
+  <param name="Local" value="ch14.html#1413-tlb-预构建插件库v066--v067">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="14.2 参数解析与退出码">
@@ -445,7 +445,7 @@
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="dynamic">
-  <param name="Local" value="ch10.html#10-多文件项目与模块">
+  <param name="Local" value="ch09.html#9-使用-tessc-编译与工具链">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="E4008">
@@ -458,6 +458,10 @@
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="E9002">
   <param name="Local" value="ch12.html#12-高级能力c-abi-动态库插件与-unsafe">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="E9004">
+  <param name="Local" value="ch13.html#13-诊断与排障">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="E9007">
@@ -524,6 +528,10 @@
   <param name="Local" value="ch04.html#4-类型系统">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="main">
+  <param name="Local" value="ch05.html#5-声明常量结构体枚举trait函数">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
   <param name="Name" value="Map">
   <param name="Local" value="ch08.html#8-内存与执行模型">
   </OBJECT>
@@ -556,6 +564,10 @@
   <param name="Local" value="ch02.html#2-tess-语言定位与设计原则">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="references">
+  <param name="Local" value="ch12.html#12-高级能力c-abi-动态库插件与-unsafe">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
   <param name="Name" value="Result">
   <param name="Local" value="ch02.html#2-tess-语言定位与设计原则">
   </OBJECT>
@@ -565,11 +577,11 @@
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="source">
-  <param name="Local" value="ch10.html#10-多文件项目与模块">
+  <param name="Local" value="ch09.html#9-使用-tessc-编译与工具链">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="static">
-  <param name="Local" value="ch12.html#12-高级能力c-abi-动态库插件与-unsafe">
+  <param name="Local" value="ch09.html#9-使用-tessc-编译与工具链">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="std::json">
@@ -610,6 +622,10 @@
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="where">
   <param name="Local" value="ch12.html#12-高级能力c-abi-动态库插件与-unsafe">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="独立插件库构建（v0.6.7）">
+  <param name="Local" value="ch12.html#独立插件库构建v067">
   </OBJECT>
 </UL>
 </BODY></HTML>

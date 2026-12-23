@@ -1,9 +1,9 @@
-# Tess 开发手册（v0.6.1）
+# Tess 开发手册（v0.6.7）
 
 | 项目 | 内容 |
 | --- | --- |
 | 文档名称 | Tess 开发手册 |
-| 适用版本 | v0.6.1（Windows 资源版本 0.6.1.0） |
+| 适用版本 | v0.6.7（Windows 资源版本 0.6.7.0） |
 | 编写日期 | 2026-12-23 |
 | 读者对象 | 使用 Tess 语言开发程序的人类开发者与 AI Agent |
 | 文档定位 | Tess 语言使用指南：语言语法、类型系统、标准库、编写→检查→编译→运行→测试→调试的完整开发流程，编译命令以 `tessc` 为主 |
@@ -40,7 +40,7 @@ Tess 工具链随发行包安装（Windows MSI 安装包或 Linux `.deb` 包）�
 
 ```bash
 tessc --version
-# tessc 0.6.1 (M0-M17 toolchain)
+# tessc 0.6.7 (M0-M17 toolchain)
 ```
 
 运行时会用到 `tess-link` 链接器与 Tess runtime 归档（`libtessrt.a` / `tessrt.lib`），发行包安装脚本已配置好对应环境变量；如果自行放置这些文件，可用下表环境变量显式指定：
@@ -166,7 +166,7 @@ if else while for in match case default break continue true false
 none some ok err self where test unsafe as
 ```
 
-- `extern` 是**上下文标识符**而非关键字：它只用于顶层的 `extern fn` 系统库声明（见 12.5 节），关键字表仍为 33 个。
+- `extern` 是**上下文标识符**而非关键字：它只用于顶层的外部函数声明 `extern fn ...;` 与 `extern "库名" fn ...;`（见 12.5 节），关键字表仍为 33 个。
 
 - 内置类型名（`Unit`、`Bool`、`Int`、`Int64`、`UInt8`、`Float64`、`Char`、`String`、`Option`、`Result`、`Self` 等）是保留类型名，不能用于声明用户类型。
 
@@ -734,7 +734,7 @@ fn main() -> Unit {
 ### 9.1 命令总览
 
 ```text
-tessc <check|build|run|test|fmt|doc|dap|abi|stdlib|build-runtime> [选项] <文件...>
+tessc <check|build|run|test|fmt|doc|dap|abi|stdlib|build-runtime|targets> [选项] <文件...>
 tessc -h | --help
 tessc -V | --version
 ```
@@ -742,7 +742,7 @@ tessc -V | --version
 | 子命令 | 作用 | 典型用法 |
 | --- | --- | --- |
 | `check` | 词法、语法、语义检查，不产出代码 | `tessc check src/main.tess` |
-| `build` | 编译为原生可执行文件（或共享库） | `tessc build -o hello hello.tess` |
+| `build` | 编译为原生可执行文件（或共享库）；接受 `.tess` / `.mir` / `.mb` 输入 | `tessc build -o hello hello.tess` |
 | `run` | 编译并立即运行，透传程序参数与退出码 | `tessc run hello.tess -- arg1 arg2` |
 | `test` | 编译并运行 `test` 块（默认 TAP） | `tessc test --format=json tests/` |
 | `fmt` | 按唯一规范格式格式化源码 | `tessc fmt src/`、`tessc fmt --check src/` |
@@ -750,9 +750,10 @@ tessc -V | --version
 | `dap` | 以 DAP 在 stdio 上提供调试服务 | `tessc dap hello.tess -- arg1` |
 | `abi` | ABI 清单校验与差异比较 | `tessc abi verify out/tess_clib.tessabi.json` |
 | `stdlib` | 查看标准库根目录或解析某模块 | `tessc stdlib`、`tessc stdlib std::fs` |
-| `build-runtime` | 从 runtime 源码构建 `libtessrt.a`（仅 Linux x86-64 宿主） | `tessc build-runtime -o libtessrt.a` |
+| `build-runtime` | 从 runtime 源码构建 `libtessrt.a`（Linux）或 `tessrt.lib`（Windows）；可用 `--target` 指定目标 | `tessc build-runtime -o libtessrt.a` |
+| `targets` | 列出受支持的目标三元组及其产物格式，并标注宿主 `[host]` | `tessc targets` |
 
-`check` / `test` / `fmt` / `doc` 接受文件或目录（目录会递归检查 `.tess` 文件）；`build` / `run` 只接受单个源文件。
+`check` / `test` / `fmt` / `doc` 接受文件或目录（目录会递归检查 `.tess` 文件）；`build` / `run` 只接受单个文件。`build` 的输入可为 `.tess` 源码、`.mir`（`mir-v1` 文本 MIR）或 `.mb`（MIR 二进制压缩容器），详见 9.9 节；跨 OS 目标通过 `--target` 指定，详见 9.10 节。v0.6.7 起 `build --plugin-mode=dynamic <插件源码.tess>` 可独立构建 `<stem>.tlb` 插件专用库（见 12.2 节）。
 
 ### 9.2 check：检查
 
@@ -772,6 +773,9 @@ tessc build hello.tess                 # 输出 hello（Windows 为 hello.exe）
 tessc build -o build/app src/app.tess  # 指定输出路径
 tessc build --debug hello.tess         # 生成 DWARF 调试信息（-O0）
 tessc build --json-errors hello.tess   # 运行期 panic 也输出 JSON Lines
+tessc build hello.mir                  # 编译 MIR 文本文件（v0.6.3）
+tessc build hello.mb                   # 编译 MIR 二进制压缩容器（v0.6.5）
+tessc build --plugin-mode=dynamic plugins/math/src/math.tess  # 独立插件库 -> math.tlb（v0.6.7，无需 main）
 ```
 
 常用选项：
@@ -779,31 +783,36 @@ tessc build --json-errors hello.tess   # 运行期 panic 也输出 JSON Lines
 | 选项 | 说明 |
 | --- | --- |
 | `-o, --output <path>` | 输出可执行文件路径 |
+| `--target <triple>` | 目标三元组：`x86_64-unknown-linux-gnu` 或 `x86_64-pc-windows-msvc`；默认宿主，支持跨 OS 编译（v0.6.4，见 9.10 节） |
 | `--debug` | 生成 DWARF 行表与变量信息（`-O0`），供调试器使用 |
 | `--json-errors` | 运行期 panic 以 JSON Lines 输出 |
 | `--emit-mir` | 写出 `<stem>.mir`（目标无关 MIR 文本） |
+| `--emit-mb` | 写出 `<stem>.mb`（MIR 二进制压缩容器，v0.6.5，见 9.9 节） |
 | `--emit-asm` | 写出 `<stem>.s`（x86-64 AT&T 汇编） |
 | `--emit-obj` | 写出 `<stem>.o`（Linux ELF64）或 `<stem>.obj`（Windows COFF） |
-| `--no-link` | 停在 MIR/汇编/目标文件阶段（需与 `--emit-*` 同用） |
+| `--no-link` | 停在 MIR/汇编/目标文件阶段（需与 `--emit-*` 同用；`.mir`/`.mb` 输入需配 `--emit-asm` 或 `--emit-obj`） |
 | `--lib` | 以 `tess.toml` 构建 C ABI 共享库（见第 12 章） |
 | `--manifest <path>` | 指定 `tess.toml` 路径（默认当前目录 `tess.toml`） |
-| `--plugin-mode=dynamic\|static` | 插件构建模式（见第 12 章） |
+| `--plugin-mode=dynamic\|static` | 插件构建模式（仅 `build` / `run` 接受；取值预校验，非法值直接报错）；输入为清单 `[plugins.<别名>].source` 或 `[lib] root` 时独立产出 `<stem>.tlb`（v0.6.7，见第 12 章） |
 | `--stdlib-dir <dir>` | 追加标准库根目录（可重复，绝对路径） |
 
 中间产物示例：
 
 ```bash
 tessc build --emit-mir --no-link hello.tess   # 产出 hello.mir
+tessc build --emit-mb --no-link hello.tess    # 产出 hello.mb
 tessc build --emit-asm --no-link hello.tess   # 产出 hello.s
 tessc build --emit-obj --no-link hello.tess   # 产出 hello.o / hello.obj
 ```
 
 注意：
 
-- 当前只支持宿主目标（Linux x86-64 / Windows x86-64），跨目标构建报 `E4020`。
+- v0.6.4 起 `build` 支持跨 OS 目标（两个 x86-64 三元组互编，见 9.10 节）；`run` / `test` / `build --lib` 与插件桥接仍仅接受宿主目标，非宿主或未知目标报 `E4020`（退出码 2）。
+- `.mir` / `.mb` 输入（v0.6.3 / v0.6.5）拒绝 `--emit-mir`、`--emit-mb`、`--debug`、`--lib` 清单与插件选项（报 `E4020`）；解析、校验或容器损坏时退出码 2，且不落半成品产物（详见 9.9 节）。
 - `--emit-llvm` / `--llvm-only` 已在 v0.5 移除，使用 `--emit-mir` / `--emit-asm` / `--emit-obj` 替代。
 - 自举构建路径不接受 `--link-arg`（报 `E4020`）。
-- 产物路径以 `-o` 的文件名主干为准。
+- `--plugin-mode` 仅被 `build` / `run` 接受，取值只能为 `dynamic` 或 `static`；显式传入但无 `tess.toml`、清单无 `[plugins.*]`、输入未匹配声明的插件 `source`/`[lib] root` 且无 `main`、或独立插件库构建使用非 `dynamic` 模式时，均报 `E4020`。
+- 产物路径以 `-o` 的文件名主干为准；独立插件库构建的 `-o` 以 `.tlb` 结尾时为文件路径，为目录或以 `/`、`\` 结尾时在该目录产出 `<stem>.tlb`，否则自动追加 `.tlb`。
 
 ### 9.4 run：编译并运行
 
@@ -855,9 +864,75 @@ pub fn add(a: Int, b: Int) -> Int {
 ```text
 hello.tess  ──tessc build──▶  hello(.exe)
             ──tessc build --emit-mir --no-link──▶  hello.mir
+            ──tessc build --emit-mb --no-link──▶  hello.mb
             ──tessc build --emit-asm --no-link──▶  hello.s
             ──tessc build --emit-obj --no-link──▶  hello.o（Windows：hello.obj）
 ```
+
+- 目标为 Linux x86-64 时可执行文件为 ELF64，目标为 Windows x86-64 时为 PE32+（`COFF` 目标文件 `.obj`）；跨目标构建时 `.s`/`.o`/`.obj`/可执行文件均按 `--target` 指定的目标格式生成。
+- `--target` 只影响 `build` / `build-runtime` / `link`；`build-runtime --target` 产出对应目标的 runtime 归档（`libtessrt.a` 或 `tessrt.lib`）。
+
+### 9.9 中间表示输入与 `.mb` 压缩容器
+
+#### `.mir` 文本 MIR（v0.6.3）
+
+`tessc build --emit-mir` 生成的 `.mir` 是目标无关的文本 MIR（首行 `.mir mir-v1`，随后 `.target <三元组>`）。v0.6.3 起 `build` 可直接以 `.mir` 为输入，跳过前端直接经验证与后端生成目标代码：
+
+```bash
+tessc build --emit-mir --no-link hello.tess     # 产出 hello.mir
+tessc build hello.mir                            # 由 MIR 文本生成可执行文件
+tessc build hello.mir --emit-asm --no-link       # 由 MIR 产出汇编
+tessc build hello.mir --emit-obj --no-link       # 由 MIR 产出目标文件
+```
+
+- 解析器对 `mir-v1` 做严格解析与结构校验；`.mir` 头部 `.target` 必须与所选目标（`--target`，默认宿主）一致，否则报 `E4020`。
+- 解析或验证失败时以退出码 `2` 结束，且不落半成品产物。
+- `.mir` 输入支持 `--emit-asm`、`--emit-obj`、`--no-link`（需与 `--emit-asm` 或 `--emit-obj` 同用）与 `--target`；拒绝 `--emit-mir`、`--emit-mb`、`--debug`、`--lib` 清单与插件选项（`E4020`）。
+
+#### `.mb` 二进制压缩容器（v0.6.5）
+
+`.mb` 是 `.mir` 文本的二进制压缩容器，仅用于减小文件体积：
+
+```bash
+tessc build --emit-mb --no-link hello.tess    # 产出 hello.mb
+tessc build hello.mb                           # 由 .mb 生成可执行文件
+tessc build hello.mb --emit-asm --no-link      # 由 .mb 产出汇编
+```
+
+- 容器结构：`TMB1` 魔数、容器版本、原始 `.mir` 长度、FNV-1a 32 位校验、负载长度与确定性 LZSS 压缩负载。
+- 解码逐字节还原原始 `.mir` 文本（与 `.mir` 严格 1:1 对映），`build <file.mb>` 复用 `.mir` 输入链路；选项限制、目标校验与失败闭合行为同 `.mir` 输入。
+- 损坏的 `.mb`（魔数、校验、长度不符等）以退出码 `2` 失败，不落半成品产物。
+
+### 9.10 交叉编译与目标（`--target`）
+
+v0.6.4 起 `tessc` 支持在两个 x86-64 目标之间跨 OS 编译：
+
+```bash
+tessc targets                                  # 列出受支持目标三元组，宿主标注 [host]
+tessc build --target x86_64-pc-windows-msvc -o hello.exe hello.tess    # 在 Linux 上编出 Windows 可执行文件
+tessc build --target x86_64-unknown-linux-gnu -o hello hello.tess      # 在 Windows 上编出 Linux 可执行文件
+tessc build --target x86_64-pc-windows-msvc --emit-obj --no-link hello.tess
+tessc build-runtime --target x86_64-pc-windows-msvc -o tessrt.lib
+```
+
+| 目标三元组 | 产物格式 | 说明 |
+| --- | --- | --- |
+| `x86_64-unknown-linux-gnu` | ELF64（可执行文件 / `.o` / `libtessrt.a`） | 宿主之一（Linux x86-64） |
+| `x86_64-pc-windows-msvc` | PE32+ / COFF（`.exe` / `.obj` / `tessrt.lib`） | 宿主之一（Windows x86-64） |
+
+`tessc targets` 输出示例（每行一个三元组与对象格式，宿主行带 `[host]` 标记）：
+
+```text
+x86_64-unknown-linux-gnu  elf64-x86-64
+x86_64-pc-windows-msvc  coff-x86-64  [host]
+```
+
+能力边界：
+
+- 支持交叉目标的子命令与选项：`build`（含 `--emit-mir`/`--emit-asm`/`--emit-obj`、`--no-link` 与 `.mir`/`.mb` 输入）、`build-runtime`、`link`。
+- **仅宿主目标**：`run`、`test`、`build --lib` 与插件桥接构建；在非宿主目标下报 `E4020` 并以退出码 `2` 结束。
+- 未知目标（如 macOS、aarch64）报 `E4020`。
+- 交叉编译产物只保证结构与字节级确定性（双端实现产出一致），**未在目标系统实机运行**；需要在目标系统上验证时把产物复制过去运行。
 
 ---
 
@@ -937,6 +1012,23 @@ add = { symbol = "tess_clib_add" }
 
 - `tessc check --lib [--manifest tess.toml]`：校验清单与导出签名，不产出代码。
 - `tessc build --lib [--manifest tess.toml] [-o <dir>]`：构建共享库并生成 `<name>.h` 与 `<name>.tessabi.json`。
+
+插件项目同样在 `tess.toml` 中声明（详见 12.2 节）：
+
+```toml
+[build]
+plugin-mode = "dynamic"          # dynamic | static，命令行 --plugin-mode 优先
+
+[plugins.math]
+abi = "dist/math/math.tessabi.json"       # 契约；引用 tlb 时可省略
+source = "plugins/math/src/math.tess"     # static 模式（或自动构建）使用
+# tlb = "dist/math/math.tlb"              # v0.6.6：引用预构建 .tlb 专用库（dynamic 只接受 source 或 tlb）
+```
+
+- 插件构建默认输出到清单所在目录的 `dist/<别名>/`：`dist/<别名>/<别名>.tessabi.json`、`dist/<别名>/<别名>.h`、`dist/<别名>/<别名>.tlb`，以及 `dynamic` 模式下的 `dist/<别名>/<target>/<别名>.dll`（Windows）或 `.so`（Linux）；可用 `-o <dir>` 改输出根目录。
+- `[plugins.<别名>]` 允许键为 `abi`、`source`、`tlb`、`mode`、`sha256`；v0.6.7 起移除 `path` 字段，出现即报 `E9004 unknown key`。
+- `static` 与 `dynamic` 模式均要求 `source` 或 `tlb` 至少一项，缺项分别报 `E9007`/`E9008` 失败，不静默回退。
+- v0.6.7 起可独立构建插件库：`tessc build --plugin-mode=dynamic <source 指向的 .tess>` 仅在源文件旁（或 `-o`）产出 `<stem>.tlb`，不要求 `main`、不写 `dist/` 与动态库。
 
 ---
 
@@ -1071,7 +1163,7 @@ C ABI 约定要点：
 
 ### 12.2 L2 插件
 
-- 宿主在 `tess.toml` 的 `[plugins.<别名>]` 中声明：`abi`（必需，指向 `<name>.tessabi.json`）、`source`（`static` 模式必需）、`path`（`dynamic` 模式使用）。
+- 宿主在 `tess.toml` 的 `[plugins.<别名>]` 中声明：`abi`（指向 `<name>.tessabi.json`；引用 `tlb` 时可省略）、`source`（`static` 模式使用，或供 `dynamic` 自动构建）、`tlb`（v0.6.6，引用预构建 `.tlb` 专用库，可替代 `source`/`abi`）。v0.6.7 起移除 `path` 字段，出现报 `E9004 unknown key`；`dynamic` 模式只接受 `source` 或 `tlb`。
 - 宿主源码写 `import plugin::<别名>;` 后按普通模块调用插件函数；失败经 `Result` 的 `R11xx` 传播。
 - 两种构建模式（同一构建不得混用）：
 
@@ -1083,6 +1175,48 @@ tessc run --plugin-mode=dynamic host.tess
 
 - 也可在 `tess.toml` 的 `[build]` 中设置默认 `plugin-mode`，命令行参数优先。
 - `dynamic` 模式运行期错误：`R1101` 库加载失败、`R1102` 符号缺失、`R1103` ABI 不符、`R1104` 插件 panic、`R1105` 安全策略拒绝。
+
+#### `.tlb` 专用库打包（v0.6.6）
+
+v0.6.6 起插件编译先产出 `.mb`（MIR 二进制压缩容器，见 9.9 节），再把所有相关文件打包为 `.tlb`（Tess Library）专用库归档，输出到 `dist/<别名>/<别名>.tlb`：
+
+| 归档内条目 | 说明 |
+| --- | --- |
+| `tlb.json` | 元数据：`schema`（`tess-tlb/1`）、`alias`、`target`、`entry`、内容哈希、文件清单 `files` 与依赖记录 `references` |
+| `<别名>.tessabi.json` | 插件 ABI 契约（宿主据此重建 `plugin::<别名>` 调用面） |
+| `<别名>.h` | 生成的 C 头文件 |
+| `plugin.mb` | 编译后的插件 MIR（含 cdylib 导出包装） |
+| `src/<相对路径>.tess` | 入口 `.tess` 及其模块图中的全部源码文件 |
+
+- `.tlb` 是确定性 zip：条目按名称排序、以 STORE（不压缩）方式存储、固定 DOS 时间戳 1980-01-01 00:00；相同输入两次构建逐字节一致。
+- 对其它 `.tlb` 的依赖只以引用形式记录在 `tlb.json` 的 `references` 中，不把被引用库的内容嵌入本归档。
+- 宿主清单可改用 `tlb` 引用预构建库，不再需要 `source`/`abi`：
+
+```toml
+[plugins.math]
+tlb = "dist/math/math.tlb"
+```
+
+- `static`（单文件）构建：解包 `.tlb` 中全部 `.tess` 源码，与宿主一起组合编译为单个可执行文件。
+- `dynamic`（非单文件）构建：直接读取 `.tlb` 的 `plugin.mb`，生成 `.dll`/`.so` 后供宿主惰性加载。
+- 只有 `tlb` 的清单项在 `dynamic` 模式下跳过源码编译，直接由 `plugin.mb` 重建动态库。
+- 损坏的 `.tlb`（非法 zip、条目缺失、哈希不符）、目标不匹配（`plugin.mb` 的 `.target` 与所选目标不同）或缺少 `plugin.mb`/契约文件时以 `E9007` 失败闭合，不落半成品产物；清单缺 `source`/`tlb` 等必需项报 `E9008`。
+- `tlb` 分支以归档内契约重建动态库，不再覆盖清单显式声明的 `abi` 契约（v0.6.7），ABI 不符仍可由运行期 `R1103` 观测。
+
+#### 独立插件库构建（v0.6.7）
+
+v0.6.7 起插件库不再要求 `main`：当 `build --plugin-mode=dynamic` 的输入 `.tess` 对应清单 `[plugins.<别名>].source` 或 `[lib] root` 时，编译器只产出 `<stem>.tlb`：
+
+```bash
+tessc build --plugin-mode=dynamic plugins/math/src/math.tess   # 产出 plugins/math/src/math.tlb
+tessc build --plugin-mode=dynamic -o dist/math/math.tlb plugins/math/src/math.tess
+```
+
+- 默认输出到源文件同目录的 `<stem>.tlb`；`-o` 以 `.tlb` 结尾时作为文件路径，为目录时产出 `<目录>/<stem>.tlb`，否则自动追加 `.tlb`。
+- 独立构建只走 `.tlb` 打包管线（生成 `plugin.mb` 并打包 `tlb.json`、契约、头文件与源码），不写 `dist/`、`.h`、`.tessabi.json` 与 `.dll`/`.so`。
+- 归档 `references` 记录清单中其它 `[plugins.*]` 引用的 `.tlb`（别名、相对路径与哈希），不内嵌被引用库内容。
+- 失败闭合：显式 `--plugin-mode` 预校验仅 `build`/`run` 接受且取值仅 `dynamic`/`static`；无 `tess.toml`、清单无 `[plugins.*]`、输入未匹配声明源码/`[lib] root` 且无 `main`、或独立插件库构建使用非 `dynamic` 模式，均报 `E4020`（退出码 2）。
+- 显式 `[lib] root` 输入同样按独立 `.tlb` 库构建处理。
 
 ### 12.3 动态库加载：`std::dynlib`
 
@@ -1115,9 +1249,11 @@ fn main() -> Result<Unit, Error> {
 
 `unsafe` 块还可以使用 `as!` 跳过数值转换范围检查。使用原则：仅在确有必要的底层代码中使用，块尽量小，并注明原因；所有越界、对齐、生命周期正确性由调用者负责。
 
-### 12.5 系统库调用：`extern fn`
+### 12.5 外部库调用：`extern fn` 与 `extern "库名" fn`
 
-v0.6.1 起可在顶层声明系统库（C 符号）函数，并在 `unsafe` 块内调用。Linux x86-64 示例：
+v0.6.1 起可在顶层声明系统库（C 符号）函数，并在 `unsafe` 块内调用；v0.6.2 起可在 `extern` 与 `fn` 之间写可选的字符串字面量，把外部符号绑定到指定的第三方 `.dll`（Windows）或 `.so`（Linux）；省略库名时沿用默认平台映射（Linux `libc.so.6`、Windows `kernel32.dll`）。
+
+Linux x86-64 系统库示例：
 
 ```tess
 extern fn getpid() -> Int;
@@ -1135,7 +1271,7 @@ fn main() -> Unit {
 }
 ```
 
-Windows x86-64 示例：
+Windows x86-64 系统库示例：
 
 ```tess
 extern fn GetCurrentProcessId() -> Int;
@@ -1155,19 +1291,57 @@ fn main() -> Unit {
 }
 ```
 
+第三方库示例（Windows x86-64，绑定 `user32.dll`）：
+
+```tess
+extern fn GetCurrentProcessId() -> Int;
+extern "user32.dll" fn GetDoubleClickTime() -> Int;
+
+fn main() -> Unit {
+    var pid: Int = 0;
+    var ticks: Int = 0;
+    unsafe {
+        pid = GetCurrentProcessId();
+        ticks = GetDoubleClickTime();
+    };
+    print(format("{} {}", pid > 0, ticks > 0));
+    return;
+}
+```
+
+第三方库示例（Linux x86-64，绑定 `libm.so.6`）：
+
+```tess
+extern fn getpid() -> Int;
+extern "libm.so.6" fn cos(x: Float64) -> Float64;
+
+fn main() -> Unit {
+    var pid: Int = 0;
+    var value: Float64 = 0.0;
+    unsafe {
+        pid = getpid();
+        value = cos(0.0);
+    };
+    print(format("{} {}", pid > 0, value > 0.9));
+    return;
+}
+```
+
 规则与边界：
 
 | 项目 | 规则 |
 | --- | --- |
-| 声明语法 | 顶层 `extern fn name(params) -> Ret;`，以 `;` 结尾、**没有函数体**；写成 `{ ... }` 或 `extern` 后缺 `fn` 报 `E2007` |
+| 声明语法 | 顶层 `extern [ "库名" ] fn name(params) -> Ret;`，以 `;` 结尾、**没有函数体**；写成 `{ ... }` 或 `extern` 后缺 `fn` 报 `E2007` |
 | 标识符 | `extern` 是上下文标识符，不是关键字，关键字仍 33 个 |
+| 库名绑定（v0.6.2） | `extern` 与 `fn` 之间的字符串字面量指定第三方库，如 `extern "user32.dll" fn ...;`；库名须非空、非 `.`/`..`、不含 `/`、`\`、`:` 或空白，否则报 `E9009`；省略时保持默认平台映射（Linux `libc.so.6`、Windows `kernel32.dll`） |
 | 签名类型 | 参数仅支持 `Int`、`Float64`；返回仅支持 `Int`、`Float64` 或 `Unit`；`String`、指针、结构体、变参、回调等报 `E9002` |
 | 泛型 | `extern fn` 不允许泛型参数与 `where` 约束，否则报 `E9002` |
 | 调用位置 | 只能在 `unsafe { ... }` 块内调用，块外调用报 `E4008` |
-| 降级与链接 | 调用降级为对裸 C 符号名的直接调用；链接器仅放行程序显式声明的符号导入：Linux x86-64 从 `libc.so.6` 动态导入，Windows x86-64 从 `kernel32.dll` 导入（`tessc` 自动把声明的符号传给 `tess-link`，无需手工加链接参数） |
-| 平台与库边界 | 仅支持上述两个平台与系统库；不宣称支持其他系统库或其他平台 |
+| 降级与链接 | 调用降级为对裸 C 符号名的直接调用；链接器按声明的库名生成多库导入（ELF 多个 `DT_NEEDED` 条目，Windows PE 每个 DLL 一个导入描述符），仅放行程序显式声明的符号，不扩大系统库白名单；同一符号绑定到多个不同库时链接报错（`tessc` 自动把库名与符号传给 `tess-link`，无需手工加链接参数） |
+| 运行期库查找 | Linux 产物不写 RPATH 与绝对路径，`.so` 由系统加载器按默认搜索路径或 `LD_LIBRARY_PATH` 定位；Windows `.dll` 按系统加载器默认顺序（可执行文件目录、PATH 等）定位；其余合法性交给链接/加载阶段 |
+| 平台与库边界 | 仅支持 Linux x86-64 与 Windows x86-64；不宣称支持其他平台 |
 
-注意：不要声明 `printf` 这类变参函数，也不要用 `extern fn` 传递或返回 `String`、结构体、指针或回调；这些不在受支持的 FFI 子集内。
+注意：不要声明 `printf` 这类变参函数，也不要用 `extern fn` 传递或返回 `String`、结构体、指针或回调；这些不在受支持的 FFI 子集内。第三方库若不位于默认搜索路径，需要放入系统加载器可检索的位置（或配置 `LD_LIBRARY_PATH` / `PATH` 等）。
 
 ---
 
@@ -1180,12 +1354,12 @@ fn main() -> Unit {
 | E1xxx | 词法错误 | E1001 非法字符、E1002 未闭合字符串 |
 | E2xxx | 语法错误 | E2001 缺少 `;`、E2002 缺少 `{` |
 | E3xxx | 名称解析 / 模块 | E3001 未定义标识符、E3002 私有符号不可见、E3007 循环导入、E3008 别名冲突、E3009 标准库多根歧义 |
-| E4xxx | 类型 / 推导 / 后端边界 | E4001 类型不匹配、E4002 参数数量、E4003 推导不唯一、E4006 无此方法、E4008 未支持构造（含在 `unsafe` 块外调用 `extern fn`）、E4009 不可调用、E4020 目标/链接能力不支持 |
+| E4xxx | 类型 / 推导 / 后端边界 | E4001 类型不匹配、E4002 参数数量、E4003 推导不唯一、E4006 无此方法、E4008 未支持构造（含在 `unsafe` 块外调用 `extern fn`）、E4009 不可调用、E4020 目标/链接/插件能力边界（含 `--plugin-mode` 预校验与独立插件库构建限制） |
 | E5xxx | 借用 / 可变性 | E5001 借用冲突、E5002 对不可变值赋值、E5003 借用存储/约束不满足 |
 | E6xxx | 穷尽性 | E6001 match 未穷尽 |
 | E7xxx | 常量求值 | E7001 常量表达式不可求值 |
 | E8xxx | lint / 风格 | E8001 命名风格、E8002 未使用变量 |
-| E9xxx | FFI / 动态库 | E9001 导出目标非法、E9002 FFI 不安全类型（含 `extern fn` 签名类型非法或带泛型/`where`）、E9007/E9008 插件静态源码/模式不符 |
+| E9xxx | FFI / 动态库 | E9001 导出目标非法、E9002 FFI 不安全类型（含 `extern fn` 签名类型非法或带泛型/`where`）、E9009 非法 extern 库名（空、`.`/`..`、含 `/` `\` `:` 或空白）、E9007 插件/`.tlb` 库加载或校验失败（损坏、目标不匹配、缺契约/文件）、E9008 插件清单缺项或模式不符、E9004 清单语法/未知键（含已移除的 `[plugins.*] path`） |
 | R1xxx | 运行期错误 | R1001 整数溢出、R1002 越界、R1003 panic |
 | R11xx | 动态库运行期 | R1101 加载失败、R1102 符号缺失、R1103 ABI 不符、R1104 插件 panic、R1105 安全策略拒绝 |
 
@@ -1230,25 +1404,36 @@ tessc test --format=json src/main.tess         # 机读测试结果
 | `E4001` 类型不匹配 | `Int` 与 `Float64` 混算、字符串与数值混用 | 显式 `as` 或 `format("{}", x)` |
 | `E4003` 推导不唯一 | `[]`、`none`、`Map::new()` 缺少上下文类型 | 加变量类型标注或参数类型标注 |
 | `E4006` 无此方法 | 方法名拼错或该类型不支持 | 对照第 7 章方法表 |
-| `E4008` 未支持构造 | 使用了当前降级/运行时未支持的语言构造（如 `Map` 键值类型不受支持、unsafe 内建或 `extern fn` 系统库函数在 `unsafe` 块外调用） | 调整类型或放进 `unsafe` 块 |
+| `E4008` 未支持构造 | 使用了当前降级/运行时未支持的语言构造（如 `Map` 键值类型不受支持、unsafe 内建或 `extern fn` 外部函数在 `unsafe` 块外调用） | 调整类型或放进 `unsafe` 块 |
 | `E9002` `extern fn` 签名非法 | 参数/返回类型不是 `Int`、`Float64`（返回可为 `Unit`），或声明带泛型、`where` 约束 | 只用受支持的标量签名，去掉泛型与 `where` |
-| `E2007` `extern` 声明语法错 | `extern` 后缺 `fn`，或 `extern fn` 写了函数体 `{ ... }` | 写成 `extern fn name(params) -> Ret;` |
+| `E9009` `extern` 库名非法 | `extern "库名"` 中库名为空、为 `.`/`..`，或含 `/`、`\`、`:`、空白 | 写纯库名（如 `user32.dll`、`libm.so.6`），不要带路径或盘符 |
+| `E2007` `extern` 声明语法错 | `extern` 后缺 `fn`（`extern "库名"` 后缺 `fn` 同），或 `extern fn` 写了函数体 `{ ... }` | 写成 `extern [ "库名" ] fn name(params) -> Ret;` |
 | `E5002` 对不可变值赋值 | 对 `let` 绑定或不可变字段赋值 | 改为 `var` / `var` 字段 |
 | `E5001` 借用冲突 | 同一调用同时 `&` 与 `&var` 借用同一值，或活跃借用冲突 | 拆分调用或先复制 |
 | `E6001` match 未穷尽 | 未覆盖所有变体且无 `default` | 补齐分支或加 `default` |
 | `E3002` 私有符号 | 模块外引用未标 `pub` 的符号 | 给声明加 `pub` |
 | `E3007` 循环导入 | 文件相互 `import` | 提取公共模块打破环 |
-| `E4020` 能力边界 | 跨目标构建、给 `build` 传 `--link-arg`、对 `--lib`/插件用 `--debug` 等 | 使用宿主目标；去掉不支持的选项 |
+| `E4020` 能力边界 | 对非宿主目标执行 `run`/`test`/`--lib`/插件桥接、未知目标、`.mir`/`.mb` 输入使用 `--emit-mir`/`--emit-mb`/`--debug`/清单或插件选项、`.mir`/`.mb` 目标与 `--target` 不一致、给 `build` 传 `--link-arg`、`--plugin-mode` 用于 `build`/`run` 之外的子命令、无 `tess.toml` 或清单无 `[plugins.*]`、输入未匹配声明源码/`[lib] root` 且无 `main`、独立插件库构建使用非 `dynamic` 模式等 | 检查 `--target` 与输入文件 `.target`；`run`/`test` 仅用宿主目标；去掉不支持的选项；插件库独立构建使用 `--plugin-mode=dynamic` 并确认输入与清单 `source`/`[lib] root` 匹配 |
+| `E9004` 清单未知键 / 语法错 | `[plugins.<别名>]` 使用了已移除的 `path` 字段或拼错键名，或 `tess.toml` 语法/必填项错误 | 删除 `path`，改用 `source` 或 `tlb`；对照 10.4 节允许键 `abi`/`source`/`tlb`/`mode`/`sha256` |
+| `E9007` 插件 / `.tlb` 失败 | `.tlb` 损坏（非法 zip、条目/文件缺失、哈希不符）、`plugin.mb` 目标与所选目标不一致、缺少 `plugin.mb` 或契约文件、插件契约校验失败 | 由源码重新构建 `.tlb`；确认 `--target` 与 `.tlb` 的目标一致；不要把其它目标的 `.tlb` 跨目标引用 |
+| `E9008` 插件清单缺项 | `[plugins.<别名>]` 缺少当前模式必需项（如 `abi`、`static` 缺 `source`/`tlb`、`dynamic` 缺 `source`/`tlb`）或模式不符 | 按第 12.2 节补齐 `source`/`tlb` 等字段 |
 | 运行期 `R1001` 溢出 | 整数运算溢出 | 检查边界或用更宽类型（如 `Int64` / `UInt64`） |
 | 运行期 `R1002` 越界 | 下标越界或负下标 | 先用 `.get(i)` 安全访问，或检查长度 |
 
 ### 13.5 常见问题
 
 - **`tessc` 找不到链接器或 runtime**：确认发行包安装完整，或设置 `TESS_LINK`、`TESS_RUNTIME_ARCHIVE`。
+- **第三方库加载失败**：确认 `.dll`/`.so` 位于系统加载器默认搜索路径（Windows 可执行文件目录/PATH，Linux 默认库目录/`LD_LIBRARY_PATH`）；Linux 产物不写 RPATH 与绝对路径。
 - **`parse_int()` 返回 `none`**：输入含空白或非数字；先 `.trim()` 再解析。
 - **`Map::new()` 报推导失败**：为空映射加类型标注 `let m: Map<String, Int> = Map::new();`。
 - **`tessc test` 没有运行导入模块的测试**：只有根文件的 `test` 块会被运行，把用例放到被 `tessc test` 选中的文件里。
 - **长循环内存上涨**：避免在循环中反复构造并转移逃逸的对象（如把 `std::json` 节点存入长生命周期容器）；详见第 8 章回收边界。
+- **`build foo.mir` / `build foo.mb` 报 `E4020`**：可能是选了不支持的选项（`--emit-mir`、`--emit-mb`、`--debug`、清单/插件），或文件头 `.target` 与 `--target`（默认宿主）不一致；按 9.9 节调整选项或用对应目标 `--target`。
+- **交叉编译产物无法在本机运行**：交叉产物只能在目标系统运行；`run`/`test` 仅支持宿主目标，需到目标系统执行。
+- **插件引用 `.tlb` 报 `E9007`**：确认 `.tlb` 完整、由同一目标构建且与宿主当前 `--target` 一致；不要手工改动归档内条目。
+- **插件清单写 `path` 报 `E9004`**：v0.6.7 起已移除 `path` 字段；`dynamic` 模式改在 `[plugins.<别名>]` 中声明 `source` 或 `tlb`，由编译器据此生成或复用 `.tlb` 并重建动态库。
+- **`build --plugin-mode=dynamic <插件源码>` 报 `E4020`**：确认输入 `.tess` 与清单 `[plugins.<别名>].source` 或 `[lib] root` 匹配、清单声明了 `[plugins.*]`，且使用 `dynamic` 模式；独立插件库构建不需要 `main`，但未匹配声明的输入仍按普通程序检查 `main`。
+- **找不到 `tessc targets` 子命令**：确认使用 v0.6.4 及以上版本的自举 `tessc`。
 
 ---
 
@@ -1496,6 +1681,144 @@ fn main() -> Unit {
 tessc run pid.tess        # 输出 true（Linux x86-64；Windows 见 12.5 节示例）
 ```
 
+### 14.10 第三方库调用（Windows / Linux）
+
+在 `extern` 与 `fn` 之间写库名，即可绑定第三方 `.dll`/`.so`（v0.6.2）。
+
+Windows x86-64（`user32.dll`）：
+
+```tess
+extern fn GetCurrentProcessId() -> Int;
+extern "user32.dll" fn GetDoubleClickTime() -> Int;
+
+fn main() -> Unit {
+    var pid: Int = 0;
+    var ticks: Int = 0;
+    unsafe {
+        pid = GetCurrentProcessId();
+        ticks = GetDoubleClickTime();
+    };
+    print(format("{} {}", pid > 0, ticks > 0));
+    return;
+}
+```
+
+```bash
+tessc run user32.tess     # 输出 true true（Windows x86-64；需可定位 user32.dll）
+```
+
+Linux x86-64（`libm.so.6`）：
+
+```tess
+extern fn getpid() -> Int;
+extern "libm.so.6" fn cos(x: Float64) -> Float64;
+
+fn main() -> Unit {
+    var pid: Int = 0;
+    var value: Float64 = 0.0;
+    unsafe {
+        pid = getpid();
+        value = cos(0.0);
+    };
+    print(format("{} {}", pid > 0, value > 0.9));
+    return;
+}
+```
+
+```bash
+tessc run libm.tess       # 输出 true true（Linux x86-64；需可定位 libm.so.6）
+```
+
+第三方库需位于系统加载器搜索路径（Windows 可执行文件目录/PATH，Linux 默认库目录/`LD_LIBRARY_PATH`）；Linux 产物不写 RPATH，库名不能带路径（否则报 `E9009`）。
+
+### 14.11 中间表示与 `.mb` 复用构建（v0.6.3 / v0.6.5）
+
+```bash
+# 1. 从源码导出 MIR 文本与二进制压缩容器
+tessc build --emit-mir --no-link hello.tess    # hello.mir
+tessc build --emit-mb --no-link hello.tess     # hello.mb
+
+# 2. 直接用 MIR / .mb 编译（不经过前端）
+tessc build hello.mir -o hello_from_mir
+tessc build hello.mb  -o hello_from_mb
+
+# 3. 也可以只产出汇编或目标文件
+tessc build hello.mb --emit-asm --no-link      # 产出 hello.s
+tessc build hello.mb --emit-obj --no-link      # 产出 hello.o / hello.obj
+```
+
+- `.mir` 与 `.mb` 解码后的文本严格 1:1 对映，两种输入生成的程序行为一致。
+- 文件头的 `.target` 必须与 `--target`（默认宿主）一致，否则 `E4020`；`--emit-mir`/`--emit-mb`/`--debug`/清单/插件选项对 MIR 输入不可用（`E4020`）。
+- 容器损坏或 MIR 校验失败时退出码为 `2`，不会留下半成品可执行文件。
+
+### 14.12 交叉编译到另一操作系统（v0.6.4）
+
+```bash
+tessc targets                                    # 查看目标三元组与宿主标记
+tessc build --target x86_64-pc-windows-msvc -o build/hello.exe hello.tess   # 在 Linux 上编出 Windows 可执行文件
+tessc build --target x86_64-unknown-linux-gnu -o build/hello hello.tess     # 在 Windows 上编出 Linux 可执行文件
+
+# 为交叉目标准备 runtime 归档
+tessc build-runtime --target x86_64-pc-windows-msvc -o tessrt.lib
+tessc build-runtime --target x86_64-unknown-linux-gnu -o libtessrt.a
+```
+
+- 交叉产物按目标格式输出：Linux 为 ELF64（`.o`），Windows 为 PE32+ / COFF（`.exe`、`.obj`）。
+- `run` / `test` / `build --lib` 与插件桥接仅支持宿主目标；在非宿主目标上使用会报 `E4020`（退出码 `2`）。
+- 交叉产物需复制到目标系统上运行验证。
+
+### 14.13 `.tlb` 预构建插件库（v0.6.6 / v0.6.7）
+
+项目布局：
+
+```text
+project/
+├── tess.toml
+├── host.tess
+└── math/
+    └── src/math.tess
+```
+
+首次构建（源码 + 契约）：
+
+```toml
+[build]
+plugin-mode = "dynamic"
+
+[plugins.math]
+abi = "math.tessabi.json"
+source = "math/src/math.tess"
+```
+
+```bash
+tessc build --plugin-mode=dynamic host.tess
+# 产出 dist/math/math.tlb、dist/math/math.tessabi.json、dist/math/math.h
+# 以及 dist/math/<target>/math.dll（或 .so）
+```
+
+单独构建插件库（v0.6.7，无 `main` 也可）：
+
+```bash
+tessc build --plugin-mode=dynamic math/src/math.tess
+# 输入匹配 [plugins.math].source，产出 math/src/math.tlb
+```
+
+改为只引用预构建 `.tlb`（不再需要 `source` 与 `abi`）：
+
+```toml
+[plugins.math]
+tlb = "dist/math/math.tlb"
+```
+
+```bash
+tessc build --plugin-mode=dynamic host.tess   # 由 .tlb 的 plugin.mb 生成动态库，宿主惰性加载
+tessc build --plugin-mode=static host.tess    # 解包 .tlb 内全部 .tess 源码，与宿主编成单个可执行文件
+```
+
+- `.tlb` 内含 `tlb.json`、`math.tessabi.json`、`math.h`、`plugin.mb` 与 `src/` 下全部源码，是确定性 STORE zip。
+- `.tlb` 损坏、目标不匹配或缺文件时报 `E9007`，不落半成品产物。
+- v0.6.7 起宿主清单不再接受 `path`（出现报 `E9004`），`dynamic` 只接受 `source` 或 `tlb`；独立构建默认在源文件同目录产出 `<stem>.tlb`，可用 `-o` 指定文件或目录。
+
 ---
 
 ## 15. 附录：AI 与人类速查
@@ -1503,7 +1826,7 @@ tessc run pid.tess        # 输出 true（Linux x86-64；Windows 见 12.5 节示
 ### 15.1 语法规则清单
 
 ```text
-1. 文件 = 模块；顶层只有 import/const/type/struct/enum/trait/impl/fn/test（`extern fn` 为无函数体的顶层函数声明）。
+1. 文件 = 模块；顶层只有 import/const/type/struct/enum/trait/impl/fn/test（`extern [ "库名" ] fn` 为无函数体的顶层函数声明）。
 2. 声明以关键字开头；可见性用 pub；方法在 impl 块。
 3. 函数签名全量类型；体内局部变量推导；返回显式 return。
 4. 语句以 ; 结束；块状语句以 } 结束，不加 ;。
@@ -1532,7 +1855,7 @@ Unit Bool Int Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64
 Float32 Float64 Char String Option Result Self Map Json Module Output
 
 上下文标识符（非关键字）：
-extern（仅用于顶层 extern fn 系统库声明）
+extern（仅用于顶层 extern [ "库名" ] fn 外部函数声明）
 ```
 
 ### 15.3 tessc 常用命令速查
@@ -1549,8 +1872,15 @@ tessc build -o build/app src/main.tess
 tessc build --debug -o app app.tess
 tessc build --json-errors -o app app.tess
 tessc build --emit-mir --no-link hello.tess
+tessc build --emit-mb --no-link hello.tess
 tessc build --emit-asm --no-link hello.tess
 tessc build --emit-obj --no-link hello.tess
+tessc build hello.mir -o hello_from_mir
+tessc build hello.mb -o hello_from_mb
+tessc build --target x86_64-pc-windows-msvc -o hello.exe hello.tess
+tessc build --target x86_64-unknown-linux-gnu -o hello hello.tess
+tessc targets
+tessc build-runtime --target x86_64-unknown-linux-gnu -o libtessrt.a
 
 # 运行
 tessc run hello.tess
@@ -1573,6 +1903,7 @@ tessc check --lib
 tessc build --lib -o build/
 tessc abi verify build/tess_clib.tessabi.json
 tessc build --plugin-mode=dynamic host.tess
+tessc build --plugin-mode=dynamic plugins/math/src/math.tess
 tessc build --plugin-mode=static host.tess
 
 # 其他
@@ -1616,7 +1947,7 @@ std::dynlib   open close abi_version info has_symbol last_error
 E1xxx 词法      E2xxx 语法      E3xxx 名称解析 / 模块
 E4xxx 类型/推导/后端边界        E5xxx 借用/可变性
 E6xxx 穷尽性    E7xxx 常量求值  E8xxx lint/风格
-E9xxx FFI/动态库
+E9xxx FFI/动态库（E9004 清单未知键/语法、E9007 插件/.tlb 失败、E9008 清单缺项、E9009 extern 库名非法）
 R1xxx 运行期    R11xx 动态库运行期
 ```
 
@@ -1628,4 +1959,4 @@ R1xxx 运行期    R11xx 动态库运行期
 4. **信任诊断**：错误码稳定、span 精确、`fixes` 给出可直接套用的替换；优先按诊断修复而不是猜测。
 5. **不要用被禁止的惯性写法**：无 `null`（用 `T?`）、无异常（用 `Result` + `?`）、无重载、无宏、无三元、无隐式转换、无链式比较。
 6. **格式化是唯一规范**：AI 生成代码后统一 `tessc fmt`，避免格式差异干扰 diff 与审阅。
-7. **注意能力边界**：`Map` 键值类型受限、`std::json` 仅 `parse`/`stringify`、`unsafe` 内建仅在 `unsafe` 块内可用；`extern fn` 系统库调用仅支持 `Int`/`Float64`/`Unit` 签名、须在 `unsafe` 块内调用，且仅限 Linux x86-64（`libc.so.6`）与 Windows x86-64（`kernel32.dll`）；遇到 `E4008` / `E4020` 表示当前版本未支持该构造或能力，需改写方案或使用替代路径。
+7. **注意能力边界**：`Map` 键值类型受限、`std::json` 仅 `parse`/`stringify`、`unsafe` 内建仅在 `unsafe` 块内可用；`extern fn` / `extern "库名" fn` 外部函数调用仅支持 `Int`/`Float64`/`Unit` 签名、须在 `unsafe` 块内调用，库名须为不含路径/`:`/空白的纯库名（非法报 `E9009`）；省略库名时默认 Linux x86-64 `libc.so.6`、Windows x86-64 `kernel32.dll`，写库名可绑定第三方 `.dll`/`.so`（多库导入，运行期由系统加载器定位）；仅支持 Linux x86-64 与 Windows x86-64 两个目标，`--target` 可跨 OS 编译但 `run`/`test`/`--lib`/插件桥接仅宿主；`build` 接受 `.tess`/`.mir`/`.mb` 输入，MIR 输入不支持 `--emit-mir`/`--emit-mb`/`--debug`/清单与插件（`E4020`），且 `.target` 须与 `--target` 一致；插件可打包为 `.tlb` 并以 `tlb = "..."` 引用（损坏/目标不匹配报 `E9007`），v0.6.7 起清单移除 `path`（出现报 `E9004`），`dynamic` 只接受 `source` 或 `tlb`，`build --plugin-mode=dynamic <插件源码.tess>` 匹配清单 `source`/`[lib] root` 时仅产出 `<stem>.tlb`（无需 `main`，`--plugin-mode` 仅 `build`/`run` 接受且预校验取值）；遇到 `E4008` / `E4020` 表示当前版本未支持该构造或能力，需改写方案或使用替代路径。
