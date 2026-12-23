@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use crate::obj::archive::{read_coff_archive, ArchiveMember};
 use crate::obj::{ObjectFile, ObjectFormat, RelocKind, SectionKind};
 
-use super::{LinkOptions, LinkSummary};
+use super::{ImportAllow, LinkOptions, LinkSummary};
 
 const HOST_TARGET: &str = "x86_64-pc-windows-msvc";
 const IMAGE_BASE: u64 = 0x1_4000_0000;
@@ -186,38 +186,79 @@ impl OutSection {
     }
 }
 
-struct IdataLayout {
-    size: u64,
+struct IdataDllLayout {
+    name: String,
+    name_offset: u64,
     ilt_offset: u64,
     iat_offset: u64,
-    iat_size: u64,
+    symbols: Vec<String>,
     hint_offsets: Vec<u64>,
-    dll_offset: u64,
+}
+
+struct IdataLayout {
+    size: u64,
+    dlls: Vec<IdataDllLayout>,
+    iat_offset: u64,
+    iat_size: u64,
+    /// Per-import IAT slot offsets relative to the start of the IAT area, in
+    /// the same flat order as `imports` (DLL name order, then symbol order).
+    iat_slot_offsets: Vec<u64>,
 }
 
 impl IdataLayout {
-    fn new(imports: &[String]) -> Self {
-        let descriptor_size = 20 * 2; // one DLL descriptor plus the null terminator
-        let ilt_offset = align_up(descriptor_size, 8);
-        let iat_size = 8 * (imports.len() as u64 + 1);
-        let iat_offset = ilt_offset + iat_size;
-        let mut cursor = iat_offset + iat_size;
-        let mut hint_offsets = Vec::with_capacity(imports.len());
-        for name in imports {
-            cursor = align_up(cursor, 2);
-            hint_offsets.push(cursor);
-            cursor += 2 + name.len() as u64 + 1;
+    /// Lay out one import descriptor per DLL: descriptors, per-DLL ILT blocks,
+    /// per-DLL IAT blocks, hint/name entries and DLL name strings. A single
+    /// DLL keeps the exact pre-v0.6.2 layout (descriptor, ILT, IAT, hints,
+    /// DLL name).
+    fn new(dlls: &[(String, Vec<String>)]) -> Self {
+        let descriptor_size = 20 * (dlls.len() as u64 + 1);
+        let mut cursor = align_up(descriptor_size, 8);
+        let mut ilt_offsets = Vec::with_capacity(dlls.len());
+        for (_, symbols) in dlls {
+            ilt_offsets.push(cursor);
+            cursor += 8 * (symbols.len() as u64 + 1);
         }
-        cursor = align_up(cursor, 2);
-        let dll_offset = cursor;
-        cursor += IMPORT_DLL.len() as u64 + 1;
+        let iat_offset = cursor;
+        let mut iat_offsets = Vec::with_capacity(dlls.len());
+        for (_, symbols) in dlls {
+            iat_offsets.push(cursor);
+            cursor += 8 * (symbols.len() as u64 + 1);
+        }
+        let iat_size = cursor - iat_offset;
+        let mut hint_offsets_per_dll: Vec<Vec<u64>> = Vec::with_capacity(dlls.len());
+        for (_, symbols) in dlls {
+            let mut hint_offsets = Vec::with_capacity(symbols.len());
+            for name in symbols {
+                cursor = align_up(cursor, 2);
+                hint_offsets.push(cursor);
+                cursor += 2 + name.len() as u64 + 1;
+            }
+            hint_offsets_per_dll.push(hint_offsets);
+        }
+        let mut dlls_layout = Vec::with_capacity(dlls.len());
+        let mut iat_slot_offsets = Vec::new();
+        for (index, (name, symbols)) in dlls.iter().enumerate() {
+            cursor = align_up(cursor, 2);
+            let name_offset = cursor;
+            cursor += name.len() as u64 + 1;
+            for slot in 0..symbols.len() as u64 {
+                iat_slot_offsets.push((iat_offsets[index] - iat_offset) + 8 * slot);
+            }
+            dlls_layout.push(IdataDllLayout {
+                name: name.clone(),
+                name_offset,
+                ilt_offset: ilt_offsets[index],
+                iat_offset: iat_offsets[index],
+                symbols: symbols.clone(),
+                hint_offsets: hint_offsets_per_dll[index].clone(),
+            });
+        }
         Self {
             size: align_up(cursor, 8),
-            ilt_offset,
+            dlls: dlls_layout,
             iat_offset,
             iat_size,
-            hint_offsets,
-            dll_offset,
+            iat_slot_offsets,
         }
     }
 }
@@ -272,6 +313,7 @@ struct ResolveCtx<'a> {
     defined: &'a BTreeMap<String, SymbolLocation>,
     import_index: &'a BTreeMap<String, usize>,
     iat_rva: u64,
+    iat_slot_offsets: &'a [u64],
     text_rva: u64,
     thunk_offsets: &'a [u64],
 }
@@ -307,7 +349,7 @@ impl ResolveCtx<'_> {
         let index = *self.import_index.get(key)?;
         if name.starts_with("__imp_") {
             Some(Resolved::Import {
-                va: IMAGE_BASE + self.iat_rva + 8 * index as u64,
+                va: IMAGE_BASE + self.iat_rva + self.iat_slot_offsets[index],
                 direct: false,
             })
         } else {
@@ -424,8 +466,11 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         }
     }
 
-    // Classify the remaining undefined symbols: kernel32 imports or hard errors.
-    let mut imports: BTreeSet<String> = BTreeSet::new();
+    // Classify the remaining undefined symbols into DLL import groups: the
+    // built-in kernel32 allowlist, explicitly declared `extern fn` symbols
+    // bound to their declared DLL (or kernel32.dll when no library is named),
+    // or hard errors.
+    let mut dll_symbols: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut hard_missing: Vec<String> = Vec::new();
     let mut needed = collect_needed(entry.as_deref(), &loaded);
     if options.shared {
@@ -437,9 +482,13 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         }
         let bare = name.strip_prefix("__imp_").unwrap_or(&name);
         if let Some(import) = import_name_for(&name) {
-            imports.insert(import.to_string());
-        } else if options.allow_imports.iter().any(|allowed| allowed == bare) {
-            imports.insert(bare.to_string());
+            dll_symbols
+                .entry(IMPORT_DLL.to_string())
+                .or_default()
+                .insert(import.to_string());
+        } else if let Some(declared) = declared_windows_import_library(options, bare)? {
+            let dll = declared.unwrap_or_else(|| IMPORT_DLL.to_string());
+            dll_symbols.entry(dll).or_default().insert(bare.to_string());
         } else {
             hard_missing.push(name);
         }
@@ -447,12 +496,22 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     if !hard_missing.is_empty() {
         return Err(format!("undefined symbol: {}", hard_missing.join(", ")));
     }
-    let imports: Vec<String> = imports.into_iter().collect();
-    let import_index: BTreeMap<String, usize> = imports
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (name.clone(), index))
-        .collect();
+    let mut dll_entries: Vec<(String, Vec<String>)> = Vec::new();
+    let mut imports: Vec<String> = Vec::new();
+    let mut import_index: BTreeMap<String, usize> = BTreeMap::new();
+    for (dll, symbols) in dll_symbols {
+        let symbols: Vec<String> = symbols.into_iter().collect();
+        for symbol in &symbols {
+            if import_index.contains_key(symbol) {
+                return Err(format!(
+                    "symbol `{symbol}` is imported from multiple DLLs"
+                ));
+            }
+            import_index.insert(symbol.clone(), imports.len());
+            imports.push(symbol.clone());
+        }
+        dll_entries.push((dll, symbols));
+    }
 
     // DLL export surface: globals defined by command-line input objects plus
     // explicitly requested archive symbols, name-sorted for determinism.
@@ -595,7 +654,7 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     let idata_layout = if imports.is_empty() {
         None
     } else {
-        let layout = IdataLayout::new(&imports);
+        let layout = IdataLayout::new(&dll_entries);
         outputs[6].data.resize(layout.size as usize, 0);
         outputs[6].align = outputs[6].align.max(4);
         Some(layout)
@@ -675,50 +734,53 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     let mut idata_directory = (0u64, 0u64);
     let mut iat_directory = (0u64, 0u64);
     let mut iat_rva = 0u64;
+    let mut iat_slot_offsets: Vec<u64> = Vec::new();
     if let Some(layout) = &idata_layout {
         let idata = &mut outputs[6];
         let base_rva = idata.rva;
-        let ilt_rva = base_rva + layout.ilt_offset;
         let iat_base_rva = base_rva + layout.iat_offset;
-        let dll_rva = base_rva + layout.dll_offset;
         iat_rva = iat_base_rva;
+        iat_slot_offsets = layout.iat_slot_offsets.clone();
 
         let data = &mut idata.data;
-        put_u32(data, 0, ilt_rva as u32)?;
-        put_u32(data, 4, 0)?; // TimeDateStamp
-        put_u32(data, 8, 0)?; // ForwarderChain
-        put_u32(data, 12, dll_rva as u32)?;
-        put_u32(data, 16, iat_base_rva as u32)?;
-        // The second descriptor is the all-zero terminator.
+        for (dll_index, dll) in layout.dlls.iter().enumerate() {
+            let descriptor = 20 * dll_index;
+            put_u32(data, descriptor, (base_rva + dll.ilt_offset) as u32)?;
+            put_u32(data, descriptor + 4, 0)?; // TimeDateStamp
+            put_u32(data, descriptor + 8, 0)?; // ForwarderChain
+            put_u32(data, descriptor + 12, (base_rva + dll.name_offset) as u32)?;
+            put_u32(data, descriptor + 16, (base_rva + dll.iat_offset) as u32)?;
 
-        for (index, hint_offset) in layout.hint_offsets.iter().enumerate() {
-            let entry = (base_rva + hint_offset) as u64;
-            put_u64(data, layout.ilt_offset as usize + 8 * index, entry)?;
-            put_u64(data, layout.iat_offset as usize + 8 * index, entry)?;
-        }
-        put_u64(data, layout.ilt_offset as usize + 8 * imports.len(), 0)?;
-        put_u64(data, layout.iat_offset as usize + 8 * imports.len(), 0)?;
-
-        for (index, name) in imports.iter().enumerate() {
-            let at = layout.hint_offsets[index] as usize;
-            put_u16(data, at, 0)?; // hint
-            let start = at + 2;
-            let end = start + name.len();
-            if end >= data.len() {
-                return Err("internal: import hint/name table overflow".to_string());
+            for (index, hint_offset) in dll.hint_offsets.iter().enumerate() {
+                let entry = (base_rva + hint_offset) as u64;
+                put_u64(data, dll.ilt_offset as usize + 8 * index, entry)?;
+                put_u64(data, dll.iat_offset as usize + 8 * index, entry)?;
             }
-            data[start..end].copy_from_slice(name.as_bytes());
-            data[end] = 0;
-        }
-        let dll_at = layout.dll_offset as usize;
-        let dll_end = dll_at + IMPORT_DLL.len();
-        if dll_end >= data.len() {
-            return Err("internal: import DLL name overflow".to_string());
-        }
-        data[dll_at..dll_end].copy_from_slice(IMPORT_DLL.as_bytes());
-        data[dll_end] = 0;
+            put_u64(data, dll.ilt_offset as usize + 8 * dll.symbols.len(), 0)?;
+            put_u64(data, dll.iat_offset as usize + 8 * dll.symbols.len(), 0)?;
 
-        idata_directory = (base_rva, 20 * 2);
+            for (index, name) in dll.symbols.iter().enumerate() {
+                let at = dll.hint_offsets[index] as usize;
+                put_u16(data, at, 0)?; // hint
+                let start = at + 2;
+                let end = start + name.len();
+                if end >= data.len() {
+                    return Err("internal: import hint/name table overflow".to_string());
+                }
+                data[start..end].copy_from_slice(name.as_bytes());
+                data[end] = 0;
+            }
+            let dll_at = dll.name_offset as usize;
+            let dll_end = dll_at + dll.name.len();
+            if dll_end >= data.len() {
+                return Err("internal: import DLL name overflow".to_string());
+            }
+            data[dll_at..dll_end].copy_from_slice(dll.name.as_bytes());
+            data[dll_end] = 0;
+        }
+        // The final descriptor is the all-zero terminator (already zeroed).
+
+        idata_directory = (base_rva, 20 * (layout.dlls.len() as u64 + 1));
         iat_directory = (iat_base_rva, layout.iat_size);
     }
 
@@ -793,7 +855,7 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
     // Fill import thunks (`jmp qword ptr [rip+disp32]`) against the IAT slots.
     let text_rva = outputs[0].rva;
     for (index, _name) in imports.iter().enumerate() {
-        let iat_slot = IMAGE_BASE + iat_rva + 8 * index as u64;
+        let iat_slot = IMAGE_BASE + iat_rva + iat_slot_offsets[index];
         let thunk_va = IMAGE_BASE + text_rva + thunk_offsets[index];
         let displacement = iat_slot as i64 - (thunk_va + 6) as i64;
         let narrow = i32::try_from(displacement).map_err(|_| {
@@ -817,6 +879,7 @@ pub fn link(options: &LinkOptions) -> Result<LinkSummary, String> {
         defined: &defined,
         import_index: &import_index,
         iat_rva,
+        iat_slot_offsets: &iat_slot_offsets,
         text_rva,
         thunk_offsets: &thunk_offsets,
     };
@@ -1109,6 +1172,34 @@ fn validate_target(target: &str) -> Result<(), String> {
     Err(format!(
         "E4020: `tess-link` PE output supports `{HOST_TARGET}` only (requested `{target}`)"
     ))
+}
+
+/// Look up an explicitly declared Windows import binding (`extern fn`,
+/// v0.6.1/v0.6.2). `Ok(None)` means the symbol was not declared;
+/// `Ok(Some(None))` binds it to `kernel32.dll`; `Ok(Some(Some(dll)))` binds it
+/// to a named third-party DLL.
+fn declared_windows_import_library(
+    options: &LinkOptions,
+    symbol: &str,
+) -> Result<Option<Option<String>>, String> {
+    let mut found: Option<&ImportAllow> = None;
+    for binding in &options.allow_imports {
+        if binding.symbol != symbol {
+            continue;
+        }
+        if let Some(previous) = found {
+            if previous.library != binding.library {
+                let left = previous.library.as_deref().unwrap_or(IMPORT_DLL);
+                let right = binding.library.as_deref().unwrap_or(IMPORT_DLL);
+                return Err(format!(
+                    "symbol `{symbol}` is declared against multiple libraries (`{left}` and `{right}`)"
+                ));
+            }
+        } else {
+            found = Some(binding);
+        }
+    }
+    Ok(found.map(|binding| binding.library.clone()))
 }
 
 fn import_name_for(name: &str) -> Option<&'static str> {

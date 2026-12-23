@@ -83,30 +83,44 @@ pub enum Decl {
     Test(TestDecl),
 }
 
+/// One `extern fn` import declaration (v0.6.2): the bare C symbol name and the
+/// optional declared library (`None` keeps the platform system library).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternImport {
+    pub symbol: String,
+    pub library: Option<String>,
+}
+
 impl Program {
-    /// Bare C symbol names of `extern fn` system-library declarations
-    /// (v0.6.1), sorted and de-duplicated. The linker allows these undefined
-    /// references through the platform import tables.
-    pub fn extern_imports(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
+    /// Bare C symbol names and optional declared libraries of `extern fn`
+    /// declarations (v0.6.1/v0.6.2), sorted and de-duplicated. The linker
+    /// allows these undefined references through the import tables of the
+    /// declared library (or the platform system library when omitted).
+    pub fn extern_imports(&self) -> Vec<ExternImport> {
+        let mut imports: Vec<ExternImport> = self
             .decls
             .iter()
             .filter_map(|decl| match decl {
-                Decl::Fn(function) if function.is_extern => Some(
-                    function
+                Decl::Fn(function) if function.is_extern => Some(ExternImport {
+                    symbol: function
                         .name
                         .name
                         .rsplit("::")
                         .next()
                         .unwrap_or(function.name.name.as_str())
                         .to_string(),
-                ),
+                    library: function.extern_library.clone(),
+                }),
                 _ => None,
             })
             .collect();
-        names.sort();
-        names.dedup();
-        names
+        imports.sort_by(|left, right| {
+            left.symbol
+                .cmp(&right.symbol)
+                .then_with(|| left.library.cmp(&right.library))
+        });
+        imports.dedup();
+        imports
     }
 }
 
@@ -286,6 +300,10 @@ pub struct FnDecl {
     /// `extern fn` declaration of a system-library function (v0.6.1): the body
     /// is empty and calls lower to the bare C symbol name.
     pub is_extern: bool,
+    /// Declared library name of `extern "lib" fn ...` (v0.6.2); `None` uses the
+    /// platform system library (`libc.so.6` on Linux, `kernel32.dll` on
+    /// Windows).
+    pub extern_library: Option<String>,
     pub span: Span,
 }
 

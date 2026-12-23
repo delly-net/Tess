@@ -626,7 +626,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.6.1.0"),
+        stage1_version.contains("0.6.2.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
@@ -12361,5 +12361,97 @@ fn bootstrap_extern_system_library_matches_reference_and_runs() {
     assert!(
         bad_message.contains("E9002"),
         "missing E9002:\n{bad_message}"
+    );
+}
+
+// v0.6.2: `extern "lib" fn ...;` binds a third-party DLL import. Both
+// compilers emit identical MIR/assembly, the bootstrap build imports from
+// user32.dll alongside the default kernel32.dll, and invalid library names
+// fail closed with E9009.
+#[test]
+fn bootstrap_third_party_extern_library_matches_reference_and_runs() {
+    let _guard = serial();
+    let compiler = stage1();
+    let dir = repo_root()
+        .join("compiler")
+        .join("target")
+        .join(format!("tmp-extern-lib-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create third-party extern test dir");
+    let source = repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("v06")
+        .join("extern_lib_windows.tess");
+    for (flag, extension) in [("--emit-mir", "mir"), ("--emit-asm", "s")] {
+        let extra = [flag];
+        let boot = dir.join(format!("boot-{extension}"));
+        let reference = dir.join(format!("ref-{extension}"));
+        let boot_result = emit_via(compiler, &extra, &source, &boot);
+        assert!(
+            boot_result.status.success(),
+            "bootstrap third-party extern emit `{extra:?}` failed:\n{}{}",
+            text(&boot_result),
+            stderr(&boot_result)
+        );
+        let reference_result = emit_via(
+            Path::new(env!("CARGO_BIN_EXE_tessrc")),
+            &extra,
+            &source,
+            &reference,
+        );
+        assert!(
+            reference_result.status.success(),
+            "reference third-party extern emit `{extra:?}` failed:\n{}{}",
+            text(&reference_result),
+            stderr(&reference_result)
+        );
+        assert_eq!(
+            read(&boot.with_extension(extension), "bootstrap emission"),
+            read(&reference.with_extension(extension), "reference emission"),
+            "bootstrap `{extra:?}` differs for the third-party extern fixture"
+        );
+    }
+    let app = dir.join("app.exe");
+    let built = build_with(compiler, &source, &app);
+    assert!(
+        built.status.success(),
+        "bootstrap third-party extern build failed:\n{}{}",
+        text(&built),
+        stderr(&built)
+    );
+    let bytes = fs::read(&app).expect("read bootstrap third-party exe");
+    assert!(
+        bytes.windows(b"user32.dll".len()).any(|window| window == b"user32.dll"),
+        "bootstrap PE import table does not name user32.dll"
+    );
+    assert!(
+        bytes.windows(b"kernel32.dll".len()).any(|window| window == b"kernel32.dll"),
+        "bootstrap PE import table lost kernel32.dll"
+    );
+    let run = run_exe(&app, &dir);
+    assert!(run.status.success(), "bootstrap third-party extern app failed: {}", stderr(&run));
+    assert_eq!(text(&run), "true true");
+
+    let bad_library = repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("v06")
+        .join("err_extern_bad_library.tess");
+    let bad_check = Command::new(compiler)
+        .arg("check")
+        .arg(&bad_library)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap check");
+    assert!(!bad_check.status.success());
+    let bad_message = format!("{}{}", text(&bad_check), stderr(&bad_check));
+    assert!(
+        bad_message.contains("E9009"),
+        "missing E9009:\n{bad_message}"
     );
 }

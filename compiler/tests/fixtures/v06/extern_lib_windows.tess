@@ -1,0 +1,13 @@
+extern fn GetCurrentProcessId() -> Int;
+extern "user32.dll" fn GetDoubleClickTime() -> Int;
+
+fn main() -> Unit {
+    var pid: Int = 0;
+    var ticks: Int = 0;
+    unsafe {
+        pid = GetCurrentProcessId();
+        ticks = GetDoubleClickTime();
+    };
+    print(format("{} {}", pid > 0, ticks > 0));
+    return;
+}

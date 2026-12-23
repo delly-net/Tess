@@ -795,25 +795,48 @@ pub fn remove_if_exists(path: String) -> Unit {
     return;
 }
 
-/// Collect bare C symbol names of `extern fn` declarations (v0.6.1).
+/// One declared `extern fn` import (v0.6.2): bare C symbol plus the optional
+/// third-party library (`""` keeps the platform system library).
+pub struct ExternImportBind {
+    pub var symbol: String,
+    pub var library: String,
+}
+
+/// Collect bare C symbol names and declared libraries of `extern fn`
+/// declarations (v0.6.1/v0.6.2).
 pub fn collect_extern_imports(
     path: String,
     roots: mods::ModStdRoots,
     setup: &var PluginHostSetup,
-) -> [String] {
+) -> [ExternImportBind] {
     var loaded = mods::mod_load_graph(path, roots);
     if (setup.defs.len() > 0) {
         loaded = mods::mod_load_graph_with_plugins(path, roots, setup.defs);
     }
-    var names: [String] = [];
+    var binds: [ExternImportBind] = [];
     var i = 0;
     while (i < loaded.graph.lowered.decls.len()) {
         match (loaded.graph.lowered.decls[i].kind) {
             case DFn(function) => {
                 if (function.is_extern) {
                     let bare = lower::extern_symbol_name(function.name.name);
-                    if (lower::find_symbol_index(names, bare) < 0) {
-                        names.push(bare);
+                    var library = "";
+                    match (function.extern_library) {
+                        case some(declared) => {
+                            library = declared;
+                        }
+                        case none => {}
+                    }
+                    var duplicate = false;
+                    var j = 0;
+                    while (j < binds.len()) {
+                        if (binds[j].symbol == bare && binds[j].library == library) {
+                            duplicate = true;
+                        }
+                        j = j + 1;
+                    }
+                    if (!duplicate) {
+                        binds.push(ExternImportBind { symbol: bare, library: library });
                     }
                 }
             }
@@ -821,7 +844,7 @@ pub fn collect_extern_imports(
         }
         i = i + 1;
     }
-    return names;
+    return binds;
 }
 
 pub fn build_file(
@@ -954,7 +977,7 @@ pub fn find_runtime_archive() -> String {
 }
 
 /// M23C: link a self-hosted object with `tess-link` and the runtime archive.
-pub fn link_with_tess_link(obj_path: String, exe_path: String, allow_imports: [String]) -> Bool {
+pub fn link_with_tess_link(obj_path: String, exe_path: String, allow_imports: [ExternImportBind]) -> Bool {
     let runtime = find_runtime_archive();
     if (runtime == "") {
         eprintln("tessc: cannot find the runtime archive; set TESS_RUNTIME_ARCHIVE or build runtime/prebuilt/" + host_target_triple());
@@ -966,8 +989,13 @@ pub fn link_with_tess_link(obj_path: String, exe_path: String, allow_imports: [S
     args.push(exe_path);
     var a = 0;
     while (a < allow_imports.len()) {
-        args.push("--allow-import");
-        args.push(allow_imports[a]);
+        if (allow_imports[a].library != "") {
+            args.push("--allow-import-from");
+            args.push(allow_imports[a].library + ":" + allow_imports[a].symbol);
+        } else {
+            args.push("--allow-import");
+            args.push(allow_imports[a].symbol);
+        }
         a = a + 1;
     }
     args.push(obj_path);

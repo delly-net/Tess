@@ -1511,6 +1511,17 @@ impl Checker {
     /// `Float64` (plus `Unit` as the return type).
     fn check_extern_signature(&mut self, decl: &FnDecl, info: &FnInfo) {
         let name = &decl.name.name;
+        if let Some(library) = &decl.extern_library {
+            if !is_valid_extern_library(library) {
+                self.error(
+                    "E9009",
+                    format!(
+                        "invalid extern library name `{library}`: must be non-empty, not `.`/`..`, and must not contain `/`, `\\`, `:`, or whitespace"
+                    ),
+                    decl.name.span,
+                );
+            }
+        }
         if decl.generics.is_some() || decl.where_clause.is_some() {
             self.error(
                 "E9002",
@@ -4224,6 +4235,18 @@ fn module_owner(name: &str) -> String {
     name.split_once("::")
         .map(|(key, _)| key.to_string())
         .unwrap_or_default()
+}
+
+/// Validate a declared `extern "lib" fn` library name (v0.6.2): no path
+/// separators, drive/argument separators, whitespace or relative dots. The
+/// mirror lives in `compiler-tess/src/70_sema.tess::is_valid_extern_library`.
+fn is_valid_extern_library(library: &str) -> bool {
+    if library.is_empty() || library == "." || library == ".." {
+        return false;
+    }
+    !library.chars().any(|ch| {
+        matches!(ch, '/' | '\\' | ':' | ' ' | '\t' | '\r' | '\n')
+    })
 }
 
 /// Scalar types allowed in `extern fn` system-library signatures (v0.6.1).

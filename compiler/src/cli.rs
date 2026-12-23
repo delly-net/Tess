@@ -122,7 +122,7 @@ struct Options {
     print_map: bool,
     shared: bool,
     exports: Vec<String>,
-    allow_imports: Vec<String>,
+    allow_imports: Vec<crate::link::ImportAllow>,
 }
 
 fn run(args: &[String]) -> Result<u8, String> {
@@ -201,12 +201,30 @@ fn run(args: &[String]) -> Result<u8, String> {
                 let value = args
                     .get(index)
                     .ok_or_else(|| "missing value for `--allow-import`".to_string())?;
-                options.allow_imports.push(value.clone());
+                options
+                    .allow_imports
+                    .push(crate::link::ImportAllow::system(value.clone()));
             }
             _ if arg.starts_with("--allow-import=") => {
                 options
                     .allow_imports
-                    .push(arg["--allow-import=".len()..].to_string());
+                    .push(crate::link::ImportAllow::system(
+                        arg["--allow-import=".len()..].to_string(),
+                    ));
+            }
+            "--allow-import-from" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing value for `--allow-import-from`".to_string())?;
+                options
+                    .allow_imports
+                    .push(parse_import_allow_from(value)?);
+            }
+            _ if arg.starts_with("--allow-import-from=") => {
+                options
+                    .allow_imports
+                    .push(parse_import_allow_from(&arg["--allow-import-from=".len()..])?);
             }
             "--target" => {
                 index += 1;
@@ -1614,6 +1632,21 @@ fn archive_is_fresh(runtime_dir: &Path, platform: &str, archive: &Path) -> bool 
         }
     }
     true
+}
+
+/// Parse `--allow-import-from <library>:<symbol>` (v0.6.2).
+fn parse_import_allow_from(spec: &str) -> Result<crate::link::ImportAllow, String> {
+    let Some((library, symbol)) = spec.split_once(':') else {
+        return Err(format!(
+            "`--allow-import-from` expects `<library>:<symbol>`, found `{spec}`"
+        ));
+    };
+    if library.is_empty() || symbol.is_empty() {
+        return Err(format!(
+            "`--allow-import-from` expects `<library>:<symbol>`, found `{spec}`"
+        ));
+    }
+    Ok(crate::link::ImportAllow::from_library(symbol, library))
 }
 
 /// Link objects and archives with the self-hosted linker (v0.5 M22A/M22B/M22J/M22K/M22L).

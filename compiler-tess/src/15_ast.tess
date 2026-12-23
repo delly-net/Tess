@@ -257,6 +257,9 @@ pub struct FnDecl {
     /// `extern fn` system-library declaration (v0.6.1): empty body, calls
     /// lower to the bare C symbol name.
     pub var is_extern: Bool,
+    /// Declared library of `extern "lib" fn ...` (v0.6.2); `none` keeps the
+    /// platform system library, `some("")` is an explicit empty (invalid) name.
+    pub var extern_library: String?,
     pub var span: Span,
 }
 

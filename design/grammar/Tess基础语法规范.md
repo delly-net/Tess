@@ -147,7 +147,7 @@ test     unsafe   as
 - 关键字**不可扩展**：没有 `macro`、`operator`、`async` 等保留位；未来新增关键字必须经语言版本升级。
 - 内置类型名（`Unit`、`Bool`、`Int`、`Int8`…`Int64`、`UInt8`…`UInt64`、`Float32`、`Float64`、`Char`、`String`）是**保留类型名**，不是关键字；不得用于声明用户类型。
 - 内置构造器 `some`、`none`、`ok`、`err` 是关键字级保留字，保证 `Option`/`Result` 只有一种构造写法。
-- **导出不是关键字**：动态库导出由 `tess.toml` 的 `[lib.exports]` 与根模块 `pub fn` 声明，不引入 `export` 或任何属性/宏。`extern` 同样**不是关键字**（v0.6.1 起为上下文标识符），仅用于顶层系统库外部函数声明 `extern fn ...;`，不进入 33 关键字表。
+- **导出不是关键字**：动态库导出由 `tess.toml` 的 `[lib.exports]` 与根模块 `pub fn` 声明，不引入 `export` 或任何属性/宏。`extern` 同样**不是关键字**（v0.6.1 起为上下文标识符），仅用于顶层外部函数声明 `extern fn ...;` / `extern "库名" fn ...;`（v0.6.2 起可绑定第三方库），不进入 33 关键字表。
 
 ### 3.5 字面量
 
@@ -254,7 +254,7 @@ module_path    = ident { "::" ident } ;
 top_decl       = [ "pub" ] ( const_decl | type_decl | struct_decl
                            | enum_decl | trait_decl | impl_decl
                            | fn_decl | test_decl | extern_decl ) ;
-extern_decl    = "extern" "fn" IDENT "(" [ param { "," param } ] ")"
+extern_decl    = "extern" [ string_literal ] "fn" IDENT "(" [ param { "," param } ] ")"
                  "->" type ";" ;
 ```
 
@@ -263,7 +263,7 @@ extern_decl    = "extern" "fn" IDENT "(" [ param { "," param } ] ")"
 - 同一模块内符号直接引用；跨模块必须 `import`，且被引符号须 `pub`；别名在文件内唯一（`E3008`），不支持重导出（`E3005`）。
 - 非根模块的顶层名使用模块键限定（如 `math::Point`），根模块保留裸名；导入模块的 `test` 不导出、不运行。
 - 顶层**不允许** `let`/`var`/任意语句；仅声明。
-- `extern fn` 声明系统库外部函数（v0.6.1，`extern` 为上下文标识符）：无函数体、以 `;` 结束；不得泛型或带 `where`；参数与返回仅支持 `Int` / `Float64`（返回可为 `Unit`），否则报 `E9002`。调用必须位于 `unsafe` 块内，否则报 `E4008`；调用降级为对裸 C 符号名的直接调用，链接器按平台从 `libc.so.6`（Linux）或 `kernel32.dll`（Windows）导入声明的符号。
+- `extern fn` 声明外部函数（v0.6.1，`extern` 为上下文标识符）：无函数体、以 `;` 结束；不得泛型或带 `where`；参数与返回仅支持 `Int` / `Float64`（返回可为 `Unit`），否则报 `E9002`。调用必须位于 `unsafe` 块内，否则报 `E4008`；调用降级为对裸 C 符号名的直接调用。v0.6.2 起可在 `extern` 与 `fn` 之间用字符串字面量指定第三方 `.dll`/`.so` 库名（如 `extern "user32.dll" fn ...;`）；库名须非空、非 `.`/`..`、不含 `/`、`\`、`:` 或空白，否则报 `E9009`。省略库名时保持默认平台映射：Linux `libc.so.6`、Windows `kernel32.dll`；链接器按声明的库名生成多库导入（ELF 多个 `DT_NEEDED`、PE 多个导入 DLL 描述符），仅放行显式声明的符号，不扩大运行时白名单。
 
 ### 4.2 常量与类型别名
 
@@ -755,9 +755,10 @@ pub fn append_all(target: &var [String], items: [String]) -> Unit {
 
 ---
 
-### 6.6 动态库与 FFI（v0.3；系统库调用 v0.6.1）
+### 6.6 动态库与 FFI（v0.3；系统库调用 v0.6.1；第三方库调用 v0.6.2）
 
-- **系统库外部函数（v0.6.1）**：顶层 `extern fn name(params) -> Ret;` 声明调用系统库 C 符号，仅在 `unsafe` 块内可调用；参数/返回限 `Int`（i64）与 `Float64`（返回可 `Unit`）；链接器仅放行程序显式声明的符号导入，不扩大运行时白名单。当前平台映射：Linux `libc.so.6`、Windows `kernel32.dll`；不支持 `String`/指针/结构体/变参/回调签名。
+- **系统库外部函数（v0.6.1）**：顶层 `extern fn name(params) -> Ret;` 声明调用系统库 C 符号，仅在 `unsafe` 块内可调用；参数/返回限 `Int`（i64）与 `Float64`（返回可 `Unit`）；链接器仅放行程序显式声明的符号导入，不扩大运行时白名单。默认平台映射：Linux `libc.so.6`、Windows `kernel32.dll`；不支持 `String`/指针/结构体/变参/回调签名。
+- **第三方库调用（v0.6.2）**：`extern "库名" fn ...;` 把外部符号绑定到指定的第三方 `.dll`（Windows）或 `.so`（Linux），链接器生成对应多库导入（PE 每个库一个导入描述符，ELF 每个库一个 `DT_NEEDED` 条目）；库名非空且不含路径分隔符、`:`、空白，非法报 `E9009`。签名范围同 v0.6.1（仅 `Int` / `Float64`，返回可 `Unit`）。Linux 产物不写 RPATH 与绝对路径，运行时由系统加载器按默认搜索路径（含 `LD_LIBRARY_PATH`）定位 `.so`；Windows 由系统加载器按 exe 同目录/PATH 等默认顺序定位 `.dll`。
 - **导出契约**：`tess.toml` 是唯一事实源；`[lib.exports]` 登记根模块 `pub fn`，编译器生成 `tess_abi.h`、`<name>.h` 与 `<name>.tessabi.json`。导出目标必须非泛型、非 `impl` 方法、非 `test`，且签名属于受限 FFI 子集。
 - **类型映射**：标量映射为同宽 C 整数/浮点；`&String` → `TessStrView`、`&[T]` → `TessSliceView`、`&Struct` → `const Struct*`；返回 `String`/`[T]` 为不透明句柄；导出统一返回 `TessStatus`，`Result<T, Error>` 的 `ok` 值经 `out_*` 出参。
 - **所有权**：输入在包装内复制为 Tess 值；输出句柄由创建它的库持有，并由同库的 `tess_abi_*_release` 释放；ARC 对象不跨库传递。
@@ -780,7 +781,7 @@ pub fn append_all(target: &var [String], items: [String]) -> Unit {
 | E6xxx | 穷尽性 | E6001 match 未穷尽 |
 | E7xxx | 常量求值 | E7001 常量表达式不可求值 |
 | E8xxx | lint/风格 | E8001 命名风格、E8002 未使用变量 |
-| E9xxx | FFI / 动态库 | E9001 导出目标非法、E9002 FFI 不安全类型、E9007 static 源码/契约不符、E9008 构建模式与清单不匹配 |
+| E9xxx | FFI / 动态库 | E9001 导出目标非法、E9002 FFI 不安全类型、E9009 非法 extern 库名、E9007 static 源码/契约不符、E9008 构建模式与清单不匹配 |
 | R1xxx | 运行期错误 | R1001 整数溢出、R1002 越界、R1003 panic |
 | R11xx | 动态库运行期 | R1101 库加载失败、R1102 符号缺失、R1103 ABI 不符、R1104 插件 panic、R1105 安全策略拒绝 |
 

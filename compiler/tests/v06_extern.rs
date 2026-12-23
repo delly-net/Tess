@@ -215,3 +215,139 @@ fn extern_call_lowers_to_bare_symbol_and_accepts_float64() {
         "extern call must not use the tess_fn_ prefix:\n{mir}"
     );
 }
+
+fn fixture(name: &str) -> PathBuf {
+    repo_root()
+        .join("compiler")
+        .join("tests")
+        .join("fixtures")
+        .join("v06")
+        .join(name)
+}
+
+fn third_party_fixture() -> PathBuf {
+    fixture(if cfg!(windows) {
+        "extern_lib_windows.tess"
+    } else {
+        "extern_lib_linux.tess"
+    })
+}
+
+fn contains_bytes(haystack: &[u8], needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+#[test]
+fn third_party_library_builds_runs_and_embeds_library_names() {
+    let dir = temp_dir("third-party");
+    let source = third_party_fixture();
+    let output = dir.join(if cfg!(windows) { "app.exe" } else { "app" });
+    let build = tessrc()
+        .arg("build")
+        .arg("-o")
+        .arg(&output)
+        .arg(&source)
+        .output()
+        .expect("run tessrc build");
+    assert!(
+        build.status.success(),
+        "third-party extern build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        stderr(&build)
+    );
+    let bytes = fs::read(&output).expect("read built image");
+    if cfg!(windows) {
+        assert!(
+            contains_bytes(&bytes, "user32.dll"),
+            "PE import table does not name user32.dll"
+        );
+        assert!(
+            contains_bytes(&bytes, "kernel32.dll"),
+            "PE import table lost the default kernel32.dll import"
+        );
+    } else {
+        assert!(
+            contains_bytes(&bytes, "libm.so.6"),
+            "ELF dynamic table does not name libm.so.6"
+        );
+        assert!(
+            contains_bytes(&bytes, "libc.so.6"),
+            "ELF dynamic table lost the default libc.so.6 dependency"
+        );
+    }
+    let run = Command::new(&output).output().expect("run third-party extern app");
+    assert!(run.status.success(), "third-party extern app failed: {}", stderr(&run));
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "true true");
+}
+
+#[test]
+fn third_party_library_lowers_to_bare_symbol() {
+    let dir = temp_dir("third-party-mir");
+    let source = third_party_fixture();
+    let output = dir.join("mir");
+    let build = tessrc()
+        .arg("build")
+        .arg("--emit-mir")
+        .arg("--no-link")
+        .arg("-o")
+        .arg(&output)
+        .arg(&source)
+        .output()
+        .expect("run tessrc emit-mir");
+    assert!(
+        build.status.success(),
+        "emit-mir failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        stderr(&build)
+    );
+    let mir = fs::read_to_string(output.with_extension("mir")).expect("read mir");
+    let symbol = if cfg!(windows) { "GetDoubleClickTime" } else { "cos" };
+    assert!(
+        mir.contains("call ") && mir.contains(symbol),
+        "third-party extern call does not use the bare C symbol:\n{mir}"
+    );
+    assert!(
+        !mir.contains("tess_fn_GetDoubleClickTime") && !mir.contains("tess_fn_cos"),
+        "third-party extern call must not use the tess_fn_ prefix:\n{mir}"
+    );
+}
+
+#[test]
+fn invalid_extern_library_reports_e9009() {
+    let fixture_source = fixture("err_extern_bad_library.tess");
+    let output = tessrc()
+        .arg("check")
+        .arg(&fixture_source)
+        .output()
+        .expect("run tessrc check");
+    assert!(!output.status.success());
+    let message = diagnostics(&output);
+    assert!(message.contains("E9009"), "missing E9009:\n{message}");
+    let occurrences = message.matches("E9009").count();
+    assert!(
+        occurrences >= 2,
+        "expected two E9009 diagnostics for the fixture, got {occurrences}:\n{message}"
+    );
+
+    let bad_names = [".", "..", "a:b.so", "my lib.dll", "tab\tlib.so"];
+    for (index, library) in bad_names.into_iter().enumerate() {
+        let dir = temp_dir(&format!("bad-lib-{index}"));
+        let source = dir.join("bad.tess");
+        let text = format!(
+            "extern \"{library}\" fn foo() -> Int;\nfn main() -> Unit {{ return; }}\n"
+        );
+        fs::write(&source, text).expect("write source");
+        let output = tessrc()
+            .arg("check")
+            .arg(&source)
+            .output()
+            .expect("run tessrc check");
+        assert!(!output.status.success(), "library `{library}` unexpectedly passed");
+        let message = diagnostics(&output);
+        assert!(
+            message.contains("E9009"),
+            "library `{library}` missing E9009:\n{message}"
+        );
+    }
+}

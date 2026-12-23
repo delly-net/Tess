@@ -2046,6 +2046,7 @@ impl ModRewriter {
             where_preds: where_preds,
             body: body,
             is_extern: decl.is_extern,
+            extern_library: decl.extern_library,
             span: decl.span,
         };
     }

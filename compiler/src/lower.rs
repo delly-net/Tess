@@ -3115,6 +3115,7 @@ fn default_method_decl(sig: &FnSig, body: &Block) -> FnDecl {
         where_clause: None,
         body: body.clone(),
         is_extern: false,
+        extern_library: None,
         span: sig.span,
     }
 }

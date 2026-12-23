@@ -66,12 +66,30 @@ fn run(args: &[String]) -> Result<u8, String> {
                 let value = args
                     .get(index)
                     .ok_or_else(|| "missing value for `--allow-import`".to_string())?;
-                options.allow_imports.push(value.clone());
+                options
+                    .allow_imports
+                    .push(link::ImportAllow::system(value.clone()));
             }
             _ if arg.starts_with("--allow-import=") => {
                 options
                     .allow_imports
-                    .push(arg["--allow-import=".len()..].to_string());
+                    .push(link::ImportAllow::system(
+                        arg["--allow-import=".len()..].to_string(),
+                    ));
+            }
+            "--allow-import-from" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing value for `--allow-import-from`".to_string())?;
+                options
+                    .allow_imports
+                    .push(parse_import_from(value)?);
+            }
+            _ if arg.starts_with("--allow-import-from=") => {
+                options
+                    .allow_imports
+                    .push(parse_import_from(&arg["--allow-import-from=".len()..])?);
             }
             "--export" => {
                 index += 1;
@@ -112,6 +130,21 @@ fn run(args: &[String]) -> Result<u8, String> {
     }
 }
 
+/// Parse `--allow-import-from <library>:<symbol>` (v0.6.2).
+fn parse_import_from(spec: &str) -> Result<link::ImportAllow, String> {
+    let Some((library, symbol)) = spec.split_once(':') else {
+        return Err(format!(
+            "`--allow-import-from` expects `<library>:<symbol>`, found `{spec}`"
+        ));
+    };
+    if library.is_empty() || symbol.is_empty() {
+        return Err(format!(
+            "`--allow-import-from` expects `<library>:<symbol>`, found `{spec}`"
+        ));
+    }
+    Ok(link::ImportAllow::from_library(symbol, library))
+}
+
 fn print_help() {
     println!(
         "tess-link — Tess self-hosted ELF64/PE32+ linker (v0.5 M22A/M22B/M22F/M22J/M22K/M22L)
@@ -131,6 +164,9 @@ fn print_help() {
                                    or a PE32+ Windows DLL (M22K)
            --allow-import <symbol> Allow an undefined system-library import (v0.6.1);
                                    repeatable (libc.so.6 / kernel32.dll)
+           --allow-import-from <library>:<symbol>
+                                   Allow an import from a named third-party library
+                                   (v0.6.2); repeatable
            --print-map             Print the resolved symbol map
 "
     );

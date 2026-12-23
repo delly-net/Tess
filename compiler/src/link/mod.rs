@@ -36,6 +36,33 @@ use std::path::{Path, PathBuf};
 use crate::obj::archive::{read_archive, ArchiveMember};
 use crate::obj::{ObjectFile, ObjectFormat, RelocKind, SectionKind};
 
+/// One explicitly allowed undefined symbol import (v0.6.1/v0.6.2).
+///
+/// `library: None` keeps the platform system library (`libc.so.6` on Linux,
+/// `kernel32.dll` on Windows); `Some(name)` binds the symbol to a third-party
+/// `.so` / `.dll` selected with `extern "lib" fn ...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportAllow {
+    pub symbol: String,
+    pub library: Option<String>,
+}
+
+impl ImportAllow {
+    pub fn system(symbol: impl Into<String>) -> Self {
+        Self {
+            symbol: symbol.into(),
+            library: None,
+        }
+    }
+
+    pub fn from_library(symbol: impl Into<String>, library: impl Into<String>) -> Self {
+        Self {
+            symbol: symbol.into(),
+            library: Some(library.into()),
+        }
+    }
+}
+
 /// Linker invocation options.
 #[derive(Debug, Clone, Default)]
 pub struct LinkOptions {
@@ -49,11 +76,12 @@ pub struct LinkOptions {
     /// Extra symbols to pull from archives and export from a shared object
     /// (M22G cdylib ABI helpers). Ignored for executable links.
     pub exports: Vec<String>,
-    /// User-declared system-library symbols (`extern fn`, v0.6.1). Undefined
-    /// references to these names are allowed through the platform import
-    /// tables (`libc.so.6` on Linux, `kernel32.dll` on Windows) in addition to
-    /// the built-in runtime allowlist.
-    pub allow_imports: Vec<String>,
+    /// User-declared external symbols (`extern fn`, v0.6.1/v0.6.2). Undefined
+    /// references to these names are allowed through the declared library (or
+    /// the platform system library when no library is named: `libc.so.6` on
+    /// Linux, `kernel32.dll` on Windows) in addition to the built-in runtime
+    /// allowlist.
+    pub allow_imports: Vec<ImportAllow>,
 }
 
 /// Result of a successful link.
@@ -149,10 +177,9 @@ struct DynamicTables {
     dynamic_offset: u64,
     got_offset: u64,
     name_offsets: Vec<u32>,
-    libc_name_offset: u32,
+    library_name_offsets: Vec<u32>,
+    dynamic_count: u64,
 }
-
-const DYNAMIC_ENTRIES: u64 = 11;
 
 /// Reserved regions for the M22F shared-object dynamic tables.
 #[derive(Debug)]
@@ -173,7 +200,7 @@ struct SharedTables {
     got_offset: u64,
     export_name_offsets: Vec<u32>,
     import_name_offsets: Vec<u32>,
-    libc_name_offset: u32,
+    library_name_offsets: Vec<u32>,
 }
 
 const PAGE: u64 = 0x1000;
@@ -214,6 +241,38 @@ const LIBC_IMPORTS: &[&str] = &["dlclose", "dlerror", "dlopen", "dlsym", "longjm
 
 fn is_libc_import(name: &str) -> bool {
     LIBC_IMPORTS.contains(&name)
+}
+
+/// Look up an explicitly declared import binding (`extern fn`, v0.6.1/v0.6.2).
+/// `Ok(None)` means the symbol was not declared; `Ok(Some(None))` binds it to
+/// the platform system library; `Ok(Some(Some(lib)))` binds it to a named
+/// third-party library. A symbol declared against two different libraries is
+/// rejected.
+fn declared_import_library(
+    options: &LinkOptions,
+    symbol: &str,
+) -> Result<Option<Option<String>>, String> {
+    let mut found: Option<&ImportAllow> = None;
+    for binding in &options.allow_imports {
+        if binding.symbol != symbol {
+            continue;
+        }
+        if let Some(previous) = found {
+            if previous.library != binding.library {
+                let left = previous
+                    .library
+                    .as_deref()
+                    .unwrap_or(LIBC_SONAME);
+                let right = binding.library.as_deref().unwrap_or(LIBC_SONAME);
+                return Err(format!(
+                    "symbol `{symbol}` is declared against multiple libraries (`{left}` and `{right}`)"
+                ));
+            }
+        } else {
+            found = Some(binding);
+        }
+    }
+    Ok(found.map(|binding| binding.library.clone()))
 }
 
 /// Link the configured inputs, dispatching on the target triple.
@@ -328,17 +387,29 @@ fn link_elf(options: &LinkOptions) -> Result<LinkSummary, String> {
         .filter(|name| !defined.contains_key(name))
         .collect();
     let mut dynamic_imports: Vec<String> = Vec::new();
+    let mut needed_libraries: BTreeSet<String> = BTreeSet::new();
     let mut hard_missing: Vec<String> = Vec::new();
     for name in missing {
-        if is_libc_import(&name) || options.allow_imports.iter().any(|allowed| allowed == &name) {
+        if is_libc_import(&name) {
             dynamic_imports.push(name);
-        } else {
-            hard_missing.push(name);
+            needed_libraries.insert(LIBC_SONAME.to_string());
+            continue;
+        }
+        let declared_library = declared_import_library(options, &name)?;
+        match declared_library {
+            Some(library) => {
+                dynamic_imports.push(name);
+                needed_libraries.insert(
+                    library.unwrap_or_else(|| LIBC_SONAME.to_string()),
+                );
+            }
+            None => hard_missing.push(name),
         }
     }
     if !hard_missing.is_empty() {
         return Err(format!("undefined symbol: {}", hard_missing.join(", ")));
     }
+    let libraries: Vec<String> = needed_libraries.into_iter().collect();
     let dynamic = !dynamic_imports.is_empty();
     let shared_exports: Vec<String> = if options.shared {
         let mut names: std::collections::BTreeSet<String> = defined
@@ -470,7 +541,11 @@ fn link_elf(options: &LinkOptions) -> Result<LinkSummary, String> {
     // Reserve dynamic tables before layout. Address-dependent fields are filled
     // once segment addresses are known.
     let dynamic_tables = if dynamic && !options.shared {
-        Some(prepare_dynamic_tables(&mut outputs, &dynamic_imports))
+        Some(prepare_dynamic_tables(
+            &mut outputs,
+            &dynamic_imports,
+            &libraries,
+        ))
     } else {
         None
     };
@@ -479,6 +554,7 @@ fn link_elf(options: &LinkOptions) -> Result<LinkSummary, String> {
             &mut outputs,
             &shared_exports,
             &dynamic_imports,
+            &libraries,
             rela_dyn_count,
         ))
     } else {
@@ -921,7 +997,7 @@ fn link_elf(options: &LinkOptions) -> Result<LinkSummary, String> {
                 elf::AuxRegion {
                     offset: outputs[1].offset + tables.dynamic_offset,
                     vaddr: outputs[1].vaddr + tables.dynamic_offset,
-                    filesz: 16 * DYNAMIC_ENTRIES,
+                    filesz: 16 * tables.dynamic_count,
                 },
                 &file_sections,
             )?,
@@ -964,8 +1040,13 @@ fn link_elf(options: &LinkOptions) -> Result<LinkSummary, String> {
 }
 
 /// Reserve the dynamic table regions inside the output sections.
-fn prepare_dynamic_tables(outputs: &mut [OutputSection], imports: &[String]) -> DynamicTables {
+fn prepare_dynamic_tables(
+    outputs: &mut [OutputSection],
+    imports: &[String],
+    libraries: &[String],
+) -> DynamicTables {
     let count = imports.len() as u64;
+    let dynamic_count = 9 + libraries.len() as u64 + 1;
 
     let text = &mut outputs[0];
     let plt_offset = align_up(text.data.len() as u64, 16);
@@ -985,9 +1066,12 @@ fn prepare_dynamic_tables(outputs: &mut [OutputSection], imports: &[String]) -> 
         dynstr.extend_from_slice(name.as_bytes());
         dynstr.push(0);
     }
-    let libc_name_offset = dynstr.len() as u32;
-    dynstr.extend_from_slice(LIBC_SONAME.as_bytes());
-    dynstr.push(0);
+    let mut library_name_offsets = Vec::with_capacity(libraries.len());
+    for library in libraries {
+        library_name_offsets.push(dynstr.len() as u32);
+        dynstr.extend_from_slice(library.as_bytes());
+        dynstr.push(0);
+    }
 
     let dynstr_offset = ro.data.len() as u64;
     let dynstr_len = dynstr.len() as u64;
@@ -1008,7 +1092,7 @@ fn prepare_dynamic_tables(outputs: &mut [OutputSection], imports: &[String]) -> 
 
     let dynamic_offset = align_up(ro.data.len() as u64, 8);
     ro.data
-        .resize((dynamic_offset + 16 * DYNAMIC_ENTRIES) as usize, 0);
+        .resize((dynamic_offset + 16 * dynamic_count) as usize, 0);
     ro.align = ro.align.max(8);
 
     let data = &mut outputs[2];
@@ -1029,7 +1113,8 @@ fn prepare_dynamic_tables(outputs: &mut [OutputSection], imports: &[String]) -> 
         dynamic_offset,
         got_offset,
         name_offsets,
-        libc_name_offset,
+        library_name_offsets,
+        dynamic_count,
     }
 }
 
@@ -1089,9 +1174,13 @@ fn finalize_dynamic_tables(
     }
     write_at(&mut outputs[1].data, tables.hash_offset, &hash)?;
 
-    // `.dynamic`: names libc and describes the lazy PLT relocation table.
-    let entries: [(u64, u64); DYNAMIC_ENTRIES as usize] = [
-        (DT_NEEDED, tables.libc_name_offset as u64),
+    // `.dynamic`: names the required libraries (sorted DT_NEEDED entries) and
+    // describes the lazy PLT relocation table.
+    let mut entries: Vec<(u64, u64)> = Vec::with_capacity(tables.dynamic_count as usize);
+    for offset in &tables.library_name_offsets {
+        entries.push((DT_NEEDED, *offset as u64));
+    }
+    entries.extend([
         (DT_HASH, hash_vaddr),
         (DT_STRTAB, dynstr_vaddr),
         (DT_SYMTAB, dynsym_vaddr),
@@ -1102,8 +1191,11 @@ fn finalize_dynamic_tables(
         (DT_PLTRELSZ, 24 * count),
         (DT_PLTREL, DT_RELA),
         (DT_NULL, 0),
-    ];
-    let mut dynamic = vec![0u8; (16 * DYNAMIC_ENTRIES) as usize];
+    ]);
+    if entries.len() as u64 != tables.dynamic_count {
+        return Err("internal: dynamic entry count mismatch".to_string());
+    }
+    let mut dynamic = vec![0u8; (16 * tables.dynamic_count) as usize];
     for (index, (tag, value)) in entries.iter().enumerate() {
         put_u64(&mut dynamic, 16 * index, *tag);
         put_u64(&mut dynamic, 16 * index + 8, *value);
@@ -1207,6 +1299,7 @@ fn prepare_shared_tables(
     outputs: &mut [OutputSection],
     exports: &[String],
     imports: &[String],
+    libraries: &[String],
     rela_dyn_count: u64,
 ) -> SharedTables {
     let export_count = exports.len() as u64;
@@ -1237,9 +1330,12 @@ fn prepare_shared_tables(
         dynstr.extend_from_slice(name.as_bytes());
         dynstr.push(0);
     }
-    let libc_name_offset = dynstr.len() as u32;
-    dynstr.extend_from_slice(LIBC_SONAME.as_bytes());
-    dynstr.push(0);
+    let mut library_name_offsets = Vec::with_capacity(libraries.len());
+    for library in libraries {
+        library_name_offsets.push(dynstr.len() as u32);
+        dynstr.extend_from_slice(library.as_bytes());
+        dynstr.push(0);
+    }
 
     let ro = &mut outputs[1];
     let dynstr_offset = ro.data.len() as u64;
@@ -1265,10 +1361,13 @@ fn prepare_shared_tables(
         0,
     );
 
-    // Base entries (5) + DT_NULL, plus the lazy PLT tags when imports exist,
-    // plus DT_RELA/DT_RELASZ/DT_RELAENT for relative relocations.
-    let dynamic_count =
-        6 + if import_count > 0 { 5 } else { 0 } + if rela_dyn_count > 0 { 3 } else { 0 };
+    // Base entries (5) + DT_NULL, plus one DT_NEEDED per required library,
+    // plus the lazy PLT tags when imports exist, plus DT_RELA/DT_RELASZ/
+    // DT_RELAENT for relative relocations.
+    let dynamic_count = 6
+        + libraries.len() as u64
+        + if import_count > 0 { 4 } else { 0 }
+        + if rela_dyn_count > 0 { 3 } else { 0 };
     let dynamic_offset = align_up(ro.data.len() as u64, 8);
     ro.data
         .resize((dynamic_offset + 16 * dynamic_count) as usize, 0);
@@ -1299,7 +1398,7 @@ fn prepare_shared_tables(
         got_offset,
         export_name_offsets,
         import_name_offsets,
-        libc_name_offset,
+        library_name_offsets,
     }
 }
 
@@ -1382,7 +1481,7 @@ fn finalize_shared_tables(
     }
     write_at(&mut outputs[1].data, tables.hash_offset, &hash)?;
 
-    // `.dynamic`: describe the tables, libc dependency and PLT relocations.
+    // `.dynamic`: describe the tables, required libraries and PLT relocations.
     let mut entries: Vec<(u64, u64)> = vec![
         (DT_HASH, hash_vaddr),
         (DT_STRTAB, dynstr_vaddr),
@@ -1390,8 +1489,10 @@ fn finalize_shared_tables(
         (DT_STRSZ, tables.dynstr_len),
         (DT_SYMENT, 24),
     ];
+    for offset in &tables.library_name_offsets {
+        entries.push((DT_NEEDED, *offset as u64));
+    }
     if import_count > 0 {
-        entries.push((DT_NEEDED, tables.libc_name_offset as u64));
         entries.push((DT_PLTGOT, got_base));
         entries.push((DT_JMPREL, rela_plt_vaddr));
         entries.push((DT_PLTRELSZ, 24 * import_count));

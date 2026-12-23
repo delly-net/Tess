@@ -1,0 +1,6 @@
+extern "" fn empty_library() -> Int;
+extern "sub/bad.dll" fn path_library() -> Int;
+
+fn main() -> Unit {
+    return;
+}

@@ -512,15 +512,22 @@ impl Parser {
             where_clause,
             body,
             is_extern: false,
+            extern_library: None,
             span: start.merge(self.prev_span()),
         })
     }
 
-    /// Parse `extern fn name(params) -> Ret;` (v0.6.1). `extern` is a
-    /// contextual identifier, not a keyword, so the 33-keyword table stays
-    /// unchanged. Extern declarations have no body; a `{` is rejected.
+    /// Parse `extern ["lib"] fn name(params) -> Ret;` (v0.6.1/v0.6.2).
+    /// `extern` is a contextual identifier, not a keyword, so the 33-keyword
+    /// table stays unchanged. An optional string literal between `extern` and
+    /// `fn` names the third-party `.dll`/`.so` library; omitting it keeps the
+    /// platform system library. Extern declarations have no body; a `{` is
+    /// rejected.
     fn parse_extern_decl(&mut self, visibility: Visibility) -> Option<FnDecl> {
         let start = self.bump().span; // extern
+        let extern_library = self
+            .eat(TokenKind::StrLit)
+            .map(|token| token.text.clone());
         if self.eat(TokenKind::KwFn).is_none() {
             let found = self.found();
             self.error(
@@ -564,6 +571,7 @@ impl Parser {
                 span,
             },
             is_extern: true,
+            extern_library,
             span,
         })
     }

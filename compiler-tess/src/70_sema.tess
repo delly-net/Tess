@@ -2670,11 +2670,40 @@ impl Checker {
         }
     }
 
-    /// Validate an `extern fn` declaration (v0.6.1): no generics or `where`
-    /// clause, and only `Int` / `Float64` parameters and returns (plus
-    /// `Unit` returns). Mirrors `check.rs::check_extern_signature`.
+    /// Validate a declared `extern "lib" fn` library name (v0.6.2): non-empty,
+    /// not `.`/`..`, and no `/`, `\`, `:`, or whitespace. Mirrors
+    /// `check.rs::is_valid_extern_library`.
+    pub fn is_valid_extern_library(library: String) -> Bool {
+        if (library == "" || library == "." || library == "..") {
+            return false;
+        }
+        if (library.contains("/") || library.contains("\\") || library.contains(":")
+            || library.contains(" ") || library.contains("\t") || library.contains("\r")
+            || library.contains("\n")) {
+            return false;
+        }
+        return true;
+    }
+
+    /// Validate an `extern fn` declaration (v0.6.1/v0.6.2): no generics or
+    /// `where` clause, a valid declared library name, and only `Int` /
+    /// `Float64` parameters and returns (plus `Unit` returns). Mirrors
+    /// `check.rs::check_extern_signature`.
     pub fn check_extern_signature(self: &var Self, decl: ast::FnDecl, info: FnInfo) -> Unit {
         let name = decl.name.name;
+        match (decl.extern_library) {
+            case some(library) => {
+                if (!Checker::is_valid_extern_library(library)) {
+                    self.error(
+                        "E9009",
+                        "invalid extern library name `" + library
+                            + "`: must be non-empty, not `.`/`..`, and must not contain `/`, `\\`, `:`, or whitespace",
+                        decl.name.span,
+                    );
+                }
+            }
+            case none => {}
+        }
         if (decl.generics.len() > 0 || decl.where_preds.len() > 0) {
             self.error(
                 "E9002",

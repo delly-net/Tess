@@ -1,0 +1,13 @@
+extern fn getpid() -> Int;
+extern "libm.so.6" fn cos(x: Float64) -> Float64;
+
+fn main() -> Unit {
+    var pid: Int = 0;
+    var value: Float64 = 0.0;
+    unsafe {
+        pid = getpid();
+        value = cos(0.0);
+    };
+    print(format("{} {}", pid > 0, value > 0.9));
+    return;
+}

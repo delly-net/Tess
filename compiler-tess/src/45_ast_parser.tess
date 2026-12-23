@@ -535,6 +535,7 @@ impl AstParser {
             where_preds: where_preds,
             body: body,
             is_extern: false,
+            extern_library: none,
             span: span,
         };
         return some(decl);
@@ -546,6 +547,10 @@ impl AstParser {
     pub fn parse_extern_decl(self: &var Self, is_pub: Bool) -> ast::Decl? {
         let start = self.cur_span();
         self.bump(); // extern
+        var extern_library: String? = none;
+        if (self.check("str")) {
+            extern_library = some(self.bump().text);
+        }
         if (!self.expect("fn")) {
             return none;
         }
@@ -580,6 +585,7 @@ impl AstParser {
             where_preds: where_preds,
             body: body,
             is_extern: true,
+            extern_library: extern_library,
             span: span,
         };
         return some(ast::Decl {

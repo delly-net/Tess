@@ -1183,6 +1183,7 @@ pub fn default_method_decl(sig: ast::FnSig, body: ast::Block) -> ast::FnDecl {
         where_preds: no_where,
         body: body,
         is_extern: false,
+        extern_library: none,
         span: sig.span,
     };
 }
@@ -20102,6 +20103,7 @@ pub fn lower_program_impl_ex(
                                                 where_preds: no_where,
                                                 body: default_method.body,
                                                 is_extern: false,
+                                                extern_library: none,
                                                 span: default_method.sig.span,
                                             };
                                             var lower = lower_new(sigs, mir::MirTy::MUnit,

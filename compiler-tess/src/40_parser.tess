@@ -412,6 +412,9 @@ impl Parser {
     /// contextual identifier, not a keyword; extern declarations have no body.
     pub fn parse_extern_decl(self: &var Self) -> Unit {
         self.bump(); // extern
+        if (self.check("str")) {
+            self.bump();
+        }
         self.expect("fn", "E2007", "expected `fn` after `extern`");
         if (!self.expect_ident("expected function name")) {
             return;
