@@ -8,6 +8,11 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(dirname "$here")"
 
+# Ignore TESS_RUNTIME_DIR inherited from an installed (possibly older) Tess
+# package: building from this repository must resolve the repository runtime
+# sources and prebuilt archive.
+export TESS_RUNTIME_DIR="$root/runtime"
+
 tessrc="${TESS__TESSRC:-$root/compiler/target/debug/tessrc}"
 if [[ ! -x "$tessrc" ]]; then
     echo "tessrc not found: $tessrc (build compiler/ first or set TESS__TESSRC)" >&2

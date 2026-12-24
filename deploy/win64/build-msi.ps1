@@ -98,6 +98,14 @@ $tesscExe = Join-Path $root 'compiler-tess/build/tessc.exe'
 $runtimeDir = Join-Path $root 'runtime'
 $runtimeArchive = Join-Path $runtimeDir 'prebuilt/x86_64-pc-windows-msvc/tessrt.lib'
 
+# An installed Tess MSI sets TESS_RUNTIME_DIR / TESS_RUNTIME_ARCHIVE /
+# TESS_LINK process-wide. Pin them to this repository's runtime and freshly
+# built tools so the self-hosted tessc build never links an older installed
+# runtime archive.
+$env:TESS_RUNTIME_DIR = $runtimeDir
+$env:TESS_RUNTIME_ARCHIVE = $runtimeArchive
+$env:TESS_LINK = $tessLinkExe
+
 if (-not $SkipBuild) {
     $cargo = Get-Command cargo -ErrorAction SilentlyContinue
     if ($null -eq $cargo) {

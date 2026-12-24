@@ -26,6 +26,11 @@ $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $root = Split-Path -Parent $here
 
+# Ignore TESS_RUNTIME_DIR inherited from an installed (possibly older) Tess
+# package: building from this repository must resolve the repository runtime
+# sources and prebuilt archive.
+$env:TESS_RUNTIME_DIR = Join-Path $root 'runtime'
+
 $tessrcPath = if ($Tessrc) { $Tessrc } else { Join-Path $root 'compiler/target/debug/tessrc.exe' }
 if (-not (Test-Path -LiteralPath $tessrcPath -PathType Leaf)) {
     Write-Host "tessrc not found: $tessrcPath; building the reference compiler with cargo..."
