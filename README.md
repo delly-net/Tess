@@ -254,6 +254,8 @@ The compiler rebuilds the `plugin::<alias>` call surface from `.tessabi.json`, s
 
 Since v0.6.6 plugins compile to `.mb` (the binary compressed MIR container) first and are packed into a `.tlb` Tess Library archive (deterministic STORE zip with a fixed 1980-01-01 timestamp): `tlb.json`, `<alias>.tessabi.json`, `<alias>.h`, `plugin.mb`, and every source file under `src/` (the entry `.tess` plus all modules from its module graph); dependencies on other `.tlb` files are recorded under `references` in `tlb.json`. A host manifest may reference a prebuilt archive via `tlb = "dist/<alias>/<alias>.tlb"` instead of `source`/`abi`: single-file (`static`) builds unpack all `.tess` sources from the archive and compile them together into one executable, while multi-file (`dynamic`) builds turn the archive's `plugin.mb` into the `.dll`/`.so` loaded by the host. Corrupt or target-mismatched archives fail closed with `E9007` and write no partial artifact.
 
+Since v0.6.8 directory creation uses the native `std::fs.mkdir` runtime primitive (`CreateDirectoryW` on Windows, `mkdir(2)` on Linux) instead of spawning `cmd`/`mkdir`. Self-hosted `tessc` therefore unpacks `.tlb` sources and writes build directories even with an empty or restricted `PATH`, and no longer depends on `call "mkdir"` resolving an external tool.
+
 ### C ABI Demo: Tess from Rust, Python, and C#
 
 [`demo/clib/`](demo/clib/) writes an `add` function in Tess, builds it as a cdylib with the bootstrap compiler, and loads the same library at runtime from Rust, Python, and C# consumers:

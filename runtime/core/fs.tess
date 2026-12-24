@@ -67,6 +67,9 @@ fn __tess_rt_unlink(path: Int) -> Int {
 fn __tess_rt_rmdir(path: Int) -> Int {
 }
 
+fn __tess_rt_mkdir(path: Int) -> Int {
+}
+
 fn __tess_rt_getdents64(fd: Int, buffer: Int, length: Int) -> Int {
 }
 
@@ -472,6 +475,24 @@ pub fn tess_fs_is_dir(path_data: Int, path_len: Int) -> Int {
     }
     __tess_rt_close(fd);
     return 1;
+}
+
+/// Create a single directory (the parent must already exist). Returns 0 on
+/// success, -1 on failure.
+pub fn tess_fs_mkdir(path_data: Int, path_len: Int) -> Int {
+    let path: Int = rt_dup_path(path_data, path_len);
+    if (path == 0) {
+        rt_set_plain_error("out of memory");
+        return 0 - 1;
+    }
+    let result: Int = __tess_rt_mkdir(path);
+    if (result < 0) {
+        rt_set_error("mkdir", path, path_len, 0 - result);
+        __tess_free(path);
+        return 0 - 1;
+    }
+    __tess_free(path);
+    return 0;
 }
 
 /// Remove a file, or an empty directory via the rmdir fallback. Returns 0 on

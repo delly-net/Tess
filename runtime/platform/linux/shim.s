@@ -342,6 +342,16 @@ tess_rt_rmdir:
 	syscall
 	ret
 
+# tess_rt_mkdir(path) -> 0, or a negative errno on failure.
+# Mode 0755 is subject to the process umask.
+	.globl tess_rt_mkdir
+	.type tess_rt_mkdir, @function
+tess_rt_mkdir:
+	movl $83, %eax
+	movl $493, %esi
+	syscall
+	ret
+
 # tess_rt_getdents64(fd, buffer, length) -> bytes written, 0 at end, or a
 # negative errno on failure.
 	.globl tess_rt_getdents64

@@ -7314,7 +7314,7 @@ fn fresh_fs_call_receiver_result_type(function: String, args_len: Int,
     }
     if (((function == "write_text" || function == "write_bytes"
             || function == "copy") && args_len == 2)
-        || (function == "remove" && args_len == 1)) {
+        || ((function == "mkdir" || function == "remove") && args_len == 1)) {
         return "Result<Unit,Error>";
     }
     return "";
@@ -14144,7 +14144,7 @@ pub fn std_call_ty(self: &Self, module: String, function: String, hint: mir::Mir
             return some(mir::MirTy::MBool);
         }
         if (function == "write_text" || function == "write_bytes"
-            || function == "copy" || function == "remove") {
+            || function == "copy" || function == "mkdir" || function == "remove") {
             if (enum_hint_base(hint) == "Result") {
                 return hint;
             }
@@ -15336,6 +15336,24 @@ pub fn lower_std_fs(
         self.emit(mir::MirInstr::ICompare(dst, mir::MirTy::MI64,
             mir::CmpPred::CNe, status, zero));
         return some(dst);
+    }
+    if (function == "mkdir") {
+        if (args.len() != 1) {
+            self.fail("`mkdir` expects 1 argument(s)", expr.span);
+            return none;
+        }
+        var path = 0;
+        match (self.lower_expr(args[0], some(mir::MirTy::MString))) {
+            case some(value) => { path = value; }
+            case none => { return none; }
+        }
+        let parts = self.std_string_parts(path);
+        var call_args: [Int] = [];
+        call_args.push(parts[0]);
+        call_args.push(parts[1]);
+        let status = self.std_call_value("tess_fs_mkdir", call_args,
+            mir::MirTy::MI64);
+        return some(self.std_finish_unit_result(ret, status, expr.span));
     }
     if (function == "write_text") {
         if (args.len() != 2) {

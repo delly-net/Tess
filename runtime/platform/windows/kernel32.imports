@@ -1,4 +1,5 @@
 CloseHandle
+CreateDirectoryW
 CreateFileW
 CreatePipe
 CreateProcessW

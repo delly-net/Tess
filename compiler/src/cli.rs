@@ -1923,6 +1923,7 @@ fn build_runtime_archive(
                 ("__tess_rt_write", "tess_rt_write"),
                 ("__tess_rt_unlink", "tess_rt_unlink"),
                 ("__tess_rt_rmdir", "tess_rt_rmdir"),
+                ("__tess_rt_mkdir", "tess_rt_mkdir"),
                 ("__tess_rt_getdents64", "tess_rt_getdents64"),
                 ("__tess_rt_error_buffer", "tess_rt_error_buffer"),
                 ("__tess_rt_error_default", "tess_rt_error_default"),

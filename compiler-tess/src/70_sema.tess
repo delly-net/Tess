@@ -1450,6 +1450,11 @@ impl Checker {
             name: "is_dir",
             info: simple_fn("is_dir", is_dir_params, ty::Ty::TBool),
         });
+        let mkdir_params: [ty::Ty] = [string_ty];
+        fs_fns.push(ModuleFn {
+            name: "mkdir",
+            info: simple_fn("mkdir", mkdir_params, result_unit),
+        });
         let remove_params: [ty::Ty] = [string_ty];
         fs_fns.push(ModuleFn {
             name: "remove",

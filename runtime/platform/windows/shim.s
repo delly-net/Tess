@@ -982,6 +982,32 @@ tess_rt_rmdir:
 	addq $56, %rsp
 	ret
 
+# tess_rt_mkdir(path) -> 0, or a negative errno.
+	.globl tess_rt_mkdir
+tess_rt_mkdir:
+	subq $56, %rsp
+	leaq tess_fs_wide(%rip), %rdx
+	movq $300, %r8
+	call tess_fs_ansi_to_wide
+	testl %eax, %eax
+	je .Lmkdir_inval
+	leaq tess_fs_wide(%rip), %rcx
+	xorl %edx, %edx
+	call CreateDirectoryW
+	testl %eax, %eax
+	je .Lmkdir_fail
+	xorl %eax, %eax
+	addq $56, %rsp
+	ret
+.Lmkdir_inval:
+	movq $-22, %rax
+	addq $56, %rsp
+	ret
+.Lmkdir_fail:
+	call tess_fs_error_code
+	addq $56, %rsp
+	ret
+
 # tess_rt_error_buffer() -> address of the 512-byte last-error buffer.
 	.globl tess_rt_error_buffer
 tess_rt_error_buffer:

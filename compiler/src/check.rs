@@ -692,6 +692,10 @@ impl Checker {
             simple_fn(vec![string.clone()], bool_ty.clone()),
         );
         fs.insert(
+            "mkdir".to_string(),
+            simple_fn(vec![string.clone()], result_unit.clone()),
+        );
+        fs.insert(
             "remove".to_string(),
             simple_fn(vec![string.clone()], result_unit.clone()),
         );

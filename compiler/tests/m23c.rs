@@ -2331,7 +2331,7 @@ fn bootstrap_std_fs_runs() {
     let compiler = bootstrap_compiler();
     let dir = temp_dir("std-fs-run");
     let source = std_fs_fixture();
-    let expected = "exists0 false\nexists1 true\nisdir false\nread hello\n\
+    let expected = "exists0 false\nexists1 true\nisdir false\nmkdir true\nread hello\n\
                     bytes 3\nlisted true\ngone false\n";
 
     let boot_dir = dir.join("boot");

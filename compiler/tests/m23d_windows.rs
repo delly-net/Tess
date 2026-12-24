@@ -154,9 +154,9 @@ fn set_plugin_mode(project: &Path, mode: &str) {
     fs::write(project.join("tess.toml"), updated).expect("write manifest");
 }
 
-/// `abi_mkdir` shells out to `cmd`, which needs a non-empty `PATH`. The test
-/// pre-creates every output directory so the empty-`PATH` build never leaves
-/// the compiler and cannot fall back to an external assembler or linker.
+/// `abi_mkdir` now creates directories natively (v0.6.8), so pre-creating the
+/// output directories is only a convenience for the empty-`PATH` plugin
+/// builds; the compiler no longer shells out to `cmd`.
 fn precreate_plugin_dirs(project: &Path) {
     fs::create_dir_all(
         project
@@ -626,7 +626,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.6.7.0"),
+        stage1_version.contains("0.6.8.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 

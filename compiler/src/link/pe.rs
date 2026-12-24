@@ -67,6 +67,7 @@ const IMPORT_DLL: &str = "kernel32.dll";
 /// Import allowlist mirrored from `runtime/platform/windows/kernel32.imports`.
 const KERNEL32_IMPORTS: &[&str] = &[
     "CloseHandle",
+    "CreateDirectoryW",
     "CreateFileW",
     "CreatePipe",
     "CreateProcessW",

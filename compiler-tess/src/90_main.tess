@@ -1458,13 +1458,15 @@ pub fn runtime_specs() -> [RuntimeSpec] {
         "__tess_array_buf_reserve", "__tess_array_sort",
         "__tess_rt_open", "__tess_rt_close", "__tess_rt_lseek", "__tess_rt_read",
         "__tess_rt_write", "__tess_rt_unlink", "__tess_rt_rmdir",
-        "__tess_rt_getdents64", "__tess_rt_error_buffer", "__tess_rt_error_default"];
+        "__tess_rt_mkdir", "__tess_rt_getdents64", "__tess_rt_error_buffer",
+        "__tess_rt_error_default"];
     var fs_t: [String] = ["tess_alloc", "tess_free", "tess_str_new",
         "tess_str_data", "tess_str_len", "tess_array_buf_new",
         "tess_array_buf_reserve", "tess_array_sort",
         "tess_rt_open", "tess_rt_close", "tess_rt_lseek", "tess_rt_read",
         "tess_rt_write", "tess_rt_unlink", "tess_rt_rmdir",
-        "tess_rt_getdents64", "tess_rt_error_buffer", "tess_rt_error_default"];
+        "tess_rt_mkdir", "tess_rt_getdents64", "tess_rt_error_buffer",
+        "tess_rt_error_default"];
     specs.push(runtime_spec("fs.tess", fs_s, fs_t));
 
     var cli_s: [String] = ["__tess_alloc", "__tess_array_buf_new", "__tess_str_new",
@@ -2940,28 +2942,33 @@ pub fn abi_check_command(manifest_path: String, json: Bool, digest: Bool) -> Int
     }
 }
 
+/// Create `dir` and any missing parents through the native `fs::mkdir`
+/// runtime primitive (v0.6.8). Directory creation no longer spawns `cmd` or
+/// `mkdir`, so it works with an empty/restricted `PATH` on every platform.
 pub fn abi_mkdir(dir: String) -> Unit {
-    if (fs::is_dir(dir) || dir == "") {
+    if (dir == "" || fs::is_dir(dir)) {
         return;
     }
-    var win_args: [String] = [];
-    win_args.push("/c");
-    win_args.push("mkdir");
-    win_args.push(dir);
-    match (process::run("cmd", win_args)) {
-        case ok(_) => {
-            if (fs::is_dir(dir)) {
-                return;
-            }
+    let chars = dir.chars();
+    var current = "";
+    var i = 0;
+    while (i < chars.len()) {
+        let ch = chars[i];
+        current = current + ch;
+        if (ch == "/" || ch == "\\") {
+            abi_mkdir_one(current);
         }
-        case err(_) => {}
+        i = i + 1;
     }
-    var unix_args: [String] = [];
-    unix_args.push("-p");
-    unix_args.push(dir);
-    // Absolute path: the default self-hosted build must work with an empty
-    // PATH (no external tool discovery).
-    match (process::run("/bin/mkdir", unix_args)) {
+    abi_mkdir_one(dir);
+    return;
+}
+
+fn abi_mkdir_one(dir: String) -> Unit {
+    if (fs::is_dir(dir)) {
+        return;
+    }
+    match (fs::mkdir(dir)) {
         case ok(_) => {}
         case err(_) => {}
     }

@@ -373,6 +373,14 @@ fn runtime_dir() -> PathBuf {
     repo_root().join("runtime")
 }
 
+fn runtime_archive() -> PathBuf {
+    let triple = tessrc::target::TargetSpec::host_triple();
+    runtime_dir()
+        .join("prebuilt")
+        .join(triple)
+        .join(if cfg!(windows) { "tessrt.lib" } else { "libtessrt.a" })
+}
+
 fn bootstrap_compiler(skip: &mut bool) -> Option<&'static Path> {
     static BUILT: OnceLock<Option<PathBuf>> = OnceLock::new();
     let built = BUILT.get_or_init(|| {
@@ -389,6 +397,7 @@ fn bootstrap_compiler(skip: &mut bool) -> Option<&'static Path> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
         command.arg("build").arg("-o").arg(&output).arg(&entry);
         command.env("TESS_RUNTIME_DIR", runtime_dir());
+        command.env("TESS_RUNTIME_ARCHIVE", runtime_archive());
         let result = memguard::output_limited(&mut command, cap).expect("run tessrc build");
         assert!(
             result.status.success(),
@@ -429,6 +438,7 @@ fn bootstrap_standalone_tlb_matches_reference() {
         .current_dir(&boot_dir)
         .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
         .env("TESS_RUNTIME_DIR", runtime_dir())
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
         .output()
         .expect("bootstrap standalone build");
     assert!(
@@ -466,5 +476,76 @@ fn bootstrap_standalone_tlb_matches_reference() {
         digest.stdout.is_empty(),
         "bootstrap self-check reported diagnostics:\n{}",
         String::from_utf8_lossy(&digest.stdout)
+    );
+}
+
+/// v0.6.8: static `.tlb` builds must unpack packaged sources without any
+/// external `cmd`/`mkdir` process. `PATH` is empty and `dist/` does not exist
+/// before the build, so directory creation has to go through the native
+/// runtime `mkdir` primitive.
+#[test]
+fn bootstrap_static_tlb_build_unpacks_with_empty_path() {
+    let mut skip = false;
+    let Some(compiler) = bootstrap_compiler(&mut skip) else {
+        eprintln!("skipped bootstrap_static_tlb_build_unpacks_with_empty_path: memory budget");
+        return;
+    };
+    if !native_backend_available() {
+        return;
+    }
+    let dir = temp_project("bootstrap-static-tlb", &plugin_fixture());
+    let standalone = Command::new(compiler)
+        .args(["build", "--plugin-mode=dynamic", "math/src/math.tess"])
+        .current_dir(&dir)
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_DIR", runtime_dir())
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("bootstrap standalone build");
+    assert!(
+        standalone.status.success(),
+        "bootstrap standalone tlb build failed: {}",
+        output_text(&standalone)
+    );
+    fs::write(
+        dir.join("tess.toml"),
+        "[package]\nname = \"host\"\nversion = \"0.3.0\"\n\n[build]\nplugin-mode = \"static\"\n\n\
+         [plugins.math]\ntlb = \"math/src/math.tlb\"\n",
+    )
+    .expect("write manifest");
+    assert!(!dir.join("dist").exists(), "dist/ must not exist before build");
+    let host = Command::new(compiler)
+        .arg("build")
+        .arg("host/src/main.tess")
+        .current_dir(&dir)
+        .env("PATH", "")
+        .env("TESS_AS", dir.join("missing-as"))
+        .env("TESS_CC", dir.join("missing-cc"))
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_DIR", runtime_dir())
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("bootstrap static tlb build");
+    assert!(
+        host.status.success(),
+        "bootstrap static tlb build failed: {}",
+        output_text(&host)
+    );
+    assert!(
+        dir.join("dist")
+            .join("math")
+            .join("src")
+            .join("math.tess")
+            .is_file(),
+        "unpacked plugin source missing"
+    );
+    let exe = dir
+        .join("host")
+        .join("src")
+        .join(format!("main{}", std::env::consts::EXE_SUFFIX));
+    let run = run_exe(&exe, &dir);
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
+        "3\nHello, 4!\n7\n"
     );
 }

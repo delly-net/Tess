@@ -202,6 +202,56 @@ fn std_fs_errors_report_runtime_message() {
 }
 
 #[test]
+fn std_fs_mkdir_creates_single_directory_and_reports_errors() {
+    let dir = temp_dir("mkdir");
+    let work = dir.join("work");
+    fs::create_dir_all(&work).expect("create work dir");
+    let source = dir.join("app.tess");
+    fs::write(
+        &source,
+        concat!(
+            "import std::fs;\n",
+            "\n",
+            "fn main() -> Result<Unit, Error> {\n",
+            "    fs::mkdir(\"newdir\")?;\n",
+            "    assert(fs::is_dir(\"newdir\"), \"newdir created\");\n",
+            "    var existing = \"\";\n",
+            "    match (fs::mkdir(\"newdir\")) {\n",
+            "        case ok(_) => {}\n",
+            "        case err(error) => { existing = error.message; }\n",
+            "    }\n",
+            "    assert(existing.len() > 0, \"existing dir reports an error\");\n",
+            "    var missing = \"\";\n",
+            "    match (fs::mkdir(\"newdir/missing/child\")) {\n",
+            "        case ok(_) => {}\n",
+            "        case err(error) => { missing = error.message; }\n",
+            "    }\n",
+            "    assert(missing.contains(\"No such file or directory\"), \"missing parent reports ENOENT\");\n",
+            "    fs::mkdir(\"newdir/child\")?;\n",
+            "    assert(fs::is_dir(\"newdir/child\"), \"child created\");\n",
+            "    fs::remove(\"newdir/child\")?;\n",
+            "    fs::remove(\"newdir\")?;\n",
+            "    print(\"mkdir-ok\\n\");\n",
+            "    return ok(());\n",
+            "}\n",
+        ),
+    )
+    .expect("write source");
+    let executable = dir.join("app.exe");
+    let output = build_program(&dir, &source, &executable);
+    assert!(
+        output.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let (code, stdout, stderr) = run_in(&executable, &work);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert_eq!(stdout, "mkdir-ok\n");
+}
+
+#[test]
 fn std_fs_build_is_deterministic() {
     let dir = temp_dir("deterministic");
     let source = dir.join("app.tess");

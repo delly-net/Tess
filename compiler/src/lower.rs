@@ -3510,7 +3510,7 @@ fn fs_call_receiver_result_type(
         ("read_text", 1) => "Result<String,Error>".to_string(),
         ("list_dir", 1) => "Result<[String],Error>".to_string(),
         ("write_text", 2) | ("write_bytes", 2) | ("copy", 2)
-        | ("remove", 1) => "Result<Unit,Error>".to_string(),
+        | ("mkdir", 1) | ("remove", 1) => "Result<Unit,Error>".to_string(),
         _ => String::new(),
     }
 }
@@ -12721,6 +12721,7 @@ impl<'a> Lowerer<'a> {
                 | "copy"
                 | "exists"
                 | "is_dir"
+                | "mkdir"
                 | "remove"
                 | "list_dir"
         ) {
@@ -12730,6 +12731,13 @@ impl<'a> Lowerer<'a> {
             .expr_ty(expr, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown call result type", expr.span))?;
         match function {
+            "mkdir" => {
+                self.expect_std_args(function, args, 1, expr.span)?;
+                let path = self.lower_expr(&args[0], Some(&MirTy::String))?;
+                let (data, len) = self.string_parts(path);
+                let status = self.call_value("tess_fs_mkdir", vec![data, len], MirTy::I64);
+                Ok(Some(self.finish_unit_result(result_ty, status, expr.span)?))
+            }
             "exists" | "is_dir" => {
                 self.expect_std_args(function, args, 1, expr.span)?;
                 let path = self.lower_expr(&args[0], Some(&MirTy::String))?;

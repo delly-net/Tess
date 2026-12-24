@@ -254,6 +254,8 @@ v0.6.7 起插件库不再要求 `main`：当输入 `.tess` 文件对应清单 `[
 
 自 v0.6.6 起插件编译先产出 `.mb`（MIR 二进制压缩容器），再打包为 `.tlb`（Tess 专用库，确定性 STORE zip，固定 1980-01-01 时间戳）：内含 `tlb.json`、`<别名>.tessabi.json`、`<别名>.h`、`plugin.mb` 以及 `src/` 下入口 `.tess` 与其模块图中全部相关源码；引用其它 `.tlb` 时仅在 `tlb.json` 的 `references` 中记录引用信息。宿主清单可用 `tlb = "dist/<别名>/<别名>.tlb"` 替代 `source`/`abi` 引用预构建库：`static`（单文件）编译解包 `.tlb` 内全部 `.tess` 源码组合编译为单个可执行文件；`dynamic`（非单文件）编译由 `.tlb` 中的 `plugin.mb` 生成 `.dll`/`.so` 再由主程序调用。损坏或不匹配目标的 `.tlb` 以 `E9007` 失败闭合，不落半成品。
 
+自 v0.6.8 起目录创建改用运行时原生 `std::fs.mkdir`（Windows 走 `CreateDirectoryW`，Linux 走 `mkdir(2)`），不再派生 `cmd`/`mkdir` 子进程；自举端 `tessc` 在空或受限 `PATH` 下也能正常解包 `.tlb` 源码并创建构建目录，不再受 `call "mkdir"` 外部命令解析影响。
+
 ### C ABI 示例：从 Rust、Python、C# 调用 Tess
 
 [`demo/clib/`](demo/clib/) 用 Tess 编写 `add`，由自举编译器构建为 cdylib，并由 Rust、Python、C# 三个消费端在运行时加载同一个库：

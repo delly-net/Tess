@@ -8,6 +8,8 @@ fn main() -> Result<Unit, Error> {
     fs::write_text(base, "hello")?;
     print(format("exists1 {}\n", fs::exists(base)));
     print(format("isdir {}\n", fs::is_dir(base)));
+    fs::mkdir("m23c_fs_dir")?;
+    print(format("mkdir {}\n", fs::is_dir("m23c_fs_dir")));
     let text = fs::read_text(base)?;
     print(format("read {}\n", text));
     let payload: [UInt8] = [65, 66, 67];
@@ -20,6 +22,7 @@ fn main() -> Result<Unit, Error> {
     fs::remove(base)?;
     fs::remove(duplicate)?;
     fs::remove(binary)?;
+    fs::remove("m23c_fs_dir")?;
     print(format("gone {}\n", fs::exists(base)));
     return ok(());
 }
