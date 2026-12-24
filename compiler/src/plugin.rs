@@ -74,6 +74,10 @@ pub struct PluginSpec {
     pub lib_path: Option<PathBuf>,
     /// Optional SHA-256 digest verified before dynamic loading (R1105).
     pub sha256: Option<String>,
+    /// Per-plugin output directory for the generated `.dll`/`.so` (v0.6.10).
+    pub output: Option<String>,
+    /// Host `[package] version` used in `<alias>.<version>.<ext>` (v0.6.10).
+    pub library_version: String,
     /// Static plugin source unit id, filled in after the module graph loads.
     pub static_unit: Option<u32>,
     /// Module key of the synthetic API module (set after graph loading).
@@ -340,6 +344,17 @@ pub fn load_plugins(
             tlb_display,
             lib_path,
             sha256: plugin.sha256.clone(),
+            output: plugin.output.clone().or_else(|| {
+                manifest
+                    .build
+                    .as_ref()
+                    .and_then(|build| build.plugin_output.clone())
+            }),
+            library_version: manifest
+                .package_version
+                .clone()
+                .filter(|version| !version.is_empty())
+                .unwrap_or_else(|| "0.0.0".to_string()),
             static_unit: None,
             api_key: api_key(&plugin.alias),
             source_key: source_key(&plugin.alias),

@@ -45,6 +45,7 @@ pub struct AbiPlugin {
     pub var tlb: String,
     pub var sha256: String,
     pub var mode: String,
+    pub var output: String,
     pub var line: Int,
 }
 
@@ -60,6 +61,7 @@ pub struct AbiManifest {
     pub var exports: [AbiExportEntry],
     pub var plugins: [AbiPlugin],
     pub var plugin_mode: String,
+    pub var plugin_output: String,
     pub var has_build: Bool,
 }
 
@@ -494,6 +496,13 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
         case some(e) => {
             if (e.value.starts_with("\"")) {
                 package_version = abi_unquote(e.value);
+                if (package_version == "" || package_version.contains("/")
+                    || package_version.contains("\\") || package_version.contains("..")) {
+                    diags.push(abi_error("E9004",
+                        "`[package] version` `" + package_version
+                            + "` must not contain path separators or `..`",
+                        e.line, e.col));
+                }
             }
         }
         case none => {}
@@ -551,6 +560,7 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
 
     // `[build]` defaults (M12B).
     var plugin_mode = "";
+    var plugin_output = "";
     var has_build = false;
     t = 0;
     while (t < tables.len()) {
@@ -558,6 +568,18 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
             has_build = true;
         }
         t = t + 1;
+    }
+    // v0.6.10: reject unknown `[build]` keys, mirroring the Rust E9004.
+    var bk = 0;
+    while (bk < entries.len()) {
+        if (entries[bk].table == "build") {
+            let k = entries[bk].key;
+            if (k != "plugin-mode" && k != "plugin-output") {
+                diags.push(abi_error("E9004", "unknown key `" + k + "` in `[build]`",
+                    entries[bk].line, entries[bk].col));
+            }
+        }
+        bk = bk + 1;
     }
     match (abi_find_entry(entries, "build", "plugin-mode")) {
         case some(e) => { plugin_mode = abi_unquote(e.value); }
@@ -567,6 +589,21 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
         diags.push(abi_error("E9008",
             "`[build] plugin-mode` must be `dynamic` or `static`, found `" + plugin_mode + "`",
             0, 0));
+    }
+    match (abi_find_entry(entries, "build", "plugin-output")) {
+        case some(e) => {
+            if (e.value.starts_with("\"")) {
+                plugin_output = abi_unquote(e.value);
+                if (plugin_output == "" || plugin_output.starts_with("/")
+                    || plugin_output.starts_with("\\") || plugin_output.contains("..")) {
+                    diags.push(abi_error("E9007",
+                        "`[build] plugin-output` `" + plugin_output
+                            + "` must be a relative directory that does not escape its directory",
+                        e.line, e.col));
+                }
+            }
+        }
+        case none => {}
     }
 
     // Plugin sections.
@@ -583,6 +620,7 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
                 tlb: "",
                 sha256: "",
                 mode: "",
+                output: "",
                 line: table_lines[t],
             });
         }
@@ -598,7 +636,7 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
             if (entries[ek].table == table_name) {
                 let k = entries[ek].key;
                 if (k != "abi" && k != "source" && k != "tlb" && k != "sha256"
-                    && k != "mode") {
+                    && k != "mode" && k != "output") {
                     diags.push(abi_error("E9004",
                         "unknown key `" + k + "` in `[" + table_name + "]`",
                         entries[ek].line, entries[ek].col));
@@ -624,6 +662,22 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
         }
         match (abi_find_entry(entries, table_name, "mode")) {
             case some(e) => { plugins[t].mode = abi_unquote(e.value); }
+            case none => {}
+        }
+        match (abi_find_entry(entries, table_name, "output")) {
+            case some(e) => {
+                if (e.value.starts_with("\"")) {
+                    plugins[t].output = abi_unquote(e.value);
+                    if (plugins[t].output == "" || plugins[t].output.starts_with("/")
+                        || plugins[t].output.starts_with("\\")
+                        || plugins[t].output.contains("..")) {
+                        diags.push(abi_error("E9007",
+                            "plugin `" + plugins[t].alias + "` `output` `" + plugins[t].output
+                                + "` must be a relative directory that does not escape its directory",
+                            e.line, e.col));
+                    }
+                }
+            }
             case none => {}
         }
         t = t + 1;
@@ -681,6 +735,7 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
         exports: export_entries,
         plugins: plugins,
         plugin_mode: plugin_mode,
+        plugin_output: plugin_output,
         has_build: has_build,
     };
 }

@@ -83,10 +83,7 @@ fn exe(dir: &Path, stem: &str) -> PathBuf {
 }
 
 fn so_path(dir: &Path) -> PathBuf {
-    dir.join("dist")
-        .join("math")
-        .join("x86_64-unknown-linux-gnu")
-        .join("math.so")
+    dir.join("host").join("src").join("math.0.3.0.so")
 }
 
 fn text(output: &Output) -> String {
@@ -208,12 +205,7 @@ fn plugin_error_codes_round_trip() {
         "R1101 build failed: {}",
         stderr(&build)
     );
-    let _ = fs::remove_dir_all(
-        missing
-            .join("dist")
-            .join("math")
-            .join("x86_64-unknown-linux-gnu"),
-    );
+    let _ = fs::remove_file(so_path(&missing));
     assert_eq!(
         text(&run_exe(&exe(&missing, "catch"), &missing)),
         "code=1101\n"

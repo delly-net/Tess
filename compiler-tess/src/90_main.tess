@@ -2665,7 +2665,14 @@ pub fn main() -> Unit {
             cli::exit(2);
             return;
         }
-        var setup = plugin_setup(manifest_path, manifest != "", plugin_mode, json, digest, roots, link_args, emit_asm, true);
+        var host_output = output;
+        if (host_output == "") {
+            host_output = default_output_for_target(path, host_target_triple());
+        } else {
+            host_output = with_exe_for_target(host_output, host_target_triple());
+        }
+        let host_output_dir = path::dirname(host_output);
+        var setup = plugin_setup(manifest_path, manifest != "", plugin_mode, json, digest, roots, link_args, emit_asm, true, host_output_dir);
         if (setup.status != 0) {
             cli::exit(setup.status);
             return;
@@ -2699,7 +2706,7 @@ pub fn main() -> Unit {
             cli::exit(2);
             return;
         }
-        var run_setup = plugin_setup(manifest_path, manifest != "", plugin_mode, json, digest, roots, link_args, emit_asm, true);
+        var run_setup = plugin_setup(manifest_path, manifest != "", plugin_mode, json, digest, roots, link_args, emit_asm, true, "");
         if (run_setup.status != 0) {
             cli::exit(run_setup.status);
             return;
@@ -2769,7 +2776,7 @@ pub fn main() -> Unit {
     }
     var check_setup = plugin_setup_empty();
     if (!syntax_only) {
-        check_setup = plugin_setup(manifest_path, manifest != "", "", json, digest, roots, link_args, false, false);
+        check_setup = plugin_setup(manifest_path, manifest != "", "", json, digest, roots, link_args, false, false, "");
         if (check_setup.status != 0) {
             cli::exit(check_setup.status);
             return;
@@ -3101,6 +3108,7 @@ pub fn plugin_contract_manifest(spec: abi::AbiPluginSpec) -> abi::AbiManifest {
         exports: entries,
         plugins: plugins,
         plugin_mode: "",
+        plugin_output: "",
         has_build: false,
     };
 }
@@ -3423,7 +3431,8 @@ fn plugin_finish_shared(lib_path: String, asm_text: String, emit_asm: Bool,
 /// cdylib build). Linux writes ELF64 `.so`, Windows writes COFF/PE32+ `.dll`.
 /// Writes the header and `.tessabi.json`, optionally `<alias>.s`, and returns
 /// the generated contract hash/version so the host bridge uses fresh values.
-pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: mods::ModStdRoots,
+pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, lib_path: String,
+    roots: mods::ModStdRoots,
     json: Bool, digest: Bool, link_args: [String], emit_asm: Bool,
     ref_aliases: [String], ref_paths: [String], ref_hashes: [String]) -> PluginLibBuild {
     let keep_hash = spec.contract.hash;
@@ -3488,10 +3497,9 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
     let artifacts = abi::abi_generate(manifest, exports, structs, target);
     let dist = plugin_join(manifest_dir, "dist");
     let lib_dir = path::join(dist, spec.alias);
-    let target_dir = path::join(lib_dir, target);
     abi_mkdir(dist);
     abi_mkdir(lib_dir);
-    abi_mkdir(target_dir);
+    abi_mkdir(path::dirname(lib_path));
     let abi_header_path = path::join(dist, "tess_abi.h");
     let header_path = path::join(lib_dir, spec.alias + ".h");
     let json_path = path::join(lib_dir, spec.alias + ".tessabi.json");
@@ -3504,7 +3512,6 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
     if (!abi_write(json_path, artifacts.manifest_json)) {
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
     }
-    let lib_path = path::join(target_dir, spec.alias + "." + abi_library_ext());
     let lowered = lower::lower_program_with_lines(loaded.graph.lowered, target,
         graph_line_units(loaded.graph));
     if (!lowered.succeeded) {
@@ -3630,6 +3637,7 @@ pub fn plugin_setup(
     link_args: [String],
     emit_asm: Bool,
     build_libs: Bool,
+    host_output_dir: String,
 ) -> PluginHostSetup {
     var setup = plugin_setup_empty();
     var path_text = manifest_path;
@@ -3777,8 +3785,29 @@ pub fn plugin_setup(
         var lib_path = "";
         if (mode == "dynamic") {
             if (source_path != "" || item.tlb != "") {
-                lib_path = plugin_join(manifest_dir, "dist/" + item.alias + "/"
-                    + host_target_triple() + "/" + item.alias + "." + abi_library_ext());
+                // v0.6.10: `<alias>.<version>.<ext>`; directory priority is
+                // plugin `output` / `[build] plugin-output`, then the main
+                // program's directory for `build`, then the legacy
+                // `dist/<alias>/<target>/` layout (for `run`).
+                var version = manifest.package_version;
+                if (version == "") {
+                    version = "0.0.0";
+                }
+                var lib_name = item.alias + "." + version + "." + abi_library_ext();
+                var configured = item.output;
+                if (configured == "") {
+                    configured = manifest.plugin_output;
+                }
+                if (configured != "") {
+                    lib_path = plugin_join(plugin_join(manifest_dir, configured), lib_name);
+                } else if (host_output_dir != "" && host_output_dir != ".") {
+                    lib_path = plugin_join(host_output_dir, lib_name);
+                } else if (host_output_dir != "") {
+                    lib_path = lib_name;
+                } else {
+                    lib_path = plugin_join(manifest_dir, "dist/" + item.alias + "/"
+                        + host_target_triple() + "/" + lib_name);
+                }
             }
         }
         var spec = abi::AbiPluginSpec {
@@ -3834,8 +3863,8 @@ pub fn plugin_setup(
             }
             var lib = PluginLibBuild { built: false, hash: "", abi_version: 0 };
             if (source_path != "") {
-                lib = plugin_build_lib(spec, manifest_dir, roots, json, digest, link_args,
-                    emit_asm, ref_aliases, ref_paths, ref_hashes);
+                lib = plugin_build_lib(spec, manifest_dir, lib_path, roots, json, digest,
+                    link_args, emit_asm, ref_aliases, ref_paths, ref_hashes);
             } else if (item.tlb != "") {
                 let dist_dir = plugin_join(manifest_dir, "dist/" + item.alias);
                 abi_mkdir(plugin_join(manifest_dir, "dist"));
@@ -4310,7 +4339,7 @@ pub fn plugin_library_build_command(path: String, manifest_path: String,
             eprintln("tessc: E4020: standalone plugin library builds require `--plugin-mode=dynamic`");
             return 2;
         }
-        var setup = plugin_setup(path_text, true, cli_mode, json, digest, roots, [], false, false);
+        var setup = plugin_setup(path_text, true, cli_mode, json, digest, roots, [], false, false, "");
         if (setup.status != 0) {
             return setup.status;
         }

@@ -570,6 +570,8 @@ pub struct PluginSection {
     /// Reserved optional file digest for dynamic loading (R1105).
     pub sha256: Option<String>,
     pub mode: Option<String>,
+    /// Per-plugin output directory for the generated `.dll`/`.so` (v0.6.10).
+    pub output: Option<String>,
     pub span: Span,
 }
 
@@ -577,6 +579,8 @@ pub struct PluginSection {
 pub struct BuildSection {
     /// `[build] plugin-mode`; `dynamic` or `static`.
     pub plugin_mode: Option<String>,
+    /// Default output directory for generated plugin `.dll`/`.so` (v0.6.10).
+    pub plugin_output: Option<String>,
     pub span: Span,
 }
 
@@ -623,6 +627,25 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
     if let Some(package) = find_table(&doc, "package") {
         manifest.package_name = string_entry(package, "name");
         manifest.package_version = string_entry(package, "version");
+        if let Some(version) = &manifest.package_version {
+            if version.is_empty()
+                || version.contains('/')
+                || version.contains('\\')
+                || version.contains("..")
+            {
+                diagnostics.push(AbiDiagnostic::source(
+                    Diagnostic::error(
+                        "E9004",
+                        format!(
+                            "`[package] version` `{version}` must not contain path separators or `..`"
+                        ),
+                        package.span,
+                    ),
+                    file,
+                    source,
+                ));
+            }
+        }
         if manifest.package_name.is_none()
             && !diagnostics.iter().any(|d| d.diagnostic.code == "E9004")
         {
@@ -719,7 +742,7 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
     // `[build]` (M12B): project default plugin build mode.
     if let Some(build) = find_table(&doc, "build") {
         for entry in &build.entries {
-            if entry.key != "plugin-mode" {
+            if !matches!(entry.key.as_str(), "plugin-mode" | "plugin-output") {
                 diagnostics.push(AbiDiagnostic::source(
                     Diagnostic::error(
                         "E9004",
@@ -747,8 +770,29 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                 ));
             }
         }
+        let plugin_output = string_entry(build, "plugin-output");
+        if let Some(output) = &plugin_output {
+            if output.is_empty()
+                || output.starts_with('/')
+                || output.starts_with('\\')
+                || output.contains("..")
+            {
+                diagnostics.push(AbiDiagnostic::source(
+                    Diagnostic::error(
+                        "E9007",
+                        format!(
+                            "`[build] plugin-output` `{output}` must be a relative directory that does not escape its directory"
+                        ),
+                        build.span,
+                    ),
+                    file,
+                    source,
+                ));
+            }
+        }
         manifest.build = Some(BuildSection {
             plugin_mode,
+            plugin_output,
             span: build.span,
         });
     }
@@ -760,7 +804,7 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                 for entry in &table.entries {
                     if !matches!(
                         entry.key.as_str(),
-                        "abi" | "source" | "tlb" | "mode" | "sha256"
+                        "abi" | "source" | "tlb" | "mode" | "sha256" | "output"
                     ) {
                         diagnostics.push(AbiDiagnostic::source(
                             Diagnostic::error(
@@ -813,6 +857,26 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                         ));
                     }
                 }
+                let output_path = string_entry(table, "output");
+                if let Some(output) = &output_path {
+                    if output.is_empty()
+                        || output.starts_with('/')
+                        || output.starts_with('\\')
+                        || output.contains("..")
+                    {
+                        diagnostics.push(AbiDiagnostic::source(
+                            Diagnostic::error(
+                                "E9007",
+                                format!(
+                                    "plugin `{alias}` `output` `{output}` must be a relative directory that does not escape its directory"
+                                ),
+                                table.span,
+                            ),
+                            file,
+                            source,
+                        ));
+                    }
+                }
                 manifest.plugins.push(PluginSection {
                     alias: alias.to_string(),
                     abi: string_entry(table, "abi"),
@@ -820,6 +884,7 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                     tlb: tlb_path,
                     sha256: string_entry(table, "sha256"),
                     mode: string_entry(table, "mode"),
+                    output: output_path,
                     span: table.span,
                 });
             } else {

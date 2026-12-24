@@ -225,11 +225,13 @@ version = "0.3.0"
 
 [build]
 plugin-mode = "dynamic"            # CLI `--plugin-mode` overrides this
+plugin-output = "out/plugins"      # v0.6.10: optional plugin dll/so output directory
 
 [plugins.math]
 abi = "dist/math/math.tessabi.json"  # required in both modes (optional when `tlb` is used)
 source = "plugins/math/src/math.tess" # required for static, optional for dynamic auto-build
 tlb = "dist/math/math.tlb"            # v0.6.7: dynamic references `.tlb` archives only
+output = "out/math"                   # v0.6.10: optional per-plugin override
 ```
 
 ```tess
@@ -255,6 +257,8 @@ The compiler rebuilds the `plugin::<alias>` call surface from `.tessabi.json`, s
 Since v0.6.6 plugins compile to `.mb` (the binary compressed MIR container) first and are packed into a `.tlb` Tess Library archive (deterministic STORE zip with a fixed 1980-01-01 timestamp): `tlb.json`, `<alias>.tessabi.json`, `<alias>.h`, `plugin.mb`, and every source file under `src/` (the entry `.tess` plus all modules from its module graph); dependencies on other `.tlb` files are recorded under `references` in `tlb.json`. A host manifest may reference a prebuilt archive via `tlb = "dist/<alias>/<alias>.tlb"` instead of `source`/`abi`: single-file (`static`) builds unpack all `.tess` sources from the archive and compile them together into one executable, while multi-file (`dynamic`) builds turn the archive's `plugin.mb` into the `.dll`/`.so` loaded by the host. Corrupt or target-mismatched archives fail closed with `E9007` and write no partial artifact.
 
 Since v0.6.9 dynamic plugin and shared-library builds forward declared `extern [ "library" ] fn` imports to `tess-link` (`--allow-import` / `--allow-import-from`). Source builds read them from the module graph AST; `.tlb`-only rebuilds collect them from the packaged `.tess` sources, so existing archives whose plugins call platform or third-party DLL/SO symbols (for example `ws2_32.dll` or `kernel32.dll` `GetProcessHeap`) link without `undefined symbol`.
+
+Since v0.6.10 dynamic plugin shared libraries are named `<alias>.<version>.<ext>` (`<version>` from `[package] version`, default `0.0.0`). `[build] plugin-output` sets a global output directory and `[plugins.<alias>] output` overrides it per plugin (both relative to `tess.toml`; absolute paths and `..` fail with `E9007`). Without configuration `build` writes the library next to the main program (`-o` or the default `<source stem>.exe` path), while `run` keeps `dist/<alias>/<target>/`; a configured directory also applies to `run`. Package metadata (`<alias>.h`, `<alias>.tessabi.json`, `<alias>.tlb`, `tess_abi.h`) stays under `dist/`.
 
 Since v0.6.8 directory creation uses the native `std::fs.mkdir` runtime primitive (`CreateDirectoryW` on Windows, `mkdir(2)` on Linux) instead of spawning `cmd`/`mkdir`. Self-hosted `tessc` therefore unpacks `.tlb` sources and writes build directories even with an empty or restricted `PATH`, and no longer depends on `call "mkdir"` resolving an external tool.
 

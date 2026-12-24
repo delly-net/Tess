@@ -160,7 +160,12 @@ fn dynamic_missing_library_after_build_reports_r1101() {
     assert!(build.status.success(), "dynamic build failed");
     let run = run_exe(&exe(&dir, "catch"), &dir);
     assert_eq!(text(&run), "ok\n");
-    let _ = fs::remove_dir_all(dir.join("dist"));
+    let ext = if cfg!(windows) { "dll" } else { "so" };
+    let _ = fs::remove_file(
+        dir.join("host")
+            .join("src")
+            .join(format!("math.0.3.0.{ext}")),
+    );
     let run = run_exe(&exe(&dir, "catch"), &dir);
     assert_eq!(text(&run), "code=1101\n");
 }

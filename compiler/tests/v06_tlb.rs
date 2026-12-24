@@ -92,6 +92,13 @@ fn tlb_of(dir: &Path) -> PathBuf {
     dir.join("dist").join("math").join("math.tlb")
 }
 
+/// v0.6.10: default dynamic plugin library next to the main program.
+fn plugin_lib(dir: &Path) -> PathBuf {
+    dir.join("host")
+        .join("src")
+        .join(format!("math.0.3.0.{}", if cfg!(windows) { "dll" } else { "so" }))
+}
+
 fn set_mode(dir: &Path, mode: &str) {
     let manifest = fs::read_to_string(manifest_path(dir))
         .expect("manifest")
@@ -218,6 +225,11 @@ fn dynamic_build_emits_deterministic_tlb_archive() {
     assert_eq!(first, second, "tlb archive is not deterministic");
 
     // The package still produces the shared library used by the dynamic host.
+    assert!(
+        plugin_lib(&dir).is_file(),
+        "plugin shared library missing at {}",
+        plugin_lib(&dir).display()
+    );
     assert!(dir.join("dist").join("math").exists());
     let run = run_exe(&exe(&dir, "main"), &dir);
     assert!(run.status.success(), "run failed");
@@ -278,8 +290,7 @@ fn dynamic_build_generates_shared_library_from_tlb_mb() {
     use_tlb_only(&dir);
     // Remove the previously built shared library so the rebuild must recreate
     // it from the archive's `plugin.mb`.
-    let target_dir = dir.join("dist").join("math").join(tessrc_target_triple());
-    let _ = fs::remove_dir_all(&target_dir);
+    let _ = fs::remove_file(plugin_lib(&dir));
     let _ = fs::remove_file(exe(&dir, "main"));
     let dynamic_build = tessrc(
         &dir,
@@ -291,11 +302,7 @@ fn dynamic_build_generates_shared_library_from_tlb_mb() {
         String::from_utf8_lossy(&dynamic_build.stderr)
     );
     assert!(
-        target_dir.join(format!(
-            "math.{}",
-            if cfg!(windows) { "dll" } else { "so" }
-        ))
-        .is_file(),
+        plugin_lib(&dir).is_file(),
         "shared library was not rebuilt from plugin.mb"
     );
     let run = run_exe(&exe(&dir, "main"), &dir);

@@ -61,6 +61,21 @@ fn exe(dir: &Path, stem: &str) -> PathBuf {
         .join(format!("{stem}{}", std::env::consts::EXE_SUFFIX))
 }
 
+/// v0.6.10: dynamic plugin libraries default to the main program's directory
+/// and are named `<alias>.<version>.<ext>` from `[package] version`.
+fn plugin_lib(dir: &Path) -> PathBuf {
+    let ext = if cfg!(windows) {
+        "dll"
+    } else if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
+    dir.join("host")
+        .join("src")
+        .join(format!("math.0.3.0.{ext}"))
+}
+
 fn text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n")
 }
@@ -90,17 +105,12 @@ fn dynamic_plugin_calls_and_auto_builds() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        dir.join("dist")
-            .join("math")
-            .join(if cfg!(windows) {
-                "x86_64-pc-windows-msvc"
-            } else if cfg!(target_os = "macos") {
-                "aarch64-apple-darwin"
-            } else {
-                "x86_64-unknown-linux-gnu"
-            })
-            .exists(),
-        "auto-built plugin directory"
+        plugin_lib(&dir).is_file(),
+        "auto-built plugin library next to main program"
+    );
+    assert!(
+        dir.join("dist").join("math").join("math.tlb").is_file(),
+        "plugin package artifacts stay under dist/"
     );
     let run = run_exe(&exe(&dir, "main"), &dir);
     assert_eq!(text(&run), "3\nHello, 4!\n7\n");
@@ -156,14 +166,7 @@ fn missing_library_reports_r1101() {
         &["build", "--manifest", "tess.toml", "host/src/catch.tess"],
     );
     assert!(build.status.success(), "build failed");
-    let target = if cfg!(windows) {
-        "x86_64-pc-windows-msvc"
-    } else if cfg!(target_os = "macos") {
-        "aarch64-apple-darwin"
-    } else {
-        "x86_64-unknown-linux-gnu"
-    };
-    let _ = fs::remove_dir_all(dir.join("dist").join("math").join(target));
+    let _ = fs::remove_file(plugin_lib(&dir));
     let run = run_exe(&exe(&dir, "catch"), &dir);
     assert_eq!(text(&run), "code=1101\n");
 }
@@ -260,13 +263,6 @@ fn dynlib_inspection_api() {
         return;
     }
     let dir = temp_project("dynlib");
-    let target = if cfg!(windows) {
-        "x86_64-pc-windows-msvc"
-    } else if cfg!(target_os = "macos") {
-        "aarch64-apple-darwin"
-    } else {
-        "x86_64-unknown-linux-gnu"
-    };
     let ext = if cfg!(windows) {
         "dll"
     } else if cfg!(target_os = "macos") {
@@ -275,7 +271,7 @@ fn dynlib_inspection_api() {
         "so"
     };
     let source = format!(
-        "import std::dynlib;\n\nfn main() -> Result<Unit, Error> {{\n    var module = dynlib::open(\"dist/math/{target}/math.{ext}\")?;\n    let version = dynlib::abi_version(&module)?;\n    print(format(\"{{}}\\n\", version));\n    let has = dynlib::has_symbol(&module, \"tess_math_add\")?;\n    if (has) {{\n        print(\"has\\n\");\n    }}\n    dynlib::close(&var module);\n    return ok(());\n}}\n"
+        "import std::dynlib;\n\nfn main() -> Result<Unit, Error> {{\n    var module = dynlib::open(\"host/src/math.0.3.0.{ext}\")?;\n    let version = dynlib::abi_version(&module)?;\n    print(format(\"{{}}\\n\", version));\n    let has = dynlib::has_symbol(&module, \"tess_math_add\")?;\n    if (has) {{\n        print(\"has\\n\");\n    }}\n    dynlib::close(&var module);\n    return ok(());\n}}\n"
     );
     fs::write(dir.join("host/src/dynlib.tess"), source).expect("write dynlib source");
     let main_build = tessrc(

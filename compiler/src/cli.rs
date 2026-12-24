@@ -556,11 +556,7 @@ fn load_plugin_defs(options: &Options) -> Result<LoadedPlugins, String> {
                             format!("cannot read {}: {err}", tlb_path.display())
                         })?;
                         let archive = crate::tlb::unpack_tlb(&bytes)?;
-                        let dist_root = options
-                            .output
-                            .clone()
-                            .unwrap_or_else(|| manifest_dir.join("dist"));
-                        let extract_dir = dist_root.join(&spec.alias).join("src");
+                        let extract_dir = manifest_dir.join("dist").join(&spec.alias).join("src");
                         let entry = crate::tlb::extract_sources(&archive, &extract_dir)?;
                         static_display = Some(entry.to_string_lossy().to_string());
                         static_path = Some(entry);
@@ -1188,6 +1184,7 @@ fn prepare_plugins(
     checked: &mut CheckedProgram,
     options: &Options,
     roots: &module::StdlibRoots,
+    main_output: Option<&Path>,
 ) -> Result<u8, String> {
     let Some(mode) = checked.plugins.mode else {
         return Ok(0);
@@ -1210,15 +1207,36 @@ fn prepare_plugins(
         }
         let alias = checked.plugins.specs[index].alias.clone();
         let contract = checked.plugins.specs[index].contract.clone();
-        let dist_root = options
-            .output
-            .clone()
-            .unwrap_or_else(|| manifest_dir.join("dist"));
+        let configured_output = checked.plugins.specs[index].output.clone();
+        let library_version = checked.plugins.specs[index].library_version.clone();
+        // v0.6.10: package metadata (`.h`, `.tessabi.json`, `.tlb`,
+        // `tess_abi.h`) always stays under `dist/`.
+        let dist_root = manifest_dir.join("dist");
         let package_dir = dist_root.join(&alias);
-        let lib_dir = package_dir.join(target);
+        let lib_name = format!(
+            "{}.{}.{}",
+            alias,
+            library_version,
+            crate::plugin::library_ext()
+        );
+        // Output directory priority: per-plugin `output` / `[build]
+        // plugin-output`, then the main program's directory for `build`, then
+        // the legacy `dist/<alias>/<target>/` layout for `run`.
+        let lib_dir = if let Some(dir) = &configured_output {
+            manifest_dir.join(dir)
+        } else if let Some(main) = main_output {
+            match main.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                _ => PathBuf::from("."),
+            }
+        } else {
+            package_dir.join(target)
+        };
+        fs::create_dir_all(&package_dir)
+            .map_err(|err| format!("cannot create {}: {err}", package_dir.display()))?;
         fs::create_dir_all(&lib_dir)
             .map_err(|err| format!("cannot create {}: {err}", lib_dir.display()))?;
-        let lib_path = lib_dir.join(format!("{}.{}", alias, crate::plugin::library_ext()));
+        let lib_path = lib_dir.join(&lib_name);
 
         let mut plugin_options = CodegenOptions {
             debug: options.debug,
@@ -1589,7 +1607,7 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
             target.triple
         ));
     }
-    let plugin_status = prepare_plugins(&mut checked, options, &roots)?;
+    let plugin_status = prepare_plugins(&mut checked, options, &roots, Some(&output))?;
     if plugin_status != 0 {
         return Ok(plugin_status);
     }
@@ -2438,7 +2456,7 @@ fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
     let Some(mut checked) = load_and_check(&source_path, options, &roots)? else {
         return Ok(1);
     };
-    let plugin_status = prepare_plugins(&mut checked, options, &roots)?;
+    let plugin_status = prepare_plugins(&mut checked, options, &roots, None)?;
     if plugin_status != 0 {
         return Ok(plugin_status);
     }

@@ -158,13 +158,10 @@ fn set_plugin_mode(project: &Path, mode: &str) {
 /// output directories is only a convenience for the empty-`PATH` plugin
 /// builds; the compiler no longer shells out to `cmd`.
 fn precreate_plugin_dirs(project: &Path) {
-    fs::create_dir_all(
-        project
-            .join("dist")
-            .join("math")
-            .join("x86_64-pc-windows-msvc"),
-    )
-    .expect("create plugin dist dir");
+    fs::create_dir_all(project.join("host").join("src"))
+        .expect("create plugin output dir");
+    fs::create_dir_all(project.join("dist").join("math"))
+        .expect("create plugin dist dir");
 }
 
 fn bootstrap_build(
@@ -233,7 +230,7 @@ fn read(path: &Path, what: &str) -> Vec<u8> {
 /// `\\?\C:\...` verbatim name, while the bootstrap keeps the manifest-derived
 /// `C:\...` path; both are the same file, so only this literal differs.
 fn normalize_plugin_path(asm: &str) -> (String, usize) {
-    const MATH_DLL: &str = "109, 97, 116, 104, 46, 100, 108, 108";
+    const MATH_DLL: &str = "109, 97, 116, 104, 46, 48, 46, 51, 46, 48, 46, 100, 108, 108";
     let mut replaced = 0;
     let normalized = asm
         .lines()
@@ -252,10 +249,9 @@ fn normalize_plugin_path(asm: &str) -> (String, usize) {
 
 fn plugin_dll(project: &Path) -> PathBuf {
     project
-        .join("dist")
-        .join("math")
-        .join("x86_64-pc-windows-msvc")
-        .join("math.dll")
+        .join("host")
+        .join("src")
+        .join("math.0.3.0.dll")
 }
 
 #[test]
@@ -626,7 +622,7 @@ fn bootstrap_stage2_and_stage3_reach_fixed_point() {
     assert_eq!(stage1_version, version(&paths.stage2));
     assert_eq!(stage1_version, version(&paths.stage3));
     assert!(
-        stage1_version.contains("0.6.9.0"),
+        stage1_version.contains("0.6.10.0"),
         "unexpected bootstrap version: {stage1_version:?}"
     );
 
