@@ -549,3 +549,147 @@ fn bootstrap_static_tlb_build_unpacks_with_empty_path() {
         "3\nHello, 4!\n7\n"
     );
 }
+
+fn extprobe_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("plugins")
+        .join("extprobe")
+}
+
+/// Select the host platform's extprobe entry source (default libc/kernel32
+/// `extern fn` plus a named third-party library `extern "..." fn`).
+fn install_extprobe_source(dir: &Path) {
+    let name = if cfg!(windows) {
+        "extprobe_windows.tess"
+    } else {
+        "extprobe_linux.tess"
+    };
+    let source = fs::read_to_string(dir.join("extprobe").join("src").join(name))
+        .expect("read extprobe platform source");
+    fs::write(dir.join("extprobe").join("src").join("extprobe.tess"), source)
+        .expect("write extprobe entry source");
+}
+
+fn extprobe_tlb_manifest() -> &'static str {
+    "[package]\nname = \"host\"\nversion = \"0.3.0\"\n\n[build]\nplugin-mode = \"dynamic\"\n\n\
+     [plugins.extprobe]\ntlb = \"extprobe/src/extprobe.tlb\"\n"
+}
+
+fn assert_host_prints_true(dir: &Path, output: &Output) {
+    assert!(
+        output.status.success(),
+        "host build failed: {}",
+        output_text(output)
+    );
+    let exe = dir.join("host").join("src").join(format!(
+        "main{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let run = run_exe(&exe, dir);
+    assert!(
+        run.status.success(),
+        "host run failed: {}",
+        output_text(&run)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
+        "true"
+    );
+}
+
+/// v0.6.9: dynamic plugin builds must forward `extern [ "library" ] fn`
+/// declarations to `tess-link` for both `source` and `tlb` references.
+#[test]
+fn dynamic_plugin_links_declared_extern_libraries() {
+    if !native_backend_available() {
+        return;
+    }
+    let source_dir = temp_project("ext-source", &extprobe_fixture());
+    install_extprobe_source(&source_dir);
+    let source_host = tessrc(&source_dir, &["build", "host/src/main.tess"]);
+    assert_host_prints_true(&source_dir, &source_host);
+
+    let tlb_dir = temp_project("ext-tlb", &extprobe_fixture());
+    install_extprobe_source(&tlb_dir);
+    let standalone = tessrc(
+        &tlb_dir,
+        &["build", "--plugin-mode=dynamic", "extprobe/src/extprobe.tess"],
+    );
+    assert!(
+        standalone.status.success(),
+        "standalone extprobe tlb build failed: {}",
+        output_text(&standalone)
+    );
+    assert!(
+        tlb_dir
+            .join("extprobe")
+            .join("src")
+            .join("extprobe.tlb")
+            .is_file(),
+        "extprobe.tlb missing"
+    );
+    fs::write(tlb_dir.join("tess.toml"), extprobe_tlb_manifest())
+        .expect("write tlb manifest");
+    let tlb_host = tessrc(&tlb_dir, &["build", "host/src/main.tess"]);
+    assert_host_prints_true(&tlb_dir, &tlb_host);
+}
+
+/// v0.6.9: the self-hosted bootstrap compiler must also forward declared
+/// `extern` imports when rebuilding a dynamic plugin from `.tlb` (or source).
+#[test]
+fn bootstrap_dynamic_plugin_links_declared_extern_libraries() {
+    let mut skip = false;
+    let Some(compiler) = bootstrap_compiler(&mut skip) else {
+        eprintln!("skipped bootstrap_dynamic_plugin_links_declared_extern_libraries: memory budget");
+        return;
+    };
+    if !native_backend_available() {
+        return;
+    }
+
+    let source_dir = temp_project("boot-ext-source", &extprobe_fixture());
+    install_extprobe_source(&source_dir);
+    let source_host = Command::new(compiler)
+        .arg("build")
+        .arg("host/src/main.tess")
+        .current_dir(&source_dir)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_DIR", runtime_dir())
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("bootstrap source plugin build");
+    assert_host_prints_true(&source_dir, &source_host);
+
+    let tlb_dir = temp_project("boot-ext-tlb", &extprobe_fixture());
+    install_extprobe_source(&tlb_dir);
+    let standalone = Command::new(compiler)
+        .args(["build", "--plugin-mode=dynamic", "extprobe/src/extprobe.tess"])
+        .current_dir(&tlb_dir)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_DIR", runtime_dir())
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("bootstrap standalone extprobe build");
+    assert!(
+        standalone.status.success(),
+        "bootstrap standalone extprobe tlb build failed: {}",
+        output_text(&standalone)
+    );
+    fs::write(tlb_dir.join("tess.toml"), extprobe_tlb_manifest())
+        .expect("write tlb manifest");
+    let tlb_host = Command::new(compiler)
+        .arg("build")
+        .arg("host/src/main.tess")
+        .current_dir(&tlb_dir)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_DIR", runtime_dir())
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("bootstrap tlb plugin build");
+    assert_host_prints_true(&tlb_dir, &tlb_host);
+}

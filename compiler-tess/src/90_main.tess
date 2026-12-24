@@ -1126,6 +1126,52 @@ pub struct ExternImportBind {
     pub var library: String,
 }
 
+/// Append one declared import binding if the same symbol/library pair is not
+/// already recorded (v0.6.2).
+pub fn extern_import_bind_add(binds: &var [ExternImportBind], symbol: String,
+    library: String) -> Unit {
+    var duplicate = false;
+    var j = 0;
+    while (j < binds.len()) {
+        if (binds[j].symbol == symbol && binds[j].library == library) {
+            duplicate = true;
+        }
+        j = j + 1;
+    }
+    if (!duplicate) {
+        binds.push(ExternImportBind { symbol: symbol, library: library });
+    }
+    return;
+}
+
+/// Collect bare C symbol names and declared libraries of `extern fn`
+/// declarations from an AST program (v0.6.2; shared by v0.6.9 shared-library
+/// builds).
+pub fn extern_imports_from_program(program: ast::Program) -> [ExternImportBind] {
+    var binds: [ExternImportBind] = [];
+    var i = 0;
+    while (i < program.decls.len()) {
+        match (program.decls[i].kind) {
+            case DFn(function) => {
+                if (function.is_extern) {
+                    let bare = lower::extern_symbol_name(function.name.name);
+                    var library = "";
+                    match (function.extern_library) {
+                        case some(declared) => {
+                            library = declared;
+                        }
+                        case none => {}
+                    }
+                    extern_import_bind_add(&var binds, bare, library);
+                }
+            }
+            default => {}
+        }
+        i = i + 1;
+    }
+    return binds;
+}
+
 /// Collect bare C symbol names and declared libraries of `extern fn`
 /// declarations (v0.6.1/v0.6.2).
 pub fn collect_extern_imports(
@@ -1137,34 +1183,29 @@ pub fn collect_extern_imports(
     if (setup.defs.len() > 0) {
         loaded = mods::mod_load_graph_with_plugins(path, roots, setup.defs);
     }
+    return extern_imports_from_program(loaded.graph.lowered);
+}
+
+/// Collect `extern [ "library" ] fn` declarations from the `.tess` sources
+/// packaged in a `.tlb` archive (v0.6.9). Dynamic plugin rebuilds from a
+/// prebuilt archive have no module graph AST, so the packaged sources supply
+/// the linker import allowlist (mirrors the Rust reference `tessc`).
+pub fn extern_imports_from_tlb(archive: tlb::TlbArchive,
+    temp_base: String) -> [ExternImportBind] {
     var binds: [ExternImportBind] = [];
     var i = 0;
-    while (i < loaded.graph.lowered.decls.len()) {
-        match (loaded.graph.lowered.decls[i].kind) {
-            case DFn(function) => {
-                if (function.is_extern) {
-                    let bare = lower::extern_symbol_name(function.name.name);
-                    var library = "";
-                    match (function.extern_library) {
-                        case some(declared) => {
-                            library = declared;
-                        }
-                        case none => {}
-                    }
-                    var duplicate = false;
-                    var j = 0;
-                    while (j < binds.len()) {
-                        if (binds[j].symbol == bare && binds[j].library == library) {
-                            duplicate = true;
-                        }
-                        j = j + 1;
-                    }
-                    if (!duplicate) {
-                        binds.push(ExternImportBind { symbol: bare, library: library });
-                    }
-                }
+    while (i < archive.source_datas.len()) {
+        let text = tlb::tlb_bytes_to_string(archive.source_datas[i],
+            temp_base + "-src.tess");
+        if (text != "") {
+            let parsed = mods::mod_parse_source(text, 1);
+            let file_binds = extern_imports_from_program(parsed.program);
+            var j = 0;
+            while (j < file_binds.len()) {
+                extern_import_bind_add(&var binds, file_binds[j].symbol,
+                    file_binds[j].library);
+                j = j + 1;
             }
-            default => {}
         }
         i = i + 1;
     }
@@ -3343,7 +3384,7 @@ pub fn plugin_messages_from_asm(assembly: String) -> cdl::CdlMessages {
 
 /// Assemble and link a shared library from emitted cdylib assembly.
 fn plugin_finish_shared(lib_path: String, asm_text: String, emit_asm: Bool,
-    windows: Bool) -> Bool {
+    windows: Bool, allow_imports: [ExternImportBind]) -> Bool {
     if (emit_asm) {
         let asm_path = abi_replace_ext(lib_path, "s");
         if (!abi_write(asm_path, asm_text)) {
@@ -3368,7 +3409,7 @@ fn plugin_finish_shared(lib_path: String, asm_text: String, emit_asm: Bool,
             return false;
         }
     }
-    let linked = link_shared_with_tess_link(obj_path, lib_path);
+    let linked = link_shared_with_tess_link(obj_path, lib_path, allow_imports);
     remove_if_exists(obj_path);
     if (!linked) {
         return false;
@@ -3404,6 +3445,9 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
         eprintln("tessc: " + loaded.root_error);
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
     }
+    // v0.6.9: the shared-library link path also needs the declared `extern`
+    // import allowlist.
+    let allow_imports = extern_imports_from_program(loaded.graph.lowered);
     var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
     if (entries.len() > 0) {
         print_entries(loaded.graph, sort_entries(entries), json, digest);
@@ -3511,7 +3555,7 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, roots: m
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
     }
     let asm_text = emitted.text + built_cdl.abi_info;
-    if (!plugin_finish_shared(lib_path, asm_text, emit_asm, windows)) {
+    if (!plugin_finish_shared(lib_path, asm_text, emit_asm, windows, allow_imports)) {
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
     }
     return PluginLibBuild { built: true, hash: artifacts.hash,
@@ -3565,7 +3609,10 @@ pub fn plugin_build_lib_from_tlb(alias: String, tlb_path: String, lib_path: Stri
     }
     let used = plugin_messages_from_asm(emitted.text);
     let asm_text = emitted.text + cdl::cdl_append_abi_info(manifest_json, used, windows);
-    if (!plugin_finish_shared(lib_path, asm_text, emit_asm, windows)) {
+    // v0.6.9: derive the import allowlist from the archive's packaged `.tess`
+    // sources (`extern [ "library" ] fn` declarations).
+    let allow_imports = extern_imports_from_tlb(archive, temp_base + "-extern");
+    if (!plugin_finish_shared(lib_path, asm_text, emit_asm, windows, allow_imports)) {
         return PluginLibBuild { built: false, hash: archive.hash,
             abi_version: archive.abi_version };
     }
@@ -4392,7 +4439,8 @@ pub fn abi_object_ext() -> String {
 
 /// M23D: link a self-hosted cdylib object with `tess-link --shared`, the
 /// runtime archive and the fixed `tess_abi_*` export list (M22G).
-pub fn link_shared_with_tess_link(obj_path: String, lib_path: String) -> Bool {
+pub fn link_shared_with_tess_link(obj_path: String, lib_path: String,
+    allow_imports: [ExternImportBind]) -> Bool {
     let runtime = find_runtime_archive(host_target_triple());
     if (runtime == "") {
         eprintln("tessc: cannot find the runtime archive; set TESS_RUNTIME_ARCHIVE or build runtime/prebuilt/" + host_target_triple());
@@ -4409,6 +4457,17 @@ pub fn link_shared_with_tess_link(obj_path: String, lib_path: String) -> Bool {
         args.push("--export");
         args.push(names[n]);
         n = n + 1;
+    }
+    var a = 0;
+    while (a < allow_imports.len()) {
+        if (allow_imports[a].library != "") {
+            args.push("--allow-import-from");
+            args.push(allow_imports[a].library + ":" + allow_imports[a].symbol);
+        } else {
+            args.push("--allow-import");
+            args.push(allow_imports[a].symbol);
+        }
+        a = a + 1;
     }
     args.push(obj_path);
     args.push(runtime);
@@ -4490,6 +4549,8 @@ pub fn abi_build_command(
             }
             let lib_path = path::join(lib_dir, artifacts.package + "." + abi_library_ext());
 
+            // v0.6.9: forward declared `extern` imports to the shared link.
+            let allow_imports = extern_imports_from_program(project.program);
             let lowered = lower::lower_program(project.program, target);
             if (!lowered.succeeded) {
                 var le = 0;
@@ -4541,7 +4602,7 @@ pub fn abi_build_command(
                     return 2;
                 }
             }
-            let linked = link_shared_with_tess_link(obj_path, lib_path);
+            let linked = link_shared_with_tess_link(obj_path, lib_path, allow_imports);
             remove_if_exists(obj_path);
             if (!linked) {
                 return 2;

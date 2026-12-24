@@ -805,6 +805,33 @@ fn collect_plugin_sources(
     sources
 }
 
+/// Collect `extern [ "library" ] fn` declarations from the `.tess` sources
+/// packaged in a `.tlb` archive (v0.6.9). Dynamic plugin rebuilds from a
+/// prebuilt archive have no module graph AST, so the packaged sources supply
+/// the linker import allowlist (mirrors the bootstrap `tessc`).
+fn extern_imports_from_tlb_sources(archive: &crate::tlb::TlbArchive) -> Vec<crate::ast::ExternImport> {
+    let mut imports: Vec<crate::ast::ExternImport> = Vec::new();
+    for (name, bytes) in &archive.entries {
+        if !name.starts_with(crate::tlb::TLB_SRC_PREFIX) || !name.ends_with(".tess") {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        let (tokens, lex_diagnostics) = crate::lexer::lex(text);
+        let mut parser = crate::parser::Parser::new(tokens, lex_diagnostics);
+        let program = parser.parse_program();
+        imports.extend(program.extern_imports());
+    }
+    imports.sort_by(|left, right| {
+        left.symbol
+            .cmp(&right.symbol)
+            .then_with(|| left.library.cmp(&right.library))
+    });
+    imports.dedup();
+    imports
+}
+
 /// Relative path of a `.tlb` file for reference records (forward slashes).
 fn tlb_reference_path(manifest_dir: &Path, path: &Path) -> String {
     path.strip_prefix(manifest_dir)
@@ -1193,7 +1220,7 @@ fn prepare_plugins(
             .map_err(|err| format!("cannot create {}: {err}", lib_dir.display()))?;
         let lib_path = lib_dir.join(format!("{}.{}", alias, crate::plugin::library_ext()));
 
-        let plugin_options = CodegenOptions {
+        let mut plugin_options = CodegenOptions {
             debug: options.debug,
             json_errors: options.json_errors,
             source_file: format!("<plugin {alias}>"),
@@ -1212,6 +1239,9 @@ fn prepare_plugins(
             if print_module_diagnostics(&diagnostics, &loaded.graph, options.json) > 0 {
                 return Ok(1);
             }
+            // v0.6.9: the plugin library links through the shared-object path,
+            // which also needs the declared `extern` import allowlist.
+            plugin_options.extern_imports = loaded.graph.lowered.extern_imports();
             let manifest = crate::plugin::contract_manifest(&alias, &contract);
             let (exports, structs, abi_diagnostics) = abi::validate_lib(
                 &manifest,
@@ -1326,6 +1356,9 @@ fn prepare_plugins(
             let bytes = fs::read(&tlb_path)
                 .map_err(|err| format!("cannot read {}: {err}", tlb_path.display()))?;
             let archive = crate::tlb::unpack_tlb(&bytes)?;
+            // v0.6.9: derive the import allowlist from the archive's packaged
+            // `.tess` sources (`extern [ "library" ] fn` declarations).
+            plugin_options.extern_imports = extern_imports_from_tlb_sources(&archive);
             let mb_bytes = archive
                 .entry(crate::tlb::TLB_MB)
                 .ok_or_else(|| format!("{} is missing `plugin.mb`", tlb_path.display()))?;
@@ -3178,7 +3211,7 @@ fn run_build_lib(options: &Options) -> Result<u8, String> {
         extern_symbols: HashMap::new(),
         plugin: None,
         runtime_archive: None,
-        extern_imports: Vec::new(),
+        extern_imports: project.program.extern_imports(),
         target: None,
     };
 

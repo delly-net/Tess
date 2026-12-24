@@ -1,0 +1,12 @@
+// v0.6.9 dynamic plugin fixture (Windows): calls one default-library `extern fn`
+// (kernel32) and one named third-party library `extern "..." fn` (user32).
+extern fn GetCurrentProcessId() -> Int;
+extern "user32.dll" fn GetDoubleClickTime() -> Int;
+
+pub fn probe() -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = GetCurrentProcessId() + GetDoubleClickTime();
+    };
+    return value;
+}

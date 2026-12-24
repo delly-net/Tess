@@ -1,0 +1,12 @@
+// v0.6.9 dynamic plugin fixture (Linux): calls one default-library `extern fn`
+// (libc) and one named third-party library `extern "..." fn` (libm).
+extern fn getpid() -> Int;
+extern "libm.so.6" fn cos(x: Float64) -> Float64;
+
+pub fn probe() -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = getpid() + (cos(0.0) as Int);
+    };
+    return value;
+}

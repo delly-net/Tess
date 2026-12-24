@@ -1,0 +1,29 @@
+{
+  "schema": "tess-abi/1",
+  "abiVersion": 1,
+  "library": {
+    "name": "extprobe",
+    "version": "0.3.0",
+    "target": "x86_64-pc-windows-msvc",
+    "kind": "cdylib"
+  },
+  "runtime": {
+    "layout": "tess-rt/1",
+    "isolation": "per-library"
+  },
+  "exports": [
+    {
+      "symbol": "tess_extprobe_probe",
+      "tessName": "probe",
+      "params": [],
+      "ret": {
+        "type": "Int64",
+        "abi": "int64_t",
+        "ownership": "value"
+      },
+      "error": "tess-status/1"
+    }
+  ],
+  "structs": [],
+  "hash": "fnv1a64:0000000000000000"
+}

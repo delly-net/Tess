@@ -304,7 +304,19 @@ pub(crate) fn build_shared_from_mir(
         print_map: false,
         shared: true,
         exports: CDYLIB_EXPORTS.iter().map(|name| name.to_string()).collect(),
-        allow_imports: Vec::new(),
+        // v0.6.9: forward the `extern [ "library" ] fn` declarations so
+        // shared-library builds can import declared platform/third-party
+        // symbols (`kernel32.dll`/`libc.so.6` or a named DLL/SO).
+        allow_imports: options
+            .extern_imports
+            .iter()
+            .map(|import| match &import.library {
+                Some(library) => {
+                    crate::link::ImportAllow::from_library(&import.symbol, library)
+                }
+                None => crate::link::ImportAllow::system(&import.symbol),
+            })
+            .collect(),
     };
     let result = crate::link::link(&link_options)
         .map_err(|message| BuildError::Message(format!("tess-link: error: {message}")));

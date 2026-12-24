@@ -1,0 +1,11 @@
+import plugin::extprobe;
+
+fn main() -> Result<Unit, Error> {
+    let value = extprobe::probe()?;
+    if (value > 0) {
+        print("true");
+    } else {
+        print("false");
+    }
+    return ok(());
+}
