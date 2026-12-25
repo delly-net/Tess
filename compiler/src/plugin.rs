@@ -364,6 +364,109 @@ pub fn load_plugins(
     setup
 }
 
+/// Result of loading the dependent plugins of a plugin library build
+/// (v0.6.11).
+#[derive(Debug, Default)]
+pub struct DependencySetup {
+    pub specs: Vec<PluginSpec>,
+    pub diagnostics: Vec<AbiDiagnostic>,
+}
+
+/// Load `[plugins.<alias>]` dependencies of the plugin being built
+/// (v0.6.11). With `include_unmarked = true` (standalone plugin library
+/// builds) every other entry is a dependency and MUST declare
+/// `export = "static" | "dynamic"` (missing/invalid -> `E9008`); host-driven
+/// builds only treat entries that declare `export` as dependencies, so a
+/// manifest can declare the host plugin and its dependencies side by side.
+/// The value becomes the dependency's [`PluginSpec::mode`].
+pub fn load_dependencies(
+    manifest_dir: &Path,
+    manifest: &Manifest,
+    manifest_file: &str,
+    manifest_source: &str,
+    current_alias: &str,
+    include_unmarked: bool,
+) -> DependencySetup {
+    let sections: Vec<abi::PluginSection> = manifest
+        .plugins
+        .iter()
+        .filter(|plugin| plugin.alias != current_alias)
+        .filter(|plugin| include_unmarked || plugin.export.is_some())
+        .cloned()
+        .collect();
+    if sections.is_empty() {
+        return DependencySetup::default();
+    }
+    let mut dep_manifest = manifest.clone();
+    dep_manifest.plugins = sections.clone();
+    let mut setup = load_plugins(
+        manifest_dir,
+        &dep_manifest,
+        manifest_file,
+        manifest_source,
+        PluginMode::Dynamic,
+    );
+    for spec in &mut setup.specs {
+        let export = sections
+            .iter()
+            .find(|section| section.alias == spec.alias)
+            .and_then(|section| section.export.clone());
+        match export.as_deref() {
+            Some("static") => spec.mode = PluginMode::Static,
+            Some("dynamic") => spec.mode = PluginMode::Dynamic,
+            Some(other) => setup.diagnostics.push(AbiDiagnostic::source(
+                Diagnostic::error(
+                    "E9008",
+                    format!(
+                        "plugin `{}` `export` must be `static` or `dynamic`, found `{other}`",
+                        spec.alias
+                    ),
+                    Span::default(),
+                ),
+                manifest_file,
+                manifest_source,
+            )),
+            None => setup.diagnostics.push(AbiDiagnostic::source(
+                Diagnostic::error(
+                    "E9008",
+                    format!(
+                        "dependent plugin `{}` of plugin `{current_alias}` is missing `export` (`\"static\"` or `\"dynamic\"`)",
+                        spec.alias
+                    ),
+                    Span::default(),
+                ),
+                manifest_file,
+                manifest_source,
+            )),
+        }
+    }
+    DependencySetup {
+        specs: setup.specs,
+        diagnostics: setup.diagnostics,
+    }
+}
+
+/// v0.6.11: default dynamic dependency library path relative to the project
+/// manifest directory: per-plugin `output` > `[build] plugin-output` >
+/// `dist/<alias>/<target>/<alias>.<version>.<ext>`. Shared by the plugin
+/// build (bridge string constant) and the host rebuild from `.tlb`.
+pub fn dependency_lib_path(
+    manifest_dir: &Path,
+    spec: &PluginSpec,
+    target: &str,
+) -> PathBuf {
+    let dir = match &spec.output {
+        Some(output) => manifest_dir.join(output),
+        None => manifest_dir.join("dist").join(&spec.alias).join(target),
+    };
+    dir.join(format!(
+        "{}.{}.{}",
+        spec.alias,
+        spec.library_version,
+        library_ext()
+    ))
+}
+
 fn validate_static_source(
     path: &Path,
     contract: &Contract,

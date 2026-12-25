@@ -26,7 +26,7 @@
 //! Debug info and the plugin bridge remain on the M22 migration list and fail
 //! explicitly.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -63,11 +63,6 @@ const MSG_STR: &str = "string view length must be non-negative";
 const MSG_SLICE: &str = "slice length must be non-negative";
 
 fn validate_shared_request(options: &CodegenOptions, target: &str) -> Result<bool, BuildError> {
-    if options.plugin.is_some() {
-        return Err(BuildError::Message(
-            "E4008: cdylib builds must not request a plugin bridge (M22H)".to_string(),
-        ));
-    }
     if options.debug {
         return Err(BuildError::Message(
             "E4020: debug information is not supported for shared objects by the self-hosted linker yet (M22 follow-up work)".to_string(),
@@ -97,9 +92,37 @@ pub(crate) fn lower_cdylib_mir(
     artifacts: &AbiArtifacts,
     target: &str,
 ) -> Result<MirProgram, BuildError> {
+    lower_cdylib_mir_with_plugins(program, table, artifacts, target, &HashMap::new(), None)
+        .map(|(module, _)| module)
+}
+
+/// v0.6.11: lower a plugin library that may call dependent plugins
+/// (`export = "static"` / `"dynamic"`). Returns the MIR plus extra bridge
+/// assembly (dynamic helper shims and `.rodata` strings) that must be kept
+/// alongside the `.mb` (stored as `bridge.s` in the `.tlb`).
+pub(crate) fn lower_cdylib_mir_with_plugins(
+    program: &Program,
+    table: &TypeTable,
+    artifacts: &AbiArtifacts,
+    target: &str,
+    extern_symbols: &HashMap<String, String>,
+    plugin: Option<&crate::bridge::PluginBuild>,
+) -> Result<(MirProgram, String), BuildError> {
     let windows_target = target == "x86_64-pc-windows-msvc";
-    let mut module =
-        crate::lower::lower_program(program, table, target).map_err(BuildError::Diagnostics)?;
+    let mut module = if plugin.is_some() {
+        let externs: std::collections::HashSet<String> =
+            extern_symbols.keys().cloned().collect();
+        crate::lower::lower_program_with_externs(
+            program,
+            table,
+            target,
+            &externs,
+            extern_symbols,
+        )
+        .map_err(BuildError::Diagnostics)?
+    } else {
+        crate::lower::lower_program(program, table, target).map_err(BuildError::Diagnostics)?
+    };
     for function in &mut module.functions {
         function.export = false;
     }
@@ -172,6 +195,11 @@ pub(crate) fn lower_cdylib_mir(
         module.functions.push(wrapper);
     }
 
+    let mut extra_asm = String::new();
+    if let Some(plugin) = plugin {
+        extra_asm = crate::bridge::append(&mut module, plugin, program.span, windows_target)?;
+    }
+
     let errors = module.verify();
     if !errors.is_empty() {
         let mut message = format!(
@@ -184,7 +212,7 @@ pub(crate) fn lower_cdylib_mir(
         }
         return Err(BuildError::Message(message));
     }
-    Ok(module)
+    Ok((module, extra_asm))
 }
 
 /// Build a shared object from `artifacts.exports` (M22G/M22Q).
@@ -233,6 +261,20 @@ pub(crate) fn build_shared_from_mir(
     options: &CodegenOptions,
     target: &str,
 ) -> Result<PathBuf, BuildError> {
+    build_shared_from_mir_with_asm(module, manifest_json, output, emit_asm, options, target, "")
+}
+
+/// v0.6.11: like [`build_shared_from_mir`], appending extra bridge assembly
+/// stored in the `.tlb` (`bridge.s`) for dynamic dependency bridges.
+pub(crate) fn build_shared_from_mir_with_asm(
+    module: &MirProgram,
+    manifest_json: &str,
+    output: &Path,
+    emit_asm: bool,
+    options: &CodegenOptions,
+    target: &str,
+    extra_asm: &str,
+) -> Result<PathBuf, BuildError> {
     let windows_target = validate_shared_request(options, target)?;
     let errors = module.verify();
     if !errors.is_empty() {
@@ -249,6 +291,13 @@ pub(crate) fn build_shared_from_mir(
 
     let mut assembly = backend::x86_64::emit_module(module, options.json_errors)
         .map_err(|message| BuildError::Message(format!("E4008: {message}")))?;
+    if !extra_asm.is_empty() {
+        assembly.push('\n');
+        assembly.push_str(extra_asm);
+        if !extra_asm.ends_with('\n') {
+            assembly.push('\n');
+        }
+    }
     let messages = messages_used_by_assembly(&assembly);
     append_abi_info(&mut assembly, manifest_json, &messages, windows_target);
 

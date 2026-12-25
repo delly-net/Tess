@@ -19,6 +19,8 @@ fn tlb_schema() -> String { return "tess-tlb/1"; }
 fn tlb_meta_name() -> String { return "tlb.json"; }
 fn tlb_mb_name() -> String { return "plugin.mb"; }
 fn tlb_src_prefix() -> String { return "src/"; }
+fn tlb_deps_prefix() -> String { return "deps/"; }
+fn tlb_bridge_name() -> String { return "bridge.s"; }
 
 pub struct TlbEntry {
     pub var name: String,
@@ -45,6 +47,12 @@ pub struct TlbArchive {
     pub var header: [UInt8],
     pub var source_names: [String],
     pub var source_datas: [[UInt8]],
+    pub var dep_aliases: [String],
+    pub var dep_exports: [String],
+    pub var dep_hashes: [String],
+    pub var dep_entries: [String],
+    pub var extra_names: [String],
+    pub var extra_datas: [[UInt8]],
 }
 
 fn tlb_empty_zip(error: String) -> TlbZipResult {
@@ -70,7 +78,25 @@ pub fn tlb_archive_empty(error: String) -> TlbArchive {
         header: empty,
         source_names: names,
         source_datas: datas,
+        dep_aliases: names,
+        dep_exports: names,
+        dep_hashes: names,
+        dep_entries: names,
+        extra_names: names,
+        extra_datas: datas,
     };
+}
+
+/// Find an extra archive entry (`deps/...` or `bridge.s`) by name.
+pub fn tlb_extra_index(archive: TlbArchive, name: String) -> Int {
+    var i = 0;
+    while (i < archive.extra_names.len()) {
+        if (archive.extra_names[i] == name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
 }
 
 pub fn tlb_bytes_of(text: String) -> [UInt8] {
@@ -466,7 +492,8 @@ fn tlb_json_int_field(text: String, key: String) -> Int {
 
 fn tlb_meta_json(alias: String, target: String, entry: String, abi_version: Int,
     hash: String, files: [String], ref_aliases: [String], ref_paths: [String],
-    ref_hashes: [String]) -> String {
+    ref_hashes: [String], dep_aliases: [String], dep_exports: [String],
+    dep_hashes: [String], dep_entries: [String]) -> String {
     var out = "{\n";
     out = out + "  \"schema\": \"" + tlb_schema() + "\",\n";
     out = out + "  \"alias\": \"" + alias + "\",\n";
@@ -494,6 +521,18 @@ fn tlb_meta_json(alias: String, target: String, entry: String, abi_version: Int,
             + "\", \"hash\": \"" + ref_hashes[i] + "\"}";
         i = i + 1;
     }
+    out = out + "],\n";
+    out = out + "  \"deps\": [";
+    i = 0;
+    while (i < dep_aliases.len()) {
+        if (i > 0) {
+            out = out + ", ";
+        }
+        out = out + "{\"alias\": \"" + dep_aliases[i] + "\", \"export\": \""
+            + dep_exports[i] + "\", \"hash\": \"" + dep_hashes[i] + "\", \"entry\": \""
+            + dep_entries[i] + "\"}";
+        i = i + 1;
+    }
     out = out + "]\n}\n";
     return out;
 }
@@ -504,6 +543,21 @@ pub fn tlb_pack(alias: String, target: String, entry_rel: String, abi_version: I
     hash: String, abi_json: String, header: String, mb: [UInt8],
     source_names: [String], source_texts: [String],
     ref_aliases: [String], ref_paths: [String], ref_hashes: [String]) -> [UInt8] {
+    var no_names: [String] = [];
+    var no_datas: [[UInt8]] = [];
+    return tlb_pack_deps(alias, target, entry_rel, abi_version, hash, abi_json, header, mb,
+        source_names, source_texts, ref_aliases, ref_paths, ref_hashes,
+        no_names, no_names, no_names, no_names, no_names, no_datas);
+}
+
+/// v0.6.11: pack with dependency metadata and extra entries (`deps/...`,
+/// `bridge.s`). Mirrors `tlb::pack_tlb_deps`.
+pub fn tlb_pack_deps(alias: String, target: String, entry_rel: String, abi_version: Int,
+    hash: String, abi_json: String, header: String, mb: [UInt8],
+    source_names: [String], source_texts: [String],
+    ref_aliases: [String], ref_paths: [String], ref_hashes: [String],
+    dep_aliases: [String], dep_exports: [String], dep_hashes: [String],
+    dep_entries: [String], extra_names: [String], extra_datas: [[UInt8]]) -> [UInt8] {
     let entry_name = tlb_src_prefix() + entry_rel;
     var entries: [TlbEntry] = [];
     var e = 0;
@@ -520,6 +574,13 @@ pub fn tlb_pack(alias: String, target: String, entry_rel: String, abi_version: I
     entries.push(TlbEntry { name: alias + ".tessabi.json", data: tlb_bytes_of(abi_json) });
     entries.push(TlbEntry { name: alias + ".h", data: tlb_bytes_of(header) });
     entries.push(TlbEntry { name: tlb_mb_name(), data: mb });
+    var x = 0;
+    while (x < extra_names.len()) {
+        if (tlb_safe_name(extra_names[x])) {
+            entries.push(TlbEntry { name: extra_names[x], data: extra_datas[x] });
+        }
+        x = x + 1;
+    }
     var files: [String] = [];
     var i = 0;
     while (i < entries.len()) {
@@ -529,9 +590,11 @@ pub fn tlb_pack(alias: String, target: String, entry_rel: String, abi_version: I
     files.push(tlb_meta_name());
     files = tlb_sort_strings(files);
     let meta = tlb_meta_json(alias, target, entry_name, abi_version, hash, files,
-        ref_aliases, ref_paths, ref_hashes);
+        ref_aliases, ref_paths, ref_hashes, dep_aliases, dep_exports, dep_hashes,
+        dep_entries);
     entries.push(TlbEntry { name: tlb_meta_name(), data: tlb_bytes_of(meta) });
-    return tlb_zip_store(entries);
+    let sorted = tlb_sort_entries(entries);
+    return tlb_zip_store(sorted);
 }
 
 fn tlb_sort_strings(items: [String]) -> [String] {
@@ -579,6 +642,50 @@ fn tlb_find(zip: TlbZipResult, name: String) -> Int {
     return -1;
 }
 
+pub struct TlbDeps {
+    pub var aliases: [String],
+    pub var exports: [String],
+    pub var hashes: [String],
+    pub var entries: [String],
+}
+
+fn tlb_parse_deps(meta_text: String) -> TlbDeps {
+    var aliases: [String] = [];
+    var exports: [String] = [];
+    var hashes: [String] = [];
+    var entries: [String] = [];
+    let marker = "\"deps\": [";
+    let start = string::byte_find(meta_text, marker);
+    if (start < 0) {
+        return TlbDeps { aliases: aliases, exports: exports, hashes: hashes, entries: entries };
+    }
+    var cursor = start + marker.len();
+    var open = -1;
+    while (cursor < meta_text.len()) {
+        let byte = string::byte_at(meta_text, cursor);
+        if (byte == 123) {
+            open = cursor;
+        } else if (byte == 125 && open >= 0) {
+            let object = string::byte_slice(meta_text, open, cursor + 1);
+            let alias = tlb_json_string_field(object, "alias");
+            let export = tlb_json_string_field(object, "export");
+            let hash = tlb_json_string_field(object, "hash");
+            let entry = tlb_json_string_field(object, "entry");
+            if (alias != "" && (export == "static" || export == "dynamic")) {
+                aliases.push(alias);
+                exports.push(export);
+                hashes.push(hash);
+                entries.push(entry);
+            }
+            open = -1;
+        } else if (byte == 93 && open < 0) {
+            cursor = meta_text.len();
+        }
+        cursor = cursor + 1;
+    }
+    return TlbDeps { aliases: aliases, exports: exports, hashes: hashes, entries: entries };
+}
+
 /// Unpack and validate a `.tlb` file. `temp_path` is a scratch file used to
 /// convert extracted UTF-8 byte arrays into `String` values.
 pub fn tlb_unpack_file(path: String, temp_path: String) -> TlbArchive {
@@ -623,15 +730,21 @@ pub fn tlb_unpack_file(path: String, temp_path: String) -> TlbArchive {
     }
     var source_names: [String] = [];
     var source_datas: [[UInt8]] = [];
+    var extra_names: [String] = [];
+    var extra_datas: [[UInt8]] = [];
     var i = 0;
     while (i < zip.names.len()) {
         let name = zip.names[i];
         if (name.starts_with(tlb_src_prefix()) && name.ends_with(".tess")) {
             source_names.push(string::byte_slice(name, tlb_src_prefix().len(), name.len()));
             source_datas.push(zip.datas[i]);
+        } else if (name.starts_with(tlb_deps_prefix()) || name == tlb_bridge_name()) {
+            extra_names.push(name);
+            extra_datas.push(zip.datas[i]);
         }
         i = i + 1;
     }
+    let deps = tlb_parse_deps(meta_text);
     var archive = tlb_archive_empty("");
     archive.valid = true;
     archive.alias = alias;
@@ -644,5 +757,11 @@ pub fn tlb_unpack_file(path: String, temp_path: String) -> TlbArchive {
     archive.header = zip.datas[header_index];
     archive.source_names = source_names;
     archive.source_datas = source_datas;
+    archive.dep_aliases = deps.aliases;
+    archive.dep_exports = deps.exports;
+    archive.dep_hashes = deps.hashes;
+    archive.dep_entries = deps.entries;
+    archive.extra_names = extra_names;
+    archive.extra_datas = extra_datas;
     return archive;
 }

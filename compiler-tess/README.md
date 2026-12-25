@@ -1,5 +1,7 @@
 # tessc — Tess 编译器自举
 
+- **v0.6.11 镜像（部分）**：`87_abi.tess` 解析并校验 `[plugins.*] export`（`E9008`）；`107_tlb.tess` 镜像 `tlb.json` 的 `deps` 元数据、`deps/` 与 `bridge.s` 额外条目（`tlb_pack_deps`）；`89_bridge.tess` 按 `spec.mode` 选择桥接；`105_mir_parse.tess` 支持无目标寄存器 `call_indirect`。**尚未镜像**：`90_main.tess` 插件库构建/宿主消费中的依赖合并、动态依赖库物化与 `bridge.s` 透传（待后续切片补齐，不得称自举端已支持插件内调用插件）。
+
 用 Tess 语言重写的编译器：词法分析、语法分析、AST、名称解析与核心类型检查（E1xxx–E6xxx 诊断），基于**自研 MIR 与 x86-64 后端**的代码生成，以及 `check` / `build` / `run` / `test` / `fmt` / `doc` / `dap` 工具链。它既是规范 §11.2 **M5 性能与自举** 的「用 Tess 重写编译器并自举」落地，也在 M6 阶段补齐了与 Rust 参考实现 `compiler/src/check.rs` 对齐的核心语义检查，在 M7 阶段具备独立生成原生可执行文件的能力，并在后续阶段补齐参考实现 M3/M4 的工具链条目。
 
 ## 能力

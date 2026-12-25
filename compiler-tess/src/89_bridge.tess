@@ -1181,6 +1181,7 @@ pub fn brg_append(
     var strings = brg_strings_new();
     var functions: [mir::MirFunction] = [];
     var globals: [mir::MirGlobal] = [];
+    var used_dynamic = false;
     let sorted = brg_sorted_specs(specs);
     var s = 0;
     while (s < sorted.len()) {
@@ -1193,7 +1194,7 @@ pub fn brg_append(
             match (brg_find_call(calls, symbol)) {
                 case none => {}
                 case some(call) => {
-                    if (mode == "static") {
+                    if (spec.mode == "static") {
                         let built = brg_build_static(program, spec, export, symbol,
                             call.args, call.ret, span);
                         if (built.error != "") {
@@ -1207,6 +1208,7 @@ pub fn brg_append(
                         if (built.error != "") {
                             return BrgAppend { error: built.error, extra: "" };
                         }
+                        used_dynamic = true;
                         functions.push(built.function);
                     }
                 }
@@ -1229,7 +1231,7 @@ pub fn brg_append(
         f = f + 1;
     }
     var extra = "";
-    if (mode == "dynamic") {
+    if (used_dynamic) {
         extra = brg_helpers(windows);
     }
     extra = extra + brg_render(&strings);

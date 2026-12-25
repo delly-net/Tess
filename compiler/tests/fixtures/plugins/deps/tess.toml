@@ -1,0 +1,15 @@
+[package]
+name = "host"
+version = "0.3.0"
+
+[build]
+plugin-mode = "dynamic"
+
+[plugins.dep]
+abi = "dep.tessabi.json"
+source = "dep/src/dep.tess"
+export = "static"
+
+[plugins.outer]
+abi = "outer.tessabi.json"
+source = "outer/src/outer.tess"

@@ -1,0 +1,40 @@
+{
+  "schema": "tess-abi/1",
+  "abiVersion": 1,
+  "library": {
+    "name": "dep",
+    "version": "0.3.0",
+    "target": "x86_64-pc-windows-msvc",
+    "kind": "cdylib"
+  },
+  "runtime": {
+    "layout": "tess-rt/1",
+    "isolation": "per-library"
+  },
+  "exports": [
+    {
+      "symbol": "tess_dep_add",
+      "tessName": "add",
+      "params": [
+        { "name": "a", "type": "Int64", "abi": "int64_t" },
+        { "name": "b", "type": "Int64", "abi": "int64_t" }
+      ],
+      "ret": { "type": "Int64", "abi": "int64_t", "ownership": "value" },
+      "error": "tess-status/1"
+    },
+    {
+      "symbol": "tess_dep_label",
+      "tessName": "label",
+      "params": [],
+      "ret": {
+        "type": "String",
+        "abi": "TessString*",
+        "ownership": "library-owned",
+        "release": "tess_abi_string_release"
+      },
+      "error": "tess-status/1"
+    }
+  ],
+  "structs": [],
+  "hash": "fnv1a64:0000000000000001"
+}

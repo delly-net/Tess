@@ -572,6 +572,9 @@ pub struct PluginSection {
     pub mode: Option<String>,
     /// Per-plugin output directory for the generated `.dll`/`.so` (v0.6.10).
     pub output: Option<String>,
+    /// Compile-time export mode of a dependent plugin (`static`/`dynamic`,
+    /// v0.6.11). Required when building a plugin library that depends on it.
+    pub export: Option<String>,
     pub span: Span,
 }
 
@@ -804,7 +807,7 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                 for entry in &table.entries {
                     if !matches!(
                         entry.key.as_str(),
-                        "abi" | "source" | "tlb" | "mode" | "sha256" | "output"
+                        "abi" | "source" | "tlb" | "mode" | "sha256" | "output" | "export"
                     ) {
                         diagnostics.push(AbiDiagnostic::source(
                             Diagnostic::error(
@@ -877,6 +880,22 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                         ));
                     }
                 }
+                let export = string_entry(table, "export");
+                if let Some(value) = &export {
+                    if value != "static" && value != "dynamic" {
+                        diagnostics.push(AbiDiagnostic::source(
+                            Diagnostic::error(
+                                "E9008",
+                                format!(
+                                    "plugin `{alias}` `export` must be `static` or `dynamic`, found `{value}`"
+                                ),
+                                table.span,
+                            ),
+                            file,
+                            source,
+                        ));
+                    }
+                }
                 manifest.plugins.push(PluginSection {
                     alias: alias.to_string(),
                     abi: string_entry(table, "abi"),
@@ -885,6 +904,7 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                     sha256: string_entry(table, "sha256"),
                     mode: string_entry(table, "mode"),
                     output: output_path,
+                    export,
                     span: table.span,
                 });
             } else {

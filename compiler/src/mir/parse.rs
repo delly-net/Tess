@@ -442,6 +442,26 @@ fn parse_instr(line: &mut Line, strings: &HashMap<String, String>) -> Result<Mir
             }
         });
     }
+    if first == "call_indirect" {
+        line.word()?;
+        line.skip_ws();
+        if !line.eat_prefix("fn(") {
+            return Err(line.error("expected `fn(` in `call_indirect`".to_string()));
+        }
+        let params = line.parse_ty_list()?;
+        line.expect_char(')', "expected `)` in `call_indirect`")?;
+        line.expect_arrow()?;
+        let ret = line.parse_ty()?;
+        let callee = line.reg()?;
+        let args = line.reg_list_paren()?;
+        return Ok(MirInstr::CallIndirect {
+            dst: None,
+            callee,
+            args,
+            params,
+            ret,
+        });
+    }
 
     // Assignment form: `<dst> = <op> ...`
     let dst = line.reg()?;

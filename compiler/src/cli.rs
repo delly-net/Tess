@@ -404,6 +404,9 @@ struct PluginContext {
     specs: Vec<crate::plugin::PluginSpec>,
     externs: HashMap<String, String>,
     manifest_dir: Option<PathBuf>,
+    manifest: Option<abi::Manifest>,
+    manifest_file: String,
+    manifest_source: String,
 }
 
 fn stdlib_roots(options: &Options) -> Result<module::StdlibRoots, String> {
@@ -541,6 +544,15 @@ fn load_plugin_defs(options: &Options) -> Result<LoadedPlugins, String> {
             }
             ctx.mode = Some(mode);
             ctx.manifest_dir = Some(manifest_dir.clone());
+            ctx.manifest = Some(manifest.clone());
+            ctx.manifest_file = manifest_display.clone();
+            ctx.manifest_source = manifest_source.clone();
+            let mut extra_specs: Vec<crate::plugin::PluginSpec> = Vec::new();
+            let mut seen_dep_aliases: std::collections::HashSet<String> = setup
+                .specs
+                .iter()
+                .map(|spec| spec.alias.clone())
+                .collect();
             for spec in &mut setup.specs {
                 let mut static_path: Option<PathBuf> = None;
                 let mut static_display: Option<String> = None;
@@ -560,6 +572,103 @@ fn load_plugin_defs(options: &Options) -> Result<LoadedPlugins, String> {
                         let entry = crate::tlb::extract_sources(&archive, &extract_dir)?;
                         static_display = Some(entry.to_string_lossy().to_string());
                         static_path = Some(entry);
+                        // v0.6.11: register the plugin's embedded dependencies
+                        // so the unpacked source can `import plugin::<dep>`.
+                        for dep in archive.meta.deps.clone() {
+                            if !seen_dep_aliases.insert(dep.alias.clone()) {
+                                continue;
+                            }
+                            let contract_entry = format!(
+                                "{}{}/{}.tessabi.json",
+                                crate::tlb::TLB_DEPS_PREFIX,
+                                dep.alias,
+                                dep.alias
+                            );
+                            let Some(contract_bytes) = archive.entry(&contract_entry) else {
+                                return Err(format!(
+                                    "E9007: `{contract_entry}` is missing from `{}`",
+                                    tlb_path.display()
+                                ));
+                            };
+                            let contract_text =
+                                std::str::from_utf8(contract_bytes).map_err(|_| {
+                                    format!("E9007: `{contract_entry}` is not UTF-8")
+                                })?;
+                            let dep_contract = abi::parse_contract_json(contract_text).map_err(
+                                |message| format!("E9007: `{contract_entry}`: {message}"),
+                            )?;
+                            if dep.export == "static" {
+                                let rel = dep
+                                    .entry
+                                    .strip_prefix(crate::tlb::TLB_SRC_PREFIX)
+                                    .unwrap_or(&dep.entry);
+                                let physical = extract_dir.join(rel);
+                                defs.push(module::PluginModuleDef {
+                                    alias: dep.alias.clone(),
+                                    surface_source: crate::plugin::surface_source(
+                                        &dep_contract,
+                                        &dep.alias,
+                                    ),
+                                    static_source: Some(physical),
+                                    static_display: None,
+                                });
+                                extra_specs.push(derived_plugin_spec(
+                                    &dep.alias,
+                                    crate::plugin::PluginMode::Static,
+                                    dep_contract,
+                                    None,
+                                    None,
+                                    None,
+                                    &manifest,
+                                ));
+                            } else {
+                                let dep_lib =
+                                    derived_dep_lib_path(&manifest_dir, &manifest, &dep.alias, crate::plugin::target_triple());
+                                let prefix = format!("{}{}/", crate::tlb::TLB_DEPS_PREFIX, dep.alias);
+                                if let Some(mb) = archive.entry(&format!("{prefix}plugin.mb")) {
+                                    let dep_decoded = crate::mir::binary::decode(mb)
+                                        .map_err(|message| format!("{prefix}plugin.mb: {message}"))?;
+                                    let dep_parsed = crate::mir::parse::parse_program(&dep_decoded)
+                                        .map_err(|message| format!("{prefix}plugin.mb: {message}"))?;
+                                    let dep_asm = archive
+                                        .entry(&format!("{prefix}bridge.s"))
+                                        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                                        .unwrap_or("");
+                                    let dep_options = CodegenOptions {
+                                        cdylib: true,
+                                        ..CodegenOptions::default()
+                                    };
+                                    crate::cdylib::build_shared_from_mir_with_asm(
+                                        &dep_parsed,
+                                        contract_text,
+                                        &dep_lib,
+                                        false,
+                                        &dep_options,
+                                        crate::plugin::target_triple(),
+                                        dep_asm,
+                                    )
+                                    .map_err(build_error_message)?;
+                                }
+                                defs.push(module::PluginModuleDef {
+                                    alias: dep.alias.clone(),
+                                    surface_source: crate::plugin::surface_source(
+                                        &dep_contract,
+                                        &dep.alias,
+                                    ),
+                                    static_source: None,
+                                    static_display: None,
+                                });
+                                extra_specs.push(derived_plugin_spec(
+                                    &dep.alias,
+                                    crate::plugin::PluginMode::Dynamic,
+                                    dep_contract,
+                                    None,
+                                    None,
+                                    Some(dep_lib),
+                                    &manifest,
+                                ));
+                            }
+                        }
                     }
                 }
                 defs.push(module::PluginModuleDef {
@@ -570,6 +679,7 @@ fn load_plugin_defs(options: &Options) -> Result<LoadedPlugins, String> {
                 });
             }
             ctx.specs = setup.specs;
+            ctx.specs.extend(extra_specs);
         } else if options.plugin_mode.is_some() {
             return Err(format!(
                 "E4020: `--plugin-mode` requires `[plugins.<alias>]` entries in `{manifest_display}`"
@@ -915,6 +1025,555 @@ fn manifest_tlb_references(
     references
 }
 
+/// v0.6.11: dependency bundle prepared for a plugin library build.
+struct PluginDepBundle {
+    specs: Vec<crate::plugin::PluginSpec>,
+    defs: Vec<module::PluginModuleDef>,
+    /// Extra `.tlb` entries (`deps/<alias>/plugin.mb`, contract, `bridge.s`).
+    entries: Vec<(String, Vec<u8>)>,
+    deps_meta: Vec<crate::tlb::TlbDep>,
+    /// Source root directory per static dependency (for `src/` remapping).
+    static_roots: Vec<(String, PathBuf)>,
+    diagnostics: Vec<abi::AbiDiagnostic>,
+}
+
+fn plugin_version(manifest: &abi::Manifest) -> String {
+    manifest
+        .package_version
+        .clone()
+        .filter(|version| !version.is_empty())
+        .unwrap_or_else(|| "0.0.0".to_string())
+}
+
+fn manifest_plugin_output(manifest: &abi::Manifest, alias: &str) -> Option<String> {
+    let section = manifest.plugins.iter().find(|plugin| plugin.alias == alias);
+    section
+        .and_then(|plugin| plugin.output.clone())
+        .or_else(|| {
+            manifest
+                .build
+                .as_ref()
+                .and_then(|build| build.plugin_output.clone())
+        })
+}
+
+fn derived_dep_lib_path(
+    manifest_dir: &Path,
+    manifest: &abi::Manifest,
+    alias: &str,
+    target: &str,
+) -> PathBuf {
+    let path = match manifest_plugin_output(manifest, alias) {
+        Some(output) => manifest_dir.join(output),
+        None => manifest_dir.join("dist").join(alias).join(target),
+    };
+    path.join(format!(
+        "{}.{}.{}",
+        alias,
+        plugin_version(manifest),
+        crate::plugin::library_ext()
+    ))
+}
+
+fn derived_plugin_spec(
+    alias: &str,
+    mode: crate::plugin::PluginMode,
+    contract: abi::Contract,
+    tlb_path: Option<PathBuf>,
+    source_path: Option<PathBuf>,
+    lib_path: Option<PathBuf>,
+    manifest: &abi::Manifest,
+) -> crate::plugin::PluginSpec {
+    let abi_display = tlb_path
+        .as_ref()
+        .or(source_path.as_ref())
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_else(|| alias.to_string());
+    crate::plugin::PluginSpec {
+        alias: alias.to_string(),
+        mode,
+        contract,
+        abi_path: tlb_path.clone().unwrap_or_default(),
+        abi_display,
+        source_display: source_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string()),
+        source_path,
+        tlb_display: tlb_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string()),
+        tlb_path,
+        lib_path,
+        sha256: None,
+        output: manifest_plugin_output(manifest, alias),
+        library_version: plugin_version(manifest),
+        static_unit: None,
+        api_key: crate::plugin::api_key(alias),
+        source_key: crate::plugin::source_key(alias),
+    }
+}
+
+/// Compile a single source-only plugin to its `plugin.mb` bytes and contract
+/// JSON (used when a `dynamic` dependency is declared by `source` without a
+/// prebuilt `.tlb`).
+fn compile_dependency_mb_from_source(
+    source_path: &Path,
+    contract: &abi::Contract,
+    alias: &str,
+    roots: &module::StdlibRoots,
+    target: &str,
+) -> Result<(Vec<u8>, Vec<u8>, String), String> {
+    let loaded = module::load_graph(source_path, roots)?;
+    let (loaded, table, diagnostics) = analyze_loaded(loaded, &std::collections::HashSet::new());
+    if has_diagnostic_error(&diagnostics) {
+        return Err(format!(
+            "E9007: dependency plugin `{alias}` source has errors"
+        ));
+    }
+    let display = source_path.to_string_lossy().to_string();
+    let source = fs::read_to_string(source_path)
+        .map_err(|err| format!("cannot read {display}: {err}"))?;
+    let manifest = crate::plugin::contract_manifest(alias, contract);
+    let (exports, structs, abi_diagnostics) = abi::validate_lib(
+        &manifest,
+        &loaded.graph.lowered,
+        &display,
+        &source,
+        &display,
+        &source,
+    );
+    if !abi_diagnostics.is_empty() {
+        return Err(format!(
+            "E9007: dependency plugin `{alias}` does not match its contract"
+        ));
+    }
+    let artifacts = abi::generate_artifacts(&manifest, exports, structs);
+    let module = crate::cdylib::lower_cdylib_mir(&loaded.graph.lowered, &table, &artifacts, target)
+        .map_err(|error| match error {
+            BuildError::Diagnostics(_) => {
+                format!("E9007: dependency plugin `{alias}` failed to lower")
+            }
+            BuildError::Message(message) => message,
+        })?;
+    let rendered = module.render();
+    let mb = crate::mir::binary::encode(&rendered);
+    Ok((
+        mb,
+        artifacts.manifest_json.into_bytes(),
+        artifacts.hash,
+    ))
+}
+
+/// v0.6.11: resolve every `[plugins.*]` entry other than `current_alias` as
+/// a dependency (`export = "static"` merges sources; `export = "dynamic"`
+/// embeds `plugin.mb` + contract).
+fn load_plugin_dependency_bundle(
+    manifest: &abi::Manifest,
+    manifest_dir: &Path,
+    manifest_file: &str,
+    manifest_source: &str,
+    current_alias: &str,
+    roots: &module::StdlibRoots,
+    target: &str,
+    include_unmarked: bool,
+) -> Result<PluginDepBundle, String> {
+    let setup = crate::plugin::load_dependencies(
+        manifest_dir,
+        manifest,
+        manifest_file,
+        manifest_source,
+        current_alias,
+        include_unmarked,
+    );
+    let mut bundle = PluginDepBundle {
+        specs: Vec::new(),
+        defs: Vec::new(),
+        entries: Vec::new(),
+        deps_meta: Vec::new(),
+        static_roots: Vec::new(),
+        diagnostics: setup.diagnostics,
+    };
+    if !bundle.diagnostics.is_empty() {
+        return Ok(bundle);
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    seen.insert(current_alias.to_string());
+    for mut spec in setup.specs {
+        if !seen.insert(spec.alias.clone()) {
+            continue;
+        }
+        let alias = spec.alias.clone();
+        let export = spec.mode.as_str().to_string();
+        let contract_display = spec.abi_display.clone();
+        if let Some(tlb_path) = spec.tlb_path.clone() {
+            let bytes = fs::read(&tlb_path)
+                .map_err(|err| format!("cannot read {}: {err}", tlb_path.display()))?;
+            let archive = crate::tlb::unpack_tlb(&bytes)?;
+            let hash = spec.contract.hash.clone();
+            if spec.mode == crate::plugin::PluginMode::Static {
+                let extract_dir = manifest_dir
+                    .join("dist")
+                    .join(current_alias)
+                    .join("deps")
+                    .join(&alias)
+                    .join("src");
+                let entry_path = crate::tlb::extract_sources(&archive, &extract_dir)?;
+                bundle
+                    .static_roots
+                    .push((alias.clone(), extract_dir.clone()));
+                let dep_contract_entry = format!(
+                    "{}{}/{}.tessabi.json",
+                    crate::tlb::TLB_DEPS_PREFIX,
+                    alias,
+                    alias
+                );
+                if let Some(contract_bytes) = archive.entry(&format!("{alias}.tessabi.json")) {
+                    bundle
+                        .entries
+                        .push((dep_contract_entry, contract_bytes.to_vec()));
+                }
+                let entry_rel = archive
+                    .meta
+                    .entry
+                    .strip_prefix(crate::tlb::TLB_SRC_PREFIX)
+                    .unwrap_or(&archive.meta.entry)
+                    .to_string();
+                bundle.deps_meta.push(crate::tlb::TlbDep {
+                    alias: alias.clone(),
+                    export: export.clone(),
+                    hash: hash.clone(),
+                    entry: format!("{}{}/{}", crate::tlb::TLB_SRC_PREFIX, format!("deps/{alias}"), entry_rel),
+                });
+                bundle.defs.push(module::PluginModuleDef {
+                    alias: alias.clone(),
+                    surface_source: crate::plugin::surface_source(&spec.contract, &alias),
+                    static_source: Some(entry_path),
+                    static_display: Some(extract_dir.to_string_lossy().to_string()),
+                });
+                // Inherit the dependency's own embedded dependencies so the
+                // extracted tree and merged metadata stay self-contained.
+                for inherited in archive.meta.deps.clone() {
+                    if !seen.insert(inherited.alias.clone()) {
+                        continue;
+                    }
+                    let contract_entry = format!(
+                        "{}{}/{}.tessabi.json",
+                        crate::tlb::TLB_DEPS_PREFIX,
+                        inherited.alias,
+                        inherited.alias
+                    );
+                    let Some(contract_bytes) = archive.entry(&contract_entry) else {
+                        continue;
+                    };
+                    let Ok(contract_text) = std::str::from_utf8(contract_bytes) else {
+                        continue;
+                    };
+                    let Ok(inherited_contract) = abi::parse_contract_json(contract_text) else {
+                        continue;
+                    };
+                    let (mut meta, def) = if inherited.export == "static" {
+                        let stripped = inherited
+                            .entry
+                            .strip_prefix(crate::tlb::TLB_SRC_PREFIX)
+                            .unwrap_or(&inherited.entry)
+                            .to_string();
+                        let physical = extract_dir.join(&stripped);
+                        let rewritten_entry = format!(
+                            "{}{}/{}",
+                            crate::tlb::TLB_SRC_PREFIX,
+                            format!("deps/{alias}"),
+                            stripped
+                        );
+                        let mut adjusted = inherited.clone();
+                        adjusted.entry = rewritten_entry;
+                        let def = module::PluginModuleDef {
+                            alias: inherited.alias.clone(),
+                            surface_source: crate::plugin::surface_source(
+                                &inherited_contract,
+                                &inherited.alias,
+                            ),
+                            static_source: Some(physical),
+                            static_display: Some(extract_dir.to_string_lossy().to_string()),
+                        };
+                        bundle.entries.push((
+                            contract_entry.clone(),
+                            contract_bytes.to_vec(),
+                        ));
+                        (adjusted, def)
+                    } else {
+                        (
+                            inherited.clone(),
+                            module::PluginModuleDef {
+                                alias: inherited.alias.clone(),
+                                surface_source: crate::plugin::surface_source(
+                                    &inherited_contract,
+                                    &inherited.alias,
+                                ),
+                                static_source: None,
+                                static_display: None,
+                            },
+                        )
+                    };
+                    meta.hash = inherited.hash.clone();
+                    let lib_path = if meta.export == "dynamic" {
+                        Some(derived_dep_lib_path(manifest_dir, manifest, &inherited.alias, target))
+                    } else {
+                        None
+                    };
+                    bundle.specs.push(derived_plugin_spec(
+                        &inherited.alias,
+                        if meta.export == "static" {
+                            crate::plugin::PluginMode::Static
+                        } else {
+                            crate::plugin::PluginMode::Dynamic
+                        },
+                        inherited_contract,
+                        archive.entry(&format!(
+                            "{}{}/{}.tessabi.json",
+                            crate::tlb::TLB_DEPS_PREFIX,
+                            inherited.alias,
+                            inherited.alias
+                        ))
+                        .map(|_| tlb_path.clone()),
+                        None,
+                        lib_path,
+                        manifest,
+                    ));
+                    bundle.defs.push(def);
+                    if meta.export == "dynamic" {
+                        if let Some(mb) = archive.entry(&format!(
+                            "{}{}/plugin.mb",
+                            crate::tlb::TLB_DEPS_PREFIX,
+                            inherited.alias
+                        )) {
+                            bundle.entries.push((
+                                format!("{}{}/plugin.mb", crate::tlb::TLB_DEPS_PREFIX, inherited.alias),
+                                mb.to_vec(),
+                            ));
+                        }
+                        if let Some(cbytes) = archive.entry(&contract_entry) {
+                            bundle.entries.push((contract_entry.clone(), cbytes.to_vec()));
+                        }
+                        if let Some(asm) = archive.entry(&format!(
+                            "{}{}/bridge.s",
+                            crate::tlb::TLB_DEPS_PREFIX,
+                            inherited.alias
+                        )) {
+                            bundle.entries.push((
+                                format!("{}{}/bridge.s", crate::tlb::TLB_DEPS_PREFIX, inherited.alias),
+                                asm.to_vec(),
+                            ));
+                        }
+                    }
+                    bundle.deps_meta.push(meta);
+                }
+            } else {
+                let mb = archive
+                    .entry(crate::tlb::TLB_MB)
+                    .ok_or_else(|| format!("E9007: plugin `{alias}` tlb is missing `plugin.mb`"))?;
+                let contract_entry = format!("{alias}.tessabi.json");
+                let Some(contract_bytes) = archive.entry(&contract_entry) else {
+                    return Err(format!(
+                        "E9007: plugin `{alias}` tlb is missing `{contract_entry}`"
+                    ));
+                };
+                let dep_prefix = format!("{}{}/", crate::tlb::TLB_DEPS_PREFIX, alias);
+                bundle.entries.push((
+                    format!("{dep_prefix}plugin.mb"),
+                    mb.to_vec(),
+                ));
+                bundle
+                    .entries
+                    .push((format!("{dep_prefix}{alias}.tessabi.json"), contract_bytes.to_vec()));
+                if let Some(asm) = archive.entry(crate::tlb::TLB_BRIDGE) {
+                    bundle
+                        .entries
+                        .push((format!("{dep_prefix}bridge.s"), asm.to_vec()));
+                }
+                for (name, data) in &archive.entries {
+                    if name.starts_with(crate::tlb::TLB_DEPS_PREFIX)
+                        && !name.starts_with(&dep_prefix)
+                    {
+                        bundle.entries.push((name.clone(), data.clone()));
+                    }
+                }
+                for inherited in &archive.meta.deps {
+                    if !bundle
+                        .deps_meta
+                        .iter()
+                        .any(|existing| existing.alias == inherited.alias)
+                        && inherited.alias != alias
+                    {
+                        bundle.deps_meta.push(inherited.clone());
+                    }
+                }
+                bundle.deps_meta.push(crate::tlb::TlbDep {
+                    alias: alias.clone(),
+                    export: export.clone(),
+                    hash: hash.clone(),
+                    entry: String::new(),
+                });
+                bundle.defs.push(module::PluginModuleDef {
+                    alias: alias.clone(),
+                    surface_source: crate::plugin::surface_source(&spec.contract, &alias),
+                    static_source: None,
+                    static_display: None,
+                });
+                spec.lib_path = Some(derived_dep_lib_path(manifest_dir, manifest, &alias, target));
+            }
+        } else if let Some(source_path) = spec.source_path.clone() {
+            if spec.mode == crate::plugin::PluginMode::Static {
+                let dep_dir = source_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| manifest_dir.to_path_buf());
+                let entry_name = source_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "source.tess".to_string());
+                bundle.deps_meta.push(crate::tlb::TlbDep {
+                    alias: alias.clone(),
+                    export: export.clone(),
+                    hash: spec.contract.hash.clone(),
+                    entry: format!(
+                        "{}{}/{entry_name}",
+                        crate::tlb::TLB_SRC_PREFIX,
+                        format!("deps/{alias}")
+                    ),
+                });
+                bundle.defs.push(module::PluginModuleDef {
+                    alias: alias.clone(),
+                    surface_source: crate::plugin::surface_source(&spec.contract, &alias),
+                    static_source: Some(source_path.clone()),
+                    static_display: Some(dep_dir.to_string_lossy().to_string()),
+                });
+                bundle.static_roots.push((alias.clone(), dep_dir.clone()));
+                let abi_rel = manifest
+                    .plugins
+                    .iter()
+                    .find(|plugin| plugin.alias == alias)
+                    .and_then(|plugin| plugin.abi.clone());
+                if let Some(abi_rel) = abi_rel {
+                    if let Ok(contract_bytes) = fs::read(manifest_dir.join(abi_rel)) {
+                        bundle.entries.push((
+                            format!(
+                                "{}{}/{}.tessabi.json",
+                                crate::tlb::TLB_DEPS_PREFIX,
+                                alias,
+                                alias
+                            ),
+                            contract_bytes,
+                        ));
+                    }
+                }
+            } else {
+                let (mb, contract_json, hash) = compile_dependency_mb_from_source(
+                    &source_path,
+                    &spec.contract,
+                    &alias,
+                    roots,
+                    target,
+                )
+                .map_err(|message| {
+                    if message.starts_with("E") {
+                        message
+                    } else {
+                        format!("E9007: dependency plugin `{alias}`: {message}")
+                    }
+                })?;
+                let _ = &contract_display;
+                spec.contract.hash = hash.clone();
+                let dep_prefix = format!("{}{}/", crate::tlb::TLB_DEPS_PREFIX, alias);
+                bundle.entries.push((format!("{dep_prefix}plugin.mb"), mb));
+                bundle.entries.push((
+                    format!("{dep_prefix}{alias}.tessabi.json"),
+                    contract_json,
+                ));
+                bundle.deps_meta.push(crate::tlb::TlbDep {
+                    alias: alias.clone(),
+                    export: export.clone(),
+                    hash,
+                    entry: String::new(),
+                });
+                bundle.defs.push(module::PluginModuleDef {
+                    alias: alias.clone(),
+                    surface_source: crate::plugin::surface_source(&spec.contract, &alias),
+                    static_source: None,
+                    static_display: None,
+                });
+                spec.lib_path = Some(derived_dep_lib_path(manifest_dir, manifest, &alias, target));
+            }
+        } else {
+            return Err(format!(
+                "E9008: dependent plugin `{alias}` requires `source` or `tlb`"
+            ));
+        }
+        bundle.specs.push(spec);
+    }
+    Ok(bundle)
+}
+
+/// Extend [`collect_plugin_sources`] with dependent-plugin source roots:
+/// files under a dependency root are packaged below `deps/<alias>/`.
+fn collect_plugin_sources_with_deps(
+    graph: &module::ModuleGraph,
+    entry: &Path,
+    dep_roots: &[(String, PathBuf)],
+) -> Vec<(String, String)> {
+    let entry_dir = entry.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    let entry_name = entry
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "source.tess".to_string());
+    let mut sources: Vec<(String, String)> = Vec::new();
+    for unit in &graph.units {
+        if unit.stdlib_root.is_some() || unit.physical.as_os_str().is_empty() {
+            continue;
+        }
+        let mut key: Option<String> = unit
+            .physical
+            .strip_prefix(&entry_dir)
+            .ok()
+            .map(|path| path.to_string_lossy().replace('\\', "/"));
+        if key.is_none() {
+            for (alias, dir) in dep_roots {
+                if let Ok(relative) = unit.physical.strip_prefix(dir) {
+                    let rel = relative.to_string_lossy().replace('\\', "/");
+                    if !rel.is_empty() && !rel.contains("..") {
+                        key = Some(format!("deps/{alias}/{rel}"));
+                        break;
+                    }
+                }
+            }
+        }
+        if key.is_none()
+            && !dep_roots
+                .iter()
+                .any(|(_, dir)| unit.physical.starts_with(dir))
+        {
+            key = unit
+                .physical
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string());
+        }
+        let key = key.unwrap_or_default();
+        if key.is_empty() || key.starts_with("../") || key.contains("..") {
+            continue;
+        }
+        if sources.iter().any(|(existing, _)| existing == &key) {
+            continue;
+        }
+        sources.push((key, unit.source.clone()));
+    }
+    if !sources.iter().any(|(relative, _)| relative == &entry_name) {
+        if let Ok(text) = fs::read_to_string(entry) {
+            sources.push((entry_name, text));
+        }
+    }
+    sources.sort_by(|left, right| left.0.cmp(&right.0));
+    sources
+}
+
 /// v0.6.7: manifest-driven standalone plugin library build. When `build
 /// --plugin-mode=dynamic <file.tess>` names a declared plugin `source` or the
 /// `[lib] root`, compile only `<stem>.tlb` next to the source (no `main`
@@ -1036,9 +1695,66 @@ fn build_plugin_library_from_source(
         ));
     };
     let roots = stdlib_roots(options)?;
-    let loaded = module::load_graph(source_path, &roots)?;
-    let (loaded, table, diagnostics) =
-        analyze_loaded(loaded, &std::collections::HashSet::new());
+    let target = crate::plugin::target_triple();
+    let alias = spec.alias.clone();
+    let mut bundle = load_plugin_dependency_bundle(
+        manifest,
+        manifest_dir,
+        manifest_display,
+        manifest_source,
+        &alias,
+        &roots,
+        target,
+        false,
+    )?;
+    if print_abi_diagnostics(&bundle.diagnostics, options.json) > 0 {
+        return Ok(1);
+    }
+    let (loaded, ids) = module::load_graph_with_plugins(source_path, &roots, &bundle.defs)?;
+    // v0.6.11: an undeclared `import plugin::<dep>` of a manifest entry that
+    // omitted `export` reports E9008 (missing dependency export mode).
+    let unexported: Vec<String> = manifest
+        .plugins
+        .iter()
+        .filter(|plugin| plugin.alias != alias && plugin.export.is_none())
+        .map(|plugin| plugin.alias.clone())
+        .collect();
+    if let Some(diag) = loaded.diagnostics.iter().find(|entry| {
+        entry.diagnostic.code == "E9005"
+            && unexported
+                .iter()
+                .any(|name| entry.diagnostic.message.contains(&format!("`{name}`")))
+    }) {
+        let missing = unexported
+            .iter()
+            .find(|name| diag.diagnostic.message.contains(&format!("`{name}`")))
+            .map(String::as_str)
+            .unwrap_or("?");
+        let message = format!(
+            "dependent plugin `{missing}` of plugin `{alias}` is missing `export` (`\"static\"` or `\"dynamic\"`)"
+        );
+        let display = source_path.to_string_lossy().to_string();
+        let extra = abi::AbiDiagnostic::source(
+            crate::diagnostic::Diagnostic::error("E9008", message, diag.diagnostic.span),
+            &display,
+            "",
+        );
+        if print_abi_diagnostics(&[extra], options.json) > 0 {
+            return Ok(1);
+        }
+    }
+    for dep in &mut bundle.specs {
+        if let Some(key) = ids.api_keys.get(&dep.alias) {
+            dep.api_key = key.clone();
+        }
+        if let Some(key) = ids.source_keys.get(&dep.alias) {
+            dep.source_key = key.clone();
+        }
+        dep.static_unit = ids.source.get(&dep.alias).copied();
+    }
+    let externs = crate::plugin::extern_symbols(&bundle.specs);
+    let extern_set: std::collections::HashSet<String> = externs.keys().cloned().collect();
+    let (loaded, table, diagnostics) = analyze_loaded(loaded, &extern_set);
     if print_module_diagnostics(&diagnostics, &loaded.graph, options.json) > 0 {
         return Ok(1);
     }
@@ -1058,14 +1774,23 @@ fn build_plugin_library_from_source(
         return Ok(1);
     }
     let artifacts = abi::generate_artifacts(&contract_manifest, exports, structs);
-    let target = crate::plugin::target_triple();
-    let module = match crate::cdylib::lower_cdylib_mir(
+    let plugin_build = if bundle.specs.is_empty() {
+        None
+    } else {
+        Some(crate::bridge::PluginBuild {
+            mode,
+            specs: bundle.specs.clone(),
+        })
+    };
+    let (module, extra_asm) = match crate::cdylib::lower_cdylib_mir_with_plugins(
         &loaded.graph.lowered,
         &table,
         &artifacts,
         target,
+        &externs,
+        plugin_build.as_ref(),
     ) {
-        Ok(module) => module,
+        Ok(result) => result,
         Err(BuildError::Diagnostics(diagnostics)) => {
             let mapped = diagnostics
                 .into_iter()
@@ -1078,13 +1803,21 @@ fn build_plugin_library_from_source(
     };
     let rendered = module.render();
     let mb_bytes = crate::mir::binary::encode(&rendered);
-    let sources = collect_plugin_sources(&loaded.graph, source_path);
+    let sources = collect_plugin_sources_with_deps(
+        &loaded.graph,
+        source_path,
+        &bundle.static_roots,
+    );
     let entry_rel = source_path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| "source.tess".to_string());
     let references = manifest_tlb_references(manifest, manifest_dir, &spec.alias);
-    let tlb_bytes = crate::tlb::pack_tlb(
+    let mut extra_entries = bundle.entries.clone();
+    if !extra_asm.is_empty() {
+        extra_entries.push((crate::tlb::TLB_BRIDGE.to_string(), extra_asm.into_bytes()));
+    }
+    let tlb_bytes = crate::tlb::pack_tlb_deps(
         &spec.alias,
         target,
         &entry_rel,
@@ -1095,6 +1828,8 @@ fn build_plugin_library_from_source(
         &mb_bytes,
         &sources,
         &references,
+        &bundle.deps_meta,
+        &extra_entries,
     )?;
     let out_path = standalone_tlb_output_path(source_path, options);
     if let Some(parent) = out_path.parent() {
@@ -1222,7 +1957,22 @@ fn prepare_plugins(
         // Output directory priority: per-plugin `output` / `[build]
         // plugin-output`, then the main program's directory for `build`, then
         // the legacy `dist/<alias>/<target>/` layout for `run`.
-        let lib_dir = if let Some(dir) = &configured_output {
+        // v0.6.11: plugins declared with `export` are dependencies of another
+        // plugin; their library path follows `dependency_lib_path` so the
+        // dependent plugin's bridge string constant matches.
+        let is_dependency = checked
+            .plugins
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.plugins.iter().find(|plugin| plugin.alias == alias))
+            .map(|plugin| plugin.export.is_some())
+            .unwrap_or(false);
+        let lib_dir = if is_dependency {
+            match &configured_output {
+                Some(dir) => manifest_dir.join(dir),
+                None => package_dir.join(target),
+            }
+        } else if let Some(dir) = &configured_output {
             manifest_dir.join(dir)
         } else if let Some(main) = main_output {
             match main.parent() {
@@ -1251,9 +2001,36 @@ fn prepare_plugins(
             let source_display = source_path.to_string_lossy().to_string();
             let source = fs::read_to_string(&source_path)
                 .map_err(|err| format!("cannot read {source_display}: {err}"))?;
-            let loaded = module::load_graph(&source_path, roots)?;
-            let (loaded, table, diagnostics) =
-                analyze_loaded(loaded, &std::collections::HashSet::new());
+            let manifest_snapshot = checked.plugins.manifest.clone().ok_or_else(|| {
+                format!("E4020: plugin `{alias}` requires a `tess.toml` manifest")
+            })?;
+            let mut bundle = load_plugin_dependency_bundle(
+                &manifest_snapshot,
+                &manifest_dir,
+                &checked.plugins.manifest_file,
+                &checked.plugins.manifest_source,
+                &alias,
+                roots,
+                target,
+                false,
+            )?;
+            if print_abi_diagnostics(&bundle.diagnostics, options.json) > 0 {
+                return Ok(1);
+            }
+            let (loaded, ids) =
+                module::load_graph_with_plugins(&source_path, roots, &bundle.defs)?;
+            for dep in &mut bundle.specs {
+                if let Some(key) = ids.api_keys.get(&dep.alias) {
+                    dep.api_key = key.clone();
+                }
+                if let Some(key) = ids.source_keys.get(&dep.alias) {
+                    dep.source_key = key.clone();
+                }
+                dep.static_unit = ids.source.get(&dep.alias).copied();
+            }
+            let externs = crate::plugin::extern_symbols(&bundle.specs);
+            let extern_set: std::collections::HashSet<String> = externs.keys().cloned().collect();
+            let (loaded, table, diagnostics) = analyze_loaded(loaded, &extern_set);
             if print_module_diagnostics(&diagnostics, &loaded.graph, options.json) > 0 {
                 return Ok(1);
             }
@@ -1293,13 +2070,23 @@ fn prepare_plugins(
 
             // v0.6.6: plugin compilation targets `.mb` first, then packs the
             // `.tlb` archive (sources + contract + header + compiled MIR).
-            let module = match crate::cdylib::lower_cdylib_mir(
+            let plugin_build = if bundle.specs.is_empty() {
+                None
+            } else {
+                Some(crate::bridge::PluginBuild {
+                    mode,
+                    specs: bundle.specs.clone(),
+                })
+            };
+            let (module, extra_asm) = match crate::cdylib::lower_cdylib_mir_with_plugins(
                 &loaded.graph.lowered,
                 &table,
                 &artifacts,
                 target,
+                &externs,
+                plugin_build.as_ref(),
             ) {
-                Ok(module) => module,
+                Ok(result) => result,
                 Err(error) => {
                     return match error {
                         BuildError::Diagnostics(diagnostics) => {
@@ -1318,7 +2105,11 @@ fn prepare_plugins(
             };
             let rendered = module.render();
             let mb_bytes = crate::mir::binary::encode(&rendered);
-            let sources = collect_plugin_sources(&loaded.graph, &source_path);
+            let sources = collect_plugin_sources_with_deps(
+                &loaded.graph,
+                &source_path,
+                &bundle.static_roots,
+            );
             let entry_rel = source_path
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
@@ -1337,7 +2128,11 @@ fn prepare_plugins(
                     })
                 })
                 .collect();
-            let tlb_bytes = crate::tlb::pack_tlb(
+            let mut extra_entries = bundle.entries.clone();
+            if !extra_asm.is_empty() {
+                extra_entries.push((crate::tlb::TLB_BRIDGE.to_string(), extra_asm.clone().into_bytes()));
+            }
+            let tlb_bytes = crate::tlb::pack_tlb_deps(
                 &alias,
                 target,
                 &entry_rel,
@@ -1348,6 +2143,8 @@ fn prepare_plugins(
                 &mb_bytes,
                 &sources,
                 &references,
+                &bundle.deps_meta,
+                &extra_entries,
             )?;
             let tlb_path = package_dir.join(format!("{alias}.tlb"));
             fs::write(&tlb_path, &tlb_bytes)
@@ -1360,13 +2157,14 @@ fn prepare_plugins(
                 .map_err(|message| format!("{}: {message}", tlb_path.display()))?;
             let parsed = crate::mir::parse::parse_program(&decoded)
                 .map_err(|message| format!("{}: {message}", tlb_path.display()))?;
-            crate::cdylib::build_shared_from_mir(
+            crate::cdylib::build_shared_from_mir_with_asm(
                 &parsed,
                 &artifacts.manifest_json,
                 &lib_path,
                 options.emit_asm,
                 &plugin_options,
                 target,
+                &extra_asm,
             )
             .map_err(build_error_message)?;
         } else if let Some(tlb_path) = checked.plugins.specs[index].tlb_path.clone() {
@@ -1407,13 +2205,70 @@ fn prepare_plugins(
             .map_err(|err| format!("cannot write {alias}.tessabi.json: {err}"))?;
             let manifest_text = String::from_utf8(manifest_json)
                 .map_err(|_| format!("{}.tessabi.json is not UTF-8", tlb_path.display()))?;
-            crate::cdylib::build_shared_from_mir(
+            // v0.6.11: materialise embedded dynamic dependencies from
+            // `deps/<alias>/plugin.mb` to their bridge path before building
+            // the current plugin library.
+            if let Some(manifest_snapshot) = checked.plugins.manifest.clone() {
+                for dep in archive.meta.deps.clone() {
+                    if dep.export != "dynamic" {
+                        continue;
+                    }
+                    let prefix = format!("{}{}/", crate::tlb::TLB_DEPS_PREFIX, dep.alias);
+                    let Some(dep_mb) = archive.entry(&format!("{prefix}plugin.mb")) else {
+                        return Err(format!(
+                            "E9007: plugin `{alias}` tlb is missing `{prefix}plugin.mb`"
+                        ));
+                    };
+                    let dep_contract = archive
+                        .entry(&format!("{prefix}{}.tessabi.json", dep.alias))
+                        .ok_or_else(|| {
+                            format!(
+                                "E9007: plugin `{alias}` tlb is missing `{prefix}{}.tessabi.json`",
+                                dep.alias
+                            )
+                        })?;
+                    let dep_contract_text = String::from_utf8(dep_contract.to_vec())
+                        .map_err(|_| format!("{prefix}{}.tessabi.json is not UTF-8", dep.alias))?;
+                    let dep_decoded = crate::mir::binary::decode(dep_mb)
+                        .map_err(|message| format!("{prefix}plugin.mb: {message}"))?;
+                    let dep_parsed = crate::mir::parse::parse_program(&dep_decoded)
+                        .map_err(|message| format!("{prefix}plugin.mb: {message}"))?;
+                    if dep_parsed.target != target {
+                        return Err(format!(
+                            "E4020: dependency plugin `{}` tlb MIR targets `{}`, expected `{target}`",
+                            dep.alias, dep_parsed.target
+                        ));
+                    }
+                    let dep_lib_path =
+                        derived_dep_lib_path(&manifest_dir, &manifest_snapshot, &dep.alias, target);
+                    let dep_asm = archive
+                        .entry(&format!("{prefix}bridge.s"))
+                        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                        .unwrap_or("");
+                    crate::cdylib::build_shared_from_mir_with_asm(
+                        &dep_parsed,
+                        &dep_contract_text,
+                        &dep_lib_path,
+                        options.emit_asm,
+                        &plugin_options,
+                        target,
+                        dep_asm,
+                    )
+                    .map_err(build_error_message)?;
+                }
+            }
+            let plugin_asm = archive
+                .entry(crate::tlb::TLB_BRIDGE)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .unwrap_or("");
+            crate::cdylib::build_shared_from_mir_with_asm(
                 &parsed,
                 &manifest_text,
                 &lib_path,
                 options.emit_asm,
                 &plugin_options,
                 target,
+                plugin_asm,
             )
             .map_err(build_error_message)?;
         } else {
@@ -1748,6 +2603,9 @@ fn build_mir_module(
         specs: Vec::new(),
         externs: HashMap::new(),
         manifest_dir: None,
+        manifest: None,
+        manifest_file: String::new(),
+        manifest_source: String::new(),
     };
     let mut build_options = codegen_options(options, source_path, &HashMap::new(), &empty_plugins);
     if !options.no_link {

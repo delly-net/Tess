@@ -101,6 +101,7 @@ pub(crate) fn append(
 
     let mut functions: Vec<MirFunction> = Vec::new();
     let mut globals: Vec<MirGlobal> = Vec::new();
+    let mut used_dynamic = false;
 
     for spec in specs {
         let mut exports: Vec<&ExportInfo> = spec.contract.exports.iter().collect();
@@ -111,21 +112,27 @@ pub(crate) fn append(
                 // No host call site: nothing to link against.
                 continue;
             };
-            let bridge = match build.mode {
+            // v0.6.11: bridge kind follows the per-spec mode so a plugin can
+            // mix `export = "static"` and `export = "dynamic"` dependencies.
+            let mode = spec.mode;
+            let bridge = match mode {
                 PluginMode::Static => {
                     build_static_bridge(module, spec, export, &symbol, arg_types, ret_ty, span)?
                 }
-                PluginMode::Dynamic => build_dynamic_bridge(
-                    spec,
-                    export,
-                    &symbol,
-                    arg_types,
-                    ret_ty,
-                    span,
-                    &mut strings,
-                    &mut globals,
-                    windows,
-                )?,
+                PluginMode::Dynamic => {
+                    used_dynamic = true;
+                    build_dynamic_bridge(
+                        spec,
+                        export,
+                        &symbol,
+                        arg_types,
+                        ret_ty,
+                        span,
+                        &mut strings,
+                        &mut globals,
+                        windows,
+                    )?
+                }
             };
             functions.push(bridge);
         }
@@ -137,7 +144,7 @@ pub(crate) fn append(
 
     module.globals.extend(globals);
     module.functions.extend(functions);
-    if build.mode == PluginMode::Dynamic {
+    if used_dynamic {
         extra.push_str(if windows {
             BRIDGE_HELPERS_WINDOWS
         } else {

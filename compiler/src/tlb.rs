@@ -34,6 +34,10 @@ pub const TLB_META: &str = "tlb.json";
 pub const TLB_MB: &str = "plugin.mb";
 /// Prefix of packaged source files.
 pub const TLB_SRC_PREFIX: &str = "src/";
+/// Prefix of embedded dependent-plugin entries (v0.6.11).
+pub const TLB_DEPS_PREFIX: &str = "deps/";
+/// Extra bridge assembly (dynamic dependency helpers + `.rodata`, v0.6.11).
+pub const TLB_BRIDGE: &str = "bridge.s";
 
 const ZIP_LOCAL_SIG: u32 = 0x0403_4b50;
 const ZIP_CENTRAL_SIG: u32 = 0x0201_4b50;
@@ -51,6 +55,18 @@ pub struct TlbReference {
     pub hash: String,
 }
 
+/// Embedded dependency plugin description (v0.6.11).
+///
+/// `export` is `static` (sources merged under `src/deps/<alias>/`, entry in
+/// `entry`) or `dynamic` (compiled MIR copied to `deps/<alias>/plugin.mb`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlbDep {
+    pub alias: String,
+    pub export: String,
+    pub hash: String,
+    pub entry: String,
+}
+
 /// Parsed `tlb.json` metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlbMeta {
@@ -61,6 +77,7 @@ pub struct TlbMeta {
     pub hash: String,
     pub files: Vec<String>,
     pub references: Vec<TlbReference>,
+    pub deps: Vec<TlbDep>,
 }
 
 /// An unpacked `.tlb` archive.
@@ -334,7 +351,18 @@ pub fn meta_json(meta: &TlbMeta) -> String {
             crate::json::quoted(&reference.hash)
         ));
     }
-    out.push_str(&format!("  \"references\": [{}]\n", refs.join(", ")));
+    out.push_str(&format!("  \"references\": [{}],\n", refs.join(", ")));
+    let mut deps: Vec<String> = Vec::new();
+    for dep in &meta.deps {
+        deps.push(format!(
+            "{{\"alias\": {}, \"export\": {}, \"hash\": {}, \"entry\": {}}}",
+            crate::json::quoted(&dep.alias),
+            crate::json::quoted(&dep.export),
+            crate::json::quoted(&dep.hash),
+            crate::json::quoted(&dep.entry)
+        ));
+    }
+    out.push_str(&format!("  \"deps\": [{}]\n", deps.join(", ")));
     out.push('}');
     out.push('\n');
     out
@@ -645,6 +673,45 @@ pub fn parse_meta(text: &str) -> Result<TlbMeta, String> {
             references.push(TlbReference { alias, path, hash });
         }
     }
+    let mut deps = Vec::new();
+    if let Some(items) = value.get("deps").and_then(JsonValue::as_array) {
+        for item in items {
+            let alias = item
+                .get("alias")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "tlb.json dep is missing `alias`".to_string())?
+                .to_string();
+            let export = item
+                .get("export")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "tlb.json dep is missing `export`".to_string())?
+                .to_string();
+            if export != "static" && export != "dynamic" {
+                return Err(format!("tlb.json dep `{alias}` has unsupported export `{export}`"));
+            }
+            let hash = item
+                .get("hash")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "tlb.json dep is missing `hash`".to_string())?
+                .to_string();
+            let entry = item
+                .get("entry")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !entry.is_empty()
+                && (!entry.starts_with(TLB_SRC_PREFIX) || !safe_entry_name(&entry))
+            {
+                return Err(format!("tlb.json dep `{alias}` has an unsafe entry `{entry}`"));
+            }
+            deps.push(TlbDep {
+                alias,
+                export,
+                hash,
+                entry,
+            });
+        }
+    }
     Ok(TlbMeta {
         alias,
         target,
@@ -653,6 +720,7 @@ pub fn parse_meta(text: &str) -> Result<TlbMeta, String> {
         hash,
         files,
         references,
+        deps,
     })
 }
 
@@ -672,6 +740,39 @@ pub fn pack_tlb(
     mb: &[u8],
     sources: &[(String, String)],
     references: &[TlbReference],
+) -> Result<Vec<u8>, String> {
+    pack_tlb_deps(
+        alias,
+        target,
+        entry_rel,
+        abi_version,
+        hash,
+        abi_json,
+        header,
+        mb,
+        sources,
+        references,
+        &[],
+        &[],
+    )
+}
+
+/// Pack a `.tlb` archive including embedded dependent plugin entries
+/// (`extra_entries`: `deps/...`, `bridge.s`) and `deps` metadata (v0.6.11).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_tlb_deps(
+    alias: &str,
+    target: &str,
+    entry_rel: &str,
+    abi_version: i64,
+    hash: &str,
+    abi_json: &[u8],
+    header: &[u8],
+    mb: &[u8],
+    sources: &[(String, String)],
+    references: &[TlbReference],
+    deps: &[TlbDep],
+    extra_entries: &[(String, Vec<u8>)],
 ) -> Result<Vec<u8>, String> {
     if entry_rel.is_empty() || entry_rel.starts_with('/') || entry_rel.contains("..") {
         return Err(format!("invalid tlb entry `{entry_rel}`"));
@@ -694,9 +795,20 @@ pub fn pack_tlb(
         }
         entries.push((format!("{TLB_SRC_PREFIX}{rel}"), text.as_bytes().to_vec()));
     }
+    for (name, data) in extra_entries {
+        if !safe_entry_name(name) {
+            return Err(format!("unsafe tlb entry `{name}`"));
+        }
+        if entries.iter().any(|(existing, _)| existing == name) {
+            return Err(format!("duplicate tlb entry `{name}`"));
+        }
+        entries.push((name.clone(), data.clone()));
+    }
     let mut files: Vec<String> = entries.iter().map(|(name, _)| name.clone()).collect();
     files.push(TLB_META.to_string());
     files.sort();
+    let mut deps_sorted = deps.to_vec();
+    deps_sorted.sort_by(|left, right| left.alias.cmp(&right.alias));
     let meta = TlbMeta {
         alias: alias.to_string(),
         target: target.to_string(),
@@ -705,6 +817,7 @@ pub fn pack_tlb(
         hash: hash.to_string(),
         files,
         references: references.to_vec(),
+        deps: deps_sorted,
     };
     entries.push((TLB_META.to_string(), meta_json(&meta).into_bytes()));
     zip_store(&entries)

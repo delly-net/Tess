@@ -46,6 +46,7 @@ pub struct AbiPlugin {
     pub var sha256: String,
     pub var mode: String,
     pub var output: String,
+    pub var export: String,
     pub var line: Int,
 }
 
@@ -621,6 +622,7 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
                 sha256: "",
                 mode: "",
                 output: "",
+                export: "",
                 line: table_lines[t],
             });
         }
@@ -636,7 +638,7 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
             if (entries[ek].table == table_name) {
                 let k = entries[ek].key;
                 if (k != "abi" && k != "source" && k != "tlb" && k != "sha256"
-                    && k != "mode" && k != "output") {
+                    && k != "mode" && k != "output" && k != "export") {
                     diags.push(abi_error("E9004",
                         "unknown key `" + k + "` in `[" + table_name + "]`",
                         entries[ek].line, entries[ek].col));
@@ -675,6 +677,19 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
                             "plugin `" + plugins[t].alias + "` `output` `" + plugins[t].output
                                 + "` must be a relative directory that does not escape its directory",
                             e.line, e.col));
+                    }
+                }
+            }
+            case none => {}
+        }
+        match (abi_find_entry(entries, table_name, "export")) {
+            case some(e) => {
+                if (e.value.starts_with("\"")) {
+                    plugins[t].export = abi_unquote(e.value);
+                    if (plugins[t].export != "static" && plugins[t].export != "dynamic") {
+                        diags.push(abi_error("E9008",
+                            "plugin `" + plugins[t].alias + "` `export` must be `static` or `dynamic`, found `"
+                                + plugins[t].export + "`", e.line, e.col));
                     }
                 }
             }

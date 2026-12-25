@@ -1219,6 +1219,33 @@ impl MirParser {
             }
             return some(mir::MirInstr::IRuntimeCall(none, symbol, args, ret));
         }
+        if (first == "call_indirect") {
+            match (self.word()) { case some(_) => {} case none => { return none; } }
+            if (!self.eat_prefix("fn(")) {
+                self.fail("expected `fn(` in `call_indirect`");
+                return none;
+            }
+            var params: [mir::MirTy] = [];
+            match (self.parse_ty_list()) {
+                case some(value) => { params = value; }
+                case none => { return none; }
+            }
+            if (!self.expect_char(")", "expected `)` in `call_indirect`")) { return none; }
+            if (!self.expect_arrow()) { return none; }
+            var ret = mir::MirTy::MUnit;
+            match (self.parse_ty()) {
+                case some(value) => { ret = value; }
+                case none => { return none; }
+            }
+            var callee = 0;
+            match (self.reg()) { case some(v) => { callee = v; } case none => { return none; } }
+            var args: [Int] = [];
+            match (self.reg_list_paren()) {
+                case some(value) => { args = value; }
+                case none => { return none; }
+            }
+            return some(mir::MirInstr::ICallIndirect(none, callee, args, params, ret));
+        }
 
         // Assignment form: `<dst> = <op> ...`
         var dst = 0;
