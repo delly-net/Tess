@@ -3737,6 +3737,14 @@ pub fn plugin_setup(
     let manifest_dir = path::dirname(path_text);
     var diags: [tok::Diagnostic] = [];
     var spec_lines: [Int] = [];
+    // v0.6.15: aliases already known from the manifest (explicit plugins) are
+    // skipped when registering a `.tlb` archive's embedded dependencies.
+    var seen_dep_aliases: [String] = [];
+    var pa = 0;
+    while (pa < manifest.plugins.len()) {
+        seen_dep_aliases.push(manifest.plugins[pa].alias);
+        pa = pa + 1;
+    }
     var p = 0;
     while (p < manifest.plugins.len()) {
         let item = manifest.plugins[p];
@@ -3989,6 +3997,52 @@ pub fn plugin_setup(
                 }
                 static_source = plugin_join(src_dir, entry_rel);
                 static_display = static_source;
+                // v0.6.15: register the archive's embedded dependencies so
+                // the unpacked plugin source can `import plugin::<dep>;`
+                // (mirrors Rust `cli.rs::load_plugin_defs`).
+                var ddi = 0;
+                while (ddi < tlb_archive.dep_aliases.len()) {
+                    let dep_alias = tlb_archive.dep_aliases[ddi];
+                    let dep_entry = tlb_archive.dep_entries[ddi];
+                    ddi = ddi + 1;
+                    if (plugin_has_name(seen_dep_aliases, dep_alias)) {
+                        continue;
+                    }
+                    let dep_contract_entry = "deps/" + dep_alias + "/" + dep_alias
+                        + ".tessabi.json";
+                    let ci = tlb::tlb_extra_index(tlb_archive, dep_contract_entry);
+                    if (ci < 0) {
+                        diags.push(abi::abi_error("E9007",
+                            "plugin `" + item.alias + "` archive is missing `"
+                                + dep_contract_entry + "`", item.line, 1));
+                        continue;
+                    }
+                    let dep_contract_text = tlb::tlb_bytes_to_string(
+                        tlb_archive.extra_datas[ci],
+                        temp_root + "-dep-" + dep_alias + ".json");
+                    let dep_contract = abi::abi_parse_contract(dep_contract_text);
+                    if (!dep_contract.valid) {
+                        diags.push(abi::abi_error("E9007",
+                            "plugin `" + item.alias + "` archive dependency `" + dep_alias
+                                + "` has an invalid contract: " + dep_contract.error,
+                            item.line, 1));
+                        continue;
+                    }
+                    seen_dep_aliases.push(dep_alias);
+                    var dep_rel = dep_entry;
+                    if (dep_rel.starts_with("src/")) {
+                        dep_rel = string::byte_slice(dep_rel, 4, dep_rel.len());
+                    }
+                    let dep_physical = plugin_join(src_dir, dep_rel);
+                    setup.defs.push(mods::ModPluginDef {
+                        alias: dep_alias,
+                        surface: plug::plugin_surface(dep_contract, dep_alias),
+                        static_source: dep_physical,
+                        static_display: dep_physical,
+                    });
+                    setup.specs.push(plugin_dep_spec(dep_alias, "static", dep_contract,
+                        tlb_path, tlb_path, "", tlb_path, tlb_path, "", ""));
+                }
             }
         }
         setup.defs.push(mods::ModPluginDef {

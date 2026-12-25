@@ -1014,3 +1014,58 @@ fn bootstrap_lib_root_dependency_matches_reference() {
     assert_eq!(archive.meta.deps.len(), 1);
     assert_eq!(archive.meta.deps[0].export, "dynamic");
 }
+
+/// v0.6.15: the self-hosted bootstrap compiler's host static path must
+/// register the dependencies embedded in a consumed `.tlb` archive (mirrors
+/// Rust `host_static_consumes_tlb_with_merged_dependency`).
+#[test]
+fn bootstrap_host_static_consumes_tlb_with_merged_dependency() {
+    let mut skip = false;
+    let Some(compiler) = bootstrap_compiler(&mut skip) else {
+        eprintln!(
+            "skipped bootstrap_host_static_consumes_tlb_with_merged_dependency: memory budget"
+        );
+        return;
+    };
+    if !native_backend_available() {
+        return;
+    }
+    let dir = temp_project("boot-host-static");
+    let outer_build = bootstrap_tessc(
+        compiler,
+        &dir,
+        &["build", "--plugin-mode=dynamic", "outer/src/outer.tess"],
+    );
+    assert!(
+        outer_build.status.success(),
+        "bootstrap outer build failed: {}",
+        output_text(&outer_build)
+    );
+    rewrite_manifest(
+        &dir,
+        "[plugins.dep]\nabi = \"dep.tessabi.json\"\nsource = \"dep/src/dep.tess\"\nexport = \"static\"\n\n[plugins.outer]\nabi = \"outer.tessabi.json\"\nsource = \"outer/src/outer.tess\"",
+        "[plugins.outer]\ntlb = \"outer/src/outer.tlb\"",
+    );
+    let host = bootstrap_tessc(
+        compiler,
+        &dir,
+        &["build", "--plugin-mode=static", "host/src/main.tess", "-o", "host/app.exe"],
+    );
+    assert!(
+        host.status.success(),
+        "bootstrap host static build failed: {}",
+        output_text(&host)
+    );
+    let text = output_text(&host);
+    assert!(
+        text.contains("bundled dep "),
+        "host static build must report the embedded dependency: {text}"
+    );
+    let run = run_host(&dir, &dir.join("host/app.exe"));
+    assert!(run.status.success(), "run failed: {}", output_text(&run));
+    assert!(
+        output_text(&run).contains("10 dep"),
+        "stdout: {}",
+        output_text(&run)
+    );
+}
