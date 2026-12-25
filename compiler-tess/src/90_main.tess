@@ -3113,7 +3113,8 @@ pub fn plugin_contract_manifest(spec: abi::AbiPluginSpec) -> abi::AbiManifest {
     };
 }
 
-pub fn plugin_source_exports(spec: abi::AbiPluginSpec, roots: mods::ModStdRoots, json: Bool, digest: Bool) -> [abi::AbiExport]? {
+pub fn plugin_source_exports(spec: abi::AbiPluginSpec, specs: [abi::AbiPluginSpec],
+    defs: [mods::ModPluginDef], roots: mods::ModStdRoots, json: Bool, digest: Bool) -> [abi::AbiExport]? {
     let source = spec.source_path;
     if (!fs::exists(source)) {
         var diags: [tok::Diagnostic] = [];
@@ -3122,7 +3123,10 @@ pub fn plugin_source_exports(spec: abi::AbiPluginSpec, roots: mods::ModStdRoots,
         print_diagnostics(source, diags, json, digest);
         return none;
     }
-    let loaded = mods::mod_load_graph(source, roots);
+    var loaded = mods::mod_load_graph(source, roots);
+    if (defs.len() > 0) {
+        loaded = mods::mod_load_graph_with_plugins(source, roots, defs);
+    }
     if (loaded.root_error != "") {
         eprintln("tessc: " + loaded.root_error);
         return none;
@@ -3132,7 +3136,21 @@ pub fn plugin_source_exports(spec: abi::AbiPluginSpec, roots: mods::ModStdRoots,
         print_entries(loaded.graph, sort_entries(entries), json, digest);
         return none;
     }
-    let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
+    var extern_names: [String] = [];
+    var si = 0;
+    while (si < specs.len()) {
+        let api = plugin_key_for_alias(loaded.plugin_api, specs[si].alias);
+        if (api != "") {
+            var ei = 0;
+            while (ei < specs[si].contract.exports.len()) {
+                extern_names.push(api + "::__tess_ffi_"
+                    + specs[si].contract.exports[ei].tess_name);
+                ei = ei + 1;
+            }
+        }
+        si = si + 1;
+    }
+    let sema = sema::check_program_semantics_typed_with(loaded.graph.lowered, extern_names);
     if (sema.diagnostics.len() > 0) {
         print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
             json, digest);
@@ -3160,8 +3178,9 @@ pub fn plugin_source_exports(spec: abi::AbiPluginSpec, roots: mods::ModStdRoots,
     return some(exports);
 }
 
-pub fn plugin_validate_source(spec: abi::AbiPluginSpec, roots: mods::ModStdRoots, json: Bool, digest: Bool) -> Bool {
-    match (plugin_source_exports(spec, roots, json, digest)) {
+pub fn plugin_validate_source(spec: abi::AbiPluginSpec, specs: [abi::AbiPluginSpec],
+    defs: [mods::ModPluginDef], roots: mods::ModStdRoots, json: Bool, digest: Bool) -> Bool {
+    match (plugin_source_exports(spec, specs, defs, roots, json, digest)) {
         case none => {
             return false;
         }
@@ -3615,7 +3634,19 @@ pub fn plugin_build_lib_from_tlb(alias: String, tlb_path: String, lib_path: Stri
             abi_version: archive.abi_version };
     }
     let used = plugin_messages_from_asm(emitted.text);
-    let asm_text = emitted.text + cdl::cdl_append_abi_info(manifest_json, used, windows);
+    var asm_text = emitted.text;
+    let bridge_index = tlb::tlb_extra_index(archive, "bridge.s");
+    if (bridge_index >= 0) {
+        let bridge_asm = tlb::tlb_bytes_to_string(archive.extra_datas[bridge_index],
+            temp_base + "-bridge");
+        if (bridge_asm != "") {
+            asm_text = asm_text + "\n" + bridge_asm;
+            if (!bridge_asm.ends_with("\n")) {
+                asm_text = asm_text + "\n";
+            }
+        }
+    }
+    asm_text = asm_text + cdl::cdl_append_abi_info(manifest_json, used, windows);
     // v0.6.9: derive the import allowlist from the archive's packaged `.tess`
     // sources (`extern [ "library" ] fn` declarations).
     let allow_imports = extern_imports_from_tlb(archive, temp_base + "-extern");
@@ -3705,6 +3736,7 @@ pub fn plugin_setup(
     }
     let manifest_dir = path::dirname(path_text);
     var diags: [tok::Diagnostic] = [];
+    var spec_lines: [Int] = [];
     var p = 0;
     while (p < manifest.plugins.len()) {
         let item = manifest.plugins[p];
@@ -3839,13 +3871,6 @@ pub fn plugin_setup(
             api_key: plug::plugin_api_key(item.alias),
             source_key: plug::plugin_source_key(item.alias),
         };
-        if (source_path != "") {
-            if (!plugin_validate_source(spec, roots, json, digest)) {
-                diags.push(abi::abi_error("E9007",
-                    "plugin `" + item.alias + "` source does not match its `.tessabi.json`",
-                    item.line, 1));
-            }
-        }
         if (build_libs && mode == "dynamic" && lib_path != "") {
             var ref_aliases: [String] = [];
             var ref_paths: [String] = [];
@@ -3914,6 +3939,7 @@ pub fn plugin_setup(
             }
         }
         setup.specs.push(spec);
+        spec_lines.push(item.line);
         var static_source = "";
         var static_display = "";
         if (mode == "static") {
@@ -3971,6 +3997,21 @@ pub fn plugin_setup(
             static_source: static_source,
             static_display: static_display,
         });
+    }
+    // v0.6.13: validate every plugin source against its contract after all
+    // `[plugins.*]` definitions are known, so `import plugin::<alias>;` in a
+    // plugin library source resolves exactly like `tessc check`.
+    var vv = 0;
+    while (vv < setup.specs.len()) {
+        if (setup.specs[vv].source_path != "") {
+            if (!plugin_validate_source(setup.specs[vv], setup.specs, setup.defs,
+                roots, json, digest)) {
+                diags.push(abi::abi_error("E9007",
+                    "plugin `" + setup.specs[vv].alias + "` source does not match its `.tessabi.json`",
+                    spec_lines[vv], 1));
+            }
+        }
+        vv = vv + 1;
     }
     if (diags.len() > 0) {
         print_diagnostics(path_text, diagx::sort_diagnostics(diags), json, digest);
@@ -4094,9 +4135,680 @@ pub fn plugin_source_has_main(path: String, roots: mods::ModStdRoots) -> Bool {
     return plugin_program_has_main(loaded.graph.lowered);
 }
 
+// ---------------------------------------------------------------------------
+// v0.6.13: dependency plugins of a standalone `.tlb` build
+// ---------------------------------------------------------------------------
+
+pub struct PluginDepMb {
+    pub var error: String,
+    pub var mb: [UInt8],
+    pub var contract_json: String,
+    pub var hash: String,
+}
+
+pub struct PluginDepBundle {
+    pub var status: Int,
+    pub var error: String,
+    pub var specs: [abi::AbiPluginSpec],
+    pub var defs: [mods::ModPluginDef],
+    pub var extra_names: [String],
+    pub var extra_datas: [[UInt8]],
+    pub var dep_aliases: [String],
+    pub var dep_exports: [String],
+    pub var dep_hashes: [String],
+    pub var dep_entries: [String],
+    pub var static_aliases: [String],
+    pub var static_dirs: [String],
+}
+
+pub struct PluginDepMeta {
+    pub var aliases: [String],
+    pub var exports: [String],
+    pub var hashes: [String],
+    pub var entries: [String],
+}
+
+fn plugin_dep_bundle_empty() -> PluginDepBundle {
+    let empty_names: [String] = [];
+    let empty_datas: [[UInt8]] = [];
+    var specs: [abi::AbiPluginSpec] = [];
+    var defs: [mods::ModPluginDef] = [];
+    return PluginDepBundle {
+        status: 0,
+        error: "",
+        specs: specs,
+        defs: defs,
+        extra_names: empty_names,
+        extra_datas: empty_datas,
+        dep_aliases: empty_names,
+        dep_exports: empty_names,
+        dep_hashes: empty_names,
+        dep_entries: empty_names,
+        static_aliases: empty_names,
+        static_dirs: empty_names,
+    };
+}
+
+fn plugin_extra_add(names: &var [String], datas: &var [[UInt8]], name: String, data: [UInt8]) -> Unit {
+    var i = 0;
+    while (i < names.len()) {
+        if (names[i] == name) {
+            return;
+        }
+        i = i + 1;
+    }
+    names.push(name);
+    datas.push(data);
+    return;
+}
+
+/// Default library path for a dynamic dependency: per-plugin `output` >
+/// `[build] plugin-output` > `dist/<alias>/<target>/<alias>.<version>.<ext>`.
+fn plugin_dep_lib_path(manifest_dir: String, manifest: abi::AbiManifest,
+    alias: String, target: String) -> String {
+    var configured = "";
+    var pi = 0;
+    while (pi < manifest.plugins.len()) {
+        if (manifest.plugins[pi].alias == alias && manifest.plugins[pi].output != "") {
+            configured = manifest.plugins[pi].output;
+        }
+        pi = pi + 1;
+    }
+    if (configured == "") {
+        configured = manifest.plugin_output;
+    }
+    var version = manifest.package_version;
+    if (version == "") {
+        version = "0.0.0";
+    }
+    let lib_name = alias + "." + version + "." + abi_library_ext();
+    if (configured != "") {
+        return plugin_join(plugin_join(manifest_dir, configured), lib_name);
+    }
+    return plugin_join(manifest_dir, "dist/" + alias + "/" + target + "/" + lib_name);
+}
+
+fn plugin_dep_spec(alias: String, mode: String, contract: abi::AbiContract,
+    abi_path: String, abi_display: String, source_path: String,
+    tlb_path: String, tlb_display: String, lib_path: String,
+    sha256: String) -> abi::AbiPluginSpec {
+    return abi::AbiPluginSpec {
+        alias: alias,
+        mode: mode,
+        contract: contract,
+        abi_path: abi_path,
+        abi_display: abi_display,
+        source_path: source_path,
+        source_display: source_path,
+        tlb_path: tlb_path,
+        tlb_display: tlb_display,
+        lib_path: lib_path,
+        sha256: sha256,
+        api_key: plug::plugin_api_key(alias),
+        source_key: plug::plugin_source_key(alias),
+    };
+}
+
+fn plugin_extract_tlb_sources(archive: tlb::TlbArchive, extract_dir: String) -> String {
+    var i = 0;
+    while (i < archive.source_names.len()) {
+        let rel = archive.source_names[i];
+        let target = plugin_join(extract_dir, rel);
+        let parent = path::dirname(target);
+        if (parent != "" && parent != ".") {
+            abi_mkdir(parent);
+        }
+        match (fs::write_bytes(target, archive.source_datas[i])) {
+            case ok(_) => {}
+            case err(error) => {
+                return "cannot write " + target + ": " + error.message;
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// Compile one dynamic dependency declared by `source` to its `plugin.mb`,
+/// generated contract JSON and hash (mirrors Rust
+/// `compile_dependency_mb_from_source`).
+fn plugin_compile_dep_mb(spec: abi::AbiPluginSpec, roots: mods::ModStdRoots,
+    target: String, windows: Bool) -> PluginDepMb {
+    let empty_mb: [UInt8] = [];
+    let alias = spec.alias;
+    let source = spec.source_path;
+    let fail = "E9007: dependency plugin `" + alias + "`";
+    let loaded = mods::mod_load_graph(source, roots);
+    if (loaded.root_error != "") {
+        return PluginDepMb { error: fail + ": " + loaded.root_error, mb: empty_mb,
+            contract_json: "", hash: "" };
+    }
+    if (loaded.diagnostics.len() > 0) {
+        return PluginDepMb { error: fail + " source has errors", mb: empty_mb,
+            contract_json: "", hash: "" };
+    }
+    let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
+    if (sema.diagnostics.len() > 0) {
+        return PluginDepMb { error: fail + " source has errors", mb: empty_mb,
+            contract_json: "", hash: "" };
+    }
+    let contract_manifest = plugin_contract_manifest(spec);
+    var diags: [tok::Diagnostic] = [];
+    var manifest_diags: [tok::Diagnostic] = [];
+    let exports = abi::abi_build_exports(contract_manifest, loaded.graph.lowered,
+        &var diags, &var manifest_diags);
+    if (manifest_diags.len() > 0 || diags.len() > 0) {
+        return PluginDepMb { error: fail + " does not match its contract", mb: empty_mb,
+            contract_json: "", hash: "" };
+    }
+    let used = abi_collect_used(exports);
+    let structs = abi::abi_layout_structs(loaded.graph.lowered, used, &var diags);
+    if (diags.len() > 0) {
+        return PluginDepMb { error: fail + " failed to lay out structs", mb: empty_mb,
+            contract_json: "", hash: "" };
+    }
+    let artifacts = abi::abi_generate(contract_manifest, exports, structs, target);
+    let lowered = lower::lower_program_with_lines(loaded.graph.lowered, target,
+        graph_line_units(loaded.graph));
+    if (!lowered.succeeded) {
+        return PluginDepMb { error: fail + " failed to lower", mb: empty_mb,
+            contract_json: "", hash: "" };
+    }
+    var module = lowered.program;
+    let built_cdl = cdl::cdl_build(&var module, exports, artifacts.manifest_json,
+        artifacts.abi_version, ast::span_new(1, 1, 1, 1), windows);
+    if (built_cdl.error != "") {
+        return PluginDepMb { error: fail + ": " + built_cdl.error, mb: empty_mb,
+            contract_json: "", hash: "" };
+    }
+    let rendered = mir::mir_render(module);
+    let mb_bytes = mb::mb_encode(rendered);
+    return PluginDepMb { error: "", mb: mb_bytes,
+        contract_json: artifacts.manifest_json, hash: artifacts.hash };
+}
+
+/// Resolve every `[plugins.<alias>]` entry with an explicit `export` other
+/// than `current_alias` as a dependency of a standalone plugin library build
+/// (mirrors Rust `load_plugin_dependency_bundle`). `static` dependencies merge
+/// sources; `dynamic` dependencies embed `plugin.mb` + contract.
+fn plugin_dep_bundle(manifest: abi::AbiManifest, manifest_dir: String,
+    manifest_file: String, current_alias: String, roots: mods::ModStdRoots,
+    target: String, json: Bool, digest: Bool) -> PluginDepBundle {
+    var bundle = plugin_dep_bundle_empty();
+    let windows = target == "x86_64-pc-windows-msvc";
+    var seen: [String] = [];
+    seen.push(current_alias);
+    var diags: [tok::Diagnostic] = [];
+    var item_index = 0;
+    while (item_index < manifest.plugins.len()) {
+        let item = manifest.plugins[item_index];
+        item_index = item_index + 1;
+        if (item.alias == current_alias || item.export == "") {
+            continue;
+        }
+        if (item.export != "static" && item.export != "dynamic") {
+            diags.push(abi::abi_error("E9008",
+                "plugin `" + item.alias + "` `export` must be `static` or `dynamic`, found `"
+                    + item.export + "`", item.line, 1));
+            continue;
+        }
+        let alias = item.alias;
+        if (plugin_has_name(seen, alias)) {
+            continue;
+        }
+        seen.push(alias);
+        var tlb_path = "";
+        var tlb_display = "";
+        var archive = tlb::tlb_archive_empty("");
+        if (item.tlb != "") {
+            tlb_path = plugin_join(manifest_dir, item.tlb);
+            tlb_display = tlb_path;
+            archive = tlb::tlb_unpack_file(tlb_path,
+                plugin_join(manifest_dir, ".tess-tlb-" + alias + "-dep.tmp"));
+            if (!archive.valid) {
+                diags.push(abi::abi_error("E9007",
+                    "plugin `" + alias + "` has an invalid `" + item.tlb + "`: "
+                        + archive.error, item.line, 1));
+                continue;
+            }
+            if (archive.alias != alias) {
+                diags.push(abi::abi_error("E9007",
+                    "plugin `" + alias + "` tlb archive declares alias `" + archive.alias + "`",
+                    item.line, 1));
+                continue;
+            }
+            if (archive.target != target) {
+                diags.push(abi::abi_error("E9007",
+                    "plugin `" + alias + "` tlb targets `" + archive.target
+                        + "`, expected `" + target + "`", item.line, 1));
+                continue;
+            }
+        }
+        var abi_path = "";
+        var contract_text = "";
+        if (item.abi != "") {
+            abi_path = plugin_join(manifest_dir, item.abi);
+            match (fs::read_text(abi_path)) {
+                case ok(text) => { contract_text = text; }
+                case err(error) => {
+                    diags.push(abi::abi_error("E9005",
+                        "plugin `" + alias + "` cannot read `" + item.abi + "`: "
+                            + error.message, item.line, 1));
+                    continue;
+                }
+            }
+        } else if (archive.valid) {
+            abi_path = tlb_path;
+            contract_text = tlb::tlb_bytes_to_string(archive.contract,
+                plugin_join(manifest_dir, ".tess-tlb-" + alias + "-dep.contract"));
+            if (contract_text == "") {
+                diags.push(abi::abi_error("E9005",
+                    "plugin `" + alias + "` tlb archive is missing its contract",
+                    item.line, 1));
+                continue;
+            }
+        }
+        let contract = abi::abi_parse_contract(contract_text);
+        if (!contract.valid) {
+            diags.push(abi::abi_error("E9005",
+                "plugin `" + alias + "` has an invalid `.tessabi.json`: " + contract.error,
+                item.line, 1));
+            continue;
+        }
+        if (abi::abi_contract_has_struct_ref(contract)) {
+            diags.push(abi::abi_error("E9005",
+                "plugin `" + alias + "` uses a struct reference in an export; "
+                    + "v0.3 L2 supports scalars, `&String`, arrays and `Result` only",
+                item.line, 1));
+            continue;
+        }
+        var source_path = "";
+        if (item.source != "") {
+            source_path = plugin_join(manifest_dir, item.source);
+        }
+        var lib_path = "";
+        if (item.export == "dynamic") {
+            lib_path = plugin_dep_lib_path(manifest_dir, manifest, alias, target);
+        }
+        var spec = plugin_dep_spec(alias, item.export, contract, abi_path, abi_path,
+            source_path, tlb_path, tlb_display, lib_path, item.sha256);
+        let hash = spec.contract.hash;
+        if (item.tlb != "") {
+            let dep_prefix = "deps/" + alias + "/";
+            if (item.export == "static") {
+                let extract_dir = plugin_join(manifest_dir,
+                    "dist/" + current_alias + "/deps/" + alias + "/src");
+                let extract_err = plugin_extract_tlb_sources(archive, extract_dir);
+                if (extract_err != "") {
+                    bundle.status = 2;
+                    bundle.error = "E9007: dependency plugin `" + alias + "`: " + extract_err;
+                    return bundle;
+                }
+                var entry_rel = archive.entry;
+                if (entry_rel.starts_with("src/")) {
+                    entry_rel = string::byte_slice(entry_rel, 4, entry_rel.len());
+                }
+                let entry_path = plugin_join(extract_dir, entry_rel);
+                if (!fs::exists(entry_path)) {
+                    bundle.status = 2;
+                    bundle.error = "E9007: dependency plugin `" + alias
+                        + "` tlb entry `" + archive.entry + "` was not extracted";
+                    return bundle;
+                }
+                bundle.static_aliases.push(alias);
+                bundle.static_dirs.push(extract_dir);
+                plugin_extra_add(&var bundle.extra_names, &var bundle.extra_datas,
+                    dep_prefix + alias + ".tessabi.json", archive.contract);
+                bundle.dep_aliases.push(alias);
+                bundle.dep_exports.push("static");
+                bundle.dep_hashes.push(hash);
+                bundle.dep_entries.push("src/deps/" + alias + "/" + entry_rel);
+                bundle.defs.push(mods::ModPluginDef {
+                    alias: alias,
+                    surface: plug::plugin_surface(spec.contract, alias),
+                    static_source: entry_path,
+                    static_display: extract_dir,
+                });
+                // Inherit the dependency's own embedded dependencies.
+                var di = 0;
+                while (di < archive.dep_aliases.len()) {
+                    let inh_alias = archive.dep_aliases[di];
+                    let inh_export = archive.dep_exports[di];
+                    let inh_hash = archive.dep_hashes[di];
+                    let inh_entry = archive.dep_entries[di];
+                    di = di + 1;
+                    if (plugin_has_name(seen, inh_alias)) {
+                        continue;
+                    }
+                    seen.push(inh_alias);
+                    let contract_entry = "deps/" + inh_alias + "/" + inh_alias
+                        + ".tessabi.json";
+                    let ci = tlb::tlb_extra_index(archive, contract_entry);
+                    if (ci < 0) {
+                        continue;
+                    }
+                    let contract_bytes = archive.extra_datas[ci];
+                    let contract_text2 = tlb::tlb_bytes_to_string(contract_bytes,
+                        plugin_join(manifest_dir,
+                            ".tess-tlb-" + inh_alias + "-dep.contract"));
+                    let inh_contract = abi::abi_parse_contract(contract_text2);
+                    if (!inh_contract.valid) {
+                        continue;
+                    }
+                    var meta_entry = inh_entry;
+                    var inh_mode = "dynamic";
+                    var inh_static_source = "";
+                    var inh_static_display = "";
+                    if (inh_export == "static") {
+                        inh_mode = "static";
+                        var stripped = inh_entry;
+                        if (stripped.starts_with("src/")) {
+                            stripped = string::byte_slice(stripped, 4, stripped.len());
+                        }
+                        let physical = plugin_join(extract_dir, stripped);
+                        meta_entry = "src/deps/" + alias + "/" + stripped;
+                        inh_static_source = physical;
+                        inh_static_display = extract_dir;
+                        plugin_extra_add(&var bundle.extra_names, &var bundle.extra_datas,
+                            contract_entry, contract_bytes);
+                    }
+                    var inh_lib = "";
+                    if (inh_export != "static") {
+                        inh_lib = plugin_dep_lib_path(manifest_dir, manifest, inh_alias, target);
+                    }
+                    bundle.specs.push(plugin_dep_spec(inh_alias, inh_mode, inh_contract,
+                        tlb_path, tlb_path, "", tlb_path, tlb_path, inh_lib, ""));
+                    bundle.defs.push(mods::ModPluginDef {
+                        alias: inh_alias,
+                        surface: plug::plugin_surface(inh_contract, inh_alias),
+                        static_source: inh_static_source,
+                        static_display: inh_static_display,
+                    });
+                    if (inh_export != "static") {
+                        let mb_name = "deps/" + inh_alias + "/plugin.mb";
+                        let mi = tlb::tlb_extra_index(archive, mb_name);
+                        if (mi >= 0) {
+                            plugin_extra_add(&var bundle.extra_names,
+                                &var bundle.extra_datas, mb_name, archive.extra_datas[mi]);
+                        }
+                        plugin_extra_add(&var bundle.extra_names, &var bundle.extra_datas,
+                            contract_entry, contract_bytes);
+                        let bridge_name = "deps/" + inh_alias + "/bridge.s";
+                        let bi = tlb::tlb_extra_index(archive, bridge_name);
+                        if (bi >= 0) {
+                            plugin_extra_add(&var bundle.extra_names,
+                                &var bundle.extra_datas, bridge_name, archive.extra_datas[bi]);
+                        }
+                    }
+                    bundle.dep_aliases.push(inh_alias);
+                    bundle.dep_exports.push(inh_export);
+                    bundle.dep_hashes.push(inh_hash);
+                    bundle.dep_entries.push(meta_entry);
+                }
+            } else {
+                plugin_extra_add(&var bundle.extra_names, &var bundle.extra_datas,
+                    dep_prefix + "plugin.mb", archive.mb);
+                plugin_extra_add(&var bundle.extra_names, &var bundle.extra_datas,
+                    dep_prefix + alias + ".tessabi.json", archive.contract);
+                let bs = tlb::tlb_extra_index(archive, "bridge.s");
+                if (bs >= 0) {
+                    plugin_extra_add(&var bundle.extra_names, &var bundle.extra_datas,
+                        dep_prefix + "bridge.s", archive.extra_datas[bs]);
+                }
+                var xi = 0;
+                while (xi < archive.extra_names.len()) {
+                    let en = archive.extra_names[xi];
+                    if (en.starts_with("deps/") && !en.starts_with(dep_prefix)) {
+                        plugin_extra_add(&var bundle.extra_names, &var bundle.extra_datas,
+                            en, archive.extra_datas[xi]);
+                    }
+                    xi = xi + 1;
+                }
+                var di = 0;
+                while (di < archive.dep_aliases.len()) {
+                    let inh_alias = archive.dep_aliases[di];
+                    let inh_export = archive.dep_exports[di];
+                    let inh_hash = archive.dep_hashes[di];
+                    let inh_entry = archive.dep_entries[di];
+                    di = di + 1;
+                    if (inh_alias != alias
+                        && !plugin_has_name(bundle.dep_aliases, inh_alias)) {
+                        bundle.dep_aliases.push(inh_alias);
+                        bundle.dep_exports.push(inh_export);
+                        bundle.dep_hashes.push(inh_hash);
+                        bundle.dep_entries.push(inh_entry);
+                    }
+                }
+                bundle.dep_aliases.push(alias);
+                bundle.dep_exports.push("dynamic");
+                bundle.dep_hashes.push(hash);
+                bundle.dep_entries.push("");
+                bundle.defs.push(mods::ModPluginDef {
+                    alias: alias,
+                    surface: plug::plugin_surface(spec.contract, alias),
+                    static_source: "",
+                    static_display: "",
+                });
+            }
+        } else if (source_path != "") {
+            if (item.export == "static") {
+                let dep_dir = path::dirname(source_path);
+                let entry_name = path::basename(plugin_slash(source_path));
+                bundle.dep_aliases.push(alias);
+                bundle.dep_exports.push("static");
+                bundle.dep_hashes.push(hash);
+                bundle.dep_entries.push("src/deps/" + alias + "/" + entry_name);
+                bundle.defs.push(mods::ModPluginDef {
+                    alias: alias,
+                    surface: plug::plugin_surface(spec.contract, alias),
+                    static_source: source_path,
+                    static_display: dep_dir,
+                });
+                bundle.static_aliases.push(alias);
+                bundle.static_dirs.push(dep_dir);
+                if (item.abi != "") {
+                    match (fs::read_text(plugin_join(manifest_dir, item.abi))) {
+                        case ok(text) => {
+                            plugin_extra_add(&var bundle.extra_names,
+                                &var bundle.extra_datas,
+                                "deps/" + alias + "/" + alias + ".tessabi.json",
+                                tlb::tlb_bytes_of(text));
+                        }
+                        case err(_) => {}
+                    }
+                }
+            } else {
+                let compiled = plugin_compile_dep_mb(spec, roots, target, windows);
+                if (compiled.error != "") {
+                    bundle.status = 2;
+                    bundle.error = compiled.error;
+                    return bundle;
+                }
+                spec.contract.hash = compiled.hash;
+                let dep_prefix = "deps/" + alias + "/";
+                plugin_extra_add(&var bundle.extra_names, &var bundle.extra_datas,
+                    dep_prefix + "plugin.mb", compiled.mb);
+                plugin_extra_add(&var bundle.extra_names, &var bundle.extra_datas,
+                    dep_prefix + alias + ".tessabi.json",
+                    tlb::tlb_bytes_of(compiled.contract_json));
+                bundle.dep_aliases.push(alias);
+                bundle.dep_exports.push("dynamic");
+                bundle.dep_hashes.push(compiled.hash);
+                bundle.dep_entries.push("");
+                bundle.defs.push(mods::ModPluginDef {
+                    alias: alias,
+                    surface: plug::plugin_surface(spec.contract, alias),
+                    static_source: "",
+                    static_display: "",
+                });
+                spec.lib_path = plugin_dep_lib_path(manifest_dir, manifest, alias, target);
+            }
+        } else {
+            diags.push(abi::abi_error("E9008",
+                "dependent plugin `" + alias + "` requires `source` or `tlb`",
+                item.line, 1));
+            continue;
+        }
+        bundle.specs.push(spec);
+    }
+    if (diags.len() > 0) {
+        print_diagnostics(manifest_file, diagx::sort_diagnostics(diags), json, digest);
+        bundle.status = 1;
+        return bundle;
+    }
+    return bundle;
+}
+
+fn plugin_sort_dep_meta(aliases: [String], exports: [String], hashes: [String],
+    entries: [String]) -> PluginDepMeta {
+    var order: [Int] = [];
+    var i = 0;
+    while (i < aliases.len()) {
+        order.push(i);
+        i = i + 1;
+    }
+    var oi = 1;
+    while (oi < order.len()) {
+        let cur = order[oi];
+        var j = oi;
+        while (j > 0 && aliases[order[j - 1]] > aliases[cur]) {
+            order.set(j, order[j - 1]);
+            j = j - 1;
+        }
+        order.set(j, cur);
+        oi = oi + 1;
+    }
+    var sa: [String] = [];
+    var se: [String] = [];
+    var sh: [String] = [];
+    var sent: [String] = [];
+    i = 0;
+    while (i < order.len()) {
+        let k = order[i];
+        sa.push(aliases[k]);
+        se.push(exports[k]);
+        sh.push(hashes[k]);
+        sent.push(entries[k]);
+        i = i + 1;
+    }
+    return PluginDepMeta { aliases: sa, exports: se, hashes: sh, entries: sent };
+}
+
+/// Collect plugin graph sources with dependent-plugin roots remapped below
+/// `deps/<alias>/` (mirrors Rust `collect_plugin_sources_with_deps`).
+fn plugin_collect_sources_deps(graph: mods::ModGraph, entry: String,
+    dep_aliases: [String], dep_dirs: [String]) -> PluginSources {
+    let entry_norm = plugin_slash(entry);
+    var entry_dir = "";
+    var slash = -1;
+    var k = 0;
+    while (k < entry_norm.len()) {
+        if (string::byte_at(entry_norm, k) == 47) {
+            slash = k;
+        }
+        k = k + 1;
+    }
+    if (slash >= 0) {
+        entry_dir = string::byte_slice(entry_norm, 0, slash);
+    }
+    let entry_name = path::basename(entry_norm);
+    var names: [String] = [];
+    var texts: [String] = [];
+    var i = 0;
+    while (i < graph.units.len()) {
+        let unit = graph.units[i];
+        if (unit.stdlib_root == "" && unit.physical != "") {
+            let physical = plugin_slash(unit.physical);
+            var rel = "";
+            if (entry_dir != "" && entry_dir != "."
+                && physical.starts_with(entry_dir + "/")) {
+                rel = string::byte_slice(physical, entry_dir.len() + 1, physical.len());
+            } else {
+                var d = 0;
+                while (d < dep_dirs.len() && rel == "") {
+                    let dir = plugin_slash(dep_dirs[d]);
+                    if (physical.starts_with(dir + "/")) {
+                        rel = "deps/" + dep_aliases[d] + "/"
+                            + string::byte_slice(physical, dir.len() + 1, physical.len());
+                    }
+                    d = d + 1;
+                }
+                if (rel == "") {
+                    var under = false;
+                    var r = 0;
+                    while (r < dep_dirs.len()) {
+                        let dir = plugin_slash(dep_dirs[r]);
+                        if (physical.starts_with(dir + "/")) {
+                            under = true;
+                        }
+                        r = r + 1;
+                    }
+                    if (!under) {
+                        rel = path::basename(physical);
+                    }
+                }
+            }
+            if (rel != "" && !rel.contains("..") && !plugin_has_name(names, rel)) {
+                names.push(rel);
+                texts.push(unit.source);
+            }
+        }
+        i = i + 1;
+    }
+    if (!plugin_has_name(names, entry_name)) {
+        match (fs::read_text(entry)) {
+            case ok(text) => {
+                names.push(entry_name);
+                texts.push(text);
+            }
+            case err(_) => {}
+        }
+    }
+    var sorted_names: [String] = [];
+    var sorted_texts: [String] = [];
+    var n = 0;
+    while (n < names.len()) {
+        let name = names[n];
+        let text = texts[n];
+        var at = sorted_names.len();
+        var placed = false;
+        var probe = 0;
+        while (probe < sorted_names.len()) {
+            if (!placed && name < sorted_names[probe]) {
+                at = probe;
+                placed = true;
+            }
+            probe = probe + 1;
+        }
+        if (!placed) {
+            sorted_names.push(name);
+            sorted_texts.push(text);
+        } else {
+            var rebuilt_names: [String] = [];
+            var rebuilt_texts: [String] = [];
+            var j = 0;
+            while (j < sorted_names.len()) {
+                if (j == at) {
+                    rebuilt_names.push(name);
+                    rebuilt_texts.push(text);
+                }
+                rebuilt_names.push(sorted_names[j]);
+                rebuilt_texts.push(sorted_texts[j]);
+                j = j + 1;
+            }
+            sorted_names = rebuilt_names;
+            sorted_texts = rebuilt_texts;
+        }
+        n = n + 1;
+    }
+    return PluginSources { names: sorted_names, texts: sorted_texts };
+}
+
 /// Compile one manifest plugin source to a `.tlb` archive only (no `dist/`,
-/// no `.dll`/`.so`). Mirrors the Rust standalone plugin library build.
-pub fn plugin_build_tlb_only(spec: abi::AbiPluginSpec, manifest_dir: String,
+/// no `.dll`/`.so`). Mirrors the Rust standalone plugin library build,
+/// including v0.6.11/v0.6.13 dependency registration and embedding.
+pub fn plugin_build_tlb_only(spec: abi::AbiPluginSpec, manifest: abi::AbiManifest,
+    manifest_dir: String, manifest_file: String,
     roots: mods::ModStdRoots, json: Bool, digest: Bool,
     ref_aliases: [String], ref_paths: [String], ref_hashes: [String],
     out_path: String) -> Int {
@@ -4108,26 +4820,93 @@ pub fn plugin_build_tlb_only(spec: abi::AbiPluginSpec, manifest_dir: String,
     }
     let windows = target == "x86_64-pc-windows-msvc";
     let source = spec.source_path;
-    let loaded = mods::mod_load_graph(source, roots);
+    let alias = spec.alias;
+    var bundle = plugin_dep_bundle(manifest, manifest_dir, manifest_file, alias,
+        roots, target, json, digest);
+    if (bundle.status == 1) {
+        return 1;
+    }
+    if (bundle.status != 0) {
+        eprintln("tessc: " + bundle.error);
+        return 2;
+    }
+    var loaded = mods::mod_load_graph(source, roots);
+    if (bundle.defs.len() > 0) {
+        loaded = mods::mod_load_graph_with_plugins(source, roots, bundle.defs);
+    }
     if (loaded.root_error != "") {
         eprintln("tessc: " + loaded.root_error);
         return 1;
+    }
+    // v0.6.11 mirror: importing a manifest entry that omitted `export` reports
+    // E9008 (missing dependency export mode) instead of E9005.
+    var ui = 0;
+    while (ui < loaded.diagnostics.len()) {
+        let diag = loaded.diagnostics[ui].diag;
+        ui = ui + 1;
+        if (diag.code != "E9005") {
+            continue;
+        }
+        var pi = 0;
+        while (pi < manifest.plugins.len()) {
+            let other = manifest.plugins[pi];
+            pi = pi + 1;
+            if (other.alias == alias || other.export != "") {
+                continue;
+            }
+            if (diag.message.contains("`" + other.alias + "`")) {
+                var converted = diag;
+                converted.code = "E9008";
+                converted.message = "dependent plugin `" + other.alias + "` of plugin `"
+                    + alias + "` is missing `export` (`\"static\"` or `\"dynamic\"`)";
+                print_diagnostics(source, [converted], json, digest);
+                return 1;
+            }
+        }
     }
     var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
     if (entries.len() > 0) {
         print_entries(loaded.graph, sort_entries(entries), json, digest);
         return 1;
     }
-    let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
+    var ds = 0;
+    while (ds < bundle.specs.len()) {
+        let da = bundle.specs[ds].alias;
+        let api = plugin_key_for_alias(loaded.plugin_api, da);
+        if (api != "") {
+            bundle.specs[ds].api_key = api;
+        }
+        let src_key = plugin_key_for_alias(loaded.plugin_source_units, da);
+        if (src_key != "") {
+            bundle.specs[ds].source_key = src_key;
+        }
+        ds = ds + 1;
+    }
+    var externs: [cg::CgExtern] = [];
+    var si = 0;
+    while (si < bundle.specs.len()) {
+        let exp = bundle.specs[si].contract.exports;
+        var ei = 0;
+        while (ei < exp.len()) {
+            externs.push(cg::CgExtern {
+                name: bundle.specs[si].api_key + "::__tess_ffi_" + exp[ei].tess_name,
+                symbol: plug::plugin_bridge_symbol(bundle.specs[si].alias, exp[ei].tess_name),
+            });
+            ei = ei + 1;
+        }
+        si = si + 1;
+    }
+    let extern_names = plugin_extern_names(externs);
+    let sema = sema::check_program_semantics_typed_with(loaded.graph.lowered, extern_names);
     if (sema.diagnostics.len() > 0) {
         print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
             json, digest);
         return 1;
     }
-    let manifest = plugin_contract_manifest(spec);
+    let contract_manifest = plugin_contract_manifest(spec);
     var diags: [tok::Diagnostic] = [];
     var manifest_diags: [tok::Diagnostic] = [];
-    let exports = abi::abi_build_exports(manifest, loaded.graph.lowered, &var diags,
+    let exports = abi::abi_build_exports(contract_manifest, loaded.graph.lowered, &var diags,
         &var manifest_diags);
     if (manifest_diags.len() > 0 || diags.len() > 0) {
         var all: [tok::Diagnostic] = [];
@@ -4150,9 +4929,13 @@ pub fn plugin_build_tlb_only(spec: abi::AbiPluginSpec, manifest_dir: String,
         print_diagnostics(source, diagx::sort_diagnostics(diags), json, digest);
         return 1;
     }
-    let artifacts = abi::abi_generate(manifest, exports, structs, target);
-    let lowered = lower::lower_program_with_lines(loaded.graph.lowered, target,
+    let artifacts = abi::abi_generate(contract_manifest, exports, structs, target);
+    var lowered = lower::lower_program_with_lines(loaded.graph.lowered, target,
         graph_line_units(loaded.graph));
+    if (extern_names.len() > 0) {
+        lowered = lower::lower_program_with_externs_and_lines(loaded.graph.lowered, target,
+            extern_names, graph_line_units(loaded.graph));
+    }
     if (!lowered.succeeded) {
         var le = 0;
         while (le < lowered.errors.len()) {
@@ -4162,19 +4945,67 @@ pub fn plugin_build_tlb_only(spec: abi::AbiPluginSpec, manifest_dir: String,
         return 1;
     }
     var module = lowered.program;
+    if (extern_names.len() > 0) {
+        var targets: [String] = [];
+        var ti = 0;
+        while (ti < externs.len()) {
+            targets.push(externs[ti].symbol);
+            ti = ti + 1;
+        }
+        brg::brg_rewrite_calls(&var module, extern_names, targets);
+    }
     let built_cdl = cdl::cdl_build(&var module, exports, artifacts.manifest_json,
         artifacts.abi_version, ast::span_new(1, 1, 1, 1), windows);
     if (built_cdl.error != "") {
         eprintln("tessc: " + built_cdl.error);
         return 1;
     }
+    var extra_asm = "";
+    if (bundle.specs.len() > 0) {
+        let appended = brg::brg_append(&var module, bundle.specs, "dynamic",
+            ast::span_new(1, 1, 1, 1), windows);
+        if (appended.error != "") {
+            eprintln("tessc: " + appended.error);
+            return 1;
+        }
+        extra_asm = appended.extra;
+        var for_verify = mir::mir_program_new(module.target);
+        var vf = 0;
+        while (vf < module.functions.len()) {
+            for_verify.functions.push(module.functions[vf]);
+            vf = vf + 1;
+        }
+        let verr = mir::mir_verify(for_verify);
+        if (verr.len() > 0) {
+            eprintln("tessc: internal MIR verification failed ("
+                + verr.len().to_string() + " error(s)): " + verr[0]);
+            return 1;
+        }
+    }
     let mir_text = mir::mir_render(module);
     let mb_bytes = mb::mb_encode(mir_text);
-    let sources = plugin_collect_sources(loaded.graph, source);
+    let sources = plugin_collect_sources_deps(loaded.graph, source,
+        bundle.static_aliases, bundle.static_dirs);
     let entry_rel = path::basename(plugin_slash(source));
-    let tlb_bytes = tlb::tlb_pack(spec.alias, target, entry_rel, artifacts.abi_version,
+    var extra_names: [String] = [];
+    var extra_datas: [[UInt8]] = [];
+    var xi = 0;
+    while (xi < bundle.extra_names.len()) {
+        plugin_extra_add(&var extra_names, &var extra_datas,
+            bundle.extra_names[xi], bundle.extra_datas[xi]);
+        xi = xi + 1;
+    }
+    if (extra_asm != "") {
+        plugin_extra_add(&var extra_names, &var extra_datas, "bridge.s",
+            tlb::tlb_bytes_of(extra_asm));
+    }
+    let meta = plugin_sort_dep_meta(bundle.dep_aliases, bundle.dep_exports,
+        bundle.dep_hashes, bundle.dep_entries);
+    let tlb_bytes = tlb::tlb_pack_deps(alias, target, entry_rel, artifacts.abi_version,
         artifacts.hash, artifacts.manifest_json, artifacts.header, mb_bytes,
-        sources.names, sources.texts, ref_aliases, ref_paths, ref_hashes);
+        sources.names, sources.texts, ref_aliases, ref_paths, ref_hashes,
+        meta.aliases, meta.exports, meta.hashes, meta.entries,
+        extra_names, extra_datas);
     let parent = path::dirname(plugin_slash(out_path));
     if (parent != "" && parent != ".") {
         abi_mkdir(parent);
@@ -4376,8 +5207,9 @@ pub fn plugin_library_build_command(path: String, manifest_path: String,
             if (setup.specs[si].alias == matched_alias) {
                 let refs = plugin_manifest_tlb_refs(manifest, manifest_dir, matched_alias);
                 let out_path = plugin_tlb_output_path(path, output);
-                return plugin_build_tlb_only(setup.specs[si], manifest_dir, roots,
-                    json, digest, refs.aliases, refs.paths, refs.hashes, out_path);
+                return plugin_build_tlb_only(setup.specs[si], manifest, manifest_dir,
+                    path_text, roots, json, digest, refs.aliases, refs.paths, refs.hashes,
+                    out_path);
             }
             si = si + 1;
         }

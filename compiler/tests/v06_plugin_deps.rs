@@ -9,9 +9,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tessrc::tlb;
+
+#[path = "support/memguard.rs"]
+mod memguard;
 
 fn deps_fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -376,4 +380,341 @@ fn static_dependency_tlb_is_deterministic() {
     assert!(second.status.success(), "{}", output_text(&second));
     let bytes_two = fs::read(dir.join("outer/src/outer.tlb")).expect("second tlb");
     assert_eq!(bytes_one, bytes_two, "two builds must be byte-identical");
+}
+
+// ---------------------------------------------------------------------------
+// v0.6.13: bootstrap (`tessc`) standalone plugin library dependency mirror
+// ---------------------------------------------------------------------------
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn runtime_dir() -> PathBuf {
+    repo_root().join("runtime")
+}
+
+fn runtime_archive() -> PathBuf {
+    let triple = tessrc::target::TargetSpec::host_triple();
+    runtime_dir()
+        .join("prebuilt")
+        .join(triple)
+        .join(if cfg!(windows) { "tessrt.lib" } else { "libtessrt.a" })
+}
+
+fn bootstrap_compiler(skip: &mut bool) -> Option<&'static Path> {
+    static BUILT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let built = BUILT.get_or_init(|| {
+        let cap = memguard::budget_for(1536, "v06_plugin_deps bootstrap")?;
+        let dir = std::env::temp_dir().join(format!(
+            "tess-v0613-plugin-deps-boot-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).ok()?;
+        let output = dir.join(if cfg!(windows) { "tessc.exe" } else { "tessc" });
+        let entry = repo_root()
+            .join("compiler-tess")
+            .join("src")
+            .join("90_main.tess");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tessrc"));
+        command.arg("build").arg("-o").arg(&output).arg(&entry);
+        command.env("TESS_RUNTIME_DIR", runtime_dir());
+        command.env("TESS_RUNTIME_ARCHIVE", runtime_archive());
+        let result = memguard::output_limited(&mut command, cap).expect("run tessrc build");
+        assert!(
+            result.status.success(),
+            "bootstrap build failed:\n{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Some(output)
+    });
+    if built.is_none() {
+        *skip = true;
+    }
+    built.as_deref()
+}
+
+fn bootstrap_tessc(compiler: &Path, dir: &Path, args: &[&str]) -> Output {
+    Command::new(compiler)
+        .args(args)
+        .current_dir(dir)
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_DIR", runtime_dir())
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap tessc")
+}
+
+fn write_dep_manifest(dir: &Path, dep_kind: &str, export: Option<&str>) {
+    let export_line = match export {
+        Some(mode) => format!("export = \"{mode}\"\n"),
+        None => String::new(),
+    };
+    let dep_section = match dep_kind {
+        "tlb" => format!(
+            "[plugins.dep]\nabi = \"dep.tessabi.json\"\ntlb = \"dep/src/dep.tlb\"\n{export_line}"
+        ),
+        _ => format!(
+            "[plugins.dep]\nabi = \"dep.tessabi.json\"\nsource = \"dep/src/dep.tess\"\n{export_line}"
+        ),
+    };
+    let text = format!(
+        "[package]\nname = \"host\"\nversion = \"0.3.0\"\n\n\
+         [build]\nplugin-mode = \"dynamic\"\n\n\
+         {dep_section}\n\
+         [plugins.outer]\nabi = \"outer.tessabi.json\"\nsource = \"outer/src/outer.tess\"\n"
+    );
+    fs::write(dir.join("tess.toml"), text).expect("write manifest");
+}
+
+#[test]
+fn bootstrap_standalone_static_dependency_matches_reference() {
+    let mut skip = false;
+    let Some(compiler) = bootstrap_compiler(&mut skip) else {
+        eprintln!("skipped bootstrap_standalone_static_dependency_matches_reference: memory budget");
+        return;
+    };
+    if !native_backend_available() {
+        return;
+    }
+    let ref_dir = temp_project("boot-static-ref");
+    let boot_dir = temp_project("boot-static");
+    let ref_build = tessrc(
+        &ref_dir,
+        &["build", "--plugin-mode=dynamic", "outer/src/outer.tess"],
+    );
+    assert!(
+        ref_build.status.success(),
+        "reference build failed: {}",
+        output_text(&ref_build)
+    );
+    let check = bootstrap_tessc(compiler, &boot_dir, &["check", "outer/src/outer.tess"]);
+    assert!(
+        check.status.success(),
+        "bootstrap check failed: {}",
+        output_text(&check)
+    );
+    assert!(
+        output_text(&check).contains("no errors"),
+        "bootstrap check output: {}",
+        output_text(&check)
+    );
+    let host_check = bootstrap_tessc(compiler, &boot_dir, &["check", "host/src/main.tess"]);
+    assert!(
+        host_check.status.success(),
+        "bootstrap host check failed: {}",
+        output_text(&host_check)
+    );
+    let boot_build = bootstrap_tessc(
+        compiler,
+        &boot_dir,
+        &["build", "--plugin-mode=dynamic", "outer/src/outer.tess"],
+    );
+    assert!(
+        boot_build.status.success(),
+        "bootstrap build failed: {}",
+        output_text(&boot_build)
+    );
+    let ref_tlb = fs::read(ref_dir.join("outer").join("src").join("outer.tlb"))
+        .expect("reference tlb");
+    let boot_tlb = fs::read(boot_dir.join("outer").join("src").join("outer.tlb"))
+        .expect("bootstrap tlb");
+    assert_eq!(
+        ref_tlb, boot_tlb,
+        "bootstrap static dependency `.tlb` must match the reference byte for byte"
+    );
+    let archive = tlb::unpack_tlb(&boot_tlb).expect("unpack bootstrap tlb");
+    assert!(
+        archive.entry("src/deps/dep/dep.tess").is_some(),
+        "merged dependency source missing: {:?}",
+        archive.meta.files
+    );
+    assert!(
+        archive.entry("deps/dep/dep.tessabi.json").is_some(),
+        "dependency contract missing: {:?}",
+        archive.meta.files
+    );
+    assert_eq!(archive.meta.deps.len(), 1);
+    assert_eq!(archive.meta.deps[0].alias, "dep");
+    assert_eq!(archive.meta.deps[0].export, "static");
+    assert_eq!(archive.meta.deps[0].entry, "src/deps/dep/dep.tess");
+}
+
+#[test]
+fn bootstrap_standalone_dynamic_dependency_embeds_mb_and_bridge() {
+    let mut skip = false;
+    let Some(compiler) = bootstrap_compiler(&mut skip) else {
+        eprintln!(
+            "skipped bootstrap_standalone_dynamic_dependency_embeds_mb_and_bridge: memory budget"
+        );
+        return;
+    };
+    if !native_backend_available() {
+        return;
+    }
+    // Source dependency with `export = "dynamic"`.
+    let ref_dir = temp_project("boot-dynamic-ref");
+    let boot_dir = temp_project("boot-dynamic");
+    write_dep_manifest(&ref_dir, "source", Some("dynamic"));
+    write_dep_manifest(&boot_dir, "source", Some("dynamic"));
+    let ref_build = tessrc(
+        &ref_dir,
+        &["build", "--plugin-mode=dynamic", "outer/src/outer.tess"],
+    );
+    assert!(
+        ref_build.status.success(),
+        "reference build failed: {}",
+        output_text(&ref_build)
+    );
+    let boot_build = bootstrap_tessc(
+        compiler,
+        &boot_dir,
+        &["build", "--plugin-mode=dynamic", "outer/src/outer.tess"],
+    );
+    assert!(
+        boot_build.status.success(),
+        "bootstrap build failed: {}",
+        output_text(&boot_build)
+    );
+    let ref_tlb = fs::read(ref_dir.join("outer").join("src").join("outer.tlb"))
+        .expect("reference tlb");
+    let boot_tlb = fs::read(boot_dir.join("outer").join("src").join("outer.tlb"))
+        .expect("bootstrap tlb");
+    let ref_archive = tlb::unpack_tlb(&ref_tlb).expect("unpack reference tlb");
+    let archive = tlb::unpack_tlb(&boot_tlb).expect("unpack bootstrap tlb");
+    assert!(archive.entry("deps/dep/plugin.mb").is_some());
+    assert!(archive.entry("deps/dep/dep.tessabi.json").is_some());
+    assert!(archive.entry("bridge.s").is_some());
+    assert_eq!(archive.entry("deps/dep/plugin.mb"), ref_archive.entry("deps/dep/plugin.mb"));
+    assert_eq!(
+        archive.entry("deps/dep/dep.tessabi.json"),
+        ref_archive.entry("deps/dep/dep.tessabi.json")
+    );
+    assert_eq!(archive.meta.deps.len(), 1);
+    assert_eq!(archive.meta.deps[0].alias, "dep");
+    assert_eq!(archive.meta.deps[0].export, "dynamic");
+    assert_eq!(archive.meta.deps[0].entry, "");
+
+    // `.tlb` dependency with `export = "dynamic"` + explicit `abi`.
+    let ref_tlb_dir = temp_project("boot-dynamic-tlb-ref");
+    let boot_tlb_dir = temp_project("boot-dynamic-tlb");
+    for dir in [&ref_tlb_dir, &boot_tlb_dir] {
+        let dep_build = tessrc(dir, &["build", "--plugin-mode=dynamic", "dep/src/dep.tess"]);
+        assert!(
+            dep_build.status.success(),
+            "dep build failed: {}",
+            output_text(&dep_build)
+        );
+        write_dep_manifest(dir, "tlb", Some("dynamic"));
+    }
+    let ref_outer = tessrc(
+        &ref_tlb_dir,
+        &["build", "--plugin-mode=dynamic", "outer/src/outer.tess"],
+    );
+    assert!(
+        ref_outer.status.success(),
+        "reference outer build failed: {}",
+        output_text(&ref_outer)
+    );
+    let boot_outer = bootstrap_tessc(
+        compiler,
+        &boot_tlb_dir,
+        &["build", "--plugin-mode=dynamic", "outer/src/outer.tess"],
+    );
+    assert!(
+        boot_outer.status.success(),
+        "bootstrap outer build failed: {}",
+        output_text(&boot_outer)
+    );
+    let ref_archive = tlb::unpack_tlb(
+        &fs::read(ref_tlb_dir.join("outer/src/outer.tlb")).expect("reference tlb"),
+    )
+    .expect("unpack reference tlb");
+    let archive = tlb::unpack_tlb(
+        &fs::read(boot_tlb_dir.join("outer/src/outer.tlb")).expect("bootstrap tlb"),
+    )
+    .expect("unpack bootstrap tlb");
+    assert!(archive.entry("deps/dep/plugin.mb").is_some());
+    assert!(archive.entry("deps/dep/dep.tessabi.json").is_some());
+    assert!(archive.entry("bridge.s").is_some());
+    assert_eq!(archive.entry("deps/dep/plugin.mb"), ref_archive.entry("deps/dep/plugin.mb"));
+    assert_eq!(archive.meta.deps.len(), 1);
+    assert_eq!(archive.meta.deps[0].export, "dynamic");
+}
+
+#[test]
+fn bootstrap_standalone_tlb_dependency_static_and_missing_export() {
+    let mut skip = false;
+    let Some(compiler) = bootstrap_compiler(&mut skip) else {
+        eprintln!(
+            "skipped bootstrap_standalone_tlb_dependency_static_and_missing_export: memory budget"
+        );
+        return;
+    };
+    if !native_backend_available() {
+        return;
+    }
+    let ref_dir = temp_project("boot-tlb-static-ref");
+    let boot_dir = temp_project("boot-tlb-static");
+    for dir in [&ref_dir, &boot_dir] {
+        let dep_build = tessrc(dir, &["build", "--plugin-mode=dynamic", "dep/src/dep.tess"]);
+        assert!(
+            dep_build.status.success(),
+            "dep build failed: {}",
+            output_text(&dep_build)
+        );
+        write_dep_manifest(dir, "tlb", Some("static"));
+    }
+    let ref_build = tessrc(
+        &ref_dir,
+        &["build", "--plugin-mode=dynamic", "outer/src/outer.tess"],
+    );
+    assert!(
+        ref_build.status.success(),
+        "reference build failed: {}",
+        output_text(&ref_build)
+    );
+    let boot_build = bootstrap_tessc(
+        compiler,
+        &boot_dir,
+        &["build", "--plugin-mode=dynamic", "outer/src/outer.tess"],
+    );
+    assert!(
+        boot_build.status.success(),
+        "bootstrap build failed: {}",
+        output_text(&boot_build)
+    );
+    let ref_tlb = fs::read(ref_dir.join("outer/src/outer.tlb")).expect("reference tlb");
+    let boot_tlb = fs::read(boot_dir.join("outer/src/outer.tlb")).expect("bootstrap tlb");
+    assert_eq!(
+        ref_tlb, boot_tlb,
+        "bootstrap static `.tlb` dependency archive must match the reference byte for byte"
+    );
+    let archive = tlb::unpack_tlb(&boot_tlb).expect("unpack bootstrap tlb");
+    assert!(archive.entry("src/deps/dep/dep.tess").is_some());
+    assert_eq!(archive.meta.deps[0].export, "static");
+    assert_eq!(archive.meta.deps[0].entry, "src/deps/dep/dep.tess");
+
+    // Missing `export` on an imported dependency reports E9008.
+    let missing = temp_project("boot-missing-export");
+    write_dep_manifest(&missing, "source", None);
+    let rejected = bootstrap_tessc(
+        compiler,
+        &missing,
+        &["build", "--plugin-mode=dynamic", "outer/src/outer.tess"],
+    );
+    assert!(!rejected.status.success(), "missing export must fail");
+    assert!(
+        output_text(&rejected).contains("E9008"),
+        "expected E9008: {}",
+        output_text(&rejected)
+    );
+    assert!(
+        !missing.join("outer/src/outer.tlb").exists(),
+        "failed build must not leave a partial `.tlb`"
+    );
 }

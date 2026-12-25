@@ -2257,6 +2257,37 @@ pub fn abi_contract_has_struct_ref(contract: AbiContract) -> Bool {
     return false;
 }
 
+/// v0.6.13: the line-oriented contract reader below expects one structural
+/// token per line. Insert newlines after `{`, `}`, `[`, `]` and `,` outside
+/// string literals so compact single-line JSON is read the same way as the
+/// generator's pretty layout (quote/escape aware).
+pub fn abi_contract_normalize(source: String) -> String {
+    let chars = source.chars();
+    var out = "";
+    var i = 0;
+    var in_string = false;
+    var escaped = false;
+    while (i < chars.len()) {
+        let c = chars[i];
+        out = out + c;
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == "\\") {
+                escaped = true;
+            } else if (c == "\"") {
+                in_string = false;
+            }
+        } else if (c == "\"") {
+            in_string = true;
+        } else if (c == "{" || c == "}" || c == "[" || c == "]" || c == ",") {
+            out = out + "\n";
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
 /// Parse a generated `.tessabi.json` contract. The generator's layout is
 /// deterministic (two-space indent, fixed key order), so the reader scans
 /// lines; any structural mismatch marks the contract invalid.
@@ -2268,7 +2299,8 @@ pub fn abi_parse_contract(source: String) -> AbiContract {
     if (!text.contains("\"layout\": \"tess-rt/1\"")) {
         return abi_contract_fail("runtime layout mismatch: expected `tess-rt/1`");
     }
-    let lines = text.split("\n");
+    let normalized = abi_contract_normalize(text);
+    let lines = normalized.split("\n");
     var abi_version = 0;
     var hash = "";
     var i = 0;

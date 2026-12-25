@@ -1,7 +1,8 @@
 # tessc — Tess 编译器自举
 
+- **v0.6.13 独立插件库依赖镜像**：`90_main.tess` 的 `build --plugin-mode=dynamic <plugin-source>` 独立插件库 `.tlb` 路径新增依赖解析与注册（`plugin_dep_bundle`/`plugin_compile_dep_mb`/`plugin_collect_sources_deps`）：解析其它带 `export` 的 `[plugins.<别名>]`（`source`/`tlb` + `abi` + `export`），`static` 合并依赖源码并打包到 `src/deps/<别名>/`，`dynamic` 嵌入 `deps/<别名>/plugin.mb` + 合约（由 `source` 声明时现场编译）与 `bridge.s`，生成桥接调用与排序后的 `deps` 元数据；`plugin_build_lib_from_tlb` 回放 `.tlb` 内 `bridge.s`；`plugin_setup` 源码校验与 `tessc check` 共用依赖注册（`import plugin::<别名>;` 与参考端一致可用），缺 `export` 报 `E9008`；`87_abi.tess` 的合约解析兼容单行紧凑 JSON。**尚未镜像**：宿主驱动插件构建与宿主消费路径中的依赖合并/物化（仍不得称自举端已完整支持插件内调用插件）。
 - **v0.6.12 镜像**：`90_main.tess::plugin_setup` 在 `static` 模式下拒绝 manifest 中 `export = "dynamic"` 的依赖以及内嵌非 `static` 依赖的 `.tlb`（`E4020`，提示 `--plugin-mode=dynamic`，退出码 2）。
-- **v0.6.11 镜像（部分）**：`87_abi.tess` 解析并校验 `[plugins.*] export`（`E9008`）；`107_tlb.tess` 镜像 `tlb.json` 的 `deps` 元数据、`deps/` 与 `bridge.s` 额外条目（`tlb_pack_deps`）；`89_bridge.tess` 按 `spec.mode` 选择桥接；`105_mir_parse.tess` 支持无目标寄存器 `call_indirect`。**尚未镜像**：`90_main.tess` 插件库构建/宿主消费中的依赖合并、动态依赖库物化与 `bridge.s` 透传（待后续切片补齐，不得称自举端已支持插件内调用插件）。
+- **v0.6.11 镜像（部分）**：`87_abi.tess` 解析并校验 `[plugins.*] export`（`E9008`）；`107_tlb.tess` 镜像 `tlb.json` 的 `deps` 元数据、`deps/` 与 `bridge.s` 额外条目（`tlb_pack_deps`）；`89_bridge.tess` 按 `spec.mode` 选择桥接；`105_mir_parse.tess` 支持无目标寄存器 `call_indirect`。独立插件库路径的依赖镜像见 v0.6.13；宿主消费路径的依赖合并/物化仍未镜像。
 
 用 Tess 语言重写的编译器：词法分析、语法分析、AST、名称解析与核心类型检查（E1xxx–E6xxx 诊断），基于**自研 MIR 与 x86-64 后端**的代码生成，以及 `check` / `build` / `run` / `test` / `fmt` / `doc` / `dap` 工具链。它既是规范 §11.2 **M5 性能与自举** 的「用 Tess 重写编译器并自举」落地，也在 M6 阶段补齐了与 Rust 参考实现 `compiler/src/check.rs` 对齐的核心语义检查，在 M7 阶段具备独立生成原生可执行文件的能力，并在后续阶段补齐参考实现 M3/M4 的工具链条目。
 
