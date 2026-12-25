@@ -1,5 +1,6 @@
 # tessrc — Tess 编译器（M0–M22S：前端、语义、MIR + x86-64 后端、目标文件、runtime 先行切片、ELF 静态/动态链接器（含 lazy binding）、Linux/Windows 共享库与 cdylib、Windows PE/COFF 链接、DLL 与 x64 运行链路（含文件系统与进程）、静态 ELF/PE ABI 校验、测试运行器、DWARF 调试信息、工具链、自举、v0.3 动态库与 L2 插件、v0.4 文件引入）
 
+- **v0.6.12 依赖 `dynamic` 主体必须 `dynamic`**：`plugin.rs` 新增 `dynamic_dependency_static_error`（`E4020`，提示 `--plugin-mode=dynamic`）；`cli.rs` 静态宿主构建在 manifest 任一 `[plugins.*]` 声明 `export = "dynamic"` 或静态消费的 `.tlb` 内嵌非 `static` 依赖时失败闭合，移除静态路径下物化动态依赖的旧分支；`90_main.tess` 镜像 manifest 与 `tlb_archive.dep_exports` 检查；新增 `v06_plugin_deps.rs` 拒绝用例（升版 0.6.12）。
 - **v0.6.11 插件内调用插件**：`[plugins.<别名>]` 新增必填 `export = "static"|"dynamic"`（缺失/非法 `E9008`）；`abi.rs`/`plugin.rs` 解析依赖并装配 `PluginSpec.mode`；`tlb.rs` 新增 `TlbDep`/`deps` 元数据、`deps/` 与 `bridge.s` 额外条目（`pack_tlb_deps`）；`bridge.rs` 按 `spec.mode` 选择静态/动态桥接；`cdylib.rs` 新增 `lower_cdylib_mir_with_plugins`/`build_shared_from_mir_with_asm` 支持插件桥接与额外汇编；`cli.rs` 在独立 `.tlb`、宿主 source/tlb 构建与静态消费流程中合并静态依赖源码（`src/deps/<别名>/`）并嵌入动态依赖 `deps/<别名>/plugin.mb` 与合约（由 `dependency_lib_path` 生成依赖库）；`mir/parse.rs` 支持无目标寄存器的 `call_indirect`；新增 `tests/v06_plugin_deps.rs` 与 `fixtures/plugins/deps/`（升版 0.6.11）。
 
 Tess 语言规范（[`../design/grammar/Tess基础语法规范.md`](../design/grammar/Tess基础语法规范.md)）的 Rust 参考实现。当前完成 **M0 前端骨架**、**M1 语义检查**、**M2 原生代码生成**、**M3 完整语言（含最小标准库与 `tessrc test`）**、**M4 工具链** 与 **M5 性能与前端自举**：

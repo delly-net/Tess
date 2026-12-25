@@ -3682,6 +3682,20 @@ pub fn plugin_setup(
         mode = manifest.plugin_mode;
     }
     setup.mode = mode;
+    if (mode == "static") {
+        // v0.6.12: a plugin that references a dependency with
+        // `export = "dynamic"` must itself be compiled in `dynamic` mode.
+        var ds = 0;
+        while (ds < manifest.plugins.len()) {
+            if (manifest.plugins[ds].export == "dynamic") {
+                eprintln("tessc: E4020: dependent plugin `" + manifest.plugins[ds].alias
+                    + "` uses `export = \"dynamic\"`; the referencing plugin must be compiled with `--plugin-mode=dynamic`");
+                setup.status = 2;
+                return setup;
+            }
+            ds = ds + 1;
+        }
+    }
     if (manifest.plugins.len() == 0) {
         if (cli_mode != "") {
             eprintln("tessc: E4020: `--plugin-mode` requires `[plugins.<alias>]` entries in " + path_text);
@@ -3907,6 +3921,20 @@ pub fn plugin_setup(
                 static_source = source_path;
                 static_display = source_display;
             } else if (tlb_archive.valid) {
+                // v0.6.12: a plugin whose archive embeds a dependency with
+                // `export = "dynamic"` must be compiled in `dynamic` mode.
+                var di = 0;
+                while (di < tlb_archive.dep_exports.len()) {
+                    if (tlb_archive.dep_exports[di] != "static") {
+                        eprintln("tessc: E4020: plugin `" + item.alias
+                            + "` depends on plugin `" + tlb_archive.dep_aliases[di]
+                            + "` with `export = \"" + tlb_archive.dep_exports[di]
+                            + "\"`; the referencing plugin must be compiled with `--plugin-mode=dynamic`");
+                        setup.status = 2;
+                        return setup;
+                    }
+                    di = di + 1;
+                }
                 // v0.6.6: unpack every packaged `.tess` source and compile
                 // them together with the host module graph.
                 let dist_dir = plugin_join(manifest_dir, "dist/" + item.alias);

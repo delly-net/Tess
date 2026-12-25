@@ -693,3 +693,82 @@ fn bootstrap_dynamic_plugin_links_declared_extern_libraries() {
         .expect("bootstrap tlb plugin build");
     assert_host_prints_true(&tlb_dir, &tlb_host);
 }
+
+/// v0.6.12: the bootstrap compiler must reject `static` builds whose subject
+/// references a `dynamic` dependency, both from the manifest and when the
+/// dependency is embedded in a `.tlb` archive.
+#[test]
+fn bootstrap_static_rejects_dynamic_dependency() {
+    let mut skip = false;
+    let Some(compiler) = bootstrap_compiler(&mut skip) else {
+        eprintln!("skipped bootstrap_static_rejects_dynamic_dependency: memory budget");
+        return;
+    };
+    if !native_backend_available() {
+        return;
+    }
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("plugins")
+        .join("deps");
+
+    // Manifest `export = "dynamic"` + host `--plugin-mode=static`.
+    let dir = temp_project("boot-static-dyn-manifest", &fixture);
+    let manifest_path = dir.join("tess.toml");
+    let manifest = fs::read_to_string(&manifest_path).expect("read manifest");
+    fs::write(
+        &manifest_path,
+        manifest.replacen("export = \"static\"", "export = \"dynamic\"", 1),
+    )
+    .expect("write manifest");
+    let rejected = Command::new(compiler)
+        .args(["build", "--plugin-mode=static", "host/src/main.tess", "-o", "host/app.exe"])
+        .current_dir(&dir)
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_DIR", runtime_dir())
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("bootstrap static manifest build");
+    assert!(!rejected.status.success(), "static build must reject dynamic dependency");
+    let text = output_text(&rejected);
+    assert!(text.contains("E4020"), "expected E4020: {text}");
+    assert!(text.contains("--plugin-mode=dynamic"), "expected hint: {text}");
+
+    // `.tlb` with an embedded `dynamic` dependency + host static mode.
+    let dir = temp_project("boot-static-dyn-tlb", &fixture);
+    let manifest_path = dir.join("tess.toml");
+    let manifest = fs::read_to_string(&manifest_path).expect("read manifest");
+    fs::write(
+        &manifest_path,
+        manifest.replacen("export = \"static\"", "export = \"dynamic\"", 1),
+    )
+    .expect("write manifest");
+    let outer_build = tessrc(
+        &dir,
+        &["build", "--plugin-mode=dynamic", "outer/src/outer.tess"],
+    );
+    assert!(
+        outer_build.status.success(),
+        "outer build failed: {}",
+        output_text(&outer_build)
+    );
+    fs::write(
+        dir.join("tess.toml"),
+        "[package]\nname = \"host\"\nversion = \"0.3.0\"\n\n[plugins.outer]\ntlb = \"outer/src/outer.tlb\"\n",
+    )
+    .expect("write tlb manifest");
+    let rejected = Command::new(compiler)
+        .args(["build", "--plugin-mode=static", "host/src/main.tess", "-o", "host/app.exe"])
+        .current_dir(&dir)
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_DIR", runtime_dir())
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("bootstrap static tlb build");
+    assert!(!rejected.status.success(), "static build must reject embedded dynamic dependency");
+    let text = output_text(&rejected);
+    assert!(text.contains("E4020"), "expected E4020: {text}");
+    assert!(text.contains("dep"), "expected dependency alias: {text}");
+    assert!(text.contains("--plugin-mode=dynamic"), "expected hint: {text}");
+}

@@ -272,6 +272,92 @@ fn missing_or_invalid_export_reports_e9008() {
 }
 
 #[test]
+fn static_subject_rejects_manifest_dynamic_dependency() {
+    if !native_backend_available() {
+        return;
+    }
+    // Host `--plugin-mode=static` with a manifest `export = "dynamic"`.
+    let dir = temp_project("static-subject-dynamic-export");
+    rewrite_manifest(&dir, "export = \"static\"", "export = \"dynamic\"");
+    let build = tessrc(
+        &dir,
+        &["build", "--plugin-mode=static", "host/src/main.tess", "-o", "host/app.exe"],
+    );
+    assert!(!build.status.success(), "static build must reject a dynamic dependency");
+    let text = output_text(&build);
+    assert!(text.contains("E4020"), "expected E4020: {text}");
+    assert!(
+        text.contains("--plugin-mode=dynamic"),
+        "expected dynamic-mode hint: {text}"
+    );
+
+    // `[build] plugin-mode = "static"` without the CLI flag must also reject.
+    let dir = temp_project("static-manifest-mode-dynamic-export");
+    rewrite_manifest(&dir, "export = \"static\"", "export = \"dynamic\"");
+    rewrite_manifest(&dir, "plugin-mode = \"dynamic\"", "plugin-mode = \"static\"");
+    let build = tessrc(&dir, &["build", "host/src/main.tess", "-o", "host/app.exe"]);
+    assert!(!build.status.success(), "manifest static build must reject a dynamic dependency");
+    let text = output_text(&build);
+    assert!(text.contains("E4020"), "expected E4020: {text}");
+    assert!(
+        text.contains("--plugin-mode=dynamic"),
+        "expected dynamic-mode hint: {text}"
+    );
+
+    // Standalone plugin library static builds already fail closed.
+    let dir = temp_project("standalone-static-subject");
+    rewrite_manifest(&dir, "export = \"static\"", "export = \"dynamic\"");
+    let build = tessrc(
+        &dir,
+        &["build", "--plugin-mode=static", "outer/src/outer.tess"],
+    );
+    assert!(!build.status.success(), "standalone static build must fail");
+    assert!(
+        output_text(&build).contains("E4020"),
+        "expected E4020: {}",
+        output_text(&build)
+    );
+}
+
+#[test]
+fn static_host_rejects_tlb_with_embedded_dynamic_dependency() {
+    if !native_backend_available() {
+        return;
+    }
+    let dir = temp_project("static-host-tlb-dynamic");
+    rewrite_manifest(&dir, "export = \"static\"", "export = \"dynamic\"");
+    let outer_build = tessrc(
+        &dir,
+        &["build", "--plugin-mode=dynamic", "outer/src/outer.tess"],
+    );
+    assert!(
+        outer_build.status.success(),
+        "outer build failed: {}",
+        output_text(&outer_build)
+    );
+    rewrite_manifest(
+        &dir,
+        "[plugins.dep]\nabi = \"dep.tessabi.json\"\nsource = \"dep/src/dep.tess\"\nexport = \"dynamic\"\n\n[plugins.outer]\nabi = \"outer.tessabi.json\"\nsource = \"outer/src/outer.tess\"",
+        "[plugins.outer]\ntlb = \"outer/src/outer.tlb\"",
+    );
+    let host = tessrc(
+        &dir,
+        &["build", "--plugin-mode=static", "host/src/main.tess", "-o", "host/app.exe"],
+    );
+    assert!(
+        !host.status.success(),
+        "static host must reject a tlb with an embedded dynamic dependency"
+    );
+    let text = output_text(&host);
+    assert!(text.contains("E4020"), "expected E4020: {text}");
+    assert!(text.contains("dep"), "expected dependency alias: {text}");
+    assert!(
+        text.contains("--plugin-mode=dynamic"),
+        "expected dynamic-mode hint: {text}"
+    );
+}
+
+#[test]
 fn static_dependency_tlb_is_deterministic() {
     if !native_backend_available() {
         return;

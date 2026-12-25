@@ -57,6 +57,24 @@ pub fn resolve_mode(cli: Option<&str>, manifest: &Manifest) -> Result<PluginMode
     Ok(PluginMode::Dynamic)
 }
 
+/// v0.6.12: a plugin that references a dependency declared
+/// `export = "dynamic"` must itself be compiled in `dynamic` mode; `static`
+/// builds cannot bundle or materialise a dynamically linked dependency.
+pub fn dynamic_dependency_static_error(
+    subject: Option<&str>,
+    dependency: &str,
+    export: &str,
+) -> String {
+    match subject {
+        Some(subject) => format!(
+            "E4020: plugin `{subject}` depends on plugin `{dependency}` with `export = \"{export}\"`; the referencing plugin must be compiled with `--plugin-mode=dynamic`"
+        ),
+        None => format!(
+            "E4020: dependent plugin `{dependency}` uses `export = \"{export}\"`; the referencing plugin must be compiled with `--plugin-mode=dynamic`"
+        ),
+    }
+}
+
 /// One plugin after manifest + contract validation.
 #[derive(Debug, Clone)]
 pub struct PluginSpec {

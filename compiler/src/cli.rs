@@ -532,6 +532,22 @@ fn load_plugin_defs(options: &Options) -> Result<LoadedPlugins, String> {
         }
         if !manifest.plugins.is_empty() {
             let mode = crate::plugin::resolve_mode(options.plugin_mode.as_deref(), &manifest)?;
+            // v0.6.12: a plugin that references a dependency with
+            // `export = "dynamic"` must itself be compiled in `dynamic` mode;
+            // static builds cannot bundle a dynamically linked dependency.
+            if mode == crate::plugin::PluginMode::Static {
+                if let Some(dep) = manifest
+                    .plugins
+                    .iter()
+                    .find(|plugin| plugin.export.as_deref() == Some("dynamic"))
+                {
+                    return Err(crate::plugin::dynamic_dependency_static_error(
+                        None,
+                        &dep.alias,
+                        "dynamic",
+                    ));
+                }
+            }
             let mut setup = crate::plugin::load_plugins(
                 &manifest_dir,
                 &manifest,
@@ -568,6 +584,21 @@ fn load_plugin_defs(options: &Options) -> Result<LoadedPlugins, String> {
                             format!("cannot read {}: {err}", tlb_path.display())
                         })?;
                         let archive = crate::tlb::unpack_tlb(&bytes)?;
+                        // v0.6.12: a plugin whose archive embeds a dependency
+                        // with `export = "dynamic"` must be compiled in
+                        // `dynamic` mode; static builds cannot materialise it.
+                        if let Some(dep) = archive
+                            .meta
+                            .deps
+                            .iter()
+                            .find(|dep| dep.export != "static")
+                        {
+                            return Err(crate::plugin::dynamic_dependency_static_error(
+                                Some(&spec.alias),
+                                &dep.alias,
+                                &dep.export,
+                            ));
+                        }
                         let extract_dir = manifest_dir.join("dist").join(&spec.alias).join("src");
                         let entry = crate::tlb::extract_sources(&archive, &extract_dir)?;
                         static_display = Some(entry.to_string_lossy().to_string());
@@ -597,77 +628,29 @@ fn load_plugin_defs(options: &Options) -> Result<LoadedPlugins, String> {
                             let dep_contract = abi::parse_contract_json(contract_text).map_err(
                                 |message| format!("E9007: `{contract_entry}`: {message}"),
                             )?;
-                            if dep.export == "static" {
-                                let rel = dep
-                                    .entry
-                                    .strip_prefix(crate::tlb::TLB_SRC_PREFIX)
-                                    .unwrap_or(&dep.entry);
-                                let physical = extract_dir.join(rel);
-                                defs.push(module::PluginModuleDef {
-                                    alias: dep.alias.clone(),
-                                    surface_source: crate::plugin::surface_source(
-                                        &dep_contract,
-                                        &dep.alias,
-                                    ),
-                                    static_source: Some(physical),
-                                    static_display: None,
-                                });
-                                extra_specs.push(derived_plugin_spec(
+                            let rel = dep
+                                .entry
+                                .strip_prefix(crate::tlb::TLB_SRC_PREFIX)
+                                .unwrap_or(&dep.entry);
+                            let physical = extract_dir.join(rel);
+                            defs.push(module::PluginModuleDef {
+                                alias: dep.alias.clone(),
+                                surface_source: crate::plugin::surface_source(
+                                    &dep_contract,
                                     &dep.alias,
-                                    crate::plugin::PluginMode::Static,
-                                    dep_contract,
-                                    None,
-                                    None,
-                                    None,
-                                    &manifest,
-                                ));
-                            } else {
-                                let dep_lib =
-                                    derived_dep_lib_path(&manifest_dir, &manifest, &dep.alias, crate::plugin::target_triple());
-                                let prefix = format!("{}{}/", crate::tlb::TLB_DEPS_PREFIX, dep.alias);
-                                if let Some(mb) = archive.entry(&format!("{prefix}plugin.mb")) {
-                                    let dep_decoded = crate::mir::binary::decode(mb)
-                                        .map_err(|message| format!("{prefix}plugin.mb: {message}"))?;
-                                    let dep_parsed = crate::mir::parse::parse_program(&dep_decoded)
-                                        .map_err(|message| format!("{prefix}plugin.mb: {message}"))?;
-                                    let dep_asm = archive
-                                        .entry(&format!("{prefix}bridge.s"))
-                                        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                                        .unwrap_or("");
-                                    let dep_options = CodegenOptions {
-                                        cdylib: true,
-                                        ..CodegenOptions::default()
-                                    };
-                                    crate::cdylib::build_shared_from_mir_with_asm(
-                                        &dep_parsed,
-                                        contract_text,
-                                        &dep_lib,
-                                        false,
-                                        &dep_options,
-                                        crate::plugin::target_triple(),
-                                        dep_asm,
-                                    )
-                                    .map_err(build_error_message)?;
-                                }
-                                defs.push(module::PluginModuleDef {
-                                    alias: dep.alias.clone(),
-                                    surface_source: crate::plugin::surface_source(
-                                        &dep_contract,
-                                        &dep.alias,
-                                    ),
-                                    static_source: None,
-                                    static_display: None,
-                                });
-                                extra_specs.push(derived_plugin_spec(
-                                    &dep.alias,
-                                    crate::plugin::PluginMode::Dynamic,
-                                    dep_contract,
-                                    None,
-                                    None,
-                                    Some(dep_lib),
-                                    &manifest,
-                                ));
-                            }
+                                ),
+                                static_source: Some(physical),
+                                static_display: None,
+                            });
+                            extra_specs.push(derived_plugin_spec(
+                                &dep.alias,
+                                crate::plugin::PluginMode::Static,
+                                dep_contract,
+                                None,
+                                None,
+                                None,
+                                &manifest,
+                            ));
                         }
                     }
                 }
