@@ -485,8 +485,16 @@ impl<'a> Loader<'a> {
                             .map(|(dir, _)| dir)
                             .unwrap_or("");
                         let child_identity = join_relative(dir, &normalized);
-                        let child_physical =
-                            normalize_absolute(&self.root_dir.join(&child_identity));
+                        // v0.6.14: resolve relative imports against the importing
+                        // unit's physical directory so merged plugin dependency
+                        // sources outside the root directory (e.g. extracted
+                        // `dist/<alias>/deps/<dep>/src`) can import their
+                        // siblings, matching the self-hosted loader.
+                        let parent = unit_physical
+                            .parent()
+                            .map(FsPath::to_path_buf)
+                            .unwrap_or_else(|| self.root_dir.clone());
+                        let child_physical = normalize_absolute(&parent.join(&normalized));
                         self.visit(
                             child_identity.clone(),
                             child_physical,

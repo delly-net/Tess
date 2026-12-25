@@ -1,0 +1,10 @@
+import plugin::dep;
+
+pub fn doubled_sum(a: Int, b: Int) -> Result<Int, Error> {
+    let sum = dep::add(a, b)?;
+    return ok(sum * 2);
+}
+
+pub fn tag() -> Result<String, Error> {
+    return dep::label();
+}

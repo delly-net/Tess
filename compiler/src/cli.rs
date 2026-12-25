@@ -1194,12 +1194,17 @@ fn load_plugin_dependency_bundle(
             let archive = crate::tlb::unpack_tlb(&bytes)?;
             let hash = spec.contract.hash.clone();
             if spec.mode == crate::plugin::PluginMode::Static {
-                let extract_dir = manifest_dir
-                    .join("dist")
-                    .join(current_alias)
-                    .join("deps")
-                    .join(&alias)
-                    .join("src");
+                // v0.6.14: strip a leading `.` so extracted paths match the
+                // loader's normalized module physical paths (used to remap
+                // dependency sibling sources under `deps/<alias>/`).
+                let extract_dir = clean_manifest_path(
+                    &manifest_dir
+                        .join("dist")
+                        .join(current_alias)
+                        .join("deps")
+                        .join(&alias)
+                        .join("src"),
+                );
                 let entry_path = crate::tlb::extract_sources(&archive, &extract_dir)?;
                 bundle
                     .static_roots
@@ -1406,10 +1411,11 @@ fn load_plugin_dependency_bundle(
             }
         } else if let Some(source_path) = spec.source_path.clone() {
             if spec.mode == crate::plugin::PluginMode::Static {
+                let source_path = clean_manifest_path(&source_path);
                 let dep_dir = source_path
                     .parent()
                     .map(Path::to_path_buf)
-                    .unwrap_or_else(|| manifest_dir.to_path_buf());
+                    .unwrap_or_else(|| clean_manifest_path(manifest_dir));
                 let entry_name = source_path
                     .file_name()
                     .map(|name| name.to_string_lossy().to_string())
@@ -1494,6 +1500,20 @@ fn load_plugin_dependency_bundle(
         bundle.specs.push(spec);
     }
     Ok(bundle)
+}
+
+/// Extend [`collect_plugin_sources`] with dependent-plugin source roots:
+/// Remove leading `.` components so paths derived from a `.` manifest
+/// directory compare equal to the module loader's normalized physical paths.
+fn clean_manifest_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        if matches!(component, std::path::Component::CurDir) {
+            continue;
+        }
+        out.push(component.as_os_str());
+    }
+    out
 }
 
 /// Extend [`collect_plugin_sources`] with dependent-plugin source roots:
@@ -1831,7 +1851,76 @@ fn build_plugin_library_from_lib(
     source_path: &Path,
     options: &Options,
 ) -> Result<u8, String> {
-    let (project, diagnostics) = load_lib_project(options)?;
+    // v0.6.14: `[lib] root` standalone builds resolve `[plugins.<alias>]`
+    // dependencies exactly like `[plugins.<alias>] source` builds: static
+    // dependencies merge their source into the module graph, dynamic ones
+    // embed `plugin.mb` + contract + `bridge.s`.
+    let manifest_path = default_manifest(options);
+    let manifest_display = manifest_path.to_string_lossy().to_string();
+    let manifest_source = fs::read_to_string(&manifest_path)
+        .map_err(|err| format!("cannot read {manifest_display}: {err}"))?;
+    let (manifest, manifest_diagnostics) =
+        abi::parse_manifest(&manifest_source, &manifest_display);
+    if print_abi_diagnostics(&manifest_diagnostics, options.json) > 0 {
+        return Ok(1);
+    }
+    let Some(manifest) = manifest else {
+        return Err(format!("invalid manifest: {manifest_display}"));
+    };
+    let manifest_dir = manifest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let roots = stdlib_roots(options)?;
+    let target = crate::plugin::target_triple();
+    let package_alias = manifest.package_name.clone().unwrap_or_default();
+    let mut bundle = load_plugin_dependency_bundle(
+        &manifest,
+        &manifest_dir,
+        &manifest_display,
+        &manifest_source,
+        &package_alias,
+        &roots,
+        target,
+        false,
+    )?;
+    if print_abi_diagnostics(&bundle.diagnostics, options.json) > 0 {
+        return Ok(1);
+    }
+    let (project, diagnostics) = load_lib_project_with_plugins(options, Some(&mut bundle))?;
+    // v0.6.11 mirror: importing a manifest entry that omitted `export` reports
+    // E9008 (missing dependency export mode) instead of E9005.
+    let unexported: Vec<String> = manifest
+        .plugins
+        .iter()
+        .filter(|plugin| plugin.alias != package_alias && plugin.export.is_none())
+        .map(|plugin| plugin.alias.clone())
+        .collect();
+    let source_display = source_path.to_string_lossy().to_string();
+    if let Some(diag) = diagnostics.iter().find(|entry| {
+        entry.diagnostic.code == "E9005"
+            && unexported
+                .iter()
+                .any(|name| entry.diagnostic.message.contains(&format!("`{name}`")))
+    }) {
+        let missing = unexported
+            .iter()
+            .find(|name| diag.diagnostic.message.contains(&format!("`{name}`")))
+            .map(String::as_str)
+            .unwrap_or("?");
+        let message = format!(
+            "dependent plugin `{missing}` of plugin `{package_alias}` is missing `export` (`\"static\"` or `\"dynamic\"`)"
+        );
+        let extra = abi::AbiDiagnostic::source(
+            crate::diagnostic::Diagnostic::error("E9008", message, diag.diagnostic.span),
+            &source_display,
+            "",
+        );
+        if print_abi_diagnostics(&[extra], options.json) > 0 {
+            return Ok(1);
+        }
+    }
     if print_abi_diagnostics(&diagnostics, options.json) > 0 {
         return Ok(1);
     }
@@ -1840,14 +1929,24 @@ fn build_plugin_library_from_lib(
         project.exports.clone(),
         project.structs.clone(),
     );
-    let target = crate::plugin::target_triple();
-    let module = match crate::cdylib::lower_cdylib_mir(
+    let externs = crate::plugin::extern_symbols(&bundle.specs);
+    let plugin_build = if bundle.specs.is_empty() {
+        None
+    } else {
+        Some(crate::bridge::PluginBuild {
+            mode: crate::plugin::PluginMode::Dynamic,
+            specs: bundle.specs.clone(),
+        })
+    };
+    let (module, extra_asm) = match crate::cdylib::lower_cdylib_mir_with_plugins(
         &project.program,
         &project.table,
         &artifacts,
         target,
+        &externs,
+        plugin_build.as_ref(),
     ) {
-        Ok(module) => module,
+        Ok(result) => result,
         Err(BuildError::Diagnostics(diagnostics)) => {
             print_diagnostics(
                 &diagnostics,
@@ -1870,7 +1969,11 @@ fn build_plugin_library_from_lib(
         &project.manifest_dir,
         &artifacts.package_name,
     );
-    let tlb_bytes = crate::tlb::pack_tlb(
+    let mut extra_entries = bundle.entries.clone();
+    if !extra_asm.is_empty() {
+        extra_entries.push((crate::tlb::TLB_BRIDGE.to_string(), extra_asm.into_bytes()));
+    }
+    let tlb_bytes = crate::tlb::pack_tlb_deps(
         &artifacts.package_name,
         target,
         &entry_rel,
@@ -1881,6 +1984,8 @@ fn build_plugin_library_from_lib(
         &mb_bytes,
         &project.sources,
         &references,
+        &bundle.deps_meta,
+        &extra_entries,
     )?;
     let out_path = standalone_tlb_output_path(source_path, options);
     if let Some(parent) = out_path.parent() {
@@ -3781,6 +3886,18 @@ fn default_manifest(options: &Options) -> PathBuf {
 }
 
 fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagnostic>), String> {
+    load_lib_project_with_plugins(options, None)
+}
+
+/// v0.6.14: load a `[lib]` project, optionally with the dependency bundle of a
+/// standalone plugin library build (`build --plugin-mode=dynamic <[lib] root>`).
+/// When a bundle is present its plugin definitions are registered in the
+/// module graph, extern bridge names come from the resolved module keys, and
+/// static dependency sources are collected under `deps/<alias>/`.
+fn load_lib_project_with_plugins(
+    options: &Options,
+    mut bundle: Option<&mut PluginDepBundle>,
+) -> Result<(LibProject, Vec<abi::AbiDiagnostic>), String> {
     let manifest_path = default_manifest(options);
     let manifest_display = manifest_path.to_string_lossy().to_string();
     if !manifest_path.is_file() {
@@ -3875,7 +3992,41 @@ fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagno
     let source = fs::read_to_string(&source_path)
         .map_err(|err| format!("cannot read {source_display}: {err}"))?;
     let roots = stdlib_roots(options)?;
-    let loaded = module::load_graph(&source_path, &roots)?;
+    let plugin_defs: Vec<module::PluginModuleDef> = bundle
+        .as_ref()
+        .map(|bundle| bundle.defs.clone())
+        .unwrap_or_default();
+    let static_roots: Vec<(String, PathBuf)> = bundle
+        .as_ref()
+        .map(|bundle| bundle.static_roots.clone())
+        .unwrap_or_default();
+    let (loaded, ids) = if plugin_defs.is_empty() {
+        (
+            module::load_graph(&source_path, &roots)?,
+            module::PluginModuleIds::default(),
+        )
+    } else {
+        module::load_graph_with_plugins(&source_path, &roots, &plugin_defs)?
+    };
+    // Resolve synthetic API keys before checking semantic calls so plugin
+    // extern names match what the module loader generated.
+    let externs: std::collections::HashSet<String> = match bundle.as_deref_mut() {
+        Some(bundle) => {
+            for dep in &mut bundle.specs {
+                if let Some(key) = ids.api_keys.get(&dep.alias) {
+                    dep.api_key = key.clone();
+                }
+                if let Some(key) = ids.source_keys.get(&dep.alias) {
+                    dep.source_key = key.clone();
+                }
+            }
+            crate::plugin::extern_symbols(&bundle.specs)
+                .keys()
+                .cloned()
+                .collect()
+        }
+        None => std::collections::HashSet::new(),
+    };
     let mut module_diagnostics = loaded.diagnostics.clone();
     for entry in &module_diagnostics {
         let unit = loaded.graph.unit(entry.unit);
@@ -3890,7 +4041,8 @@ fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagno
         .any(|entry| matches!(entry.diagnostic.severity, Severity::Error));
     let mut table = TypeTable::default();
     if !load_errors {
-        let (semantic, typed) = crate::check::check_program_typed(&loaded.graph.lowered);
+        let (semantic, typed) =
+            crate::check::check_program_typed_with(&loaded.graph.lowered, &externs);
         table = typed;
         module_diagnostics = semantic
             .into_iter()
@@ -3910,7 +4062,11 @@ fn load_lib_project(options: &Options) -> Result<(LibProject, Vec<abi::AbiDiagno
     let analysis_errors = module_diagnostics
         .iter()
         .any(|entry| matches!(entry.diagnostic.severity, Severity::Error));
-    let sources = collect_plugin_sources(&loaded.graph, &source_path);
+    let sources = if static_roots.is_empty() {
+        collect_plugin_sources(&loaded.graph, &source_path)
+    } else {
+        collect_plugin_sources_with_deps(&loaded.graph, &source_path, &static_roots)
+    };
     if analysis_errors {
         return Ok((
             LibProject {

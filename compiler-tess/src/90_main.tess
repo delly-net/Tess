@@ -5060,17 +5060,86 @@ pub fn plugin_build_tlb_from_lib(manifest_path: String, manifest_dir: String,
     if (dir != "" && dir != ".") {
         root_path = path::join(dir, manifest.root);
     }
-    let loaded = mods::mod_load_graph(root_path, roots);
+    // v0.6.14: `[lib] root` standalone builds resolve `[plugins.<alias>]`
+    // dependencies exactly like `[plugins.<alias>] source` builds.
+    let package_alias = manifest.package_name;
+    var bundle = plugin_dep_bundle(manifest, manifest_dir, manifest_path, package_alias,
+        roots, target, json, digest);
+    if (bundle.status == 1) {
+        return 1;
+    }
+    if (bundle.status != 0) {
+        eprintln("tessc: " + bundle.error);
+        return 2;
+    }
+    var loaded = mods::mod_load_graph(root_path, roots);
+    if (bundle.defs.len() > 0) {
+        loaded = mods::mod_load_graph_with_plugins(root_path, roots, bundle.defs);
+    }
     if (loaded.root_error != "") {
         eprintln("tessc: " + loaded.root_error);
         return 2;
+    }
+    // v0.6.11 mirror: importing a manifest entry that omitted `export` reports
+    // E9008 (missing dependency export mode) instead of E9005.
+    var ui = 0;
+    while (ui < loaded.diagnostics.len()) {
+        let diag = loaded.diagnostics[ui].diag;
+        ui = ui + 1;
+        if (diag.code != "E9005") {
+            continue;
+        }
+        var pi = 0;
+        while (pi < manifest.plugins.len()) {
+            let other = manifest.plugins[pi];
+            pi = pi + 1;
+            if (other.alias == package_alias || other.export != "") {
+                continue;
+            }
+            if (diag.message.contains("`" + other.alias + "`")) {
+                var converted = diag;
+                converted.code = "E9008";
+                converted.message = "dependent plugin `" + other.alias + "` of plugin `"
+                    + package_alias + "` is missing `export` (`\"static\"` or `\"dynamic\"`)";
+                print_diagnostics(path, [converted], json, digest);
+                return 1;
+            }
+        }
     }
     var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
     if (entries.len() > 0) {
         print_entries(loaded.graph, sort_entries(entries), json, digest);
         return 1;
     }
-    let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
+    var ds = 0;
+    while (ds < bundle.specs.len()) {
+        let da = bundle.specs[ds].alias;
+        let api = plugin_key_for_alias(loaded.plugin_api, da);
+        if (api != "") {
+            bundle.specs[ds].api_key = api;
+        }
+        let src_key = plugin_key_for_alias(loaded.plugin_source_units, da);
+        if (src_key != "") {
+            bundle.specs[ds].source_key = src_key;
+        }
+        ds = ds + 1;
+    }
+    var externs: [cg::CgExtern] = [];
+    var si2 = 0;
+    while (si2 < bundle.specs.len()) {
+        let exp = bundle.specs[si2].contract.exports;
+        var ei = 0;
+        while (ei < exp.len()) {
+            externs.push(cg::CgExtern {
+                name: bundle.specs[si2].api_key + "::__tess_ffi_" + exp[ei].tess_name,
+                symbol: plug::plugin_bridge_symbol(bundle.specs[si2].alias, exp[ei].tess_name),
+            });
+            ei = ei + 1;
+        }
+        si2 = si2 + 1;
+    }
+    let extern_names = plugin_extern_names(externs);
+    let sema = sema::check_program_semantics_typed_with(loaded.graph.lowered, extern_names);
     if (sema.diagnostics.len() > 0) {
         print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
             json, digest);
@@ -5102,8 +5171,12 @@ pub fn plugin_build_tlb_from_lib(manifest_path: String, manifest_dir: String,
         return 1;
     }
     let artifacts = abi::abi_generate(manifest, exports, structs, target);
-    let lowered = lower::lower_program_with_lines(loaded.graph.lowered, target,
+    var lowered = lower::lower_program_with_lines(loaded.graph.lowered, target,
         graph_line_units(loaded.graph));
+    if (extern_names.len() > 0) {
+        lowered = lower::lower_program_with_externs_and_lines(loaded.graph.lowered, target,
+            extern_names, graph_line_units(loaded.graph));
+    }
     if (!lowered.succeeded) {
         var le = 0;
         while (le < lowered.errors.len()) {
@@ -5113,6 +5186,15 @@ pub fn plugin_build_tlb_from_lib(manifest_path: String, manifest_dir: String,
         return 1;
     }
     var module = lowered.program;
+    if (extern_names.len() > 0) {
+        var targets: [String] = [];
+        var ti = 0;
+        while (ti < externs.len()) {
+            targets.push(externs[ti].symbol);
+            ti = ti + 1;
+        }
+        brg::brg_rewrite_calls(&var module, extern_names, targets);
+    }
     let built_cdl = cdl::cdl_build(&var module, exports,
         artifacts.manifest_json, artifacts.abi_version,
         ast::span_new(1, 1, 1, 1), windows);
@@ -5120,15 +5202,53 @@ pub fn plugin_build_tlb_from_lib(manifest_path: String, manifest_dir: String,
         eprintln("tessc: " + built_cdl.error);
         return 1;
     }
+    var extra_asm = "";
+    if (bundle.specs.len() > 0) {
+        let appended = brg::brg_append(&var module, bundle.specs, "dynamic",
+            ast::span_new(1, 1, 1, 1), windows);
+        if (appended.error != "") {
+            eprintln("tessc: " + appended.error);
+            return 1;
+        }
+        extra_asm = appended.extra;
+        var for_verify = mir::mir_program_new(module.target);
+        var vf = 0;
+        while (vf < module.functions.len()) {
+            for_verify.functions.push(module.functions[vf]);
+            vf = vf + 1;
+        }
+        let verr = mir::mir_verify(for_verify);
+        if (verr.len() > 0) {
+            eprintln("tessc: internal MIR verification failed ("
+                + verr.len().to_string() + " error(s)): " + verr[0]);
+            return 1;
+        }
+    }
     let mir_text = mir::mir_render(module);
     let mb_bytes = mb::mb_encode(mir_text);
-    let sources = plugin_collect_sources(loaded.graph, path);
+    let sources = plugin_collect_sources_deps(loaded.graph, path,
+        bundle.static_aliases, bundle.static_dirs);
     let entry_rel = path::basename(plugin_slash(path));
     let refs = plugin_manifest_tlb_refs(manifest, manifest_dir, artifacts.package);
-    let tlb_bytes = tlb::tlb_pack(artifacts.package, target, entry_rel,
+    var extra_names: [String] = [];
+    var extra_datas: [[UInt8]] = [];
+    var xi = 0;
+    while (xi < bundle.extra_names.len()) {
+        plugin_extra_add(&var extra_names, &var extra_datas,
+            bundle.extra_names[xi], bundle.extra_datas[xi]);
+        xi = xi + 1;
+    }
+    if (extra_asm != "") {
+        plugin_extra_add(&var extra_names, &var extra_datas, "bridge.s",
+            tlb::tlb_bytes_of(extra_asm));
+    }
+    let meta = plugin_sort_dep_meta(bundle.dep_aliases, bundle.dep_exports,
+        bundle.dep_hashes, bundle.dep_entries);
+    let tlb_bytes = tlb::tlb_pack_deps(artifacts.package, target, entry_rel,
         artifacts.abi_version, artifacts.hash, artifacts.manifest_json,
         artifacts.header, mb_bytes, sources.names, sources.texts, refs.aliases,
-        refs.paths, refs.hashes);
+        refs.paths, refs.hashes, meta.aliases, meta.exports, meta.hashes,
+        meta.entries, extra_names, extra_datas);
     let out_path = plugin_tlb_output_path(path, output);
     let parent = path::dirname(plugin_slash(out_path));
     if (parent != "" && parent != ".") {

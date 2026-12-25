@@ -1,0 +1,24 @@
+[package]
+name = "outer_lib"
+version = "0.3.0"
+
+[lib]
+kind = "cdylib"
+root = "outer/src/outer.tess"
+abi = "c"
+abi-version = 1
+
+[lib.exports]
+doubled_sum = { symbol = "tess_outer_lib_doubled_sum" }
+tag = { symbol = "tess_outer_lib_tag" }
+
+[build]
+plugin-mode = "dynamic"
+
+[plugins.dep]
+abi = "dep.tessabi.json"
+source = "dep/src/dep.tess"
+export = "static"
+
+[plugins.outer_lib]
+tlb = "dist/outer_lib.0.3.0.tlb"

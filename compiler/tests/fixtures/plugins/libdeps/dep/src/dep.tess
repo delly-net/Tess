@@ -1,0 +1,9 @@
+import "helper.tess" as helper;
+
+pub fn add(a: Int, b: Int) -> Int {
+    return helper::base(a, b);
+}
+
+pub fn label() -> String {
+    return "dep";
+}
