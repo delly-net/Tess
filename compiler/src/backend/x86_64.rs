@@ -121,7 +121,12 @@ fn emit_stack_probe(out: &mut String, frame: usize, symbol: &str) {
     writeln!(out, ".L{}_probe:", symbol).ok();
     out.push_str("\ttestq (%rsp, %r11), %r11\n");
     writeln!(out, "\tsubq ${}, %r11", STACK_PROBE_PAGE).ok();
-    writeln!(out, "\tcmpq $-{}, %r11", frame).ok();
+    // Continue while the next probe offset still exceeds the frame bottom:
+    // after `subq`, reaching `-(frame + page)` means the page containing
+    // `rsp - frame` has been touched. The previous `-frame` bound skipped
+    // that last page whenever `rsp` sat low in its page and the frame was
+    // not page-aligned (v0.6.16).
+    writeln!(out, "\tcmpq $-{}, %r11", frame + STACK_PROBE_PAGE).ok();
     writeln!(out, "\tjg .L{}_probe", symbol).ok();
 }
 

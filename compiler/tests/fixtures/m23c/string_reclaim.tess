@@ -1,0 +1,24 @@
+// v0.6.16: String `+` concatenation and `format` intermediates are released
+// at reassignment, concatenation operands, format pieces and discarded
+// temporaries. Aliased locals stay leak-safe through the function-level
+// alias prescan.
+fn build(n: Int) -> String {
+    var out: String = "";
+    var i: Int = 0;
+    while (i < n) {
+        out = out + format("{}", i);
+        i += 1;
+    }
+    return out;
+}
+fn main() -> Unit {
+    let text = build(3);
+    let upper = text.to_upper() + "!";
+    let trimmed = format("  {}  ", upper).trim();
+    let eq = trimmed == "012!";
+    let label = format("v={} eq={}", text.trim(), eq);
+    var acc: String = "";
+    acc = acc + label;
+    print(acc + "\n");
+    return;
+}

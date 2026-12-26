@@ -362,3 +362,52 @@ fn no_link_requires_an_emit_flag() {
     );
     assert!(text.contains("--emit-mir"), "{text}");
 }
+
+#[test]
+fn coff_relocation_overflow_roundtrips() {
+    use tessrc::obj::{Relocation, Section, SectionKind, Symbol};
+    let count = 70_000usize;
+    let mut object = ObjectFile::new(ObjectFormat::CoffX64);
+    object.sections.push(Section {
+        name: ".text".to_string(),
+        kind: SectionKind::Text,
+        align: 1,
+        data: vec![0; 8],
+        relocs: (0..count)
+            .map(|index| Relocation {
+                offset: ((index % 2) * 4) as u64,
+                symbol: "target".to_string(),
+                kind: RelocKind::Pc32,
+                addend: -4,
+            })
+            .collect(),
+    });
+    object.symbols.push(Symbol {
+        name: "target".to_string(),
+        section: Some(0),
+        value: 0,
+        size: 0,
+        global: true,
+        function: false,
+        prologue_size: 0,
+        stack_size: 0,
+    });
+    let bytes = object.write().expect("write overflow COFF");
+    assert_eq!(u16::from_le_bytes([bytes[20 + 32], bytes[20 + 33]]), 0xffff);
+    let characteristics = u32::from_le_bytes([
+        bytes[20 + 36],
+        bytes[20 + 37],
+        bytes[20 + 38],
+        bytes[20 + 39],
+    ]);
+    assert_ne!(characteristics & 0x0100_0000, 0, "overflow flag missing");
+    let parsed = ObjectFile::parse(&bytes).expect("parse overflow COFF");
+    let text = parsed
+        .sections
+        .iter()
+        .find(|section| section.name == ".text")
+        .expect(".text");
+    assert_eq!(text.relocs.len(), count);
+    assert_eq!(text.relocs[0].symbol, "target");
+    assert_eq!(text.relocs[count - 1].symbol, "target");
+}

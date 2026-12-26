@@ -1281,7 +1281,7 @@ pub fn emit(self: &var Self) -> AsmText {
             fixups.push(".L" + self.symbol + "_probe:\n");
             fixups.push("\ttestq (%rsp, %r11), %r11\n");
             fixups.push("\tsubq $4096, %r11\n");
-            fixups.push("\tcmpq $-" + frame.to_string() + ", %r11\n");
+            fixups.push("\tcmpq $-" + (frame + 4096).to_string() + ", %r11\n");
             fixups.push("\tjg .L" + self.symbol + "_probe\n");
         }
         fixups.push("\tsubq $" + frame.to_string() + ", %rsp\n");

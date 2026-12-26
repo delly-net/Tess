@@ -1441,7 +1441,14 @@ pub fn write_coff_object(object: encode::EncObject) -> ObjBytes {
         let count = sections[section_order[position]].relocs.len();
         reloc_offsets.push(reloc_offset);
         reloc_counts.push(count);
-        reloc_offset = reloc_offset + count * 10;
+        // Sections with more than 65,535 relocations use the COFF overflow
+        // form: count 0xFFFF, IMAGE_SCN_LNK_NRELOC_OVFL and a leading dummy
+        // relocation holding the real count (v0.6.16).
+        var entries = count;
+        if (count > 65535) {
+            entries = count + 1;
+        }
+        reloc_offset = reloc_offset + entries * 10;
         position = position + 1;
     }
     let symbol_table_offset = align_up(reloc_offset, 4);
@@ -1472,9 +1479,18 @@ pub fn write_coff_object(object: encode::EncObject) -> ObjBytes {
         push_u32(&var file, raw_offsets[position]);
         push_u32(&var file, reloc_offsets[position]);
         push_u32(&var file, 0);
-        push_u16(&var file, reloc_counts[position]);
+        var overflow = reloc_counts[position] > 65535;
+        if (overflow) {
+            push_u16(&var file, 65535);
+        } else {
+            push_u16(&var file, reloc_counts[position]);
+        }
         push_u16(&var file, 0);
-        push_u32(&var file, coff_characteristics(section.kind, section.align));
+        var section_chs = coff_characteristics(section.kind, section.align);
+        if (overflow) {
+            section_chs = section_chs | 0x01000000;
+        }
+        push_u32(&var file, section_chs);
         position = position + 1;
     }
 
@@ -1491,6 +1507,13 @@ pub fn write_coff_object(object: encode::EncObject) -> ObjBytes {
     while (position < section_order.len()) {
         pad_to(&var file, reloc_offsets[position]);
         let section = sections[section_order[position]];
+        if (section.relocs.len() > 65535) {
+            // Dummy overflow entry: count including this entry, symbol 0,
+            // type 0.
+            push_u32(&var file, section.relocs.len() + 1);
+            push_u32(&var file, 0);
+            push_u16(&var file, 0);
+        }
         var r = 0;
         while (r < section.relocs.len()) {
             let reloc = section.relocs[r];

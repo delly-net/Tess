@@ -1,0 +1,29 @@
+// v0.6.16: each round runs 100 reassigned `out = out + "a"` concatenations
+// (the intermediate strings are released on reassignment) and a `format`
+// temporary. Without String reclamation 20,000 rounds retain about 240 MiB
+// (> 128 MiB cap); reclaiming them keeps the run far below the cap.
+fn concat_local() -> String {
+    var out: String = "";
+    var i: Int = 0;
+    while (i < 100) {
+        out = out + "a";
+        i = i + 1;
+    }
+    return out;
+}
+fn fmt(i: Int) -> String {
+    return format("value={}", i);
+}
+fn main() -> Unit {
+    var round: Int = 0;
+    var total: Int = 0;
+    while (round < 20000) {
+        let s: String = concat_local();
+        total = total + s.len();
+        let t: String = fmt(round);
+        total = total + t.len();
+        round = round + 1;
+    }
+    print(format("{}\n", total));
+    return;
+}

@@ -30,6 +30,9 @@ const REL_REL32: u16 = 0x0004;
 const REL_SECREL: u16 = 0x0005;
 
 const IMAGE_SCN_ALIGN_1: u32 = 0x0010_0000;
+/// Section header flag: NumberOfRelocations == 0xFFFF is an overflow marker;
+/// the real count lives in the first relocation entry's VirtualAddress field.
+const IMAGE_SCN_LNK_NRELOC_OVFL: u32 = 0x0100_0000;
 
 fn characteristics(kind: SectionKind, align: u64) -> u32 {
     let base = match kind {
@@ -173,7 +176,15 @@ pub fn write(object: &ObjectFile) -> Result<Vec<u8>, String> {
         let relocs = &object.sections[*index].relocs;
         reloc_offsets.push(reloc_offset);
         reloc_counts.push(relocs.len());
-        reloc_offset += relocs.len() * 10;
+        // Sections with more than 65,535 relocations use the COFF overflow
+        // form: count 0xFFFF, IMAGE_SCN_LNK_NRELOC_OVFL and a leading dummy
+        // relocation holding the real count (v0.6.16).
+        let entries = if relocs.len() > 0xffff {
+            relocs.len() + 1
+        } else {
+            relocs.len()
+        };
+        reloc_offset += entries * 10;
     }
     let symbol_table_offset = align_up(reloc_offset, 4);
 
@@ -206,12 +217,16 @@ pub fn write(object: &ObjectFile) -> Result<Vec<u8>, String> {
         write_u32(&mut file, raw_offsets[position] as u32);
         write_u32(&mut file, reloc_offsets[position] as u32);
         write_u32(&mut file, 0); // PointerToLinenumbers
-        write_u16(&mut file, reloc_counts[position] as u16);
+        let overflow = reloc_counts[position] > 0xffff;
+        let stored_count = if overflow { 0xffff } else { reloc_counts[position] };
+        write_u16(&mut file, stored_count as u16);
         write_u16(&mut file, 0);
-        write_u32(
-            &mut file,
-            characteristics(section.kind, section.align.max(1)),
-        );
+        let mut section_characteristics =
+            characteristics(section.kind, section.align.max(1));
+        if overflow {
+            section_characteristics |= IMAGE_SCN_LNK_NRELOC_OVFL;
+        }
+        write_u32(&mut file, section_characteristics);
     }
 
     // Section contents.
@@ -227,6 +242,13 @@ pub fn write(object: &ObjectFile) -> Result<Vec<u8>, String> {
     for (position, index) in section_order.iter().enumerate() {
         let section = &object.sections[*index];
         file.resize(reloc_offsets[position], 0);
+        if section.relocs.len() > 0xffff {
+            // Dummy overflow entry: VirtualAddress carries the count including
+            // this entry; symbol index and type stay zero.
+            write_u32(&mut file, (section.relocs.len() + 1) as u32);
+            write_u32(&mut file, 0);
+            write_u16(&mut file, 0);
+        }
         for reloc in &section.relocs {
             let target = symbol_index.get(reloc.symbol.as_str()).ok_or_else(|| {
                 format!(
@@ -492,6 +514,8 @@ pub fn read(bytes: &[u8]) -> Result<ObjectFile, String> {
         let reloc_pointer = read_u32(bytes, base + 24)? as usize;
         let reloc_count = read_u16(bytes, base + 32)? as usize;
         let characteristics = read_u32(bytes, base + 36)?;
+        let reloc_overflow =
+            (characteristics & IMAGE_SCN_LNK_NRELOC_OVFL) != 0;
         let data = bytes
             .get(data_pointer..data_pointer + size)
             .ok_or_else(|| format!("truncated section {name}"))?
@@ -509,7 +533,7 @@ pub fn read(bytes: &[u8]) -> Result<ObjectFile, String> {
             data,
             relocs: Vec::new(),
         });
-        raw.push((reloc_pointer, reloc_count));
+        raw.push((reloc_pointer, reloc_count, reloc_overflow));
     }
 
     // Symbol table.
@@ -563,9 +587,17 @@ pub fn read(bytes: &[u8]) -> Result<ObjectFile, String> {
     }
 
     // Relocations refer to raw symbol indices, including aux records.
-    for (section_index, (pointer, count)) in raw.iter().enumerate() {
-        for entry in 0..*count {
-            let base = pointer + entry * 10;
+    for (section_index, (pointer, count, overflow)) in raw.iter().enumerate() {
+        let (start, real_count) = if *overflow {
+            // Leading dummy relocation stores the real count including
+            // itself; real entries follow it (v0.6.16).
+            let total = read_u32(bytes, *pointer)? as usize;
+            (*pointer + 10, total.saturating_sub(1))
+        } else {
+            (*pointer, *count)
+        };
+        for entry in 0..real_count {
+            let base = start + entry * 10;
             let offset = read_u32(bytes, base)? as u64;
             let symbol_index = read_u32(bytes, base + 4)? as usize;
             let kind = reloc_kind_from_coff(read_u16(bytes, base + 8)?);

@@ -682,6 +682,18 @@ impl DeclInfo {
     fn compute_fresh_returns(&mut self, program: &Program) {
         let mut fresh_fns: HashSet<String> = HashSet::new();
         let mut fresh_methods: HashSet<String> = HashSet::new();
+        // Plugin surface externs (`<api>::__tess_ffi_<name>`) are backed by
+        // the generated bridge, which always allocates a fresh `Result`
+        // block (`tess_abi_result_ok`) per call (v0.6.16).
+        for decl in &program.decls {
+            if let Decl::Fn(function) = decl {
+                if function.is_extern
+                    && function.name.name.contains("__tess_ffi_")
+                {
+                    fresh_fns.insert(function.name.name.clone());
+                }
+            }
+        }
         loop {
             let mut changed = false;
             for decl in &program.decls {
@@ -3870,6 +3882,262 @@ fn root_path_name(expr: &Expr) -> Option<String> {
 
 /// Name of a direct local binding (`x`, `(x)`); field and index projections
 /// name only an element, never the whole aggregate array binding.
+/// Collect variable names used in alias-capable positions anywhere in the
+/// function body (v0.6.16). Reassignment release is suppressed for those
+/// names because a later alias can survive across a loop back-edge after the
+/// source-ordered escape marking has already emitted the release.
+fn collect_string_escape_names(block: &Block) -> HashSet<String> {
+    let mut names = HashSet::new();
+    scan_escape_block(block, &mut names);
+    names
+}
+
+fn scan_escape_block(block: &Block, names: &mut HashSet<String>) {
+    for stmt in &block.stmts {
+        scan_escape_stmt(stmt, names);
+    }
+}
+
+fn scan_escape_stmt(stmt: &Stmt, names: &mut HashSet<String>) {
+    match stmt {
+        Stmt::Let(item) => {
+            if !syntactic_fresh_string(&item.value) {
+                scan_escape_expr(&item.value, true, names);
+            }
+        }
+        Stmt::Expr(item) => scan_escape_expr(&item.expr, false, names),
+        Stmt::Assign(item) => {
+            if !syntactic_fresh_string(&item.value) {
+                scan_escape_expr(&item.value, true, names);
+            }
+            if !matches!(item.target.kind, ExprKind::Path(_)) {
+                scan_escape_expr(&item.target, true, names);
+            }
+        }
+        Stmt::If(item) => {
+            scan_escape_expr(&item.cond, false, names);
+            scan_escape_block(&item.then_block, names);
+            match &item.else_branch {
+                Some(ElseBranch::ElseIf(nested)) => scan_escape_if(nested, names),
+                Some(ElseBranch::Else(block)) => scan_escape_block(block, names),
+                None => {}
+            }
+        }
+        Stmt::While(item) => {
+            scan_escape_expr(&item.cond, false, names);
+            scan_escape_block(&item.body, names);
+        }
+        Stmt::For(item) => {
+            scan_escape_expr(&item.iter, false, names);
+            if let Some(end) = &item.range_end {
+                scan_escape_expr(end, false, names);
+            }
+            scan_escape_block(&item.body, names);
+        }
+        Stmt::Match(item) => {
+            scan_escape_expr(&item.scrutinee, false, names);
+            for arm in &item.arms {
+                scan_escape_block(&arm.body, names);
+            }
+        }
+        Stmt::Return(item) => {
+            if let Some(expr) = &item.value {
+                let direct = matches!(&expr.kind, ExprKind::Path(_))
+                    || matches!(&expr.kind, ExprKind::Paren(inner)
+                        if matches!(&inner.kind, ExprKind::Path(_)));
+                if !direct {
+                    scan_escape_expr(expr, true, names);
+                }
+            }
+        }
+        Stmt::Block(block) => scan_escape_block(block, names),
+        Stmt::Break(_) | Stmt::Continue(_) => {}
+    }
+}
+
+fn scan_escape_if(item: &IfStmt, names: &mut HashSet<String>) {
+    scan_escape_expr(&item.cond, false, names);
+    scan_escape_block(&item.then_block, names);
+    match &item.else_branch {
+        Some(ElseBranch::ElseIf(nested)) => scan_escape_if(nested, names),
+        Some(ElseBranch::Else(block)) => scan_escape_block(block, names),
+        None => {}
+    }
+}
+
+/// Syntactic approximation of `fresh_string_expr` for the function-level
+/// alias scan. Only constructs that always allocate a new `String` (or an
+/// immortal literal) qualify; everything else is treated as potentially
+/// aliasing its operands.
+fn syntactic_fresh_string(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Str(_) => true,
+        ExprKind::Paren(inner) => syntactic_fresh_string(inner),
+        ExprKind::Binary {
+            op: BinaryOp::Add, ..
+        } => true,
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } => match method.name.as_str() {
+            "trim" | "to_upper" | "to_lower" if args.is_empty() => {
+                !matches!(receiver.kind, ExprKind::Str(_))
+            }
+            _ => false,
+        },
+        ExprKind::Call { callee, args } => {
+            if let ExprKind::Path(path) = &callee.kind {
+                if path.segments.len() == 1
+                    && path.segments[0].name == "format"
+                    && !args.is_empty()
+                {
+                    if let ExprKind::Str(template) = &args[0].kind {
+                        let parts = parse_format_template(template);
+                        if parts.len() >= 2 {
+                            return true;
+                        }
+                    }
+                    if let Some(arg) = args.get(1) {
+                        return syntactic_fresh_string(arg);
+                    }
+                }
+                if path.segments.len() == 2 {
+                    if let Some(module) =
+                        builtin_std_module(&path.segments[0].name)
+                    {
+                        let function = path.segments[1].name.as_str();
+                        if (module == "string" && function == "byte_slice")
+                            || (module == "json" && function == "stringify")
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn scan_escape_expr(expr: &Expr, escaping: bool, names: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::Path(path) => {
+            if escaping && path.segments.len() == 1 {
+                names.insert(path.segments[0].name.clone());
+            }
+        }
+        ExprKind::Paren(inner) => scan_escape_expr(inner, escaping, names),
+        ExprKind::Binary { left, right, .. } => {
+            scan_escape_expr(left, false, names);
+            scan_escape_expr(right, false, names);
+        }
+        ExprKind::Unary { operand, .. } => {
+            scan_escape_expr(operand, false, names);
+        }
+        ExprKind::Cast { expr: inner, .. } => {
+            scan_escape_expr(inner, false, names);
+        }
+        ExprKind::Try(inner) => scan_escape_expr(inner, true, names),
+        ExprKind::Call { callee, args } => {
+            let mut module_call = false;
+            let mut safe_args = false;
+            if let ExprKind::Path(path) = &callee.kind {
+                if path.segments.len() == 1 {
+                    let name = path.segments[0].name.as_str();
+                    match name {
+                        "format" => {
+                            if let Some(ExprKind::Str(template)) =
+                                args.first().map(|arg| &arg.kind)
+                            {
+                                let parts =
+                                    parse_format_template(template);
+                                if parts.len() < 2 {
+                                    if let Some(arg) = args.get(1) {
+                                        scan_escape_expr(arg, true, names);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        "print" | "eprint" | "eprintln" | "assert" => {
+                            safe_args = true;
+                        }
+                        _ => {}
+                    }
+                } else if path.segments.len() == 2 {
+                    if let Some(module) =
+                        builtin_std_module(&path.segments[0].name)
+                    {
+                        module_call = true;
+                        safe_args = !matches!(module, "vec" | "map");
+                    }
+                }
+            }
+            if !module_call
+                && !matches!(
+                    callee.kind,
+                    ExprKind::Path(_)
+                )
+            {
+                scan_escape_expr(callee, false, names);
+            }
+            for arg in args {
+                scan_escape_expr(arg, !safe_args, names);
+            }
+        }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            match method.name.as_str() {
+                "trim" | "to_upper" | "to_lower" | "len" | "contains"
+                | "starts_with" | "ends_with" | "split" | "chars"
+                | "parse_int" | "is_empty" | "is_some" | "is_none"
+                | "is_ok" | "is_err" => {
+                    scan_escape_expr(receiver, false, names);
+                    for arg in args {
+                        scan_escape_expr(arg, false, names);
+                    }
+                }
+                "to_string" if args.is_empty() => {
+                    scan_escape_expr(receiver, true, names);
+                }
+                _ => {
+                    scan_escape_expr(receiver, false, names);
+                    for arg in args {
+                        scan_escape_expr(arg, true, names);
+                    }
+                }
+            }
+        }
+        ExprKind::Field { receiver, .. } => {
+            scan_escape_expr(receiver, false, names);
+        }
+        ExprKind::Index { target, index } => {
+            scan_escape_expr(target, false, names);
+            scan_escape_expr(index, false, names);
+        }
+        ExprKind::Array(elements) => {
+            for element in elements {
+                scan_escape_expr(element, true, names);
+            }
+        }
+        ExprKind::ArrayRepeat { elem, len } => {
+            scan_escape_expr(elem, true, names);
+            scan_escape_expr(len, false, names);
+        }
+        ExprKind::StructLiteral { fields, .. } => {
+            for field in fields {
+                scan_escape_expr(&field.value, true, names);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn direct_path_name(expr: &Expr) -> Option<String> {
     match &expr.kind {
         ExprKind::Path(path) if path.segments.len() == 1 => {
@@ -3956,6 +4224,18 @@ struct VarInfo {
     /// fresh constructor initializers (v0.5 M23C 49th/50th slices). Any
     /// read/assignment of a nested object marks the binding leak-safe.
     nested_owned: bool,
+    /// True when the binding owns a freshly allocated (or immortal literal)
+    /// `String` reference and may release it at scope exit or reassignment
+    /// (v0.6.16). Borrowed aliases, parameters and payload bindings keep this
+    /// false.
+    owned_str: bool,
+}
+
+/// One owned `String` local tracked by a scope frame (v0.6.16).
+#[derive(Clone)]
+struct StrBinding {
+    slot: SlotId,
+    escaped: bool,
 }
 
 /// Aggregate-carried `Map` ownership for one binding (M23C 38th/39th slices).
@@ -4093,6 +4373,9 @@ struct ScopeFrame {
     /// Owned aggregate locals whose composite carries direct Maps (v0.5 M23C
     /// thirty-eighth slice), released in reverse after the direct maps.
     aggs: Vec<AggBinding>,
+    /// Owned `String` locals declared in this scope, released in reverse
+    /// before the aggregate and map locals (v0.6.16).
+    strings: Vec<StrBinding>,
 }
 
 /// Program-wide monomorphisation state (M23C 27th slice). The symbol set is
@@ -4149,6 +4432,10 @@ struct Lowerer<'a> {
     /// The outer temporary enum block register captured by the last payload
     /// extraction while `capture_payload_enum` is set.
     captured_payload_enum: Option<VReg>,
+    /// Owned `String` locals that may be aliased somewhere in the function
+    /// body; their reassignment keeps the old value (leak-safe) because a
+    /// later alias can outlive a loop back-edge (v0.6.16).
+    string_prescan_escaped: HashSet<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4209,6 +4496,7 @@ fn lower_function(
         mono,
         suppress_nested_escape: false,
         capture_payload_enum: false,
+        string_prescan_escaped: HashSet::new(),
         captured_payload_enum: None,
     };
 
@@ -4339,6 +4627,7 @@ fn lower_test(
         mono,
         suppress_nested_escape: false,
         capture_payload_enum: false,
+        string_prescan_escaped: HashSet::new(),
         captured_payload_enum: None,
     };
     lowerer.emit(MirInstr::SourceLoc { span: test.span });
@@ -4699,6 +4988,7 @@ impl<'a> Lowerer<'a> {
             mono: self.mono,
             suppress_nested_escape: false,
             capture_payload_enum: false,
+            string_prescan_escaped: HashSet::new(),
             captured_payload_enum: None,
         }
     }
@@ -5188,6 +5478,7 @@ impl<'a> Lowerer<'a> {
             locals: Vec::new(),
             maps: Vec::new(),
             aggs: Vec::new(),
+            strings: Vec::new(),
         });
     }
 
@@ -5203,6 +5494,8 @@ impl<'a> Lowerer<'a> {
         // jumping (v0.5 M23C thirty-seventh slice).
         if let Some(frame) = &frame {
             if !self.is_terminated() {
+                let strings = frame.strings.clone();
+                self.release_frame_strings(&strings);
                 let aggs = frame.aggs.clone();
                 self.release_frame_aggs(&aggs);
                 self.release_frame_maps(&frame.maps);
@@ -5629,6 +5922,7 @@ impl<'a> Lowerer<'a> {
                         owned_obj: false,
                         owned_shell,
                         nested_owned: false,
+                        owned_str: false,
                     },
                 );
         }
@@ -5688,6 +5982,7 @@ impl<'a> Lowerer<'a> {
             mono: self.mono,
             suppress_nested_escape: false,
             capture_payload_enum: false,
+            string_prescan_escaped: HashSet::new(),
             captured_payload_enum: None,
         };
         // Lambda array value parameters are cloned and owned like ordinary
@@ -6310,8 +6605,26 @@ impl<'a> Lowerer<'a> {
             ExprKind::Paren(inner) => {
                 self.fresh_constructor_payload(inner)
             }
-            ExprKind::Call { args, .. } => {
-                if !self.fresh_object_expr(expr) {
+            ExprKind::Call { callee, args } => {
+                let ExprKind::Path(path) = &callee.kind else {
+                    return None;
+                };
+                let is_constructor = if path.segments.len() == 1 {
+                    matches!(
+                        path.segments[0].name.as_str(),
+                        "some" | "ok" | "err"
+                    )
+                } else {
+                    let enum_name =
+                        path.segments[path.segments.len() - 2].name.clone();
+                    path.segments
+                        .last()
+                        .map(|ident| {
+                            self.decls.enum_tag(&enum_name, &ident.name).is_some()
+                        })
+                        .unwrap_or(false)
+                };
+                if !is_constructor || !self.fresh_object_expr(expr) {
                     return None;
                 }
                 if args.len() != 1 {
@@ -6425,6 +6738,9 @@ impl<'a> Lowerer<'a> {
     // -- statements --------------------------------------------------------
 
     fn lower_block(&mut self, block: &Block, new_scope: bool) -> Result<(), Diagnostic> {
+        if new_scope && self.scope_frames.is_empty() {
+            self.string_prescan_escaped = collect_string_escape_names(block);
+        }
         if new_scope {
             self.push_scope();
         }
@@ -6484,6 +6800,15 @@ impl<'a> Lowerer<'a> {
                 // conservative unowned path.
                 let owned_shell =
                     self.shell_owned_expr(&item.value, &ty, composite);
+                // A fresh `String` initializer (literal, concatenation,
+                // allocating `format`, copy-producing method) is owned by the
+                // binding; an aliased initializer marks its owned sources
+                // leak-safe (v0.6.16).
+                let owned_str =
+                    matches!(ty, MirTy::String) && self.fresh_string_expr(&item.value);
+                if matches!(ty, MirTy::String) && !owned_str {
+                    self.mark_string_escape_aliases(&item.value);
+                }
                 // Fresh nested object initializers transfer their direct array
                 // fields/payloads to this binding (v0.5 M23C 49th slice).
                 let nested = if owned_obj {
@@ -6527,8 +6852,17 @@ impl<'a> Lowerer<'a> {
                         owned_obj,
                         owned_shell,
                         nested_owned: !nested.slots.is_empty(),
+                        owned_str,
                     },
                 );
+                if owned_str {
+                    if let Some(frame) = self.scope_frames.last_mut() {
+                        frame.strings.push(StrBinding {
+                            slot,
+                            escaped: false,
+                        });
+                    }
+                }
                 // Copying a borrowed `Map` adds one owner; a call result is
                 // transferred as is (v0.5 M23C thirty-seventh slice).
                 if owned_map {
@@ -6640,6 +6974,13 @@ impl<'a> Lowerer<'a> {
                 // slice). The payload block/shell/maps are owned by their own
                 // binding or released by the preceding paths; freeing the
                 // outer block never dereferences the payload pointer.
+                // A discarded freshly allocated `String` temporary releases
+                // its reference immediately (v0.6.16).
+                if matches!(self.expr_ty(&item.expr, None), Some(MirTy::String))
+                    && self.allocates_string(&item.expr)
+                {
+                    self.emit_string_release_value(value);
+                }
                 if let Some(enum_reg) = captured_enum {
                     self.call_void("tess_free", vec![enum_reg]);
                 }
@@ -6744,12 +7085,35 @@ impl<'a> Lowerer<'a> {
                         if self.is_object_value(&hint) {
                             self.mark_nested_escape(expr);
                         }
+                        // Returning an owned `String` local transfers it to the
+                        // caller; an unowned alias keeps its owned sources
+                        // leak-safe (v0.6.16).
+                        if matches!(hint, MirTy::String) {
+                            if let ExprKind::Path(path) = &expr.kind {
+                                if path.segments.len() == 1 {
+                                    if let Some(info) =
+                                        self.lookup_var(&path.segments[0].name)
+                                    {
+                                        if info.owned_str && skip_slot.is_none() {
+                                            skip_slot = Some(info.slot);
+                                        }
+                                    }
+                                }
+                            }
+                            if skip_slot.is_none()
+                                && !self.allocates_string(expr)
+                            {
+                                self.mark_string_escape_aliases(expr);
+                            }
+                        }
+                        self.release_strings_for_return(skip_slot);
                         self.release_aggs_for_return(skip_slot);
                         self.release_maps_for_return(skip_slot);
                         self.release_param_shells(skip_slot);
                         self.terminate(Terminator::Return(Some(value)));
                     }
                     None => {
+                        self.release_strings_for_return(None);
                         self.release_aggs_for_return(None);
                         self.release_maps_for_return(None);
                         self.release_param_shells(None);
@@ -6764,6 +7128,7 @@ impl<'a> Lowerer<'a> {
                 };
                 let target = context.break_block;
                 let depth = context.scope_depth;
+                self.release_strings_above(depth);
                 self.release_aggs_above(depth);
                 self.release_maps_above(depth);
                 self.terminate(Terminator::Goto(target));
@@ -6779,6 +7144,7 @@ impl<'a> Lowerer<'a> {
                 };
                 let target = context.continue_block;
                 let depth = context.scope_depth;
+                self.release_strings_above(depth);
                 self.release_aggs_above(depth);
                 self.release_maps_above(depth);
                 self.terminate(Terminator::Goto(target));
@@ -6894,6 +7260,12 @@ impl<'a> Lowerer<'a> {
             });
             dst
         };
+        // A borrowed `String` right-hand side aliases its owned sources;
+        // mark them leak-safe. A fresh concatenation/conversion copies its
+        // operands and needs no escape (v0.6.16).
+        if matches!(ty, MirTy::String) && !self.allocates_string(&item.value) {
+            self.mark_string_escape_aliases(&item.value);
+        }
         // Assignment is a value copy as well: `xs = ys` must not alias the
         // target's shell with `ys` (M24 third slice). Map arrays clone only a
         // borrowed source so the constructor's buffer reference transfers.
@@ -7072,6 +7444,42 @@ impl<'a> Lowerer<'a> {
                     );
                     if outer_control {
                         self.mark_agg_escaped(slot);
+                    }
+                }
+            }
+        }
+        // Reassigning an owned `String` local releases its previous value
+        // once the right-hand side is computed; a borrowed new value drops
+        // the release registration (v0.6.16).
+        if item.op == AssignOp::Assign
+            && matches!(ty, MirTy::String)
+            && target_field.is_none()
+        {
+            if let Some(name) = &target_name {
+                if let Some(info) = self.lookup_var(name) {
+                    let slot = info.slot;
+                    let owned_str = info.owned_str;
+                    let escaped = info.escaped;
+                    let new_owned = self.fresh_string_expr(&item.value);
+                    // A uniquely owned `String` can release its old value on
+                    // every reassignment, including writes to outer bindings
+                    // inside control-flow bodies: the release and store happen
+                    // in the same block, and a borrowed new value simply drops
+                    // the ownership registration (leak-safe, never dangling)
+                    // (v0.6.16).
+                    if owned_str
+                        && !escaped
+                        && !self.string_prescan_escaped.contains(name)
+                    {
+                        let old = self.load_slot_value(slot, &ty);
+                        self.emit_string_release_value(old);
+                    }
+                    if owned_str {
+                        if let Some(info) = self.lookup_var_mut(name) {
+                            info.owned_str = new_owned;
+                            info.escaped = false;
+                        }
+                        self.update_str_binding(slot, new_owned, false);
                     }
                 }
             }
@@ -7303,6 +7711,7 @@ impl<'a> Lowerer<'a> {
                 owned_obj: false,
                 owned_shell: false,
                 nested_owned: false,
+                        owned_str: false,
             },
         );
         let var_addr = self.emit_stack_addr(slot, MirTy::I64, item.span);
@@ -7470,6 +7879,7 @@ impl<'a> Lowerer<'a> {
                 owned_obj: false,
                 owned_shell: false,
                 nested_owned: false,
+                        owned_str: false,
             },
         );
         let zero = self.temp();
@@ -7879,6 +8289,7 @@ impl<'a> Lowerer<'a> {
                         owned_obj: false,
                         owned_shell: false,
                         nested_owned: false,
+                        owned_str: false,
                     },
                 );
                 if owned_map {
@@ -8896,6 +9307,19 @@ impl<'a> Lowerer<'a> {
                 }
                 let fresh_shells = self.fresh_array_arg_shells(args, &lowered_args);
                 let fresh_maps = self.fresh_map_arg_values(args, &lowered_args);
+                let is_builtin_io = matches!(
+                    symbol.as_str(),
+                    "print" | "eprint" | "eprintln"
+                );
+                let io_string_args: Vec<VReg> = if is_builtin_io {
+                    args.iter()
+                        .zip(lowered_args.iter())
+                        .filter(|(arg, _)| self.allocates_string(arg))
+                        .map(|(_, value)| *value)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let dst = if matches!(ret, MirTy::Unit) {
                     None
                 } else {
@@ -8909,6 +9333,12 @@ impl<'a> Lowerer<'a> {
                 });
                 self.release_arg_shells(fresh_shells);
                 self.release_map_args(fresh_maps);
+                // Built-in console output borrows its argument only; a fresh
+                // String temporary can be released right after the write
+                // (v0.6.16).
+                for value in io_string_args {
+                    self.emit_string_release_value(value);
+                }
                 Ok(match dst {
                     Some(dst) => dst,
                     None => {
@@ -9865,6 +10295,10 @@ impl<'a> Lowerer<'a> {
     /// subtree for object values); root paths, array field projections and
     /// unresolvable types fall back to the whole-binding escape.
     fn mark_object_arg_escape(&mut self, expr: &Expr) {
+        self.mark_string_escape(expr);
+        if !self.allocates_string(expr) {
+            self.mark_string_escape_aliases(expr);
+        }
         let Some((_, path)) = field_path_name(expr) else {
             self.mark_struct_escape(expr);
             return;
@@ -10062,6 +10496,114 @@ impl<'a> Lowerer<'a> {
         self.fresh_array_expr(expr)
             || self.owned_call_array_expr(expr)
             || self.owned_try_array_expr(expr)
+    }
+
+    /// True when `expr` yields an owned `String` value: an immutable literal
+    /// (whose release is a no-op), a `+` concatenation, a `format(...)` whose
+    /// result is freshly allocated, a copy-producing `String` method or
+    /// scalar `to_string()` conversion. Borrowed paths, fields and plain
+    /// single-hole `format("{}", s)` aliases stay unowned (v0.6.16).
+    fn fresh_string_expr(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Str(_) => true,
+            ExprKind::Paren(inner) => self.fresh_string_expr(inner),
+            ExprKind::Binary {
+                op: BinaryOp::Add, ..
+            } => self.expr_ty(expr, None) == Some(MirTy::String),
+            ExprKind::Call { callee, args } => self.fresh_string_call(callee, args),
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                if self.expr_ty(expr, None) != Some(MirTy::String) {
+                    return false;
+                }
+                match method.name.as_str() {
+                    "trim" | "to_upper" | "to_lower" if args.is_empty() => {
+                        self.expr_ty(receiver, None) == Some(MirTy::String)
+                    }
+                    "to_string" if args.is_empty() => {
+                        match self.expr_ty(receiver, None) {
+                            Some(MirTy::String) => self.fresh_string_expr(receiver),
+                            Some(ty) => {
+                                ty.is_integer()
+                                    || ty.is_float()
+                                    || matches!(ty, MirTy::Bool | MirTy::Char)
+                            }
+                            None => false,
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// True when a call expression produces a freshly allocated `String`
+    /// (v0.6.16). User functions stay conservative; `format`, `std::string::
+    /// byte_slice` and `std::json::stringify` allocate a new string.
+    fn fresh_string_call(&self, callee: &Expr, args: &[Expr]) -> bool {
+        let ExprKind::Path(path) = &callee.kind else {
+            return false;
+        };
+        if path.segments.len() == 1 {
+            if path.segments[0].name == "format" {
+                return self.format_result_fresh(args);
+            }
+            return false;
+        }
+        if path.segments.len() == 2 {
+            if let Some(module) = builtin_std_module(&path.segments[0].name) {
+                let function = path.segments[1].name.as_str();
+                if (module == "string" && function == "byte_slice")
+                    || (module == "json" && function == "stringify")
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// True when `format(...)` produces a freshly allocated string: a
+    /// multi-piece template always concatenates, and a single-hole template
+    /// reuses the hole value which is owned only when the conversion
+    /// allocates or the argument expression is itself fresh (v0.6.16).
+    fn format_result_fresh(&self, args: &[Expr]) -> bool {
+        let Some(first) = args.first() else {
+            return false;
+        };
+        let ExprKind::Str(template) = &first.kind else {
+            return false;
+        };
+        let parts = parse_format_template(template);
+        if parts.len() >= 2 {
+            return true;
+        }
+        let Some(FormatPart::Hole) = parts.first() else {
+            return false;
+        };
+        match args.get(1) {
+            Some(argument) => match self.expr_ty(argument, None) {
+                Some(MirTy::String) => self.fresh_string_expr(argument),
+                Some(_) => true,
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// True when releasing the `String` value of `expr` is meaningful: an
+    /// allocating fresh expression (literals are immortal and skipped to keep
+    /// MIR unchanged) (v0.6.16).
+    fn allocates_string(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.allocates_string(inner),
+            ExprKind::Str(_) => false,
+            _ => self.fresh_string_expr(expr),
+        }
     }
 
     /// Collect the caller-owned 16-byte shells created by fresh array
@@ -10286,6 +10828,115 @@ impl<'a> Lowerer<'a> {
     /// Mark an owned array-shell binding leak-safe when its shell may be kept
     /// by a container or a callee. Only a direct path names the whole
     /// binding; a field or index read yields an element.
+    /// Mark an owned `String` binding leak-safe when its value may be kept
+    /// by another binding, container or callee (v0.6.16). Only direct path
+    /// sources alias an owned local; fresh concatenations and conversions
+    /// copy their inputs.
+    fn mark_string_escape(&mut self, expr: &Expr) {
+        let Some(name) = direct_path_name(expr) else {
+            return;
+        };
+        let mut slot = None;
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(info) = scope.get_mut(&name) {
+                if info.owned_str && !info.escaped {
+                    info.escaped = true;
+                    slot = Some(info.slot);
+                }
+                break;
+            }
+        }
+        if let Some(slot) = slot {
+            for frame in self.scope_frames.iter_mut().rev() {
+                if let Some(binding) =
+                    frame.strings.iter_mut().find(|b| b.slot == slot)
+                {
+                    binding.escaped = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Conservatively mark every owned `String` local referenced inside an
+    /// aliasing expression leak-safe (v0.6.16). Used for unowned String
+    /// results such as `format("{}", s)` or user calls that may hand the
+    /// argument back to the caller.
+    fn mark_string_escape_aliases(&mut self, expr: &Expr) {
+        self.mark_string_escape(expr);
+        match &expr.kind {
+            ExprKind::Paren(inner)
+            | ExprKind::Try(inner)
+            | ExprKind::Cast { expr: inner, .. }
+            | ExprKind::Unary { operand: inner, .. } => {
+                self.mark_string_escape_aliases(inner);
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.mark_string_escape_aliases(left);
+                self.mark_string_escape_aliases(right);
+            }
+            ExprKind::Call { callee, args } => {
+                self.mark_string_escape_aliases(callee);
+                for arg in args {
+                    self.mark_string_escape_aliases(arg);
+                }
+            }
+            ExprKind::MethodCall {
+                receiver, args, ..
+            } => {
+                self.mark_string_escape_aliases(receiver);
+                for arg in args {
+                    self.mark_string_escape_aliases(arg);
+                }
+            }
+            ExprKind::Field { receiver, .. } => {
+                self.mark_string_escape_aliases(receiver);
+            }
+            ExprKind::Index { target, index } => {
+                self.mark_string_escape_aliases(target);
+                self.mark_string_escape_aliases(index);
+            }
+            ExprKind::Array(elements) => {
+                for element in elements {
+                    self.mark_string_escape_aliases(element);
+                }
+            }
+            ExprKind::ArrayRepeat { elem, len } => {
+                self.mark_string_escape_aliases(elem);
+                self.mark_string_escape_aliases(len);
+            }
+            ExprKind::StructLiteral { fields, .. } => {
+                for field in fields {
+                    self.mark_string_escape_aliases(&field.value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Update the tracked ownership of a reassigned `String` local: a fresh
+    /// right-hand side stays owned (with the branch escape flag), a borrowed
+    /// alias drops the release registration (v0.6.16).
+    fn update_str_binding(
+        &mut self,
+        slot: SlotId,
+        owned: bool,
+        escaped: bool,
+    ) {
+        for frame in self.scope_frames.iter_mut().rev() {
+            if let Some(index) =
+                frame.strings.iter().position(|b| b.slot == slot)
+            {
+                if owned {
+                    frame.strings[index].escaped = escaped;
+                } else {
+                    frame.strings.remove(index);
+                }
+                return;
+            }
+        }
+    }
+
     fn mark_array_escape(&mut self, expr: &Expr) {
         let Some(name) = direct_path_name(expr) else {
             return;
@@ -12264,6 +12915,60 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn emit_string_release_value(&mut self, value: VReg) {
+        self.call_void("tess_str_release", vec![value]);
+    }
+
+    fn emit_string_release_slot(&mut self, slot: SlotId, ty: &MirTy) {
+        let value = self.load_slot_value(slot, ty);
+        self.emit_string_release_value(value);
+    }
+
+    fn release_frame_strings(&mut self, strings: &[StrBinding]) {
+        for binding in strings.iter().rev() {
+            if !binding.escaped {
+                self.emit_string_release_slot(binding.slot, &MirTy::String);
+            }
+        }
+    }
+
+    /// Release owned `String` locals in the frames above `depth` before a
+    /// `break` or `continue` jumps out of them (v0.6.16).
+    fn release_strings_above(&mut self, depth: usize) {
+        if self.is_terminated() || self.scope_frames.len() <= depth {
+            return;
+        }
+        let strings: Vec<StrBinding> = self
+            .scope_frames
+            .iter()
+            .skip(depth)
+            .rev()
+            .flat_map(|frame| frame.strings.iter().rev().cloned())
+            .collect();
+        for binding in &strings {
+            if !binding.escaped {
+                self.emit_string_release_slot(binding.slot, &MirTy::String);
+            }
+        }
+    }
+
+    /// Release every owned `String` local before a `return`, skipping the slot
+    /// whose ownership is transferred to the caller (v0.6.16).
+    fn release_strings_for_return(&mut self, skip_slot: Option<SlotId>) {
+        let strings: Vec<StrBinding> = self
+            .scope_frames
+            .iter()
+            .rev()
+            .flat_map(|frame| frame.strings.iter().rev().cloned())
+            .filter(|binding| Some(binding.slot) != skip_slot)
+            .collect();
+        for binding in &strings {
+            if !binding.escaped {
+                self.emit_string_release_slot(binding.slot, &MirTy::String);
+            }
+        }
+    }
+
     fn release_frame_aggs(&mut self, aggs: &[AggBinding]) {
         for binding in aggs.iter().rev() {
             self.release_agg_binding(binding);
@@ -12596,20 +13301,44 @@ impl<'a> Lowerer<'a> {
             ));
         }
         let mut result: Option<VReg> = None;
+        let mut result_owned = false;
         let mut hole = 1usize;
         for part in parts {
-            let piece = match part {
-                FormatPart::Text(text) => self.string_const(&text),
+            let (piece, piece_owned) = match part {
+                FormatPart::Text(text) => (self.string_const(&text), false),
                 FormatPart::Hole => {
-                    let value = self.lower_format_argument(&args[hole])?;
+                    let argument = &args[hole];
+                    let owns = match self.expr_ty(argument, None) {
+                        Some(MirTy::String) => self.allocates_string(argument),
+                        Some(_) => true,
+                        None => false,
+                    };
+                    let value = self.lower_format_argument(argument)?;
                     hole += 1;
-                    value
+                    (value, owns)
                 }
             };
             result = match result {
-                None => Some(piece),
+                None => {
+                    result_owned = piece_owned;
+                    Some(piece)
+                }
                 Some(previous) => {
-                    Some(self.call_value("tess_str_concat", vec![previous, piece], MirTy::String))
+                    let dst = self.call_value(
+                        "tess_str_concat",
+                        vec![previous, piece],
+                        MirTy::String,
+                    );
+                    // The concatenation copies both operands; release freshly
+                    // allocated intermediate pieces immediately (v0.6.16).
+                    if result_owned {
+                        self.emit_string_release_value(previous);
+                    }
+                    if piece_owned {
+                        self.emit_string_release_value(piece);
+                    }
+                    result_owned = true;
+                    Some(dst)
                 }
             };
         }
@@ -15047,6 +15776,8 @@ impl<'a> Lowerer<'a> {
         if operand_ty == MirTy::String {
             let lhs = self.lower_expr(left, Some(&operand_ty))?;
             let rhs = self.lower_expr(right, Some(&operand_ty))?;
+            let left_fresh = self.allocates_string(left);
+            let right_fresh = self.allocates_string(right);
             return match op {
                 BinaryOp::Add => {
                     let dst = self.temp();
@@ -15056,6 +15787,14 @@ impl<'a> Lowerer<'a> {
                         args: vec![lhs, rhs],
                         ret: MirTy::String,
                     });
+                    // `tess_str_concat` copies both operands, so freshly
+                    // allocated operands can be released immediately (v0.6.16).
+                    if left_fresh {
+                        self.emit_string_release_value(lhs);
+                    }
+                    if right_fresh {
+                        self.emit_string_release_value(rhs);
+                    }
                     Ok(dst)
                 }
                 BinaryOp::Eq
@@ -15080,6 +15819,12 @@ impl<'a> Lowerer<'a> {
                         args: vec![lhs, rhs],
                         ret: MirTy::I64,
                     });
+                    if left_fresh {
+                        self.emit_string_release_value(lhs);
+                    }
+                    if right_fresh {
+                        self.emit_string_release_value(rhs);
+                    }
                     let zero = self.temp();
                     self.emit(MirInstr::Const {
                         dst: zero,

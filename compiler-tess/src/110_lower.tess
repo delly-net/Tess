@@ -373,6 +373,9 @@ pub struct MirVar {
     /// A nested slot was read/mutated/matched; its shells and blocks stay
     /// leaked.
     pub var nested_escaped: Bool,
+    /// True when the binding owns a freshly allocated (or immortal literal)
+    /// `String` reference released at scope exit or reassignment (v0.6.16).
+    pub var owned_str: Bool,
 }
 
 pub struct MirLoop {
@@ -613,6 +616,10 @@ pub struct MirLower {
     /// a discarded payload extraction in an expression statement (v0.5 M23C
     /// 74th slice). Only enabled for the top-level expression of `SExpr`.
     pub var capture_payload_enum: Bool,
+    /// Owned `String` locals that may be aliased somewhere in the function
+    /// body; their reassignment keeps the old value (leak-safe) because a
+    /// later alias can outlive a loop back-edge (v0.6.16).
+    pub var prescan_escaped: [String],
     /// The outer temporary enum block register captured by the last payload
     /// extraction while `capture_payload_enum` is set (`-1` when absent).
     pub var captured_payload_enum: Int,
@@ -2835,6 +2842,7 @@ pub fn lower_new(
         param_end: 0,
         suppress_nested_escape: false,
         capture_payload_enum: false,
+        prescan_escaped: [],
         captured_payload_enum: -1,
     };
 }
@@ -3111,8 +3119,24 @@ impl MirLower {
             case EParen(inner) => {
                 return self.fresh_constructor_payload(inner);
             }
-            case ECall(_, args) => {
-                if (!self.fresh_object_expr(expr)) {
+            case ECall(callee, args) => {
+                var is_constructor = false;
+                match (callee.kind) {
+                    case EPath(path) => {
+                        if (path.segments.len() == 1) {
+                            let n = path.segments[0].name;
+                            if (n == "some" || n == "ok" || n == "err") {
+                                is_constructor = true;
+                            }
+                        } else if (path.segments.len() >= 2) {
+                            if (fresh_enum_variant_path(path, self.enums)) {
+                                is_constructor = true;
+                            }
+                        }
+                    }
+                    default => {}
+                }
+                if (!is_constructor || !self.fresh_object_expr(expr)) {
                     return none;
                 }
                 if (args.len() != 1) {
@@ -3344,6 +3368,139 @@ impl MirLower {
     pub fn fresh_array_shell_expr(self: &Self, expr: ast::Expr) -> Bool {
         return fresh_array_expr(expr) || self.owned_call_array_expr(expr)
             || self.owned_try_array_expr(expr);
+    }
+
+    /// True when `expr` yields an owned `String` value (v0.6.16). Mirrors
+    /// `compiler/src/lower.rs::fresh_string_expr`.
+    pub fn fresh_string_expr(self: &Self, expr: ast::Expr) -> Bool {
+        match (expr.kind) {
+            case EStr(_) => { return true; }
+            case EParen(inner) => { return self.fresh_string_expr(inner); }
+            case EBinary(op, _, _) => {
+                if (op != "+") { return false; }
+                return self.expr_is_string_ty(expr);
+            }
+            case ECall(callee, args) => {
+                return self.fresh_string_call(callee, args);
+            }
+            case EMethod(receiver, method, args) => {
+                if (!self.expr_is_string_ty(expr)) { return false; }
+                if (method.name == "trim" || method.name == "to_upper"
+                    || method.name == "to_lower") {
+                    if (args.len() == 0) {
+                        return self.expr_is_string_ty(receiver);
+                    }
+                    return false;
+                }
+                if (method.name == "to_string" && args.len() == 0) {
+                    match (self.expr_ty(receiver, none)) {
+                        case some(ty) => {
+                            match (ty) {
+                                case MString => {
+                                    return self.fresh_string_expr(receiver);
+                                }
+                                default => {
+                                    return self.is_to_string_receiver(ty);
+                                }
+                            }
+                        }
+                        case none => { return false; }
+                    }
+                }
+                return false;
+            }
+            default => {}
+        }
+        return false;
+    }
+
+    /// True when `expr` has static type `String` (v0.6.16).
+    pub fn expr_is_string_ty(self: &Self, expr: ast::Expr) -> Bool {
+        match (self.expr_ty(expr, none)) {
+            case some(ty) => {
+                match (ty) {
+                    case MString => { return true; }
+                    default => {}
+                }
+            }
+            case none => {}
+        }
+        return false;
+    }
+
+    /// True when a call expression produces a freshly allocated `String`
+    /// (v0.6.16). Mirrors `compiler/src/lower.rs::fresh_string_call`.
+    fn fresh_string_call(self: &Self, callee: ast::Expr,
+            args: [ast::Expr]) -> Bool {
+        match (callee.kind) {
+            case EPath(path) => {
+                if (path.segments.len() == 1) {
+                    if (path.segments[0].name == "format") {
+                        return self.format_result_fresh(args);
+                    }
+                    return false;
+                }
+                if (path.segments.len() == 2) {
+                    let module = fresh_builtin_std_module(
+                        path.segments[0].name);
+                    let function = path.segments[1].name;
+                    if (module == "string" && function == "byte_slice") {
+                        return true;
+                    }
+                    if (module == "json" && function == "stringify") {
+                        return true;
+                    }
+                }
+            }
+            default => {}
+        }
+        return false;
+    }
+
+    /// True when `format(...)` produces a freshly allocated string (v0.6.16).
+    /// Mirrors `compiler/src/lower.rs::format_result_fresh`.
+    fn format_result_fresh(self: &Self, args: [ast::Expr]) -> Bool {
+        if (args.len() == 0) { return false; }
+        var template = "";
+        match (args[0].kind) {
+            case EStr(text) => { template = text; }
+            default => { return false; }
+        }
+        let parts = parse_format_template(template);
+        if (parts.len() >= 2) { return true; }
+        var single_hole = false;
+        if (parts.len() == 1) {
+            match (parts[0]) {
+                case FHole => { single_hole = true; }
+                case FText(_) => {}
+            }
+        }
+        if (!single_hole) { return false; }
+        if (args.len() < 2) { return false; }
+        var is_allocating = true;
+        match (self.expr_ty(args[1], none)) {
+            case some(ty) => {
+                match (ty) {
+                    case MString => {
+                        is_allocating = self.allocates_string(args[1]);
+                    }
+                    default => {}
+                }
+            }
+            case none => { is_allocating = false; }
+        }
+        return is_allocating;
+    }
+
+    /// True when releasing the `String` value of `expr` is meaningful: an
+    /// allocating fresh expression (literals are immortal) (v0.6.16).
+    pub fn allocates_string(self: &Self, expr: ast::Expr) -> Bool {
+        match (expr.kind) {
+            case EParen(inner) => { return self.allocates_string(inner); }
+            case EStr(_) => { return false; }
+            default => {}
+        }
+        return self.fresh_string_expr(expr);
     }
 
     /// Whether `get` on a temporary array of type `ty` may release the receiver
@@ -4556,6 +4713,10 @@ fn mark_struct_escape(self: &var Self, expr: ast::Expr) -> Unit {
 /// everything else falls back to the whole-binding escape.
 /// Mirrors `Lowerer::mark_object_arg_escape`.
 fn mark_object_arg_escape(self: &var Self, expr: ast::Expr) -> Unit {
+    self.mark_string_escape(expr);
+    if (!self.allocates_string(expr)) {
+        self.mark_string_escape_aliases(expr);
+    }
     var path: [String] = [];
     if (self.collect_field_path(expr, &var path) && path.len() > 0) {
         var ty_opt: mir::MirTy? = self.expr_ty(expr, none);
@@ -5306,6 +5467,94 @@ fn mark_agg_array_escape(self: &var Self, expr: ast::Expr) -> Unit {
 
 /// Mark an owned array-shell binding leak-safe when its shell may be kept by
 /// a container or a callee (v0.5 M23C 43rd slice).
+/// Mark an owned `String` binding leak-safe when its value may be kept by
+/// another binding, container or callee (v0.6.16).
+fn mark_string_escape(self: &var Self, expr: ast::Expr) -> Unit {
+    match (direct_path_name(expr)) {
+        case some(name) => {
+            var i = self.vars.len();
+            while (i > 0) {
+                i = i - 1;
+                if (self.vars[i].name == name) {
+                    if (self.vars[i].owned_str && !self.vars[i].escaped) {
+                        self.vars[i].escaped = true;
+                    }
+                    return;
+                }
+            }
+        }
+        case none => {}
+    }
+    return;
+}
+
+/// Conservatively mark every owned `String` local referenced inside an
+/// aliasing expression leak-safe (v0.6.16).
+fn mark_string_escape_aliases(self: &var Self, expr: ast::Expr) -> Unit {
+    self.mark_string_escape(expr);
+    match (expr.kind) {
+        case EParen(inner) => {
+            self.mark_string_escape_aliases(inner);
+        }
+        case ETry(inner) => {
+            self.mark_string_escape_aliases(inner);
+        }
+        case ECast(inner, _, _) => {
+            self.mark_string_escape_aliases(inner);
+        }
+        case EUnary(_, inner) => {
+            self.mark_string_escape_aliases(inner);
+        }
+        case EBinary(_, left, right) => {
+            self.mark_string_escape_aliases(left);
+            self.mark_string_escape_aliases(right);
+        }
+        case ECall(callee, args) => {
+            self.mark_string_escape_aliases(callee);
+            var i = 0;
+            while (i < args.len()) {
+                self.mark_string_escape_aliases(args[i]);
+                i = i + 1;
+            }
+        }
+        case EMethod(receiver, _, args) => {
+            self.mark_string_escape_aliases(receiver);
+            var i = 0;
+            while (i < args.len()) {
+                self.mark_string_escape_aliases(args[i]);
+                i = i + 1;
+            }
+        }
+        case EField(receiver, _) => {
+            self.mark_string_escape_aliases(receiver);
+        }
+        case EIndex(target, index) => {
+            self.mark_string_escape_aliases(target);
+            self.mark_string_escape_aliases(index);
+        }
+        case EArray(elements) => {
+            var i = 0;
+            while (i < elements.len()) {
+                self.mark_string_escape_aliases(elements[i]);
+                i = i + 1;
+            }
+        }
+        case EArrayRepeat(elem, len) => {
+            self.mark_string_escape_aliases(elem);
+            self.mark_string_escape_aliases(len);
+        }
+        case EStruct(_, fields) => {
+            var i = 0;
+            while (i < fields.len()) {
+                self.mark_string_escape_aliases(fields[i].value);
+                i = i + 1;
+            }
+        }
+        default => {}
+    }
+    return;
+}
+
 fn mark_array_escape(self: &var Self, expr: ast::Expr) -> Unit {
     match (direct_path_name(expr)) {
         case some(name) => {
@@ -6073,9 +6322,26 @@ fn release_agg_var(self: &var Self, binding: MirVar) -> Unit {
 
 /// Release owned aggregate/map locals above `mark` in reverse declaration
 /// order: aggregates first, then direct maps (mirrors the reference).
+fn emit_string_release_slot(self: &var Self, slot: Int,
+        ty: mir::MirTy) -> Unit {
+    let value = self.load_slot_value(slot, ty);
+    var args: [Int] = [];
+    args.push(value);
+    self.std_call_void("tess_str_release", args);
+    return;
+}
+
 fn release_vars_above(self: &var Self, mark: Int) -> Unit {
     if (self.is_terminated()) {
         return;
+    }
+    var si = self.vars.len();
+    while (si > mark) {
+        si = si - 1;
+        if (self.vars[si].owned_str && !self.vars[si].escaped) {
+            self.emit_string_release_slot(self.vars[si].slot,
+                mir::MirTy::MString);
+        }
     }
     var i = self.vars.len();
     while (i > mark) {
@@ -6101,6 +6367,15 @@ fn release_vars_above(self: &var Self, mark: Int) -> Unit {
 /// `release_param_shells`, in declaration order, matching the reference end
 /// (v0.5 M23C 44th slice).
 fn release_maps_for_return(self: &var Self, skip_slot: Int) -> Unit {
+    var si = self.vars.len();
+    while (si > self.param_end) {
+        si = si - 1;
+        if (self.vars[si].owned_str && !self.vars[si].escaped
+            && self.vars[si].slot != skip_slot) {
+            self.emit_string_release_slot(self.vars[si].slot,
+                mir::MirTy::MString);
+        }
+    }
     var i = self.vars.len();
     while (i > self.param_end) {
         i = i - 1;
@@ -6255,7 +6530,7 @@ fn release_fresh_object_temp(self: &var Self, value: Int, ty: mir::MirTy,
         snap_escaped: snap_escaped, escaped: false, owned_obj: true,
         owned_shell: false, nested_parents: nested.parents,
         nested_offsets: nested.offsets, nested_indices: nested.indices,
-        nested_tys: nested.tys, nested_escaped: false };
+        nested_tys: nested.tys, nested_escaped: false, owned_str: false };
     self.release_agg_var(binding);
     return;
 }
@@ -6413,6 +6688,349 @@ pub fn is_map_array_ty(ty: mir::MirTy) -> Bool {
 
 /// Name of a direct local binding (`x`, `(x)`); field and index projections
 /// name only an element, never the whole aggregate array binding (M23C 40th).
+fn scan_names_push(names: &var [String], name: String) -> Unit {
+    var i = 0;
+    while (i < names.len()) {
+        if (names[i] == name) {
+            return;
+        }
+        i = i + 1;
+    }
+    names.push(name);
+    return;
+}
+
+/// Collect variable names used in alias-capable positions anywhere in the
+/// function body (v0.6.16). Mirrors
+/// `compiler/src/lower.rs::collect_string_escape_names`.
+fn collect_string_escape_names(block: ast::Block) -> [String] {
+    var names: [String] = [];
+    scan_escape_block(block, &var names);
+    return names;
+}
+
+fn scan_escape_block(block: ast::Block, names: &var [String]) -> Unit {
+    var i = 0;
+    while (i < block.stmts.len()) {
+        scan_escape_stmt(block.stmts[i], names);
+        i = i + 1;
+    }
+    return;
+}
+
+fn scan_escape_stmt(stmt: ast::Stmt, names: &var [String]) -> Unit {
+    match (stmt.kind) {
+        case SLet(_, _, _, value) => {
+            if (!syntactic_fresh_string(value)) {
+                scan_escape_expr(value, true, names);
+            }
+        }
+        case SExpr(item) => {
+            scan_escape_expr(item, false, names);
+        }
+        case SAssign(target, _, value) => {
+            if (!syntactic_fresh_string(value)) {
+                scan_escape_expr(value, true, names);
+            }
+            var target_is_path = false;
+            match (target.kind) {
+                case EPath(_) => { target_is_path = true; }
+                default => {}
+            }
+            if (!target_is_path) {
+                scan_escape_expr(target, true, names);
+            }
+        }
+        case SIf(item) => {
+            scan_escape_if(item, names);
+        }
+        case SWhile(cond, body) => {
+            scan_escape_expr(cond, false, names);
+            scan_escape_block(body, names);
+        }
+        case SFor(_, iter, range_end, body) => {
+            scan_escape_expr(iter, false, names);
+            match (range_end) {
+                case some(end) => {
+                    scan_escape_expr(end, false, names);
+                }
+                case none => {}
+            }
+            scan_escape_block(body, names);
+        }
+        case SMatch(scrutinee, arms) => {
+            scan_escape_expr(scrutinee, false, names);
+            var i = 0;
+            while (i < arms.len()) {
+                scan_escape_block(arms[i].body, names);
+                i = i + 1;
+            }
+        }
+        case SReturn(value) => {
+            match (value) {
+                case some(expr) => {
+                    var direct = false;
+                    match (expr.kind) {
+                        case EPath(_) => { direct = true; }
+                        case EParen(inner) => {
+                            match (inner.kind) {
+                                case EPath(_) => { direct = true; }
+                                default => {}
+                            }
+                        }
+                        default => {}
+                    }
+                    if (!direct) {
+                        scan_escape_expr(expr, true, names);
+                    }
+                }
+                case none => {}
+            }
+        }
+        case SBlock(block) => {
+            scan_escape_block(block, names);
+        }
+        default => {}
+    }
+    return;
+}
+
+fn scan_escape_if(item: ast::IfStmt, names: &var [String]) -> Unit {
+    scan_escape_expr(item.cond, false, names);
+    scan_escape_block(item.then_block, names);
+    match (item.else_branch) {
+        case some(branch) => {
+            match (branch) {
+                case EElseIf(nested) => {
+                    scan_escape_if(nested, names);
+                }
+                case EElse(block) => {
+                    scan_escape_block(block, names);
+                }
+            }
+        }
+        case none => {}
+    }
+    return;
+}
+
+/// Syntactic approximation of `fresh_string_expr` for the function-level
+/// alias scan. Mirrors `compiler/src/lower.rs::syntactic_fresh_string`.
+fn syntactic_fresh_string(expr: ast::Expr) -> Bool {
+    match (expr.kind) {
+        case EStr(_) => { return true; }
+        case EParen(inner) => {
+            return syntactic_fresh_string(inner);
+        }
+        case EBinary(op, _, _) => {
+            return op == "+";
+        }
+        case EMethod(receiver, method, args) => {
+            if ((method.name == "trim" || method.name == "to_upper"
+                || method.name == "to_lower") && args.len() == 0) {
+                var receiver_str = false;
+                match (receiver.kind) {
+                    case EStr(_) => { receiver_str = true; }
+                    default => {}
+                }
+                return !receiver_str;
+            }
+            return false;
+        }
+        case ECall(callee, args) => {
+            match (callee.kind) {
+                case EPath(path) => {
+                    if (path.segments.len() == 1 && args.len() > 0
+                        && path.segments[0].name == "format") {
+                        var template = "";
+                        var has_template = false;
+                        match (args[0].kind) {
+                            case EStr(text) => {
+                                template = text;
+                                has_template = true;
+                            }
+                            default => {}
+                        }
+                        if (has_template) {
+                            let parts = parse_format_template(template);
+                            if (parts.len() >= 2) { return true; }
+                        }
+                        if (args.len() >= 2) {
+                            return syntactic_fresh_string(args[1]);
+                        }
+                    }
+                    if (path.segments.len() == 2) {
+                        let module = fresh_builtin_std_module(
+                            path.segments[0].name);
+                        let function = path.segments[1].name;
+                        if (module == "string"
+                            && function == "byte_slice") {
+                            return true;
+                        }
+                        if (module == "json"
+                            && function == "stringify") {
+                            return true;
+                        }
+                    }
+                }
+                default => {}
+            }
+            return false;
+        }
+        default => {}
+    }
+    return false;
+}
+
+fn scan_escape_expr(expr: ast::Expr, escaping: Bool,
+        names: &var [String]) -> Unit {
+    match (expr.kind) {
+        case EPath(path) => {
+            if (escaping && path.segments.len() == 1) {
+                scan_names_push(names, path.segments[0].name);
+            }
+        }
+        case EParen(inner) => {
+            scan_escape_expr(inner, escaping, names);
+        }
+        case EBinary(_, left, right) => {
+            scan_escape_expr(left, false, names);
+            scan_escape_expr(right, false, names);
+        }
+        case EUnary(_, operand) => {
+            scan_escape_expr(operand, false, names);
+        }
+        case ECast(inner, _, _) => {
+            scan_escape_expr(inner, false, names);
+        }
+        case ETry(inner) => {
+            scan_escape_expr(inner, true, names);
+        }
+        case ECall(callee, args) => {
+            var module_call = false;
+            var safe_args = false;
+            var handled = false;
+            match (callee.kind) {
+                case EPath(path) => {
+                    if (path.segments.len() == 1) {
+                        let name = path.segments[0].name;
+                        if (name == "format") {
+                            var template = "";
+                            var has_template = false;
+                            if (args.len() > 0) {
+                                match (args[0].kind) {
+                                    case EStr(text) => {
+                                        template = text;
+                                        has_template = true;
+                                    }
+                                    default => {}
+                                }
+                            }
+                            if (has_template) {
+                                let parts = parse_format_template(template);
+                                if (parts.len() >= 2) {
+                                    safe_args = true;
+                                } else if (args.len() >= 2) {
+                                    scan_escape_expr(args[1], true, names);
+                                }
+                            }
+                            return;
+                        }
+                        if (name == "print" || name == "eprint"
+                            || name == "eprintln" || name == "assert") {
+                            safe_args = true;
+                        }
+                    } else if (path.segments.len() == 2) {
+                        let module = fresh_builtin_std_module(
+                            path.segments[0].name);
+                        if (module != "") {
+                            module_call = true;
+                            safe_args = !(module == "vec"
+                                || module == "map");
+                        }
+                    }
+                }
+                default => {}
+            }
+            if (!handled && !module_call) {
+                var callee_is_path = false;
+                match (callee.kind) {
+                    case EPath(_) => { callee_is_path = true; }
+                    default => {}
+                }
+                if (!callee_is_path) {
+                    scan_escape_expr(callee, false, names);
+                }
+            }
+            var i = 0;
+            while (i < args.len()) {
+                scan_escape_expr(args[i], !safe_args, names);
+                i = i + 1;
+            }
+        }
+        case EMethod(receiver, method, args) => {
+            let m = method.name;
+            if (m == "trim" || m == "to_upper" || m == "to_lower"
+                || m == "len" || m == "contains" || m == "starts_with"
+                || m == "ends_with" || m == "split" || m == "chars"
+                || m == "parse_int" || m == "is_empty" || m == "is_some"
+                || m == "is_none" || m == "is_ok" || m == "is_err") {
+                scan_escape_expr(receiver, false, names);
+                var i = 0;
+                while (i < args.len()) {
+                    scan_escape_expr(args[i], false, names);
+                    i = i + 1;
+                }
+            } else if (m == "to_string" && args.len() == 0) {
+                scan_escape_expr(receiver, true, names);
+            } else {
+                scan_escape_expr(receiver, false, names);
+                var j = 0;
+                while (j < args.len()) {
+                    scan_escape_expr(args[j], true, names);
+                    j = j + 1;
+                }
+            }
+        }
+        case EField(receiver, _) => {
+            scan_escape_expr(receiver, false, names);
+        }
+        case EIndex(target, index) => {
+            scan_escape_expr(target, false, names);
+            scan_escape_expr(index, false, names);
+        }
+        case EArray(elements) => {
+            var i = 0;
+            while (i < elements.len()) {
+                scan_escape_expr(elements[i], true, names);
+                i = i + 1;
+            }
+        }
+        case EArrayRepeat(elem, len) => {
+            scan_escape_expr(elem, true, names);
+            scan_escape_expr(len, false, names);
+        }
+        case EStruct(_, fields) => {
+            var i = 0;
+            while (i < fields.len()) {
+                scan_escape_expr(fields[i].value, true, names);
+                i = i + 1;
+            }
+        }
+        default => {}
+    }
+    return;
+}
+
+/// True for the `String` MIR type (v0.6.16).
+fn is_string_mir_ty(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MString => { return true; }
+        default => {}
+    }
+    return false;
+}
+
 fn direct_path_name(expr: ast::Expr) -> String? {
     match (expr.kind) {
         case EPath(path) => {
@@ -9688,6 +10306,24 @@ pub fn compute_fresh_returns(program: ast::Program, enums: [MirEnumInfo],
         structs: [MirStructInfo]) -> FreshReturnFlags {
     var fresh_fns: [String] = [];
     var fresh_methods: [String] = [];
+    // Plugin surface externs (`<api>::__tess_ffi_<name>`) always allocate a
+    // fresh `Result` block per call (v0.6.16).
+    var ext_i = 0;
+    while (ext_i < program.decls.len()) {
+        match (program.decls[ext_i].kind) {
+            case DFn(function) => {
+                if (function.is_extern
+                    && function.name.name.contains("__tess_ffi_")) {
+                    if (find_symbol_index(fresh_fns,
+                            function.name.name) < 0) {
+                        fresh_fns.push(function.name.name);
+                    }
+                }
+            }
+            default => {}
+        }
+        ext_i = ext_i + 1;
+    }
     let trait_defaults = collect_trait_defaults(program);
     let tables = FreshTypeTables {
         fn_returns: collect_fresh_fn_returns(program),
@@ -14051,10 +14687,28 @@ pub fn lower_call(
                 case some(value) => { ret_ty = value; }
                 case none => {}
             }
+            let is_builtin_io = symbol == "print" || symbol == "eprint"
+                || symbol == "eprintln";
+            var io_string_args: [Int] = [];
+            if (is_builtin_io) {
+                var io_i = 0;
+                while (io_i < args.len()) {
+                    if (self.allocates_string(args[io_i])) {
+                        io_string_args.push(lowered_args[io_i]);
+                    }
+                    io_i = io_i + 1;
+                }
+            }
             if (mir::mir_ty_is_unit(ret_ty)) {
                 self.emit(mir::MirInstr::ICall(none, symbol, lowered_args, ret_ty));
                 self.release_fresh_array_args(args, lowered_args, 0, param_tys);
                 self.release_fresh_map_args(args, lowered_args, 0, param_tys);
+                var io_u = 0;
+                while (io_u < io_string_args.len()) {
+                    self.std_call_void("tess_str_release",
+                        [io_string_args[io_u]]);
+                    io_u = io_u + 1;
+                }
                 let unit = self.temp();
                 self.emit(mir::MirInstr::IConst(unit, mir::MirTy::MUnit, mir::Const::CUnit));
                 return some(unit);
@@ -14063,6 +14717,12 @@ pub fn lower_call(
             self.emit(mir::MirInstr::ICall(some(dst), symbol, lowered_args, ret_ty));
             self.release_fresh_array_args(args, lowered_args, 0, param_tys);
             self.release_fresh_map_args(args, lowered_args, 0, param_tys);
+            var io_v = 0;
+            while (io_v < io_string_args.len()) {
+                self.std_call_void("tess_str_release",
+                    [io_string_args[io_v]]);
+                io_v = io_v + 1;
+            }
             return some(dst);
         }
         default => {
@@ -16009,10 +16669,12 @@ pub fn lower_format(self: &var Self, expr: ast::Expr, args: [ast::Expr]) -> Int?
         return none;
     }
     var result: Int? = none;
+    var result_owned = false;
     var hole = 1;
     var j = 0;
     while (j < parts.len()) {
         var piece = 0;
+        var piece_owned = false;
         match (parts[j]) {
             case FText(text) => {
                 piece = self.temp();
@@ -16020,6 +16682,19 @@ pub fn lower_format(self: &var Self, expr: ast::Expr, args: [ast::Expr]) -> Int?
                     mir::Const::CStr(text)));
             }
             case FHole => {
+                var owns = true;
+                match (self.expr_ty(args[hole], none)) {
+                    case some(ty) => {
+                        match (ty) {
+                            case MString => {
+                                owns = self.allocates_string(args[hole]);
+                            }
+                            default => {}
+                        }
+                    }
+                    case none => { owns = false; }
+                }
+                piece_owned = owns;
                 match (self.lower_format_argument(args[hole])) {
                     case some(value) => { piece = value; }
                     case none => { return none; }
@@ -16028,14 +16703,22 @@ pub fn lower_format(self: &var Self, expr: ast::Expr, args: [ast::Expr]) -> Int?
             }
         }
         match (result) {
-            case none => { result = some(piece); }
+            case none => {
+                result_owned = piece_owned;
+                result = some(piece);
+            }
             case some(previous) => {
-                let dst = self.temp();
-                var concat_args: [Int] = [];
-                concat_args.push(previous);
-                concat_args.push(piece);
-                self.emit(mir::MirInstr::ICall(some(dst), "tess_str_concat",
-                    concat_args, mir::MirTy::MString));
+                let dst = self.std_call_value("tess_str_concat",
+                    [previous, piece], mir::MirTy::MString);
+                // The concatenation copies both operands; release freshly
+                // allocated intermediate pieces immediately (v0.6.16).
+                if (result_owned) {
+                    self.std_call_void("tess_str_release", [previous]);
+                }
+                if (piece_owned) {
+                    self.std_call_void("tess_str_release", [piece]);
+                }
+                result_owned = true;
                 result = some(dst);
             }
         }
@@ -16296,12 +16979,27 @@ pub fn lower_binary(
                 case some(value) => { rhs = value; }
                 case none => { return none; }
             }
+            let left_fresh = self.allocates_string(left);
+            let right_fresh = self.allocates_string(right);
             if (op == "+") {
                 var call_args: [Int] = [];
                 call_args.push(lhs);
                 call_args.push(rhs);
-                return some(self.std_call_value("tess_str_concat", call_args,
-                    mir::MirTy::MString));
+                let concat_dst = self.std_call_value("tess_str_concat",
+                    call_args, mir::MirTy::MString);
+                // `tess_str_concat` copies both operands; release freshly
+                // allocated operands immediately (v0.6.16).
+                if (left_fresh) {
+                    var rel_l: [Int] = [];
+                    rel_l.push(lhs);
+                    self.std_call_void("tess_str_release", rel_l);
+                }
+                if (right_fresh) {
+                    var rel_r: [Int] = [];
+                    rel_r.push(rhs);
+                    self.std_call_void("tess_str_release", rel_r);
+                }
+                return some(concat_dst);
             }
             if (op == "==" || op == "!=" || op == "<" || op == "<="
                 || op == ">" || op == ">=") {
@@ -16310,6 +17008,16 @@ pub fn lower_binary(
                 call_args.push(rhs);
                 let ordering = self.std_call_value("tess_str_cmp", call_args,
                     mir::MirTy::MI64);
+                if (left_fresh) {
+                    var cmp_rel_l: [Int] = [];
+                    cmp_rel_l.push(lhs);
+                    self.std_call_void("tess_str_release", cmp_rel_l);
+                }
+                if (right_fresh) {
+                    var cmp_rel_r: [Int] = [];
+                    cmp_rel_r.push(rhs);
+                    self.std_call_void("tess_str_release", cmp_rel_r);
+                }
                 var pred = mir::CmpPred::CEq;
                 if (op == "!=") { pred = mir::CmpPred::CNe; }
                 else if (op == "<") { pred = mir::CmpPred::CLt; }
@@ -16578,6 +17286,9 @@ pub fn lower_place(self: &var Self, expr: ast::Expr) -> MirPlace? {
 }
 
 pub fn lower_block(self: &var Self, block: ast::Block, new_scope: Bool) -> Unit {
+    if (new_scope && self.scope_marks.len() == 0) {
+        self.prescan_escaped = collect_string_escape_names(block);
+    }
     if (new_scope) {
         self.push_scope();
     }
@@ -16694,6 +17405,15 @@ pub fn lower_stmt(self: &var Self, stmt: ast::Stmt) -> Unit {
                     // itself after the payload cleanups above (v0.5 M23C 74th
                     // slice). Freeing the outer block never dereferences the
                     // payload pointer.
+                    // A discarded freshly allocated `String` temporary
+                    // releases its reference immediately (v0.6.16).
+                    if (self.expr_is_string_ty(item)
+                        && self.allocates_string(item)) {
+                        var str_rel_args: [Int] = [];
+                        str_rel_args.push(reg);
+                        self.std_call_void("tess_str_release",
+                            str_rel_args);
+                    }
                     if (captured_enum >= 0) {
                         var enum_free_args: [Int] = [];
                         enum_free_args.push(captured_enum);
@@ -16827,6 +17547,17 @@ pub fn lower_let(
                     // `shell_owned_expr`.
                     let owned_shell =
                         self.shell_owned_expr(value, actual, composite);
+                    // A fresh `String` initializer is owned by the binding;
+                    // an aliased initializer marks its owned sources leak-safe
+                    // (v0.6.16).
+                    var owned_str = false;
+                    if (is_string_mir_ty(actual)
+                        && self.fresh_string_expr(value)) {
+                        owned_str = true;
+                    }
+                    if (is_string_mir_ty(actual) && !owned_str) {
+                        self.mark_string_escape_aliases(value);
+                    }
                     let tracked = composite || owned_obj;
                     var stored = value_reg;
                     var agg = 0;
@@ -16885,7 +17616,7 @@ pub fn lower_let(
                         nested_offsets: nested_offsets,
                         nested_indices: nested_indices,
                         nested_tys: nested_tys,
-                        nested_escaped: false });
+                        nested_escaped: false, owned_str: owned_str });
                     // Copying a borrowed map adds one owner; a call result is
                     // transferred as is (M23C thirty-seventh slice).
                     if (owned_map && !self.map_expr_owned(value)) {
@@ -17006,6 +17737,12 @@ pub fn lower_assign(
                         let dst = self.temp();
                         self.emit(mir::MirInstr::IBinary(dst, place.ty, bin, current, rhs, checked));
                         stored = dst;
+                    }
+                    // A borrowed `String` right-hand side aliases its owned
+                    // sources; mark them leak-safe (v0.6.16).
+                    if (is_string_mir_ty(place.ty)
+                        && !self.allocates_string(value)) {
+                        self.mark_string_escape_aliases(value);
                     }
                     // Assignment is a value copy as well (M24 third slice).
                     // Map arrays clone only a borrowed source so a constructor
@@ -17333,6 +18070,30 @@ pub fn lower_assign(
                             }
                         }
                     }
+                    // Reassigning an owned `String` local releases its
+                    // previous value once the right-hand side is computed; a
+                    // borrowed new value drops the release registration
+                    // (v0.6.16). Mirrors the reference's standalone block.
+                    if (op == "=" && is_string_mir_ty(place.ty)
+                        && !target_field && target_name != "") {
+                        let index = self.find_var_index(target_name);
+                        if (index >= 0) {
+                            let owned_str = self.vars[index].owned_str;
+                            let escaped = self.vars[index].escaped;
+                            let new_owned = self.fresh_string_expr(value);
+                            if (owned_str && !escaped
+                                && find_symbol_index(self.prescan_escaped,
+                                    target_name) < 0) {
+                                self.emit_string_release_slot(
+                                    self.vars[index].slot,
+                                    self.vars[index].ty);
+                            }
+                            if (owned_str) {
+                                self.vars[index].owned_str = new_owned;
+                                self.vars[index].escaped = false;
+                            }
+                        }
+                    }
                     if (target_field && !nested_field_replaced) {
                         match (target_receiver) {
                             case some(_) => {
@@ -17469,7 +18230,7 @@ pub fn lower_for_range(
         owned_obj: false, owned_shell: false,
         nested_parents: no_slots, nested_offsets: no_slots,
         nested_indices: no_slots, nested_tys: no_tys,
-        nested_escaped: false });
+        nested_escaped: false, owned_str: false });
     let var_addr = self.emit_stack_addr(slot, mir::MirTy::MI64);
     self.emit(mir::MirInstr::IStore(mir::MirTy::MI64, var_addr, start_value));
 
@@ -17584,7 +18345,7 @@ pub fn lower_for_array(
             nested_parents: no_iter_ints,
             nested_offsets: no_iter_ints,
             nested_indices: no_iter_ints,
-            nested_tys: no_iter_tys, nested_escaped: false });
+            nested_tys: no_iter_tys, nested_escaped: false, owned_str: false });
         iter_shell = true;
     }
     let len = self.temp();
@@ -17606,7 +18367,7 @@ pub fn lower_for_array(
         owned_obj: false, owned_shell: false,
         nested_parents: no_slots, nested_offsets: no_slots,
         nested_indices: no_slots, nested_tys: no_tys,
-        nested_escaped: false });
+        nested_escaped: false, owned_str: false });
     let zero = self.temp();
     self.emit(mir::MirInstr::IConst(zero, mir::MirTy::MI64, mir::Const::CInt(0)));
     let index_addr = self.emit_stack_addr(index_slot, mir::MirTy::MI64);
@@ -18004,6 +18765,7 @@ pub fn lower_match(
                 nested_indices: no_match_ints,
                 nested_tys: no_match_tys,
                 nested_escaped: false,
+                owned_str: false,
             });
             bi = bi + 1;
         }
@@ -18427,6 +19189,33 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                     if (is_object_value_ty(ret)) {
                         self.mark_nested_escape(item);
                     }
+                    // Returning an owned `String` local transfers it to the
+                    // caller; an unowned alias keeps its owned sources
+                    // leak-safe (v0.6.16).
+                    if (is_string_mir_ty(ret)) {
+                        if (skip_slot < 0) {
+                            match (item.kind) {
+                                case EPath(path) => {
+                                    if (path.segments.len() == 1) {
+                                        match (self.lookup_var(
+                                                path.segments[0].name)) {
+                                            case some(variable) => {
+                                                if (variable.owned_str) {
+                                                    skip_slot = variable.slot;
+                                                }
+                                            }
+                                            case none => {}
+                                        }
+                                    }
+                                }
+                                default => {}
+                            }
+                        }
+                        if (skip_slot < 0
+                            && !self.allocates_string(item)) {
+                            self.mark_string_escape_aliases(item);
+                        }
+                    }
                     self.release_maps_for_return(skip_slot);
                     self.release_param_shells(skip_slot);
                     self.terminate(mir::MirTerm::TReturn(some(result)));
@@ -18547,7 +19336,7 @@ pub fn lower_function_mir(
         owned_obj: false, owned_shell: owned_shell,
         nested_parents: no_slots, nested_offsets: no_slots,
         nested_indices: no_slots, nested_tys: no_tys,
-        nested_escaped: false });
+        nested_escaped: false, owned_str: false });
         p = p + 1;
     }
     self.param_end = self.vars.len();
@@ -19068,6 +19857,7 @@ pub fn lower_lambda(
             nested_indices: no_slots,
             nested_tys: no_tys,
             nested_escaped: false,
+            owned_str: false,
         });
         p = p + 1;
     }
