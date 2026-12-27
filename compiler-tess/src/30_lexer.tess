@@ -2,6 +2,7 @@
 /// `\u{...}` escapes are validated by `scan_escape` but left undecoded here.
 import "00_prelude.tess" as prelude;
 import "10_token.tess" as tok;
+import std::string;
 
 pub fn decode_simple_escape(ch: String) -> String {
     if (ch == "n") {
@@ -28,9 +29,92 @@ pub fn decode_simple_escape(ch: String) -> String {
     return "";
 }
 
+/// Byte form of `decode_simple_escape`: multi-byte scalars never match an
+/// escape name and decode to the empty string, mirroring the string version.
+pub fn decode_simple_escape_byte(byte: Int) -> String {
+    if (byte == 110) {
+        return "\n";
+    }
+    if (byte == 114) {
+        return "\r";
+    }
+    if (byte == 116) {
+        return "\t";
+    }
+    if (byte == 92) {
+        return "\\";
+    }
+    if (byte == 34) {
+        return "\"";
+    }
+    if (byte == 39) {
+        return "'";
+    }
+    if (byte == 48) {
+        return "\0";
+    }
+    return "";
+}
+
+pub fn is_alpha_byte(byte: Int) -> Bool {
+    if (byte < 0) {
+        return false;
+    }
+    if (byte >= 97 && byte <= 122) {
+        return true;
+    }
+    if (byte >= 65 && byte <= 90) {
+        return true;
+    }
+    return byte == 95;
+}
+
+pub fn is_digit_byte(byte: Int) -> Bool {
+    return byte >= 48 && byte <= 57;
+}
+
+pub fn is_alnum_byte(byte: Int) -> Bool {
+    return is_alpha_byte(byte) || is_digit_byte(byte);
+}
+
+pub fn is_hex_byte(byte: Int) -> Bool {
+    if (byte >= 48 && byte <= 57) {
+        return true;
+    }
+    if (byte >= 97 && byte <= 102) {
+        return true;
+    }
+    return byte >= 65 && byte <= 70;
+}
+
+pub fn is_base_digit_byte(byte: Int, base: Int) -> Bool {
+    if (base == 16) {
+        return is_hex_byte(byte);
+    }
+    if (base == 8) {
+        return byte >= 48 && byte <= 55;
+    }
+    return byte == 48 || byte == 49;
+}
+
+pub fn is_space_byte(byte: Int) -> Bool {
+    return byte == 32 || byte == 9 || byte == 13 || byte == 10;
+}
+
 /// Bootstrap lexer: mirrors `compiler/src/lexer.rs` (§3).
+///
+/// The scanner works directly on the UTF-8 bytes of `source` through
+/// `std::string::byte_at`/`byte_slice`: materialising `source.chars()` as a
+/// `[String]` allocates one heap String per scalar for the whole module graph
+/// (about 2M allocations for tessc's own sources) and the MIR backend keeps
+/// those inner strings alive. `byte_index` is the cursor; `index` keeps the
+/// scalar offset used for token/comment `start`/`end` (`55_fmt.tess` relies on
+/// scalar offsets).
 pub struct Lexer {
-    pub var chars: [String],
+    pub var source: String,
+    pub var byte_len: Int,
+    pub var byte_index: Int,
+    pub var cur_start_byte: Int,
     pub var index: Int,
     pub var line: Int,
     pub var column: Int,
@@ -51,7 +135,10 @@ impl Lexer {
     /// it prints a diagnostic.
     pub fn new_at(source: String, base_line: Int) -> Lexer {
         return Lexer {
-            chars: source.chars(),
+            source: source,
+            byte_len: source.len(),
+            byte_index: 0,
+            cur_start_byte: 0,
             index: 0,
             line: base_line,
             column: 1,
@@ -62,49 +149,213 @@ impl Lexer {
         };
     }
 
-    pub fn peek(self: &Self) -> String {
-        if (self.index < self.chars.len()) {
-            return self.chars[self.index];
+    /// Byte under the cursor, or -1 at end of input.
+    pub fn peek_byte(self: &Self) -> Int {
+        if (self.byte_index >= self.byte_len) {
+            return -1;
         }
-        return "";
+        return string::byte_at(self.source, self.byte_index);
     }
 
-    pub fn peek_at(self: &Self, offset: Int) -> String {
-        let at = self.index + offset;
-        if (at < self.chars.len()) {
-            return self.chars[at];
+    /// Byte `offset` bytes ahead of the cursor, or -1 when out of range.
+    pub fn peek_byte_at(self: &Self, offset: Int) -> Int {
+        let at = self.byte_index + offset;
+        if (at < 0 || at >= self.byte_len) {
+            return -1;
         }
-        return "";
+        return string::byte_at(self.source, at);
     }
 
-    pub fn bump(self: &var Self) -> String {
-        if (self.index >= self.chars.len()) {
-            return "";
+    /// Number of bytes in the UTF-8 scalar starting at `at` (1 for invalid or
+    /// truncated sequences), matching `tess_str_chars` in the runtime.
+    pub fn scalar_len_at(self: &Self, at: Int) -> Int {
+        if (at < 0 || at >= self.byte_len) {
+            return 0;
         }
-        let ch = self.chars[self.index];
+        let byte = string::byte_at(self.source, at);
+        var step = 1;
+        if (byte >= 192 && byte < 224) {
+            step = 2;
+        } else if (byte >= 224 && byte < 240) {
+            step = 3;
+        } else if (byte >= 240 && byte < 248) {
+            step = 4;
+        }
+        if (step == 1) {
+            return 1;
+        }
+        if (at + step > self.byte_len) {
+            return 1;
+        }
+        var k = 1;
+        while (k < step) {
+            let cont = string::byte_at(self.source, at + k);
+            if (!(cont >= 128 && cont < 192)) {
+                return 1;
+            }
+            k = k + 1;
+        }
+        return step;
+    }
+
+    pub fn bump(self: &var Self) -> Unit {
+        if (self.byte_index >= self.byte_len) {
+            return;
+        }
+        let byte = string::byte_at(self.source, self.byte_index);
+        let step = self.scalar_len_at(self.byte_index);
+        self.byte_index = self.byte_index + step;
         self.index = self.index + 1;
-        if (ch == "\n") {
+        if (byte == 10) {
             self.line = self.line + 1;
             self.column = 1;
         } else {
             self.column = self.column + 1;
         }
-        return ch;
+        return;
     }
 
-    pub fn eat(self: &var Self, expected: String) -> Bool {
-        if (self.peek() == expected) {
+    pub fn eat_byte(self: &var Self, expected: Int) -> Bool {
+        if (self.peek_byte() == expected) {
             self.bump();
             return true;
         }
         return false;
     }
 
-    pub fn slice_range(self: &Self, start: Int, end: Int) -> String {
+    pub fn slice_bytes(self: &Self, start: Int, end: Int) -> String {
         if (start >= end) {
             return "";
         }
-        return prelude::join_strings(self.chars.slice(start, end));
+        return string::byte_slice(self.source, start, end);
+    }
+
+    pub fn bytes_eq_str(self: &Self, start: Int, end: Int, text: String) -> Bool {
+        if (end - start != text.len()) {
+            return false;
+        }
+        var i = 0;
+        while (i < end - start) {
+            if (string::byte_at(self.source, start + i) != string::byte_at(text, i)) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    /// Byte-range form of `tok::keyword_kind`: keywords resolve to their
+    /// interned literal kind without allocating a slice for the token text.
+    pub fn keyword_at(self: &Self, start: Int, end: Int) -> String {
+        let len = end - start;
+        if (len == 2) {
+            if (self.bytes_eq_str(start, end, "fn")) {
+                return "fn";
+            }
+            if (self.bytes_eq_str(start, end, "if")) {
+                return "if";
+            }
+            if (self.bytes_eq_str(start, end, "in")) {
+                return "in";
+            }
+            if (self.bytes_eq_str(start, end, "ok")) {
+                return "ok";
+            }
+            if (self.bytes_eq_str(start, end, "as")) {
+                return "as";
+            }
+        } else if (len == 3) {
+            if (self.bytes_eq_str(start, end, "pub")) {
+                return "pub";
+            }
+            if (self.bytes_eq_str(start, end, "let")) {
+                return "let";
+            }
+            if (self.bytes_eq_str(start, end, "var")) {
+                return "var";
+            }
+            if (self.bytes_eq_str(start, end, "for")) {
+                return "for";
+            }
+            if (self.bytes_eq_str(start, end, "err")) {
+                return "err";
+            }
+        } else if (len == 4) {
+            if (self.bytes_eq_str(start, end, "type")) {
+                return "type";
+            }
+            if (self.bytes_eq_str(start, end, "enum")) {
+                return "enum";
+            }
+            if (self.bytes_eq_str(start, end, "impl")) {
+                return "impl";
+            }
+            if (self.bytes_eq_str(start, end, "else")) {
+                return "else";
+            }
+            if (self.bytes_eq_str(start, end, "case")) {
+                return "case";
+            }
+            if (self.bytes_eq_str(start, end, "true")) {
+                return "true";
+            }
+            if (self.bytes_eq_str(start, end, "none")) {
+                return "none";
+            }
+            if (self.bytes_eq_str(start, end, "some")) {
+                return "some";
+            }
+            if (self.bytes_eq_str(start, end, "self")) {
+                return "self";
+            }
+            if (self.bytes_eq_str(start, end, "test")) {
+                return "test";
+            }
+        } else if (len == 5) {
+            if (self.bytes_eq_str(start, end, "const")) {
+                return "const";
+            }
+            if (self.bytes_eq_str(start, end, "trait")) {
+                return "trait";
+            }
+            if (self.bytes_eq_str(start, end, "while")) {
+                return "while";
+            }
+            if (self.bytes_eq_str(start, end, "match")) {
+                return "match";
+            }
+            if (self.bytes_eq_str(start, end, "break")) {
+                return "break";
+            }
+            if (self.bytes_eq_str(start, end, "false")) {
+                return "false";
+            }
+            if (self.bytes_eq_str(start, end, "where")) {
+                return "where";
+            }
+        } else if (len == 6) {
+            if (self.bytes_eq_str(start, end, "import")) {
+                return "import";
+            }
+            if (self.bytes_eq_str(start, end, "struct")) {
+                return "struct";
+            }
+            if (self.bytes_eq_str(start, end, "return")) {
+                return "return";
+            }
+            if (self.bytes_eq_str(start, end, "unsafe")) {
+                return "unsafe";
+            }
+        } else if (len == 7) {
+            if (self.bytes_eq_str(start, end, "default")) {
+                return "default";
+            }
+        } else if (len == 8) {
+            if (self.bytes_eq_str(start, end, "continue")) {
+                return "continue";
+            }
+        }
+        return "ident";
     }
 
     pub fn push_token(self: &var Self, kind: String, text: String, sl: Int, sc: Int) -> Unit {
@@ -139,22 +390,23 @@ impl Lexer {
         while (true) {
             self.skip_trivia();
             self.cur_start = self.index;
+            self.cur_start_byte = self.byte_index;
             let sl = self.line;
             let sc = self.column;
-            let ch = self.peek();
-            if (ch == "") {
+            let ch = self.peek_byte();
+            if (ch < 0) {
                 self.push_token("eof", "", sl, sc);
                 return;
             }
-            if (ch == "r" && self.peek_at(1) == "\"") {
+            if (ch == 114 && self.peek_byte_at(1) == 34) {
                 self.lex_raw_string(sl, sc);
-            } else if (prelude::is_alpha_char(ch)) {
+            } else if (is_alpha_byte(ch)) {
                 self.lex_ident(sl, sc);
-            } else if (prelude::is_digit_char(ch)) {
+            } else if (is_digit_byte(ch)) {
                 self.lex_number(sl, sc);
-            } else if (ch == "\"") {
+            } else if (ch == 34) {
                 self.lex_string(sl, sc);
-            } else if (ch == "'") {
+            } else if (ch == 39) {
                 self.lex_char(sl, sc);
             } else {
                 self.lex_operator(sl, sc);
@@ -164,18 +416,19 @@ impl Lexer {
 
     pub fn skip_trivia(self: &var Self) -> Unit {
         while (true) {
-            let ch = self.peek();
-            if (ch != "" && prelude::is_space_char(ch)) {
+            let ch = self.peek_byte();
+            if (ch >= 0 && is_space_byte(ch)) {
                 self.bump();
                 continue;
             }
-            if (ch == "/" && self.peek_at(1) == "/") {
+            if (ch == 47 && self.peek_byte_at(1) == 47) {
                 let start = self.index;
+                let start_byte = self.byte_index;
                 let line = self.line;
-                while (self.peek() != "" && self.peek() != "\n") {
+                while (self.peek_byte() >= 0 && self.peek_byte() != 10) {
                     self.bump();
                 }
-                let text = self.slice_range(start, self.index);
+                let text = self.slice_bytes(start_byte, self.byte_index);
                 self.comments.push(tok::Comment {
                     text: text,
                     line: line,
@@ -186,12 +439,13 @@ impl Lexer {
                 });
                 continue;
             }
-            if (ch == "/" && self.peek_at(1) == "*") {
+            if (ch == 47 && self.peek_byte_at(1) == 42) {
                 let start = self.index;
+                let start_byte = self.byte_index;
                 let line = self.line;
                 self.skip_block_comment();
                 if (self.index > start) {
-                    let text = self.slice_range(start, self.index);
+                    let text = self.slice_bytes(start_byte, self.byte_index);
                     self.comments.push(tok::Comment {
                         text: text,
                         line: line,
@@ -214,17 +468,17 @@ impl Lexer {
         self.bump();
         var depth = 1;
         while (depth > 0) {
-            let a = self.peek();
-            let b = self.peek_at(1);
-            if (a == "") {
+            let a = self.peek_byte();
+            let b = self.peek_byte_at(1);
+            if (a < 0) {
                 self.add_error("E1006", "unterminated block comment", sl, sc);
                 return;
             }
-            if (a == "/" && b == "*") {
+            if (a == 47 && b == 42) {
                 self.bump();
                 self.bump();
                 depth = depth + 1;
-            } else if (a == "*" && b == "/") {
+            } else if (a == 42 && b == 47) {
                 self.bump();
                 self.bump();
                 depth = depth - 1;
@@ -236,45 +490,49 @@ impl Lexer {
     }
 
     pub fn lex_ident(self: &var Self, sl: Int, sc: Int) -> Unit {
-        let begin = self.index;
-        while (prelude::is_alnum_char(self.peek())) {
+        let begin = self.byte_index;
+        while (is_alnum_byte(self.peek_byte())) {
             self.bump();
         }
-        let text = self.slice_range(begin, self.index);
-        if (text == "_") {
-            self.push_token("_", text, sl, sc);
+        if (self.bytes_eq_str(begin, self.byte_index, "_")) {
+            self.push_token("_", "_", sl, sc);
             return;
         }
-        if (text == "as" && self.peek() == "!") {
+        if (self.bytes_eq_str(begin, self.byte_index, "as") && self.peek_byte() == 33) {
             self.bump();
             self.push_token("as!", "as!", sl, sc);
             return;
         }
-        self.push_token(tok::keyword_kind(text), text, sl, sc);
+        let kind = self.keyword_at(begin, self.byte_index);
+        if (kind != "ident") {
+            self.push_token(kind, kind, sl, sc);
+            return;
+        }
+        self.push_token(kind, self.slice_bytes(begin, self.byte_index), sl, sc);
         return;
     }
 
     pub fn scan_suffix(self: &var Self) -> String {
-        if (!prelude::is_alpha_char(self.peek())) {
+        if (!is_alpha_byte(self.peek_byte())) {
             return "";
         }
-        let begin = self.index;
-        while (prelude::is_alnum_char(self.peek())) {
+        let begin = self.byte_index;
+        while (is_alnum_byte(self.peek_byte())) {
             self.bump();
         }
-        return self.slice_range(begin, self.index);
+        return self.slice_bytes(begin, self.byte_index);
     }
 
     pub fn lex_number(self: &var Self, sl: Int, sc: Int) -> Unit {
-        let begin = self.index;
-        if (self.peek() == "0") {
-            let next = self.peek_at(1);
+        let begin = self.byte_index;
+        if (self.peek_byte() == 48) {
+            let next = self.peek_byte_at(1);
             var base = 0;
-            if (next == "x" || next == "X") {
+            if (next == 120 || next == 88) {
                 base = 16;
-            } else if (next == "b" || next == "B") {
+            } else if (next == 98 || next == 66) {
                 base = 2;
-            } else if (next == "o" || next == "O") {
+            } else if (next == 111 || next == 79) {
                 base = 8;
             }
             if (base != 0) {
@@ -282,14 +540,15 @@ impl Lexer {
                 self.bump();
                 var digits = 0;
                 while (true) {
-                    let ch = self.peek();
-                    if (ch == "_") {
+                    let ch = self.peek_byte();
+                    if (ch == 95) {
                         self.bump();
-                    } else if (ch != "" && prelude::is_base_digit(ch, base)) {
+                    } else if (ch >= 0 && is_base_digit_byte(ch, base)) {
                         digits = digits + 1;
                         self.bump();
-                    } else if (ch != "" && prelude::is_digit_char(ch)) {
-                        let message = format("invalid digit `{}` for base {} integer literal", ch, base);
+                    } else if (ch >= 0 && is_digit_byte(ch)) {
+                        let ch_text = self.slice_bytes(self.byte_index, self.byte_index + 1);
+                        let message = format("invalid digit `{}` for base {} integer literal", ch_text, base);
                         self.add_error("E1004", message, sl, sc);
                         self.bump();
                     } else {
@@ -304,37 +563,37 @@ impl Lexer {
                     let message = format("invalid integer literal suffix `{}`", suffix);
                     self.add_error("E1004", message, sl, sc);
                 }
-                self.push_token("int", self.slice_range(begin, self.index), sl, sc);
+                self.push_token("int", self.slice_bytes(begin, self.byte_index), sl, sc);
                 return;
             }
         }
 
-        while (prelude::is_digit_char(self.peek()) || self.peek() == "_") {
+        while (is_digit_byte(self.peek_byte()) || self.peek_byte() == 95) {
             self.bump();
         }
 
         var is_float = false;
-        if (self.peek() == "." && prelude::is_digit_char(self.peek_at(1))) {
+        if (self.peek_byte() == 46 && is_digit_byte(self.peek_byte_at(1))) {
             is_float = true;
             self.bump();
-            while (prelude::is_digit_char(self.peek()) || self.peek() == "_") {
+            while (is_digit_byte(self.peek_byte()) || self.peek_byte() == 95) {
                 self.bump();
             }
         }
 
-        if (self.peek() == "e" || self.peek() == "E") {
+        if (self.peek_byte() == 101 || self.peek_byte() == 69) {
             is_float = true;
             self.bump();
-            if (self.peek() == "+" || self.peek() == "-") {
+            if (self.peek_byte() == 43 || self.peek_byte() == 45) {
                 self.bump();
             }
             var digits = 0;
             while (true) {
-                let ch = self.peek();
-                if (prelude::is_digit_char(ch)) {
+                let ch = self.peek_byte();
+                if (is_digit_byte(ch)) {
                     digits = digits + 1;
                     self.bump();
-                } else if (ch == "_") {
+                } else if (ch == 95) {
                     self.bump();
                 } else {
                     break;
@@ -360,9 +619,9 @@ impl Lexer {
         }
 
         if (is_float) {
-            self.push_token("float", self.slice_range(begin, self.index), sl, sc);
+            self.push_token("float", self.slice_bytes(begin, self.byte_index), sl, sc);
         } else {
-            self.push_token("int", self.slice_range(begin, self.index), sl, sc);
+            self.push_token("int", self.slice_bytes(begin, self.byte_index), sl, sc);
         }
         return;
     }
@@ -370,20 +629,20 @@ impl Lexer {
     pub fn lex_raw_string(self: &var Self, sl: Int, sc: Int) -> Unit {
         self.bump();
         self.bump();
-        let content_start = self.index;
+        let content_start = self.byte_index;
         var content_end = content_start;
         var terminated = false;
-        while (self.peek() != "") {
-            if (self.peek() == "\"") {
-                content_end = self.index;
+        while (self.peek_byte() >= 0) {
+            if (self.peek_byte() == 34) {
+                content_end = self.byte_index;
                 self.bump();
                 terminated = true;
                 break;
             }
             self.bump();
-            content_end = self.index;
+            content_end = self.byte_index;
         }
-        let value = self.slice_range(content_start, content_end);
+        let value = self.slice_bytes(content_start, content_end);
         if (!terminated) {
             self.add_error("E1009", "unterminated raw string literal", sl, sc);
         }
@@ -392,65 +651,81 @@ impl Lexer {
     }
 
     pub fn scan_escape(self: &var Self, sl: Int, sc: Int) -> Bool {
-        let ch = self.peek();
-        if (ch == "") {
+        let ch = self.peek_byte();
+        if (ch < 0) {
             return false;
         }
-        if (ch == "u") {
+        if (ch == 117) {
             self.bump();
-            if (!self.eat("{")) {
+            if (!self.eat_byte(123)) {
                 self.add_error("E1003", "expected `{` after `\\u`", sl, sc);
                 return false;
             }
-            while (self.peek() != "" && self.peek() != "}") {
+            while (self.peek_byte() >= 0 && self.peek_byte() != 125) {
                 self.bump();
             }
-            if (!self.eat("}")) {
-                self.add_error("E1003", "expected `}` to close `\\u{...}` escape", sl, sc);
+            if (!self.eat_byte(125)) {
+                self.add_error("E1003", "expected `}` to close `\\u{...}`", sl, sc);
                 return false;
             }
             return true;
         }
+        let start = self.byte_index;
         self.bump();
-        if (ch == "n" || ch == "r" || ch == "t" || ch == "\\" || ch == "\""
-            || ch == "'" || ch == "0") {
+        if (ch == 110 || ch == 114 || ch == 116 || ch == 92 || ch == 34 || ch == 39 || ch == 48) {
             return true;
         }
-        let message = format("invalid escape sequence `\\{}`", ch);
+        let ch_text = self.slice_bytes(start, self.byte_index);
+        let message = format("invalid escape sequence `\\{}`", ch_text);
         self.add_error("E1003", message, sl, sc);
         return false;
     }
 
     pub fn lex_string(self: &var Self, sl: Int, sc: Int) -> Unit {
         self.bump();
-        // Collect fragments and join once with a balanced reduction: a
-        // character-by-character left fold is O(n²) and leaks every
-        // intermediate string under the MIR backend (v0.5 M23C 22nd slice).
+        // Collect contiguous byte ranges as fragments and join once with a
+        // balanced reduction: a character-by-character left fold is O(n²) and
+        // leaks every intermediate string under the MIR backend.
         var parts: [String] = [];
         var terminated = false;
-        while (self.peek() != "") {
-            let ch = self.peek();
-            if (ch == "\"") {
+        var run_start = self.byte_index;
+        while (self.peek_byte() >= 0) {
+            let ch = self.peek_byte();
+            if (ch == 34) {
+                if (self.byte_index > run_start) {
+                    parts.push(self.slice_bytes(run_start, self.byte_index));
+                }
                 self.bump();
+                run_start = self.byte_index;
                 terminated = true;
                 break;
             }
-            if (ch == "\\") {
+            if (ch == 92) {
+                if (self.byte_index > run_start) {
+                    parts.push(self.slice_bytes(run_start, self.byte_index));
+                }
                 let esl = self.line;
                 let esc = self.column;
                 self.bump();
-                let escaped = self.peek();
+                let escaped_byte = self.peek_byte();
                 if (self.scan_escape(esl, esc)) {
-                    parts.push(decode_simple_escape(escaped));
+                    if (escaped_byte >= 0 && escaped_byte < 128) {
+                        parts.push(decode_simple_escape_byte(escaped_byte));
+                    } else {
+                        parts.push("");
+                    }
                 }
-            } else if (ch == "\n") {
+                run_start = self.byte_index;
+            } else if (ch == 10) {
                 break;
             } else {
-                parts.push(ch);
                 self.bump();
             }
         }
         if (!terminated) {
+            if (self.byte_index > run_start) {
+                parts.push(self.slice_bytes(run_start, self.byte_index));
+            }
             self.add_error("E1002", "unterminated string literal", sl, sc);
         }
         self.push_token("str", prelude::join_strings(parts), sl, sc);
@@ -459,37 +734,37 @@ impl Lexer {
 
     pub fn lex_char(self: &var Self, sl: Int, sc: Int) -> Unit {
         self.bump();
-        let content_start = self.index;
+        let content_start = self.byte_index;
         var has_value = false;
         var had_escape_error = false;
-        let first = self.peek();
-        if (first == "\\") {
+        let first = self.peek_byte();
+        if (first == 92) {
             let esl = self.line;
             let esc = self.column;
             self.bump();
             let escaped_ok = self.scan_escape(esl, esc);
             has_value = escaped_ok;
             had_escape_error = !escaped_ok;
-        } else if (first == "'" || first == "") {
+        } else if (first == 39 || first < 0) {
             has_value = false;
         } else {
             has_value = true;
             self.bump();
         }
-        let content_end = self.index;
+        let content_end = self.byte_index;
 
         var closed = false;
-        if (self.peek() == "'") {
+        if (self.peek_byte() == 39) {
             self.bump();
             closed = true;
         } else {
-            while (self.peek() != "") {
-                if (self.peek() == "'") {
+            while (self.peek_byte() >= 0) {
+                if (self.peek_byte() == 39) {
                     self.bump();
                     closed = true;
                     break;
                 }
-                if (self.peek() == "\n") {
+                if (self.peek_byte() == 10) {
                     break;
                 }
                 self.bump();
@@ -499,83 +774,156 @@ impl Lexer {
         if (!closed) {
             self.add_error("E1005", "unterminated character literal", sl, sc);
         } else if (!has_value && !had_escape_error) {
-            self.add_error(
-                "E1007",
-                "character literal must contain exactly one Unicode scalar value",
-                sl,
-                sc,
-            );
+            self.add_error("E1007", "character literal must contain exactly one Unicode scalar value", sl, sc,);
         }
-        self.push_token("char", self.slice_range(content_start, content_end), sl, sc);
+        self.push_token("char", self.slice_bytes(content_start, content_end), sl, sc);
         return;
     }
 
     pub fn lex_operator(self: &var Self, sl: Int, sc: Int) -> Unit {
-        let begin = self.index;
-        let ch = self.bump();
+        let begin = self.byte_index;
+        let ch = self.peek_byte();
         var kind = "";
-        if (ch == "+") {
-            if (self.eat("=")) { kind = "+="; } else { kind = "+"; }
-        } else if (ch == "-") {
-            if (self.eat("=")) { kind = "-="; }
-            else if (self.eat(">")) { kind = "->"; }
-            else { kind = "-"; }
-        } else if (ch == "*") {
-            if (self.eat("=")) { kind = "*="; } else { kind = "*"; }
-        } else if (ch == "/") {
-            if (self.eat("=")) { kind = "/="; } else { kind = "/"; }
-        } else if (ch == "%") {
-            if (self.eat("=")) { kind = "%="; } else { kind = "%"; }
-        } else if (ch == "=") {
-            if (self.eat("=")) { kind = "=="; }
-            else if (self.eat(">")) { kind = "=>"; }
-            else { kind = "="; }
-        } else if (ch == "!") {
-            if (self.eat("=")) { kind = "!="; } else { kind = "!"; }
-        } else if (ch == "<") {
-            if (self.eat("=")) { kind = "<="; }
-            else if (self.eat("<")) { kind = "<<"; }
-            else { kind = "<"; }
-        } else if (ch == ">") {
-            if (self.eat("=")) { kind = ">="; }
-            else if (self.eat(">")) { kind = ">>"; }
-            else { kind = ">"; }
-        } else if (ch == "&") {
-            if (self.eat("&")) { kind = "&&"; } else { kind = "&"; }
-        } else if (ch == "|") {
-            if (self.eat("|")) { kind = "||"; } else { kind = "|"; }
-        } else if (ch == "^") {
+        if (ch == 43) {
+            self.bump();
+            if (self.eat_byte(61)) {
+                kind = "+=";
+            } else {
+                kind = "+";
+            }
+        } else if (ch == 45) {
+            self.bump();
+            if (self.eat_byte(61)) {
+                kind = "-=";
+            } else if (self.eat_byte(62)) {
+                kind = "->";
+            } else {
+                kind = "-";
+            }
+        } else if (ch == 42) {
+            self.bump();
+            if (self.eat_byte(61)) {
+                kind = "*=";
+            } else {
+                kind = "*";
+            }
+        } else if (ch == 47) {
+            self.bump();
+            if (self.eat_byte(61)) {
+                kind = "/=";
+            } else {
+                kind = "/";
+            }
+        } else if (ch == 37) {
+            self.bump();
+            if (self.eat_byte(61)) {
+                kind = "%=";
+            } else {
+                kind = "%";
+            }
+        } else if (ch == 61) {
+            self.bump();
+            if (self.eat_byte(61)) {
+                kind = "==";
+            } else if (self.eat_byte(62)) {
+                kind = "=>";
+            } else {
+                kind = "=";
+            }
+        } else if (ch == 33) {
+            self.bump();
+            if (self.eat_byte(61)) {
+                kind = "!=";
+            } else {
+                kind = "!";
+            }
+        } else if (ch == 60) {
+            self.bump();
+            if (self.eat_byte(61)) {
+                kind = "<=";
+            } else if (self.eat_byte(60)) {
+                kind = "<<";
+            } else {
+                kind = "<";
+            }
+        } else if (ch == 62) {
+            self.bump();
+            if (self.eat_byte(61)) {
+                kind = ">=";
+            } else if (self.eat_byte(62)) {
+                kind = ">>";
+            } else {
+                kind = ">";
+            }
+        } else if (ch == 38) {
+            self.bump();
+            if (self.eat_byte(38)) {
+                kind = "&&";
+            } else {
+                kind = "&";
+            }
+        } else if (ch == 124) {
+            self.bump();
+            if (self.eat_byte(124)) {
+                kind = "||";
+            } else {
+                kind = "|";
+            }
+        } else if (ch == 94) {
+            self.bump();
             kind = "^";
-        } else if (ch == "~") {
+        } else if (ch == 126) {
+            self.bump();
             kind = "~";
-        } else if (ch == ":") {
-            if (self.eat(":")) { kind = "::"; } else { kind = ":"; }
-        } else if (ch == ".") {
-            if (self.eat(".")) { kind = ".."; } else { kind = "."; }
-        } else if (ch == ",") {
+        } else if (ch == 58) {
+            self.bump();
+            if (self.eat_byte(58)) {
+                kind = "::";
+            } else {
+                kind = ":";
+            }
+        } else if (ch == 46) {
+            self.bump();
+            if (self.eat_byte(46)) {
+                kind = "..";
+            } else {
+                kind = ".";
+            }
+        } else if (ch == 44) {
+            self.bump();
             kind = ",";
-        } else if (ch == ";") {
+        } else if (ch == 59) {
+            self.bump();
             kind = ";";
-        } else if (ch == "(") {
+        } else if (ch == 40) {
+            self.bump();
             kind = "(";
-        } else if (ch == ")") {
+        } else if (ch == 41) {
+            self.bump();
             kind = ")";
-        } else if (ch == "[") {
+        } else if (ch == 91) {
+            self.bump();
             kind = "[";
-        } else if (ch == "]") {
+        } else if (ch == 93) {
+            self.bump();
             kind = "]";
-        } else if (ch == "{") {
+        } else if (ch == 123) {
+            self.bump();
             kind = "{";
-        } else if (ch == "}") {
+        } else if (ch == 125) {
+            self.bump();
             kind = "}";
-        } else if (ch == "?") {
+        } else if (ch == 63) {
+            self.bump();
             kind = "?";
         } else {
-            let message = format("unexpected character `{}`", ch);
+            self.bump();
+            let ch_text = self.slice_bytes(begin, self.byte_index);
+            let message = format("unexpected character `{}`", ch_text);
             self.add_error("E1001", message, sl, sc);
             return;
         }
-        self.push_token(kind, self.slice_range(begin, self.index), sl, sc);
+        self.push_token(kind, kind, sl, sc);
         return;
     }
 }

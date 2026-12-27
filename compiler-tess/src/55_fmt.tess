@@ -580,7 +580,7 @@ pub fn fmt_new(lexer: lex::Lexer) -> Fmt {
     var out: [String] = [];
     var delims: [String] = [];
     return Fmt {
-        chars: lexer.chars,
+        chars: lexer.source.chars(),
         toks: toks,
         comments: lexer.comments,
         items: items,

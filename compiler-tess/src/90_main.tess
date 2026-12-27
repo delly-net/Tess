@@ -226,9 +226,9 @@ pub fn check_file_graph(
     var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
     if (entries.len() == 0) {
         plugin_finalize(setup, loaded);
-        let sema = sema::check_program_semantics_typed_with(loaded.graph.lowered,
+        let sema = sema::check_program_semantics_diagnostics_with(loaded.graph.lowered,
             plugin_extern_names(setup.externs));
-        entries = entries_from_raw(loaded.graph, sema.diagnostics);
+        entries = entries_from_raw(loaded.graph, sema);
     }
     entries = sort_entries(entries);
     print_entries(loaded.graph, entries, json, digest);
@@ -427,14 +427,14 @@ pub fn analyze_mir_root(
         return false;
     }
     plugin_finalize(setup, loaded);
-    let checked = sema::check_program_semantics_typed_with(
+    let checked = sema::check_program_semantics_diagnostics_with(
         loaded.graph.lowered,
         plugin_extern_names(setup.externs),
     );
-    if (checked.diagnostics.len() > 0) {
+    if (checked.len() > 0) {
         print_entries(
             loaded.graph,
-            sort_entries(entries_from_raw(loaded.graph, checked.diagnostics)),
+            sort_entries(entries_from_raw(loaded.graph, checked)),
             json,
             digest,
         );
@@ -531,14 +531,14 @@ pub fn analyze_asm_root(
         return false;
     }
     plugin_finalize(setup, loaded);
-    let checked = sema::check_program_semantics_typed_with(
+    let checked = sema::check_program_semantics_diagnostics_with(
         loaded.graph.lowered,
         plugin_extern_names(setup.externs),
     );
-    if (checked.diagnostics.len() > 0) {
+    if (checked.len() > 0) {
         print_entries(
             loaded.graph,
-            sort_entries(entries_from_raw(loaded.graph, checked.diagnostics)),
+            sort_entries(entries_from_raw(loaded.graph, checked)),
             json,
             digest,
         );
@@ -643,14 +643,14 @@ pub fn analyze_obj_root(
         return false;
     }
     plugin_finalize(setup, loaded);
-    let checked = sema::check_program_semantics_typed_with(
+    let checked = sema::check_program_semantics_diagnostics_with(
         loaded.graph.lowered,
         plugin_extern_names(setup.externs),
     );
-    if (checked.diagnostics.len() > 0) {
+    if (checked.len() > 0) {
         print_entries(
             loaded.graph,
-            sort_entries(entries_from_raw(loaded.graph, checked.diagnostics)),
+            sort_entries(entries_from_raw(loaded.graph, checked)),
             json,
             digest,
         );
@@ -1634,10 +1634,10 @@ pub fn run_build_runtime(output: String, requested_target: String, json_errors: 
             print_entries(loaded.graph, sort_entries(entries), json_errors, false);
             return 1;
         }
-        let checked = sema::check_program_semantics_typed_with(loaded.graph.lowered, spec.surfaces);
-        if (checked.diagnostics.len() > 0) {
+        let checked = sema::check_program_semantics_diagnostics_with(loaded.graph.lowered, spec.surfaces);
+        if (checked.len() > 0) {
             print_entries(loaded.graph,
-                sort_entries(entries_from_raw(loaded.graph, checked.diagnostics)),
+                sort_entries(entries_from_raw(loaded.graph, checked)),
                 json_errors, false);
             return 1;
         }
@@ -2008,14 +2008,14 @@ pub fn run_test(paths: [String], format: String, json: Bool, roots: mods::ModStd
                 false,
             );
         } else {
-            let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
-            if (sema.diagnostics.len() == 0) {
+            let sema = sema::check_program_semantics_diagnostics(loaded.graph.lowered);
+            if (sema.len() == 0) {
                 program = loaded.graph.lowered;
                 program_ok = true;
             } else {
                 print_entries(
                     loaded.graph,
-                    sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
+                    sort_entries(entries_from_raw(loaded.graph, sema)),
                     json,
                     false,
                 );
@@ -3150,9 +3150,9 @@ pub fn plugin_source_exports(spec: abi::AbiPluginSpec, specs: [abi::AbiPluginSpe
         }
         si = si + 1;
     }
-    let sema = sema::check_program_semantics_typed_with(loaded.graph.lowered, extern_names);
-    if (sema.diagnostics.len() > 0) {
-        print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
+    let sema = sema::check_program_semantics_diagnostics_with(loaded.graph.lowered, extern_names);
+    if (sema.len() > 0) {
+        print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema)),
             json, digest);
         return none;
     }
@@ -3481,9 +3481,9 @@ pub fn plugin_build_lib(spec: abi::AbiPluginSpec, manifest_dir: String, lib_path
         print_entries(loaded.graph, sort_entries(entries), json, digest);
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
     }
-    let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
-    if (sema.diagnostics.len() > 0) {
-        print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
+    let sema = sema::check_program_semantics_diagnostics(loaded.graph.lowered);
+    if (sema.len() > 0) {
+        print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema)),
             json, digest);
         return PluginLibBuild { built: false, hash: keep_hash, abi_version: keep_version };
     }
@@ -4341,8 +4341,8 @@ fn plugin_compile_dep_mb(spec: abi::AbiPluginSpec, roots: mods::ModStdRoots,
         return PluginDepMb { error: fail + " source has errors", mb: empty_mb,
             contract_json: "", hash: "" };
     }
-    let sema = sema::check_program_semantics_typed(loaded.graph.lowered);
-    if (sema.diagnostics.len() > 0) {
+    let sema = sema::check_program_semantics_diagnostics(loaded.graph.lowered);
+    if (sema.len() > 0) {
         return PluginDepMb { error: fail + " source has errors", mb: empty_mb,
             contract_json: "", hash: "" };
     }
@@ -4951,9 +4951,9 @@ pub fn plugin_build_tlb_only(spec: abi::AbiPluginSpec, manifest: abi::AbiManifes
         si = si + 1;
     }
     let extern_names = plugin_extern_names(externs);
-    let sema = sema::check_program_semantics_typed_with(loaded.graph.lowered, extern_names);
-    if (sema.diagnostics.len() > 0) {
-        print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
+    let sema = sema::check_program_semantics_diagnostics_with(loaded.graph.lowered, extern_names);
+    if (sema.len() > 0) {
+        print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema)),
             json, digest);
         return 1;
     }
@@ -5193,9 +5193,9 @@ pub fn plugin_build_tlb_from_lib(manifest_path: String, manifest_dir: String,
         si2 = si2 + 1;
     }
     let extern_names = plugin_extern_names(externs);
-    let sema = sema::check_program_semantics_typed_with(loaded.graph.lowered, extern_names);
-    if (sema.diagnostics.len() > 0) {
-        print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema.diagnostics)),
+    let sema = sema::check_program_semantics_diagnostics_with(loaded.graph.lowered, extern_names);
+    if (sema.len() > 0) {
+        print_entries(loaded.graph, sort_entries(entries_from_raw(loaded.graph, sema)),
             json, digest);
         return 1;
     }

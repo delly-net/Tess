@@ -1161,6 +1161,10 @@ pub struct Checker {
     /// Nesting depth of `unsafe` blocks; the M21A memory intrinsics may only
     /// be called while this is non-zero (v0.5 M23C third slice).
     pub var unsafe_depth: Int,
+    /// Collect per-expression types for `SemaOutput.table` (v0.6.19). Check-only
+    /// callers only need diagnostics and clear this to skip the `recorded`
+    /// array and its resolved table.
+    pub var record_types: Bool,
 }
 
 impl Checker {
@@ -1207,6 +1211,7 @@ impl Checker {
             cur_module: "",
             externs: [],
             unsafe_depth: 0,
+            record_types: true,
         };
     }
 
@@ -3784,13 +3789,15 @@ impl Checker {
 
     pub fn infer_expr(self: &var Self, expr: ast::Expr) -> ty::Ty {
         let ty = self.infer_expr_inner(expr);
-        self.recorded.push(SpanTy {
-            line: expr.span.line,
-            col: expr.span.col,
-            end_line: expr.span.end_line,
-            end_col: expr.span.end_col,
-            ty: ty,
-        });
+        if (self.record_types) {
+            self.recorded.push(SpanTy {
+                line: expr.span.line,
+                col: expr.span.col,
+                end_line: expr.span.end_line,
+                end_col: expr.span.end_col,
+                ty: ty,
+            });
+        }
         return ty;
     }
 
@@ -5928,7 +5935,28 @@ pub fn check_program_semantics_typed_with(program: ast::Program, externs: [Strin
     };
 }
 
+/// Diagnostics-only semantic check used by `check`/`build`/`run`/`test` and
+/// plugin flows that never consume the typed `SemaOutput`. Mirrors
+/// `check_program_semantics_typed_with`, but skips recording per-expression
+/// types and building the resolved span/type table (v0.6.19).
+pub fn check_program_semantics_diagnostics_with(
+    program: ast::Program,
+    externs: [String],
+) -> [tok::Diagnostic] {
+    var checker = Checker::new();
+    checker.record_types = false;
+    checker.externs = externs;
+    checker.install_prelude();
+    checker.collect(program);
+    checker.check_items(program);
+    return diagx::dedup_diagnostics(checker.diagnostics);
+}
+
+pub fn check_program_semantics_diagnostics(program: ast::Program) -> [tok::Diagnostic] {
+    var externs: [String] = [];
+    return check_program_semantics_diagnostics_with(program, externs);
+}
+
 pub fn check_program_semantics(program: ast::Program) -> [tok::Diagnostic] {
-    let output = check_program_semantics_typed(program);
-    return output.diagnostics;
+    return check_program_semantics_diagnostics(program);
 }
