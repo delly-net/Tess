@@ -106,9 +106,9 @@ pub fn label_hash(name: String) -> Int {
     return hash & (label_bucket_count() - 1);
 }
 
-/// Append `label`, returning the index of an existing equal name (duplicate)
-/// or -1 after insertion.
-pub fn label_index_add(index: &var LabelIndex, label: EncLabel) -> Int {
+/// Ensure the bucket table exists. A real index always has buckets, which
+/// distinguishes it from `empty_label_index()` in `emit_mem` (v0.6.17).
+pub fn label_index_ensure(index: &var LabelIndex) -> Unit {
     if (index.heads.len() == 0) {
         var heads: [Int] = [];
         var slot = 0;
@@ -118,6 +118,13 @@ pub fn label_index_add(index: &var LabelIndex, label: EncLabel) -> Int {
         }
         index.heads = heads;
     }
+    return;
+}
+
+/// Append `label`, returning the index of an existing equal name (duplicate)
+/// or -1 after insertion.
+pub fn label_index_add(index: &var LabelIndex, label: EncLabel) -> Int {
+    label_index_ensure(index);
     let bucket = label_hash(label.name);
     var current = index.heads[bucket];
     while (current >= 0) {
@@ -712,58 +719,100 @@ pub fn parse_int_range(text: String, start0: Int, end0: Int) -> Int? {
         }
         return some(value);
     }
-    return substring(text, start, end).parse_int();
+    // Direct decimal accumulation over the byte range (v0.6.17): avoids a
+    // transient String allocation for every immediate/displacement.
+    var index = start;
+    var negative = false;
+    let first = byte_of(text, index);
+    if (first == 43 || first == 45) {
+        negative = first == 45;
+        index = index + 1;
+    }
+    if (index >= end) {
+        return none;
+    }
+    var number = 0;
+    var digits = 0;
+    while (index < end) {
+        let byte = byte_of(text, index);
+        if (byte < 48 || byte > 57) {
+            return none;
+        }
+        let digit = byte - 48;
+        if (number < -922337203685477580) {
+            return none;
+        }
+        if (number == -922337203685477580 && digit > 8) {
+            return none;
+        }
+        number = number * 10 - digit;
+        digits = digits + 1;
+        index = index + 1;
+    }
+    if (digits == 0) {
+        return none;
+    }
+    if (!negative) {
+        if (number == -9223372036854775808) {
+            return none;
+        }
+        number = 0 - number;
+    }
+    return some(number);
 }
 
-pub fn parse_register_range(text: String, start0: Int, end0: Int) -> EncReg? {
+/// Parse a register range into `number | (width << 8)`, or `-1` when the
+/// range is not a register. Avoids the per-call `Option<EncReg>` allocation in
+/// the operand hot path (v0.6.17).
+pub fn parse_register_packed(text: String, start0: Int, end0: Int) -> Int {
     var start = range_trim_start(text, start0, end0);
     let end = range_trim_end(text, start, end0);
     if (start < end && byte_of(text, start) == 37) {
         start = start + 1;
     }
 
-    if (range_equals(text, start, end, "rax")) { return some(EncReg { number: 0, width: 8 }); }
-    if (range_equals(text, start, end, "rcx")) { return some(EncReg { number: 1, width: 8 }); }
-    if (range_equals(text, start, end, "rdx")) { return some(EncReg { number: 2, width: 8 }); }
-    if (range_equals(text, start, end, "rbx")) { return some(EncReg { number: 3, width: 8 }); }
-    if (range_equals(text, start, end, "rsp")) { return some(EncReg { number: 4, width: 8 }); }
-    if (range_equals(text, start, end, "rbp")) { return some(EncReg { number: 5, width: 8 }); }
-    if (range_equals(text, start, end, "rsi")) { return some(EncReg { number: 6, width: 8 }); }
-    if (range_equals(text, start, end, "rdi")) { return some(EncReg { number: 7, width: 8 }); }
+    if (range_equals(text, start, end, "rax")) { return 0 + 2048; }
+    if (range_equals(text, start, end, "rcx")) { return 1 + 2048; }
+    if (range_equals(text, start, end, "rdx")) { return 2 + 2048; }
+    if (range_equals(text, start, end, "rbx")) { return 3 + 2048; }
+    if (range_equals(text, start, end, "rsp")) { return 4 + 2048; }
+    if (range_equals(text, start, end, "rbp")) { return 5 + 2048; }
+    if (range_equals(text, start, end, "rsi")) { return 6 + 2048; }
+    if (range_equals(text, start, end, "rdi")) { return 7 + 2048; }
 
-    if (range_equals(text, start, end, "eax")) { return some(EncReg { number: 0, width: 4 }); }
-    if (range_equals(text, start, end, "ecx")) { return some(EncReg { number: 1, width: 4 }); }
-    if (range_equals(text, start, end, "edx")) { return some(EncReg { number: 2, width: 4 }); }
-    if (range_equals(text, start, end, "ebx")) { return some(EncReg { number: 3, width: 4 }); }
-    if (range_equals(text, start, end, "esp")) { return some(EncReg { number: 4, width: 4 }); }
-    if (range_equals(text, start, end, "ebp")) { return some(EncReg { number: 5, width: 4 }); }
-    if (range_equals(text, start, end, "esi")) { return some(EncReg { number: 6, width: 4 }); }
-    if (range_equals(text, start, end, "edi")) { return some(EncReg { number: 7, width: 4 }); }
+    if (range_equals(text, start, end, "eax")) { return 0 + 1024; }
+    if (range_equals(text, start, end, "ecx")) { return 1 + 1024; }
+    if (range_equals(text, start, end, "edx")) { return 2 + 1024; }
+    if (range_equals(text, start, end, "ebx")) { return 3 + 1024; }
+    if (range_equals(text, start, end, "esp")) { return 4 + 1024; }
+    if (range_equals(text, start, end, "ebp")) { return 5 + 1024; }
+    if (range_equals(text, start, end, "esi")) { return 6 + 1024; }
+    if (range_equals(text, start, end, "edi")) { return 7 + 1024; }
 
-    if (range_equals(text, start, end, "ax")) { return some(EncReg { number: 0, width: 2 }); }
-    if (range_equals(text, start, end, "cx")) { return some(EncReg { number: 1, width: 2 }); }
-    if (range_equals(text, start, end, "dx")) { return some(EncReg { number: 2, width: 2 }); }
-    if (range_equals(text, start, end, "bx")) { return some(EncReg { number: 3, width: 2 }); }
-    if (range_equals(text, start, end, "sp")) { return some(EncReg { number: 4, width: 2 }); }
-    if (range_equals(text, start, end, "bp")) { return some(EncReg { number: 5, width: 2 }); }
-    if (range_equals(text, start, end, "si")) { return some(EncReg { number: 6, width: 2 }); }
-    if (range_equals(text, start, end, "di")) { return some(EncReg { number: 7, width: 2 }); }
+    if (range_equals(text, start, end, "ax")) { return 0 + 512; }
+    if (range_equals(text, start, end, "cx")) { return 1 + 512; }
+    if (range_equals(text, start, end, "dx")) { return 2 + 512; }
+    if (range_equals(text, start, end, "bx")) { return 3 + 512; }
+    if (range_equals(text, start, end, "sp")) { return 4 + 512; }
+    if (range_equals(text, start, end, "bp")) { return 5 + 512; }
+    if (range_equals(text, start, end, "si")) { return 6 + 512; }
+    if (range_equals(text, start, end, "di")) { return 7 + 512; }
 
-    if (range_equals(text, start, end, "al")) { return some(EncReg { number: 0, width: 1 }); }
-    if (range_equals(text, start, end, "cl")) { return some(EncReg { number: 1, width: 1 }); }
-    if (range_equals(text, start, end, "dl")) { return some(EncReg { number: 2, width: 1 }); }
-    if (range_equals(text, start, end, "bl")) { return some(EncReg { number: 3, width: 1 }); }
-    if (range_equals(text, start, end, "spl")) { return some(EncReg { number: 4, width: 1 }); }
-    if (range_equals(text, start, end, "bpl")) { return some(EncReg { number: 5, width: 1 }); }
-    if (range_equals(text, start, end, "sil")) { return some(EncReg { number: 6, width: 1 }); }
-    if (range_equals(text, start, end, "dil")) { return some(EncReg { number: 7, width: 1 }); }
+    if (range_equals(text, start, end, "al")) { return 0 + 256; }
+    if (range_equals(text, start, end, "cl")) { return 1 + 256; }
+    if (range_equals(text, start, end, "dl")) { return 2 + 256; }
+    if (range_equals(text, start, end, "bl")) { return 3 + 256; }
+    if (range_equals(text, start, end, "spl")) { return 4 + 256; }
+    if (range_equals(text, start, end, "bpl")) { return 5 + 256; }
+    if (range_equals(text, start, end, "sil")) { return 6 + 256; }
+    if (range_equals(text, start, end, "dil")) { return 7 + 256; }
 
     if (range_starts_with(text, start, end, "xmm")) {
         let number = parse_small_digits(text, start + 3, end);
         if (number >= 0 && number < 16) {
-            return some(EncReg { number: number, width: 0 });
+            return number;
         }
-        return none;
+        return -1;
     }
 
     if (start < end && byte_of(text, start) == 114 && end - start > 1) {
@@ -782,10 +831,19 @@ pub fn parse_register_range(text: String, start0: Int, end0: Int) -> EncReg? {
         }
         let number = parse_small_digits(text, start + 1, digits_end);
         if (number >= 8 && number <= 15) {
-            return some(EncReg { number: number, width: width });
+            return number + width * 256;
         }
     }
-    return none;
+    return -1;
+}
+
+
+pub fn parse_register_range(text: String, start0: Int, end0: Int) -> EncReg? {
+    let packed = parse_register_packed(text, start0, end0);
+    if (packed < 0) {
+        return none;
+    }
+    return some(EncReg { number: packed & 255, width: packed >> 8 });
 }
 
 pub fn parse_memory_range(text: String, start: Int, end: Int) -> EncOperandResult {
@@ -811,8 +869,15 @@ pub fn parse_memory_range(text: String, start: Int, end: Int) -> EncOperandResul
     let inner_start = open + 1;
     let inner_end = close;
 
-    var part_starts: [Int] = [];
-    var part_ends: [Int] = [];
+    // Track up to three parts in scalars: per-operand arrays would leak a
+    // small buffer for every memory operand of the whole assembly (v0.6.17).
+    var p1s = 0;
+    var p1e = 0;
+    var p2s = 0;
+    var p2e = 0;
+    var p3s = 0;
+    var p3e = 0;
+    var part_count = 1;
     var depth = 0;
     var piece = inner_start;
     i = inner_start;
@@ -825,34 +890,50 @@ pub fn parse_memory_range(text: String, start: Int, end: Int) -> EncOperandResul
                 depth = depth - 1;
             }
         } else if (byte == 44 && depth == 0) {
-            part_starts.push(piece);
-            part_ends.push(i);
+            if (part_count == 1) {
+                p1s = piece;
+                p1e = i;
+            } else if (part_count == 2) {
+                p2s = piece;
+                p2e = i;
+            } else {
+                return operand_error("bad memory operand `"
+                    + substring(text, start, end) + "`");
+            }
+            part_count = part_count + 1;
             piece = i + 1;
         }
         i = i + 1;
     }
-    part_starts.push(piece);
-    part_ends.push(inner_end);
-    if (part_starts.len() > 3) {
+    if (part_count == 1) {
+        p1s = piece;
+        p1e = inner_end;
+    } else if (part_count == 2) {
+        p2s = piece;
+        p2e = inner_end;
+    } else if (part_count == 3) {
+        p3s = piece;
+        p3e = inner_end;
+    } else {
         return operand_error("bad memory operand `" + substring(text, start, end) + "`");
     }
 
-    let base_start = range_trim_start(text, part_starts[0], part_ends[0]);
-    let base_end = range_trim_end(text, base_start, part_ends[0]);
+    let base_start = range_trim_start(text, p1s, p1e);
+    let base_end = range_trim_end(text, base_start, p1e);
     var index_start = 0;
     var index_end = 0;
     var has_index = false;
-    if (part_starts.len() > 1) {
-        index_start = range_trim_start(text, part_starts[1], part_ends[1]);
-        index_end = range_trim_end(text, index_start, part_ends[1]);
+    if (part_count > 1) {
+        index_start = range_trim_start(text, p2s, p2e);
+        index_end = range_trim_end(text, index_start, p2e);
         has_index = index_start < index_end;
     }
     var scale_start = 0;
     var scale_end = 0;
     var has_scale = false;
-    if (part_starts.len() > 2) {
-        scale_start = range_trim_start(text, part_starts[2], part_ends[2]);
-        scale_end = range_trim_end(text, scale_start, part_ends[2]);
+    if (part_count > 2) {
+        scale_start = range_trim_start(text, p3s, p3e);
+        scale_end = range_trim_end(text, scale_start, p3e);
         has_scale = scale_start < scale_end;
     }
 
@@ -874,31 +955,29 @@ pub fn parse_memory_range(text: String, start: Int, end: Int) -> EncOperandResul
         }
     }
     if (base_start < base_end) {
-        match (parse_register_range(text, base_start, base_end)) {
-            case some(reg) => {
-                if (reg.width == 0) {
-                    return operand_error("xmm cannot be a base register");
-                }
-                mem.base = reg.number;
+        let packed = parse_register_packed(text, base_start, base_end);
+        if (packed >= 0) {
+            let reg_width = packed >> 8;
+            if (reg_width == 0) {
+                return operand_error("xmm cannot be a base register");
             }
-            case none => {
-                return operand_error("bad base register `"
-                    + substring(text, base_start, base_end) + "`");
-            }
+            mem.base = packed & 255;
+        } else {
+            return operand_error("bad base register `"
+                + substring(text, base_start, base_end) + "`");
         }
     }
     if (has_index) {
-        match (parse_register_range(text, index_start, index_end)) {
-            case some(reg) => {
-                if (reg.width == 0) {
-                    return operand_error("xmm cannot be an index register");
-                }
-                mem.index = reg.number;
+        let packed = parse_register_packed(text, index_start, index_end);
+        if (packed >= 0) {
+            let reg_width = packed >> 8;
+            if (reg_width == 0) {
+                return operand_error("xmm cannot be an index register");
             }
-            case none => {
-                return operand_error("bad index register `"
-                    + substring(text, index_start, index_end) + "`");
-            }
+            mem.index = packed & 255;
+        } else {
+            return operand_error("bad index register `"
+                + substring(text, index_start, index_end) + "`");
         }
     }
     if (has_scale) {
@@ -927,15 +1006,11 @@ pub fn parse_operand_range(text: String, start0: Int, end0: Int) -> EncOperandRe
     }
     let first = byte_of(text, start);
     if (first == 42) {
-        match (parse_register_range(text, start + 1, end)) {
-            case some(reg) => {
-                return operand_value(EncOperand::EInd(reg.number, reg.width));
-            }
-            case none => {
-                return operand_error("bad indirect register `"
-                    + substring(text, start, end) + "`");
-            }
+        let packed = parse_register_packed(text, start + 1, end);
+        if (packed >= 0) {
+            return operand_value(EncOperand::EInd(packed & 255, packed >> 8));
         }
+        return operand_error("bad indirect register `" + substring(text, start, end) + "`");
     }
     if (first == 36) {
         match (parse_int_range(text, start + 1, end)) {
@@ -948,14 +1023,11 @@ pub fn parse_operand_range(text: String, start0: Int, end0: Int) -> EncOperandRe
         }
     }
     if (first == 37) {
-        match (parse_register_range(text, start, end)) {
-            case some(reg) => {
-                return operand_value(EncOperand::ER(reg.number, reg.width));
-            }
-            case none => {
-                return operand_error("bad register `" + substring(text, start, end) + "`");
-            }
+        let packed = parse_register_packed(text, start, end);
+        if (packed >= 0) {
+            return operand_value(EncOperand::ER(packed & 255, packed >> 8));
         }
+        return operand_error("bad register `" + substring(text, start, end) + "`");
     }
     var has_open = false;
     var i = start;
@@ -998,6 +1070,49 @@ pub fn parse_operands_range(text: String, start0: Int, end0: Int) -> [EncOperand
     }
     out.push(parse_operand_range(text, piece, end));
     return out;
+}
+
+/// Parse operands directly into a caller-owned array reused across lines.
+/// Returns an empty string on success or the first operand error. Avoids a
+/// per-instruction `[EncOperandResult]` buffer (v0.6.17).
+pub fn parse_operands_into(
+    text: String,
+    start0: Int,
+    end0: Int,
+    out: &var [EncOperand],
+) -> String {
+    let start = range_trim_start(text, start0, end0);
+    let end = range_trim_end(text, start, end0);
+    if (start >= end) {
+        return "";
+    }
+    var depth = 0;
+    var piece = start;
+    var i = start;
+    while (i < end) {
+        let byte = byte_of(text, i);
+        if (byte == 40) {
+            depth = depth + 1;
+        } else if (byte == 41) {
+            if (depth > 0) {
+                depth = depth - 1;
+            }
+        } else if (byte == 44 && depth == 0) {
+            let res = parse_operand_range(text, piece, i);
+            if (res.error != "") {
+                return res.error;
+            }
+            out.push(res.operand);
+            piece = i + 1;
+        }
+        i = i + 1;
+    }
+    let last = parse_operand_range(text, piece, end);
+    if (last.error != "") {
+        return last.error;
+    }
+    out.push(last.operand);
+    return "";
 }
 
 // ---------------------------------------------------------------------------
@@ -1224,45 +1339,45 @@ pub fn parse_asm(source: String) -> EncParsed {
 // Encoding helpers
 // ---------------------------------------------------------------------------
 
-pub fn push_byte(out: &var Encoded, value: Int) -> Unit {
-    out.bytes.push((value & 255) as UInt8);
+pub fn push_byte(bytes: &var [UInt8], value: Int) -> Unit {
+    bytes.push((value & 255) as UInt8);
     return;
 }
 
-pub fn push_u32(out: &var Encoded, value: Int) -> Unit {
-    push_byte(out, value);
-    push_byte(out, value >> 8);
-    push_byte(out, value >> 16);
-    push_byte(out, value >> 24);
+pub fn push_u32(bytes: &var [UInt8], value: Int) -> Unit {
+    push_byte(bytes, value);
+    push_byte(bytes, value >> 8);
+    push_byte(bytes, value >> 16);
+    push_byte(bytes, value >> 24);
     return;
 }
 
-pub fn push_u64(out: &var Encoded, value: Int) -> Unit {
-    push_byte(out, value);
-    push_byte(out, value >> 8);
-    push_byte(out, value >> 16);
-    push_byte(out, value >> 24);
-    push_byte(out, value >> 32);
-    push_byte(out, value >> 40);
-    push_byte(out, value >> 48);
-    push_byte(out, value >> 56);
+pub fn push_u64(bytes: &var [UInt8], value: Int) -> Unit {
+    push_byte(bytes, value);
+    push_byte(bytes, value >> 8);
+    push_byte(bytes, value >> 16);
+    push_byte(bytes, value >> 24);
+    push_byte(bytes, value >> 32);
+    push_byte(bytes, value >> 40);
+    push_byte(bytes, value >> 48);
+    push_byte(bytes, value >> 56);
     return;
 }
 
-pub fn emit_rex(out: &var Encoded, w: Bool, r: Int, x: Int, b: Int) -> Unit {
+pub fn emit_rex(bytes: &var [UInt8], w: Bool, r: Int, x: Int, b: Int) -> Unit {
     if (w || r >= 8 || x >= 8 || b >= 8) {
         var rex = 0x40;
         if (w) { rex = rex | 8; }
         rex = rex | (((r >> 3) & 1) << 2);
         rex = rex | (((x >> 3) & 1) << 1);
         rex = rex | ((b >> 3) & 1);
-        push_byte(out, rex);
+        push_byte(bytes, rex);
     }
     return;
 }
 
-pub fn modrm(out: &var Encoded, mode: Int, reg: Int, rm: Int) -> Unit {
-    push_byte(out, (mode << 6) | ((reg & 7) << 3) | (rm & 7));
+pub fn modrm(bytes: &var [UInt8], mode: Int, reg: Int, rm: Int) -> Unit {
+    push_byte(bytes, (mode << 6) | ((reg & 7) << 3) | (rm & 7));
     return;
 }
 
@@ -1321,37 +1436,11 @@ pub fn operand_mem_index(mem: EncMem) -> Int {
 
 /// Emit a memory operand as the r/m field. REX was already emitted by the
 /// caller from `base`/`index`; this routine only writes ModRM, SIB and disp.
-pub fn emit_mem(
-    out: &var Encoded,
+pub fn emit_mem_disp(
+    bytes: &var [UInt8],
     mem: EncMem,
     reg_field: Int,
-    index: LabelIndex,
-    section: Int,
-    instruction_end: Int,
 ) -> Unit {
-    if (mem.rip != "") {
-        modrm(out, 0, reg_field, 5);
-        match (label_index_find(&index, mem.rip)) {
-            case some(label) => {
-                if (label.section == section) {
-                    let displacement = label.offset - instruction_end;
-                    push_u32(out, displacement);
-                    return;
-                }
-            }
-            case none => {}
-        }
-        var reloc = EncReloc {
-            offset: out.bytes.len(),
-            symbol: mem.rip,
-            kind: reloc_pc32(),
-            addend: -4,
-        };
-        out.relocs.push(reloc);
-        push_u32(out, 0);
-        return;
-    }
-
     let base = mem.base;
     let index = mem.index;
     var needs_sib = index >= 0 || base == 4 || base == 12;
@@ -1378,9 +1467,9 @@ pub fn emit_mem(
     }
 
     if (needs_sib) {
-        modrm(out, mode, reg_field, 4);
+        modrm(bytes, mode, reg_field, 4);
     } else {
-        modrm(out, mode, reg_field, base);
+        modrm(bytes, mode, reg_field, base);
     }
     if (needs_sib) {
         var scale_bits = 0;
@@ -1391,44 +1480,74 @@ pub fn emit_mem(
         if (index >= 0) { index_bits = index & 7; }
         var base_bits = 5;
         if (base >= 0) { base_bits = base & 7; }
-        push_byte(out, (scale_bits << 6) | (index_bits << 3) | base_bits);
+        push_byte(bytes, (scale_bits << 6) | (index_bits << 3) | base_bits);
     }
     if (mode == 1) {
-        push_byte(out, mem.disp);
+        push_byte(bytes, mem.disp);
     } else if (mode == 2) {
-        push_u32(out, mem.disp);
+        push_u32(bytes, mem.disp);
     } else if (needs_sib && base < 0) {
-        push_u32(out, mem.disp);
+        push_u32(bytes, mem.disp);
     }
     return;
 }
 
-pub fn emit_relative(
-    out: &var Encoded,
-    target: String,
-    index: LabelIndex,
-    section: Int,
-    offset: Int,
-    length: Int,
-    kind: Int,
+/// Memory operand emission without label resolution: RIP-relative references
+/// always become section relocations (used by mov/alu/... encoders).
+pub fn emit_mem_plain(
+    bytes: &var [UInt8],
+    relocs: &var [EncReloc],
+    mem: EncMem,
+    reg_field: Int,
 ) -> Unit {
-    match (label_index_find(&index, target)) {
-        case some(label) => {
-            if (label.section == section) {
-                let displacement = label.offset - (offset + length);
-                push_u32(out, displacement);
-                return;
-            }
-        }
-        case none => {}
+    if (mem.rip != "") {
+        modrm(bytes, 0, reg_field, 5);
+        relocs.push(EncReloc {
+            offset: bytes.len(),
+            symbol: mem.rip,
+            kind: reloc_pc32(),
+            addend: -4,
+        });
+        push_u32(bytes, 0);
+        return;
     }
-    out.relocs.push(EncReloc {
-        offset: out.bytes.len(),
-        symbol: target,
-        kind: kind,
-        addend: -4,
-    });
-    push_u32(out, 0);
+    emit_mem_disp(bytes, mem, reg_field);
+    return;
+}
+
+/// Memory operand emission with a real label index (`leaq`): same-section
+/// labels resolve inline; unresolved references get a deferred marker.
+pub fn emit_mem_ref(
+    bytes: &var [UInt8],
+    relocs: &var [EncReloc],
+    mem: EncMem,
+    reg_field: Int,
+    index: &LabelIndex,
+    section: Int,
+    instruction_end: Int,
+) -> Unit {
+    if (mem.rip != "") {
+        modrm(bytes, 0, reg_field, 5);
+        match (label_index_find(index, mem.rip)) {
+            case some(label) => {
+                if (label.section == section) {
+                    let displacement = label.offset - instruction_end;
+                    push_u32(bytes, displacement);
+                    return;
+                }
+            }
+            case none => {}
+        }
+        relocs.push(EncReloc {
+            offset: bytes.len(),
+            symbol: mem.rip,
+            kind: reloc_pc32() + 1000,
+            addend: -4,
+        });
+        push_u32(bytes, 0);
+        return;
+    }
+    emit_mem_disp(bytes, mem, reg_field);
     return;
 }
 
@@ -1512,7 +1631,37 @@ pub fn is_alu(mnemonic: String) -> Bool {
 // Encoders
 // ---------------------------------------------------------------------------
 
-pub fn encode_movq(out: &var Encoded, operands: [EncOperand]) -> String {
+pub fn emit_relative(
+    bytes: &var [UInt8],
+    relocs: &var [EncReloc],
+    target: String,
+    index: &LabelIndex,
+    section: Int,
+    offset: Int,
+    length: Int,
+    kind: Int,
+) -> Unit {
+    match (label_index_find(index, target)) {
+        case some(label) => {
+            if (label.section == section) {
+                let displacement = label.offset - (offset + length);
+                push_u32(bytes, displacement);
+                return;
+            }
+        }
+        case none => {}
+    }
+    relocs.push(EncReloc {
+        offset: bytes.len(),
+        symbol: target,
+        kind: kind + 1000,
+        addend: -4,
+    });
+    push_u32(bytes, 0);
+    return;
+}
+
+pub fn encode_movq(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operands: &var [EncOperand]) -> String {
     if (operands.len() != 2) {
         return "`movq` expects two operands";
     }
@@ -1523,11 +1672,11 @@ pub fn encode_movq(out: &var Encoded, operands: [EncOperand]) -> String {
             match (operand_gpr(destination)) {
                 case some(destination_gpr) => {
                     if (destination_gpr.width == 8) {
-                        push_byte(out, 0x66);
-                        emit_rex(out, true, source_xmm, 0, destination_gpr.number);
-                        push_byte(out, 0x0f);
-                        push_byte(out, 0x7e);
-                        modrm(out, 3, source_xmm, destination_gpr.number);
+                        push_byte(out_bytes, 0x66);
+                        emit_rex(out_bytes, true, source_xmm, 0, destination_gpr.number);
+                        push_byte(out_bytes, 0x0f);
+                        push_byte(out_bytes, 0x7e);
+                        modrm(out_bytes, 3, source_xmm, destination_gpr.number);
                         return "";
                     }
                 }
@@ -1541,11 +1690,11 @@ pub fn encode_movq(out: &var Encoded, operands: [EncOperand]) -> String {
             match (operand_xmm(destination)) {
                 case some(destination_xmm) => {
                     if (source_gpr.width == 8) {
-                        push_byte(out, 0x66);
-                        emit_rex(out, true, destination_xmm, 0, source_gpr.number);
-                        push_byte(out, 0x0f);
-                        push_byte(out, 0x6e);
-                        modrm(out, 3, destination_xmm, source_gpr.number);
+                        push_byte(out_bytes, 0x66);
+                        emit_rex(out_bytes, true, destination_xmm, 0, source_gpr.number);
+                        push_byte(out_bytes, 0x0f);
+                        push_byte(out_bytes, 0x6e);
+                        modrm(out_bytes, 3, destination_xmm, source_gpr.number);
                         return "";
                     }
                 }
@@ -1560,18 +1709,18 @@ pub fn encode_movq(out: &var Encoded, operands: [EncOperand]) -> String {
             match (destination) {
                 case ER(number, width) => {
                     if (width == 8) {
-                        emit_rex(out, true, 0, 0, number);
-                        push_byte(out, 0xc7);
-                        modrm(out, 3, 0, number);
-                        push_u32(out, value);
+                        emit_rex(out_bytes, true, 0, 0, number);
+                        push_byte(out_bytes, 0xc7);
+                        modrm(out_bytes, 3, 0, number);
+                        push_u32(out_bytes, value);
                         return "";
                     }
                 }
                 case EM(mem) => {
-                    emit_rex(out, true, 0, operand_mem_index(mem), operand_mem_base(mem));
-                    push_byte(out, 0xc7);
-                    emit_mem(out, mem, 0, empty_label_index(), 0, 0);
-                    push_u32(out, value);
+                    emit_rex(out_bytes, true, 0, operand_mem_index(mem), operand_mem_base(mem));
+                    push_byte(out_bytes, 0xc7);
+                    emit_mem_plain(out_bytes, out_relocs, mem, 0);
+                    push_u32(out_bytes, value);
                     return "";
                 }
                 default => {}
@@ -1581,18 +1730,18 @@ pub fn encode_movq(out: &var Encoded, operands: [EncOperand]) -> String {
             match (destination) {
                 case ER(destination_number, destination_width) => {
                     if (source_width == 8 && destination_width == 8) {
-                        emit_rex(out, true, source_number, 0, destination_number);
-                        push_byte(out, 0x89);
-                        modrm(out, 3, source_number, destination_number);
+                        emit_rex(out_bytes, true, source_number, 0, destination_number);
+                        push_byte(out_bytes, 0x89);
+                        modrm(out_bytes, 3, source_number, destination_number);
                         return "";
                     }
                 }
                 case EM(mem) => {
                     if (source_width == 8) {
-                        emit_rex(out, true, source_number,
+                        emit_rex(out_bytes, true, source_number,
                             operand_mem_index(mem), operand_mem_base(mem));
-                        push_byte(out, 0x89);
-                        emit_mem(out, mem, source_number, empty_label_index(), 0, 0);
+                        push_byte(out_bytes, 0x89);
+                        emit_mem_plain(out_bytes, out_relocs, mem, source_number);
                         return "";
                     }
                 }
@@ -1603,10 +1752,10 @@ pub fn encode_movq(out: &var Encoded, operands: [EncOperand]) -> String {
             match (destination) {
                 case ER(destination_number, destination_width) => {
                     if (destination_width == 8) {
-                        emit_rex(out, true, destination_number,
+                        emit_rex(out_bytes, true, destination_number,
                             operand_mem_index(mem), operand_mem_base(mem));
-                        push_byte(out, 0x8b);
-                        emit_mem(out, mem, destination_number, empty_label_index(), 0, 0);
+                        push_byte(out_bytes, 0x8b);
+                        emit_mem_plain(out_bytes, out_relocs, mem, destination_number);
                         return "";
                     }
                 }
@@ -1618,7 +1767,7 @@ pub fn encode_movq(out: &var Encoded, operands: [EncOperand]) -> String {
     return "unsupported `movq` operand combination";
 }
 
-pub fn encode_movl(out: &var Encoded, operands: [EncOperand]) -> String {
+pub fn encode_movl(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operands: &var [EncOperand]) -> String {
     if (operands.len() != 2) {
         return "`movl` expects two operands";
     }
@@ -1629,9 +1778,9 @@ pub fn encode_movl(out: &var Encoded, operands: [EncOperand]) -> String {
             match (destination) {
                 case ER(number, width) => {
                     if (width == 4) {
-                        emit_rex(out, false, 0, 0, number);
-                        push_byte(out, 0xb8 + (number & 7));
-                        push_u32(out, value);
+                        emit_rex(out_bytes, false, 0, 0, number);
+                        push_byte(out_bytes, 0xb8 + (number & 7));
+                        push_u32(out_bytes, value);
                         return "";
                     }
                 }
@@ -1642,18 +1791,18 @@ pub fn encode_movl(out: &var Encoded, operands: [EncOperand]) -> String {
             match (destination) {
                 case ER(destination_number, destination_width) => {
                     if (source_width == 4 && destination_width == 4) {
-                        emit_rex(out, false, source_number, 0, destination_number);
-                        push_byte(out, 0x89);
-                        modrm(out, 3, source_number, destination_number);
+                        emit_rex(out_bytes, false, source_number, 0, destination_number);
+                        push_byte(out_bytes, 0x89);
+                        modrm(out_bytes, 3, source_number, destination_number);
                         return "";
                     }
                 }
                 case EM(mem) => {
                     if (source_width == 4) {
-                        emit_rex(out, false, source_number,
+                        emit_rex(out_bytes, false, source_number,
                             operand_mem_index(mem), operand_mem_base(mem));
-                        push_byte(out, 0x89);
-                        emit_mem(out, mem, source_number, empty_label_index(), 0, 0);
+                        push_byte(out_bytes, 0x89);
+                        emit_mem_plain(out_bytes, out_relocs, mem, source_number);
                         return "";
                     }
                 }
@@ -1664,10 +1813,10 @@ pub fn encode_movl(out: &var Encoded, operands: [EncOperand]) -> String {
             match (destination) {
                 case ER(destination_number, destination_width) => {
                     if (destination_width == 4) {
-                        emit_rex(out, false, destination_number,
+                        emit_rex(out_bytes, false, destination_number,
                             operand_mem_index(mem), operand_mem_base(mem));
-                        push_byte(out, 0x8b);
-                        emit_mem(out, mem, destination_number, empty_label_index(), 0, 0);
+                        push_byte(out_bytes, 0x8b);
+                        emit_mem_plain(out_bytes, out_relocs, mem, destination_number);
                         return "";
                     }
                 }
@@ -1679,7 +1828,7 @@ pub fn encode_movl(out: &var Encoded, operands: [EncOperand]) -> String {
     return "unsupported `movl` operand combination";
 }
 
-pub fn encode_mov_width(out: &var Encoded, operands: [EncOperand], width: Int) -> String {
+pub fn encode_mov_width(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operands: &var [EncOperand], width: Int) -> String {
     if (operands.len() != 2) {
         return "`mov` expects two operands";
     }
@@ -1690,10 +1839,10 @@ pub fn encode_mov_width(out: &var Encoded, operands: [EncOperand], width: Int) -
             match (destination) {
                 case EM(mem) => {
                     if (actual == width) {
-                        emit_rex(out, false, source_number,
+                        emit_rex(out_bytes, false, source_number,
                             operand_mem_index(mem), operand_mem_base(mem));
-                        push_byte(out, 0x88);
-                        emit_mem(out, mem, source_number, empty_label_index(), 0, 0);
+                        push_byte(out_bytes, 0x88);
+                        emit_mem_plain(out_bytes, out_relocs, mem, source_number);
                         return "";
                     }
                 }
@@ -1704,10 +1853,10 @@ pub fn encode_mov_width(out: &var Encoded, operands: [EncOperand], width: Int) -
             match (destination) {
                 case ER(destination_number, actual) => {
                     if (actual == width) {
-                        emit_rex(out, false, destination_number,
+                        emit_rex(out_bytes, false, destination_number,
                             operand_mem_index(mem), operand_mem_base(mem));
-                        push_byte(out, 0x8a);
-                        emit_mem(out, mem, destination_number, empty_label_index(), 0, 0);
+                        push_byte(out_bytes, 0x8a);
+                        emit_mem_plain(out_bytes, out_relocs, mem, destination_number);
                         return "";
                     }
                 }
@@ -1722,7 +1871,7 @@ pub fn encode_mov_width(out: &var Encoded, operands: [EncOperand], width: Int) -
     return "unsupported `movw` operand combination";
 }
 
-pub fn encode_movabsq(out: &var Encoded, operands: [EncOperand]) -> String {
+pub fn encode_movabsq(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operands: &var [EncOperand]) -> String {
     if (operands.len() != 2) {
         return "`movabsq` expects two operands";
     }
@@ -1731,9 +1880,9 @@ pub fn encode_movabsq(out: &var Encoded, operands: [EncOperand]) -> String {
             match (operands[1]) {
                 case ER(number, width) => {
                     if (width == 8) {
-                        emit_rex(out, true, 0, 0, number);
-                        push_byte(out, 0xb8 + (number & 7));
-                        push_u64(out, value);
+                        emit_rex(out_bytes, true, 0, 0, number);
+                        push_byte(out_bytes, 0xb8 + (number & 7));
+                        push_u64(out_bytes, value);
                         return "";
                     }
                 }
@@ -1745,7 +1894,7 @@ pub fn encode_movabsq(out: &var Encoded, operands: [EncOperand]) -> String {
     return "unsupported `movabsq` operand combination";
 }
 
-pub fn encode_mov_extend(out: &var Encoded, mnemonic: String, operands: [EncOperand]) -> String {
+pub fn encode_mov_extend(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var [EncOperand]) -> String {
     if (operands.len() != 2) {
         return "`" + mnemonic + "` expects two operands";
     }
@@ -1801,22 +1950,22 @@ pub fn encode_mov_extend(out: &var Encoded, mnemonic: String, operands: [EncOper
                 return "`" + mnemonic + "` source width mismatch (got "
                     + actual_width.to_string() + " bytes)";
             }
-            emit_rex(out, wide, destination_number, 0, source_number);
+            emit_rex(out_bytes, wide, destination_number, 0, source_number);
             if (instruction > 0xff) {
-                push_byte(out, instruction >> 8);
+                push_byte(out_bytes, instruction >> 8);
             }
-            push_byte(out, instruction);
-            modrm(out, 3, destination_number, source_number);
+            push_byte(out_bytes, instruction);
+            modrm(out_bytes, 3, destination_number, source_number);
             return "";
         }
         case EM(mem) => {
-            emit_rex(out, wide, destination_number,
+            emit_rex(out_bytes, wide, destination_number,
                 operand_mem_index(mem), operand_mem_base(mem));
             if (instruction > 0xff) {
-                push_byte(out, instruction >> 8);
+                push_byte(out_bytes, instruction >> 8);
             }
-            push_byte(out, instruction);
-            emit_mem(out, mem, destination_number, empty_label_index(), 0, 0);
+            push_byte(out_bytes, instruction);
+            emit_mem_plain(out_bytes, out_relocs, mem, destination_number);
             return "";
         }
         default => {
@@ -1826,9 +1975,9 @@ pub fn encode_mov_extend(out: &var Encoded, mnemonic: String, operands: [EncOper
 }
 
 pub fn encode_leaq(
-    out: &var Encoded,
-    operands: [EncOperand],
-    index: LabelIndex,
+    out_bytes: &var [UInt8], out_relocs: &var [EncReloc],
+    operands: &var [EncOperand],
+    index: &LabelIndex,
     section: Int,
     offset: Int,
 ) -> String {
@@ -1839,10 +1988,10 @@ pub fn encode_leaq(
         case some(mem) => {
             match (operand_gpr64(operands[1])) {
                 case some(destination) => {
-                    emit_rex(out, true, destination,
+                    emit_rex(out_bytes, true, destination,
                         operand_mem_index(mem), operand_mem_base(mem));
-                    push_byte(out, 0x8d);
-                    emit_mem(out, mem, destination, index, section, offset + 7);
+                    push_byte(out_bytes, 0x8d);
+                    emit_mem_ref(out_bytes, out_relocs, mem, destination, index, section, offset + 7);
                     return "";
                 }
                 case none => {
@@ -1856,17 +2005,17 @@ pub fn encode_leaq(
     }
 }
 
-pub fn encode_push_pop(out: &var Encoded, mnemonic: String, operands: [EncOperand]) -> String {
+pub fn encode_push_pop(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var [EncOperand]) -> String {
     if (operands.len() != 1) {
         return "`" + mnemonic + "` expects one operand";
     }
     match (operand_gpr64(operands[0])) {
         case some(number) => {
-            emit_rex(out, false, 0, 0, number);
+            emit_rex(out_bytes, false, 0, 0, number);
             if (mnemonic == "pushq") {
-                push_byte(out, 0x50 + (number & 7));
+                push_byte(out_bytes, 0x50 + (number & 7));
             } else {
-                push_byte(out, 0x58 + (number & 7));
+                push_byte(out_bytes, 0x58 + (number & 7));
             }
             return "";
         }
@@ -1877,9 +2026,9 @@ pub fn encode_push_pop(out: &var Encoded, mnemonic: String, operands: [EncOperan
 }
 
 pub fn encode_alu(
-    out: &var Encoded,
+    out_bytes: &var [UInt8], out_relocs: &var [EncReloc],
     mnemonic: String,
-    operands: [EncOperand],
+    operands: &var [EncOperand],
     width: Int,
 ) -> String {
     if (operands.len() != 2) {
@@ -1903,19 +2052,19 @@ pub fn encode_alu(
                     if (width == 1) {
                         effective = opcode - 1;
                     }
-                    emit_rex(out, wide, source_number, 0, destination_number);
-                    push_byte(out, effective);
-                    modrm(out, 3, source_number, destination_number);
+                    emit_rex(out_bytes, wide, source_number, 0, destination_number);
+                    push_byte(out_bytes, effective);
+                    modrm(out_bytes, 3, source_number, destination_number);
                     return "";
                 }
                 case EM(mem) => {
                     if (source_width != width) {
                         return "`" + mnemonic + "` source width mismatch";
                     }
-                    emit_rex(out, wide, source_number,
+                    emit_rex(out_bytes, wide, source_number,
                         operand_mem_index(mem), operand_mem_base(mem));
-                    push_byte(out, opcode);
-                    emit_mem(out, mem, source_number, empty_label_index(), 0, 0);
+                    push_byte(out_bytes, opcode);
+                    emit_mem_plain(out_bytes, out_relocs, mem, source_number);
                     return "";
                 }
                 default => {}
@@ -1929,23 +2078,23 @@ pub fn encode_alu(
                     }
                     let fits_byte = value >= -128 && value <= 127;
                     if (width == 1) {
-                        emit_rex(out, false, 0, 0, destination_number);
-                        push_byte(out, 0x80);
-                        modrm(out, 3, group, destination_number);
-                        push_byte(out, value);
+                        emit_rex(out_bytes, false, 0, 0, destination_number);
+                        push_byte(out_bytes, 0x80);
+                        modrm(out_bytes, 3, group, destination_number);
+                        push_byte(out_bytes, value);
                     } else if (fits_byte) {
-                        emit_rex(out, wide, 0, 0, destination_number);
-                        push_byte(out, 0x83);
-                        modrm(out, 3, group, destination_number);
-                        push_byte(out, value);
+                        emit_rex(out_bytes, wide, 0, 0, destination_number);
+                        push_byte(out_bytes, 0x83);
+                        modrm(out_bytes, 3, group, destination_number);
+                        push_byte(out_bytes, value);
                     } else if (width == 4 && destination_number == 0 && mnemonic == "xorl") {
-                        push_byte(out, 0x35);
-                        push_u32(out, value);
+                        push_byte(out_bytes, 0x35);
+                        push_u32(out_bytes, value);
                     } else {
-                        emit_rex(out, wide, 0, 0, destination_number);
-                        push_byte(out, 0x81);
-                        modrm(out, 3, group, destination_number);
-                        push_u32(out, value);
+                        emit_rex(out_bytes, wide, 0, 0, destination_number);
+                        push_byte(out_bytes, 0x81);
+                        modrm(out_bytes, 3, group, destination_number);
+                        push_u32(out_bytes, value);
                     }
                     return "";
                 }
@@ -1955,14 +2104,14 @@ pub fn encode_alu(
         case EM(mem) => {
             match (destination) {
                 case ER(destination_number, _) => {
-                    emit_rex(out, wide, destination_number,
+                    emit_rex(out_bytes, wide, destination_number,
                         operand_mem_index(mem), operand_mem_base(mem));
                     if (opcode == 0x85) {
-                        push_byte(out, 0x85);
+                        push_byte(out_bytes, 0x85);
                     } else {
-                        push_byte(out, opcode + 2);
+                        push_byte(out_bytes, opcode + 2);
                     }
-                    emit_mem(out, mem, destination_number, empty_label_index(), 0, 0);
+                    emit_mem_plain(out_bytes, out_relocs, mem, destination_number);
                     return "";
                 }
                 default => {}
@@ -1973,7 +2122,7 @@ pub fn encode_alu(
     return "unsupported `" + mnemonic + "` operand combination";
 }
 
-pub fn encode_imul(out: &var Encoded, operands: [EncOperand]) -> String {
+pub fn encode_imul(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operands: &var [EncOperand]) -> String {
     if (operands.len() != 2) {
         return "`imulq` expects two operands";
     }
@@ -1981,10 +2130,10 @@ pub fn encode_imul(out: &var Encoded, operands: [EncOperand]) -> String {
         case some(source) => {
             match (operand_gpr64(operands[1])) {
                 case some(destination) => {
-                    emit_rex(out, true, destination, 0, source);
-                    push_byte(out, 0x0f);
-                    push_byte(out, 0xaf);
-                    modrm(out, 3, destination, source);
+                    emit_rex(out_bytes, true, destination, 0, source);
+                    push_byte(out_bytes, 0x0f);
+                    push_byte(out_bytes, 0xaf);
+                    modrm(out_bytes, 3, destination, source);
                     return "";
                 }
                 case none => {
@@ -1998,7 +2147,7 @@ pub fn encode_imul(out: &var Encoded, operands: [EncOperand]) -> String {
     }
 }
 
-pub fn encode_mul_div(out: &var Encoded, mnemonic: String, operands: [EncOperand]) -> String {
+pub fn encode_mul_div(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var [EncOperand]) -> String {
     if (operands.len() != 1) {
         return "`" + mnemonic + "` expects one operand";
     }
@@ -2007,9 +2156,9 @@ pub fn encode_mul_div(out: &var Encoded, mnemonic: String, operands: [EncOperand
             var group = 7;
             if (mnemonic == "mulq") { group = 4; }
             if (mnemonic == "divq") { group = 6; }
-            emit_rex(out, true, 0, 0, source);
-            push_byte(out, 0xf7);
-            modrm(out, 3, group, source);
+            emit_rex(out_bytes, true, 0, 0, source);
+            push_byte(out_bytes, 0xf7);
+            modrm(out_bytes, 3, group, source);
             return "";
         }
         case none => {
@@ -2018,7 +2167,7 @@ pub fn encode_mul_div(out: &var Encoded, mnemonic: String, operands: [EncOperand
     }
 }
 
-pub fn encode_unary(out: &var Encoded, mnemonic: String, operands: [EncOperand]) -> String {
+pub fn encode_unary(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var [EncOperand]) -> String {
     if (operands.len() != 1) {
         return "`" + mnemonic + "` expects one operand";
     }
@@ -2026,9 +2175,9 @@ pub fn encode_unary(out: &var Encoded, mnemonic: String, operands: [EncOperand])
         case some(register) => {
             var group = 2;
             if (mnemonic == "negq") { group = 3; }
-            emit_rex(out, true, 0, 0, register);
-            push_byte(out, 0xf7);
-            modrm(out, 3, group, register);
+            emit_rex(out_bytes, true, 0, 0, register);
+            push_byte(out_bytes, 0xf7);
+            modrm(out_bytes, 3, group, register);
             return "";
         }
         case none => {
@@ -2037,7 +2186,7 @@ pub fn encode_unary(out: &var Encoded, mnemonic: String, operands: [EncOperand])
     }
 }
 
-pub fn encode_shift(out: &var Encoded, mnemonic: String, operands: [EncOperand]) -> String {
+pub fn encode_shift(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var [EncOperand]) -> String {
     if (operands.len() != 2) {
         return "`" + mnemonic + "` expects two operands";
     }
@@ -2058,9 +2207,9 @@ pub fn encode_shift(out: &var Encoded, mnemonic: String, operands: [EncOperand])
             var group = 7;
             if (mnemonic == "shlq") { group = 4; }
             if (mnemonic == "shrq") { group = 5; }
-            emit_rex(out, true, 0, 0, destination);
-            push_byte(out, 0xd3);
-            modrm(out, 3, group, destination);
+            emit_rex(out_bytes, true, 0, 0, destination);
+            push_byte(out_bytes, 0xd3);
+            modrm(out_bytes, 3, group, destination);
             return "";
         }
         case none => {
@@ -2070,10 +2219,10 @@ pub fn encode_shift(out: &var Encoded, mnemonic: String, operands: [EncOperand])
 }
 
 pub fn encode_jump(
-    out: &var Encoded,
+    out_bytes: &var [UInt8], out_relocs: &var [EncReloc],
     mnemonic: String,
-    operands: [EncOperand],
-    index: LabelIndex,
+    operands: &var [EncOperand],
+    index: &LabelIndex,
     section: Int,
     offset: Int,
 ) -> String {
@@ -2094,24 +2243,24 @@ pub fn encode_jump(
     }
     var length = 6;
     if (mnemonic == "jmp") {
-        push_byte(out, 0xe9);
+        push_byte(out_bytes, 0xe9);
         length = 5;
     } else {
         let code = condition_code(mnemonic);
         if (code < 0) {
             return "bad jump `" + mnemonic + "`";
         }
-        push_byte(out, 0x0f);
-        push_byte(out, 0x80 + code);
+        push_byte(out_bytes, 0x0f);
+        push_byte(out_bytes, 0x80 + code);
     }
-    emit_relative(out, target, index, section, offset, length, reloc_pc32());
+    emit_relative(out_bytes, out_relocs, target, index, section, offset, length, reloc_pc32());
     return "";
 }
 
 pub fn encode_call(
-    out: &var Encoded,
-    operands: [EncOperand],
-    index: LabelIndex,
+    out_bytes: &var [UInt8], out_relocs: &var [EncReloc],
+    operands: &var [EncOperand],
+    index: &LabelIndex,
     section: Int,
     offset: Int,
 ) -> String {
@@ -2120,20 +2269,20 @@ pub fn encode_call(
     }
     match (operands[0]) {
         case EInd(number, _) => {
-            emit_rex(out, false, 0, 0, number);
-            push_byte(out, 0xff);
-            modrm(out, 3, 2, number);
+            emit_rex(out_bytes, false, 0, 0, number);
+            push_byte(out_bytes, 0xff);
+            modrm(out_bytes, 3, 2, number);
             return "";
         }
         case ER(number, _) => {
-            emit_rex(out, false, 0, 0, number);
-            push_byte(out, 0xff);
-            modrm(out, 3, 2, number);
+            emit_rex(out_bytes, false, 0, 0, number);
+            push_byte(out_bytes, 0xff);
+            modrm(out_bytes, 3, 2, number);
             return "";
         }
         case EL(target) => {
-            push_byte(out, 0xe8);
-            emit_relative(out, target, index, section, offset, 5, reloc_plt32());
+            push_byte(out_bytes, 0xe8);
+            emit_relative(out_bytes, out_relocs, target, index, section, offset, 5, reloc_plt32());
             return "";
         }
         default => {
@@ -2142,7 +2291,7 @@ pub fn encode_call(
     }
 }
 
-pub fn encode_setcc(out: &var Encoded, mnemonic: String, operands: [EncOperand]) -> String {
+pub fn encode_setcc(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var [EncOperand]) -> String {
     if (operands.len() != 1) {
         return "`" + mnemonic + "` expects one operand";
     }
@@ -2156,10 +2305,10 @@ pub fn encode_setcc(out: &var Encoded, mnemonic: String, operands: [EncOperand])
             if (reg.width != 1) {
                 return "`" + mnemonic + "` expects an 8-bit register";
             }
-            emit_rex(out, false, 0, 0, reg.number);
-            push_byte(out, 0x0f);
-            push_byte(out, 0x90 + code);
-            modrm(out, 3, 0, reg.number);
+            emit_rex(out_bytes, false, 0, 0, reg.number);
+            push_byte(out_bytes, 0x0f);
+            push_byte(out_bytes, 0x90 + code);
+            modrm(out_bytes, 3, 0, reg.number);
             return "";
         }
         case none => {
@@ -2168,7 +2317,7 @@ pub fn encode_setcc(out: &var Encoded, mnemonic: String, operands: [EncOperand])
     }
 }
 
-pub fn encode_sse(out: &var Encoded, mnemonic: String, operands: [EncOperand]) -> String {
+pub fn encode_sse(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var [EncOperand]) -> String {
     if (operands.len() != 2) {
         return "`" + mnemonic + "` expects two operands";
     }
@@ -2190,11 +2339,11 @@ pub fn encode_sse(out: &var Encoded, mnemonic: String, operands: [EncOperand]) -
                         if (mnemonic.starts_with("add")) { opcode = 0x58; }
                         if (mnemonic.starts_with("sub")) { opcode = 0x5c; }
                         if (mnemonic.starts_with("mul")) { opcode = 0x59; }
-                        push_byte(out, prefix);
-                        emit_rex(out, false, destination_xmm, 0, 0);
-                        push_byte(out, 0x0f);
-                        push_byte(out, opcode);
-                        modrm(out, 3, destination_xmm, source_xmm);
+                        push_byte(out_bytes, prefix);
+                        emit_rex(out_bytes, false, destination_xmm, 0, 0);
+                        push_byte(out_bytes, 0x0f);
+                        push_byte(out_bytes, opcode);
+                        modrm(out_bytes, 3, destination_xmm, source_xmm);
                         return "";
                     }
                     case none => {
@@ -2214,12 +2363,12 @@ pub fn encode_sse(out: &var Encoded, mnemonic: String, operands: [EncOperand]) -
                 match (operand_xmm(source)) {
                     case some(source_xmm) => {
                         if (mnemonic == "ucomisd") {
-                            push_byte(out, 0x66);
+                            push_byte(out_bytes, 0x66);
                         }
-                        emit_rex(out, false, destination_xmm, 0, 0);
-                        push_byte(out, 0x0f);
-                        push_byte(out, 0x2e);
-                        modrm(out, 3, destination_xmm, source_xmm);
+                        emit_rex(out_bytes, false, destination_xmm, 0, 0);
+                        push_byte(out_bytes, 0x0f);
+                        push_byte(out_bytes, 0x2e);
+                        modrm(out_bytes, 3, destination_xmm, source_xmm);
                         return "";
                     }
                     case none => {
@@ -2242,11 +2391,11 @@ pub fn encode_sse(out: &var Encoded, mnemonic: String, operands: [EncOperand]) -
                         if (mnemonic.ends_with("q") && mnemonic.contains("ss")) {
                             prefix = 0xf3;
                         }
-                        push_byte(out, prefix);
-                        emit_rex(out, true, destination_xmm, 0, source_gpr);
-                        push_byte(out, 0x0f);
-                        push_byte(out, 0x2a);
-                        modrm(out, 3, destination_xmm, source_gpr);
+                        push_byte(out_bytes, prefix);
+                        emit_rex(out_bytes, true, destination_xmm, 0, source_gpr);
+                        push_byte(out_bytes, 0x0f);
+                        push_byte(out_bytes, 0x2a);
+                        modrm(out_bytes, 3, destination_xmm, source_gpr);
                         return "";
                     }
                     case none => {
@@ -2269,11 +2418,11 @@ pub fn encode_sse(out: &var Encoded, mnemonic: String, operands: [EncOperand]) -
                         if (mnemonic.contains("ss")) {
                             prefix = 0xf3;
                         }
-                        push_byte(out, prefix);
-                        emit_rex(out, true, destination_gpr, 0, 0);
-                        push_byte(out, 0x0f);
-                        push_byte(out, 0x2c);
-                        modrm(out, 3, destination_gpr, source_xmm);
+                        push_byte(out_bytes, prefix);
+                        emit_rex(out_bytes, true, destination_gpr, 0, 0);
+                        push_byte(out_bytes, 0x0f);
+                        push_byte(out_bytes, 0x2c);
+                        modrm(out_bytes, 3, destination_gpr, source_xmm);
                         return "";
                     }
                     case none => {
@@ -2296,11 +2445,11 @@ pub fn encode_sse(out: &var Encoded, mnemonic: String, operands: [EncOperand]) -
                         if (mnemonic == "cvtss2sd") {
                             prefix = 0xf3;
                         }
-                        push_byte(out, prefix);
-                        emit_rex(out, false, destination_xmm, 0, 0);
-                        push_byte(out, 0x0f);
-                        push_byte(out, 0x5a);
-                        modrm(out, 3, destination_xmm, source_xmm);
+                        push_byte(out_bytes, prefix);
+                        emit_rex(out_bytes, false, destination_xmm, 0, 0);
+                        push_byte(out_bytes, 0x0f);
+                        push_byte(out_bytes, 0x5a);
+                        modrm(out_bytes, 3, destination_xmm, source_xmm);
                         return "";
                     }
                     case none => {
@@ -2319,246 +2468,646 @@ pub fn encode_sse(out: &var Encoded, mnemonic: String, operands: [EncOperand]) -
 /// Reset a reusable `Encoded` scratch value. Popping keeps the underlying
 /// buffers, so the two encode passes allocate one byte/reloc buffer instead of
 /// one per instruction (v0.5 M23C 22nd slice).
-pub fn clear_encoded(out: &var Encoded) -> Unit {
-    while (out.bytes.len() > 0) {
-        out.bytes.pop();
-    }
-    while (out.relocs.len() > 0) {
-        out.relocs.pop();
-    }
-    out.error = "";
-    return;
-}
-
 pub fn encode_instruction(
     mnemonic: String,
-    operands: [EncOperand],
-    index: LabelIndex,
+    operands: &var [EncOperand],
+    index: &LabelIndex,
     section: Int,
     offset: Int,
-    scratch: Encoded,
-) -> Encoded {
-    var out = scratch;
-    clear_encoded(&var out);
+    out_bytes: &var [UInt8], out_relocs: &var [EncReloc],
+) -> String {
     var error = "";
     if (mnemonic == "movq") {
-        error = encode_movq(&var out, operands);
+        error = encode_movq(out_bytes, out_relocs, operands);
     } else if (mnemonic == "movl") {
-        error = encode_movl(&var out, operands);
+        error = encode_movl(out_bytes, out_relocs, operands);
     } else if (mnemonic == "movw") {
-        error = encode_mov_width(&var out, operands, 2);
+        error = encode_mov_width(out_bytes, out_relocs, operands, 2);
     } else if (mnemonic == "movb") {
-        error = encode_mov_width(&var out, operands, 1);
+        error = encode_mov_width(out_bytes, out_relocs, operands, 1);
     } else if (mnemonic == "movabsq") {
-        error = encode_movabsq(&var out, operands);
+        error = encode_movabsq(out_bytes, out_relocs, operands);
     } else if (mnemonic == "movsbq" || mnemonic == "movswq" || mnemonic == "movslq"
         || mnemonic == "movzbq" || mnemonic == "movzwq" || mnemonic == "movzbl") {
-        error = encode_mov_extend(&var out, mnemonic, operands);
+        error = encode_mov_extend(out_bytes, out_relocs, mnemonic, operands);
     } else if (mnemonic == "leaq") {
-        error = encode_leaq(&var out, operands, index, section, offset);
+        error = encode_leaq(out_bytes, out_relocs, operands, index, section, offset);
     } else if (mnemonic == "pushq" || mnemonic == "popq") {
-        error = encode_push_pop(&var out, mnemonic, operands);
+        error = encode_push_pop(out_bytes, out_relocs, mnemonic, operands);
     } else if (is_alu(mnemonic)) {
         var width = 8;
         if (mnemonic.ends_with("l")) { width = 4; }
         if (mnemonic.ends_with("b")) { width = 1; }
-        error = encode_alu(&var out, mnemonic, operands, width);
+        error = encode_alu(out_bytes, out_relocs, mnemonic, operands, width);
     } else if (mnemonic == "imulq") {
-        error = encode_imul(&var out, operands);
+        error = encode_imul(out_bytes, out_relocs, operands);
     } else if (mnemonic == "mulq" || mnemonic == "divq" || mnemonic == "idivq") {
-        error = encode_mul_div(&var out, mnemonic, operands);
+        error = encode_mul_div(out_bytes, out_relocs, mnemonic, operands);
     } else if (mnemonic == "negq" || mnemonic == "notq") {
-        error = encode_unary(&var out, mnemonic, operands);
+        error = encode_unary(out_bytes, out_relocs, mnemonic, operands);
     } else if (mnemonic == "shlq" || mnemonic == "shrq" || mnemonic == "sarq") {
-        error = encode_shift(&var out, mnemonic, operands);
+        error = encode_shift(out_bytes, out_relocs, mnemonic, operands);
     } else if (mnemonic == "jmp") {
-        error = encode_jump(&var out, mnemonic, operands, index, section, offset);
+        error = encode_jump(out_bytes, out_relocs, mnemonic, operands, index, section, offset);
     } else if (is_jump(mnemonic)) {
-        error = encode_jump(&var out, mnemonic, operands, index, section, offset);
+        error = encode_jump(out_bytes, out_relocs, mnemonic, operands, index, section, offset);
     } else if (mnemonic == "call") {
-        error = encode_call(&var out, operands, index, section, offset);
+        error = encode_call(out_bytes, out_relocs, operands, index, section, offset);
     } else if (mnemonic == "ret") {
-        push_byte(&var out, 0xc3);
+        push_byte(out_bytes, 0xc3);
     } else if (mnemonic == "leave") {
-        push_byte(&var out, 0xc9);
+        push_byte(out_bytes, 0xc9);
     } else if (mnemonic == "ud2") {
-        push_byte(&var out, 0x0f);
-        push_byte(&var out, 0x0b);
+        push_byte(out_bytes, 0x0f);
+        push_byte(out_bytes, 0x0b);
     } else if (mnemonic == "syscall") {
-        push_byte(&var out, 0x0f);
-        push_byte(&var out, 0x05);
+        push_byte(out_bytes, 0x0f);
+        push_byte(out_bytes, 0x05);
     } else if (mnemonic == "cqto") {
-        push_byte(&var out, 0x48);
-        push_byte(&var out, 0x99);
+        push_byte(out_bytes, 0x48);
+        push_byte(out_bytes, 0x99);
     } else if (mnemonic == "rep_movsb") {
-        push_byte(&var out, 0xf3);
-        push_byte(&var out, 0xa4);
+        push_byte(out_bytes, 0xf3);
+        push_byte(out_bytes, 0xa4);
     } else if (mnemonic == "rep_stosb") {
-        push_byte(&var out, 0xf3);
-        push_byte(&var out, 0xaa);
+        push_byte(out_bytes, 0xf3);
+        push_byte(out_bytes, 0xaa);
     } else if (mnemonic == "std") {
-        push_byte(&var out, 0xfd);
+        push_byte(out_bytes, 0xfd);
     } else if (mnemonic == "cld") {
-        push_byte(&var out, 0xfc);
+        push_byte(out_bytes, 0xfc);
     } else if (mnemonic.starts_with("set")) {
-        error = encode_setcc(&var out, mnemonic, operands);
+        error = encode_setcc(out_bytes, out_relocs, mnemonic, operands);
     } else if (is_sse(mnemonic)) {
-        error = encode_sse(&var out, mnemonic, operands);
+        error = encode_sse(out_bytes, out_relocs, mnemonic, operands);
     } else {
         error = "unsupported instruction `" + mnemonic + "`";
     }
-    if (error != "") {
-        return encoded_error(error);
-    }
-    return out;
+    return error;
 }
 
 // ---------------------------------------------------------------------------
 // Assembly driver
 // ---------------------------------------------------------------------------
 
-pub fn encode_text(source: String) -> EncObject {
-    var parsed = parse_asm(source);
+pub fn enc_error_object(message: String) -> EncObject {
     var empty_sections: [EncSection] = [];
     var empty_symbols: [EncSymbol] = [];
-    if (parsed.error != "") {
-        return EncObject {
-            sections: empty_sections,
-            symbols: empty_symbols,
-            error: "E4020: " + parsed.error,
-        };
-    }
+    return EncObject {
+        sections: empty_sections,
+        symbols: empty_symbols,
+        error: "E4020: " + message,
+    };
+}
 
-    // Pass 1: sizes and label positions.
-    var offsets: [Int] = [];
-    var s = 0;
-    while (s < parsed.sections.len()) {
-        offsets.push(0);
-        s = s + 1;
+pub fn enc_meta_find(names: [String], heads: [Int], next: [Int], name: String) -> Int {
+    if (heads.len() == 0) {
+        return -1;
     }
-    var label_index = empty_label_index();
-    let no_labels = empty_label_index();
-    var scratch = encoded_new();
-    var i = 0;
-    while (i < parsed.items.len()) {
-        let section = parsed.items[i].section;
-        match (parsed.items[i].kind) {
-            case KLabel(name) => {
-                let duplicate = label_index_add(&var label_index, EncLabel {
-                    name: name,
-                    section: section,
-                    offset: offsets[section],
-                });
-                if (duplicate >= 0) {
-                    return EncObject {
-                        sections: empty_sections,
-                        symbols: empty_symbols,
-                        error: "E4020: duplicate label `" + name + "`",
-                    };
-                }
-            }
-            case KInstr(mnemonic, operands, line) => {
-                let encoded = encode_instruction(mnemonic, operands, no_labels,
-                    section, offsets[section], scratch);
-                scratch = encoded;
-                if (encoded.error != "") {
-                    return EncObject {
-                        sections: empty_sections,
-                        symbols: empty_symbols,
-                        error: "E4020: line " + line.to_string() + ": " + encoded.error,
-                    };
-                }
-                offsets.set(section, offsets[section] + encoded.bytes.len());
-            }
-            case KBytes(bytes) => {
-                offsets.set(section, offsets[section] + bytes.len());
-            }
-            case KQuadInt(_) => {
-                offsets.set(section, offsets[section] + 8);
-            }
-            case KQuadSym(_, _) => {
-                offsets.set(section, offsets[section] + 8);
-            }
-            case KAlign(align) => {
-                offsets.set(section, align_up(offsets[section], align));
-            }
+    let bucket = label_hash(name);
+    var current = heads[bucket];
+    while (current >= 0) {
+        if (names[current] == name) {
+            return current;
         }
+        current = next[current];
+    }
+    return -1;
+}
+
+pub fn enc_func_before(left: EncSymbol, right: EncSymbol) -> Bool {
+    if (left.section != right.section) {
+        return left.section < right.section;
+    }
+    return left.value < right.value;
+}
+
+/// Stable merge sort of function symbol indices by (section, value).
+pub fn enc_sorted_function_indices(indices0: [Int], symbols: [EncSymbol]) -> [Int] {
+    let count = indices0.len();
+    if (count < 2) {
+        return indices0;
+    }
+    var current: [Int] = [];
+    var buffer: [Int] = [];
+    var i = 0;
+    while (i < count) {
+        current.push(indices0[i]);
+        buffer.push(0);
         i = i + 1;
     }
-
-    let labels = label_index.labels;
-    let function_index = string_index_build(parsed.functions);
-    let global_index = string_index_build(parsed.globals);
-
-    // Materialise section buffers.
-    s = 0;
-    while (s < parsed.sections.len()) {
-        var data: [UInt8] = [];
-        var k = 0;
-        while (k < offsets[s]) {
-            data.push(0 as UInt8);
-            k = k + 1;
+    var width = 1;
+    while (width < count) {
+        var left = 0;
+        while (left < count) {
+            var mid = left + width;
+            if (mid > count) {
+                mid = count;
+            }
+            var right = left + width + width;
+            if (right > count) {
+                right = count;
+            }
+            var a = left;
+            var b = mid;
+            var k = left;
+            while (a < mid && b < right) {
+                if (enc_func_before(symbols[current[b]], symbols[current[a]])) {
+                    buffer.set(k, current[b]);
+                    b = b + 1;
+                } else {
+                    buffer.set(k, current[a]);
+                    a = a + 1;
+                }
+                k = k + 1;
+            }
+            while (a < mid) {
+                buffer.set(k, current[a]);
+                a = a + 1;
+                k = k + 1;
+            }
+            while (b < right) {
+                buffer.set(k, current[b]);
+                b = b + 1;
+                k = k + 1;
+            }
+            left = left + width + width;
         }
-        parsed.sections[s].data = data;
-        s = s + 1;
+        let tmp = current;
+        current = buffer;
+        buffer = tmp;
+        width = width + width;
     }
+    return current;
+}
 
-    // Pass 2: encode and patch. Unwind metadata mirrors
-    // `compiler/src/asm/mod.rs::encode_all`: the first `subq $N, %rsp` in
-    // each function records the stack size and prologue end.
-    var cursor: [Int] = [];
-    var reloc_lists: [[EncReloc]] = [];
-    s = 0;
-    while (s < parsed.sections.len()) {
-        cursor.push(0);
-        var empty_relocs: [EncReloc] = [];
-        reloc_lists.push(empty_relocs);
-        s = s + 1;
+/// Encode an assembled text into an object model.
+///
+/// v0.6.17: single-pass line-range scanner. The previous implementation split
+/// the whole text into `[String]` lines and kept every instruction as an
+/// `EncItem` enum payload between three passes; those payloads are never
+/// reclaimed by the bootstrap runtime, so large static plugin builds grew by
+/// hundreds of megabytes. This scanner parses one line at a time, appends
+/// encoded bytes to the active section buffer, and only keeps the symbol /
+/// label / relocation data that the object file actually needs. Forward
+/// same-section jumps and `leaq` RIP references are recorded with a deferred
+/// marker and resolved once all labels are known.
+/// Return a static literal for the common emitted mnemonics so the line loop
+/// does not allocate a fresh String per instruction; unknown mnemonics fall
+/// back to a substring (error path).
+pub fn enc_mnemonic_text(source: String, start: Int, end: Int) -> String {
+    let len = end - start;
+    if (len == 4) {
+        if (range_equals(source, start, end, "movq")) { return "movq"; }
+        if (range_equals(source, start, end, "movl")) { return "movl"; }
+        if (range_equals(source, start, end, "leaq")) { return "leaq"; }
+        if (range_equals(source, start, end, "call")) { return "call"; }
+        if (range_equals(source, start, end, "addq")) { return "addq"; }
+        if (range_equals(source, start, end, "subq")) { return "subq"; }
+        if (range_equals(source, start, end, "cmpq")) { return "cmpq"; }
+        if (range_equals(source, start, end, "xorl")) { return "xorl"; }
+        if (range_equals(source, start, end, "addl")) { return "addl"; }
+        if (range_equals(source, start, end, "subl")) { return "subl"; }
+        if (range_equals(source, start, end, "movb")) { return "movb"; }
+        if (range_equals(source, start, end, "movw")) { return "movw"; }
+        if (range_equals(source, start, end, "sete")) { return "sete"; }
+    } else if (len == 3) {
+        if (range_equals(source, start, end, "jmp")) { return "jmp"; }
+        if (range_equals(source, start, end, "ret")) { return "ret"; }
+        if (range_equals(source, start, end, "rep")) { return "rep"; }
+        if (range_equals(source, start, end, "jne")) { return "jne"; }
+        if (range_equals(source, start, end, "jae")) { return "jae"; }
+        if (range_equals(source, start, end, "jno")) { return "jno"; }
+        if (range_equals(source, start, end, "je")) { return "je"; }
+        if (range_equals(source, start, end, "ja")) { return "ja"; }
+        if (range_equals(source, start, end, "jb")) { return "jb"; }
+    } else if (len == 2) {
+        if (range_equals(source, start, end, "je")) { return "je"; }
+        if (range_equals(source, start, end, "jne")) { return "jne"; }
+    } else if (len == 5) {
+        if (range_equals(source, start, end, "pushq")) { return "pushq"; }
+        if (range_equals(source, start, end, "popq")) { return "popq"; }
+        if (range_equals(source, start, end, "testq")) { return "testq"; }
+        if (range_equals(source, start, end, "leave")) { return "leave"; }
+        if (range_equals(source, start, end, "setne")) { return "setne"; }
+        if (range_equals(source, start, end, "setl")) { return "setl"; }
+        if (range_equals(source, start, end, "imulq")) { return "imulq"; }
+    } else if (len == 6) {
+        if (range_equals(source, start, end, "movzbl")) { return "movzbl"; }
+        if (range_equals(source, start, end, "movzbq")) { return "movzbq"; }
+        if (range_equals(source, start, end, "movslq")) { return "movslq"; }
+        if (range_equals(source, start, end, "movzwq")) { return "movzwq"; }
+        if (range_equals(source, start, end, "movsbq")) { return "movsbq"; }
+        if (range_equals(source, start, end, "movswq")) { return "movswq"; }
+        if (range_equals(source, start, end, "movabsq")) { return "movabsq"; }
+    } else if (len == 7) {
+        if (range_equals(source, start, end, "movabsq")) { return "movabsq"; }
     }
+    return substring(source, start, end);
+}
+
+pub fn encode_text(source: String) -> EncObject {
+    let src_len = source.len();
+
+    // Lightweight pre-scan: only collects `.globl`/`.global` and `.type`
+    // function names (no operand parsing, no per-line storage).
+    var globals: [String] = [];
+    var functions: [String] = [];
+    var pre_pos: Int = 0;
+    while (pre_pos <= src_len) {
+        var pre_end = pre_pos;
+        while (pre_end < src_len && byte_of(source, pre_end) != 10) {
+            pre_end = pre_end + 1;
+        }
+        var pls = pre_pos;
+        var ple = pre_end;
+        var pscan = pls;
+        while (pscan < ple) {
+            if (byte_of(source, pscan) == 35) {
+                ple = pscan;
+                pscan = ple;
+            } else {
+                pscan = pscan + 1;
+            }
+        }
+        while (pls < ple && is_asm_space(byte_of(source, pls))) {
+            pls = pls + 1;
+        }
+        while (ple > pls && is_asm_space(byte_of(source, ple - 1))) {
+            ple = ple - 1;
+        }
+        if (pls < ple && byte_of(source, pls) == 46) {
+            var pds = pls + 1;
+            var pde = ple;
+            while (pds < pde && is_asm_space(byte_of(source, pds))) {
+                pds = pds + 1;
+            }
+            while (pde > pds && is_asm_space(byte_of(source, pde - 1))) {
+                pde = pde - 1;
+            }
+            var pds_end = pds;
+            while (pds_end < pde && !is_asm_space(byte_of(source, pds_end))) {
+                pds_end = pds_end + 1;
+            }
+            var prs = pds_end;
+            while (prs < pde && is_asm_space(byte_of(source, prs))) {
+                prs = prs + 1;
+            }
+            if (range_equals(source, pds, pds_end, "globl")
+                || range_equals(source, pds, pds_end, "global")) {
+                globals.push(substring(source, prs, pde));
+            } else if (range_equals(source, pds, pds_end, "type")) {
+                let rest = substring(source, prs, pde);
+                let args = split_commas(rest);
+                let name = trimmed_text(args[0]);
+                if (rest.contains("@function")) {
+                    functions.push(name);
+                }
+            }
+        }
+        if (pre_end >= src_len) {
+            pre_pos = src_len + 1;
+        } else {
+            pre_pos = pre_end + 1;
+        }
+    }
+    let function_index = string_index_build(functions);
+    let global_index = string_index_build(globals);
+
+    var sections: [EncSection] = [];
+    var section = 0;
+    section = section_index(&var sections, ".text", 0);
+    var label_index = empty_label_index();
+    label_index_ensure(&var label_index);
+    var active_sec = section;
+    var active_data: [UInt8] = [];
+    var active_relocs: [EncReloc] = [];
+    var enc_bytes: [UInt8] = [];
+    var enc_relocs: [EncReloc] = [];
+    var operands: [EncOperand] = [];
     var current_function = "";
     var current_start = 0;
     var meta_names: [String] = [];
     var meta_stack: [Int] = [];
     var meta_prologue: [Int] = [];
-    i = 0;
-    while (i < parsed.items.len()) {
-        let section = parsed.items[i].section;
-        let start = cursor[section];
-        match (parsed.items[i].kind) {
-            case KLabel(name) => {
+    var meta_heads: [Int] = [];
+    var meta_next: [Int] = [];
+
+    var pos: Int = 0;
+    var line_number: Int = 0;
+    while (pos <= src_len) {
+        var line_end = pos;
+        while (line_end < src_len && byte_of(source, line_end) != 10) {
+            line_end = line_end + 1;
+        }
+        line_number = line_number + 1;
+        var ls = pos;
+        var le = line_end;
+        var scan = ls;
+        while (scan < le) {
+            if (byte_of(source, scan) == 35) {
+                le = scan;
+                scan = le;
+            } else {
+                scan = scan + 1;
+            }
+        }
+        while (ls < le && is_asm_space(byte_of(source, ls))) {
+            ls = ls + 1;
+        }
+        while (le > ls && is_asm_space(byte_of(source, le - 1))) {
+            le = le - 1;
+        }
+        if (ls < le) {
+            if (byte_of(source, le - 1) == 58) {
+                var ns = ls;
+                var ne = le - 1;
+                while (ne > ns && is_asm_space(byte_of(source, ne - 1))) {
+                    ne = ne - 1;
+                }
+                let name = substring(source, ns, ne);
+                let label_offset = active_data.len();
+                let duplicate = label_index_add(&var label_index, EncLabel {
+                    name: name,
+                    section: active_sec,
+                    offset: label_offset,
+                });
+                if (duplicate >= 0) {
+                    return enc_error_object("duplicate label `" + name + "`");
+                }
                 if (string_index_contains(&function_index, name)) {
                     current_function = name;
-                    match (label_index_find(&label_index, name)) {
-                        case some(label) => {
-                            current_start = label.offset;
-                        }
-                        case none => {}
-                    }
+                    current_start = label_offset;
                 }
-            }
-            case KInstr(mnemonic, operands, line) => {
-                let encoded = encode_instruction(mnemonic, operands, label_index,
-                    section, start, scratch);
-                scratch = encoded;
-                if (encoded.error != "") {
-                    return EncObject {
-                        sections: empty_sections,
-                        symbols: empty_symbols,
-                        error: "E4020: line " + line.to_string() + ": " + encoded.error,
-                    };
+            } else if (byte_of(source, ls) == 46) {
+                var ds = ls + 1;
+                var de = le;
+                while (ds < de && is_asm_space(byte_of(source, ds))) {
+                    ds = ds + 1;
+                }
+                while (de > ds && is_asm_space(byte_of(source, de - 1))) {
+                    de = de - 1;
+                }
+                var ds_end = ds;
+                while (ds_end < de && !is_asm_space(byte_of(source, ds_end))) {
+                    ds_end = ds_end + 1;
+                }
+                var rs = ds_end;
+                while (rs < de && is_asm_space(byte_of(source, rs))) {
+                    rs = rs + 1;
+                }
+                let rest = substring(source, rs, de);
+                if (range_equals(source, ds, ds_end, "text")) {
+                    let next_sec = section_index(&var sections, ".text", 0);
+                    if (next_sec != active_sec) {
+                        sections[active_sec].data = active_data;
+                        sections[active_sec].relocs = active_relocs;
+                        active_sec = next_sec;
+                        var fresh_data: [UInt8] = [];
+                        let saved_data = sections[active_sec].data;
+                        var ck = 0;
+                        while (ck < saved_data.len()) {
+                            fresh_data.push(saved_data[ck]);
+                            ck = ck + 1;
+                        }
+                        active_data = fresh_data;
+                        var fresh_relocs: [EncReloc] = [];
+                        let saved_relocs = sections[active_sec].relocs;
+                        ck = 0;
+                        while (ck < saved_relocs.len()) {
+                            fresh_relocs.push(saved_relocs[ck]);
+                            ck = ck + 1;
+                        }
+                        active_relocs = fresh_relocs;
+                    }
+                    section = next_sec;
+                } else if (range_equals(source, ds, ds_end, "data")) {
+                    let next_sec = section_index(&var sections, ".data", 2);
+                    if (next_sec != active_sec) {
+                        sections[active_sec].data = active_data;
+                        sections[active_sec].relocs = active_relocs;
+                        active_sec = next_sec;
+                        var fresh_data: [UInt8] = [];
+                        let saved_data = sections[active_sec].data;
+                        var ck = 0;
+                        while (ck < saved_data.len()) {
+                            fresh_data.push(saved_data[ck]);
+                            ck = ck + 1;
+                        }
+                        active_data = fresh_data;
+                        var fresh_relocs: [EncReloc] = [];
+                        let saved_relocs = sections[active_sec].relocs;
+                        ck = 0;
+                        while (ck < saved_relocs.len()) {
+                            fresh_relocs.push(saved_relocs[ck]);
+                            ck = ck + 1;
+                        }
+                        active_relocs = fresh_relocs;
+                    }
+                    section = next_sec;
+                } else if (range_equals(source, ds, ds_end, "section")) {
+                    let args = split_commas(rest);
+                    let name = unquote(args[0]);
+                    let next_sec = section_index(&var sections, name, section_kind(name));
+                    if (next_sec != active_sec) {
+                        sections[active_sec].data = active_data;
+                        sections[active_sec].relocs = active_relocs;
+                        active_sec = next_sec;
+                        var fresh_data: [UInt8] = [];
+                        let saved_data = sections[active_sec].data;
+                        var ck = 0;
+                        while (ck < saved_data.len()) {
+                            fresh_data.push(saved_data[ck]);
+                            ck = ck + 1;
+                        }
+                        active_data = fresh_data;
+                        var fresh_relocs: [EncReloc] = [];
+                        let saved_relocs = sections[active_sec].relocs;
+                        ck = 0;
+                        while (ck < saved_relocs.len()) {
+                            fresh_relocs.push(saved_relocs[ck]);
+                            ck = ck + 1;
+                        }
+                        active_relocs = fresh_relocs;
+                    }
+                    section = next_sec;
+                } else if (range_equals(source, ds, ds_end, "globl")
+                    || range_equals(source, ds, ds_end, "global")
+                    || range_equals(source, ds, ds_end, "type")) {
+                    // Collected by the pre-scan.
+                } else if (range_equals(source, ds, ds_end, "p2align")
+                    || range_equals(source, ds, ds_end, "align")) {
+                    match (parse_integer(rest)) {
+                        case some(value) => {
+                            var align = value;
+                            if (range_equals(source, ds, ds_end, "p2align")) {
+                                align = 1;
+                                var p = 0;
+                                while (p < value) {
+                                    align = align * 2;
+                                    p = p + 1;
+                                }
+                            }
+                            if (align < 1) {
+                                align = 1;
+                            }
+                            if (align > 4096) {
+                                return enc_error_object("line " + line_number.to_string()
+                                    + ": alignment " + align.to_string() + " is too large");
+                            }
+                            if (align > sections[active_sec].align) {
+                                sections[active_sec].align = align;
+                            }
+                            let target = align_up(active_data.len(), align);
+                            while (active_data.len() < target) {
+                                active_data.push(0 as UInt8);
+                            }
+                        }
+                        case none => {
+                            return enc_error_object("line " + line_number.to_string()
+                                + ": bad alignment `" + rest + "`");
+                        }
+                    }
+                } else if (range_equals(source, ds, ds_end, "byte")) {
+                    let args = split_commas(rest);
+                    var b = 0;
+                    while (b < args.len()) {
+                        if (trimmed_text(args[b]) != "") {
+                            match (parse_integer(args[b])) {
+                                case some(value) => {
+                                    active_data.push((value & 255) as UInt8);
+                                }
+                                case none => {
+                                    return enc_error_object("line " + line_number.to_string()
+                                        + ": bad byte `" + args[b] + "`");
+                                }
+                            }
+                        }
+                        b = b + 1;
+                    }
+                } else if (range_equals(source, ds, ds_end, "quad")) {
+                    let token = trimmed_text(rest);
+                    match (parse_integer(token)) {
+                        case some(value) => {
+                            var b = 0;
+                            while (b < 8) {
+                                let shift = 8 * b;
+                                active_data.push(((value >> shift) & 255) as UInt8);
+                                b = b + 1;
+                            }
+                        }
+                        case none => {
+                            let reference = parse_symbol_reference(token);
+                            if (reference.len() != 2) {
+                                return enc_error_object("line " + line_number.to_string()
+                                    + ": bad quad `" + token + "`");
+                            }
+                            match (parse_integer(reference[1])) {
+                                case some(addend) => {
+                                    let start = active_data.len();
+                                    var b = 0;
+                                    while (b < 8) {
+                                        active_data.push(0 as UInt8);
+                                        b = b + 1;
+                                    }
+                                    active_relocs.push(EncReloc {
+                                        offset: start,
+                                        symbol: reference[0],
+                                        kind: reloc_abs64(),
+                                        addend: addend,
+                                    });
+                                }
+                                case none => {
+                                    return enc_error_object("line " + line_number.to_string()
+                                        + ": bad quad addend `" + reference[1] + "`");
+                                }
+                            }
+                        }
+                    }
+                } else if (range_equals(source, ds, ds_end, "file")
+                    || range_equals(source, ds, ds_end, "loc")
+                    || range_equals(source, ds, ds_end, "size")
+                    || range_equals(source, ds, ds_end, "ident")
+                    || range_equals(source, ds, ds_end, "local")
+                    || range_equals(source, ds, ds_end, "weak")
+                    || range_equals(source, ds, ds_end, "hidden")
+                    || range_equals(source, ds, ds_end, "tessdbgvar")
+                    || range_equals(source, ds, ds_end, "tessdbgscope")) {
+                    // Debug metadata is not mirrored by the bootstrap slice.
+                } else if (range_equals(source, ds, ds_end, "zero")) {
+                    match (parse_integer(rest)) {
+                        case some(count) => {
+                            if (count > 16777216) {
+                                return enc_error_object("line " + line_number.to_string()
+                                    + ": .zero count is too large");
+                            }
+                            var z = 0;
+                            while (z < count) {
+                                active_data.push(0 as UInt8);
+                                z = z + 1;
+                            }
+                        }
+                        case none => {
+                            return enc_error_object("line " + line_number.to_string()
+                                + ": bad .zero count `" + rest + "`");
+                        }
+                    }
+                } else {
+                    let directive = substring(source, ds, ds_end);
+                    return enc_error_object("line " + line_number.to_string()
+                        + ": unsupported directive `." + directive + "`");
+                }
+            } else {
+                var me = ls;
+                while (me < le && !is_asm_space(byte_of(source, me))) {
+                    me = me + 1;
+                }
+                let mnemonic = enc_mnemonic_text(source, ls, me);
+                var rest_start = me;
+                while (rest_start < le && is_asm_space(byte_of(source, rest_start))) {
+                    rest_start = rest_start + 1;
+                }
+                var effective = mnemonic;
+                if (mnemonic == "rep" && range_equals(source, rest_start, le, "movsb")) {
+                    effective = "rep_movsb";
+                    rest_start = le;
+                } else if (mnemonic == "rep" && range_equals(source, rest_start, le, "stosb")) {
+                    effective = "rep_stosb";
+                    rest_start = le;
+                }
+                while (operands.len() > 0) {
+                    operands.pop();
+                }
+                let op_err = parse_operands_into(source, rest_start, le, &var operands);
+                if (op_err != "") {
+                    return enc_error_object("line " + line_number.to_string()
+                        + ": " + op_err);
+                }
+                while (enc_bytes.len() > 0) {
+                    enc_bytes.pop();
+                }
+                while (enc_relocs.len() > 0) {
+                    enc_relocs.pop();
+                }
+                let start = active_data.len();
+                let enc_err = encode_instruction(effective, &var operands, &label_index,
+                    active_sec, start, &var enc_bytes, &var enc_relocs);
+                if (enc_err != "") {
+                    return enc_error_object("line " + line_number.to_string()
+                        + ": " + enc_err);
                 }
                 var b = 0;
-                while (b < encoded.bytes.len()) {
-                    parsed.sections[section].data.set(start + b, encoded.bytes[b]);
+                while (b < enc_bytes.len()) {
+                    active_data.push(enc_bytes[b]);
                     b = b + 1;
                 }
                 var r = 0;
-                while (r < encoded.relocs.len()) {
-                    reloc_lists[section].push(EncReloc {
-                        offset: start + encoded.relocs[r].offset,
-                        symbol: encoded.relocs[r].symbol,
-                        kind: encoded.relocs[r].kind,
-                        addend: encoded.relocs[r].addend,
+                while (r < enc_relocs.len()) {
+                    active_relocs.push(EncReloc {
+                        offset: start + enc_relocs[r].offset,
+                        symbol: enc_relocs[r].symbol,
+                        kind: enc_relocs[r].kind,
+                        addend: enc_relocs[r].addend,
                     });
                     r = r + 1;
                 }
@@ -2580,59 +3129,96 @@ pub fn encode_text(source: String) -> EncObject {
                         case _ => {}
                     }
                     if (amount > 0 && is_rsp) {
-                        let slot = meta_index(meta_names, current_function);
+                        if (meta_heads.len() == 0) {
+                            var heads: [Int] = [];
+                            var slot = 0;
+                            while (slot < label_bucket_count()) {
+                                heads.push(0 - 1);
+                                slot = slot + 1;
+                            }
+                            meta_heads = heads;
+                        }
+                        let slot = enc_meta_find(meta_names, meta_heads, meta_next,
+                            current_function);
                         if (slot < 0) {
                             meta_names.push(current_function);
                             meta_stack.push(amount);
-                            meta_prologue.push(start + encoded.bytes.len() - current_start);
+                            meta_prologue.push(active_data.len() - current_start);
+                            let bucket = label_hash(current_function);
+                            meta_next.push(meta_heads[bucket]);
+                            meta_heads.set(bucket, meta_names.len() - 1);
                         } else if (meta_prologue[slot] == 0) {
                             meta_stack.set(slot, amount);
-                            meta_prologue.set(slot, start + encoded.bytes.len() - current_start);
+                            meta_prologue.set(slot, active_data.len() - current_start);
                         }
                     }
                 }
-                cursor.set(section, start + encoded.bytes.len());
-            }
-            case KBytes(bytes) => {
-                var b = 0;
-                while (b < bytes.len()) {
-                    parsed.sections[section].data.set(start + b, bytes[b]);
-                    b = b + 1;
-                }
-                cursor.set(section, start + bytes.len());
-            }
-            case KQuadInt(value) => {
-                var b = 0;
-                while (b < 8) {
-                    let index = 8 * b;
-                    parsed.sections[section].data.set(start + b, ((value >> index) & 255) as UInt8);
-                    b = b + 1;
-                }
-                cursor.set(section, start + 8);
-            }
-            case KQuadSym(symbol, addend) => {
-                reloc_lists[section].push(EncReloc {
-                    offset: start,
-                    symbol: symbol,
-                    kind: reloc_abs64(),
-                    addend: addend,
-                });
-                cursor.set(section, start + 8);
-            }
-            case KAlign(align) => {
-                cursor.set(section, align_up(start, align));
             }
         }
-        i = i + 1;
+        if (line_end >= src_len) {
+            pos = src_len + 1;
+        } else {
+            pos = line_end + 1;
+        }
     }
+    sections[active_sec].data = active_data;
+    sections[active_sec].relocs = active_relocs;
+    // Drop the local references so the section buffers are uniquely owned
+    // before the relocation fix-up writes into them.
+    var drop_bytes: [UInt8] = [];
+    active_data = drop_bytes;
+    var drop_relocs: [EncReloc] = [];
+    active_relocs = drop_relocs;
 
-    s = 0;
-    while (s < parsed.sections.len()) {
-        parsed.sections[s].relocs = reloc_lists[s];
+    // Resolve deferred forward same-section label relocations and strip the
+    // internal marker from the remaining ones.
+    var s = 0;
+    while (s < sections.len()) {
+        let relocs = sections[s].relocs;
+        if (relocs.len() > 0) {
+            var kept: [EncReloc] = [];
+            var r = 0;
+            while (r < relocs.len()) {
+                let rel = relocs[r];
+                if (rel.kind >= 1000) {
+                    let actual = rel.kind - 1000;
+                    var resolved = false;
+                    match (label_index_find(&label_index, rel.symbol)) {
+                        case some(label) => {
+                            if (label.section == s) {
+                                let disp = label.offset - (rel.offset + 4);
+                                var k = 0;
+                                while (k < 4) {
+                                    let shift = 8 * k;
+                                    sections[s].data.set(rel.offset + k,
+                                        ((disp >> shift) & 255) as UInt8);
+                                    k = k + 1;
+                                }
+                                resolved = true;
+                            }
+                        }
+                        case none => {}
+                    }
+                    if (!resolved) {
+                        kept.push(EncReloc {
+                            offset: rel.offset,
+                            symbol: rel.symbol,
+                            kind: actual,
+                            addend: rel.addend,
+                        });
+                    }
+                } else {
+                    kept.push(rel);
+                }
+                r = r + 1;
+            }
+            sections[s].relocs = kept;
+        }
         s = s + 1;
     }
 
     // Symbols for defined labels.
+    let labels = label_index.labels;
     var symbols: [EncSymbol] = [];
     var l = 0;
     while (l < labels.len()) {
@@ -2658,44 +3244,60 @@ pub fn encode_text(source: String) -> EncObject {
         l = l + 1;
     }
 
-    // Function sizes: the next function in the same section, else section end.
+    // Function sizes: sort function symbols per section by value so the next
+    // function is found in O(n log n) rather than a full scan per symbol.
+    var func_indices: [Int] = [];
     var f = 0;
     while (f < symbols.len()) {
         if (symbols[f].function) {
-            var next = -1;
-            var n = 0;
-            while (n < symbols.len()) {
-                if (symbols[n].function && symbols[n].section == symbols[f].section
-                    && symbols[n].value > symbols[f].value) {
-                    if (next < 0 || symbols[n].value < next) {
-                        next = symbols[n].value;
-                    }
-                }
-                n = n + 1;
-            }
-            var end = parsed.sections[symbols[f].section].data.len();
-            if (next >= 0) {
-                end = next;
-            }
-            if (end > symbols[f].value) {
-                symbols[f].size = end - symbols[f].value;
-            }
-            let slot = meta_index(meta_names, symbols[f].name);
-            if (slot >= 0) {
-                symbols[f].stack_size = meta_stack[slot];
-                symbols[f].prologue_size = meta_prologue[slot];
-            }
+            func_indices.push(f);
         }
         f = f + 1;
+    }
+    let sorted_funcs = enc_sorted_function_indices(func_indices, symbols);
+    var fi = 0;
+    while (fi < sorted_funcs.len()) {
+        let first = sorted_funcs[fi];
+        let sec_index = symbols[first].section;
+        let value = symbols[first].value;
+        var gj = fi + 1;
+        while (gj < sorted_funcs.len()
+            && symbols[sorted_funcs[gj]].section == sec_index
+            && symbols[sorted_funcs[gj]].value == value) {
+            gj = gj + 1;
+        }
+        var next_value = -1;
+        if (gj < sorted_funcs.len()
+            && symbols[sorted_funcs[gj]].section == sec_index) {
+            next_value = symbols[sorted_funcs[gj]].value;
+        }
+        var end = sections[sec_index].data.len();
+        if (next_value >= 0) {
+            end = next_value;
+        }
+        var gi = fi;
+        while (gi < gj) {
+            let si = sorted_funcs[gi];
+            if (end > symbols[si].value) {
+                symbols[si].size = end - symbols[si].value;
+            }
+            let slot = enc_meta_find(meta_names, meta_heads, meta_next, symbols[si].name);
+            if (slot >= 0) {
+                symbols[si].stack_size = meta_stack[slot];
+                symbols[si].prologue_size = meta_prologue[slot];
+            }
+            gi = gi + 1;
+        }
+        fi = gj;
     }
 
     // Undefined symbols referenced by relocations.
     var undefined_index = empty_string_index();
     var sec = 0;
-    while (sec < parsed.sections.len()) {
+    while (sec < sections.len()) {
         var r = 0;
-        while (r < parsed.sections[sec].relocs.len()) {
-            let symbol = parsed.sections[sec].relocs[r].symbol;
+        while (r < sections[sec].relocs.len()) {
+            let symbol = sections[sec].relocs[r].symbol;
             var known = false;
             match (label_index_find(&label_index, symbol)) {
                 case some(_) => { known = true; }
@@ -2721,7 +3323,7 @@ pub fn encode_text(source: String) -> EncObject {
     }
 
     return EncObject {
-        sections: parsed.sections,
+        sections: sections,
         symbols: symbols,
         error: "",
     };

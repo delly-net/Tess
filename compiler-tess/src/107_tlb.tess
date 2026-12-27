@@ -696,7 +696,9 @@ pub fn tlb_unpack_file(path: String, temp_path: String) -> TlbArchive {
             return tlb_archive_empty("cannot read " + path + ": " + error.message);
         }
     }
-    let zip = tlb_zip_read(tlb_bytes_of(raw));
+    let raw_bytes = tlb_bytes_of(raw);
+    raw = "";
+    let zip = tlb_zip_read(raw_bytes);
     if (!zip.valid) {
         return tlb_archive_empty(zip.error);
     }

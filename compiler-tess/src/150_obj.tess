@@ -1168,6 +1168,77 @@ pub fn encode_unwind_info(stack_size: Int, prologue_size: Int) -> [UInt8] {
     return out;
 }
 
+/// Stable merge sort of function symbol indices by (value, name), matching the
+/// Rust writer (v0.6.17: replaces the insertion sort that was quadratic on
+/// large plugin builds).
+pub fn coff_function_before(
+    left: CoffSym,
+    right: CoffSym,
+) -> Bool {
+    if (left.value != right.value) {
+        return left.value < right.value;
+    }
+    return left.name < right.name;
+}
+
+pub fn coff_sorted_function_indices(indices0: [Int], symbols: &var [CoffSym]) -> [Int] {
+    let count = indices0.len();
+    if (count < 2) {
+        return indices0;
+    }
+    var current: [Int] = [];
+    var buffer: [Int] = [];
+    var i = 0;
+    while (i < count) {
+        current.push(indices0[i]);
+        buffer.push(0);
+        i = i + 1;
+    }
+    var width = 1;
+    while (width < count) {
+        var left = 0;
+        while (left < count) {
+            var mid = left + width;
+            if (mid > count) {
+                mid = count;
+            }
+            var right = left + width + width;
+            if (right > count) {
+                right = count;
+            }
+            var a = left;
+            var b = mid;
+            var k = left;
+            while (a < mid && b < right) {
+                if (coff_function_before(symbols[current[b]], symbols[current[a]])) {
+                    buffer.set(k, current[b]);
+                    b = b + 1;
+                } else {
+                    buffer.set(k, current[a]);
+                    a = a + 1;
+                }
+                k = k + 1;
+            }
+            while (a < mid) {
+                buffer.set(k, current[a]);
+                a = a + 1;
+                k = k + 1;
+            }
+            while (b < right) {
+                buffer.set(k, current[b]);
+                b = b + 1;
+                k = k + 1;
+            }
+            left = left + width + width;
+        }
+        let tmp = current;
+        current = buffer;
+        buffer = tmp;
+        width = width + width;
+    }
+    return current;
+}
+
 /// Synthesise `.pdata`/`.xdata` for function symbols in `.text`.
 pub fn coff_add_unwind_tables(sections: &var [CoffSec], symbols: &var [CoffSym]) -> Unit {
     let text_index = coff_find_section(sections, ".text");
@@ -1185,28 +1256,7 @@ pub fn coff_add_unwind_tables(sections: &var [CoffSec], symbols: &var [CoffSym])
     if (functions.len() == 0) {
         return;
     }
-    // Stable sort by (value, name), matching the Rust writer.
-    var a = 1;
-    while (a < functions.len()) {
-        var b = a;
-        while (b > 0) {
-            let left = symbols[functions[b - 1]];
-            let right = symbols[functions[b]];
-            var less = false;
-            if (right.value < left.value) {
-                less = true;
-            } else if (right.value == left.value && right.name < left.name) {
-                less = true;
-            }
-            if (less) {
-                let tmp = functions[b - 1];
-                functions.set(b - 1, functions[b]);
-                functions.set(b, tmp);
-            }
-            b = b - 1;
-        }
-        a = a + 1;
-    }
+    functions = coff_sorted_function_indices(functions, symbols);
 
     let pdata_index = coff_ensure_section(sections, ".pdata", 4);
     let xdata_index = coff_ensure_section(sections, ".xdata", 5);
@@ -1291,24 +1341,55 @@ pub fn coff_add_unwind_tables(sections: &var [CoffSec], symbols: &var [CoffSym])
 }
 
 /// Deduplicated long-name table; offsets start at 4 (past the size field).
-pub fn coff_push_string(
-    strings: &var [UInt8],
-    keys: &var [String],
-    offsets: &var [Int],
-    text: String,
-) -> Int {
-    var i = 0;
-    while (i < keys.len()) {
-        if (keys[i] == text) {
-            return offsets[i];
+/// Names are looked up through a hash chain (`label_hash`, shared with the
+/// assembler) so building the COFF string table stays linear in the number of
+/// long symbol names (v0.6.17).
+pub struct CoffStringTable {
+    pub var strings: [UInt8],
+    pub var keys: [String],
+    pub var offsets: [Int],
+    pub var heads: [Int],
+    pub var next: [Int],
+}
+
+pub fn coff_string_table_new() -> CoffStringTable {
+    var empty_bytes: [UInt8] = [];
+    var empty_keys: [String] = [];
+    var empty_ints: [Int] = [];
+    return CoffStringTable {
+        strings: empty_bytes,
+        keys: empty_keys,
+        offsets: empty_ints,
+        heads: empty_ints,
+        next: empty_ints,
+    };
+}
+
+pub fn coff_push_string(table: &var CoffStringTable, text: String) -> Int {
+    if (table.heads.len() == 0) {
+        var heads: [Int] = [];
+        var slot = 0;
+        while (slot < encode::label_bucket_count()) {
+            heads.push(0 - 1);
+            slot = slot + 1;
         }
-        i = i + 1;
+        table.heads = heads;
     }
-    let offset = strings.len() + 4;
-    append_bytes(strings, text_bytes(text));
-    strings.push(0 as UInt8);
-    keys.push(text);
-    offsets.push(offset);
+    let bucket = encode::label_hash(text);
+    var current = table.heads[bucket];
+    while (current >= 0) {
+        if (table.keys[current] == text) {
+            return table.offsets[current];
+        }
+        current = table.next[current];
+    }
+    let offset = table.strings.len() + 4;
+    append_bytes(&var table.strings, text_bytes(text));
+    table.strings.push(0 as UInt8);
+    table.keys.push(text);
+    table.offsets.push(offset);
+    table.next.push(table.heads[bucket]);
+    table.heads.set(bucket, table.keys.len() - 1);
     return offset;
 }
 
@@ -1389,9 +1470,7 @@ pub fn write_coff_object(object: encode::EncObject) -> ObjBytes {
     let symbol_positions = coff_positions_build(symbol_order, symbols);
 
     // Long section and symbol names share one string table.
-    var strings: [UInt8] = [];
-    var string_keys: [String] = [];
-    var string_offsets: [Int] = [];
+    var string_table = coff_string_table_new();
     var section_name_offsets: [Int] = [];
     position = 0;
     while (position < section_order.len()) {
@@ -1399,8 +1478,7 @@ pub fn write_coff_object(object: encode::EncObject) -> ObjBytes {
         if (name.len() <= 8) {
             section_name_offsets.push(0);
         } else {
-            section_name_offsets.push(coff_push_string(&var strings, &var string_keys,
-                &var string_offsets, name));
+            section_name_offsets.push(coff_push_string(&var string_table, name));
         }
         position = position + 1;
     }
@@ -1411,8 +1489,7 @@ pub fn write_coff_object(object: encode::EncObject) -> ObjBytes {
         if (name.len() <= 8) {
             symbol_name_offsets.push(0);
         } else {
-            let offset = coff_push_string(&var strings, &var string_keys,
-                &var string_offsets, name);
+            let offset = coff_push_string(&var string_table, name);
             if (offset > 0x7fffffff) {
                 return obj_error("COFF string table overflow");
             }
@@ -1420,7 +1497,7 @@ pub fn write_coff_object(object: encode::EncObject) -> ObjBytes {
         }
         position = position + 1;
     }
-    let string_table_size = 4 + strings.len();
+    let string_table_size = 4 + string_table.strings.len();
 
     // Section data layout.
     let header_size = 20 + section_order.len() * 40;
@@ -1566,7 +1643,7 @@ pub fn write_coff_object(object: encode::EncObject) -> ObjBytes {
 
     // String table.
     push_u32(&var file, string_table_size);
-    append_bytes(&var file, strings);
+    append_bytes(&var file, string_table.strings);
 
     return ObjBytes { bytes: file, error: "" };
 }
