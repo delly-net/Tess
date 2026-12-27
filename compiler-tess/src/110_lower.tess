@@ -510,6 +510,9 @@ pub struct MirPayloadBinding {
     pub var value: Int,
     /// Pre-bound stack slot; -1 means the arm body materialises the payload.
     pub var slot: Int,
+    /// True when the arm binding receives an owned `String` payload extracted
+    /// from an owned `Option<String>`/`Result<String, _>` carrier (v0.6.18).
+    pub var owned_str: Bool,
 }
 
 /// One piece of a `format` template (v0.5 M23C fourth slice). Mirrors the
@@ -620,6 +623,16 @@ pub struct MirLower {
     /// body; their reassignment keeps the old value (leak-safe) because a
     /// later alias can outlive a loop back-edge (v0.6.16).
     pub var prescan_escaped: [String],
+    /// Nesting depth of `return` expression lowering (v0.6.18). Inside a
+    /// return expression an owned `String` local is not marked escaped
+    /// stickily: its slot is recorded in `return_skip_slots` so only this
+    /// return skips releasing it, leaving later reassignments in the same
+    /// function free to release old values.
+    pub var return_escape_depth: Int,
+    /// Owned `String` local slots referenced by the current `return`
+    /// expression in an aliasing position; `release_maps_for_return` skips
+    /// them (v0.6.18).
+    pub var return_skip_slots: [Int],
     /// The outer temporary enum block register captured by the last payload
     /// extraction while `capture_payload_enum` is set (`-1` when absent).
     pub var captured_payload_enum: Int,
@@ -2843,6 +2856,8 @@ pub fn lower_new(
         suppress_nested_escape: false,
         capture_payload_enum: false,
         prescan_escaped: [],
+        return_escape_depth: 0,
+        return_skip_slots: [],
         captured_payload_enum: -1,
     };
 }
@@ -3381,6 +3396,24 @@ impl MirLower {
                 return self.expr_is_string_ty(expr);
             }
             case ECall(callee, args) => {
+                // Every `String`-returning function hands the caller an owned
+                // reference (fresh values transfer, borrowed returns retain at
+                // the return, v0.6.18), so a typed direct call is fresh. The
+                // single-hole `format("{}", s)` is the exception: it reuses
+                // the hole value and stays governed by `format_result_fresh`.
+                match (callee.kind) {
+                    case EPath(path) => {
+                        var is_format = false;
+                        if (path.segments.len() == 1
+                            && path.segments[0].name == "format") {
+                            is_format = true;
+                        }
+                        if (!is_format && self.expr_is_string_ty(expr)) {
+                            return true;
+                        }
+                    }
+                    default => {}
+                }
                 return self.fresh_string_call(callee, args);
             }
             case EMethod(receiver, method, args) => {
@@ -3388,7 +3421,9 @@ impl MirLower {
                 if (method.name == "trim" || method.name == "to_upper"
                     || method.name == "to_lower") {
                     if (args.len() == 0) {
-                        return self.expr_is_string_ty(receiver);
+                        if (self.expr_is_string_ty(receiver)) { return true; }
+                        return self.user_method_returns_string(receiver,
+                            method.name);
                     }
                     return false;
                 }
@@ -3407,9 +3442,183 @@ impl MirLower {
                         case none => { return false; }
                     }
                 }
-                return false;
+                if ((method.name == "unwrap" || method.name == "unwrap_err")
+                    && args.len() == 0) {
+                    return self.fresh_string_payload_owned(expr);
+                }
+                return self.user_method_returns_string(receiver, method.name);
+            }
+            case ETry(_) => {
+                return self.fresh_string_payload_owned(expr);
             }
             default => {}
+        }
+        return false;
+    }
+
+    /// True when `expr` extracts an owned `String` payload from a fresh
+    /// `Option<String>`/`Result<String, _>` carrier (`?` or `unwrap`,
+    /// v0.6.18). Mirrors `compiler/src/lower.rs`.
+    pub fn fresh_string_payload_owned(self: &Self, expr: ast::Expr) -> Bool {
+        if (!self.expr_is_string_ty(expr)) { return false; }
+        match (expr.kind) {
+            case EMethod(receiver, method, args) => {
+                if (args.len() == 0 && method.name == "unwrap") {
+                    return self.fresh_string_carrier_owned(receiver);
+                }
+                return false;
+            }
+            case ETry(inner) => {
+                return self.fresh_string_carrier_owned(inner);
+            }
+            case EParen(inner) => {
+                return self.fresh_string_payload_owned(inner);
+            }
+            default => {}
+        }
+        return false;
+    }
+
+    /// True when `expr` is a temporary fresh `Option<String>`/
+    /// `Result<String, _>` value whose enum block is discarded after the
+    /// extraction: its success payload is an owned `String` reference
+    /// transferred to the extractor (`?`/`unwrap`, v0.6.18). Named carrier
+    /// variables stay borrowed here; `match` extraction retains instead.
+    pub fn fresh_string_carrier_owned(self: &Self, expr: ast::Expr) -> Bool {
+        match (self.expr_ty(expr, none)) {
+            case some(ty) => {
+                if (!is_option_result_string_ty(ty)) { return false; }
+            }
+            case none => { return false; }
+        }
+        match (expr.kind) {
+            case EParen(inner) => {
+                return self.fresh_string_carrier_owned(inner);
+            }
+            default => { return self.fresh_object_expr(expr); }
+        }
+        return false;
+    }
+
+    /// True when `expr` is the `Option`/`Result` carrier path/local owned by
+    /// this binding (v0.6.18).
+    pub fn carrier_path_owned(self: &Self, expr: ast::Expr) -> Bool {
+        match (expr.kind) {
+            case EParen(inner) => {
+                return self.carrier_path_owned(inner);
+            }
+            case EPath(path) => {
+                if (path.segments.len() == 1) {
+                    match (self.lookup_var(path.segments[0].name)) {
+                        case some(variable) => {
+                            return variable.owned_obj;
+                        }
+                        case none => {}
+                    }
+                }
+            }
+            default => {}
+        }
+        return false;
+    }
+
+    /// True when a user `impl` method call yields a `String` (v0.6.18):
+    /// every `String`-returning method normalizes its returns to owned
+    /// references like free functions.
+    fn user_method_returns_string(self: &Self, receiver: ast::Expr,
+            method_name: String) -> Bool {
+        match (receiver.kind) {
+            case ESelf => {
+                if (self.self_type != "") {
+                    match (find_method_sig(self.methods, self.self_type,
+                            method_name)) {
+                        case some(_) => { return true; }
+                        case none => {}
+                    }
+                    let base = enum_base_name(self.self_type);
+                    if (base != self.self_type) {
+                        match (find_method_sig(self.methods, base,
+                                method_name)) {
+                            case some(_) => { return true; }
+                            case none => {}
+                        }
+                    }
+                }
+            }
+            default => {}
+        }
+        match (self.expr_ty(receiver, none)) {
+            case some(ty) => {
+                let name = render_mir_ty_name(ty);
+                match (find_method_sig(self.methods, name, method_name)) {
+                    case some(_) => { return true; }
+                    case none => {}
+                }
+                let base = enum_base_name(name);
+                if (base != name) {
+                    match (find_method_sig(self.methods, base, method_name)) {
+                        case some(_) => { return true; }
+                        case none => {}
+                    }
+                }
+            }
+            case none => {}
+        }
+        match (self.actual_ty(receiver)) {
+            case some(ty) => {
+                let name = render_mir_ty_name(ty);
+                match (find_method_sig(self.methods, name, method_name)) {
+                    case some(_) => { return true; }
+                    case none => {}
+                }
+                let base = enum_base_name(name);
+                if (base != name) {
+                    match (find_method_sig(self.methods, base, method_name)) {
+                        case some(_) => { return true; }
+                        case none => {}
+                    }
+                }
+            }
+            case none => {}
+        }
+        return false;
+    }
+
+    /// True when a `String` constructor argument already transfers an owned
+    /// reference (`some`/`ok` payload normalization, v0.6.18).
+    pub fn string_arg_owned_transfer(self: &Self, arg: ast::Expr) -> Bool {
+        if (self.fresh_string_expr(arg)) { return true; }
+        var path: String? = none;
+        match (direct_path_name(arg)) {
+            case some(name) => { path = some(name); }
+            case none => {
+                match (arg.kind) {
+                    case EMethod(receiver, method, args) => {
+                        if (method.name == "to_string" && args.len() == 0
+                            && self.expr_is_string_ty(receiver)) {
+                            path = direct_path_name(receiver);
+                        }
+                    }
+                    default => {}
+                }
+            }
+        }
+        match (path) {
+            case some(name) => {
+                match (self.lookup_var(name)) {
+                    case some(variable) => {
+                        // Moving a named local's reference is only safe in a
+                        // terminal `return` expression (v0.6.18); otherwise
+                        // retain so later uses cannot dangle.
+                        return self.return_escape_depth > 0
+                            && variable.owned_str && !variable.escaped
+                            && find_symbol_index(self.prescan_escaped,
+                                name) < 0;
+                    }
+                    case none => {}
+                }
+            }
+            case none => {}
         }
         return false;
     }
@@ -5477,7 +5686,15 @@ fn mark_string_escape(self: &var Self, expr: ast::Expr) -> Unit {
                 i = i - 1;
                 if (self.vars[i].name == name) {
                     if (self.vars[i].owned_str && !self.vars[i].escaped) {
-                        self.vars[i].escaped = true;
+                        if (self.return_escape_depth > 0) {
+                            let slot = self.vars[i].slot;
+                            if (!int_list_contains(self.return_skip_slots,
+                                    slot)) {
+                                self.return_skip_slots.push(slot);
+                            }
+                        } else {
+                            self.vars[i].escaped = true;
+                        }
                     }
                     return;
                 }
@@ -6371,7 +6588,9 @@ fn release_maps_for_return(self: &var Self, skip_slot: Int) -> Unit {
     while (si > self.param_end) {
         si = si - 1;
         if (self.vars[si].owned_str && !self.vars[si].escaped
-            && self.vars[si].slot != skip_slot) {
+            && self.vars[si].slot != skip_slot
+            && !int_list_contains(self.return_skip_slots,
+                self.vars[si].slot)) {
             self.emit_string_release_slot(self.vars[si].slot,
                 mir::MirTy::MString);
         }
@@ -6766,27 +6985,11 @@ fn scan_escape_stmt(stmt: ast::Stmt, names: &var [String]) -> Unit {
                 i = i + 1;
             }
         }
-        case SReturn(value) => {
-            match (value) {
-                case some(expr) => {
-                    var direct = false;
-                    match (expr.kind) {
-                        case EPath(_) => { direct = true; }
-                        case EParen(inner) => {
-                            match (inner.kind) {
-                                case EPath(_) => { direct = true; }
-                                default => {}
-                            }
-                        }
-                        default => {}
-                    }
-                    if (!direct) {
-                        scan_escape_expr(expr, true, names);
-                    }
-                }
-                case none => {}
-            }
-        }
+        // A `return` exits the function, so a handed-off alias cannot outlive
+        // a loop back-edge: the return lowering records the involved owned
+        // `String` slots in `return_skip_slots` for that exit only
+        // (v0.6.18).
+        case SReturn(_) => {}
         case SBlock(block) => {
             scan_escape_block(block, names);
         }
@@ -7022,6 +7225,16 @@ fn scan_escape_expr(expr: ast::Expr, escaping: Bool,
     return;
 }
 
+/// True when the `Int` list contains `value` (v0.6.18).
+fn int_list_contains(items: [Int], value: Int) -> Bool {
+    var i = 0;
+    while (i < items.len()) {
+        if (items[i] == value) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
 /// True for the `String` MIR type (v0.6.16).
 fn is_string_mir_ty(ty: mir::MirTy) -> Bool {
     match (ty) {
@@ -7093,6 +7306,30 @@ fn is_option_result_ty(ty: mir::MirTy) -> Bool {
         depth = depth + 1;
     }
     return false;
+}
+
+/// True when `ty` is an `Option<String>` or `Result<String, _>` carrier
+/// (v0.6.18), mirroring `compiler/src/lower.rs`:
+/// `is_option_result_string_ty`.
+fn is_option_result_string_ty(ty: mir::MirTy) -> Bool {
+    match (ty) {
+        case MPtr(inner) => {
+            match (inner) {
+                case MEnum(name) => {
+                    let base = enum_base_name(name);
+                    if (base != "Option" && base != "Result") {
+                        return false;
+                    }
+                    let args = split_top_level(generic_body(name), ",");
+                    if (args.len() < 1) { return false; }
+                    let first = args[0].trim();
+                    return first == "string" || first == "String";
+                }
+                default => { return false; }
+            }
+        }
+        default => { return false; }
+    }
 }
 
 /// True when a `Type::Variant`/`Option` path names a declared enum variant
@@ -13953,6 +14190,23 @@ pub fn lower_call(
     // (v0.5 M23C 41st slice). Built-in standard-library module calls are
     // dispatched before the reference's generic escape loop as well (v0.5
     // M23C 43rd slice). Other calls borrow their arguments.
+    // A `some`/`ok` constructor owns its `String` payload (v0.6.18):
+    // capture whether the argument transfers an already-owned reference
+    // before escape marking below taints the local.
+    var string_ctor_payload = false;
+    var string_ctor_transfer = false;
+    match (callee.kind) {
+        case EPath(path) => {
+            if (path.segments.len() == 1 && args.len() == 1
+                && (path.segments[0].name == "some"
+                    || path.segments[0].name == "ok")
+                && self.expr_is_string_ty(args[0])) {
+                string_ctor_payload = true;
+                string_ctor_transfer = self.string_arg_owned_transfer(args[0]);
+            }
+        }
+        default => {}
+    }
     var skip_escape = false;
     match (callee.kind) {
         case EPath(path) => {
@@ -14151,6 +14405,13 @@ pub fn lower_call(
                 var tag = 0;
                 if (name == "err") {
                     tag = 1;
+                }
+                // A borrowed `String` payload gains its own reference so
+                // every `some`/`ok` carrier hands out owned payloads
+                // (v0.6.18); an already-owned argument moves.
+                if (tag == 0 && string_ctor_payload && !string_ctor_transfer) {
+                    payload[0] = self.std_call_value("tess_str_retain",
+                        [payload[0]], mir::MirTy::MString);
                 }
                 let dst = self.temp();
                 self.emit(mir::MirInstr::IEnumNew(dst, ctor_ty, tag, payload));
@@ -18452,6 +18713,25 @@ pub fn lower_match(
             return;
         }
     }
+    // An `Option<String>`/`Result<String, _>` scrutinee backed by an owned
+    // enum block transfers its success `String` payload to the extracted arm
+    // binding (v0.6.18).
+    let scrutinee_string_carrier_owned =
+        is_option_result_string_ty(scrutinee_ty)
+        && (self.fresh_object_expr(scrutinee_expr)
+            || self.carrier_path_owned(scrutinee_expr));
+    // Extracting from a named owned carrier variable keeps the variable (and
+    // its block) alive: retain the payload so repeated matches and the
+    // variable's later uses stay valid (v0.6.18).
+    let scrutinee_string_carrier_retain =
+        is_option_result_string_ty(scrutinee_ty)
+        && !self.fresh_object_expr(scrutinee_expr)
+        && self.carrier_path_owned(scrutinee_expr);
+    // A temporary fresh `Option`/`Result` enum block only supplies the tag
+    // test and payload copy for this match; free it once the matched arm has
+    // extracted its payload bindings (v0.6.18).
+    let free_match_scrutinee = is_option_result_ty(scrutinee_ty)
+        && self.fresh_object_expr(scrutinee_expr);
     // Payload bindings alias nested objects owned by the scrutinee; drop only
     // the payload slot subtrees bound by arm patterns (v0.5 M23C 49th/56th
     // slices).
@@ -18635,6 +18915,13 @@ pub fn lower_match(
                                                                     }
                                                                     case none => {}
                                                                 }
+                                                                var owned_str_payload = false;
+                                                                if (scrutinee_string_carrier_owned
+                                                                    && tag_value == 0
+                                                                    && is_string_mir_ty(
+                                                                        types[pi])) {
+                                                                    owned_str_payload = true;
+                                                                }
                                                                 payload_bindings.push(
                                                                     MirPayloadBinding {
                                                                         name: binding.name,
@@ -18643,6 +18930,7 @@ pub fn lower_match(
                                                                         index: pi,
                                                                         value: scrutinee,
                                                                         slot: 0 - 1,
+                                                                        owned_str: owned_str_payload,
                                                                     });
                                                             }
                                                             case some(_) => {
@@ -18711,9 +18999,13 @@ pub fn lower_match(
             let ty = binding.ty;
             var slot = binding.slot;
             if (slot < 0) {
-                let value = self.temp();
+                var value = self.temp();
                 self.emit(mir::MirInstr::IEnumPayload(value, ty, binding.value,
                     binding.index));
+                if (binding.owned_str && scrutinee_string_carrier_retain) {
+                    value = self.std_call_value("tess_str_retain", [value],
+                        mir::MirTy::MString);
+                }
                 slot = self.alloc_slot(ty, binding.name);
                 let address = self.emit_stack_addr(slot, ty);
                 self.emit(mir::MirInstr::IStore(ty, address, value));
@@ -18765,9 +19057,12 @@ pub fn lower_match(
                 nested_indices: no_match_ints,
                 nested_tys: no_match_tys,
                 nested_escaped: false,
-                owned_str: false,
+                owned_str: binding.owned_str,
             });
             bi = bi + 1;
+        }
+        if (free_match_scrutinee) {
+            self.std_call_void("tess_free", [scrutinee]);
         }
         self.control_depths.push(self.vars.len());
         self.lower_block(arm.body, true);
@@ -18856,6 +19151,7 @@ pub fn bind_payload(
         index: index,
         value: value,
         slot: slot,
+        owned_str: false,
     });
     return;
 }
@@ -19080,7 +19376,17 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
     match (value) {
         case some(item) => {
             let ret = self.ret;
+            // Return expressions hand values to the caller and terminate:
+            // alias marking inside them skips release for this exit only
+            // instead of tainting the variable for later reassignments
+            // (v0.6.18).
+            self.return_escape_depth = self.return_escape_depth + 1;
+            self.return_skip_slots = [];
             match (self.lower_expr(item, some(ret))) {
+                case none => {
+                    self.return_escape_depth = self.return_escape_depth - 1;
+                    self.return_skip_slots = [];
+                }
                 case some(reg) => {
                     var skip_slot = -1;
                     var result = reg;
@@ -19200,8 +19506,43 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                                         match (self.lookup_var(
                                                 path.segments[0].name)) {
                                             case some(variable) => {
-                                                if (variable.owned_str) {
+                                                if (variable.owned_str
+                                                    && !variable.escaped
+                                                    && find_symbol_index(
+                                                        self.prescan_escaped,
+                                                        path.segments[0].name) < 0) {
                                                     skip_slot = variable.slot;
+                                                }
+                                            }
+                                            case none => {}
+                                        }
+                                    }
+                                }
+                                default => {}
+                            }
+                        }
+                        // `s.to_string()` on a `String` receiver is an
+                        // identity alias; an owned local transfers through it
+                        // like a direct path return (v0.6.18).
+                        if (skip_slot < 0) {
+                            match (item.kind) {
+                                case EMethod(receiver, method, args) => {
+                                    if (method.name == "to_string"
+                                        && args.len() == 0
+                                        && self.expr_is_string_ty(receiver)) {
+                                        match (direct_path_name(receiver)) {
+                                            case some(name) => {
+                                                match (self.lookup_var(name)) {
+                                                    case some(variable) => {
+                                                        if (variable.owned_str
+                                                            && !variable.escaped
+                                                            && find_symbol_index(
+                                                                self.prescan_escaped,
+                                                                name) < 0) {
+                                                            skip_slot = variable.slot;
+                                                        }
+                                                    }
+                                                    case none => {}
                                                 }
                                             }
                                             case none => {}
@@ -19215,15 +19556,24 @@ pub fn lower_return(self: &var Self, stmt: ast::Stmt, value: ast::Expr?) -> Unit
                             && !self.allocates_string(item)) {
                             self.mark_string_escape_aliases(item);
                         }
+                        // Every `String`-returning function hands the caller
+                        // an owned reference (v0.6.18): a borrowed return
+                        // adds one reference before the locals release.
+                        if (skip_slot < 0 && !self.fresh_string_expr(item)) {
+                            result = self.std_call_value("tess_str_retain",
+                                [result], mir::MirTy::MString);
+                        }
                     }
                     self.release_maps_for_return(skip_slot);
                     self.release_param_shells(skip_slot);
                     self.terminate(mir::MirTerm::TReturn(some(result)));
+                    self.return_escape_depth = self.return_escape_depth - 1;
+                    self.return_skip_slots = [];
                 }
-                case none => {}
             }
         }
         case none => {
+            self.return_skip_slots = [];
             self.release_maps_for_return(-1);
             self.release_param_shells(-1);
             self.terminate(mir::MirTerm::TReturn(none));

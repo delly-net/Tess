@@ -3866,6 +3866,27 @@ fn option_result_enum_base(ty: &MirTy) -> Option<&'static str> {
     None
 }
 
+/// True when `ty` is an `Option<String>` or `Result<String, _>` carrier
+/// (v0.6.18): the success payload (tag 0) is a `String` whose ownership is
+/// managed by the ok/some construction and match/?/unwrap extraction paths.
+fn is_option_result_string_ty(ty: &MirTy) -> bool {
+    let MirTy::Ptr(inner) = ty else {
+        return false;
+    };
+    let MirTy::Enum(name) = inner.as_ref() else {
+        return false;
+    };
+    let base = base_type_name(name);
+    if base != "Option" && base != "Result" {
+        return false;
+    }
+    type_name_generic_args(name)
+        .into_iter()
+        .next()
+        .map(|arg| arg.trim() == "string" || arg.trim() == "String")
+        .unwrap_or(false)
+}
+
 /// Root local name of a place expression (`s`, `s.inner`, `xs[i]`), used to
 /// mark escaped mutable struct bindings (v0.5 M23C thirty-eighth slice).
 fn root_path_name(expr: &Expr) -> Option<String> {
@@ -3940,16 +3961,12 @@ fn scan_escape_stmt(stmt: &Stmt, names: &mut HashSet<String>) {
                 scan_escape_block(&arm.body, names);
             }
         }
-        Stmt::Return(item) => {
-            if let Some(expr) = &item.value {
-                let direct = matches!(&expr.kind, ExprKind::Path(_))
-                    || matches!(&expr.kind, ExprKind::Paren(inner)
-                        if matches!(&inner.kind, ExprKind::Path(_)));
-                if !direct {
-                    scan_escape_expr(expr, true, names);
-                }
-            }
-        }
+        // A `return` exits the function, so an alias handed to the caller
+        // (direct path, `ok(buf)` payload, call argument) cannot outlive a
+        // loop back-edge: the return lowering records the involved owned
+        // `String` slots in `return_skip_slots` for that exit only and leaves
+        // reassignment releases in the rest of the body intact (v0.6.18).
+        Stmt::Return(_) => {}
         Stmt::Block(block) => scan_escape_block(block, names),
         Stmt::Break(_) | Stmt::Continue(_) => {}
     }
@@ -4436,6 +4453,16 @@ struct Lowerer<'a> {
     /// body; their reassignment keeps the old value (leak-safe) because a
     /// later alias can outlive a loop back-edge (v0.6.16).
     string_prescan_escaped: HashSet<String>,
+    /// Nesting depth of `return` expression lowering (v0.6.18). Inside a
+    /// return expression an owned `String` local is not marked escaped
+    /// stickily: its slot is recorded in `return_skip_slots` so only this
+    /// return skips releasing it (transfer or alias hand-off), leaving later
+    /// reassignments in the same function free to release old values.
+    return_escape_depth: usize,
+    /// Owned `String` local slots referenced by the current `return`
+    /// expression in an aliasing position; `release_strings_for_return` skips
+    /// them (v0.6.18).
+    return_skip_slots: Vec<SlotId>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4497,6 +4524,8 @@ fn lower_function(
         suppress_nested_escape: false,
         capture_payload_enum: false,
         string_prescan_escaped: HashSet::new(),
+        return_escape_depth: 0,
+        return_skip_slots: Vec::new(),
         captured_payload_enum: None,
     };
 
@@ -4628,6 +4657,8 @@ fn lower_test(
         suppress_nested_escape: false,
         capture_payload_enum: false,
         string_prescan_escaped: HashSet::new(),
+        return_escape_depth: 0,
+        return_skip_slots: Vec::new(),
         captured_payload_enum: None,
     };
     lowerer.emit(MirInstr::SourceLoc { span: test.span });
@@ -4989,6 +5020,8 @@ impl<'a> Lowerer<'a> {
             suppress_nested_escape: false,
             capture_payload_enum: false,
             string_prescan_escaped: HashSet::new(),
+            return_escape_depth: 0,
+            return_skip_slots: Vec::new(),
             captured_payload_enum: None,
         }
     }
@@ -5983,6 +6016,8 @@ impl<'a> Lowerer<'a> {
             suppress_nested_escape: false,
             capture_payload_enum: false,
             string_prescan_escaped: HashSet::new(),
+            return_escape_depth: 0,
+            return_skip_slots: Vec::new(),
             captured_payload_enum: None,
         };
         // Lambda array value parameters are cloned and owned like ordinary
@@ -6995,7 +7030,21 @@ impl<'a> Lowerer<'a> {
                 match &item.value {
                     Some(expr) => {
                         let hint = self.function.ret.clone();
-                        let mut value = self.lower_expr(expr, Some(&hint))?;
+                        // Return expressions hand values to the caller and
+                        // terminate: alias marking inside them skips release
+                        // for this exit only instead of tainting the variable
+                        // for later reassignments (v0.6.18).
+                        self.return_escape_depth += 1;
+                        self.return_skip_slots.clear();
+                        let lowered = self.lower_expr(expr, Some(&hint));
+                        let mut value = match lowered {
+                            Ok(value) => value,
+                            Err(diagnostic) => {
+                                self.return_escape_depth -= 1;
+                                self.return_skip_slots.clear();
+                                return Err(diagnostic);
+                            }
+                        };
                         let mut skip_slot = None;
                         // Returning a direct object local transfers its heap
                         // block to the caller; a field/index projection yields
@@ -7094,8 +7143,42 @@ impl<'a> Lowerer<'a> {
                                     if let Some(info) =
                                         self.lookup_var(&path.segments[0].name)
                                     {
-                                        if info.owned_str && skip_slot.is_none() {
+                                        if info.owned_str
+                                            && !info.escaped
+                                            && !self.string_prescan_escaped
+                                                .contains(&path.segments[0].name)
+                                            && skip_slot.is_none()
+                                        {
                                             skip_slot = Some(info.slot);
+                                        }
+                                    }
+                                }
+                            }
+                            // `s.to_string()` on a `String` receiver is an
+                            // identity alias; an owned local transfers through
+                            // it like a direct path return (v0.6.18).
+                            if skip_slot.is_none() {
+                                if let ExprKind::MethodCall {
+                                    receiver,
+                                    method,
+                                    args,
+                                } = &expr.kind
+                                {
+                                    if method.name == "to_string"
+                                        && args.is_empty()
+                                        && self.expr_ty(receiver, None)
+                                            == Some(MirTy::String)
+                                    {
+                                        if let Some(name) = direct_path_name(receiver) {
+                                            if let Some(info) = self.lookup_var(&name) {
+                                                if info.owned_str
+                                                    && !info.escaped
+                                                    && !self.string_prescan_escaped
+                                                        .contains(&name)
+                                                {
+                                                    skip_slot = Some(info.slot);
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -7105,14 +7188,27 @@ impl<'a> Lowerer<'a> {
                             {
                                 self.mark_string_escape_aliases(expr);
                             }
+                            // Every `String`-returning function hands the caller
+                            // an owned reference (v0.6.18): a borrowed return
+                            // adds one reference before the locals release.
+                            if skip_slot.is_none() && !self.fresh_string_expr(expr) {
+                                value = self.call_value(
+                                    "tess_str_retain",
+                                    vec![value],
+                                    MirTy::String,
+                                );
+                            }
                         }
                         self.release_strings_for_return(skip_slot);
                         self.release_aggs_for_return(skip_slot);
                         self.release_maps_for_return(skip_slot);
                         self.release_param_shells(skip_slot);
                         self.terminate(Terminator::Return(Some(value)));
+                        self.return_escape_depth -= 1;
+                        self.return_skip_slots.clear();
                     }
                     None => {
+                        self.return_skip_slots.clear();
                         self.release_strings_for_return(None);
                         self.release_aggs_for_return(None);
                         self.release_maps_for_return(None);
@@ -8005,6 +8101,23 @@ impl<'a> Lowerer<'a> {
             .expr_ty(&item.scrutinee, None)
             .ok_or_else(|| Diagnostic::error("E4008", "unknown match value type", item.span))?;
         let scrutinee_ast_ty = self.table.get(&item.scrutinee);
+        // An `Option<String>`/`Result<String, _>` scrutinee backed by an owned
+        // enum block transfers its success `String` payload to the extracted
+        // arm binding (v0.6.18).
+        let scrutinee_string_carrier_owned = is_option_result_string_ty(&scrutinee_ty)
+            && (self.fresh_object_expr(&item.scrutinee)
+                || self.carrier_path_owned(&item.scrutinee));
+        // Extracting from a named owned carrier variable keeps the variable
+        // (and its block) alive: retain the payload so repeated matches and
+        // the variable's later uses stay valid (v0.6.18).
+        let scrutinee_string_carrier_retain = is_option_result_string_ty(&scrutinee_ty)
+            && !self.fresh_object_expr(&item.scrutinee)
+            && self.carrier_path_owned(&item.scrutinee);
+        // A temporary fresh `Option`/`Result` enum block only supplies the
+        // tag test and payload copy for this match; free it once the matched
+        // arm has extracted its payload bindings (v0.6.18).
+        let free_match_scrutinee = option_result_enum_base(&scrutinee_ty).is_some()
+            && self.fresh_object_expr(&item.scrutinee);
         // Payload bindings alias nested objects owned by the scrutinee; drop
         // only the payload slot subtrees bound by arm patterns (v0.5 M23C
         // 49th/56th slices).
@@ -8025,7 +8138,7 @@ impl<'a> Lowerer<'a> {
             } else {
                 Some(self.new_block())
             };
-            let mut payload_bindings: Vec<(String, MirTy, u32, VReg, Option<SlotId>)> =
+            let mut payload_bindings: Vec<(String, MirTy, u32, VReg, Option<SlotId>, bool)> =
                 Vec::new();
             let mut nested_chain: Option<(Vec<Pattern>, Vec<MirTy>)> = None;
 
@@ -8162,6 +8275,12 @@ impl<'a> Lowerer<'a> {
                                             payload_index as u32,
                                             scrutinee,
                                             None,
+                                            scrutinee_string_carrier_owned
+                                                && tag_value == 0
+                                                && matches!(
+                                                    payload_types[payload_index],
+                                                    MirTy::String
+                                                ),
                                         )),
                                         PatternKind::Wildcard => {}
                                         _ => {
@@ -8235,17 +8354,32 @@ impl<'a> Lowerer<'a> {
 
             self.switch_to(body_block);
             self.push_scope();
-            for (binding, ty, payload_index, payload_source, prebound) in payload_bindings {
+            for (
+                binding,
+                ty,
+                payload_index,
+                payload_source,
+                prebound,
+                owned_str_payload,
+            ) in payload_bindings
+            {
                 let slot = match prebound {
                     Some(slot) => slot,
                     None => {
-                        let value = self.temp();
+                        let mut value = self.temp();
                         self.emit(MirInstr::EnumPayload {
                             dst: value,
                             ty: ty.clone(),
                             value: payload_source,
                             index: payload_index,
                         });
+                        if owned_str_payload && scrutinee_string_carrier_retain {
+                            value = self.call_value(
+                                "tess_str_retain",
+                                vec![value],
+                                MirTy::String,
+                            );
+                        }
                         let slot = self.alloc_user_slot(ty.clone(), binding.clone());
                         let address = self.emit_stack_addr(slot, ty.clone(), arm.span);
                         self.emit(MirInstr::Store {
@@ -8289,9 +8423,17 @@ impl<'a> Lowerer<'a> {
                         owned_obj: false,
                         owned_shell: false,
                         nested_owned: false,
-                        owned_str: false,
+                        owned_str: owned_str_payload,
                     },
                 );
+                if owned_str_payload {
+                    if let Some(frame) = self.scope_frames.last_mut() {
+                        frame.strings.push(StrBinding {
+                            slot,
+                            escaped: false,
+                        });
+                    }
+                }
                 if owned_map {
                     if let Some(frame) = self.scope_frames.last_mut() {
                         frame.maps.push((slot, ty.clone()));
@@ -8308,6 +8450,9 @@ impl<'a> Lowerer<'a> {
                         Vec::new(),
                     );
                 }
+            }
+            if free_match_scrutinee {
+                self.call_void("tess_free", vec![scrutinee]);
             }
             self.control_depths.push(self.scopes.len());
             self.lower_block(&arm.body, true)?;
@@ -8374,7 +8519,7 @@ impl<'a> Lowerer<'a> {
         index: u32,
         value: VReg,
         span: Span,
-        bindings: &mut Vec<(String, MirTy, u32, VReg, Option<SlotId>)>,
+        bindings: &mut Vec<(String, MirTy, u32, VReg, Option<SlotId>, bool)>,
     ) -> Result<(), Diagnostic> {
         let payload = self.temp();
         self.emit(MirInstr::EnumPayload {
@@ -8390,7 +8535,7 @@ impl<'a> Lowerer<'a> {
             ptr: address,
             value: payload,
         });
-        bindings.push((name.to_string(), ty.clone(), index, value, Some(slot)));
+        bindings.push((name.to_string(), ty.clone(), index, value, Some(slot), false));
         Ok(())
     }
 
@@ -8405,7 +8550,7 @@ impl<'a> Lowerer<'a> {
         payload_types: &[MirTy],
         success: BlockId,
         fail: BlockId,
-        bindings: &mut Vec<(String, MirTy, u32, VReg, Option<SlotId>)>,
+        bindings: &mut Vec<(String, MirTy, u32, VReg, Option<SlotId>, bool)>,
     ) -> Result<(), Diagnostic> {
         for (payload_index, arg) in arg_patterns.iter().enumerate() {
             if self.pattern_is_nested(arg, &payload_types[payload_index]) {
@@ -8472,7 +8617,7 @@ impl<'a> Lowerer<'a> {
         pattern: &Pattern,
         success: BlockId,
         fail: BlockId,
-        bindings: &mut Vec<(String, MirTy, u32, VReg, Option<SlotId>)>,
+        bindings: &mut Vec<(String, MirTy, u32, VReg, Option<SlotId>, bool)>,
     ) -> Result<(), Diagnostic> {
         let PatternKind::Variant { name, args } = &pattern.kind else {
             return Err(Diagnostic::error(
@@ -9159,6 +9304,21 @@ impl<'a> Lowerer<'a> {
         for arg in args {
             lowered_args.push(self.lower_expr(arg, None)?);
         }
+        // A `some`/`ok` constructor owns its `String` payload (v0.6.18):
+        // capture whether the argument transfers an already-owned reference
+        // before escape marking below taints the local.
+        let mut string_ctor_payload = false;
+        let mut string_ctor_transfer = false;
+        if let ExprKind::Path(path) = &callee.kind {
+            if path.segments.len() == 1
+                && matches!(path.segments[0].name.as_str(), "some" | "ok")
+                && args.len() == 1
+                && self.expr_ty(&args[0], None) == Some(MirTy::String)
+            {
+                string_ctor_payload = true;
+                string_ctor_transfer = self.string_arg_owned_transfer(&args[0]);
+            }
+        }
         // User calls borrow their arguments; a mutable struct source may be
         // stored by the callee, so its snapshot must not be released. An
         // aggregate array may be copied or returned by the callee, so it
@@ -9215,6 +9375,17 @@ impl<'a> Lowerer<'a> {
                             self.mark_array_escape(arg);
                         }
                         self.retain_carried_args(args, &mut lowered_args);
+                        // A borrowed `String` payload gains its own reference
+                        // so every `some`/`ok` carrier hands out owned
+                        // payloads (v0.6.18); an already-owned argument moves.
+                        if tag == 0 && string_ctor_payload && !string_ctor_transfer {
+                            let kept = self.call_value(
+                                "tess_str_retain",
+                                vec![lowered_args[0]],
+                                MirTy::String,
+                            );
+                            lowered_args[0] = kept;
+                        }
                         let dst = self.temp();
                         self.emit(MirInstr::EnumNew {
                             dst,
@@ -10510,7 +10681,23 @@ impl<'a> Lowerer<'a> {
             ExprKind::Binary {
                 op: BinaryOp::Add, ..
             } => self.expr_ty(expr, None) == Some(MirTy::String),
-            ExprKind::Call { callee, args } => self.fresh_string_call(callee, args),
+            ExprKind::Call { callee, args } => {
+                // Every `String`-returning function hands the caller an owned
+                // reference (fresh values transfer, borrowed returns retain at
+                // the return, v0.6.18), so a typed direct call is fresh. The
+                // single-hole `format("{}", s)` is the exception: it reuses
+                // the hole value and stays governed by `format_result_fresh`.
+                if let ExprKind::Path(path) = &callee.kind {
+                    let is_format = path.segments.len() == 1
+                        && path.segments[0].name == "format";
+                    if !is_format
+                        && self.expr_ty(expr, None) == Some(MirTy::String)
+                    {
+                        return true;
+                    }
+                }
+                self.fresh_string_call(callee, args)
+            }
             ExprKind::MethodCall {
                 receiver,
                 method,
@@ -10521,7 +10708,14 @@ impl<'a> Lowerer<'a> {
                 }
                 match method.name.as_str() {
                     "trim" | "to_upper" | "to_lower" if args.is_empty() => {
-                        self.expr_ty(receiver, None) == Some(MirTy::String)
+                        if self.expr_ty(receiver, None) == Some(MirTy::String) {
+                            true
+                        } else {
+                            self.user_method_returns_string(
+                                receiver,
+                                &method.name,
+                            )
+                        }
                     }
                     "to_string" if args.is_empty() => {
                         match self.expr_ty(receiver, None) {
@@ -10534,11 +10728,162 @@ impl<'a> Lowerer<'a> {
                             None => false,
                         }
                     }
-                    _ => false,
+                    "unwrap" | "unwrap_err" if args.is_empty() => {
+                        self.fresh_string_payload_owned(expr)
+                    }
+                    _ => self.user_method_returns_string(receiver, &method.name),
                 }
+            }
+            ExprKind::Try(_) => self.fresh_string_payload_owned(expr),
+            _ => false,
+        }
+    }
+
+    /// True when `expr` extracts an owned `String` payload from a fresh
+    /// `Option<String>`/`Result<String, _>` carrier (`?` or `unwrap`,
+    /// v0.6.18).
+    fn fresh_string_payload_owned(&self, expr: &Expr) -> bool {
+        if self.expr_ty(expr, None) != Some(MirTy::String) {
+            return false;
+        }
+        match &expr.kind {
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } if args.is_empty() && method.name == "unwrap" => {
+                self.fresh_string_carrier_owned(receiver)
+            }
+            ExprKind::Try(inner) => self.fresh_string_carrier_owned(inner),
+            ExprKind::Paren(inner) => {
+                self.fresh_string_payload_owned(inner)
             }
             _ => false,
         }
+    }
+
+    /// True when `expr` is a temporary fresh `Option<String>`/
+    /// `Result<String, _>` value whose enum block is discarded after the
+    /// extraction: its success payload is an owned `String` reference
+    /// transferred to the extractor (`?`/`unwrap`, v0.6.18). Named carrier
+    /// variables stay borrowed here; `match` extraction retains instead.
+    fn fresh_string_carrier_owned(&self, expr: &Expr) -> bool {
+        let Some(ty) = self.expr_ty(expr, None) else {
+            return false;
+        };
+        if !is_option_result_string_ty(&ty) {
+            return false;
+        }
+        match &expr.kind {
+            ExprKind::Paren(inner) => {
+                self.fresh_string_carrier_owned(inner)
+            }
+            _ => self.fresh_object_expr(expr),
+        }
+    }
+
+    /// True when `expr` is the `Option`/`Result` carrier path/local owned by
+    /// this binding (fresh object initializer, v0.6.18).
+    fn carrier_path_owned(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.carrier_path_owned(inner),
+            ExprKind::Path(path) if path.segments.len() == 1 => self
+                .lookup_var(&path.segments[0].name)
+                .map(|info| info.owned_obj)
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// True when a user `impl` method call yields a `String` (v0.6.18):
+    /// every `String`-returning method normalizes its returns to owned
+    /// references like free functions.
+    fn user_method_returns_string(
+        &self,
+        receiver: &Expr,
+        method: &str,
+    ) -> bool {
+        if matches!(&receiver.kind, ExprKind::SelfExpr) {
+            if let Some(self_type) = &self.self_type {
+                if self
+                    .decls
+                    .method_returns
+                    .contains_key(&format!("{self_type}::{method}"))
+                {
+                    return true;
+                }
+                let base = base_type_name(self_type);
+                if self
+                    .decls
+                    .method_returns
+                    .contains_key(&format!("{base}::{method}"))
+                {
+                    return true;
+                }
+            }
+        }
+        for ty in [
+            self.expr_ty(receiver, None),
+            self.actual_ty(receiver),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let name = render_mir_ty_name(&ty);
+            if self
+                .decls
+                .method_returns
+                .contains_key(&format!("{name}::{method}"))
+            {
+                return true;
+            }
+            let base = base_type_name(&name);
+            if self
+                .decls
+                .method_returns
+                .contains_key(&format!("{base}::{method}"))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True when a `String` constructor argument already transfers an owned
+    /// reference (`some`/`ok` payload normalization, v0.6.18).
+    fn string_arg_owned_transfer(&self, arg: &Expr) -> bool {
+        if self.fresh_string_expr(arg) {
+            return true;
+        }
+        let mut path = direct_path_name(arg);
+        if path.is_none() {
+            if let ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } = &arg.kind
+            {
+                if method.name == "to_string"
+                    && args.is_empty()
+                    && self.expr_ty(receiver, None) == Some(MirTy::String)
+                {
+                    path = direct_path_name(receiver);
+                }
+            }
+        }
+        if let Some(name) = path {
+            if let Some(info) = self.lookup_var(&name) {
+                // Moving a named local's reference is only safe in a terminal
+                // `return` expression (the function exits afterwards); a
+                // non-return constructor retains so later uses of the local
+                // cannot dangle when the payload is released (v0.6.18).
+                return self.return_escape_depth > 0
+                    && info.owned_str
+                    && !info.escaped
+                    && !self.string_prescan_escaped.contains(&name);
+            }
+        }
+        false
     }
 
     /// True when a call expression produces a freshly allocated `String`
@@ -10836,17 +11181,30 @@ impl<'a> Lowerer<'a> {
         let Some(name) = direct_path_name(expr) else {
             return;
         };
+        let in_return = self.return_escape_depth > 0;
         let mut slot = None;
         for scope in self.scopes.iter_mut().rev() {
             if let Some(info) = scope.get_mut(&name) {
                 if info.owned_str && !info.escaped {
-                    info.escaped = true;
-                    slot = Some(info.slot);
+                    if in_return {
+                        // Terminal transfer/alias hand-off: skip releasing
+                        // this slot at the current return only (v0.6.18).
+                        slot = Some(info.slot);
+                    } else {
+                        info.escaped = true;
+                        slot = Some(info.slot);
+                    }
                 }
                 break;
             }
         }
         if let Some(slot) = slot {
+            if in_return {
+                if !self.return_skip_slots.contains(&slot) {
+                    self.return_skip_slots.push(slot);
+                }
+                return;
+            }
             for frame in self.scope_frames.iter_mut().rev() {
                 if let Some(binding) =
                     frame.strings.iter_mut().find(|b| b.slot == slot)
@@ -12960,7 +13318,10 @@ impl<'a> Lowerer<'a> {
             .iter()
             .rev()
             .flat_map(|frame| frame.strings.iter().rev().cloned())
-            .filter(|binding| Some(binding.slot) != skip_slot)
+            .filter(|binding| {
+                Some(binding.slot) != skip_slot
+                    && !self.return_skip_slots.contains(&binding.slot)
+            })
             .collect();
         for binding in &strings {
             if !binding.escaped {

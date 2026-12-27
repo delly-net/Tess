@@ -21383,6 +21383,22 @@ fn string_reclaim_memory_fixture() -> PathBuf {
         .join("string_reclaim_memory.tess")
 }
 
+fn string_fn_return_reclaim_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("string_fn_return_reclaim.tess")
+}
+
+fn string_fn_return_reclaim_memory_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("m23c")
+        .join("string_fn_return_reclaim_memory.tess")
+}
+
 const STRING_RECLAIM_OUTPUT: &str = "v=012 eq=true\n";
 
 #[test]
@@ -21453,4 +21469,79 @@ fn bootstrap_string_reclaim_releases_under_memory_cap() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "2208890\n");
+}
+
+const STRING_FN_RETURN_RECLAIM_OUTPUT: &str =
+    "012345678|ababab|012345678|abab|abab|xy|xy\n";
+
+#[test]
+fn bootstrap_string_fn_return_reclaim_mir_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("string-fn-return-reclaim-mir");
+    let source = string_fn_return_reclaim_fixture();
+    let actual = emit_mir_with(compiler, &source, &dir, "boot");
+    let expected = emit_mir_with(Path::new(env!("CARGO_BIN_EXE_tessrc")), &source, &dir, "ref");
+    assert_eq!(
+        actual, expected,
+        "bootstrap MIR differs for the String return reclamation fixture"
+    );
+    assert!(
+        actual.contains("tess_str_retain"),
+        "String return normalization must emit tess_str_retain for borrowed returns"
+    );
+}
+
+#[test]
+fn bootstrap_string_fn_return_reclaim_asm_matches_reference() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("string-fn-return-reclaim-asm");
+    let source = string_fn_return_reclaim_fixture();
+    let actual = emit_asm_with(compiler, &source, &dir, "boot");
+    let expected = reference_asm(&source);
+    assert_eq!(
+        actual, expected,
+        "bootstrap assembly differs for the String return reclamation fixture"
+    );
+}
+
+#[test]
+fn bootstrap_string_fn_return_reclaim_runs() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("string-fn-return-reclaim-run");
+    let source = string_fn_return_reclaim_fixture();
+    let app = dir.join("app");
+    let stdout = build_and_run_bootstrap(compiler, &source, &app);
+    assert_eq!(stdout, STRING_FN_RETURN_RECLAIM_OUTPUT);
+}
+
+#[test]
+fn bootstrap_string_fn_return_reclaim_releases_under_memory_cap() {
+    let compiler = bootstrap_compiler();
+    let dir = temp_dir("string-fn-return-reclaim-memory");
+    let source = string_fn_return_reclaim_memory_fixture();
+    let app = dir.join("app");
+    let build = Command::new(compiler)
+        .arg("build")
+        .arg("-o")
+        .arg(&app)
+        .arg(&source)
+        .env("PATH", "")
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("run bootstrap build");
+    assert!(
+        build.status.success(),
+        "bootstrap build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let mut command = Command::new(&app);
+    let output = memguard::output_limited(&mut command, 128).expect("run limited app");
+    assert!(
+        output.status.success(),
+        "memory-capped run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "202000000\n");
 }

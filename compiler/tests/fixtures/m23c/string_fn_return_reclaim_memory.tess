@@ -1,0 +1,53 @@
+// v0.6.18: each round calls a `String`-returning helper (owned call result),
+// reassigns `buf = buf + piece` in a function whose `return ok(buf)` terminal
+// escape must not suppress reassignment release, and matches a
+// `Result<String, _>` carrier payload. Without the new reclamation 20,000
+// rounds retain far more than 128 MiB.
+fn build_chunk(n: Int) -> String {
+    return format("{}", n % 10);
+}
+
+fn decode_loop(n: Int) -> String {
+    var out: String = "";
+    var i: Int = 0;
+    while (i < 100) {
+        out = out + build_chunk(n + i);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn read_like(round: Int) -> Result<String, String> {
+    var buf: String = "";
+    let piece: String = decode_loop(round);
+    var i: Int = 0;
+    while (true) {
+        if (i >= 100) {
+            return ok(buf);
+        }
+        if (round < 0) {
+            return err("bad");
+        }
+        buf = buf + piece;
+        i += 1;
+    }
+    return ok(buf);
+}
+
+fn main() -> Unit {
+    var total: Int = 0;
+    var round: Int = 0;
+    while (round < 20000) {
+        let s: String = decode_loop(round);
+        total = total + s.len();
+        match (read_like(round)) {
+            case ok(v) => {
+                total = total + v.len();
+            }
+            case err(_) => {}
+        }
+        round += 1;
+    }
+    print(format("{}\n", total));
+    return;
+}

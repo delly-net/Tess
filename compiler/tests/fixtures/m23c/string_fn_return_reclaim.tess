@@ -1,0 +1,87 @@
+// v0.6.18: user functions returning `String` hand the caller an owned
+// reference; `Result<String, _>`/`Option<String>` success payloads are owned
+// by the carrier and released after `match` extraction; terminal return
+// escapes no longer suppress reassignment releases in early-return functions.
+fn build(n: Int) -> String {
+    var out: String = "";
+    var chunk: String = "";
+    var i: Int = 0;
+    while (i < n) {
+        chunk = chunk + format("{}", i % 10);
+        i = i + 1;
+        if (i % 4 == 0) {
+            out = out + chunk;
+            chunk = "";
+        }
+    }
+    if (chunk.len() > 0) {
+        out = out + chunk;
+    }
+    return out;
+}
+
+fn read_like(n: Int, fail: Bool) -> Result<String, String> {
+    var buf: String = "";
+    var i: Int = 0;
+    while (true) {
+        if (fail) {
+            if (buf.len() > 0) {
+                return ok(buf);
+            }
+            return err("closed");
+        }
+        if (i >= n) {
+            return ok(buf);
+        }
+        buf = buf + "ab";
+        i += 1;
+    }
+    return ok(buf);
+}
+
+fn borrowed_id(s: String) -> String {
+    return s.to_string();
+}
+
+fn safe_read(n: Int) -> String {
+    match (read_like(n, false)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return "";
+        }
+    }
+}
+
+fn main() -> Unit {
+    let a: String = build(9);
+    let b: String = safe_read(3);
+    let c: String = borrowed_id(a);
+    let r = read_like(2, false);
+    match (r) {
+        case ok(v) => {
+            print(format("{}|{}|{}|{}", a, b, c, v));
+        }
+        case err(_) => {}
+    }
+    // Re-matching the same named carrier keeps its payload valid; the
+    // extracted binding owns a retained reference.
+    match (r) {
+        case ok(v) => {
+            print(format("|{}", v));
+        }
+        case err(_) => {}
+    }
+    // A local moved into a non-terminal carrier stays usable afterwards.
+    let s: String = "x" + "y";
+    let w: Result<String, String> = ok(s);
+    match (w) {
+        case ok(v) => {
+            print(format("|{}", v));
+        }
+        case err(_) => {}
+    }
+    print(format("|{}\n", s));
+    return;
+}
