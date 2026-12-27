@@ -255,6 +255,24 @@ pub enum EncOperand {
     EInd(Int, Int),
 }
 
+/// Reusable operand buffer for the single-pass encoder line loop (v0.6.20).
+/// Slots are overwritten in place; the array is never shrunk, which avoids the
+/// per-instruction `pop()` calls that each allocated an `Option` block.
+pub struct OpBuffer {
+    pub var items: [EncOperand],
+    pub var count: Int,
+}
+
+pub fn opbuf_push(buffer: &var OpBuffer, value: EncOperand) -> Unit {
+    if (buffer.count < buffer.items.len()) {
+        buffer.items.set(buffer.count, value);
+    } else {
+        buffer.items.push(value);
+    }
+    buffer.count = buffer.count + 1;
+    return;
+}
+
 /// A parsed memory operand; `-1` marks an absent base/index register and an
 /// empty `rip` marks a non-RIP-relative form.
 pub struct EncMem {
@@ -846,7 +864,7 @@ pub fn parse_register_range(text: String, start0: Int, end0: Int) -> EncReg? {
     return some(EncReg { number: packed & 255, width: packed >> 8 });
 }
 
-pub fn parse_memory_range(text: String, start: Int, end: Int) -> EncOperandResult {
+pub fn parse_memory_into(text: String, start: Int, end: Int, out: &var OpBuffer) -> String {
     var open = -1;
     var close = -1;
     var i = start;
@@ -861,7 +879,7 @@ pub fn parse_memory_range(text: String, start: Int, end: Int) -> EncOperandResul
         i = i + 1;
     }
     if (open < 0 || close < open) {
-        return operand_error("bad memory operand `" + substring(text, start, end) + "`");
+        return ("bad memory operand `" + substring(text, start, end) + "`");
     }
 
     let disp_start = range_trim_start(text, start, open);
@@ -897,7 +915,7 @@ pub fn parse_memory_range(text: String, start: Int, end: Int) -> EncOperandResul
                 p2s = piece;
                 p2e = i;
             } else {
-                return operand_error("bad memory operand `"
+                return ("bad memory operand `"
                     + substring(text, start, end) + "`");
             }
             part_count = part_count + 1;
@@ -915,7 +933,7 @@ pub fn parse_memory_range(text: String, start: Int, end: Int) -> EncOperandResul
         p3s = piece;
         p3e = inner_end;
     } else {
-        return operand_error("bad memory operand `" + substring(text, start, end) + "`");
+        return ("bad memory operand `" + substring(text, start, end) + "`");
     }
 
     let base_start = range_trim_start(text, p1s, p1e);
@@ -940,16 +958,17 @@ pub fn parse_memory_range(text: String, start: Int, end: Int) -> EncOperandResul
     var mem = EncMem { disp: 0, base: -1, index: -1, scale: 1, rip: "" };
     if (range_equals(text, base_start, base_end, "%rip")) {
         if (disp_start >= disp_end) {
-            return operand_error("`(%rip)` requires a symbol");
+            return ("`(%rip)` requires a symbol");
         }
         mem.rip = substring(text, disp_start, disp_end);
-        return operand_value(EncOperand::EM(mem));
+        opbuf_push(out, EncOperand::EM(mem));
+        return "";
     }
     if (disp_start < disp_end) {
         match (parse_int_range(text, disp_start, disp_end)) {
             case some(value) => { mem.disp = value; }
             case none => {
-                return operand_error("bad displacement `"
+                return ("bad displacement `"
                     + substring(text, disp_start, disp_end) + "`");
             }
         }
@@ -959,11 +978,11 @@ pub fn parse_memory_range(text: String, start: Int, end: Int) -> EncOperandResul
         if (packed >= 0) {
             let reg_width = packed >> 8;
             if (reg_width == 0) {
-                return operand_error("xmm cannot be a base register");
+                return ("xmm cannot be a base register");
             }
             mem.base = packed & 255;
         } else {
-            return operand_error("bad base register `"
+            return ("bad base register `"
                 + substring(text, base_start, base_end) + "`");
         }
     }
@@ -972,11 +991,11 @@ pub fn parse_memory_range(text: String, start: Int, end: Int) -> EncOperandResul
         if (packed >= 0) {
             let reg_width = packed >> 8;
             if (reg_width == 0) {
-                return operand_error("xmm cannot be an index register");
+                return ("xmm cannot be an index register");
             }
             mem.index = packed & 255;
         } else {
-            return operand_error("bad index register `"
+            return ("bad index register `"
                 + substring(text, index_start, index_end) + "`");
         }
     }
@@ -984,50 +1003,54 @@ pub fn parse_memory_range(text: String, start: Int, end: Int) -> EncOperandResul
         match (parse_int_range(text, scale_start, scale_end)) {
             case some(value) => {
                 if (value != 1 && value != 2 && value != 4 && value != 8) {
-                    return operand_error("invalid scale "
+                    return ("invalid scale "
                         + substring(text, scale_start, scale_end));
                 }
                 mem.scale = value;
             }
             case none => {
-                return operand_error("bad scale `"
+                return ("bad scale `"
                     + substring(text, scale_start, scale_end) + "`");
             }
         }
     }
-    return operand_value(EncOperand::EM(mem));
+    opbuf_push(out, EncOperand::EM(mem));
+        return "";
 }
 
-pub fn parse_operand_range(text: String, start0: Int, end0: Int) -> EncOperandResult {
+pub fn parse_operand_into(text: String, start0: Int, end0: Int, out: &var OpBuffer) -> String {
     let start = range_trim_start(text, start0, end0);
     let end = range_trim_end(text, start, end0);
     if (start >= end) {
-        return operand_error("empty operand");
+        return ("empty operand");
     }
     let first = byte_of(text, start);
     if (first == 42) {
         let packed = parse_register_packed(text, start + 1, end);
         if (packed >= 0) {
-            return operand_value(EncOperand::EInd(packed & 255, packed >> 8));
+            opbuf_push(out, EncOperand::EInd(packed & 255, packed >> 8));
+            return "";
         }
-        return operand_error("bad indirect register `" + substring(text, start, end) + "`");
+        return ("bad indirect register `" + substring(text, start, end) + "`");
     }
     if (first == 36) {
         match (parse_int_range(text, start + 1, end)) {
             case some(value) => {
-                return operand_value(EncOperand::EI(value));
+                opbuf_push(out, EncOperand::EI(value));
+                return "";
             }
             case none => {
-                return operand_error("bad immediate `" + substring(text, start, end) + "`");
+                return ("bad immediate `" + substring(text, start, end) + "`");
             }
         }
     }
     if (first == 37) {
         let packed = parse_register_packed(text, start, end);
         if (packed >= 0) {
-            return operand_value(EncOperand::ER(packed & 255, packed >> 8));
+            opbuf_push(out, EncOperand::ER(packed & 255, packed >> 8));
+            return "";
         }
-        return operand_error("bad register `" + substring(text, start, end) + "`");
+        return ("bad register `" + substring(text, start, end) + "`");
     }
     var has_open = false;
     var i = start;
@@ -1039,9 +1062,30 @@ pub fn parse_operand_range(text: String, start0: Int, end0: Int) -> EncOperandRe
         i = i + 1;
     }
     if (has_open) {
-        return parse_memory_range(text, start, end);
+        return parse_memory_into(text, start, end, out);
     }
-    return operand_value(EncOperand::EL(substring(text, start, end)));
+    opbuf_push(out, EncOperand::EL(substring(text, start, end)));
+    return "";
+}
+
+
+/// Legacy wrapper returning an `EncOperandResult` (used by `parse_asm`).
+pub fn parse_memory_range(text: String, start: Int, end: Int) -> EncOperandResult {
+    var out = OpBuffer { items: [], count: 0 };
+    let parse_err = parse_memory_into(text, start, end, &var out);
+    if (parse_err != "") {
+        return operand_error(parse_err);
+    }
+    return operand_value(out.items[0]);
+}
+
+pub fn parse_operand_range(text: String, start0: Int, end0: Int) -> EncOperandResult {
+    var out = OpBuffer { items: [], count: 0 };
+    let parse_err = parse_operand_into(text, start0, end0, &var out);
+    if (parse_err != "") {
+        return operand_error(parse_err);
+    }
+    return operand_value(out.items[0]);
 }
 
 pub fn parse_operands_range(text: String, start0: Int, end0: Int) -> [EncOperandResult] {
@@ -1079,8 +1123,9 @@ pub fn parse_operands_into(
     text: String,
     start0: Int,
     end0: Int,
-    out: &var [EncOperand],
+    out: &var OpBuffer,
 ) -> String {
+    out.count = 0;
     let start = range_trim_start(text, start0, end0);
     let end = range_trim_end(text, start, end0);
     if (start >= end) {
@@ -1098,21 +1143,15 @@ pub fn parse_operands_into(
                 depth = depth - 1;
             }
         } else if (byte == 44 && depth == 0) {
-            let res = parse_operand_range(text, piece, i);
-            if (res.error != "") {
-                return res.error;
+            let parse_err = parse_operand_into(text, piece, i, out);
+            if (parse_err != "") {
+                return parse_err;
             }
-            out.push(res.operand);
             piece = i + 1;
         }
         i = i + 1;
     }
-    let last = parse_operand_range(text, piece, end);
-    if (last.error != "") {
-        return last.error;
-    }
-    out.push(last.operand);
-    return "";
+    return parse_operand_into(text, piece, end, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -1381,46 +1420,45 @@ pub fn modrm(bytes: &var [UInt8], mode: Int, reg: Int, rm: Int) -> Unit {
     return;
 }
 
-pub fn operand_gpr(operand: EncOperand) -> EncReg? {
+/// Packed GPR operand test: returns `number | (width << 8)` or -1 when the
+/// operand is not a general-purpose register. The scalar sentinel avoids the
+/// `EncReg`/Option heap allocations the per-instruction encoder loop otherwise
+/// leaked (~4 objects per instruction; v0.6.20).
+pub fn operand_gpr_packed(operand: EncOperand) -> Int {
     match (operand) {
         case ER(number, width) => {
             if (width == 0) {
-                return none;
+                return -1;
             }
-            return some(EncReg { number: number, width: width });
+            return number + width * 256;
         }
-        default => { return none; }
+        default => { return -1; }
     }
 }
 
-pub fn operand_gpr64(operand: EncOperand) -> Int? {
+/// Register number of a 64-bit GPR operand, or -1 when it is not one.
+pub fn operand_gpr64(operand: EncOperand) -> Int {
     match (operand) {
         case ER(number, width) => {
             if (width == 8) {
-                return some(number);
+                return number;
             }
-            return none;
+            return -1;
         }
-        default => { return none; }
+        default => { return -1; }
     }
 }
 
-pub fn operand_xmm(operand: EncOperand) -> Int? {
+/// Register number of an xmm operand, or -1 when it is not one.
+pub fn operand_xmm(operand: EncOperand) -> Int {
     match (operand) {
         case ER(number, width) => {
             if (width == 0) {
-                return some(number);
+                return number;
             }
-            return none;
+            return -1;
         }
-        default => { return none; }
-    }
-}
-
-pub fn operand_mem(operand: EncOperand) -> EncMem? {
-    match (operand) {
-        case EM(mem) => { return some(mem); }
-        default => { return none; }
+        default => { return -1; }
     }
 }
 
@@ -1551,15 +1589,18 @@ pub fn emit_mem_ref(
     return;
 }
 
-pub fn alu_opcode(mnemonic: String) -> [Int] {
-    if (mnemonic == "addq" || mnemonic == "addl" || mnemonic == "addb") { return [0x01, 0]; }
-    if (mnemonic == "orq" || mnemonic == "orl" || mnemonic == "orb") { return [0x09, 1]; }
-    if (mnemonic == "andq" || mnemonic == "andl" || mnemonic == "andb") { return [0x21, 4]; }
-    if (mnemonic == "subq" || mnemonic == "subl" || mnemonic == "subb") { return [0x29, 5]; }
-    if (mnemonic == "xorq" || mnemonic == "xorl" || mnemonic == "xorb") { return [0x31, 6]; }
-    if (mnemonic == "cmpq" || mnemonic == "cmpl" || mnemonic == "cmpb") { return [0x39, 7]; }
-    if (mnemonic == "testq" || mnemonic == "testl") { return [0x85, 0]; }
-    return [0x01, 0];
+/// Packed ALU opcode pair: low byte is the opcode, high byte the ModRM group.
+/// Returns a scalar instead of a fresh `[Int]` array per ALU instruction
+/// (v0.6.20).
+pub fn alu_opcode(mnemonic: String) -> Int {
+    if (mnemonic == "addq" || mnemonic == "addl" || mnemonic == "addb") { return 0x01; }
+    if (mnemonic == "orq" || mnemonic == "orl" || mnemonic == "orb") { return 0x09 + 256; }
+    if (mnemonic == "andq" || mnemonic == "andl" || mnemonic == "andb") { return 0x21 + 1024; }
+    if (mnemonic == "subq" || mnemonic == "subl" || mnemonic == "subb") { return 0x29 + 1280; }
+    if (mnemonic == "xorq" || mnemonic == "xorl" || mnemonic == "xorb") { return 0x31 + 1536; }
+    if (mnemonic == "cmpq" || mnemonic == "cmpl" || mnemonic == "cmpb") { return 0x39 + 1792; }
+    if (mnemonic == "testq" || mnemonic == "testl") { return 0x85; }
+    return 0x01;
 }
 
 pub fn condition_code(mnemonic: String) -> Int {
@@ -1661,47 +1702,43 @@ pub fn emit_relative(
     return;
 }
 
-pub fn encode_movq(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operands: &var [EncOperand]) -> String {
-    if (operands.len() != 2) {
+pub fn encode_movq(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operands: &var OpBuffer) -> String {
+    if (operands.count != 2) {
         return "`movq` expects two operands";
     }
-    let source = operands[0];
-    let destination = operands[1];
-    match (operand_xmm(source)) {
-        case some(source_xmm) => {
-            match (operand_gpr(destination)) {
-                case some(destination_gpr) => {
-                    if (destination_gpr.width == 8) {
-                        push_byte(out_bytes, 0x66);
-                        emit_rex(out_bytes, true, source_xmm, 0, destination_gpr.number);
-                        push_byte(out_bytes, 0x0f);
-                        push_byte(out_bytes, 0x7e);
-                        modrm(out_bytes, 3, source_xmm, destination_gpr.number);
-                        return "";
-                    }
-                }
-                case none => {}
+    let source = operands.items[0];
+    let destination = operands.items[1];
+    let source_xmm = operand_xmm(source);
+    if (source_xmm >= 0) {
+        let destination_gpr = operand_gpr_packed(destination);
+        if (destination_gpr >= 0) {
+            let destination_number = destination_gpr & 255;
+            let destination_width = destination_gpr >> 8;
+            if (destination_width == 8) {
+                push_byte(out_bytes, 0x66);
+                emit_rex(out_bytes, true, source_xmm, 0, destination_number);
+                push_byte(out_bytes, 0x0f);
+                push_byte(out_bytes, 0x7e);
+                modrm(out_bytes, 3, source_xmm, destination_number);
+                return "";
             }
         }
-        case none => {}
     }
-    match (operand_gpr(source)) {
-        case some(source_gpr) => {
-            match (operand_xmm(destination)) {
-                case some(destination_xmm) => {
-                    if (source_gpr.width == 8) {
-                        push_byte(out_bytes, 0x66);
-                        emit_rex(out_bytes, true, destination_xmm, 0, source_gpr.number);
-                        push_byte(out_bytes, 0x0f);
-                        push_byte(out_bytes, 0x6e);
-                        modrm(out_bytes, 3, destination_xmm, source_gpr.number);
-                        return "";
-                    }
-                }
-                case none => {}
+    let source_gpr = operand_gpr_packed(source);
+    if (source_gpr >= 0) {
+        let source_number = source_gpr & 255;
+        let source_width = source_gpr >> 8;
+        let destination_xmm = operand_xmm(destination);
+        if (destination_xmm >= 0) {
+            if (source_width == 8) {
+                push_byte(out_bytes, 0x66);
+                emit_rex(out_bytes, true, destination_xmm, 0, source_number);
+                push_byte(out_bytes, 0x0f);
+                push_byte(out_bytes, 0x6e);
+                modrm(out_bytes, 3, destination_xmm, source_number);
+                return "";
             }
         }
-        case none => {}
     }
 
     match (source) {
@@ -1767,12 +1804,12 @@ pub fn encode_movq(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operand
     return "unsupported `movq` operand combination";
 }
 
-pub fn encode_movl(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operands: &var [EncOperand]) -> String {
-    if (operands.len() != 2) {
+pub fn encode_movl(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operands: &var OpBuffer) -> String {
+    if (operands.count != 2) {
         return "`movl` expects two operands";
     }
-    let source = operands[0];
-    let destination = operands[1];
+    let source = operands.items[0];
+    let destination = operands.items[1];
     match (source) {
         case EI(value) => {
             match (destination) {
@@ -1828,12 +1865,12 @@ pub fn encode_movl(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operand
     return "unsupported `movl` operand combination";
 }
 
-pub fn encode_mov_width(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operands: &var [EncOperand], width: Int) -> String {
-    if (operands.len() != 2) {
+pub fn encode_mov_width(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operands: &var OpBuffer, width: Int) -> String {
+    if (operands.count != 2) {
         return "`mov` expects two operands";
     }
-    let source = operands[0];
-    let destination = operands[1];
+    let source = operands.items[0];
+    let destination = operands.items[1];
     match (source) {
         case ER(source_number, actual) => {
             match (destination) {
@@ -1871,13 +1908,13 @@ pub fn encode_mov_width(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], op
     return "unsupported `movw` operand combination";
 }
 
-pub fn encode_movabsq(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operands: &var [EncOperand]) -> String {
-    if (operands.len() != 2) {
+pub fn encode_movabsq(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operands: &var OpBuffer) -> String {
+    if (operands.count != 2) {
         return "`movabsq` expects two operands";
     }
-    match (operands[0]) {
+    match (operands.items[0]) {
         case EI(value) => {
-            match (operands[1]) {
+            match (operands.items[1]) {
                 case ER(number, width) => {
                     if (width == 8) {
                         emit_rex(out_bytes, true, 0, 0, number);
@@ -1894,8 +1931,8 @@ pub fn encode_movabsq(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], oper
     return "unsupported `movabsq` operand combination";
 }
 
-pub fn encode_mov_extend(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var [EncOperand]) -> String {
-    if (operands.len() != 2) {
+pub fn encode_mov_extend(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var OpBuffer) -> String {
+    if (operands.count != 2) {
         return "`" + mnemonic + "` expects two operands";
     }
     var source_width = 1;
@@ -1924,16 +1961,14 @@ pub fn encode_mov_extend(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], m
         return "unsupported extension `" + mnemonic + "`";
     }
 
-    let destination = operands[1];
-    let source = operands[0];
+    let destination = operands.items[1];
+    let source = operands.items[0];
     var destination_number = -1;
     var destination_width = 0;
-    match (operand_gpr(destination)) {
-        case some(reg) => {
-            destination_number = reg.number;
-            destination_width = reg.width;
-        }
-        case none => {}
+    let destination_gpr = operand_gpr_packed(destination);
+    if (destination_gpr >= 0) {
+        destination_number = destination_gpr & 255;
+        destination_width = destination_gpr >> 8;
     }
     if (destination_number < 0) {
         return "`" + mnemonic + "` destination must be a register";
@@ -1976,70 +2011,64 @@ pub fn encode_mov_extend(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], m
 
 pub fn encode_leaq(
     out_bytes: &var [UInt8], out_relocs: &var [EncReloc],
-    operands: &var [EncOperand],
+    operands: &var OpBuffer,
     index: &LabelIndex,
     section: Int,
     offset: Int,
 ) -> String {
-    if (operands.len() != 2) {
+    if (operands.count != 2) {
         return "`leaq` expects two operands";
     }
-    match (operand_mem(operands[0])) {
-        case some(mem) => {
-            match (operand_gpr64(operands[1])) {
-                case some(destination) => {
-                    emit_rex(out_bytes, true, destination,
-                        operand_mem_index(mem), operand_mem_base(mem));
-                    push_byte(out_bytes, 0x8d);
-                    emit_mem_ref(out_bytes, out_relocs, mem, destination, index, section, offset + 7);
-                    return "";
-                }
-                case none => {
-                    return "`leaq` destination must be a 64-bit register";
-                }
+    match (operands.items[0]) {
+        case EM(mem) => {
+            let destination = operand_gpr64(operands.items[1]);
+            if (destination < 0) {
+                return "`leaq` destination must be a 64-bit register";
             }
+            emit_rex(out_bytes, true, destination,
+                operand_mem_index(mem), operand_mem_base(mem));
+            push_byte(out_bytes, 0x8d);
+            emit_mem_ref(out_bytes, out_relocs, mem, destination, index, section, offset + 7);
+            return "";
         }
-        case none => {
+        default => {
             return "`leaq` source must be memory";
         }
     }
 }
 
-pub fn encode_push_pop(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var [EncOperand]) -> String {
-    if (operands.len() != 1) {
+pub fn encode_push_pop(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var OpBuffer) -> String {
+    if (operands.count != 1) {
         return "`" + mnemonic + "` expects one operand";
     }
-    match (operand_gpr64(operands[0])) {
-        case some(number) => {
-            emit_rex(out_bytes, false, 0, 0, number);
-            if (mnemonic == "pushq") {
-                push_byte(out_bytes, 0x50 + (number & 7));
-            } else {
-                push_byte(out_bytes, 0x58 + (number & 7));
-            }
-            return "";
-        }
-        case none => {
-            return "`" + mnemonic + "` expects a register";
-        }
+    let number = operand_gpr64(operands.items[0]);
+    if (number < 0) {
+        return "`" + mnemonic + "` expects a register";
     }
+    emit_rex(out_bytes, false, 0, 0, number);
+    if (mnemonic == "pushq") {
+        push_byte(out_bytes, 0x50 + (number & 7));
+    } else {
+        push_byte(out_bytes, 0x58 + (number & 7));
+    }
+    return "";
 }
 
 pub fn encode_alu(
     out_bytes: &var [UInt8], out_relocs: &var [EncReloc],
     mnemonic: String,
-    operands: &var [EncOperand],
+    operands: &var OpBuffer,
     width: Int,
 ) -> String {
-    if (operands.len() != 2) {
+    if (operands.count != 2) {
         return "`" + mnemonic + "` expects two operands";
     }
     let opcodes = alu_opcode(mnemonic);
-    let opcode = opcodes[0];
-    let group = opcodes[1];
+    let opcode = opcodes & 255;
+    let group = opcodes >> 8;
     let wide = width == 8;
-    let source = operands[0];
-    let destination = operands[1];
+    let source = operands.items[0];
+    let destination = operands.items[1];
 
     match (source) {
         case ER(source_number, source_width) => {
@@ -2122,116 +2151,99 @@ pub fn encode_alu(
     return "unsupported `" + mnemonic + "` operand combination";
 }
 
-pub fn encode_imul(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operands: &var [EncOperand]) -> String {
-    if (operands.len() != 2) {
+pub fn encode_imul(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], operands: &var OpBuffer) -> String {
+    if (operands.count != 2) {
         return "`imulq` expects two operands";
     }
-    match (operand_gpr64(operands[0])) {
-        case some(source) => {
-            match (operand_gpr64(operands[1])) {
-                case some(destination) => {
-                    emit_rex(out_bytes, true, destination, 0, source);
-                    push_byte(out_bytes, 0x0f);
-                    push_byte(out_bytes, 0xaf);
-                    modrm(out_bytes, 3, destination, source);
-                    return "";
-                }
-                case none => {
-                    return "`imulq` destination must be a register";
-                }
-            }
-        }
-        case none => {
-            return "`imulq` source must be a register";
-        }
+    let source = operand_gpr64(operands.items[0]);
+    if (source < 0) {
+        return "`imulq` source must be a register";
     }
+    let destination = operand_gpr64(operands.items[1]);
+    if (destination < 0) {
+        return "`imulq` destination must be a register";
+    }
+    emit_rex(out_bytes, true, destination, 0, source);
+    push_byte(out_bytes, 0x0f);
+    push_byte(out_bytes, 0xaf);
+    modrm(out_bytes, 3, destination, source);
+    return "";
 }
 
-pub fn encode_mul_div(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var [EncOperand]) -> String {
-    if (operands.len() != 1) {
+pub fn encode_mul_div(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var OpBuffer) -> String {
+    if (operands.count != 1) {
         return "`" + mnemonic + "` expects one operand";
     }
-    match (operand_gpr64(operands[0])) {
-        case some(source) => {
-            var group = 7;
-            if (mnemonic == "mulq") { group = 4; }
-            if (mnemonic == "divq") { group = 6; }
-            emit_rex(out_bytes, true, 0, 0, source);
-            push_byte(out_bytes, 0xf7);
-            modrm(out_bytes, 3, group, source);
-            return "";
-        }
-        case none => {
-            return "`" + mnemonic + "` expects a register";
-        }
+    let source = operand_gpr64(operands.items[0]);
+    if (source < 0) {
+        return "`" + mnemonic + "` expects a register";
     }
+    var group = 7;
+    if (mnemonic == "mulq") { group = 4; }
+    if (mnemonic == "divq") { group = 6; }
+    emit_rex(out_bytes, true, 0, 0, source);
+    push_byte(out_bytes, 0xf7);
+    modrm(out_bytes, 3, group, source);
+    return "";
 }
 
-pub fn encode_unary(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var [EncOperand]) -> String {
-    if (operands.len() != 1) {
+pub fn encode_unary(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var OpBuffer) -> String {
+    if (operands.count != 1) {
         return "`" + mnemonic + "` expects one operand";
     }
-    match (operand_gpr64(operands[0])) {
-        case some(register) => {
-            var group = 2;
-            if (mnemonic == "negq") { group = 3; }
-            emit_rex(out_bytes, true, 0, 0, register);
-            push_byte(out_bytes, 0xf7);
-            modrm(out_bytes, 3, group, register);
-            return "";
-        }
-        case none => {
-            return "`" + mnemonic + "` expects a register";
-        }
+    let register = operand_gpr64(operands.items[0]);
+    if (register < 0) {
+        return "`" + mnemonic + "` expects a register";
     }
+    var group = 2;
+    if (mnemonic == "negq") { group = 3; }
+    emit_rex(out_bytes, true, 0, 0, register);
+    push_byte(out_bytes, 0xf7);
+    modrm(out_bytes, 3, group, register);
+    return "";
 }
 
-pub fn encode_shift(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var [EncOperand]) -> String {
-    if (operands.len() != 2) {
+pub fn encode_shift(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var OpBuffer) -> String {
+    if (operands.count != 2) {
         return "`" + mnemonic + "` expects two operands";
     }
     var count_number = -1;
     var count_width = 0;
-    match (operand_gpr(operands[0])) {
-        case some(count) => {
-            count_number = count.number;
-            count_width = count.width;
-        }
-        case none => {}
+    let count = operand_gpr_packed(operands.items[0]);
+    if (count >= 0) {
+        count_number = count & 255;
+        count_width = count >> 8;
     }
     if (count_number != 1 || count_width != 1) {
         return "`" + mnemonic + "` only supports `%cl` as the count";
     }
-    match (operand_gpr64(operands[1])) {
-        case some(destination) => {
-            var group = 7;
-            if (mnemonic == "shlq") { group = 4; }
-            if (mnemonic == "shrq") { group = 5; }
-            emit_rex(out_bytes, true, 0, 0, destination);
-            push_byte(out_bytes, 0xd3);
-            modrm(out_bytes, 3, group, destination);
-            return "";
-        }
-        case none => {
-            return "`" + mnemonic + "` destination must be a register";
-        }
+    let destination = operand_gpr64(operands.items[1]);
+    if (destination < 0) {
+        return "`" + mnemonic + "` destination must be a register";
     }
+    var group = 7;
+    if (mnemonic == "shlq") { group = 4; }
+    if (mnemonic == "shrq") { group = 5; }
+    emit_rex(out_bytes, true, 0, 0, destination);
+    push_byte(out_bytes, 0xd3);
+    modrm(out_bytes, 3, group, destination);
+    return "";
 }
 
 pub fn encode_jump(
     out_bytes: &var [UInt8], out_relocs: &var [EncReloc],
     mnemonic: String,
-    operands: &var [EncOperand],
+    operands: &var OpBuffer,
     index: &LabelIndex,
     section: Int,
     offset: Int,
 ) -> String {
-    if (operands.len() != 1) {
+    if (operands.count != 1) {
         return "`" + mnemonic + "` expects one operand";
     }
     var target = "";
     var is_label = false;
-    match (operands[0]) {
+    match (operands.items[0]) {
         case EL(name) => {
             target = name;
             is_label = true;
@@ -2259,15 +2271,15 @@ pub fn encode_jump(
 
 pub fn encode_call(
     out_bytes: &var [UInt8], out_relocs: &var [EncReloc],
-    operands: &var [EncOperand],
+    operands: &var OpBuffer,
     index: &LabelIndex,
     section: Int,
     offset: Int,
 ) -> String {
-    if (operands.len() != 1) {
+    if (operands.count != 1) {
         return "`call` expects one operand";
     }
-    match (operands[0]) {
+    match (operands.items[0]) {
         case EInd(number, _) => {
             emit_rex(out_bytes, false, 0, 0, number);
             push_byte(out_bytes, 0xff);
@@ -2291,8 +2303,8 @@ pub fn encode_call(
     }
 }
 
-pub fn encode_setcc(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var [EncOperand]) -> String {
-    if (operands.len() != 1) {
+pub fn encode_setcc(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var OpBuffer) -> String {
+    if (operands.count != 1) {
         return "`" + mnemonic + "` expects one operand";
     }
     let suffix = strip_prefix_at(mnemonic, 3);
@@ -2300,167 +2312,136 @@ pub fn encode_setcc(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemon
     if (code < 0) {
         return "unsupported setcc `" + suffix + "`";
     }
-    match (operand_gpr(operands[0])) {
-        case some(reg) => {
-            if (reg.width != 1) {
-                return "`" + mnemonic + "` expects an 8-bit register";
-            }
-            emit_rex(out_bytes, false, 0, 0, reg.number);
-            push_byte(out_bytes, 0x0f);
-            push_byte(out_bytes, 0x90 + code);
-            modrm(out_bytes, 3, 0, reg.number);
-            return "";
-        }
-        case none => {
-            return "`" + mnemonic + "` expects a register";
-        }
+    let reg = operand_gpr_packed(operands.items[0]);
+    if (reg < 0) {
+        return "`" + mnemonic + "` expects a register";
     }
+    let reg_number = reg & 255;
+    let reg_width = reg >> 8;
+    if (reg_width != 1) {
+        return "`" + mnemonic + "` expects an 8-bit register";
+    }
+    emit_rex(out_bytes, false, 0, 0, reg_number);
+    push_byte(out_bytes, 0x0f);
+    push_byte(out_bytes, 0x90 + code);
+    modrm(out_bytes, 3, 0, reg_number);
+    return "";
 }
 
-pub fn encode_sse(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var [EncOperand]) -> String {
-    if (operands.len() != 2) {
+pub fn encode_sse(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic: String, operands: &var OpBuffer) -> String {
+    if (operands.count != 2) {
         return "`" + mnemonic + "` expects two operands";
     }
-    let source = operands[0];
-    let destination = operands[1];
+    let source = operands.items[0];
+    let destination = operands.items[1];
 
     if (mnemonic == "addsd" || mnemonic == "subsd" || mnemonic == "mulsd"
         || mnemonic == "divsd" || mnemonic == "addss" || mnemonic == "subss"
         || mnemonic == "mulss" || mnemonic == "divss") {
-        match (operand_xmm(destination)) {
-            case some(destination_xmm) => {
-                match (operand_xmm(source)) {
-                    case some(source_xmm) => {
-                        var prefix = 0xf3;
-                        if (mnemonic.ends_with("sd")) {
-                            prefix = 0xf2;
-                        }
-                        var opcode = 0x5e;
-                        if (mnemonic.starts_with("add")) { opcode = 0x58; }
-                        if (mnemonic.starts_with("sub")) { opcode = 0x5c; }
-                        if (mnemonic.starts_with("mul")) { opcode = 0x59; }
-                        push_byte(out_bytes, prefix);
-                        emit_rex(out_bytes, false, destination_xmm, 0, 0);
-                        push_byte(out_bytes, 0x0f);
-                        push_byte(out_bytes, opcode);
-                        modrm(out_bytes, 3, destination_xmm, source_xmm);
-                        return "";
-                    }
-                    case none => {
-                        return "SSE source must be an xmm register";
-                    }
-                }
-            }
-            case none => {
-                return "SSE destination must be an xmm register";
-            }
+        let destination_xmm = operand_xmm(destination);
+        if (destination_xmm < 0) {
+            return "SSE destination must be an xmm register";
         }
+        let source_xmm = operand_xmm(source);
+        if (source_xmm < 0) {
+            return "SSE source must be an xmm register";
+        }
+        var prefix = 0xf3;
+        if (mnemonic.ends_with("sd")) {
+            prefix = 0xf2;
+        }
+        var opcode = 0x5e;
+        if (mnemonic.starts_with("add")) { opcode = 0x58; }
+        if (mnemonic.starts_with("sub")) { opcode = 0x5c; }
+        if (mnemonic.starts_with("mul")) { opcode = 0x59; }
+        push_byte(out_bytes, prefix);
+        emit_rex(out_bytes, false, destination_xmm, 0, 0);
+        push_byte(out_bytes, 0x0f);
+        push_byte(out_bytes, opcode);
+        modrm(out_bytes, 3, destination_xmm, source_xmm);
+        return "";
     }
 
     if (mnemonic == "ucomisd" || mnemonic == "ucomiss") {
-        match (operand_xmm(destination)) {
-            case some(destination_xmm) => {
-                match (operand_xmm(source)) {
-                    case some(source_xmm) => {
-                        if (mnemonic == "ucomisd") {
-                            push_byte(out_bytes, 0x66);
-                        }
-                        emit_rex(out_bytes, false, destination_xmm, 0, 0);
-                        push_byte(out_bytes, 0x0f);
-                        push_byte(out_bytes, 0x2e);
-                        modrm(out_bytes, 3, destination_xmm, source_xmm);
-                        return "";
-                    }
-                    case none => {
-                        return "ucomi source must be xmm";
-                    }
-                }
-            }
-            case none => {
-                return "ucomi destination must be xmm";
-            }
+        let destination_xmm = operand_xmm(destination);
+        if (destination_xmm < 0) {
+            return "ucomi destination must be xmm";
         }
+        let source_xmm = operand_xmm(source);
+        if (source_xmm < 0) {
+            return "ucomi source must be xmm";
+        }
+        if (mnemonic == "ucomisd") {
+            push_byte(out_bytes, 0x66);
+        }
+        emit_rex(out_bytes, false, destination_xmm, 0, 0);
+        push_byte(out_bytes, 0x0f);
+        push_byte(out_bytes, 0x2e);
+        modrm(out_bytes, 3, destination_xmm, source_xmm);
+        return "";
     }
 
     if (mnemonic == "cvtsi2sdq" || mnemonic == "cvtsi2ssq") {
-        match (operand_xmm(destination)) {
-            case some(destination_xmm) => {
-                match (operand_gpr64(source)) {
-                    case some(source_gpr) => {
-                        var prefix = 0xf2;
-                        if (mnemonic.ends_with("q") && mnemonic.contains("ss")) {
-                            prefix = 0xf3;
-                        }
-                        push_byte(out_bytes, prefix);
-                        emit_rex(out_bytes, true, destination_xmm, 0, source_gpr);
-                        push_byte(out_bytes, 0x0f);
-                        push_byte(out_bytes, 0x2a);
-                        modrm(out_bytes, 3, destination_xmm, source_gpr);
-                        return "";
-                    }
-                    case none => {
-                        return "cvtsi2s source must be a 64-bit register";
-                    }
-                }
-            }
-            case none => {
-                return "cvtsi2s destination must be xmm";
-            }
+        let destination_xmm = operand_xmm(destination);
+        if (destination_xmm < 0) {
+            return "cvtsi2s destination must be xmm";
         }
+        let source_gpr = operand_gpr64(source);
+        if (source_gpr < 0) {
+            return "cvtsi2s source must be a 64-bit register";
+        }
+        var prefix = 0xf2;
+        if (mnemonic.ends_with("q") && mnemonic.contains("ss")) {
+            prefix = 0xf3;
+        }
+        push_byte(out_bytes, prefix);
+        emit_rex(out_bytes, true, destination_xmm, 0, source_gpr);
+        push_byte(out_bytes, 0x0f);
+        push_byte(out_bytes, 0x2a);
+        modrm(out_bytes, 3, destination_xmm, source_gpr);
+        return "";
     }
 
     if (mnemonic == "cvttsd2siq" || mnemonic == "cvttss2siq") {
-        match (operand_gpr64(destination)) {
-            case some(destination_gpr) => {
-                match (operand_xmm(source)) {
-                    case some(source_xmm) => {
-                        var prefix = 0xf2;
-                        if (mnemonic.contains("ss")) {
-                            prefix = 0xf3;
-                        }
-                        push_byte(out_bytes, prefix);
-                        emit_rex(out_bytes, true, destination_gpr, 0, 0);
-                        push_byte(out_bytes, 0x0f);
-                        push_byte(out_bytes, 0x2c);
-                        modrm(out_bytes, 3, destination_gpr, source_xmm);
-                        return "";
-                    }
-                    case none => {
-                        return "cvttsi source must be xmm";
-                    }
-                }
-            }
-            case none => {
-                return "cvttsi destination must be a 64-bit register";
-            }
+        let destination_gpr = operand_gpr64(destination);
+        if (destination_gpr < 0) {
+            return "cvttsi destination must be a 64-bit register";
         }
+        let source_xmm = operand_xmm(source);
+        if (source_xmm < 0) {
+            return "cvttsi source must be xmm";
+        }
+        var prefix = 0xf2;
+        if (mnemonic.contains("ss")) {
+            prefix = 0xf3;
+        }
+        push_byte(out_bytes, prefix);
+        emit_rex(out_bytes, true, destination_gpr, 0, 0);
+        push_byte(out_bytes, 0x0f);
+        push_byte(out_bytes, 0x2c);
+        modrm(out_bytes, 3, destination_gpr, source_xmm);
+        return "";
     }
 
     if (mnemonic == "cvtss2sd" || mnemonic == "cvtsd2ss") {
-        match (operand_xmm(destination)) {
-            case some(destination_xmm) => {
-                match (operand_xmm(source)) {
-                    case some(source_xmm) => {
-                        var prefix = 0xf2;
-                        if (mnemonic == "cvtss2sd") {
-                            prefix = 0xf3;
-                        }
-                        push_byte(out_bytes, prefix);
-                        emit_rex(out_bytes, false, destination_xmm, 0, 0);
-                        push_byte(out_bytes, 0x0f);
-                        push_byte(out_bytes, 0x5a);
-                        modrm(out_bytes, 3, destination_xmm, source_xmm);
-                        return "";
-                    }
-                    case none => {
-                        return "cvt source must be xmm";
-                    }
-                }
-            }
-            case none => {
-                return "cvt destination must be xmm";
-            }
+        let destination_xmm = operand_xmm(destination);
+        if (destination_xmm < 0) {
+            return "cvt destination must be xmm";
         }
+        let source_xmm = operand_xmm(source);
+        if (source_xmm < 0) {
+            return "cvt source must be xmm";
+        }
+        var prefix = 0xf2;
+        if (mnemonic == "cvtss2sd") {
+            prefix = 0xf3;
+        }
+        push_byte(out_bytes, prefix);
+        emit_rex(out_bytes, false, destination_xmm, 0, 0);
+        push_byte(out_bytes, 0x0f);
+        push_byte(out_bytes, 0x5a);
+        modrm(out_bytes, 3, destination_xmm, source_xmm);
+        return "";
     }
     return "unsupported SSE instruction `" + mnemonic + "`";
 }
@@ -2470,7 +2451,7 @@ pub fn encode_sse(out_bytes: &var [UInt8], out_relocs: &var [EncReloc], mnemonic
 /// one per instruction (v0.5 M23C 22nd slice).
 pub fn encode_instruction(
     mnemonic: String,
-    operands: &var [EncOperand],
+    operands: &var OpBuffer,
     index: &LabelIndex,
     section: Int,
     offset: Int,
@@ -2782,9 +2763,7 @@ pub fn encode_text(source: String) -> EncObject {
     var active_sec = section;
     var active_data: [UInt8] = [];
     var active_relocs: [EncReloc] = [];
-    var enc_bytes: [UInt8] = [];
-    var enc_relocs: [EncReloc] = [];
-    var operands: [EncOperand] = [];
+    var operands = OpBuffer { items: [], count: 0 };
     var current_function = "";
     var current_start = 0;
     var meta_names: [String] = [];
@@ -3075,52 +3054,28 @@ pub fn encode_text(source: String) -> EncObject {
                     effective = "rep_stosb";
                     rest_start = le;
                 }
-                while (operands.len() > 0) {
-                    operands.pop();
-                }
                 let op_err = parse_operands_into(source, rest_start, le, &var operands);
                 if (op_err != "") {
                     return enc_error_object("line " + line_number.to_string()
                         + ": " + op_err);
                 }
-                while (enc_bytes.len() > 0) {
-                    enc_bytes.pop();
-                }
-                while (enc_relocs.len() > 0) {
-                    enc_relocs.pop();
-                }
                 let start = active_data.len();
                 let enc_err = encode_instruction(effective, &var operands, &label_index,
-                    active_sec, start, &var enc_bytes, &var enc_relocs);
+                    active_sec, start, &var active_data, &var active_relocs);
                 if (enc_err != "") {
                     return enc_error_object("line " + line_number.to_string()
                         + ": " + enc_err);
                 }
-                var b = 0;
-                while (b < enc_bytes.len()) {
-                    active_data.push(enc_bytes[b]);
-                    b = b + 1;
-                }
-                var r = 0;
-                while (r < enc_relocs.len()) {
-                    active_relocs.push(EncReloc {
-                        offset: start + enc_relocs[r].offset,
-                        symbol: enc_relocs[r].symbol,
-                        kind: enc_relocs[r].kind,
-                        addend: enc_relocs[r].addend,
-                    });
-                    r = r + 1;
-                }
-                if (mnemonic == "subq" && current_function != "" && operands.len() >= 2) {
+                if (mnemonic == "subq" && current_function != "" && operands.count >= 2) {
                     var amount = -1;
-                    match (operands[0]) {
+                    match (operands.items[0]) {
                         case EI(value) => {
                             amount = value;
                         }
                         case _ => {}
                     }
                     var is_rsp = false;
-                    match (operands[1]) {
+                    match (operands.items[1]) {
                         case ER(number, width) => {
                             if (number == 4 && width == 8) {
                                 is_rsp = true;

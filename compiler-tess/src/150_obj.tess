@@ -128,6 +128,20 @@ pub fn text_bytes(text: String) -> [UInt8] {
     return out;
 }
 
+/// Append the raw UTF-8 bytes of `text` directly into `out`. Avoids the
+/// temporary `[UInt8]` returned by `text_bytes`; MIR arrays spend 8 bytes per
+/// element, so one temp array per symbol name added several MB during COFF
+/// emission (v0.6.20).
+pub fn append_text_bytes(out: &var [UInt8], text: String) -> Unit {
+    let length = text.len();
+    var i = 0;
+    while (i < length) {
+        out.push((string::byte_at(text, i) & 255) as UInt8);
+        i = i + 1;
+    }
+    return;
+}
+
 pub fn append_bytes(out: &var [UInt8], data: [UInt8]) -> Unit {
     var i = 0;
     while (i < data.len()) {
@@ -353,7 +367,7 @@ pub fn write_object(object: encode::EncObject) -> ObjBytes {
     var p = 0;
     while (p < symbol_order.len()) {
         let name = object.symbols[symbol_order[p]].name;
-        append_bytes(&var strtab, text_bytes(name));
+        append_text_bytes(&var strtab, name);
         strtab.push(0 as UInt8);
         p = p + 1;
     }
@@ -479,12 +493,12 @@ pub fn write_object(object: encode::EncObject) -> ObjBytes {
     var o = 0;
     while (o < out.len()) {
         shname.push(shstrtab.len());
-        append_bytes(&var shstrtab, text_bytes(out[o].name));
+        append_text_bytes(&var shstrtab, out[o].name);
         shstrtab.push(0 as UInt8);
         o = o + 1;
     }
     let shstr_offset = shstrtab.len();
-    append_bytes(&var shstrtab, text_bytes(".shstrtab"));
+    append_text_bytes(&var shstrtab, ".shstrtab");
     shstrtab.push(0 as UInt8);
     var shstrtab_entry = out_sec_new();
     shstrtab_entry.name = ".shstrtab";
@@ -1384,7 +1398,7 @@ pub fn coff_push_string(table: &var CoffStringTable, text: String) -> Int {
         current = table.next[current];
     }
     let offset = table.strings.len() + 4;
-    append_bytes(&var table.strings, text_bytes(text));
+    append_text_bytes(&var table.strings, text);
     table.strings.push(0 as UInt8);
     table.keys.push(text);
     table.offsets.push(offset);
@@ -1394,15 +1408,18 @@ pub fn coff_push_string(table: &var CoffStringTable, text: String) -> Int {
 }
 
 pub fn write_coff(asm_text: String) -> ObjBytes {
-    let object = encode::encode_text(asm_text);
-    return write_coff_object(object);
+    var object = encode::encode_text(asm_text);
+    return write_coff_object(&var object);
 }
 
-pub fn write_coff_object(object: encode::EncObject) -> ObjBytes {
+pub fn write_coff_object(object: &var encode::EncObject) -> ObjBytes {
     if (object.error != "") {
         return obj_error(object.error);
     }
 
+    // Move section data/relocations out of the encoder result instead of
+    // copying them: `[UInt8]` arrays hold 8 bytes per element, so the old
+    // byte-by-byte copy duplicated ~15 MB of live section data (v0.6.20).
     var sections: [CoffSec] = [];
     var s = 0;
     while (s < object.sections.len()) {
@@ -1411,14 +1428,12 @@ pub fn write_coff_object(object: encode::EncObject) -> ObjBytes {
         if (source.kind == 1 && name == ".rodata") {
             name = ".rdata";
         }
-        var data: [UInt8] = [];
-        append_bytes(&var data, source.data);
-        var relocs: [encode::EncReloc] = [];
-        var r = 0;
-        while (r < source.relocs.len()) {
-            relocs.push(source.relocs[r]);
-            r = r + 1;
-        }
+        var data: [UInt8] = source.data;
+        var relocs: [encode::EncReloc] = source.relocs;
+        var cleared_data: [UInt8] = [];
+        var cleared_relocs: [encode::EncReloc] = [];
+        object.sections[s].data = cleared_data;
+        object.sections[s].relocs = cleared_relocs;
         sections.push(CoffSec {
             name: name,
             kind: source.kind,
@@ -1833,7 +1848,7 @@ pub fn write_coff_archive(members: [ArchiveMember]) -> ObjBytes {
                 longnames.push(0);
             }
             let offset = longnames.len();
-            append_bytes(&var longnames, text_bytes(name));
+            append_text_bytes(&var longnames, name);
             longnames.push(0);
             header_names.push("/" + offset.to_string());
         }

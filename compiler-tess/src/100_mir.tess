@@ -292,6 +292,57 @@ pub fn mir_instr_dst(instr: MirInstr) -> Int? {
     }
 }
 
+/// Destination virtual register of `instr`, or -1 when it defines none.
+/// Scalar form of `mir_instr_dst` used by the frame-sizing pre-scan so no
+/// `Option` block is allocated per instruction (v0.6.20).
+pub fn mir_instr_dst_reg(instr: MirInstr) -> Int {
+    match (instr) {
+        case IConst(a, _, _) => { return a; }
+        case ICopy(a, _, _) => { return a; }
+        case IStackAddr(a, _, _) => { return a; }
+        case IGlobalAddr(a, _, _) => { return a; }
+        case ILoad(a, _, _) => { return a; }
+        case IPtrOffset(a, _, _, _) => { return a; }
+        case IBinary(a, _, _, _, _, _) => { return a; }
+        case IUnary(a, _, _, _) => { return a; }
+        case ICompare(a, _, _, _, _) => { return a; }
+        case ICast(a, _, _, _, _) => { return a; }
+        case ICall(a, _, _, _) => {
+            match (a) {
+                case some(reg) => { return reg; }
+                case none => { return -1; }
+            }
+        }
+        case ICallIndirect(a, _, _, _, _) => {
+            match (a) {
+                case some(reg) => { return reg; }
+                case none => { return -1; }
+            }
+        }
+        case IStructNew(a, _, _) => { return a; }
+        case IFieldGet(a, _, _, _) => { return a; }
+        case IEnumNew(a, _, _, _) => { return a; }
+        case IEnumTag(a, _, _) => { return a; }
+        case IEnumPayload(a, _, _, _) => { return a; }
+        case IArrayNew(a, _, _) => { return a; }
+        case IArrayLen(a, _, _) => { return a; }
+        case IArrayGet(a, _, _, _) => { return a; }
+        case IRuntimeCall(a, _, _, _) => {
+            match (a) {
+                case some(reg) => { return reg; }
+                case none => { return -1; }
+            }
+        }
+        case IStore(_, _, _) => { return -1; }
+        case IFieldSet(_, _, _, _) => { return -1; }
+        case IArraySet(_, _, _, _) => { return -1; }
+        case IMemCopy(_, _, _) => { return -1; }
+        case IMemMove(_, _, _) => { return -1; }
+        case IMemSet(_, _, _) => { return -1; }
+        case ISourceLoc(_) => { return -1; }
+    }
+}
+
 pub fn mir_instr_uses(instr: MirInstr) -> [Int] {
     var out: [Int] = [];
     match (instr) {
@@ -375,6 +426,110 @@ pub fn mir_instr_uses(instr: MirInstr) -> [Int] {
         default => {}
     }
     return out;
+}
+
+/// Reusable integer buffer for per-instruction scratch lists (v0.6.20).
+/// Slots are overwritten in place; the array is never shrunk, so callers do
+/// not pay the `Option` block that each `pop()` allocates.
+pub struct IntBuffer {
+    pub var items: [Int],
+    pub var count: Int,
+}
+
+pub fn intbuf_push(buffer: &var IntBuffer, value: Int) -> Unit {
+    if (buffer.count < buffer.items.len()) {
+        buffer.items.set(buffer.count, value);
+    } else {
+        buffer.items.push(value);
+    }
+    buffer.count = buffer.count + 1;
+    return;
+}
+
+/// Append the virtual registers read by `instr` into a caller-reused buffer
+/// (v0.6.20: avoids one fresh `[Int]` per MIR instruction during asm emission).
+pub fn mir_instr_uses_into(instr: MirInstr, out: &var IntBuffer) -> Unit {
+    match (instr) {
+        case ICopy(_, _, src) => { intbuf_push(out, src); }
+        case ILoad(_, _, ptr) => { intbuf_push(out, ptr); }
+        case IStore(_, ptr, value) => { intbuf_push(out, ptr); intbuf_push(out, value); }
+        case IPtrOffset(_, _, base, _) => { intbuf_push(out, base); }
+        case IBinary(_, _, _, lhs, rhs, _) => { intbuf_push(out, lhs); intbuf_push(out, rhs); }
+        case IUnary(_, _, _, value) => { intbuf_push(out, value); }
+        case ICompare(_, _, _, lhs, rhs) => { intbuf_push(out, lhs); intbuf_push(out, rhs); }
+        case ICast(_, _, _, _, value) => { intbuf_push(out, value); }
+        case ICall(_, _, args, _) => {
+            var i = 0;
+            while (i < args.len()) {
+                intbuf_push(out, args[i]);
+                i = i + 1;
+            }
+        }
+        case ICallIndirect(_, callee, args, _, _) => {
+            intbuf_push(out, callee);
+            var i = 0;
+            while (i < args.len()) {
+                intbuf_push(out, args[i]);
+                i = i + 1;
+            }
+        }
+        case IStructNew(_, _, fields) => {
+            var i = 0;
+            while (i < fields.len()) {
+                intbuf_push(out, fields[i]);
+                i = i + 1;
+            }
+        }
+        case IFieldGet(_, _, base, _) => { intbuf_push(out, base); }
+        case IFieldSet(_, base, _, value) => { intbuf_push(out, base); intbuf_push(out, value); }
+        case IEnumNew(_, _, _, payload) => {
+            var i = 0;
+            while (i < payload.len()) {
+                intbuf_push(out, payload[i]);
+                i = i + 1;
+            }
+        }
+        case IEnumTag(_, _, value) => { intbuf_push(out, value); }
+        case IEnumPayload(_, _, value, _) => { intbuf_push(out, value); }
+        case IArrayNew(_, _, elems) => {
+            var i = 0;
+            while (i < elems.len()) {
+                intbuf_push(out, elems[i]);
+                i = i + 1;
+            }
+        }
+        case IArrayLen(_, _, array) => { intbuf_push(out, array); }
+        case IArrayGet(_, _, array, index) => { intbuf_push(out, array); intbuf_push(out, index); }
+        case IArraySet(_, array, index, value) => {
+            intbuf_push(out, array);
+            intbuf_push(out, index);
+            intbuf_push(out, value);
+        }
+        case IMemCopy(dst, src, len) => {
+            intbuf_push(out, dst);
+            intbuf_push(out, src);
+            intbuf_push(out, len);
+        }
+        case IMemMove(dst, src, len) => {
+            intbuf_push(out, dst);
+            intbuf_push(out, src);
+            intbuf_push(out, len);
+        }
+        case IMemSet(dst, value, len) => {
+            intbuf_push(out, dst);
+            intbuf_push(out, value);
+            intbuf_push(out, len);
+        }
+        case IRuntimeCall(_, _, args, _) => {
+            var i = 0;
+            while (i < args.len()) {
+                intbuf_push(out, args[i]);
+                i = i + 1;
+            }
+        }
+        default => {}
+    }
+    return;
 }
 
 // ---------------------------------------------------------------------------
@@ -817,31 +972,31 @@ pub fn sorted_functions(items: [MirFunction]) -> [MirFunction] {
     return out;
 }
 
-/// Join string fragments with a balanced pairwise reduction.
+/// Join string fragments with a balanced pairwise recursion.
 ///
 /// Tess strings are immutable, so a left fold (`out = out + piece`) copies the
-/// whole accumulated text on every step: O(n²) bytes and, with the arena
-/// allocator, multi-gigabyte RSS when rendering a large MIR program. Folding
-/// pairwise halves the number of copies per level and keeps the working set at
-/// O(total) (v0.5 M23C twenty-first slice; memory fix for self-hosting).
+/// whole accumulated text on every step: O(n²) bytes. The previous iterative
+/// pairwise reduction stored each level in a freshly pushed `[String]` array;
+/// every pushed element string is kept process-lifetime by the bootstrap
+/// runtime, so joining leaked one full copy of the text per level (~log2(n)
+/// copies; the asm emitter leaked ~175 MB when compiling the static plugin
+/// host). Recursing over index ranges keeps intermediates in owned `String`
+/// locals released on return, so the working set stays O(total) (v0.6.20).
 pub fn join_strings(parts: [String]) -> String {
-    if (parts.len() == 0) {
+    return join_strings_range(parts, 0, parts.len());
+}
+
+pub fn join_strings_range(parts: [String], lo: Int, hi: Int) -> String {
+    if (hi - lo <= 1) {
+        if (lo < hi) {
+            return parts[lo];
+        }
         return "";
     }
-    var current = parts;
-    while (current.len() > 1) {
-        var next: [String] = [];
-        var i = 0;
-        while (i + 1 < current.len()) {
-            next.push(current[i] + current[i + 1]);
-            i = i + 2;
-        }
-        if (i < current.len()) {
-            next.push(current[i]);
-        }
-        current = next;
-    }
-    return current[0];
+    let mid = lo + (hi - lo) / 2;
+    let left = join_strings_range(parts, lo, mid);
+    let right = join_strings_range(parts, mid, hi);
+    return left + right;
 }
 
 pub fn render_function(function: MirFunction, strings: [String]) -> String {

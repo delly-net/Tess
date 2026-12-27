@@ -620,6 +620,7 @@ pub fn analyze_obj_root(
     setup: &var PluginHostSetup,
     announce: Bool,
     selected_target: String,
+    imports_out: &var [ExternImportBind],
 ) -> Bool {
     if (options.debug) {
         eprintln("tessc: E4020: bootstrap --emit-obj does not support --debug yet");
@@ -636,6 +637,15 @@ pub fn analyze_obj_root(
     if (loaded.root_error != "") {
         eprintln("tessc: " + loaded.root_error);
         return false;
+    }
+    // The linker allowlist is collected from this graph while it is already
+    // in memory; re-loading the whole module graph after object emission
+    // doubled front-end work and peaked memory (v0.6.20).
+    let graph_imports = extern_imports_from_program(loaded.graph.lowered);
+    var gi = 0;
+    while (gi < graph_imports.len()) {
+        imports_out.push(graph_imports[gi]);
+        gi = gi + 1;
     }
     var entries = entries_from_mod(loaded.graph, loaded.diagnostics);
     if (entries.len() > 0) {
@@ -1268,6 +1278,8 @@ pub fn build_file(
         }
     }
     var object_ready = false;
+    var allow_imports: [ExternImportBind] = [];
+    var allow_imports_ready = false;
     if (emit_asm) {
         let asm_path = asm_output_path(target);
         let asm_ok = analyze_asm_root(path, asm_path, roots, json, digest, options, setup,
@@ -1279,10 +1291,11 @@ pub fn build_file(
     if (emit_obj) {
         let obj_path = obj_output_path(target, selected_target);
         let obj_ok = analyze_obj_root(path, obj_path, roots, json, digest, options, setup, true,
-            selected_target);
+            selected_target, &var allow_imports);
         if (!obj_ok) {
             return false;
         }
+        allow_imports_ready = true;
         object_ready = true;
     }
     if (no_link) {
@@ -1300,11 +1313,14 @@ pub fn build_file(
     let obj_path = obj_output_path(target, selected_target);
     if (!object_ready) {
         if (!analyze_obj_root(path, obj_path, roots, json, digest, options, setup, false,
-                selected_target)) {
+                selected_target, &var allow_imports)) {
             return false;
         }
+        allow_imports_ready = true;
     }
-    let allow_imports = collect_extern_imports(path, roots, setup);
+    if (!allow_imports_ready) {
+        allow_imports = collect_extern_imports(path, roots, setup);
+    }
     let linked = link_with_tess_link(obj_path, target, allow_imports, selected_target);
     if (!emit_obj) {
         remove_if_exists(obj_path);

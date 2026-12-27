@@ -4,30 +4,31 @@ import std::process;
 import std::path;
 import std::string;
 
-/// Join string fragments with a balanced pairwise reduction.
+/// Join string fragments with a balanced pairwise recursion.
 ///
 /// Tess strings are immutable, so a left fold (`out = out + piece`) copies the
-/// whole accumulated text on every step: O(n²) bytes and, because the MIR
-/// backend does not yet emit ARC, unbounded RSS. Folding pairwise keeps the
-/// working set linear in the total text (v0.5 M23C 22nd slice).
+/// whole accumulated text on every step: O(n²) bytes. The previous iterative
+/// pairwise reduction stored each level in a freshly pushed `[String]` array;
+/// every pushed element string is kept process-lifetime by the bootstrap
+/// runtime, so joining leaked one full copy of the text per level (~log2(n)
+/// copies). Recursing over index ranges stores intermediates only in owned
+/// `String` locals, which the MIR backend releases on reassignment/return, so
+/// the working set stays O(total) (v0.6.20).
 pub fn join_strings(parts: [String]) -> String {
-    if (parts.len() == 0) {
+    return join_strings_range(parts, 0, parts.len());
+}
+
+pub fn join_strings_range(parts: [String], lo: Int, hi: Int) -> String {
+    if (hi - lo <= 1) {
+        if (lo < hi) {
+            return parts[lo];
+        }
         return "";
     }
-    var current = parts;
-    while (current.len() > 1) {
-        var next: [String] = [];
-        var i = 0;
-        while (i + 1 < current.len()) {
-            next.push(current[i] + current[i + 1]);
-            i = i + 2;
-        }
-        if (i < current.len()) {
-            next.push(current[i]);
-        }
-        current = next;
-    }
-    return current[0];
+    let mid = lo + (hi - lo) / 2;
+    let left = join_strings_range(parts, lo, mid);
+    let right = join_strings_range(parts, mid, hi);
+    return left + right;
 }
 
 /// Character-class helpers shared by the bootstrap lexer.

@@ -757,61 +757,62 @@ pub fn emit_test_wrapper(
 // MIR helpers used while sizing frames
 // ---------------------------------------------------------------------------
 
-pub fn mir_term_uses(term: mir::MirTerm) -> [Int] {
-    var out: [Int] = [];
+/// Append the virtual registers read by `term` into a reusable buffer
+/// (v0.6.20: avoids one fresh `[Int]` per basic block).
+pub fn mir_term_uses_into(term: mir::MirTerm, out: &var mir::IntBuffer) -> Unit {
     match (term) {
-        case TCondBr(cond, _, _) => { out.push(cond); }
-        case TSwitch(value, _, _) => { out.push(value); }
+        case TCondBr(cond, _, _) => { mir::intbuf_push(out, cond); }
+        case TSwitch(value, _, _) => { mir::intbuf_push(out, value); }
         case TReturn(value) => {
             match (value) {
-                case some(reg) => { out.push(reg); }
+                case some(reg) => { mir::intbuf_push(out, reg); }
                 case none => {}
             }
         }
         default => {}
     }
-    return out;
+    return;
 }
 
-pub fn instr_dst_ty(instr: mir::MirInstr) -> mir::MirTy? {
+pub fn instr_dst_ty(instr: mir::MirInstr) -> mir::MirTy {
     match (instr) {
-        case IConst(_, ty, _) => { return some(ty); }
-        case ICopy(_, ty, _) => { return some(ty); }
-        case IStackAddr(_, ty, _) => { return some(ty); }
-        case IGlobalAddr(_, ty, _) => { return some(ty); }
-        case ILoad(_, ty, _) => { return some(ty); }
-        case IBinary(_, ty, _, _, _, _) => { return some(ty); }
-        case IUnary(_, ty, _, _) => { return some(ty); }
-        case ICompare(_, ty, _, _, _) => { return some(ty); }
-        case ICast(_, _, to, _, _) => { return some(to); }
-        case IArrayNew(_, ty, _) => { return some(ty); }
-        case IArrayLen(_, ty, _) => { return some(ty); }
-        case IArrayGet(_, ty, _, _) => { return some(ty); }
-        case IStructNew(_, ty, _) => { return some(ty); }
-        case IFieldGet(_, ty, _, _) => { return some(ty); }
-        case IPtrOffset(_, ty, _, _) => { return some(ty); }
-        case IEnumNew(_, ty, _, _) => { return some(ty); }
-        case IEnumTag(_, ty, _) => { return some(ty); }
-        case IEnumPayload(_, ty, _, _) => { return some(ty); }
+        case IConst(_, ty, _) => { return ty; }
+        case ICopy(_, ty, _) => { return ty; }
+        case IStackAddr(_, ty, _) => { return ty; }
+        case IGlobalAddr(_, ty, _) => { return ty; }
+        case ILoad(_, ty, _) => { return ty; }
+        case IBinary(_, ty, _, _, _, _) => { return ty; }
+        case IUnary(_, ty, _, _) => { return ty; }
+        case ICompare(_, ty, _, _, _) => { return ty; }
+        case ICast(_, _, to, _, _) => { return to; }
+        case IArrayNew(_, ty, _) => { return ty; }
+        case IArrayLen(_, ty, _) => { return ty; }
+        case IArrayGet(_, ty, _, _) => { return ty; }
+        case IStructNew(_, ty, _) => { return ty; }
+        case IFieldGet(_, ty, _, _) => { return ty; }
+        case IPtrOffset(_, ty, _, _) => { return ty; }
+        case IEnumNew(_, ty, _, _) => { return ty; }
+        case IEnumTag(_, ty, _) => { return ty; }
+        case IEnumPayload(_, ty, _, _) => { return ty; }
         case ICall(dst, _, _, ret) => {
             match (dst) {
-                case some(reg) => { return some(ret); }
-                case none => { return none; }
+                case some(reg) => { return ret; }
+                case none => { return mir::MirTy::MUnit; }
             }
         }
         case IRuntimeCall(dst, _, _, ret) => {
             match (dst) {
-                case some(reg) => { return some(ret); }
-                case none => { return none; }
+                case some(reg) => { return ret; }
+                case none => { return mir::MirTy::MUnit; }
             }
         }
         case ICallIndirect(dst, _, _, _, ret) => {
             match (dst) {
-                case some(reg) => { return some(ret); }
-                case none => { return none; }
+                case some(reg) => { return ret; }
+                case none => { return mir::MirTy::MUnit; }
             }
         }
-        default => { return none; }
+        default => { return mir::MirTy::MUnit; }
     }
 }
 
@@ -884,31 +885,37 @@ pub fn fn_emitter_new(
     };
     var p = 0;
     while (p < function.params.len()) {
-        emitter.record_reg(function.params[p].reg, some(function.params[p].ty));
+        emitter.record_reg_ty(function.params[p].reg, function.params[p].ty);
         p = p + 1;
     }
+    // Reuse one `[Int]` buffer for every instruction's use list and avoid the
+    // `Option` blocks of `mir_instr_dst`/`record_reg(none)`; the previous
+    // pre-scan allocated ~3 objects per MIR instruction (v0.6.20).
+    var uses = mir::IntBuffer { items: [], count: 0 };
     var b = 0;
     while (b < function.blocks.len()) {
         let block = function.blocks[b];
         var i = 0;
         while (i < block.instrs.len()) {
             let instr = block.instrs[i];
-            match (mir::mir_instr_dst(instr)) {
-                case some(reg) => { emitter.record_reg(reg, instr_dst_ty(instr)); }
-                case none => {}
+            let dst_reg = mir::mir_instr_dst_reg(instr);
+            if (dst_reg >= 0) {
+                emitter.record_reg_ty(dst_reg, instr_dst_ty(instr));
             }
-            let uses = mir::mir_instr_uses(instr);
+            uses.count = 0;
+            mir::mir_instr_uses_into(instr, &var uses);
             var u = 0;
-            while (u < uses.len()) {
-                emitter.record_reg(uses[u], none);
+            while (u < uses.count) {
+                emitter.record_reg_any(uses.items[u]);
                 u = u + 1;
             }
             i = i + 1;
         }
-        let term_uses = mir_term_uses(block.term);
+        uses.count = 0;
+        mir_term_uses_into(block.term, &var uses);
         var t = 0;
-        while (t < term_uses.len()) {
-            emitter.record_reg(term_uses[t], none);
+        while (t < uses.count) {
+            emitter.record_reg_any(uses.items[t]);
             t = t + 1;
         }
         b = b + 1;
@@ -918,17 +925,25 @@ pub fn fn_emitter_new(
 
 impl FnEmitter {
 
-pub fn record_reg(self: &var Self, reg: Int, ty: mir::MirTy?) -> Unit {
+/// Record a register that defines a known MIR type.
+pub fn record_reg_ty(self: &var Self, reg: Int, ty: mir::MirTy) -> Unit {
     while (self.reg_types.len() <= reg) {
         self.reg_types.push(mir::MirTy::MUnit);
         self.reg_known.push(false);
     }
-    match (ty) {
-        case some(value) => {
-            self.reg_types.set(reg, value);
-            self.reg_known.set(reg, true);
-        }
-        case none => {}
+    self.reg_types.set(reg, ty);
+    self.reg_known.set(reg, true);
+    if (reg >= self.reg_count) {
+        self.reg_count = reg + 1;
+    }
+    return;
+}
+
+/// Record a register whose type is not known here.
+pub fn record_reg_any(self: &var Self, reg: Int) -> Unit {
+    while (self.reg_types.len() <= reg) {
+        self.reg_types.push(mir::MirTy::MUnit);
+        self.reg_known.push(false);
     }
     if (reg >= self.reg_count) {
         self.reg_count = reg + 1;
