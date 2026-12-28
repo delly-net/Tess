@@ -4,7 +4,7 @@
 </HEAD><BODY>
 <UL>
 <LI> <OBJECT type="text/sitemap">
-  <param name="Name" value="Tess 开发手册（v0.6.7）">
+  <param name="Name" value="Tess 开发手册（v0.6.21）">
   <param name="Local" value="index.html">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
@@ -319,6 +319,22 @@
   <param name="Local" value="ch12.html#独立插件库构建v067">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="动态插件库输出路径与命名（v0.6.10）">
+  <param name="Local" value="ch12.html#动态插件库输出路径与命名v0610">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="插件间依赖（v0.6.11 / v0.6.12）">
+  <param name="Local" value="ch12.html#插件间依赖v0611--v0612">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="外部插件目录清单：`[build] plugin-dirs`（v0.6.21）">
+  <param name="Local" value="ch12.html#外部插件目录清单build-plugin-dirsv0621">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="导入白名单透传（v0.6.9）">
+  <param name="Local" value="ch12.html#导入白名单透传v069">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
   <param name="Name" value="12.3 动态库加载：`std::dynlib`">
   <param name="Local" value="ch12.html#123-动态库加载stddynlib">
   </OBJECT>
@@ -411,8 +427,8 @@
   <param name="Local" value="ch14.html#1412-交叉编译到另一操作系统v064">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
-  <param name="Name" value="14.13 `.tlb` 预构建插件库（v0.6.6 / v0.6.7）">
-  <param name="Local" value="ch14.html#1413-tlb-预构建插件库v066--v067">
+  <param name="Name" value="14.13 `.tlb` 预构建插件库（v0.6.6 / v0.6.7 / v0.6.21）">
+  <param name="Local" value="ch14.html#1413-tlb-预构建插件库v066--v067--v0621">
   </OBJECT>
 </UL>
 <LI> <OBJECT type="text/sitemap">

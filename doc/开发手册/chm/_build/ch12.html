@@ -2,12 +2,12 @@
 <html lang="zh-CN">
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=gbk">
-<title>12. 高级能力：C ABI 动态库、插件与 unsafe - Tess 开发手册（v0.6.7）</title>
+<title>12. 高级能力：C ABI 动态库、插件与 unsafe - Tess 开发手册（v0.6.21）</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="nav"><a href="ch11.html">&larr; 11. 测试与调试</a>　|　<a href="index.html">目录</a>　|　<a href="ch13.html">13. 诊断与排障 &rarr;</a></div>
-<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.7）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 12 / 15 章</div></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.21）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 12 / 15 章</div></div>
 <h1><a name="12-高级能力c-abi-动态库插件与-unsafe"></a>12. 高级能力：C ABI 动态库、插件与 unsafe</h1>
 <h2><a name="121-构建-c-abi-动态库"></a>12.1 构建 C ABI 动态库</h2>
 <ol>
@@ -51,7 +51,7 @@ tessc abi diff old.tessabi.json new.tessabi.json</code></pre>
 </ul>
 <h2><a name="122-l2-插件"></a>12.2 L2 插件</h2>
 <ul>
-<li>宿主在 <code>tess.toml</code> 的 <code>[plugins.&lt;别名&gt;]</code> 中声明：<code>abi</code>（指向 <code>&lt;name&gt;.tessabi.json</code>；引用 <code>tlb</code> 时可省略）、<code>source</code>（<code>static</code> 模式使用，或供 <code>dynamic</code> 自动构建）、<code>tlb</code>（v0.6.6，引用预构建 <code>.tlb</code> 专用库，可替代 <code>source</code>/<code>abi</code>）。v0.6.7 起移除 <code>path</code> 字段，出现报 <code>E9004 unknown key</code>；<code>dynamic</code> 模式只接受 <code>source</code> 或 <code>tlb</code>。</li>
+<li>宿主在 <code>tess.toml</code> 的 <code>[plugins.&lt;别名&gt;]</code> 中声明：<code>abi</code>（指向 <code>&lt;name&gt;.tessabi.json</code>；引用 <code>tlb</code> 时可省略）、<code>source</code>（<code>static</code> 模式使用，或供 <code>dynamic</code> 自动构建）、<code>tlb</code>（v0.6.6，引用预构建 <code>.tlb</code> 专用库，可替代 <code>source</code>/<code>abi</code>）。v0.6.7 起移除 <code>path</code> 字段，出现报 <code>E9004 unknown key</code>；<code>dynamic</code> 模式只接受 <code>source</code> 或 <code>tlb</code>；v0.6.10 起另允许 <code>output</code>（输出目录），v0.6.11 起另允许 <code>export</code>（依赖导出方式）。</li>
 <li>宿主源码写 <code>import plugin::&lt;别名&gt;;</code> 后按普通模块调用插件函数；失败经 <code>Result</code> 的 <code>R11xx</code> 传播。</li>
 <li>两种构建模式（同一构建不得混用）：</li>
 </ul>
@@ -64,10 +64,10 @@ tessc run --plugin-mode=dynamic host.tess</code></pre>
 </ul>
 <h2><a name="tlb-专用库打包v066"></a><code>.tlb</code> 专用库打包（v0.6.6）</h2>
 <p>v0.6.6 起插件编译先产出 <code>.mb</code>（MIR 二进制压缩容器，见 9.9 节），再把所有相关文件打包为 <code>.tlb</code>（Tess Library）专用库归档，输出到 <code>dist/&lt;别名&gt;/&lt;别名&gt;.tlb</code>：</p>
-<table><thead><tr><th>归档内条目</th><th>说明</th></tr></thead><tbody><tr><td><code>tlb.json</code></td><td>元数据：<code>schema</code>（<code>tess-tlb/1</code>）、<code>alias</code>、<code>target</code>、<code>entry</code>、内容哈希、文件清单 <code>files</code> 与依赖记录 <code>references</code></td></tr><tr><td><code>&lt;别名&gt;.tessabi.json</code></td><td>插件 ABI 契约（宿主据此重建 <code>plugin::&lt;别名&gt;</code> 调用面）</td></tr><tr><td><code>&lt;别名&gt;.h</code></td><td>生成的 C 头文件</td></tr><tr><td><code>plugin.mb</code></td><td>编译后的插件 MIR（含 cdylib 导出包装）</td></tr><tr><td><code>src/&lt;相对路径&gt;.tess</code></td><td>入口 <code>.tess</code> 及其模块图中的全部源码文件</td></tr></tbody></table>
+<table><thead><tr><th>归档内条目</th><th>说明</th></tr></thead><tbody><tr><td><code>tlb.json</code></td><td>元数据：<code>schema</code>（<code>tess-tlb/1</code>）、<code>alias</code>、<code>target</code>、<code>entry</code>、内容哈希、文件清单 <code>files</code>、<code>.tlb</code> 引用记录 <code>references</code> 与依赖插件记录 <code>deps</code>（v0.6.11，<code>alias</code>/<code>export</code>/<code>hash</code>/<code>entry</code>）</td></tr><tr><td><code>&lt;别名&gt;.tessabi.json</code></td><td>插件 ABI 契约（宿主据此重建 <code>plugin::&lt;别名&gt;</code> 调用面）</td></tr><tr><td><code>&lt;别名&gt;.h</code></td><td>生成的 C 头文件</td></tr><tr><td><code>plugin.mb</code></td><td>编译后的插件 MIR（含 cdylib 导出包装）</td></tr><tr><td><code>src/&lt;相对路径&gt;.tess</code></td><td>入口 <code>.tess</code> 及其模块图中的全部源码文件</td></tr><tr><td><code>src/deps/&lt;别名&gt;/...</code></td><td>（v0.6.11）<code>export = "static"</code> 依赖插件的源码，合并进模块图</td></tr><tr><td><code>deps/&lt;别名&gt;/plugin.mb</code>、<code>deps/&lt;别名&gt;/&lt;别名&gt;.tessabi.json</code> 等</td><td>（v0.6.11）<code>export = "dynamic"</code> 依赖插件的 MIR 与合约</td></tr><tr><td><code>bridge.s</code></td><td>（v0.6.11）动态依赖桥接辅助汇编，非空才写入</td></tr></tbody></table>
 <ul>
 <li><code>.tlb</code> 是确定性 zip：条目按名称排序、以 STORE（不压缩）方式存储、固定 DOS 时间戳 1980-01-01 00:00；相同输入两次构建逐字节一致。</li>
-<li>对其它 <code>.tlb</code> 的依赖只以引用形式记录在 <code>tlb.json</code> 的 <code>references</code> 中，不把被引用库的内容嵌入本归档。</li>
+<li>对其它 <code>.tlb</code> 的依赖只以引用形式记录在 <code>tlb.json</code> 的 <code>references</code> 中，不把被引用库的内容嵌入本归档；被依赖的插件（<code>[plugins.&lt;别名&gt;]</code> 声明 <code>export</code>）则按 <code>export</code> 方式写入 <code>src/deps/</code> 或 <code>deps/</code> 并在 <code>tlb.json</code> 的 <code>deps</code> 中记录（见下文「插件间依赖」）。</li>
 <li>宿主清单可改用 <code>tlb</code> 引用预构建库，不再需要 <code>source</code>/<code>abi</code>：</li>
 </ul>
 <pre><code class="language-toml">[plugins.math]
@@ -89,6 +89,36 @@ tessc build --plugin-mode=dynamic -o dist/math/math.tlb plugins/math/src/math.te
 <li>归档 <code>references</code> 记录清单中其它 <code>[plugins.*]</code> 引用的 <code>.tlb</code>（别名、相对路径与哈希），不内嵌被引用库内容。</li>
 <li>失败闭合：显式 <code>--plugin-mode</code> 预校验仅 <code>build</code>/<code>run</code> 接受且取值仅 <code>dynamic</code>/<code>static</code>；无 <code>tess.toml</code>、清单无 <code>[plugins.*]</code>、输入未匹配声明源码/<code>[lib] root</code> 且无 <code>main</code>、或独立插件库构建使用非 <code>dynamic</code> 模式，均报 <code>E4020</code>（退出码 2）。</li>
 <li>显式 <code>[lib] root</code> 输入同样按独立 <code>.tlb</code> 库构建处理。</li>
+</ul>
+<h2><a name="动态插件库输出路径与命名v0610"></a>动态插件库输出路径与命名（v0.6.10）</h2>
+<ul>
+<li>动态插件库文件名为 <code>&lt;别名&gt;.&lt;版本&gt;.&lt;扩展名&gt;</code>（扩展名 <code>.dll</code>/<code>.so</code>，<code>&lt;版本&gt;</code> 取 <code>[package] version</code>，缺省 <code>0.0.0</code>）。</li>
+<li>输出目录优先级：<code>[plugins.&lt;别名&gt;] output</code>（按插件）&gt; <code>[build] plugin-output</code>（全局）&gt; 未配置时 <code>build</code> 写到主程序同目录（<code>-o</code> 或默认 <code>&lt;源码名&gt;.exe</code> 所在目录）、<code>run</code> 保持 <code>dist/&lt;别名&gt;/&lt;target&gt;/</code>（配置了目录时 <code>run</code> 同样遵循）。</li>
+<li><code>output</code> 与 <code>plugin-output</code> 均为相对 <code>tess.toml</code> 所在目录的目录路径，空值、绝对路径或含 <code>..</code> 报 <code>E9007</code>。</li>
+<li>包元数据（<code>&lt;别名&gt;.h</code>、<code>&lt;别名&gt;.tessabi.json</code>、<code>&lt;别名&gt;.tlb</code>、<code>tess_abi.h</code>）始终保存在 <code>dist/</code> 下，不随动态库输出目录移动。</li>
+</ul>
+<h2><a name="插件间依赖v0611--v0612"></a>插件间依赖（v0.6.11 / v0.6.12）</h2>
+<ul>
+<li>插件源码可用 <code>import plugin::&lt;依赖别名&gt;;</code> 调用另一个插件。被依赖的 <code>[plugins.&lt;别名&gt;]</code> 必须声明 <code>export = "static" | "dynamic"</code>；构建插件库时依赖项缺失或取值非法报 <code>E9008</code>，宿主清单中的普通插件可省略 <code>export</code>。</li>
+<li><code>export = "static"</code>：依赖插件源码合并进当前插件模块图，并打包到当前 <code>.tlb</code> 的 <code>src/deps/&lt;别名&gt;/</code>。</li>
+<li><code>export = "dynamic"</code>：依赖插件的 <code>plugin.mb</code> 与合约复制到当前 <code>.tlb</code> 的 <code>deps/&lt;别名&gt;/</code>，当前插件共享库通过动态桥接（<code>bridge.s</code>）加载由该 <code>.mb</code> 生成的依赖库（<code>&lt;别名&gt;.&lt;版本&gt;.&lt;扩展名&gt;</code>，默认位于 <code>dist/&lt;别名&gt;/&lt;target&gt;/</code>，或按 <code>output</code>/<code>plugin-output</code> 配置目录）。</li>
+<li><code>tlb.json</code> 的 <code>deps</code> 数组记录依赖别名、导出方式、哈希与入口；嵌套依赖递归继承；依赖环报 <code>E9008</code>，缺失或损坏失败闭合。</li>
+<li>v0.6.12 起，依赖插件为 <code>export = "dynamic"</code> 时，引用它的主体插件也必须以 <code>--plugin-mode=dynamic</code> 编译；<code>static</code> 构建命中 <code>dynamic</code> 依赖（无论来自 <code>tess.toml</code> 声明还是 <code>.tlb</code> 内嵌）报 <code>E4020</code> 并提示 <code>--plugin-mode=dynamic</code>，不自动切换。</li>
+<li>自举端 <code>tessc</code> 在独立 <code>.tlb</code> 构建（<code>[plugins.&lt;别名&gt;].source</code> 与 <code>[lib] root</code>）与宿主 <code>static</code> 消费 <code>.tlb</code> 时同样解析并注册内嵌依赖（v0.6.13–v0.6.15）；宿主动态依赖物化仍以参考端为准。</li>
+</ul>
+<h2><a name="外部插件目录清单build-plugin-dirsv0621"></a>外部插件目录清单：<code>[build] plugin-dirs</code>（v0.6.21）</h2>
+<pre><code class="language-toml">[build]
+plugin-dirs = ["../shared/plugins", "/opt/tess/plugins"]</code></pre>
+<ul>
+<li>值为字符串数组，仅接受非空字符串元素；空项、非字符串元素或非数组报 <code>E9007</code>；未配置时行为与旧版一致。</li>
+<li><code>[plugins.&lt;别名&gt;]</code> 的 <code>source</code>、<code>abi</code>、<code>tlb</code> 逐文件独立解析：按 <code>plugin-dirs</code> 顺序在各外部目录检查同名文件，命中即用；全部未命中才回退 <code>tess.toml</code> 所在目录。</li>
+<li>外部目录是清单目录的替代根：相对条目按 <code>tess.toml</code> 所在目录解析，允许 <code>..</code> 与绝对路径（与 <code>output</code>/<code>plugin-output</code> 不同）。</li>
+<li><code>[lib] root</code> 不属于插件声明，不套用 <code>plugin-dirs</code>。错误文案沿用清单中声明的相对路径，不输出解析后的拼接或绝对路径。</li>
+</ul>
+<h2><a name="导入白名单透传v069"></a>导入白名单透传（v0.6.9）</h2>
+<ul>
+<li>动态插件与共享库（<code>--lib</code>）构建会把声明的 <code>extern [ "库名" ] fn</code> 导入透传给 <code>tess-link</code>（<code>--allow-import</code> / <code>--allow-import-from</code>）：源码构建从模块图收集，仅引用 <code>.tlb</code> 的动态重建从归档打包的 <code>.tess</code> 源码收集。</li>
+<li>插件内调用平台或第三方 DLL/SO 符号（如 <code>kernel32.dll</code> 的 <code>GetProcessHeap</code>、<code>ws2_32.dll</code> 符号）不再报 <code>undefined symbol</code>；白名单为空时与旧版等价。</li>
 </ul>
 <h2><a name="123-动态库加载stddynlib"></a>12.3 动态库加载：<code>std::dynlib</code></h2>
 <pre><code class="language-tess">import std::dynlib;
@@ -168,6 +198,7 @@ fn main() -&gt; Unit {
 <p>规则与边界：</p>
 <table><thead><tr><th>项目</th><th>规则</th></tr></thead><tbody><tr><td>声明语法</td><td>顶层 <code>extern [ "库名" ] fn name(params) -&gt; Ret;</code>，以 <code>;</code> 结尾、<strong>没有函数体</strong>；写成 <code>{ ... }</code> 或 <code>extern</code> 后缺 <code>fn</code> 报 <code>E2007</code></td></tr><tr><td>标识符</td><td><code>extern</code> 是上下文标识符，不是关键字，关键字仍 33 个</td></tr><tr><td>库名绑定（v0.6.2）</td><td><code>extern</code> 与 <code>fn</code> 之间的字符串字面量指定第三方库，如 <code>extern "user32.dll" fn ...;</code>；库名须非空、非 <code>.</code>/<code>..</code>、不含 <code>/</code>、<code>\</code>、<code>:</code> 或空白，否则报 <code>E9009</code>；省略时保持默认平台映射（Linux <code>libc.so.6</code>、Windows <code>kernel32.dll</code>）</td></tr><tr><td>签名类型</td><td>参数仅支持 <code>Int</code>、<code>Float64</code>；返回仅支持 <code>Int</code>、<code>Float64</code> 或 <code>Unit</code>；<code>String</code>、指针、结构体、变参、回调等报 <code>E9002</code></td></tr><tr><td>泛型</td><td><code>extern fn</code> 不允许泛型参数与 <code>where</code> 约束，否则报 <code>E9002</code></td></tr><tr><td>调用位置</td><td>只能在 <code>unsafe { ... }</code> 块内调用，块外调用报 <code>E4008</code></td></tr><tr><td>降级与链接</td><td>调用降级为对裸 C 符号名的直接调用；链接器按声明的库名生成多库导入（ELF 多个 <code>DT_NEEDED</code> 条目，Windows PE 每个 DLL 一个导入描述符），仅放行程序显式声明的符号，不扩大系统库白名单；同一符号绑定到多个不同库时链接报错（<code>tessc</code> 自动把库名与符号传给 <code>tess-link</code>，无需手工加链接参数）</td></tr><tr><td>运行期库查找</td><td>Linux 产物不写 RPATH 与绝对路径，<code>.so</code> 由系统加载器按默认搜索路径或 <code>LD_LIBRARY_PATH</code> 定位；Windows <code>.dll</code> 按系统加载器默认顺序（可执行文件目录、PATH 等）定位；其余合法性交给链接/加载阶段</td></tr><tr><td>平台与库边界</td><td>仅支持 Linux x86-64 与 Windows x86-64；不宣称支持其他平台</td></tr></tbody></table>
 <p>注意：不要声明 <code>printf</code> 这类变参函数，也不要用 <code>extern fn</code> 传递或返回 <code>String</code>、结构体、指针或回调；这些不在受支持的 FFI 子集内。第三方库若不位于默认搜索路径，需要放入系统加载器可检索的位置（或配置 <code>LD_LIBRARY_PATH</code> / <code>PATH</code> 等）。</p>
+<p>动态插件与 C ABI 共享库（v0.6.9）同样会把源码中声明的 <code>extern</code> 导入透传给链接器（见 12.2 节「导入白名单透传」），因此插件内可直接调用系统库或第三方库符号。</p>
 <hr>
 <div class="nav nav-bottom"><a href="ch11.html">&larr; 11. 测试与调试</a>　|　<a href="index.html">目录</a>　|　<a href="ch13.html">13. 诊断与排障 &rarr;</a></div>
 </body>

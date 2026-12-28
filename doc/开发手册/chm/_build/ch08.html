@@ -2,12 +2,12 @@
 <html lang="zh-CN">
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=gbk">
-<title>8. 内存与执行模型 - Tess 开发手册（v0.6.7）</title>
+<title>8. 内存与执行模型 - Tess 开发手册（v0.6.21）</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="nav"><a href="ch07.html">&larr; 7. 标准库与内建能力</a>　|　<a href="index.html">目录</a>　|　<a href="ch09.html">9. 使用 tessc 编译与工具链 &rarr;</a></div>
-<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.7）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 8 / 15 章</div></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.21）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 8 / 15 章</div></div>
 <h1><a name="8-内存与执行模型"></a>8. 内存与执行模型</h1>
 <h2><a name="81-值语义与-arc--cow"></a>8.1 值语义与 ARC / COW</h2>
 <ul>
@@ -50,7 +50,7 @@ fn main() -&gt; Unit {
 <h2><a name="83-安全边界"></a>8.3 安全边界</h2>
 <ul>
 <li>默认不产生未定义行为：<ul><li>整数溢出：运行期 panic（R1001）；</li><li>数组越界：运行期 panic（R1002）；</li><li>除零：运行期 panic；</li><li><code>as</code> 窄化越界：运行期 panic；</li><li>无空值：<code>Option</code> 必须显式解包。</li></ul></li>
-<li>内存回收边界：编译器对局部构造且未逃逸的对象（字符串、数组缓冲/外壳、<code>Map</code>、结构体/枚举对象本体等）在作用域、重赋值、返回与早退点插入回收；逃逸/别名值、未能证明 new 的返回值、自引用类型环与 <code>std::json</code> 节点按「宁泄漏不悬垂」保留。编写长循环程序时，避免把大对象到处传引用或存入容器即可避免这类保留。</li>
+<li>内存回收边界：编译器对局部构造且未逃逸的对象（字符串、数组缓冲/外壳、<code>Map</code>、结构体/枚举对象本体等）在作用域、重赋值、返回与早退点插入回收；逃逸/别名值、未能证明 new 的返回值、自引用类型环与 <code>std::json</code> 节点按「宁泄漏不悬垂」保留。v0.6.16 起 MIR 后端回收新分配的 <code>String</code> 临时值（<code>+</code> 拼接、<code>format</code> 中间片段与参数转换、<code>trim</code>/<code>to_upper</code>/<code>to_lower</code>/<code>to_string</code>、<code>std::string::byte_slice</code>、<code>std::json::stringify</code> 等）并在使用、丢弃、重赋值时释放；自有 <code>String</code> 局部变量在作用域退出、<code>return</code>、<code>break</code>、<code>continue</code> 与重赋值时释放。v0.6.18 起返回 <code>String</code> 的函数/方法与 <code>Option</code>/<code>Result&lt;String, _&gt;</code> 载荷统一所有权：新鲜表达式或未逃逸局部直接转移，借用返回补 retain；跨插件 ABI 导出返回 <code>String</code> 视为调用方自有（旧 <code>.tlb</code> 须用 0.6.18 及以上的 <code>tessc</code> 重建）。函数级别名预扫描对可能被别名的变量保持泄漏安全（不悬垂）；<code>[String]</code> 缓冲、<code>std::json</code> 节点、自引用/递归环仍按泄漏保留。编写长循环程序时，避免把大对象到处传引用或存入容器即可避免这类保留。</li>
 </ul>
 <h2><a name="84-入口与退出"></a>8.4 入口与退出</h2>
 <ul>

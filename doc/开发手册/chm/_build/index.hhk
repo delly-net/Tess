@@ -128,8 +128,8 @@
   <param name="Local" value="ch14.html#1412-交叉编译到另一操作系统v064">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
-  <param name="Name" value="14.13 `.tlb` 预构建插件库（v0.6.6 / v0.6.7）">
-  <param name="Local" value="ch14.html#1413-tlb-预构建插件库v066--v067">
+  <param name="Name" value="14.13 `.tlb` 预构建插件库（v0.6.6 / v0.6.7 / v0.6.21）">
+  <param name="Local" value="ch14.html#1413-tlb-预构建插件库v066--v067--v0621">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="14.2 参数解析与退出码">
@@ -444,6 +444,10 @@
   <param name="Local" value="ch05.html#5-声明常量结构体枚举trait函数">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="deps">
+  <param name="Local" value="ch12.html#12-高级能力c-abi-动态库插件与-unsafe">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
   <param name="Name" value="dynamic">
   <param name="Local" value="ch09.html#9-使用-tessc-编译与工具链">
   </OBJECT>
@@ -461,7 +465,7 @@
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="E9004">
-  <param name="Local" value="ch13.html#13-诊断与排障">
+  <param name="Local" value="ch10.html#10-多文件项目与模块">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="E9007">
@@ -480,6 +484,14 @@
   <param name="Local" value="ch07.html#7-标准库与内建能力">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="err">
+  <param name="Local" value="ch07.html#7-标准库与内建能力">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="export">
+  <param name="Local" value="ch10.html#10-多文件项目与模块">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
   <param name="Name" value="extern">
   <param name="Local" value="ch03.html#3-词法与基础语法">
   </OBJECT>
@@ -494,6 +506,10 @@
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="fn">
   <param name="Local" value="ch12.html#12-高级能力c-abi-动态库插件与-unsafe">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="format">
+  <param name="Local" value="ch07.html#7-标准库与内建能力">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="get">
@@ -552,6 +568,10 @@
   <param name="Local" value="ch03.html#3-词法与基础语法">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="output">
+  <param name="Local" value="ch10.html#10-多文件项目与模块">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
   <param name="Name" value="path">
   <param name="Local" value="ch10.html#10-多文件项目与模块">
   </OBJECT>
@@ -569,6 +589,10 @@
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="Result">
+  <param name="Local" value="ch02.html#2-tess-语言定位与设计原则">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="return">
   <param name="Local" value="ch02.html#2-tess-语言定位与设计原则">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
@@ -622,6 +646,22 @@
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="where">
   <param name="Local" value="ch12.html#12-高级能力c-abi-动态库插件与-unsafe">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="动态插件库输出路径与命名（v0.6.10）">
+  <param name="Local" value="ch12.html#动态插件库输出路径与命名v0610">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="外部插件目录清单：`[build] plugin-dirs`（v0.6.21）">
+  <param name="Local" value="ch12.html#外部插件目录清单build-plugin-dirsv0621">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="导入白名单透传（v0.6.9）">
+  <param name="Local" value="ch12.html#导入白名单透传v069">
+  </OBJECT>
+<LI> <OBJECT type="text/sitemap">
+  <param name="Name" value="插件间依赖（v0.6.11 / v0.6.12）">
+  <param name="Local" value="ch12.html#插件间依赖v0611--v0612">
   </OBJECT>
 <LI> <OBJECT type="text/sitemap">
   <param name="Name" value="独立插件库构建（v0.6.7）">
