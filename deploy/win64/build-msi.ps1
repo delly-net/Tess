@@ -5,8 +5,9 @@
 #   - tessc:  the self-hosted compiler (built by tessrc via compiler-tess/build.ps1)
 # along with the files they need at run time: tess-link, tess-res, tess-objdump,
 # the runtime source tree, and the prebuilt Windows runtime archive (tessrt.lib).
-# Any extra .exe tools placed in deploy/win64/tools are packaged too and install
-# into the same directory as tessc.exe (the INSTALLDIR root).
+# Every file placed in deploy/win64/tools (tools, DLLs, and any other files) is
+# packaged unconditionally and installs into the same directory as tessc.exe
+# (the INSTALLDIR root).
 #
 # The MSI is authored with Windows built-in tools only: makecab.exe creates the
 # cabinet and the WindowsInstaller COM database API creates the package. No
@@ -97,10 +98,11 @@ $tessResExe = Join-Path $targetDir 'tess-res.exe'
 $tessObjdumpExe = Join-Path $targetDir 'tess-objdump.exe'
 $tesscExe = Join-Path $root 'compiler-tess/build/tessc.exe'
 
-# Extra .exe tools bundled alongside tessc.exe (the tools directory is optional).
+# Every file in the tools directory is bundled alongside tessc.exe,
+# unconditionally (no extension filter); the tools directory is optional.
 $toolsDir = Join-Path $here 'tools'
-$toolExes = @()
-$toolExeNames = @{}
+$toolFiles = @()
+$toolNames = @{}
 if (Test-Path -LiteralPath $toolsDir -PathType Container) {
     $reservedNames = @{
         'tessrc.exe' = $true
@@ -112,15 +114,14 @@ if (Test-Path -LiteralPath $toolsDir -PathType Container) {
         'readme.zh-cn.md' = $true
         'license' = $true
     }
-    $toolFiles = Get-ChildItem -LiteralPath $toolsDir -File |
-        Where-Object { $_.Extension -ieq '.exe' } |
+    $toolEntries = Get-ChildItem -LiteralPath $toolsDir -File |
         Sort-Object Name
-    foreach ($tool in $toolFiles) {
+    foreach ($tool in $toolEntries) {
         if ($reservedNames.ContainsKey($tool.Name.ToLowerInvariant())) {
             Stop-With 2 ("tool $($tool.Name) in $toolsDir conflicts with a built-in package file")
         }
-        $toolExes += $tool
-        $toolExeNames[$tool.Name] = $true
+        $toolFiles += $tool
+        $toolNames[$tool.Name] = $true
     }
 }
 
@@ -262,7 +263,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $filesRoot 'README.md')
     Copy-Item -LiteralPath (Join-Path $root 'README.zh-CN.md') -Destination (Join-Path $filesRoot 'README.zh-CN.md')
     Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $filesRoot 'LICENSE')
-    foreach ($tool in $toolExes) {
+    foreach ($tool in $toolFiles) {
         Copy-Item -LiteralPath $tool.FullName -Destination (Join-Path $filesRoot $tool.Name)
     }
 
@@ -338,7 +339,7 @@ try {
 
         $compName = $null
         if ($dirKey -eq 'INSTALLDIR') {
-            if ($leaf -match '^(tessrc|tessc|tess-link|tess-res|tess-objdump)\.exe$' -or $toolExeNames.ContainsKey($leaf)) {
+            if ($leaf -match '^(tessrc|tessc|tess-link|tess-res|tess-objdump)\.exe$' -or $toolNames.ContainsKey($leaf)) {
                 $compName = 'CompBin'
             } elseif ($leaf -in @('README.md', 'README.zh-CN.md', 'LICENSE')) {
                 $compName = 'CompDocs'
