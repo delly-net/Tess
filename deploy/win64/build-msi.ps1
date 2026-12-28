@@ -5,6 +5,8 @@
 #   - tessc:  the self-hosted compiler (built by tessrc via compiler-tess/build.ps1)
 # along with the files they need at run time: tess-link, tess-res, tess-objdump,
 # the runtime source tree, and the prebuilt Windows runtime archive (tessrt.lib).
+# Any extra .exe tools placed in deploy/win64/tools are packaged too and install
+# into the same directory as tessc.exe (the INSTALLDIR root).
 #
 # The MSI is authored with Windows built-in tools only: makecab.exe creates the
 # cabinet and the WindowsInstaller COM database API creates the package. No
@@ -94,6 +96,33 @@ $tessLinkExe = Join-Path $targetDir 'tess-link.exe'
 $tessResExe = Join-Path $targetDir 'tess-res.exe'
 $tessObjdumpExe = Join-Path $targetDir 'tess-objdump.exe'
 $tesscExe = Join-Path $root 'compiler-tess/build/tessc.exe'
+
+# Extra .exe tools bundled alongside tessc.exe (the tools directory is optional).
+$toolsDir = Join-Path $here 'tools'
+$toolExes = @()
+$toolExeNames = @{}
+if (Test-Path -LiteralPath $toolsDir -PathType Container) {
+    $reservedNames = @{
+        'tessrc.exe' = $true
+        'tessc.exe' = $true
+        'tess-link.exe' = $true
+        'tess-res.exe' = $true
+        'tess-objdump.exe' = $true
+        'readme.md' = $true
+        'readme.zh-cn.md' = $true
+        'license' = $true
+    }
+    $toolFiles = Get-ChildItem -LiteralPath $toolsDir -File |
+        Where-Object { $_.Extension -ieq '.exe' } |
+        Sort-Object Name
+    foreach ($tool in $toolFiles) {
+        if ($reservedNames.ContainsKey($tool.Name.ToLowerInvariant())) {
+            Stop-With 2 ("tool $($tool.Name) in $toolsDir conflicts with a built-in package file")
+        }
+        $toolExes += $tool
+        $toolExeNames[$tool.Name] = $true
+    }
+}
 
 $runtimeDir = Join-Path $root 'runtime'
 $runtimeArchive = Join-Path $runtimeDir 'prebuilt/x86_64-pc-windows-msvc/tessrt.lib'
@@ -233,6 +262,9 @@ try {
     Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $filesRoot 'README.md')
     Copy-Item -LiteralPath (Join-Path $root 'README.zh-CN.md') -Destination (Join-Path $filesRoot 'README.zh-CN.md')
     Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $filesRoot 'LICENSE')
+    foreach ($tool in $toolExes) {
+        Copy-Item -LiteralPath $tool.FullName -Destination (Join-Path $filesRoot $tool.Name)
+    }
 
     $stagedRuntime = Join-Path $filesRoot 'runtime'
     New-Item -ItemType Directory -Force -Path $stagedRuntime | Out-Null
@@ -306,7 +338,7 @@ try {
 
         $compName = $null
         if ($dirKey -eq 'INSTALLDIR') {
-            if ($leaf -match '^(tessrc|tessc|tess-link|tess-res|tess-objdump)\.exe$') {
+            if ($leaf -match '^(tessrc|tessc|tess-link|tess-res|tess-objdump)\.exe$' -or $toolExeNames.ContainsKey($leaf)) {
                 $compName = 'CompBin'
             } elseif ($leaf -in @('README.md', 'README.zh-CN.md', 'LICENSE')) {
                 $compName = 'CompDocs'
@@ -491,7 +523,7 @@ try {
     Add-MsiRow 'Media' @('DiskId', 'LastSequence', 'DiskPrompt', 'Cabinet', 'VolumeLabel', 'Source') @(1, $files.Count, 'Tess Language Compiler', '#disk1.cab', $null, $null)
 
     # Feature tables
-    Add-MsiRow 'Feature' @('Feature', 'Feature_Parent', 'Title', 'Description', 'Display', 'Level', 'Directory_', 'Attributes') @('Main', $null, 'Tess Language Compiler', 'Tess compiler toolchain (tessrc, tessc, tess-link, tess-res, tess-objdump, runtime)', 1, 1, 'INSTALLDIR', 0)
+    Add-MsiRow 'Feature' @('Feature', 'Feature_Parent', 'Title', 'Description', 'Display', 'Level', 'Directory_', 'Attributes') @('Main', $null, 'Tess Language Compiler', 'Tess compiler toolchain (tessrc, tessc, tess-link, tess-res, tess-objdump, extra tools, runtime)', 1, 1, 'INSTALLDIR', 0)
     foreach ($compName in $componentDefs.Keys) {
         Add-MsiRow 'FeatureComponents' @('Feature_', 'Component_') @('Main', $compName)
     }
