@@ -584,6 +584,9 @@ pub struct BuildSection {
     pub plugin_mode: Option<String>,
     /// Default output directory for generated plugin `.dll`/`.so` (v0.6.10).
     pub plugin_output: Option<String>,
+    /// External plugin directories searched in order before the project
+    /// directory (v0.6.21).
+    pub plugin_dirs: Vec<String>,
     pub span: Span,
 }
 
@@ -612,6 +615,10 @@ fn integer_entry(table: &TomlTable, key: &str) -> Option<i64> {
         TomlValue::Integer(value) if entry.key == key => Some(*value),
         _ => None,
     })
+}
+
+fn raw_entry<'a>(table: &'a TomlTable, key: &str) -> Option<&'a TomlEntry> {
+    table.entries.iter().find(|entry| entry.key == key)
 }
 
 /// Parse and structurally validate `tess.toml`.
@@ -745,7 +752,10 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
     // `[build]` (M12B): project default plugin build mode.
     if let Some(build) = find_table(&doc, "build") {
         for entry in &build.entries {
-            if !matches!(entry.key.as_str(), "plugin-mode" | "plugin-output") {
+            if !matches!(
+                entry.key.as_str(),
+                "plugin-mode" | "plugin-output" | "plugin-dirs"
+            ) {
                 diagnostics.push(AbiDiagnostic::source(
                     Diagnostic::error(
                         "E9004",
@@ -793,9 +803,54 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                 ));
             }
         }
+        let mut plugin_dirs: Vec<String> = Vec::new();
+        if let Some(entry) = raw_entry(build, "plugin-dirs") {
+            match &entry.value {
+                TomlValue::Array(values) => {
+                    for value in values {
+                        match value {
+                            TomlValue::String(text) => {
+                                if text.is_empty() {
+                                    diagnostics.push(AbiDiagnostic::source(
+                                        Diagnostic::error(
+                                            "E9007",
+                                            "`[build] plugin-dirs` entries must be non-empty directory paths",
+                                            entry.span,
+                                        ),
+                                        file,
+                                        source,
+                                    ));
+                                } else {
+                                    plugin_dirs.push(text.clone());
+                                }
+                            }
+                            _ => diagnostics.push(AbiDiagnostic::source(
+                                Diagnostic::error(
+                                    "E9007",
+                                    "`[build] plugin-dirs` must be an array of directory strings",
+                                    entry.span,
+                                ),
+                                file,
+                                source,
+                            )),
+                        }
+                    }
+                }
+                _ => diagnostics.push(AbiDiagnostic::source(
+                    Diagnostic::error(
+                        "E9007",
+                        "`[build] plugin-dirs` must be an array of directory strings",
+                        entry.span,
+                    ),
+                    file,
+                    source,
+                )),
+            }
+        }
         manifest.build = Some(BuildSection {
             plugin_mode,
             plugin_output,
+            plugin_dirs,
             span: build.span,
         });
     }

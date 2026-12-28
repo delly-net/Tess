@@ -226,6 +226,7 @@ version = "0.3.0"
 [build]
 plugin-mode = "dynamic"            # CLI `--plugin-mode` overrides this
 plugin-output = "out/plugins"      # v0.6.10: optional plugin dll/so output directory
+plugin-dirs = ["../shared/plugins"] # v0.6.21: optional external plugin directories, searched in order first
 
 [plugins.math]
 abi = "dist/math/math.tessabi.json"  # required in both modes (optional when `tlb` is used)
@@ -259,6 +260,8 @@ Since v0.6.6 plugins compile to `.mb` (the binary compressed MIR container) firs
 Since v0.6.9 dynamic plugin and shared-library builds forward declared `extern [ "library" ] fn` imports to `tess-link` (`--allow-import` / `--allow-import-from`). Source builds read them from the module graph AST; `.tlb`-only rebuilds collect them from the packaged `.tess` sources, so existing archives whose plugins call platform or third-party DLL/SO symbols (for example `ws2_32.dll` or `kernel32.dll` `GetProcessHeap`) link without `undefined symbol`.
 
 Since v0.6.10 dynamic plugin shared libraries are named `<alias>.<version>.<ext>` (`<version>` from `[package] version`, default `0.0.0`). `[build] plugin-output` sets a global output directory and `[plugins.<alias>] output` overrides it per plugin (both relative to `tess.toml`; absolute paths and `..` fail with `E9007`). Without configuration `build` writes the library next to the main program (`-o` or the default `<source stem>.exe` path), while `run` keeps `dist/<alias>/<target>/`; a configured directory also applies to `run`. Package metadata (`<alias>.h`, `<alias>.tessabi.json`, `<alias>.tlb`, `tess_abi.h`) stays under `dist/`.
+
+Since v0.6.21 `[build] plugin-dirs = ["../shared/plugins", ...]` lists external plugin directories (relative to `tess.toml`, or absolute paths). Each declared plugin `source`, `abi` or `tlb` path is resolved independently: the directories are searched in list order first, and only when no external directory contains the file does resolution fall back to the project directory (`tess.toml`'s directory). Entries must be non-empty strings in a string array, otherwise `E9007` is reported. `[lib] root` is not a plugin declaration and is unaffected.
 
 Since v0.6.16 the MIR backend reclaims freshly allocated `String` values (`+`, `format` pieces and converted arguments, `trim`/`to_upper`/`to_lower`/`to_string`, `std::string::byte_slice`, `std::json::stringify`) when they are consumed, discarded or reassigned; owned `String` locals are released at scope exit/`return`/`break`/`continue`/reassignment, a function-level alias prescan keeps possibly-aliased locals leak-safe, and plugin bridge `__tess_ffi_*` `Result` blocks are treated as fresh. Win64 large-frame stack probing now touches the final frame page, and COFF objects with more than 65,535 relocations in a section use the standard overflow encoding (`IMAGE_SCN_LNK_NRELOC_OVFL`).
 

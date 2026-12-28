@@ -993,7 +993,11 @@ fn manifest_tlb_references(
         let Some(tlb_rel) = plugin.tlb.as_deref() else {
             continue;
         };
-        let tlb_path = manifest_dir.join(tlb_rel);
+        let tlb_path = crate::plugin::resolve_plugin_path(
+            manifest_dir,
+            &crate::plugin::manifest_plugin_dirs(manifest_dir, manifest),
+            tlb_rel,
+        );
         let hash = fs::read(&tlb_path)
             .ok()
             .and_then(|bytes| crate::tlb::unpack_tlb(&bytes).ok())
@@ -1181,6 +1185,7 @@ fn load_plugin_dependency_bundle(
     }
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     seen.insert(current_alias.to_string());
+    let plugin_dirs = crate::plugin::manifest_plugin_dirs(manifest_dir, manifest);
     for mut spec in setup.specs {
         if !seen.insert(spec.alias.clone()) {
             continue;
@@ -1443,7 +1448,9 @@ fn load_plugin_dependency_bundle(
                     .find(|plugin| plugin.alias == alias)
                     .and_then(|plugin| plugin.abi.clone());
                 if let Some(abi_rel) = abi_rel {
-                    if let Ok(contract_bytes) = fs::read(manifest_dir.join(abi_rel)) {
+                    let abi_path =
+                        crate::plugin::resolve_plugin_path(manifest_dir, &plugin_dirs, &abi_rel);
+                    if let Ok(contract_bytes) = fs::read(abi_path) {
                         bundle.entries.push((
                             format!(
                                 "{}{}/{}.tessabi.json",
@@ -1619,9 +1626,13 @@ fn try_build_plugin_library(
     let mode = crate::plugin::resolve_mode(options.plugin_mode.as_deref(), &manifest)?;
 
     let mut matched_plugin: Option<&abi::PluginSection> = None;
+    let plugin_dirs = crate::plugin::manifest_plugin_dirs(&manifest_dir, &manifest);
     for plugin in &manifest.plugins {
         if let Some(rel) = &plugin.source {
-            if same_source_path(source_path, &manifest_dir.join(rel)) {
+            let resolved = crate::plugin::resolve_plugin_path(&manifest_dir, &plugin_dirs, rel);
+            if same_source_path(source_path, &resolved)
+                || same_source_path(source_path, &manifest_dir.join(rel))
+            {
                 matched_plugin = Some(plugin);
             }
         }

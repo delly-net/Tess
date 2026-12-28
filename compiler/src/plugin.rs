@@ -40,6 +40,40 @@ impl PluginMode {
     }
 }
 
+/// Resolve `[build] plugin-dirs` in order relative to the manifest directory;
+/// absolute entries are kept as-is (v0.6.21).
+pub fn manifest_plugin_dirs(manifest_dir: &Path, manifest: &Manifest) -> Vec<PathBuf> {
+    let Some(build) = &manifest.build else {
+        return Vec::new();
+    };
+    build
+        .plugin_dirs
+        .iter()
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let path = Path::new(entry);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                manifest_dir.join(path)
+            }
+        })
+        .collect()
+}
+
+/// Resolve a plugin-declared relative path (`source` / `abi` / `tlb`) by
+/// searching `plugin_dirs` in order first; fall back to the project manifest
+/// directory when no external directory contains the file (v0.6.21).
+pub fn resolve_plugin_path(manifest_dir: &Path, plugin_dirs: &[PathBuf], rel: &str) -> PathBuf {
+    for dir in plugin_dirs {
+        let candidate = dir.join(rel);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    manifest_dir.join(rel)
+}
+
 /// Effective build mode: CLI > `[build] plugin-mode` > `dynamic`.
 pub fn resolve_mode(cli: Option<&str>, manifest: &Manifest) -> Result<PluginMode, String> {
     if let Some(value) = cli {
@@ -126,6 +160,7 @@ pub fn load_plugins(
         diagnostics: Vec::new(),
     };
     let mut manifest_errors: Vec<AbiDiagnostic> = Vec::new();
+    let plugin_dirs = manifest_plugin_dirs(manifest_dir, manifest);
     for plugin in &manifest.plugins {
         let mut failed = false;
         let mut error = |code: &'static str, message: String| {
@@ -179,7 +214,10 @@ pub fn load_plugins(
         }
 
         // v0.6.6: a `.tlb` archive can supply the contract when `abi` is omitted.
-        let tlb_path = plugin.tlb.as_ref().map(|tlb| manifest_dir.join(tlb));
+        let tlb_path = plugin
+            .tlb
+            .as_ref()
+            .map(|tlb| resolve_plugin_path(manifest_dir, &plugin_dirs, tlb));
         let tlb_display = tlb_path
             .as_ref()
             .map(|path| path.to_string_lossy().to_string());
@@ -243,7 +281,7 @@ pub fn load_plugins(
         let abi_path = if abi_text.is_empty() {
             tlb_path.clone().unwrap_or_default()
         } else {
-            manifest_dir.join(&abi_text)
+            resolve_plugin_path(manifest_dir, &plugin_dirs, &abi_text)
         };
         let abi_source = if abi_text.is_empty() {
             match &tlb_archive {
@@ -298,7 +336,7 @@ pub fn load_plugins(
         let source_path = plugin
             .source
             .as_ref()
-            .map(|source| manifest_dir.join(source));
+            .map(|source| resolve_plugin_path(manifest_dir, &plugin_dirs, source));
         let source_display = source_path
             .as_ref()
             .map(|path| path.to_string_lossy().to_string());

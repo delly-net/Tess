@@ -63,6 +63,7 @@ pub struct AbiManifest {
     pub var plugins: [AbiPlugin],
     pub var plugin_mode: String,
     pub var plugin_output: String,
+    pub var plugin_dirs: [String],
     pub var has_build: Bool,
 }
 
@@ -562,6 +563,7 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
     // `[build]` defaults (M12B).
     var plugin_mode = "";
     var plugin_output = "";
+    var plugin_dirs: [String] = [];
     var has_build = false;
     t = 0;
     while (t < tables.len()) {
@@ -575,7 +577,7 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
     while (bk < entries.len()) {
         if (entries[bk].table == "build") {
             let k = entries[bk].key;
-            if (k != "plugin-mode" && k != "plugin-output") {
+            if (k != "plugin-mode" && k != "plugin-output" && k != "plugin-dirs") {
                 diags.push(abi_error("E9004", "unknown key `" + k + "` in `[build]`",
                     entries[bk].line, entries[bk].col));
             }
@@ -603,6 +605,12 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
                         e.line, e.col));
                 }
             }
+        }
+        case none => {}
+    }
+    match (abi_find_entry(entries, "build", "plugin-dirs")) {
+        case some(e) => {
+            plugin_dirs = abi_parse_string_array(e.value, diags, e.line, e.col);
         }
         case none => {}
     }
@@ -751,8 +759,98 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
         plugins: plugins,
         plugin_mode: plugin_mode,
         plugin_output: plugin_output,
+        plugin_dirs: plugin_dirs,
         has_build: has_build,
     };
+}
+
+/// Parse a `plugin-dirs = ["a", "b"]` TOML string array (v0.6.21). Mirrors
+/// the Rust `E9007` diagnostics for non-array values, non-string elements and
+/// empty entries.
+pub fn abi_parse_string_array(raw: String, diags: &var [tok::Diagnostic],
+    line: Int, col: Int) -> [String] {
+    var out: [String] = [];
+    let trimmed = raw.trim();
+    let chars = trimmed.chars();
+    if (!trimmed.starts_with("[") || !trimmed.ends_with("]") || chars.len() < 2) {
+        diags.push(abi_error("E9007",
+            "`[build] plugin-dirs` must be an array of directory strings", line, col));
+        return out;
+    }
+    var i = 1;
+    let end = chars.len() - 1;
+    var valid = true;
+    while (i < end) {
+        while (i < end && (chars[i] == " " || chars[i] == "\t" || chars[i] == "\r"
+            || chars[i] == "\n" || chars[i] == ",")) {
+            i = i + 1;
+        }
+        if (i >= end) {
+            break;
+        }
+        if (chars[i] != "\"") {
+            valid = false;
+            break;
+        }
+        var text = "";
+        var j = i + 1;
+        var closed = false;
+        while (j < end) {
+            let c = chars[j];
+            if (c == "\\" && j + 1 < end) {
+                let next = chars[j + 1];
+                if (next == "n") {
+                    text = text + "\n";
+                } else if (next == "t") {
+                    text = text + "\t";
+                } else if (next == "r") {
+                    text = text + "\r";
+                } else if (next == "\"") {
+                    text = text + "\"";
+                } else if (next == "\\") {
+                    text = text + "\\";
+                } else {
+                    text = text + next;
+                }
+                j = j + 2;
+            } else if (c == "\"") {
+                closed = true;
+                j = j + 1;
+                break;
+            } else {
+                text = text + c;
+                j = j + 1;
+            }
+        }
+        if (!closed) {
+            valid = false;
+            break;
+        }
+        if (text == "") {
+            diags.push(abi_error("E9007",
+                "`[build] plugin-dirs` entries must be non-empty directory paths",
+                line, col));
+        } else {
+            out.push(text);
+        }
+        i = j;
+        while (i < end && (chars[i] == " " || chars[i] == "\t")) {
+            i = i + 1;
+        }
+        if (i < end && chars[i] != ",") {
+            valid = false;
+            break;
+        }
+        if (i < end) {
+            i = i + 1;
+        }
+    }
+    if (!valid) {
+        diags.push(abi_error("E9007",
+            "`[build] plugin-dirs` must be an array of directory strings", line, col));
+        return [];
+    }
+    return out;
 }
 
 pub fn abi_first_nonspace(chars: [String]) -> Int {
