@@ -9,3 +9,4 @@ dist/
 runtime/prebuilt/
 deploy/debain/packages
 deploy/win64/packages
+deploy/win64/tools
