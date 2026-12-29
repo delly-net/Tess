@@ -220,6 +220,7 @@ fn main() -> Unit {
 
 ```toml
 [package]
+plugins_dir = "~/.tailor/plugins/" # v0.6.22：可选，全局插件目录，前导 `~` 展开为家目录
 name = "host"
 version = "0.3.0"
 
@@ -262,6 +263,8 @@ v0.6.7 起插件库不再要求 `main`：当输入 `.tess` 文件对应清单 `[
 自 v0.6.10 起动态插件共享库按 `<别名>.<版本>.<扩展名>` 命名（`<版本>` 取 `[package] version`，缺省 `0.0.0`）。`[build] plugin-output` 设置全局输出目录，`[plugins.<别名>] output` 按插件覆盖（均为相对 `tess.toml` 的目录；绝对路径与 `..` 以 `E9007` 失败）。未配置时 `build` 把库写在主程序同目录（`-o` 或默认 `<源码名>.exe` 路径），`run` 保持 `dist/<别名>/<target>/`，配置了目录时 `run` 同样遵循；包元数据（`<别名>.h`、`<别名>.tessabi.json`、`<别名>.tlb`、`tess_abi.h`）仍保存在 `dist/` 下。
 
 自 v0.6.21 起 `[build] plugin-dirs = ["../shared/plugins", ...]` 声明外部插件目录清单（相对 `tess.toml` 所在目录或绝对路径）。`[plugins.<别名>]` 声明的 `source`、`abi`、`tlb` 逐文件独立解析：先按清单顺序在各外部目录中查找，全部未命中时才回退项目目录（`tess.toml` 所在目录）；清单须为字符串数组且元素非空，否则报 `E9007`。`[lib] root` 不属于插件声明，不受影响。
+
+自 v0.6.22 起 `[package] plugins_dir = "~/.tailor/plugins/"` 声明全局插件目录（tailor 安装约定）。前导 `~`（单独 `~`、`~/` 或 `~\`）展开为家目录（Windows 优先 `USERPROFILE`，其它平台优先 `HOME`，另一变量兜底；两者均未设置时按原样处理）；`[build] plugin-dirs` 条目同样支持 `~` 展开。查找顺序为 `[build] plugin-dirs` 各项 → `[package] plugins_dir` → 项目目录；`plugins_dir` 非字符串或为空串报 `E9007`，`[lib] root` 不受影响。独立插件库构建（`build <插件源码或 [lib] root>`）同时接受 `--plugin-mode=static` 与 `dynamic`：static 产出与 dynamic 同构的 `.tlb` 归档（契约、头文件、`plugin.mb`、打包源码与依赖），依赖中声明 `export = "dynamic"` 时仍报 `E4020`（请改用 `--plugin-mode=dynamic`）。
 
 自 v0.6.16 起 MIR 后端回收新分配的 `String` 值（`+` 拼接、`format` 中间片段与参数转换、`trim`/`to_upper`/`to_lower`/`to_string`、`std::string::byte_slice`、`std::json::stringify` 等临时值在使用、丢弃或重赋值时释放）；自有 `String` 局部变量在作用域退出/`return`/`break`/`continue`/重赋值时释放，函数级别名预扫描对可能被别名的变量保持泄漏安全（不悬垂），插件桥接 `__tess_ffi_*` 返回的 `Result` 块按新鲜对象回收。Win64 大栈帧探测补齐末页访问，COFF 单节重定位超过 65,535 条时使用标准溢出编码（`IMAGE_SCN_LNK_NRELOC_OVFL`）。
 

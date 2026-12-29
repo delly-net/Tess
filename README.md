@@ -220,6 +220,7 @@ A plugin is declared in the host manifest and imported like a normal module:
 
 ```toml
 [package]
+plugins_dir = "~/.tailor/plugins/" # v0.6.22: optional global plugin directory, leading `~` expands to home
 name = "host"
 version = "0.3.0"
 
@@ -262,6 +263,8 @@ Since v0.6.9 dynamic plugin and shared-library builds forward declared `extern [
 Since v0.6.10 dynamic plugin shared libraries are named `<alias>.<version>.<ext>` (`<version>` from `[package] version`, default `0.0.0`). `[build] plugin-output` sets a global output directory and `[plugins.<alias>] output` overrides it per plugin (both relative to `tess.toml`; absolute paths and `..` fail with `E9007`). Without configuration `build` writes the library next to the main program (`-o` or the default `<source stem>.exe` path), while `run` keeps `dist/<alias>/<target>/`; a configured directory also applies to `run`. Package metadata (`<alias>.h`, `<alias>.tessabi.json`, `<alias>.tlb`, `tess_abi.h`) stays under `dist/`.
 
 Since v0.6.21 `[build] plugin-dirs = ["../shared/plugins", ...]` lists external plugin directories (relative to `tess.toml`, or absolute paths). Each declared plugin `source`, `abi` or `tlb` path is resolved independently: the directories are searched in list order first, and only when no external directory contains the file does resolution fall back to the project directory (`tess.toml`'s directory). Entries must be non-empty strings in a string array, otherwise `E9007` is reported. `[lib] root` is not a plugin declaration and is unaffected.
+
+Since v0.6.22 `[package] plugins_dir = "~/.tailor/plugins/"` declares a global plugin directory (the tailor install convention). A leading `~` (alone, `~/` or `~\`) expands to the home directory (`USERPROFILE` first on Windows, `HOME` first on other platforms, the other variable as fallback; entries stay literal when neither is set); the same expansion applies to `[build] plugin-dirs` entries. Directories are searched in order: `[build] plugin-dirs` entries, then `[package] plugins_dir`, then the project directory; non-string or empty `plugins_dir` values fail with `E9007`, and `[lib] root` is unaffected. Standalone plugin library builds (`build <plugin source or [lib] root>`) accept `--plugin-mode=static` as well as `dynamic`: static builds write the same `.tlb` archive structure (contract, header, `plugin.mb`, packaged sources and dependencies) and reject dependencies declared `export = "dynamic"` with `E4020` (use `--plugin-mode=dynamic`).
 
 Since v0.6.16 the MIR backend reclaims freshly allocated `String` values (`+`, `format` pieces and converted arguments, `trim`/`to_upper`/`to_lower`/`to_string`, `std::string::byte_slice`, `std::json::stringify`) when they are consumed, discarded or reassigned; owned `String` locals are released at scope exit/`return`/`break`/`continue`/reassignment, a function-level alias prescan keeps possibly-aliased locals leak-safe, and plugin bridge `__tess_ffi_*` `Result` blocks are treated as fresh. Win64 large-frame stack probing now touches the final frame page, and COFF objects with more than 65,535 relocations in a section use the standard overflow encoding (`IMAGE_SCN_LNK_NRELOC_OVFL`).
 

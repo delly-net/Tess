@@ -141,6 +141,57 @@ fn build_and_run(project: &Path) -> String {
     String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n")
 }
 
+/// v0.6.22: manifest with `[package] plugins_dir` plus an optional
+/// `[plugins.math]` declaration.
+fn write_package_plugins_dir_manifest(
+    project: &Path,
+    plugins_dir_line: &str,
+    build_extra: &str,
+    plugin_body: &str,
+) {
+    let manifest = format!(
+        "[package]\nname = \"host\"\nversion = \"0.3.0\"\n{plugins_dir_line}\n\n[build]\nplugin-mode = \"dynamic\"\n{build_extra}\n\n{plugin_body}"
+    );
+    fs::write(project.join("tess.toml"), manifest).expect("write manifest");
+}
+
+fn source_plugin_body() -> &'static str {
+    "[plugins.math]\nabi = \"math.tessabi.json\"\nsource = \"math/src/math.tess\"\n"
+}
+
+fn build_and_run_with_home(project: &Path, home: &Path) -> String {
+    let build = Command::new(env!("CARGO_BIN_EXE_tessrc"))
+        .args(["build", "--manifest", "tess.toml", "host/src/main.tess"])
+        .current_dir(project)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .output()
+        .expect("run tessrc");
+    assert!(
+        build.status.success(),
+        "plugin build failed: {}",
+        text(&build)
+    );
+    let run = run_exe(&exe(project, "main"), project);
+    String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n")
+}
+
+/// Copy the fixture `math` plugin (source + contract) into `dest` with its
+/// `add` body patched to add `bump`.
+fn copy_patched_math(dest: &Path, bump: i64) {
+    copy_dir(&fixture().join("math"), &dest.join("math"));
+    fs::copy(
+        fixture().join("math.tessabi.json"),
+        dest.join("math.tessabi.json"),
+    )
+    .expect("copy contract");
+    let source_path = dest.join("math").join("src").join("math.tess");
+    let source = fs::read_to_string(&source_path).expect("read plugin source");
+    let patched = source.replace("return a + b;", &format!("return a + b + {bump};"));
+    assert_ne!(patched, source, "fixture add body must be patched");
+    fs::write(&source_path, patched).expect("write plugin source");
+}
+
 #[test]
 fn plugin_dirs_searched_in_order_before_project() {
     if !native_backend_available() {
@@ -219,6 +270,126 @@ fn invalid_plugin_dirs_are_rejected() {
         assert!(
             !build.status.success(),
             "{label}: invalid plugin-dirs must fail: {}",
+            text(&build)
+        );
+        assert!(
+            text(&build).contains("E9007"),
+            "{label}: expected E9007: {}",
+            text(&build)
+        );
+    }
+}
+
+#[test]
+fn package_plugins_dir_expands_tilde_and_precedes_project() {
+    if !native_backend_available() {
+        return;
+    }
+    let base = temp_base("pkg-tilde");
+    let project = base.join("project");
+    copy_dir(&fixture(), &project);
+    let home = base.join("home");
+    copy_patched_math(&home.join("plugins"), 100);
+    write_package_plugins_dir_manifest(&project, "plugins_dir = \"~/plugins\"", "", source_plugin_body());
+    assert_eq!(
+        build_and_run_with_home(&project, &home),
+        "103\nHello, 4!\n7\n",
+        "`~/plugins` must resolve against the home directory and win over the project copy"
+    );
+}
+
+#[test]
+fn package_plugins_dir_resolves_tlb_with_tilde() {
+    if !native_backend_available() {
+        return;
+    }
+    let base = temp_base("pkg-tlb");
+    let project = base.join("project");
+    copy_dir(&fixture(), &project);
+    // Build the dependency `.tlb` and install it under `~/plugins/<name>/<version>/`.
+    let build = tessrc(
+        &project,
+        &["build", "--plugin-mode=dynamic", "math/src/math.tess"],
+    );
+    assert!(
+        build.status.success(),
+        "standalone math tlb build failed: {}",
+        text(&build)
+    );
+    let home = base.join("home");
+    let tlb_dest = home
+        .join(".tailor")
+        .join("plugins")
+        .join("math")
+        .join("0.3.0")
+        .join("math.0.3.0.tlb");
+    fs::create_dir_all(tlb_dest.parent().expect("tlb parent")).expect("create tlb dir");
+    fs::copy(project.join("math/src/math.tlb"), &tlb_dest).expect("copy tlb");
+    let _ = fs::remove_file(project.join("math/src/math.tlb"));
+    let _ = fs::remove_dir_all(project.join("math"));
+    let _ = fs::remove_file(project.join("math.tessabi.json"));
+    write_package_plugins_dir_manifest(
+        &project,
+        "plugins_dir = \"~/.tailor/plugins\"",
+        "",
+        "[plugins.math]\ntlb = \"math/0.3.0/math.0.3.0.tlb\"\n",
+    );
+    assert_eq!(
+        build_and_run_with_home(&project, &home),
+        "3\nHello, 4!\n7\n",
+        "`tlb` declared via `[package] plugins_dir` must resolve under `~/.tailor/plugins`"
+    );
+}
+
+#[test]
+fn plugin_dirs_take_precedence_over_package_plugins_dir() {
+    if !native_backend_available() {
+        return;
+    }
+    let (base, project, _ext_a, _ext_b) = external_layout("pkg-order");
+    let home = base.join("home");
+    let plugins_root = home.join("plugins");
+    copy_patched_math(&plugins_root, 50);
+    write_package_plugins_dir_manifest(
+        &project,
+        "plugins_dir = \"~/plugins\"",
+        "plugin-dirs = [\"../extB\"]",
+        source_plugin_body(),
+    );
+    assert_eq!(
+        build_and_run_with_home(&project, &home),
+        "203\nHello, 4!\n7\n",
+        "`[build] plugin-dirs` must be searched before `[package] plugins_dir`"
+    );
+    write_package_plugins_dir_manifest(
+        &project,
+        "plugins_dir = \"~/plugins\"",
+        "",
+        source_plugin_body(),
+    );
+    assert_eq!(
+        build_and_run_with_home(&project, &home),
+        "53\nHello, 4!\n7\n",
+        "`[package] plugins_dir` must win over the project-directory fallback"
+    );
+}
+
+#[test]
+fn invalid_package_plugins_dir_is_rejected() {
+    let (_base, project, _ext_a, _ext_b) = external_layout("pkg-invalid");
+    for (label, line) in [
+        ("empty", "plugins_dir = \"\""),
+        ("non-string", "plugins_dir = 1"),
+        ("array", "plugins_dir = [\"../extA\"]"),
+    ] {
+        write_package_plugins_dir_manifest(&project, line, "", source_plugin_body());
+        let build = tessrc(
+            &project,
+            &["build", "--manifest", "tess.toml", "host/src/main.tess"],
+        );
+        assert!(
+            !build.status.success(),
+            "{label}: invalid plugins_dir must fail: {}",
             text(&build)
         );
         assert!(
@@ -308,6 +479,50 @@ fn bootstrap_resolves_plugin_dirs_in_order() {
     assert_eq!(
         String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
         "203\nHello, 4!\n7\n",
+        "bootstrap plugin run failed: {}",
+        text(&run)
+    );
+}
+
+#[test]
+fn bootstrap_resolves_package_plugins_dir_with_tilde() {
+    if !native_backend_available() {
+        return;
+    }
+    let mut skip = false;
+    let Some(compiler) = bootstrap_compiler(&mut skip) else {
+        eprintln!("skipped bootstrap_resolves_package_plugins_dir_with_tilde: memory budget");
+        return;
+    };
+    let (base, project, _ext_a, _ext_b) = external_layout("boot-pkg");
+    let home = base.join("home");
+    copy_patched_math(&home.join("plugins"), 77);
+    write_package_plugins_dir_manifest(
+        &project,
+        "plugins_dir = \"~/plugins\"",
+        "",
+        source_plugin_body(),
+    );
+    let build = Command::new(compiler)
+        .args(["build", "--manifest", "tess.toml", "host/src/main.tess"])
+        .current_dir(&project)
+        .env("PATH", "")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+        .env("TESS_RUNTIME_DIR", runtime_dir())
+        .env("TESS_RUNTIME_ARCHIVE", runtime_archive())
+        .output()
+        .expect("bootstrap plugin build");
+    assert!(
+        build.status.success(),
+        "bootstrap plugin build failed: {}",
+        text(&build)
+    );
+    let run = run_exe(&exe(&project, "main"), &project);
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
+        "80\nHello, 4!\n7\n",
         "bootstrap plugin run failed: {}",
         text(&run)
     );

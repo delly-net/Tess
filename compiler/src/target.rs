@@ -179,8 +179,15 @@ mod tests {
         let listing = supported_targets_listing();
         assert!(listing.contains("x86_64-unknown-linux-gnu"));
         assert!(listing.contains("x86_64-pc-windows-msvc"));
-        let host = TargetSpec::host_triple();
-        assert!(listing.contains(&format!("{host}  [host]")));
+        let host = TargetSpec::host();
+        assert!(
+            listing.contains(&format!(
+                "{}  {}  [host]",
+                host.triple,
+                host.object_format.name()
+            )),
+            "host marker missing from listing:\n{listing}"
+        );
     }
 }
 

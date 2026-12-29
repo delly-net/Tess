@@ -594,6 +594,10 @@ pub struct BuildSection {
 pub struct Manifest {
     pub package_name: Option<String>,
     pub package_version: Option<String>,
+    /// `[package] plugins_dir`: global plugin directory (tailor convention,
+    /// e.g. `"~/.tailor/plugins/"`); leading `~` is expanded during
+    /// resolution (v0.6.22).
+    pub package_plugins_dir: Option<String>,
     pub lib: Option<LibSection>,
     pub build: Option<BuildSection>,
     pub plugins: Vec<PluginSection>,
@@ -629,6 +633,7 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
     let mut manifest = Manifest {
         package_name: None,
         package_version: None,
+        package_plugins_dir: None,
         lib: None,
         build: None,
         plugins: Vec::new(),
@@ -637,6 +642,32 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
     if let Some(package) = find_table(&doc, "package") {
         manifest.package_name = string_entry(package, "name");
         manifest.package_version = string_entry(package, "version");
+        // v0.6.22: `[package] plugins_dir` (tailor install convention).
+        if let Some(entry) = raw_entry(package, "plugins_dir") {
+            match &entry.value {
+                TomlValue::String(value) if !value.is_empty() => {
+                    manifest.package_plugins_dir = Some(value.clone());
+                }
+                TomlValue::String(_) => diagnostics.push(AbiDiagnostic::source(
+                    Diagnostic::error(
+                        "E9007",
+                        "`[package] plugins_dir` must be a non-empty directory path",
+                        entry.span,
+                    ),
+                    file,
+                    source,
+                )),
+                _ => diagnostics.push(AbiDiagnostic::source(
+                    Diagnostic::error(
+                        "E9007",
+                        "`[package] plugins_dir` must be a string",
+                        entry.span,
+                    ),
+                    file,
+                    source,
+                )),
+            }
+        }
         if let Some(version) = &manifest.package_version {
             if version.is_empty()
                 || version.contains('/')

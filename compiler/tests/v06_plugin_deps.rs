@@ -308,18 +308,20 @@ fn static_subject_rejects_manifest_dynamic_dependency() {
         "expected dynamic-mode hint: {text}"
     );
 
-    // Standalone plugin library static builds already fail closed.
+    // v0.6.22: standalone plugin library static builds are accepted, but a
+    // dependency with `export = "dynamic"` is still rejected with E4020.
     let dir = temp_project("standalone-static-subject");
     rewrite_manifest(&dir, "export = \"static\"", "export = \"dynamic\"");
     let build = tessrc(
         &dir,
         &["build", "--plugin-mode=static", "outer/src/outer.tess"],
     );
-    assert!(!build.status.success(), "standalone static build must fail");
+    assert!(!build.status.success(), "standalone static build with a dynamic dependency must fail");
+    let text = output_text(&build);
+    assert!(text.contains("E4020"), "expected E4020: {text}");
     assert!(
-        output_text(&build).contains("E4020"),
-        "expected E4020: {}",
-        output_text(&build)
+        text.contains("--plugin-mode=dynamic"),
+        "expected dynamic-mode hint: {text}"
     );
 }
 
@@ -890,6 +892,66 @@ fn lib_root_standalone_build_embeds_dynamic_dependency() {
 }
 
 #[test]
+fn lib_root_standalone_static_mode_builds_same_tlb() {
+    if !native_backend_available() {
+        return;
+    }
+    // v0.6.22: `[lib] root` standalone builds accept `--plugin-mode=static`
+    // and produce the same archive as dynamic builds when every dependency is
+    // exported statically.
+    let dir = temp_libdeps_project("static-mode");
+    let dynamic_build = tessrc(
+        &dir,
+        &["build", "--plugin-mode=dynamic", "outer/src/outer.tess"],
+    );
+    assert!(
+        dynamic_build.status.success(),
+        "lib-root dynamic standalone build failed: {}",
+        output_text(&dynamic_build)
+    );
+    let dynamic_tlb = fs::read(dir.join("outer/src/outer.tlb")).expect("dynamic tlb");
+    let static_build = tessrc(
+        &dir,
+        &["build", "--plugin-mode=static", "outer/src/outer.tess"],
+    );
+    assert!(
+        static_build.status.success(),
+        "lib-root static standalone build failed: {}",
+        output_text(&static_build)
+    );
+    let static_tlb = fs::read(dir.join("outer/src/outer.tlb")).expect("static tlb");
+    assert_eq!(
+        static_tlb, dynamic_tlb,
+        "static standalone tlb must match the dynamic archive"
+    );
+
+    // A dependency declared `export = "dynamic"` is rejected under static
+    // mode with an E4020 hint and leaves no partial `.tlb`.
+    let dir = temp_libdeps_project("static-mode-dynamic-dep");
+    write_lib_deps_manifest(&dir, "source", Some("dynamic"));
+    let rejected = tessrc(
+        &dir,
+        &["build", "--plugin-mode=static", "outer/src/outer.tess"],
+    );
+    assert_eq!(
+        rejected.status.code(),
+        Some(2),
+        "expected exit 2: {}",
+        output_text(&rejected)
+    );
+    let text = output_text(&rejected);
+    assert!(text.contains("E4020"), "expected E4020: {text}");
+    assert!(
+        text.contains("--plugin-mode=dynamic"),
+        "expected dynamic-mode hint: {text}"
+    );
+    assert!(
+        !dir.join("outer/src/outer.tlb").exists(),
+        "failed build must not leave a partial `.tlb`"
+    );
+}
+
+#[test]
 fn bootstrap_lib_root_dependency_matches_reference() {
     let mut skip = false;
     let Some(compiler) = bootstrap_compiler(&mut skip) else {
@@ -931,6 +993,33 @@ fn bootstrap_lib_root_dependency_matches_reference() {
     assert!(archive.entry("src/deps/dep/dep.tess").is_some());
     assert!(archive.entry("src/deps/dep/helper.tess").is_some());
     assert_eq!(archive.meta.deps[0].export, "static");
+
+    // v0.6.22: static-mode `[lib] root` standalone builds mirror the
+    // reference and match the dynamic archive.
+    for (dir, is_boot) in [(&ref_dir, false), (&boot_dir, true)] {
+        let output = if is_boot {
+            bootstrap_tessc(
+                compiler,
+                dir,
+                &["build", "--plugin-mode=static", "outer/src/outer.tess"],
+            )
+        } else {
+            tessrc(
+                dir,
+                &["build", "--plugin-mode=static", "outer/src/outer.tess"],
+            )
+        };
+        assert!(
+            output.status.success(),
+            "static lib-root build failed: {}",
+            output_text(&output)
+        );
+        assert_eq!(
+            fs::read(dir.join("outer/src/outer.tlb")).expect("static tlb"),
+            ref_tlb,
+            "static lib-root `.tlb` must match the dynamic reference archive"
+        );
+    }
 
     // Static `.tlb` dependency (multi-file archive).
     let ref_tlb_dir = temp_libdeps_project("boot-lib-tlb-ref");
@@ -1013,6 +1102,28 @@ fn bootstrap_lib_root_dependency_matches_reference() {
     );
     assert_eq!(archive.meta.deps.len(), 1);
     assert_eq!(archive.meta.deps[0].export, "dynamic");
+
+    // v0.6.22: static mode rejects the dynamic dependency with E4020.
+    let rejected = bootstrap_tessc(
+        compiler,
+        &boot_dyn_dir,
+        &["build", "--plugin-mode=static", "outer/src/outer.tess"],
+    );
+    assert_eq!(
+        rejected.status.code(),
+        Some(2),
+        "expected exit 2: {}",
+        output_text(&rejected)
+    );
+    let rejected_text = output_text(&rejected);
+    assert!(
+        rejected_text.contains("E4020"),
+        "expected E4020: {rejected_text}"
+    );
+    assert!(
+        rejected_text.contains("--plugin-mode=dynamic"),
+        "expected dynamic-mode hint: {rejected_text}"
+    );
 }
 
 /// v0.6.15: the self-hosted bootstrap compiler's host static path must

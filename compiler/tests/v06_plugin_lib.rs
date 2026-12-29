@@ -352,20 +352,34 @@ fn unmatched_plugin_mode_input_without_main_reports_e4020() {
         "no executable may be written"
     );
 
+    // v0.6.22: static standalone builds are accepted and produce the same
+    // archive as dynamic builds when every dependency is static (this fixture
+    // has no dependencies).
     let static_build = tessrc(
         &dir,
         &["build", "--plugin-mode=static", "math/src/math.tess"],
     );
-    assert_eq!(
-        static_build.status.code(),
-        Some(2),
-        "expected exit 2: {}",
+    assert!(
+        static_build.status.success(),
+        "static standalone build failed: {}",
         output_text(&static_build)
     );
+    let static_tlb = fs::read(dir.join("math").join("src").join("math.tlb"))
+        .expect("static standalone tlb");
+    let dynamic_build = tessrc(
+        &dir,
+        &["build", "--plugin-mode=dynamic", "math/src/math.tess"],
+    );
     assert!(
-        output_text(&static_build).contains("E4020"),
-        "expected E4020 for static standalone build: {}",
-        output_text(&static_build)
+        dynamic_build.status.success(),
+        "dynamic standalone build failed: {}",
+        output_text(&dynamic_build)
+    );
+    let dynamic_tlb = fs::read(dir.join("math").join("src").join("math.tlb"))
+        .expect("dynamic standalone tlb");
+    assert_eq!(
+        static_tlb, dynamic_tlb,
+        "static standalone tlb must match the dynamic archive"
     );
 }
 
@@ -455,6 +469,36 @@ fn bootstrap_standalone_tlb_matches_reference() {
         ref_tlb, boot_tlb,
         "tessrc and tessc standalone `.tlb` must be byte-identical"
     );
+
+    // v0.6.22: static standalone builds mirror the reference and produce the
+    // same archive as dynamic builds.
+    for (dir, is_boot) in [(&ref_dir, false), (&boot_dir, true)] {
+        let mut command = if is_boot {
+            let mut boot = Command::new(compiler);
+            boot.env("TESS_LINK", env!("CARGO_BIN_EXE_tess-link"))
+                .env("TESS_RUNTIME_DIR", runtime_dir())
+                .env("TESS_RUNTIME_ARCHIVE", runtime_archive());
+            boot
+        } else {
+            Command::new(env!("CARGO_BIN_EXE_tessrc"))
+        };
+        let output = command
+            .args(["build", "--plugin-mode=static", "math/src/math.tess"])
+            .current_dir(dir)
+            .output()
+            .expect("static standalone build");
+        assert!(
+            output.status.success(),
+            "static standalone build failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let tlb = fs::read(dir.join("math").join("src").join("math.tlb")).expect("static tlb");
+        assert_eq!(
+            tlb, ref_tlb,
+            "static standalone `.tlb` must match the dynamic reference archive"
+        );
+    }
 
     let entry = repo_root()
         .join("compiler-tess")

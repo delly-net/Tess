@@ -40,25 +40,82 @@ impl PluginMode {
     }
 }
 
-/// Resolve `[build] plugin-dirs` in order relative to the manifest directory;
-/// absolute entries are kept as-is (v0.6.21).
-pub fn manifest_plugin_dirs(manifest_dir: &Path, manifest: &Manifest) -> Vec<PathBuf> {
-    let Some(build) = &manifest.build else {
-        return Vec::new();
+/// Home directory used for leading-`~` expansion (v0.6.22): Windows prefers
+/// `USERPROFILE`, other platforms prefer `HOME`; the other variable is the
+/// fallback.
+fn home_dir() -> Option<PathBuf> {
+    let keys: [&str; 2] = if cfg!(windows) {
+        ["USERPROFILE", "HOME"]
+    } else {
+        ["HOME", "USERPROFILE"]
     };
-    build
-        .plugin_dirs
-        .iter()
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| {
-            let path = Path::new(entry);
-            if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                manifest_dir.join(path)
+    for key in keys {
+        if let Some(value) = std::env::var_os(key) {
+            if !value.is_empty() {
+                return Some(PathBuf::from(value));
             }
-        })
-        .collect()
+        }
+    }
+    None
+}
+
+/// Expand a leading `~` / `~/` / `~\` entry to the home directory; other
+/// entries (including `~user/...`) are returned unchanged (v0.6.22).
+fn expand_home_entry(entry: &str) -> String {
+    let rest = if entry == "~" {
+        Some("")
+    } else if let Some(rest) = entry.strip_prefix("~/") {
+        Some(rest)
+    } else if let Some(rest) = entry.strip_prefix("~\\") {
+        Some(rest)
+    } else {
+        None
+    };
+    let Some(rest) = rest else {
+        return entry.to_string();
+    };
+    let Some(home) = home_dir() else {
+        return entry.to_string();
+    };
+    if rest.is_empty() {
+        return home.to_string_lossy().to_string();
+    }
+    home.join(rest).to_string_lossy().to_string()
+}
+
+/// Resolve one plugin directory entry: leading `~` expands to the home
+/// directory; absolute paths (including expanded ones) are kept as-is;
+/// relative entries join the manifest directory (v0.6.21/v0.6.22).
+fn resolve_plugin_dir_entry(manifest_dir: &Path, entry: &str) -> PathBuf {
+    let expanded = expand_home_entry(entry);
+    let path = Path::new(&expanded);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        manifest_dir.join(path)
+    }
+}
+
+/// Resolve external plugin directories in search order: `[build] plugin-dirs`
+/// entries first (v0.6.21), then `[package] plugins_dir` (v0.6.22). Relative
+/// entries are joined to the manifest directory; leading `~` expands to the
+/// home directory.
+pub fn manifest_plugin_dirs(manifest_dir: &Path, manifest: &Manifest) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(build) = &manifest.build {
+        for entry in &build.plugin_dirs {
+            if entry.is_empty() {
+                continue;
+            }
+            dirs.push(resolve_plugin_dir_entry(manifest_dir, entry));
+        }
+    }
+    if let Some(entry) = &manifest.package_plugins_dir {
+        if !entry.is_empty() {
+            dirs.push(resolve_plugin_dir_entry(manifest_dir, entry));
+        }
+    }
+    dirs
 }
 
 /// Resolve a plugin-declared relative path (`source` / `abi` / `tlb`) by
@@ -655,6 +712,7 @@ pub fn contract_manifest(alias: &str, contract: &Contract) -> Manifest {
     Manifest {
         package_name: Some(alias.to_string()),
         package_version: Some("0.3.0".to_string()),
+        package_plugins_dir: None,
         lib: Some(LibSection {
             kind: "cdylib".to_string(),
             root: Some("source.tess".to_string()),

@@ -3088,17 +3088,76 @@ pub fn plugin_join(dir: String, rel: String) -> String {
     return path::join(dir, rel);
 }
 
-/// v0.6.21: resolve `[build] plugin-dirs` entries relative to the manifest
-/// directory; absolute entries are kept as-is.
+/// v0.6.22: home directory used for leading-`~` expansion. Windows prefers
+/// `USERPROFILE`, other platforms prefer `HOME`; the other variable is the
+/// fallback (mirrors Rust `plugin::home_dir`).
+pub fn plugin_home_dir() -> String {
+    if (host_target_triple() == "x86_64-pc-windows-msvc") {
+        let profile = tool_env("USERPROFILE");
+        if (profile != "") {
+            return profile;
+        }
+        return tool_env("HOME");
+    }
+    let home = tool_env("HOME");
+    if (home != "") {
+        return home;
+    }
+    return tool_env("USERPROFILE");
+}
+
+/// v0.6.22: expand a leading `~` / `~/` / `~\` entry to the home directory;
+/// other entries (including `~user/...`) are returned unchanged.
+pub fn plugin_expand_home(entry: String) -> String {
+    var rest = "";
+    if (entry == "~") {
+        rest = "";
+    } else if (entry.starts_with("~/")) {
+        rest = string::byte_slice(entry, 2, entry.len());
+    } else if (entry.starts_with("~\\")) {
+        rest = string::byte_slice(entry, 2, entry.len());
+    } else {
+        return entry;
+    }
+    let home = plugin_home_dir();
+    if (home == "") {
+        return entry;
+    }
+    if (rest == "") {
+        return home;
+    }
+    return plugin_join(home, rest);
+}
+
+/// v0.6.21/v0.6.22: resolve `[build] plugin-dirs` / `[package] plugins_dir`
+/// entries: leading `~` expands to the home directory; absolute entries are
+/// kept as-is, relative entries join the manifest directory.
 pub fn plugin_resolve_dir(manifest_dir: String, entry: String) -> String {
-    if (entry.starts_with("/") || entry.starts_with("\\")) {
-        return entry;
+    let expanded = plugin_expand_home(entry);
+    if (expanded.starts_with("/") || expanded.starts_with("\\")) {
+        return expanded;
     }
-    let chars = entry.chars();
+    let chars = expanded.chars();
     if (chars.len() >= 2 && chars[1] == ":") {
-        return entry;
+        return expanded;
     }
-    return plugin_join(manifest_dir, entry);
+    return plugin_join(manifest_dir, expanded);
+}
+
+/// v0.6.22: external plugin directories in search order: `[build] plugin-dirs`
+/// entries first, then `[package] plugins_dir` (mirrors Rust
+/// `manifest_plugin_dirs`).
+pub fn plugin_manifest_dirs(manifest: abi::AbiManifest) -> [String] {
+    var dirs: [String] = [];
+    var i = 0;
+    while (i < manifest.plugin_dirs.len()) {
+        dirs.push(manifest.plugin_dirs[i]);
+        i = i + 1;
+    }
+    if (manifest.package_plugins_dir != "") {
+        dirs.push(manifest.package_plugins_dir);
+    }
+    return dirs;
 }
 
 /// v0.6.21: resolve a plugin-declared relative path (`source` / `abi` / `tlb`)
@@ -3144,6 +3203,7 @@ pub fn plugin_contract_manifest(spec: abi::AbiPluginSpec) -> abi::AbiManifest {
     return abi::AbiManifest {
         package_name: spec.alias,
         package_version: "0.3.0",
+        package_plugins_dir: "",
         has_lib: true,
         kind: "cdylib",
         root: "source.tess",
@@ -3781,7 +3841,7 @@ pub fn plugin_setup(
         return setup;
     }
     let manifest_dir = path::dirname(path_text);
-    let plugin_dirs = manifest.plugin_dirs;
+    let plugin_dirs = plugin_manifest_dirs(manifest);
     var diags: [tok::Diagnostic] = [];
     var spec_lines: [Int] = [];
     // v0.6.15: aliases already known from the manifest (explicit plugins) are
@@ -4197,7 +4257,7 @@ pub fn plugin_manifest_tlb_refs(manifest: abi::AbiManifest, manifest_dir: String
         let item = manifest.plugins[i];
         if (item.alias != exclude_alias && item.tlb != "") {
             var hash = "";
-            let tlb_path = plugin_resolve_path(manifest_dir, manifest.plugin_dirs, item.tlb);
+            let tlb_path = plugin_resolve_path(manifest_dir, plugin_manifest_dirs(manifest), item.tlb);
             let archive = tlb::tlb_unpack_file(tlb_path,
                 plugin_join(manifest_dir, ".tess-tlb-ref-" + item.alias));
             if (archive.valid) {
@@ -4438,7 +4498,7 @@ fn plugin_dep_bundle(manifest: abi::AbiManifest, manifest_dir: String,
     target: String, json: Bool, digest: Bool) -> PluginDepBundle {
     var bundle = plugin_dep_bundle_empty();
     let windows = target == "x86_64-pc-windows-msvc";
-    let plugin_dirs = manifest.plugin_dirs;
+    let plugin_dirs = plugin_manifest_dirs(manifest);
     var seen: [String] = [];
     seen.push(current_alias);
     var diags: [tok::Diagnostic] = [];
@@ -5129,7 +5189,7 @@ pub fn plugin_build_tlb_only(spec: abi::AbiPluginSpec, manifest: abi::AbiManifes
 /// <root.tess>`). Mirrors the Rust `[lib] root` standalone build.
 pub fn plugin_build_tlb_from_lib(manifest_path: String, manifest_dir: String,
     path: String, output: String, json: Bool, digest: Bool,
-    roots: mods::ModStdRoots) -> Int {
+    roots: mods::ModStdRoots, mode: String) -> Int {
     let target = host_target_triple();
     if (target != "x86_64-unknown-linux-gnu" && target != "x86_64-pc-windows-msvc") {
         eprintln("tessc: E4020: the self-hosted bootstrap plugin library build supports x86_64 Linux and Windows only; target `"
@@ -5166,6 +5226,21 @@ pub fn plugin_build_tlb_from_lib(manifest_path: String, manifest_dir: String,
     // v0.6.14: `[lib] root` standalone builds resolve `[plugins.<alias>]`
     // dependencies exactly like `[plugins.<alias>] source` builds.
     let package_alias = manifest.package_name;
+    // v0.6.22: a static standalone build cannot bundle a dependency declared
+    // `export = "dynamic"` (mirrors Rust `build_plugin_library_from_lib` and
+    // `plugin_setup`).
+    if (mode == "static") {
+        var sm = 0;
+        while (sm < manifest.plugins.len()) {
+            if (manifest.plugins[sm].alias != package_alias
+                && manifest.plugins[sm].export == "dynamic") {
+                eprintln("tessc: E4020: dependent plugin `" + manifest.plugins[sm].alias
+                    + "` uses `export = \"dynamic\"`; the referencing plugin must be compiled with `--plugin-mode=dynamic`");
+                return 2;
+            }
+            sm = sm + 1;
+        }
+    }
     var bundle = plugin_dep_bundle(manifest, manifest_dir, manifest_path, package_alias,
         roots, target, json, digest);
     if (bundle.status == 1) {
@@ -5411,7 +5486,7 @@ pub fn plugin_library_build_command(path: String, manifest_path: String,
     while (pi < manifest.plugins.len()) {
         let item = manifest.plugins[pi];
         if (item.source != ""
-            && (plugin_same_path(plugin_resolve_path(manifest_dir, manifest.plugin_dirs,
+            && (plugin_same_path(plugin_resolve_path(manifest_dir, plugin_manifest_dirs(manifest),
                     item.source), path)
                 || plugin_same_path(plugin_join(manifest_dir, item.source), path))) {
             matched_alias = item.alias;
@@ -5419,10 +5494,8 @@ pub fn plugin_library_build_command(path: String, manifest_path: String,
         pi = pi + 1;
     }
     if (matched_alias != "") {
-        if (mode != "dynamic") {
-            eprintln("tessc: E4020: standalone plugin library builds require `--plugin-mode=dynamic`");
-            return 2;
-        }
+        // v0.6.22: standalone plugin library builds accept both `dynamic` and
+        // `static`; `plugin_setup` rejects `export = "dynamic"` under static.
         var setup = plugin_setup(path_text, true, cli_mode, json, digest, roots, [], false, false, "");
         if (setup.status != 0) {
             return setup.status;
@@ -5443,12 +5516,8 @@ pub fn plugin_library_build_command(path: String, manifest_path: String,
     }
     if (manifest.root != ""
         && plugin_same_path(plugin_join(manifest_dir, manifest.root), path)) {
-        if (mode != "dynamic") {
-            eprintln("tessc: E4020: standalone plugin library builds require `--plugin-mode=dynamic`");
-            return 2;
-        }
         return plugin_build_tlb_from_lib(path_text, manifest_dir, path, output,
-            json, digest, roots);
+            json, digest, roots, mode);
     }
     if (cli_mode != "" && manifest.plugins.len() == 0) {
         eprintln("tessc: E4020: `--plugin-mode` requires `[plugins.<alias>]` entries in " + path_text);

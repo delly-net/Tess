@@ -1638,12 +1638,8 @@ fn try_build_plugin_library(
         }
     }
     if let Some(plugin) = matched_plugin {
-        if mode != crate::plugin::PluginMode::Dynamic {
-            return Err(
-                "E4020: standalone plugin library builds require `--plugin-mode=dynamic`"
-                    .to_string(),
-            );
-        }
+        // v0.6.22: standalone plugin library builds accept both `dynamic` and
+        // `static`; static builds still reject `export = "dynamic"` deps.
         let status = build_plugin_library_from_source(
             source_path,
             options,
@@ -1659,13 +1655,7 @@ fn try_build_plugin_library(
 
     if let Some(root) = manifest.lib.as_ref().and_then(|lib| lib.root.as_deref()) {
         if same_source_path(source_path, &manifest_dir.join(root)) {
-            if mode != crate::plugin::PluginMode::Dynamic {
-                return Err(
-                    "E4020: standalone plugin library builds require `--plugin-mode=dynamic`"
-                        .to_string(),
-                );
-            }
-            let status = build_plugin_library_from_lib(source_path, options)?;
+            let status = build_plugin_library_from_lib(source_path, options, mode)?;
             return Ok(Some(status));
         }
     }
@@ -1688,6 +1678,19 @@ fn build_plugin_library_from_source(
     manifest_source: &str,
     mode: crate::plugin::PluginMode,
 ) -> Result<u8, String> {
+    // v0.6.22: a static standalone build cannot bundle a dependency declared
+    // `export = "dynamic"` (mirrors the self-hosted `plugin_setup` check).
+    if mode == crate::plugin::PluginMode::Static {
+        if let Some(dep) = manifest.plugins.iter().find(|entry| {
+            entry.alias != plugin.alias && entry.export.as_deref() == Some("dynamic")
+        }) {
+            return Err(crate::plugin::dynamic_dependency_static_error(
+                None,
+                &dep.alias,
+                "dynamic",
+            ));
+        }
+    }
     let setup = crate::plugin::load_plugins(
         manifest_dir,
         manifest,
@@ -1861,6 +1864,7 @@ fn build_plugin_library_from_source(
 fn build_plugin_library_from_lib(
     source_path: &Path,
     options: &Options,
+    mode: crate::plugin::PluginMode,
 ) -> Result<u8, String> {
     // v0.6.14: `[lib] root` standalone builds resolve `[plugins.<alias>]`
     // dependencies exactly like `[plugins.<alias>] source` builds: static
@@ -1886,6 +1890,19 @@ fn build_plugin_library_from_lib(
     let roots = stdlib_roots(options)?;
     let target = crate::plugin::target_triple();
     let package_alias = manifest.package_name.clone().unwrap_or_default();
+    // v0.6.22: a static standalone build cannot bundle a dependency declared
+    // `export = "dynamic"` (mirrors the self-hosted `plugin_setup` check).
+    if mode == crate::plugin::PluginMode::Static {
+        if let Some(dep) = manifest.plugins.iter().find(|entry| {
+            entry.alias != package_alias && entry.export.as_deref() == Some("dynamic")
+        }) {
+            return Err(crate::plugin::dynamic_dependency_static_error(
+                None,
+                &dep.alias,
+                "dynamic",
+            ));
+        }
+    }
     let mut bundle = load_plugin_dependency_bundle(
         &manifest,
         &manifest_dir,
@@ -1945,7 +1962,7 @@ fn build_plugin_library_from_lib(
         None
     } else {
         Some(crate::bridge::PluginBuild {
-            mode: crate::plugin::PluginMode::Dynamic,
+            mode,
             specs: bundle.specs.clone(),
         })
     };
@@ -3922,6 +3939,7 @@ fn load_lib_project_with_plugins(
     let manifest = manifest.unwrap_or(abi::Manifest {
         package_name: None,
         package_version: None,
+        package_plugins_dir: None,
         lib: None,
         build: None,
         plugins: Vec::new(),

@@ -53,6 +53,7 @@ pub struct AbiPlugin {
 pub struct AbiManifest {
     pub var package_name: String,
     pub var package_version: String,
+    pub var package_plugins_dir: String,
     pub var has_lib: Bool,
     pub var kind: String,
     pub var root: String,
@@ -509,6 +510,24 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
         }
         case none => {}
     }
+    // v0.6.22: `[package] plugins_dir` (tailor install convention).
+    var package_plugins_dir = "";
+    match (abi_find_entry(entries, "package", "plugins_dir")) {
+        case some(e) => {
+            if (e.value.starts_with("\"")) {
+                package_plugins_dir = abi_unquote(e.value);
+                if (package_plugins_dir == "") {
+                    diags.push(abi_error("E9007",
+                        "`[package] plugins_dir` must be a non-empty directory path",
+                        e.line, e.col));
+                }
+            } else {
+                diags.push(abi_error("E9007",
+                    "`[package] plugins_dir` must be a string", e.line, e.col));
+            }
+        }
+        case none => {}
+    }
 
     var has_lib = false;
     var kind = "";
@@ -749,6 +768,7 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
     return AbiManifest {
         package_name: package_name,
         package_version: package_version,
+        package_plugins_dir: package_plugins_dir,
         has_lib: has_lib,
         kind: kind,
         root: root,
