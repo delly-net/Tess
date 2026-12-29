@@ -2,12 +2,12 @@
 <html lang="zh-CN">
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=gbk">
-<title>10. 多文件项目与模块 - Tess 开发手册（v0.6.21）</title>
+<title>10. 多文件项目与模块 - Tess 开发手册（v0.6.23）</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="nav"><a href="ch09.html">&larr; 9. 使用 tessc 编译与工具链</a>　|　<a href="index.html">目录</a>　|　<a href="ch11.html">11. 测试与调试 &rarr;</a></div>
-<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.21）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 10 / 15 章</div></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.23）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 10 / 15 章</div></div>
 <h1><a name="10-多文件项目与模块"></a>10. 多文件项目与模块</h1>
 <h2><a name="101-模块规则"></a>10.1 模块规则</h2>
 <ul>
@@ -65,10 +65,16 @@ add = { symbol = "tess_clib_add" }</code></pre>
 <li><code>tessc build --lib [--manifest tess.toml] [-o &lt;dir&gt;]</code>：构建共享库并生成 <code>&lt;name&gt;.h</code> 与 <code>&lt;name&gt;.tessabi.json</code>。</li>
 </ul>
 <p>插件项目同样在 <code>tess.toml</code> 中声明（详见 12.2 节）：</p>
-<pre><code class="language-toml">[build]
+<pre><code class="language-toml">[package]
+name = "tess_math"
+version = "0.1.0"
+plugins_dir = "~/.tailor/plugins/"  # v0.6.22：可选，全局插件目录（tailor 安装约定，前导 ~ 展开）
+
+[build]
 plugin-mode = "dynamic"          # dynamic | static，命令行 --plugin-mode 优先
 plugin-output = "out/plugins"    # v0.6.10：可选，动态插件库全局输出目录（相对 tess.toml，禁绝对路径与 ..）
 plugin-dirs = ["../shared/plugins"]  # v0.6.21：可选，外部插件目录清单，按序优先查找
+copy = [{ from = "assets/data.txt", to = "data/data.txt" }]  # v0.6.23：可选，构建成功后按清单复制文件到输出目录
 
 [plugins.math]
 abi = "dist/math/math.tessabi.json"       # 契约；引用 tlb 时可省略
@@ -78,13 +84,15 @@ output = "out/math"                       # v0.6.10：可选，按插件覆盖输出目录
 # export = "static"                       # v0.6.11：作为依赖插件时必填（static | dynamic）</code></pre>
 <ul>
 <li>插件构建在清单所在目录的 <code>dist/&lt;别名&gt;/</code> 下保存包元数据：<code>dist/&lt;别名&gt;/&lt;别名&gt;.tessabi.json</code>、<code>dist/&lt;别名&gt;/&lt;别名&gt;.h</code>、<code>dist/&lt;别名&gt;/&lt;别名&gt;.tlb</code>（<code>tess_abi.h</code> 同在此目录）。动态插件库（<code>.dll</code>/<code>.so</code>）命名为 <code>&lt;别名&gt;.&lt;版本&gt;.&lt;扩展名&gt;</code>，<code>&lt;版本&gt;</code> 取 <code>[package] version</code>，缺省 <code>0.0.0</code>；输出目录优先级为 <code>[plugins.&lt;别名&gt;] output</code> &gt; <code>[build] plugin-output</code> &gt; <code>build</code> 时主程序所在目录 / <code>run</code> 时 <code>dist/&lt;别名&gt;/&lt;target&gt;/</code>；可用 <code>-o &lt;dir&gt;</code> 改输出根目录。</li>
-<li><code>[plugins.&lt;别名&gt;]</code> 允许键为 <code>abi</code>、<code>source</code>、<code>tlb</code>、<code>mode</code>、<code>sha256</code>、<code>output</code>、<code>export</code>；<code>[build]</code> 允许键为 <code>plugin-mode</code>、<code>plugin-output</code>、<code>plugin-dirs</code>；其余键报 <code>E9004</code>；v0.6.7 起移除 <code>path</code> 字段，出现即报 <code>E9004 unknown key</code>。</li>
+<li><code>[plugins.&lt;别名&gt;]</code> 允许键为 <code>abi</code>、<code>source</code>、<code>tlb</code>、<code>mode</code>、<code>sha256</code>、<code>output</code>、<code>export</code>；<code>[build]</code> 允许键为 <code>plugin-mode</code>、<code>plugin-output</code>、<code>plugin-dirs</code>、<code>copy</code>；其余键报 <code>E9004</code>；v0.6.7 起移除 <code>path</code> 字段，出现即报 <code>E9004 unknown key</code>。</li>
 <li><code>output</code> / <code>plugin-output</code> 为空、以 <code>/</code> 或 <code>\</code> 开头、或含 <code>..</code> 时报 <code>E9007</code>。</li>
 <li><code>plugin-dirs</code> 必须是字符串数组且元素非空，否则报 <code>E9007</code>；相对条目按 <code>tess.toml</code> 所在目录解析，绝对路径按原样使用。</li>
-<li><code>[plugins.&lt;别名&gt;]</code> 的 <code>source</code>/<code>abi</code>/<code>tlb</code> 逐文件独立解析：先按 <code>plugin-dirs</code> 顺序在各外部目录中查找同名文件，命中即用；全部未命中才回退项目清单目录。错误文案沿用清单声明的相对路径；<code>[lib] root</code> 不属于插件声明，不适用 <code>plugin-dirs</code>。</li>
+<li><code>[package] plugins_dir</code>（v0.6.22）为可选字符串键（tailor 安装约定，如 <code>"~/.tailor/plugins/"</code>），非字符串或空串报 <code>E9007</code>；<code>plugin-dirs</code> 条目与 <code>plugins_dir</code> 的前导 <code>~</code>（单独 <code>~</code>、<code>~/</code>、<code>~\</code>）展开为家目录（Windows 优先 <code>USERPROFILE</code>，其它平台优先 <code>HOME</code>，另一变量兜底，均未设置时按原样保留）。</li>
+<li><code>[plugins.&lt;别名&gt;]</code> 的 <code>source</code>/<code>abi</code>/<code>tlb</code> 逐文件独立解析：查找顺序为 <code>[build] plugin-dirs</code> 各外部目录（按声明顺序）→ <code>[package] plugins_dir</code> → 回退项目清单目录，命中即用。错误文案沿用清单声明的相对路径；<code>[lib] root</code> 不属于插件声明，不适用 <code>plugin-dirs</code>/<code>plugins_dir</code>。</li>
 <li><code>static</code> 与 <code>dynamic</code> 模式均要求 <code>source</code> 或 <code>tlb</code> 至少一项，缺项分别报 <code>E9007</code>/<code>E9008</code> 失败，不静默回退。</li>
 <li><code>export</code>（v0.6.11）声明该插件作为其它插件依赖时的导出方式（<code>static</code> | <code>dynamic</code>）；构建插件库时依赖项必填，缺失或非法报 <code>E9008</code>，宿主可省略。详见 12.2 节。</li>
-<li>v0.6.7 起可独立构建插件库：<code>tessc build --plugin-mode=dynamic &lt;source 指向的 .tess&gt;</code> 仅在源文件旁（或 <code>-o</code>）产出 <code>&lt;stem&gt;.tlb</code>，不要求 <code>main</code>、不写 <code>dist/</code> 与动态库。</li>
+<li>v0.6.7 起可独立构建插件库：<code>tessc build --plugin-mode=dynamic|static &lt;source 指向的 .tess&gt;</code> 仅在源文件旁（或 <code>-o</code>）产出 <code>&lt;stem&gt;.tlb</code>，不要求 <code>main</code>、不写 <code>dist/</code> 与动态库；v0.6.22 起 <code>static</code> 与 <code>dynamic</code> 产出的 <code>.tlb</code> 同构（<code>static</code> 下遇 <code>export = "dynamic"</code> 依赖仍报 <code>E4020</code>）。</li>
+<li><code>[build] copy</code>（v0.6.23）为复制文件清单，仅接受内联表数组 <code>[{ from = "...", to = "..." }]</code>：<code>from</code> 相对 <code>tess.toml</code> 目录、<code>to</code> 相对输出目录的完整目标文件路径（父目录自动创建）；两者须为非空相对路径且不含 <code>..</code>、盘符 <code>:</code>，否则报 <code>E9007</code>；条目内未知键报 <code>E9004</code>；仅支持单文件条目（目录/通配符不支持）。<code>build</code>、<code>run</code>、<code>build --lib</code>、独立/动态插件库构建成功后执行复制，产物生成前先校验源文件存在且为普通文件；源缺失或复制失败报 <code>E9007</code>（退出码 2）且不产出构建产物。详见 12.2 节。</li>
 </ul>
 <hr>
 <div class="nav nav-bottom"><a href="ch09.html">&larr; 9. 使用 tessc 编译与工具链</a>　|　<a href="index.html">目录</a>　|　<a href="ch11.html">11. 测试与调试 &rarr;</a></div>

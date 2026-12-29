@@ -2,12 +2,12 @@
 <html lang="zh-CN">
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=gbk">
-<title>14. 完整示例程序集 - Tess 开发手册（v0.6.21）</title>
+<title>14. 完整示例程序集 - Tess 开发手册（v0.6.23）</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="nav"><a href="ch13.html">&larr; 13. 诊断与排障</a>　|　<a href="index.html">目录</a>　|　<a href="ch15.html">15. 附录：AI 与人类速查 &rarr;</a></div>
-<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.21）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 14 / 15 章</div></div>
+<div class="doc-header"><div class="doc-title">Tess 开发手册（v0.6.23）</div><div class="doc-sub"><a href="index.html">返回目录</a>　|　第 14 / 15 章</div></div>
 <h1><a name="14-完整示例程序集"></a>14. 完整示例程序集</h1>
 <h2><a name="141-hello-cli"></a>14.1 Hello CLI</h2>
 <pre><code class="language-tess">fn main() -&gt; Unit {
@@ -257,7 +257,7 @@ tessc build-runtime --target x86_64-unknown-linux-gnu -o libtessrt.a</code></pre
 <li><code>run</code> / <code>test</code> / <code>build --lib</code> 与插件桥接仅支持宿主目标；在非宿主目标上使用会报 <code>E4020</code>（退出码 <code>2</code>）。</li>
 <li>交叉产物需复制到目标系统上运行验证。</li>
 </ul>
-<h2><a name="1413-tlb-预构建插件库v066--v067--v0621"></a>14.13 <code>.tlb</code> 预构建插件库（v0.6.6 / v0.6.7 / v0.6.21）</h2>
+<h2><a name="1413-tlb-预构建插件库v066--v067--v0621--v0622--v0623"></a>14.13 <code>.tlb</code> 预构建插件库（v0.6.6 / v0.6.7 / v0.6.21 / v0.6.22 / v0.6.23）</h2>
 <p>项目布局：</p>
 <pre><code class="language-text">project/
 ├── tess.toml
@@ -274,9 +274,11 @@ source = "math/src/math.tess"</code></pre>
 <pre><code class="language-bash">tessc build --plugin-mode=dynamic host.tess
 # 产出 dist/math/math.tlb、dist/math/math.tessabi.json、dist/math/math.h
 # 以及 dist/math/&lt;target&gt;/math.dll（或 .so）</code></pre>
-<p>单独构建插件库（v0.6.7，无 <code>main</code> 也可）：</p>
+<p>单独构建插件库（v0.6.7，无 <code>main</code> 也可；v0.6.22 起 <code>static</code> 亦可）：</p>
 <pre><code class="language-bash">tessc build --plugin-mode=dynamic math/src/math.tess
-# 输入匹配 [plugins.math].source，产出 math/src/math.tlb</code></pre>
+# 输入匹配 [plugins.math].source，产出 math/src/math.tlb
+tessc build --plugin-mode=static math/src/math.tess
+# v0.6.22：同样产出 math/src/math.tlb，与 dynamic 逐字节一致</code></pre>
 <p>改为只引用预构建 <code>.tlb</code>（不再需要 <code>source</code> 与 <code>abi</code>）：</p>
 <pre><code class="language-toml">[plugins.math]
 tlb = "dist/math/math.tlb"</code></pre>
@@ -287,10 +289,16 @@ tessc build --plugin-mode=static host.tess    # 解包 .tlb 内全部 .tess 源码，与�
 <li><code>.tlb</code> 损坏、目标不匹配或缺文件时报 <code>E9007</code>，不落半成品产物。</li>
 <li>v0.6.7 起宿主清单不再接受 <code>path</code>（出现报 <code>E9004</code>），<code>dynamic</code> 只接受 <code>source</code> 或 <code>tlb</code>；独立构建默认在源文件同目录产出 <code>&lt;stem&gt;.tlb</code>，可用 <code>-o</code> 指定文件或目录。</li>
 </ul>
-<p>依赖插件与外部插件目录（v0.6.10 / v0.6.11 / v0.6.21）：</p>
-<pre><code class="language-toml">[build]
+<p>依赖插件与外部插件目录（v0.6.10 / v0.6.11 / v0.6.21 / v0.6.22 / v0.6.23）：</p>
+<pre><code class="language-toml">[package]
+name = "tess_app"
+version = "0.1.0"
+plugins_dir = "~/.tailor/plugins/"   # v0.6.22：可选，全局插件目录（前导 ~ 展开为家目录）
+
+[build]
 plugin-output = "out/plugins"        # 可选：动态库全局输出目录（相对 tess.toml，禁绝对路径与 ..）
 plugin-dirs = ["../shared/plugins"]  # 可选：外部插件目录，按序优先查找
+copy = [{ from = "assets/data.txt", to = "data/data.txt" }]  # v0.6.23：可选，构建成功后复制到输出目录
 
 [plugins.math]
 source = "plugins/math/src/math.tess"
@@ -301,12 +309,15 @@ output = "out/math"                  # 可选：按插件覆盖输出目录
 tlb = "dist/helper/helper.tlb"
 export = "static"                    # 作为依赖插件时必填：static | dynamic</code></pre>
 <pre><code class="language-bash">tessc build --plugin-mode=dynamic host.tess
-# 动态库：out/plugins/math.0.1.0.dll（Windows）或 .so（Linux），版本取 [package] version</code></pre>
+# 动态库：out/plugins/math.0.1.0.dll（Windows）或 .so（Linux），版本取 [package] version
+# 随后按 copy 清单复制 assets/data.txt -&gt; &lt;输出目录&gt;/data/data.txt</code></pre>
 <ul>
 <li>动态库命名 <code>&lt;别名&gt;.&lt;版本&gt;.&lt;扩展名&gt;</code>；输出目录 <code>[plugins.&lt;别名&gt;] output</code> &gt; <code>[build] plugin-output</code> &gt; <code>build</code> 主程序同目录 / <code>run</code> 的 <code>dist/&lt;别名&gt;/&lt;target&gt;/</code>；包元数据恒在 <code>dist/</code> 下。</li>
-<li><code>output</code>/<code>plugin-output</code> 须为相对清单目录且不含 <code>..</code> 的路径，否则 <code>E9007</code>；<code>plugin-dirs</code> 须为非空字符串数组，否则 <code>E9007</code>。</li>
-<li><code>export = "dynamic"</code> 的依赖要求主体插件以 <code>--plugin-mode=dynamic</code> 编译，<code>static</code> 命中报 <code>E4020</code>；依赖缺失/非法 <code>export</code>/依赖环报 <code>E9008</code>。</li>
-<li><code>plugin-dirs</code> 仅作用于 <code>[plugins.&lt;别名&gt;]</code> 的 <code>source</code>/<code>abi</code>/<code>tlb</code>（逐文件先外部目录后回退项目目录），不作用于 <code>[lib] root</code>。</li>
+<li><code>output</code>/<code>plugin-output</code> 须为相对清单目录且不含 <code>..</code> 的路径，否则 <code>E9007</code>；<code>plugin-dirs</code> 须为非空字符串数组，否则 <code>E9007</code>；<code>plugins_dir</code> 须为非空字符串，否则 <code>E9007</code>。</li>
+<li>外部插件目录查找顺序为 <code>[build] plugin-dirs</code>（按声明顺序）→ <code>[package] plugins_dir</code> → 清单目录回退；两者条目的前导 <code>~</code>（<code>~</code>、<code>~/</code>、<code>~\</code>）展开为家目录（Windows 优先 <code>USERPROFILE</code>、其它平台优先 <code>HOME</code>）。</li>
+<li><code>export = "dynamic"</code> 的依赖要求主体插件以 <code>--plugin-mode=dynamic</code> 编译，<code>static</code>（含独立插件库 <code>--plugin-mode=static</code>）命中报 <code>E4020</code>；依赖缺失/非法 <code>export</code>/依赖环报 <code>E9008</code>。</li>
+<li><code>plugin-dirs</code>/<code>plugins_dir</code> 仅作用于 <code>[plugins.&lt;别名&gt;]</code> 的 <code>source</code>/<code>abi</code>/<code>tlb</code>（逐文件先外部目录后回退项目目录），不作用于 <code>[lib] root</code>。</li>
+<li><code>[build] copy</code> 条目 <code>{ from, to }</code> 须为非空相对路径且不含 <code>..</code> 与盘符（否则 <code>E9007</code>，条目未知键 <code>E9004</code>），仅支持单文件；<code>build</code>/<code>run</code>/<code>build --lib</code>/独立与动态插件库构建成功后复制到各自输出目录，源文件缺失或复制失败报 <code>E9007</code>（退出码 2）且不产出构建产物。</li>
 </ul>
 <hr>
 <div class="nav nav-bottom"><a href="ch13.html">&larr; 13. 诊断与排障</a>　|　<a href="index.html">目录</a>　|　<a href="ch15.html">15. 附录：AI 与人类速查 &rarr;</a></div>

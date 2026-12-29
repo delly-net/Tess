@@ -1,9 +1,9 @@
-# Tess 开发手册（v0.6.21）
+# Tess 开发手册（v0.6.23）
 
 | 项目 | 内容 |
 | --- | --- |
 | 文档名称 | Tess 开发手册 |
-| 适用版本 | v0.6.21（Windows 资源版本 0.6.21.0） |
+| 适用版本 | v0.6.23（Windows 资源版本 0.6.23.0） |
 | 编写日期 | 2026-12-29 |
 | 读者对象 | 使用 Tess 语言开发程序的人类开发者与 AI Agent |
 | 文档定位 | Tess 语言使用指南：语言语法、类型系统、标准库、编写→检查→编译→运行→测试→调试的完整开发流程，编译命令以 `tessc` 为主 |
@@ -40,7 +40,7 @@ Tess 工具链随发行包安装（Windows MSI 安装包或 Linux `.deb` 包）�
 
 ```bash
 tessc --version
-# tessc 0.6.21 (M0-M17 toolchain)
+# tessc 0.6.23 (M0-M17 toolchain)
 ```
 
 运行时会用到 `tess-link` 链接器与 Tess runtime 归档（`libtessrt.a` / `tessrt.lib`），发行包安装脚本已配置好对应环境变量；如果自行放置这些文件，可用下表环境变量显式指定：
@@ -753,7 +753,7 @@ tessc -V | --version
 | `build-runtime` | 从 runtime 源码构建 `libtessrt.a`（Linux）或 `tessrt.lib`（Windows）；可用 `--target` 指定目标 | `tessc build-runtime -o libtessrt.a` |
 | `targets` | 列出受支持的目标三元组及其产物格式，并标注宿主 `[host]` | `tessc targets` |
 
-`check` / `test` / `fmt` / `doc` 接受文件或目录（目录会递归检查 `.tess` 文件）；`build` / `run` 只接受单个文件。`build` 的输入可为 `.tess` 源码、`.mir`（`mir-v1` 文本 MIR）或 `.mb`（MIR 二进制压缩容器），详见 9.9 节；跨 OS 目标通过 `--target` 指定，详见 9.10 节。v0.6.7 起 `build --plugin-mode=dynamic <插件源码.tess>` 可独立构建 `<stem>.tlb` 插件专用库（见 12.2 节）。
+`check` / `test` / `fmt` / `doc` 接受文件或目录（目录会递归检查 `.tess` 文件）；`build` / `run` 只接受单个文件。`build` 的输入可为 `.tess` 源码、`.mir`（`mir-v1` 文本 MIR）或 `.mb`（MIR 二进制压缩容器），详见 9.9 节；跨 OS 目标通过 `--target` 指定，详见 9.10 节。v0.6.7 起 `build --plugin-mode=dynamic <插件源码.tess>` 可独立构建 `<stem>.tlb` 插件专用库（见 12.2 节）；v0.6.22 起独立插件库同样接受 `--plugin-mode=static`，产出与 `dynamic` 同构的 `.tlb`。
 
 ### 9.2 check：检查
 
@@ -776,6 +776,7 @@ tessc build --json-errors hello.tess   # 运行期 panic 也输出 JSON Lines
 tessc build hello.mir                  # 编译 MIR 文本文件（v0.6.3）
 tessc build hello.mb                   # 编译 MIR 二进制压缩容器（v0.6.5）
 tessc build --plugin-mode=dynamic plugins/math/src/math.tess  # 独立插件库 -> math.tlb（v0.6.7，无需 main）
+tessc build --plugin-mode=static plugins/math/src/math.tess   # 独立插件库 -> math.tlb（v0.6.22，与 dynamic 同构）
 ```
 
 常用选项：
@@ -793,7 +794,7 @@ tessc build --plugin-mode=dynamic plugins/math/src/math.tess  # 独立插件库 
 | `--no-link` | 停在 MIR/汇编/目标文件阶段（需与 `--emit-*` 同用；`.mir`/`.mb` 输入需配 `--emit-asm` 或 `--emit-obj`） |
 | `--lib` | 以 `tess.toml` 构建 C ABI 共享库（见第 12 章） |
 | `--manifest <path>` | 指定 `tess.toml` 路径（默认当前目录 `tess.toml`） |
-| `--plugin-mode=dynamic\|static` | 插件构建模式（仅 `build` / `run` 接受；取值预校验，非法值直接报错）；输入为清单 `[plugins.<别名>].source` 或 `[lib] root` 时独立产出 `<stem>.tlb`（v0.6.7，见第 12 章） |
+| `--plugin-mode=dynamic\|static` | 插件构建模式（仅 `build` / `run` 接受；取值预校验，非法值直接报错）；输入为清单 `[plugins.<别名>].source` 或 `[lib] root` 时独立产出 `<stem>.tlb`（v0.6.7；v0.6.22 起 `static` 与 `dynamic` 均可，见第 12 章） |
 | `--stdlib-dir <dir>` | 追加标准库根目录（可重复，绝对路径） |
 
 中间产物示例：
@@ -811,7 +812,7 @@ tessc build --emit-obj --no-link hello.tess   # 产出 hello.o / hello.obj
 - `.mir` / `.mb` 输入（v0.6.3 / v0.6.5）拒绝 `--emit-mir`、`--emit-mb`、`--debug`、`--lib` 清单与插件选项（报 `E4020`）；解析、校验或容器损坏时退出码 2，且不落半成品产物（详见 9.9 节）。
 - `--emit-llvm` / `--llvm-only` 已在 v0.5 移除，使用 `--emit-mir` / `--emit-asm` / `--emit-obj` 替代。
 - 自举构建路径不接受 `--link-arg`（报 `E4020`）。
-- `--plugin-mode` 仅被 `build` / `run` 接受，取值只能为 `dynamic` 或 `static`；显式传入但无 `tess.toml`、清单无 `[plugins.*]`、输入未匹配声明的插件 `source`/`[lib] root` 且无 `main`、或独立插件库构建使用非 `dynamic` 模式时，均报 `E4020`。
+- `--plugin-mode` 仅被 `build` / `run` 接受，取值只能为 `dynamic` 或 `static`；显式传入但无 `tess.toml`、清单无 `[plugins.*]`、输入未匹配声明的插件 `source`/`[lib] root` 且无 `main` 时，均报 `E4020`。独立插件库构建（v0.6.22 起）同时接受 `static` 与 `dynamic`，但 `static` 下清单存在 `export = "dynamic"` 依赖（非当前别名）仍报 `E4020` 并提示改用 `--plugin-mode=dynamic`。
 - 产物路径以 `-o` 的文件名主干为准；独立插件库构建的 `-o` 以 `.tlb` 结尾时为文件路径，为目录或以 `/`、`\` 结尾时在该目录产出 `<stem>.tlb`，否则自动追加 `.tlb`。
 
 ### 9.4 run：编译并运行
@@ -1016,10 +1017,16 @@ add = { symbol = "tess_clib_add" }
 插件项目同样在 `tess.toml` 中声明（详见 12.2 节）：
 
 ```toml
+[package]
+name = "tess_math"
+version = "0.1.0"
+plugins_dir = "~/.tailor/plugins/"  # v0.6.22：可选，全局插件目录（tailor 安装约定，前导 ~ 展开）
+
 [build]
 plugin-mode = "dynamic"          # dynamic | static，命令行 --plugin-mode 优先
 plugin-output = "out/plugins"    # v0.6.10：可选，动态插件库全局输出目录（相对 tess.toml，禁绝对路径与 ..）
 plugin-dirs = ["../shared/plugins"]  # v0.6.21：可选，外部插件目录清单，按序优先查找
+copy = [{ from = "assets/data.txt", to = "data/data.txt" }]  # v0.6.23：可选，构建成功后按清单复制文件到输出目录
 
 [plugins.math]
 abi = "dist/math/math.tessabi.json"       # 契约；引用 tlb 时可省略
@@ -1030,13 +1037,15 @@ output = "out/math"                       # v0.6.10：可选，按插件覆盖�
 ```
 
 - 插件构建在清单所在目录的 `dist/<别名>/` 下保存包元数据：`dist/<别名>/<别名>.tessabi.json`、`dist/<别名>/<别名>.h`、`dist/<别名>/<别名>.tlb`（`tess_abi.h` 同在此目录）。动态插件库（`.dll`/`.so`）命名为 `<别名>.<版本>.<扩展名>`，`<版本>` 取 `[package] version`，缺省 `0.0.0`；输出目录优先级为 `[plugins.<别名>] output` > `[build] plugin-output` > `build` 时主程序所在目录 / `run` 时 `dist/<别名>/<target>/`；可用 `-o <dir>` 改输出根目录。
-- `[plugins.<别名>]` 允许键为 `abi`、`source`、`tlb`、`mode`、`sha256`、`output`、`export`；`[build]` 允许键为 `plugin-mode`、`plugin-output`、`plugin-dirs`；其余键报 `E9004`；v0.6.7 起移除 `path` 字段，出现即报 `E9004 unknown key`。
+- `[plugins.<别名>]` 允许键为 `abi`、`source`、`tlb`、`mode`、`sha256`、`output`、`export`；`[build]` 允许键为 `plugin-mode`、`plugin-output`、`plugin-dirs`、`copy`；其余键报 `E9004`；v0.6.7 起移除 `path` 字段，出现即报 `E9004 unknown key`。
 - `output` / `plugin-output` 为空、以 `/` 或 `\` 开头、或含 `..` 时报 `E9007`。
 - `plugin-dirs` 必须是字符串数组且元素非空，否则报 `E9007`；相对条目按 `tess.toml` 所在目录解析，绝对路径按原样使用。
-- `[plugins.<别名>]` 的 `source`/`abi`/`tlb` 逐文件独立解析：先按 `plugin-dirs` 顺序在各外部目录中查找同名文件，命中即用；全部未命中才回退项目清单目录。错误文案沿用清单声明的相对路径；`[lib] root` 不属于插件声明，不适用 `plugin-dirs`。
+- `[package] plugins_dir`（v0.6.22）为可选字符串键（tailor 安装约定，如 `"~/.tailor/plugins/"`），非字符串或空串报 `E9007`；`plugin-dirs` 条目与 `plugins_dir` 的前导 `~`（单独 `~`、`~/`、`~\`）展开为家目录（Windows 优先 `USERPROFILE`，其它平台优先 `HOME`，另一变量兜底，均未设置时按原样保留）。
+- `[plugins.<别名>]` 的 `source`/`abi`/`tlb` 逐文件独立解析：查找顺序为 `[build] plugin-dirs` 各外部目录（按声明顺序）→ `[package] plugins_dir` → 回退项目清单目录，命中即用。错误文案沿用清单声明的相对路径；`[lib] root` 不属于插件声明，不适用 `plugin-dirs`/`plugins_dir`。
 - `static` 与 `dynamic` 模式均要求 `source` 或 `tlb` 至少一项，缺项分别报 `E9007`/`E9008` 失败，不静默回退。
 - `export`（v0.6.11）声明该插件作为其它插件依赖时的导出方式（`static` | `dynamic`）；构建插件库时依赖项必填，缺失或非法报 `E9008`，宿主可省略。详见 12.2 节。
-- v0.6.7 起可独立构建插件库：`tessc build --plugin-mode=dynamic <source 指向的 .tess>` 仅在源文件旁（或 `-o`）产出 `<stem>.tlb`，不要求 `main`、不写 `dist/` 与动态库。
+- v0.6.7 起可独立构建插件库：`tessc build --plugin-mode=dynamic|static <source 指向的 .tess>` 仅在源文件旁（或 `-o`）产出 `<stem>.tlb`，不要求 `main`、不写 `dist/` 与动态库；v0.6.22 起 `static` 与 `dynamic` 产出的 `.tlb` 同构（`static` 下遇 `export = "dynamic"` 依赖仍报 `E4020`）。
+- `[build] copy`（v0.6.23）为复制文件清单，仅接受内联表数组 `[{ from = "...", to = "..." }]`：`from` 相对 `tess.toml` 目录、`to` 相对输出目录的完整目标文件路径（父目录自动创建）；两者须为非空相对路径且不含 `..`、盘符 `:`，否则报 `E9007`；条目内未知键报 `E9004`；仅支持单文件条目（目录/通配符不支持）。`build`、`run`、`build --lib`、独立/动态插件库构建成功后执行复制，产物生成前先校验源文件存在且为普通文件；源缺失或复制失败报 `E9007`（退出码 2）且不产出构建产物。详见 12.2 节。
 
 ---
 
@@ -1171,7 +1180,7 @@ C ABI 约定要点：
 
 ### 12.2 L2 插件
 
-- 宿主在 `tess.toml` 的 `[plugins.<别名>]` 中声明：`abi`（指向 `<name>.tessabi.json`；引用 `tlb` 时可省略）、`source`（`static` 模式使用，或供 `dynamic` 自动构建）、`tlb`（v0.6.6，引用预构建 `.tlb` 专用库，可替代 `source`/`abi`）。v0.6.7 起移除 `path` 字段，出现报 `E9004 unknown key`；`dynamic` 模式只接受 `source` 或 `tlb`；v0.6.10 起另允许 `output`（输出目录），v0.6.11 起另允许 `export`（依赖导出方式）。
+- 宿主在 `tess.toml` 的 `[plugins.<别名>]` 中声明：`abi`（指向 `<name>.tessabi.json`；引用 `tlb` 时可省略）、`source`（`static` 模式使用，或供 `dynamic` 自动构建）、`tlb`（v0.6.6，引用预构建 `.tlb` 专用库，可替代 `source`/`abi`）。v0.6.7 起移除 `path` 字段，出现报 `E9004 unknown key`；`dynamic` 模式只接受 `source` 或 `tlb`；v0.6.10 起另允许 `output`（输出目录），v0.6.11 起另允许 `export`（依赖导出方式）；v0.6.21 起 `[build]` 允许 `plugin-dirs`（外部插件目录清单），v0.6.22 起 `[package]` 允许 `plugins_dir`（全局插件目录），v0.6.23 起 `[build]` 允许 `copy`（复制文件清单）。
 - 宿主源码写 `import plugin::<别名>;` 后按普通模块调用插件函数；失败经 `Result` 的 `R11xx` 传播。
 - 两种构建模式（同一构建不得混用）：
 
@@ -1214,19 +1223,21 @@ tlb = "dist/math/math.tlb"
 - 损坏的 `.tlb`（非法 zip、条目缺失、哈希不符）、目标不匹配（`plugin.mb` 的 `.target` 与所选目标不同）或缺少 `plugin.mb`/契约文件时以 `E9007` 失败闭合，不落半成品产物；清单缺 `source`/`tlb` 等必需项报 `E9008`。
 - `tlb` 分支以归档内契约重建动态库，不再覆盖清单显式声明的 `abi` 契约（v0.6.7），ABI 不符仍可由运行期 `R1103` 观测。
 
-#### 独立插件库构建（v0.6.7）
+#### 独立插件库构建（v0.6.7 / v0.6.22）
 
-v0.6.7 起插件库不再要求 `main`：当 `build --plugin-mode=dynamic` 的输入 `.tess` 对应清单 `[plugins.<别名>].source` 或 `[lib] root` 时，编译器只产出 `<stem>.tlb`：
+v0.6.7 起插件库不再要求 `main`：当 `build --plugin-mode=dynamic` 的输入 `.tess` 对应清单 `[plugins.<别名>].source` 或 `[lib] root` 时，编译器只产出 `<stem>.tlb`；v0.6.22 起同样接受 `--plugin-mode=static`，产出与 `dynamic` 同构的 `.tlb`：
 
 ```bash
 tessc build --plugin-mode=dynamic plugins/math/src/math.tess   # 产出 plugins/math/src/math.tlb
+tessc build --plugin-mode=static plugins/math/src/math.tess    # v0.6.22：同样产出 plugins/math/src/math.tlb
 tessc build --plugin-mode=dynamic -o dist/math/math.tlb plugins/math/src/math.tess
 ```
 
 - 默认输出到源文件同目录的 `<stem>.tlb`；`-o` 以 `.tlb` 结尾时作为文件路径，为目录时产出 `<目录>/<stem>.tlb`，否则自动追加 `.tlb`。
 - 独立构建只走 `.tlb` 打包管线（生成 `plugin.mb` 并打包 `tlb.json`、契约、头文件与源码），不写 `dist/`、`.h`、`.tessabi.json` 与 `.dll`/`.so`。
 - 归档 `references` 记录清单中其它 `[plugins.*]` 引用的 `.tlb`（别名、相对路径与哈希），不内嵌被引用库内容。
-- 失败闭合：显式 `--plugin-mode` 预校验仅 `build`/`run` 接受且取值仅 `dynamic`/`static`；无 `tess.toml`、清单无 `[plugins.*]`、输入未匹配声明源码/`[lib] root` 且无 `main`、或独立插件库构建使用非 `dynamic` 模式，均报 `E4020`（退出码 2）。
+- 失败闭合：显式 `--plugin-mode` 预校验仅 `build`/`run` 接受且取值仅 `dynamic`/`static`；无 `tess.toml`、清单无 `[plugins.*]`、输入未匹配声明源码/`[lib] root` 且无 `main`，均报 `E4020`（退出码 2）。
+- v0.6.22 起 `static` 模式下的独立构建约束：清单存在非当前别名的 `export = "dynamic"` 依赖时报 `E4020` 并提示改用 `--plugin-mode=dynamic`；`static` 与 `dynamic` 的 `.tlb` 产物逐字节一致。
 - 显式 `[lib] root` 输入同样按独立 `.tlb` 库构建处理。
 
 #### 动态插件库输出路径与命名（v0.6.10）
@@ -1242,20 +1253,42 @@ tessc build --plugin-mode=dynamic -o dist/math/math.tlb plugins/math/src/math.te
 - `export = "static"`：依赖插件源码合并进当前插件模块图，并打包到当前 `.tlb` 的 `src/deps/<别名>/`。
 - `export = "dynamic"`：依赖插件的 `plugin.mb` 与合约复制到当前 `.tlb` 的 `deps/<别名>/`，当前插件共享库通过动态桥接（`bridge.s`）加载由该 `.mb` 生成的依赖库（`<别名>.<版本>.<扩展名>`，默认位于 `dist/<别名>/<target>/`，或按 `output`/`plugin-output` 配置目录）。
 - `tlb.json` 的 `deps` 数组记录依赖别名、导出方式、哈希与入口；嵌套依赖递归继承；依赖环报 `E9008`，缺失或损坏失败闭合。
-- v0.6.12 起，依赖插件为 `export = "dynamic"` 时，引用它的主体插件也必须以 `--plugin-mode=dynamic` 编译；`static` 构建命中 `dynamic` 依赖（无论来自 `tess.toml` 声明还是 `.tlb` 内嵌）报 `E4020` 并提示 `--plugin-mode=dynamic`，不自动切换。
+- v0.6.12 起，依赖插件为 `export = "dynamic"` 时，引用它的主体插件也必须以 `--plugin-mode=dynamic` 编译；`static` 构建命中 `dynamic` 依赖（无论来自 `tess.toml` 声明还是 `.tlb` 内嵌）报 `E4020` 并提示 `--plugin-mode=dynamic`，不自动切换；v0.6.22 起该规则同样适用于 `--plugin-mode=static` 的独立插件库构建。
 - 自举端 `tessc` 在独立 `.tlb` 构建（`[plugins.<别名>].source` 与 `[lib] root`）与宿主 `static` 消费 `.tlb` 时同样解析并注册内嵌依赖（v0.6.13–v0.6.15）；宿主动态依赖物化仍以参考端为准。
 
-#### 外部插件目录清单：`[build] plugin-dirs`（v0.6.21）
+#### 外部插件目录清单：`[build] plugin-dirs`（v0.6.21）与 `[package] plugins_dir`（v0.6.22）
 
 ```toml
+[package]
+name = "tess_http"
+version = "0.2.1"
+plugins_dir = "~/.tailor/plugins/"   # v0.6.22：tailor 安装约定，前导 ~ 展开为家目录
+
 [build]
 plugin-dirs = ["../shared/plugins", "/opt/tess/plugins"]
 ```
 
-- 值为字符串数组，仅接受非空字符串元素；空项、非字符串元素或非数组报 `E9007`；未配置时行为与旧版一致。
-- `[plugins.<别名>]` 的 `source`、`abi`、`tlb` 逐文件独立解析：按 `plugin-dirs` 顺序在各外部目录检查同名文件，命中即用；全部未命中才回退 `tess.toml` 所在目录。
+- `plugin-dirs` 值为字符串数组，仅接受非空字符串元素；空项、非字符串元素或非数组报 `E9007`；未配置时行为与旧版一致。
+- `[package] plugins_dir` 为可选字符串键；非字符串或空串报 `E9007`。
+- 前导 `~`（单独 `~`、`~/` 或 `~\`）展开为家目录：Windows 优先 `USERPROFILE`、其它平台优先 `HOME`，另一变量兜底，两者均未设置时按原样保留；`~user/...` 不展开。`plugin-dirs` 条目与 `plugins_dir` 均适用该规则。
+- `[plugins.<别名>]` 的 `source`、`abi`、`tlb` 逐文件独立解析：查找顺序为 `[build] plugin-dirs` 各外部目录（按声明顺序）→ `[package] plugins_dir` → 回退 `tess.toml` 所在目录，命中即用。
 - 外部目录是清单目录的替代根：相对条目按 `tess.toml` 所在目录解析，允许 `..` 与绝对路径（与 `output`/`plugin-output` 不同）。
-- `[lib] root` 不属于插件声明，不套用 `plugin-dirs`。错误文案沿用清单中声明的相对路径，不输出解析后的拼接或绝对路径。
+- `[lib] root` 不属于插件声明，不套用 `plugin-dirs`/`plugins_dir`。错误文案沿用清单中声明的相对路径，不输出解析后的拼接或绝对路径。
+
+#### `[build] copy` 复制文件清单（v0.6.23）
+
+```toml
+[build]
+copy = [
+  { from = "assets/data.txt", to = "data/data.txt" },
+]
+```
+
+- 值为内联表数组，每个条目 `{ from = "...", to = "..." }`（解析器不支持 `[[...]]` 数组表）；条目仅允许 `from`/`to` 键，未知键报 `E9004`；`copy` 非数组、元素非内联表、缺少 `from`/`to` 或键值非字符串报 `E9007`。
+- `from` 相对 `tess.toml` 所在目录解析，`to` 相对输出目录的完整目标文件路径（含文件名）；两者须为非空相对路径，不得以 `/`/`\` 开头、含 `..` 或盘符 `:`，否则报 `E9007`。
+- 仅支持单文件条目，不支持目录或通配符；源文件缺失或不是普通文件报 `E9007`。校验发生在构建产物生成之前，失败时退出码 2 且不产出构建产物。
+- 在 `build`、`run`、`build --lib`、独立插件库 `.tlb` 构建与动态插件库构建成功后执行复制；目标父目录自动创建，成功时打印 `copied <from> -> <to>`，源与目标为同一文件时跳过。
+- 输出目录口径：`build` 为可执行文件所在目录；`run` 在指定 `-o` 时为其所在目录，否则为清单目录；`build --lib` 为 `dist/<package>`；独立插件库为 `.tlb` 输出所在目录；动态插件库为各插件库输出目录。
 
 #### 导入白名单透传（v0.6.9）
 
@@ -1400,12 +1433,12 @@ fn main() -> Unit {
 | E1xxx | 词法错误 | E1001 非法字符、E1002 未闭合字符串 |
 | E2xxx | 语法错误 | E2001 缺少 `;`、E2002 缺少 `{` |
 | E3xxx | 名称解析 / 模块 | E3001 未定义标识符、E3002 私有符号不可见、E3007 循环导入、E3008 别名冲突、E3009 标准库多根歧义 |
-| E4xxx | 类型 / 推导 / 后端边界 | E4001 类型不匹配、E4002 参数数量、E4003 推导不唯一、E4006 无此方法、E4008 未支持构造（含在 `unsafe` 块外调用 `extern fn`）、E4009 不可调用、E4020 目标/链接/插件能力边界（含 `--plugin-mode` 预校验、独立插件库构建限制与 static 构建命中 dynamic 依赖） |
+| E4xxx | 类型 / 推导 / 后端边界 | E4001 类型不匹配、E4002 参数数量、E4003 推导不唯一、E4006 无此方法、E4008 未支持构造（含在 `unsafe` 块外调用 `extern fn`）、E4009 不可调用、E4020 目标/链接/插件能力边界（含 `--plugin-mode` 预校验与 static 构建命中 dynamic 依赖） |
 | E5xxx | 借用 / 可变性 | E5001 借用冲突、E5002 对不可变值赋值、E5003 借用存储/约束不满足 |
 | E6xxx | 穷尽性 | E6001 match 未穷尽 |
 | E7xxx | 常量求值 | E7001 常量表达式不可求值 |
 | E8xxx | lint / 风格 | E8001 命名风格、E8002 未使用变量 |
-| E9xxx | FFI / 动态库 | E9001 导出目标非法、E9002 FFI 不安全类型（含 `extern fn` 签名类型非法或带泛型/`where`）、E9009 非法 extern 库名（空、`.`/`..`、含 `/` `\` `:` 或空白）、E9007 插件/`.tlb` 库加载或校验失败（损坏、目标不匹配、缺契约/文件；`plugin-output`/`output` 路径非法、`plugin-dirs` 非字符串数组或空项）、E9008 插件清单缺项或模式不符（含依赖插件 `export` 缺失/非法、依赖环）、E9004 清单语法/未知键（含 `[build]`/`[plugins.*]` 未知键与已移除的 `[plugins.*] path`） |
+| E9xxx | FFI / 动态库 | E9001 导出目标非法、E9002 FFI 不安全类型（含 `extern fn` 签名类型非法或带泛型/`where`）、E9009 非法 extern 库名（空、`.`/`..`、含 `/` `\` `:` 或空白）、E9007 插件/`.tlb` 库加载或校验失败（损坏、目标不匹配、缺契约/文件；`plugin-output`/`output` 路径非法、`plugin-dirs` 非字符串数组或空项、`[package] plugins_dir` 非字符串或空串、`[build] copy` 配置/源文件非法或复制失败）、E9008 插件清单缺项或模式不符（含依赖插件 `export` 缺失/非法、依赖环）、E9004 清单语法/未知键（含 `[build]`/`[plugins.*]`/`[build] copy` 未知键与已移除的 `[plugins.*] path`） |
 | R1xxx | 运行期错误 | R1001 整数溢出、R1002 越界、R1003 panic |
 | R11xx | 动态库运行期 | R1101 加载失败、R1102 符号缺失、R1103 ABI 不符、R1104 插件 panic、R1105 安全策略拒绝 |
 
@@ -1459,9 +1492,9 @@ tessc test --format=json src/main.tess         # 机读测试结果
 | `E6001` match 未穷尽 | 未覆盖所有变体且无 `default` | 补齐分支或加 `default` |
 | `E3002` 私有符号 | 模块外引用未标 `pub` 的符号 | 给声明加 `pub` |
 | `E3007` 循环导入 | 文件相互 `import` | 提取公共模块打破环 |
-| `E4020` 能力边界 | 对非宿主目标执行 `run`/`test`/`--lib`/插件桥接、未知目标、`.mir`/`.mb` 输入使用 `--emit-mir`/`--emit-mb`/`--debug`/清单或插件选项、`.mir`/`.mb` 目标与 `--target` 不一致、给 `build` 传 `--link-arg`、`--plugin-mode` 用于 `build`/`run` 之外的子命令、无 `tess.toml` 或清单无 `[plugins.*]`、输入未匹配声明源码/`[lib] root` 且无 `main`、独立插件库构建使用非 `dynamic` 模式、`static` 构建命中 `export = "dynamic"` 依赖等 | 检查 `--target` 与输入文件 `.target`；`run`/`test` 仅用宿主目标；去掉不支持的选项；插件库独立构建使用 `--plugin-mode=dynamic` 并确认输入与清单 `source`/`[lib] root` 匹配；依赖插件为动态导出时改用 `--plugin-mode=dynamic` |
-| `E9004` 清单未知键 / 语法错 | `[build]` 或 `[plugins.<别名>]` 使用了未知键（含已移除的 `path` 字段）或拼错键名，或 `tess.toml` 语法/必填项错误 | 删除 `path`，改用 `source` 或 `tlb`；对照 10.4 节：`[build]` 允许 `plugin-mode`/`plugin-output`/`plugin-dirs`，`[plugins.<别名>]` 允许 `abi`/`source`/`tlb`/`mode`/`sha256`/`output`/`export` |
-| `E9007` 插件 / `.tlb` 失败 | `.tlb` 损坏（非法 zip、条目/文件缺失、哈希不符）、`plugin.mb` 目标与所选目标不一致、缺少 `plugin.mb` 或契约文件、插件契约校验失败；`plugin-output`/`output` 为空或绝对路径/含 `..`；`plugin-dirs` 非字符串数组或含空项；依赖缺失/损坏 | 由源码重新构建 `.tlb`；确认 `--target` 与 `.tlb` 的目标一致；不要把其它目标的 `.tlb` 跨目标引用；把输出目录改为相对清单目录且不含 `..`；`plugin-dirs` 填非空字符串数组 |
+| `E4020` 能力边界 | 对非宿主目标执行 `run`/`test`/`--lib`/插件桥接、未知目标、`.mir`/`.mb` 输入使用 `--emit-mir`/`--emit-mb`/`--debug`/清单或插件选项、`.mir`/`.mb` 目标与 `--target` 不一致、给 `build` 传 `--link-arg`、`--plugin-mode` 用于 `build`/`run` 之外的子命令、无 `tess.toml` 或清单无 `[plugins.*]`、输入未匹配声明源码/`[lib] root` 且无 `main`、`static` 构建（含 v0.6.22 独立插件库 `--plugin-mode=static`）命中 `export = "dynamic"` 依赖等 | 检查 `--target` 与输入文件 `.target`；`run`/`test` 仅用宿主目标；去掉不支持的选项；独立插件库构建确认输入与清单 `source`/`[lib] root` 匹配（`--plugin-mode` 为 `dynamic` 或 `static`）；依赖插件为动态导出时改用 `--plugin-mode=dynamic` |
+| `E9004` 清单未知键 / 语法错 | `[build]`、`[build] copy` 条目或 `[plugins.<别名>]` 使用了未知键（含已移除的 `path` 字段）或拼错键名，或 `tess.toml` 语法/必填项错误 | 删除 `path`，改用 `source` 或 `tlb`；对照 10.4 节：`[build]` 允许 `plugin-mode`/`plugin-output`/`plugin-dirs`/`copy`，`[build] copy` 条目仅允许 `from`/`to`，`[plugins.<别名>]` 允许 `abi`/`source`/`tlb`/`mode`/`sha256`/`output`/`export` |
+| `E9007` 插件 / `.tlb` 失败 | `.tlb` 损坏（非法 zip、条目/文件缺失、哈希不符）、`plugin.mb` 目标与所选目标不一致、缺少 `plugin.mb` 或契约文件、插件契约校验失败；`plugin-output`/`output` 为空或绝对路径/含 `..`；`plugin-dirs` 非字符串数组或含空项；`[package] plugins_dir` 非字符串或空串；`[build] copy` 非数组/元素非内联表/缺 `from`/`to`/空串/绝对路径/含 `..` 或盘符/源文件缺失或复制失败；依赖缺失/损坏 | 由源码重新构建 `.tlb`；确认 `--target` 与 `.tlb` 的目标一致；不要把其它目标的 `.tlb` 跨目标引用；把输出目录改为相对清单目录且不含 `..`；`plugin-dirs` 填非空字符串数组；`plugins_dir` 填非空字符串；`[build] copy` 的 `from`/`to` 填非空相对路径（不含 `..` 与盘符）且源文件存在 |
 | `E9008` 插件清单缺项 | `[plugins.<别名>]` 缺少当前模式必需项（如 `abi`、`static`/`dynamic` 缺 `source`/`tlb`）、模式不符、依赖插件缺 `export` 或取值非法（仅 `static`/`dynamic`）、插件依赖环 | 按第 12.2 节补齐 `source`/`tlb`/`export` 字段，打破依赖环 |
 | 运行期 `R1001` 溢出 | 整数运算溢出 | 检查边界或用更宽类型（如 `Int64` / `UInt64`） |
 | 运行期 `R1002` 越界 | 下标越界或负下标 | 先用 `.get(i)` 安全访问，或检查长度 |
@@ -1478,12 +1511,14 @@ tessc test --format=json src/main.tess         # 机读测试结果
 - **交叉编译产物无法在本机运行**：交叉产物只能在目标系统运行；`run`/`test` 仅支持宿主目标，需到目标系统执行。
 - **插件引用 `.tlb` 报 `E9007`**：确认 `.tlb` 完整、由同一目标构建且与宿主当前 `--target` 一致；不要手工改动归档内条目。
 - **插件清单写 `path` 报 `E9004`**：v0.6.7 起已移除 `path` 字段；`dynamic` 模式改在 `[plugins.<别名>]` 中声明 `source` 或 `tlb`，由编译器据此生成或复用 `.tlb` 并重建动态库。
-- **`build --plugin-mode=dynamic <插件源码>` 报 `E4020`**：确认输入 `.tess` 与清单 `[plugins.<别名>].source` 或 `[lib] root` 匹配、清单声明了 `[plugins.*]`，且使用 `dynamic` 模式；独立插件库构建不需要 `main`，但未匹配声明的输入仍按普通程序检查 `main`。
+- **`build --plugin-mode=dynamic|static <插件源码>` 报 `E4020`**：确认输入 `.tess` 与清单 `[plugins.<别名>].source` 或 `[lib] root` 匹配、清单声明了 `[plugins.*]`；独立插件库构建不需要 `main`，但未匹配声明的输入仍按普通程序检查 `main`；使用 `static` 且清单存在 `export = "dynamic"` 依赖时改用 `--plugin-mode=dynamic`。
 - **找不到 `tessc targets` 子命令**：确认使用 v0.6.4 及以上版本的自举 `tessc`。
 - **静态构建命中动态依赖报 `E4020`**：依赖插件声明 `export = "dynamic"`（或 `.tlb` 内嵌此类依赖）时，主体插件须用 `--plugin-mode=dynamic` 编译；static 不会自动切换。
 - **动态插件运行期找不到 `.dll`/`.so`**：v0.6.10 起动态库按 `<别名>.<版本>.<扩展名>` 命名（版本取 `[package] version`，缺省 `0.0.0`）；未配置目录时 `build` 写到主程序同目录，配置了 `plugin-output`/`output` 时写到对应目录；依赖插件的动态库默认在 `dist/<别名>/<target>/`。
 - **插件报 `undefined symbol`（如 `GetProcessHeap`、`ws2_32.dll` 符号）**：v0.6.9 起插件/共享库构建会透传 `extern` 导入白名单；引用 `.tlb` 时从归档内源码收集，若仍报错请用包含该 `extern` 声明的源码重新打包 `.tlb`。
-- **`[build] plugin-dirs` 未搜到外部插件**：确认条目为 `tess.toml` 下相对路径或绝对路径且数组元素非空（否则报 `E9007`）；外部目录按序优先查找同名文件，全部未命中才回退项目目录；仅作用于 `[plugins.<别名>]` 的 `source`/`abi`/`tlb`，不影响 `[lib] root`。
+- **`[build] plugin-dirs` 未搜到外部插件**：确认条目为 `tess.toml` 下相对路径或绝对路径且数组元素非空（否则报 `E9007`）；外部目录按序优先查找同名文件，全部未命中才回退 `[package] plugins_dir` 与项目目录；仅作用于 `[plugins.<别名>]` 的 `source`/`abi`/`tlb`，不影响 `[lib] root`。
+- **`[package] plugins_dir` 不生效或报 `E9007`**：确认其为非空字符串（如 `"~/.tailor/plugins/"`），前导 `~` 展开为家目录（Windows 优先 `USERPROFILE`、其它平台优先 `HOME`）；查找顺序为 `[build] plugin-dirs` → `plugins_dir` → 清单目录；仅作用于 `[plugins.<别名>]` 的 `source`/`abi`/`tlb`。
+- **`[build] copy` 报 `E9007` 或未复制文件**：确认 `copy` 为内联表数组 `[{ from = "...", to = "..." }]`（不支持 `[[...]]` 或目录/通配符），`from` 相对 `tess.toml` 目录且为存在的普通文件，`to` 为相对输出目录的完整文件路径；两者不得为空、绝对路径、含 `..` 或盘符，否则在产物生成前报 `E9007`（退出码 2）且不产出构建产物；条目内未知键报 `E9004`。
 - **旧 `.tlb` 返回 `String` 出现内存异常**：v0.6.18 起跨插件 ABI 导出返回 `String` 统一视为调用方自有，旧 `.tlb` 请用 0.6.18 及以上的 `tessc` 重新构建。
 
 ---
@@ -1818,7 +1853,7 @@ tessc build-runtime --target x86_64-unknown-linux-gnu -o libtessrt.a
 - `run` / `test` / `build --lib` 与插件桥接仅支持宿主目标；在非宿主目标上使用会报 `E4020`（退出码 `2`）。
 - 交叉产物需复制到目标系统上运行验证。
 
-### 14.13 `.tlb` 预构建插件库（v0.6.6 / v0.6.7 / v0.6.21）
+### 14.13 `.tlb` 预构建插件库（v0.6.6 / v0.6.7 / v0.6.21 / v0.6.22 / v0.6.23）
 
 项目布局：
 
@@ -1847,11 +1882,13 @@ tessc build --plugin-mode=dynamic host.tess
 # 以及 dist/math/<target>/math.dll（或 .so）
 ```
 
-单独构建插件库（v0.6.7，无 `main` 也可）：
+单独构建插件库（v0.6.7，无 `main` 也可；v0.6.22 起 `static` 亦可）：
 
 ```bash
 tessc build --plugin-mode=dynamic math/src/math.tess
 # 输入匹配 [plugins.math].source，产出 math/src/math.tlb
+tessc build --plugin-mode=static math/src/math.tess
+# v0.6.22：同样产出 math/src/math.tlb，与 dynamic 逐字节一致
 ```
 
 改为只引用预构建 `.tlb`（不再需要 `source` 与 `abi`）：
@@ -1870,12 +1907,18 @@ tessc build --plugin-mode=static host.tess    # 解包 .tlb 内全部 .tess 源�
 - `.tlb` 损坏、目标不匹配或缺文件时报 `E9007`，不落半成品产物。
 - v0.6.7 起宿主清单不再接受 `path`（出现报 `E9004`），`dynamic` 只接受 `source` 或 `tlb`；独立构建默认在源文件同目录产出 `<stem>.tlb`，可用 `-o` 指定文件或目录。
 
-依赖插件与外部插件目录（v0.6.10 / v0.6.11 / v0.6.21）：
+依赖插件与外部插件目录（v0.6.10 / v0.6.11 / v0.6.21 / v0.6.22 / v0.6.23）：
 
 ```toml
+[package]
+name = "tess_app"
+version = "0.1.0"
+plugins_dir = "~/.tailor/plugins/"   # v0.6.22：可选，全局插件目录（前导 ~ 展开为家目录）
+
 [build]
 plugin-output = "out/plugins"        # 可选：动态库全局输出目录（相对 tess.toml，禁绝对路径与 ..）
 plugin-dirs = ["../shared/plugins"]  # 可选：外部插件目录，按序优先查找
+copy = [{ from = "assets/data.txt", to = "data/data.txt" }]  # v0.6.23：可选，构建成功后复制到输出目录
 
 [plugins.math]
 source = "plugins/math/src/math.tess"
@@ -1890,12 +1933,15 @@ export = "static"                    # 作为依赖插件时必填：static | dy
 ```bash
 tessc build --plugin-mode=dynamic host.tess
 # 动态库：out/plugins/math.0.1.0.dll（Windows）或 .so（Linux），版本取 [package] version
+# 随后按 copy 清单复制 assets/data.txt -> <输出目录>/data/data.txt
 ```
 
 - 动态库命名 `<别名>.<版本>.<扩展名>`；输出目录 `[plugins.<别名>] output` > `[build] plugin-output` > `build` 主程序同目录 / `run` 的 `dist/<别名>/<target>/`；包元数据恒在 `dist/` 下。
-- `output`/`plugin-output` 须为相对清单目录且不含 `..` 的路径，否则 `E9007`；`plugin-dirs` 须为非空字符串数组，否则 `E9007`。
-- `export = "dynamic"` 的依赖要求主体插件以 `--plugin-mode=dynamic` 编译，`static` 命中报 `E4020`；依赖缺失/非法 `export`/依赖环报 `E9008`。
-- `plugin-dirs` 仅作用于 `[plugins.<别名>]` 的 `source`/`abi`/`tlb`（逐文件先外部目录后回退项目目录），不作用于 `[lib] root`。
+- `output`/`plugin-output` 须为相对清单目录且不含 `..` 的路径，否则 `E9007`；`plugin-dirs` 须为非空字符串数组，否则 `E9007`；`plugins_dir` 须为非空字符串，否则 `E9007`。
+- 外部插件目录查找顺序为 `[build] plugin-dirs`（按声明顺序）→ `[package] plugins_dir` → 清单目录回退；两者条目的前导 `~`（`~`、`~/`、`~\`）展开为家目录（Windows 优先 `USERPROFILE`、其它平台优先 `HOME`）。
+- `export = "dynamic"` 的依赖要求主体插件以 `--plugin-mode=dynamic` 编译，`static`（含独立插件库 `--plugin-mode=static`）命中报 `E4020`；依赖缺失/非法 `export`/依赖环报 `E9008`。
+- `plugin-dirs`/`plugins_dir` 仅作用于 `[plugins.<别名>]` 的 `source`/`abi`/`tlb`（逐文件先外部目录后回退项目目录），不作用于 `[lib] root`。
+- `[build] copy` 条目 `{ from, to }` 须为非空相对路径且不含 `..` 与盘符（否则 `E9007`，条目未知键 `E9004`），仅支持单文件；`build`/`run`/`build --lib`/独立与动态插件库构建成功后复制到各自输出目录，源文件缺失或复制失败报 `E9007`（退出码 2）且不产出构建产物。
 
 ---
 
@@ -1982,6 +2028,7 @@ tessc build --lib -o build/
 tessc abi verify build/tess_clib.tessabi.json
 tessc build --plugin-mode=dynamic host.tess
 tessc build --plugin-mode=dynamic plugins/math/src/math.tess
+tessc build --plugin-mode=static plugins/math/src/math.tess   # v0.6.22：独立插件库 static 构建
 tessc build --plugin-mode=static host.tess
 
 # 其他
@@ -2025,7 +2072,7 @@ std::dynlib   open close abi_version info has_symbol last_error
 E1xxx 词法      E2xxx 语法      E3xxx 名称解析 / 模块
 E4xxx 类型/推导/后端边界        E5xxx 借用/可变性
 E6xxx 穷尽性    E7xxx 常量求值  E8xxx lint/风格
-E9xxx FFI/动态库（E9004 [build]/[plugins.*] 未知键/语法、E9007 插件/.tlb 失败/路径非法、E9008 清单缺项/模式不符/export 非法、E9009 extern 库名非法）
+E9xxx FFI/动态库（E9004 [build]/[build] copy/[plugins.*] 未知键/语法、E9007 插件/.tlb 失败/路径非法/plugins_dir 非法/copy 配置或源文件非法、E9008 清单缺项/模式不符/export 非法、E9009 extern 库名非法）
 R1xxx 运行期    R11xx 动态库运行期
 ```
 
@@ -2037,4 +2084,4 @@ R1xxx 运行期    R11xx 动态库运行期
 4. **信任诊断**：错误码稳定、span 精确、`fixes` 给出可直接套用的替换；优先按诊断修复而不是猜测。
 5. **不要用被禁止的惯性写法**：无 `null`（用 `T?`）、无异常（用 `Result` + `?`）、无重载、无宏、无三元、无隐式转换、无链式比较。
 6. **格式化是唯一规范**：AI 生成代码后统一 `tessc fmt`，避免格式差异干扰 diff 与审阅。
-7. **注意能力边界**：`Map` 键值类型受限、`std::json` 仅 `parse`/`stringify`、`unsafe` 内建仅在 `unsafe` 块内可用；`extern fn` / `extern "库名" fn` 外部函数调用仅支持 `Int`/`Float64`/`Unit` 签名、须在 `unsafe` 块内调用，库名须为不含路径/`:`/空白的纯库名（非法报 `E9009`）；省略库名时默认 Linux x86-64 `libc.so.6`、Windows x86-64 `kernel32.dll`，写库名可绑定第三方 `.dll`/`.so`（多库导入，运行期由系统加载器定位）；仅支持 Linux x86-64 与 Windows x86-64 两个目标，`--target` 可跨 OS 编译但 `run`/`test`/`--lib`/插件桥接仅宿主；`build` 接受 `.tess`/`.mir`/`.mb` 输入，MIR 输入不支持 `--emit-mir`/`--emit-mb`/`--debug`/清单与插件（`E4020`），且 `.target` 须与 `--target` 一致；插件可打包为 `.tlb` 并以 `tlb = "..."` 引用（损坏/目标不匹配报 `E9007`），v0.6.7 起清单移除 `path`（出现报 `E9004`），`dynamic` 只接受 `source` 或 `tlb`，`build --plugin-mode=dynamic <插件源码.tess>` 匹配清单 `source`/`[lib] root` 时仅产出 `<stem>.tlb`（无需 `main`，`--plugin-mode` 仅 `build`/`run` 接受且预校验取值）；动态库命名 `<别名>.<版本>.<扩展名>`，输出目录 `[plugins.<别名>] output` > `[build] plugin-output` > `build` 主程序同目录 / `run` 的 `dist/<别名>/<target>/`（绝对路径/`..` 报 `E9007`），`[build] plugin-dirs` 按序优先查找外部插件目录（非空字符串数组，否则 `E9007`），插件间依赖用 `export = "static" | "dynamic"` 声明（依赖项缺失/非法/环报 `E9008`，`dynamic` 依赖在 `static` 构建报 `E4020`）；遇到 `E4008` / `E4020` 表示当前版本未支持该构造或能力，需改写方案或使用替代路径。
+7. **注意能力边界**：`Map` 键值类型受限、`std::json` 仅 `parse`/`stringify`、`unsafe` 内建仅在 `unsafe` 块内可用；`extern fn` / `extern "库名" fn` 外部函数调用仅支持 `Int`/`Float64`/`Unit` 签名、须在 `unsafe` 块内调用，库名须为不含路径/`:`/空白的纯库名（非法报 `E9009`）；省略库名时默认 Linux x86-64 `libc.so.6`、Windows x86-64 `kernel32.dll`，写库名可绑定第三方 `.dll`/`.so`（多库导入，运行期由系统加载器定位）；仅支持 Linux x86-64 与 Windows x86-64 两个目标，`--target` 可跨 OS 编译但 `run`/`test`/`--lib`/插件桥接仅宿主；`build` 接受 `.tess`/`.mir`/`.mb` 输入，MIR 输入不支持 `--emit-mir`/`--emit-mb`/`--debug`/清单与插件（`E4020`），且 `.target` 须与 `--target` 一致；插件可打包为 `.tlb` 并以 `tlb = "..."` 引用（损坏/目标不匹配报 `E9007`），v0.6.7 起清单移除 `path`（出现报 `E9004`），`dynamic` 只接受 `source` 或 `tlb`，`build --plugin-mode=dynamic|static <插件源码.tess>` 匹配清单 `source`/`[lib] root` 时仅产出 `<stem>.tlb`（无需 `main`，v0.6.22 起 static 与 dynamic 同构，`--plugin-mode` 仅 `build`/`run` 接受且预校验取值）；动态库命名 `<别名>.<版本>.<扩展名>`，输出目录 `[plugins.<别名>] output` > `[build] plugin-output` > `build` 主程序同目录 / `run` 的 `dist/<别名>/<target>/`（绝对路径/`..` 报 `E9007`），外部插件目录查找顺序 `[build] plugin-dirs`（非空字符串数组，否则 `E9007`）→ `[package] plugins_dir`（非空字符串，否则 `E9007`）→ 清单目录，前导 `~`（`~`/`~/`/`~\`）展开为家目录，`[build] copy = [{ from = "...", to = "..." }]` 在构建成功后按清单复制单文件到输出目录（路径非法/源缺失报 `E9007`，条目未知键 `E9004`，仅单文件且不产出半成品）；插件间依赖用 `export = "static" | "dynamic"` 声明（依赖项缺失/非法/环报 `E9008`，`dynamic` 依赖在 `static` 构建报 `E4020`）；遇到 `E4008` / `E4020` 表示当前版本未支持该构造或能力，需改写方案或使用替代路径。
