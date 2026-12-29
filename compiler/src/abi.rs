@@ -578,6 +578,15 @@ pub struct PluginSection {
     pub span: Span,
 }
 
+/// `[build] copy` entry (v0.6.23): copies `from` (relative to the manifest
+/// directory) to `to` (relative to the build output directory).
+#[derive(Debug, Clone)]
+pub struct CopyEntry {
+    pub from: String,
+    pub to: String,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct BuildSection {
     /// `[build] plugin-mode`; `dynamic` or `static`.
@@ -587,6 +596,9 @@ pub struct BuildSection {
     /// External plugin directories searched in order before the project
     /// directory (v0.6.21).
     pub plugin_dirs: Vec<String>,
+    /// Files copied to the output directory after a successful build
+    /// (v0.6.23).
+    pub copy: Vec<CopyEntry>,
     pub span: Span,
 }
 
@@ -785,7 +797,7 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
         for entry in &build.entries {
             if !matches!(
                 entry.key.as_str(),
-                "plugin-mode" | "plugin-output" | "plugin-dirs"
+                "plugin-mode" | "plugin-output" | "plugin-dirs" | "copy"
             ) {
                 diagnostics.push(AbiDiagnostic::source(
                     Diagnostic::error(
@@ -878,10 +890,129 @@ pub fn parse_manifest(source: &str, file: &str) -> (Option<Manifest>, Vec<AbiDia
                 )),
             }
         }
+        // v0.6.23: `[build] copy = [{ from = "...", to = "..." }]`.
+        let mut copy: Vec<CopyEntry> = Vec::new();
+        if let Some(entry) = raw_entry(build, "copy") {
+            match &entry.value {
+                TomlValue::Array(values) => {
+                    for value in values {
+                        let TomlValue::InlineTable(fields) = value else {
+                            diagnostics.push(AbiDiagnostic::source(
+                                Diagnostic::error(
+                                    "E9007",
+                                    "`[build] copy` entries must be inline tables, e.g. `{ from = \"...\", to = \"...\" }`",
+                                    entry.span,
+                                ),
+                                file,
+                                source,
+                            ));
+                            continue;
+                        };
+                        let mut from: Option<String> = None;
+                        let mut to: Option<String> = None;
+                        let mut shape_ok = true;
+                        for (key, value) in fields {
+                            match key.as_str() {
+                                "from" | "to" => match value {
+                                    TomlValue::String(text) => {
+                                        if key == "from" {
+                                            from = Some(text.clone());
+                                        } else {
+                                            to = Some(text.clone());
+                                        }
+                                    }
+                                    _ => {
+                                        shape_ok = false;
+                                        diagnostics.push(AbiDiagnostic::source(
+                                            Diagnostic::error(
+                                                "E9007",
+                                                format!("`[build] copy` `{key}` must be a string"),
+                                                entry.span,
+                                            ),
+                                            file,
+                                            source,
+                                        ));
+                                    }
+                                },
+                                other => {
+                                    shape_ok = false;
+                                    diagnostics.push(AbiDiagnostic::source(
+                                        Diagnostic::error(
+                                            "E9004",
+                                            format!("unknown key `{other}` in `[build] copy`"),
+                                            entry.span,
+                                        ),
+                                        file,
+                                        source,
+                                    ));
+                                }
+                            }
+                        }
+                        let mut valid = shape_ok;
+                        for (key, value) in [("from", &from), ("to", &to)] {
+                            match value {
+                                None => {
+                                    valid = false;
+                                    diagnostics.push(AbiDiagnostic::source(
+                                        Diagnostic::error(
+                                            "E9007",
+                                            format!("`[build] copy` entry requires `{key}`"),
+                                            entry.span,
+                                        ),
+                                        file,
+                                        source,
+                                    ));
+                                }
+                                Some(text) => {
+                                    if text.is_empty()
+                                        || text.starts_with('/')
+                                        || text.starts_with('\\')
+                                        || text.contains("..")
+                                        || text.contains(':')
+                                    {
+                                        valid = false;
+                                        diagnostics.push(AbiDiagnostic::source(
+                                            Diagnostic::error(
+                                                "E9007",
+                                                format!(
+                                                    "`[build] copy` `{key}` `{text}` must be a relative path that does not escape its directory"
+                                                ),
+                                                entry.span,
+                                            ),
+                                            file,
+                                            source,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if valid {
+                            if let (Some(from), Some(to)) = (from, to) {
+                                copy.push(CopyEntry {
+                                    from,
+                                    to,
+                                    span: entry.span,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => diagnostics.push(AbiDiagnostic::source(
+                    Diagnostic::error(
+                        "E9007",
+                        "`[build] copy` must be an array of `{ from = \"...\", to = \"...\" }` entries",
+                        entry.span,
+                    ),
+                    file,
+                    source,
+                )),
+            }
+        }
         manifest.build = Some(BuildSection {
             plugin_mode,
             plugin_output,
             plugin_dirs,
+            copy,
             span: build.span,
         });
     }

@@ -1811,6 +1811,9 @@ pub fn run_file(
     roots: mods::ModStdRoots,
     setup: &var PluginHostSetup,
 ) -> Int {
+    if (!copy_manifest_validate(setup.manifest_dir, setup.copy_items)) {
+        return 2;
+    }
     var target = output;
     var cleanup = true;
     if (target == "") {
@@ -1833,6 +1836,18 @@ pub fn run_file(
             remove_if_exists(target);
         }
         return 1;
+    }
+    // v0.6.23: `run` copies into `-o`'s directory when given, otherwise into
+    // the manifest directory (mirrors Rust `run_run`).
+    var run_copy_dir = setup.manifest_dir;
+    if (output != "") {
+        run_copy_dir = path::dirname(plugin_slash(with_exe(output)));
+    }
+    if (!copy_manifest_apply(setup.manifest_dir, setup.copy_items, run_copy_dir)) {
+        if (cleanup) {
+            remove_if_exists(target);
+        }
+        return 2;
     }
     var code = 1;
     match (process::run(exec_run_path(target), passthrough)) {
@@ -2693,6 +2708,10 @@ pub fn main() -> Unit {
             cli::exit(setup.status);
             return;
         }
+        if (!copy_manifest_validate(setup.manifest_dir, setup.copy_items)) {
+            cli::exit(2);
+            return;
+        }
         let options = cg::CgOptions {
             debug: debug,
             json_errors: json_errors,
@@ -2704,6 +2723,10 @@ pub fn main() -> Unit {
         };
         if (!build_file(path, output, emit_mir, emit_mb, emit_asm, emit_obj, no_link, json, digest, true, options, link_args, roots, &var setup, cli_target)) {
             cli::exit(1);
+            return;
+        }
+        if (!no_link && !copy_manifest_apply(setup.manifest_dir, setup.copy_items, host_output_dir)) {
+            cli::exit(2);
             return;
         }
         if (setup.mode == "static") {
@@ -3051,6 +3074,55 @@ pub fn abi_write(path: String, text: String) -> Bool {
     }
 }
 
+/// v0.6.23: check every `[build] copy` source before any artifact is written
+/// (mirrors Rust `validate_copy_entries`).
+pub fn copy_manifest_validate(manifest_dir: String, items: [abi::AbiCopyItem]) -> Bool {
+    var i = 0;
+    while (i < items.len()) {
+        let source = plugin_join(manifest_dir, items[i].from);
+        if (!fs::exists(source) || fs::is_dir(source)) {
+            eprintln("tessc: E9007: `[build] copy` source `" + items[i].from
+                + "` not found or not a regular file");
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// v0.6.23: copy `[build] copy` files into `output_dir` after a successful
+/// build (mirrors Rust `apply_copy_entries`).
+pub fn copy_manifest_apply(manifest_dir: String, items: [abi::AbiCopyItem],
+    output_dir: String) -> Bool {
+    var i = 0;
+    while (i < items.len()) {
+        let source = plugin_join(manifest_dir, items[i].from);
+        if (!fs::exists(source) || fs::is_dir(source)) {
+            eprintln("tessc: E9007: `[build] copy` source `" + items[i].from
+                + "` not found or not a regular file");
+            return false;
+        }
+        let dest = plugin_join(output_dir, items[i].to);
+        if (!plugin_same_path(source, dest)) {
+            let parent = path::dirname(plugin_slash(dest));
+            if (parent != "" && parent != ".") {
+                abi_mkdir(parent);
+            }
+            match (fs::copy(source, dest)) {
+                case ok(_) => {}
+                case err(error) => {
+                    eprintln("tessc: E9007: cannot copy `" + items[i].from + "` to `"
+                        + items[i].to + "`: " + error.message);
+                    return false;
+                }
+            }
+            print("copied " + items[i].from + " -> " + items[i].to + "\n");
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // M12A/M12B: host plugin setup (dynamic/static)
 // ---------------------------------------------------------------------------
@@ -3063,6 +3135,8 @@ pub struct PluginHostSetup {
     pub var externs: [cg::CgExtern],
     pub var bridge: String,
     pub var bundled: [String],
+    pub var manifest_dir: String,
+    pub var copy_items: [abi::AbiCopyItem],
 }
 
 pub fn plugin_setup_empty() -> PluginHostSetup {
@@ -3070,6 +3144,7 @@ pub fn plugin_setup_empty() -> PluginHostSetup {
     var defs: [mods::ModPluginDef] = [];
     var externs: [cg::CgExtern] = [];
     var bundled: [String] = [];
+    var copy_items: [abi::AbiCopyItem] = [];
     return PluginHostSetup {
         status: 0,
         mode: "",
@@ -3078,6 +3153,8 @@ pub fn plugin_setup_empty() -> PluginHostSetup {
         externs: externs,
         bridge: "",
         bundled: bundled,
+        manifest_dir: "",
+        copy_items: copy_items,
     };
 }
 
@@ -3215,6 +3292,7 @@ pub fn plugin_contract_manifest(spec: abi::AbiPluginSpec) -> abi::AbiManifest {
         plugin_mode: "",
         plugin_output: "",
         plugin_dirs: [],
+        copy_items: [],
         has_build: false,
     };
 }
@@ -3807,6 +3885,10 @@ pub fn plugin_setup(
         setup.status = 1;
         return setup;
     }
+    // v0.6.23: keep the manifest directory and `[build] copy` list even when
+    // there are no `[plugins]` entries.
+    setup.manifest_dir = path::dirname(path_text);
+    setup.copy_items = manifest.copy_items;
     var mode = "dynamic";
     if (cli_mode != "") {
         if (cli_mode != "dynamic" && cli_mode != "static") {
@@ -4046,6 +4128,10 @@ pub fn plugin_setup(
                         "plugin `" + item.alias + "` could not be built from `tlb`",
                         item.line, 1));
                 }
+            } else if (!copy_manifest_apply(manifest_dir, manifest.copy_items,
+                path::dirname(plugin_slash(lib_path)))) {
+                setup.status = 2;
+                return setup;
             } else if (source_path != "") {
                 // Freshly generated contract values for source builds; a
                 // `.tlb` reference keeps the contract parsed from `abi` or the
@@ -4983,6 +5069,9 @@ pub fn plugin_build_tlb_only(spec: abi::AbiPluginSpec, manifest: abi::AbiManifes
     }
     let windows = target == "x86_64-pc-windows-msvc";
     let source = spec.source_path;
+    if (!copy_manifest_validate(manifest_dir, manifest.copy_items)) {
+        return 2;
+    }
     let alias = spec.alias;
     var bundle = plugin_dep_bundle(manifest, manifest_dir, manifest_file, alias,
         roots, target, json, digest);
@@ -5176,6 +5265,10 @@ pub fn plugin_build_tlb_only(spec: abi::AbiPluginSpec, manifest: abi::AbiManifes
     match (fs::write_bytes(out_path, tlb_bytes)) {
         case ok(_) => {
             print("built " + out_path + "\n");
+            if (!copy_manifest_apply(manifest_dir, manifest.copy_items,
+                path::dirname(plugin_slash(out_path)))) {
+                return 2;
+            }
             return 0;
         }
         case err(error) => {
@@ -5219,6 +5312,9 @@ pub fn plugin_build_tlb_from_lib(manifest_path: String, manifest_dir: String,
         return 1;
     }
     let dir = path::dirname(manifest_path);
+    if (!copy_manifest_validate(dir, manifest.copy_items)) {
+        return 2;
+    }
     var root_path = manifest.root;
     if (dir != "" && dir != ".") {
         root_path = path::join(dir, manifest.root);
@@ -5435,6 +5531,10 @@ pub fn plugin_build_tlb_from_lib(manifest_path: String, manifest_dir: String,
     match (fs::write_bytes(out_path, tlb_bytes)) {
         case ok(_) => {
             print("built " + out_path + "\n");
+            if (!copy_manifest_apply(dir, manifest.copy_items,
+                path::dirname(plugin_slash(out_path)))) {
+                return 2;
+            }
             return 0;
         }
         case err(error) => {
@@ -5709,6 +5809,9 @@ pub fn abi_build_command(
         case some(project) => {
             let artifacts = abi::abi_generate(project.manifest, project.exports, project.structs, target);
             let dir = path::dirname(manifest_path);
+            if (!copy_manifest_validate(dir, project.manifest.copy_items)) {
+                return 2;
+            }
             var dist = output;
             if (dist == "") {
                 dist = "dist";
@@ -5793,6 +5896,9 @@ pub fn abi_build_command(
             print("built " + lib_path + "\n");
             print("emitted " + header_path + "\n");
             print("emitted " + json_path + "\n");
+            if (!copy_manifest_apply(dir, project.manifest.copy_items, lib_dir)) {
+                return 2;
+            }
             return 0;
         }
     }

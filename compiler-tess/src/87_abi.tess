@@ -50,6 +50,11 @@ pub struct AbiPlugin {
     pub var line: Int,
 }
 
+pub struct AbiCopyItem {
+    pub var from: String,
+    pub var to: String,
+}
+
 pub struct AbiManifest {
     pub var package_name: String,
     pub var package_version: String,
@@ -65,6 +70,7 @@ pub struct AbiManifest {
     pub var plugin_mode: String,
     pub var plugin_output: String,
     pub var plugin_dirs: [String],
+    pub var copy_items: [AbiCopyItem],
     pub var has_build: Bool,
 }
 
@@ -583,6 +589,7 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
     var plugin_mode = "";
     var plugin_output = "";
     var plugin_dirs: [String] = [];
+    var copy_items: [AbiCopyItem] = [];
     var has_build = false;
     t = 0;
     while (t < tables.len()) {
@@ -596,7 +603,7 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
     while (bk < entries.len()) {
         if (entries[bk].table == "build") {
             let k = entries[bk].key;
-            if (k != "plugin-mode" && k != "plugin-output" && k != "plugin-dirs") {
+            if (k != "plugin-mode" && k != "plugin-output" && k != "plugin-dirs" && k != "copy") {
                 diags.push(abi_error("E9004", "unknown key `" + k + "` in `[build]`",
                     entries[bk].line, entries[bk].col));
             }
@@ -630,6 +637,13 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
     match (abi_find_entry(entries, "build", "plugin-dirs")) {
         case some(e) => {
             plugin_dirs = abi_parse_string_array(e.value, diags, e.line, e.col);
+        }
+        case none => {}
+    }
+    // v0.6.23: `[build] copy = [{ from = "...", to = "..." }]`.
+    match (abi_find_entry(entries, "build", "copy")) {
+        case some(e) => {
+            copy_items = abi_parse_copy_array(e.value, diags, e.line, e.col);
         }
         case none => {}
     }
@@ -780,6 +794,7 @@ pub fn abi_parse_manifest(text: String, diags: &var [tok::Diagnostic]) -> AbiMan
         plugin_mode: plugin_mode,
         plugin_output: plugin_output,
         plugin_dirs: plugin_dirs,
+        copy_items: copy_items,
         has_build: has_build,
     };
 }
@@ -868,6 +883,212 @@ pub fn abi_parse_string_array(raw: String, diags: &var [tok::Diagnostic],
     if (!valid) {
         diags.push(abi_error("E9007",
             "`[build] plugin-dirs` must be an array of directory strings", line, col));
+        return [];
+    }
+    return out;
+}
+
+/// Parse a `copy = [{ from = "a", to = "b" }, ...]` TOML array of inline
+/// tables (v0.6.23). Mirrors the Rust `E9004`/`E9007` diagnostics for the
+/// copy manifest.
+pub fn abi_parse_copy_array(raw: String, diags: &var [tok::Diagnostic],
+    line: Int, col: Int) -> [AbiCopyItem] {
+    var out: [AbiCopyItem] = [];
+    let trimmed = raw.trim();
+    let chars = trimmed.chars();
+    if (!trimmed.starts_with("[") || !trimmed.ends_with("]") || chars.len() < 2) {
+        diags.push(abi_error("E9007",
+            "`[build] copy` must be an array of `{ from = \"...\", to = \"...\" }` entries",
+            line, col));
+        return out;
+    }
+    let end = chars.len() - 1;
+    var i = 1;
+    var valid = true;
+    while (i < end) {
+        while (i < end && (chars[i] == " " || chars[i] == "\t" || chars[i] == "\r"
+            || chars[i] == "\n" || chars[i] == ",")) {
+            i = i + 1;
+        }
+        if (i >= end) {
+            break;
+        }
+        if (chars[i] != "{") {
+            valid = false;
+            break;
+        }
+        i = i + 1;
+        var from = "";
+        var to = "";
+        var has_from = false;
+        var has_to = false;
+        var entry_ok = true;
+        var closed = false;
+        while (i < end) {
+            while (i < end && (chars[i] == " " || chars[i] == "\t" || chars[i] == "\r"
+                || chars[i] == "\n" || chars[i] == ",")) {
+                i = i + 1;
+            }
+            if (i >= end) {
+                break;
+            }
+            if (chars[i] == "}") {
+                closed = true;
+                i = i + 1;
+                break;
+            }
+            var key = "";
+            while (i < end && chars[i] != "=" && chars[i] != "}"
+                && chars[i] != ",") {
+                key = key + chars[i];
+                i = i + 1;
+            }
+            key = key.trim();
+            if (i >= end || chars[i] != "=") {
+                valid = false;
+                entry_ok = false;
+                break;
+            }
+            i = i + 1;
+            while (i < end && (chars[i] == " " || chars[i] == "\t")) {
+                i = i + 1;
+            }
+            if (i >= end || chars[i] != "\"") {
+                if (key == "from" || key == "to") {
+                    diags.push(abi_error("E9007",
+                        "`[build] copy` `" + key + "` must be a string", line, col));
+                    entry_ok = false;
+                } else if (key != "") {
+                    diags.push(abi_error("E9004",
+                        "unknown key `" + key + "` in `[build] copy`", line, col));
+                    entry_ok = false;
+                } else {
+                    valid = false;
+                }
+                while (i < end && chars[i] != "," && chars[i] != "}") {
+                    i = i + 1;
+                }
+                if (i < end && chars[i] == "}") {
+                    closed = true;
+                    i = i + 1;
+                    break;
+                }
+                if (i < end) {
+                    i = i + 1;
+                }
+                continue;
+            }
+            i = i + 1;
+            var text = "";
+            var str_closed = false;
+            while (i < end) {
+                let c = chars[i];
+                if (c == "\\" && i + 1 < end) {
+                    let next = chars[i + 1];
+                    if (next == "n") {
+                        text = text + "\n";
+                    } else if (next == "t") {
+                        text = text + "\t";
+                    } else if (next == "r") {
+                        text = text + "\r";
+                    } else if (next == "\"") {
+                        text = text + "\"";
+                    } else if (next == "\\") {
+                        text = text + "\\";
+                    } else {
+                        text = text + next;
+                    }
+                    i = i + 2;
+                } else if (c == "\"") {
+                    str_closed = true;
+                    i = i + 1;
+                    break;
+                } else {
+                    text = text + c;
+                    i = i + 1;
+                }
+            }
+            if (!str_closed) {
+                valid = false;
+                entry_ok = false;
+                break;
+            }
+            if (key == "from") {
+                from = text;
+                has_from = true;
+            } else if (key == "to") {
+                to = text;
+                has_to = true;
+            } else if (key == "") {
+                valid = false;
+                entry_ok = false;
+                break;
+            } else {
+                diags.push(abi_error("E9004",
+                    "unknown key `" + key + "` in `[build] copy`", line, col));
+                entry_ok = false;
+            }
+            while (i < end && (chars[i] == " " || chars[i] == "\t")) {
+                i = i + 1;
+            }
+            if (i < end && chars[i] == ",") {
+                i = i + 1;
+            } else if (i < end && chars[i] == "}") {
+                closed = true;
+                i = i + 1;
+                break;
+            } else {
+                valid = false;
+                entry_ok = false;
+                break;
+            }
+        }
+        if (!closed) {
+            valid = false;
+            break;
+        }
+        if (entry_ok) {
+            var entry_valid = true;
+            if (!has_from) {
+                diags.push(abi_error("E9007",
+                    "`[build] copy` entry requires `from`", line, col));
+                entry_valid = false;
+            } else if (from == "" || from.starts_with("/") || from.starts_with("\\")
+                || from.contains("..") || from.contains(":")) {
+                diags.push(abi_error("E9007",
+                    "`[build] copy` `from` `" + from
+                        + "` must be a relative path that does not escape its directory",
+                    line, col));
+                entry_valid = false;
+            }
+            if (!has_to) {
+                diags.push(abi_error("E9007",
+                    "`[build] copy` entry requires `to`", line, col));
+                entry_valid = false;
+            } else if (to == "" || to.starts_with("/") || to.starts_with("\\")
+                || to.contains("..") || to.contains(":")) {
+                diags.push(abi_error("E9007",
+                    "`[build] copy` `to` `" + to
+                        + "` must be a relative path that does not escape its directory",
+                    line, col));
+                entry_valid = false;
+            }
+            if (entry_valid) {
+                out.push(AbiCopyItem { from: from, to: to });
+            }
+        }
+        while (i < end && (chars[i] == " " || chars[i] == "\t")) {
+            i = i + 1;
+        }
+        if (i < end && chars[i] != ",") {
+            valid = false;
+            break;
+        }
+    }
+    if (!valid) {
+        diags.push(abi_error("E9007",
+            "`[build] copy` must be an array of `{ from = \"...\", to = \"...\" }` entries",
+            line, col));
         return [];
     }
     return out;

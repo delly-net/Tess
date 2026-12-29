@@ -530,6 +530,12 @@ fn load_plugin_defs(options: &Options) -> Result<LoadedPlugins, String> {
                 failed: true,
             });
         }
+        // v0.6.23: keep the manifest on the context even without `[plugins]`
+        // so `[build] copy` works for ordinary builds and runs.
+        ctx.manifest_dir = Some(manifest_dir.clone());
+        ctx.manifest = Some(manifest.clone());
+        ctx.manifest_file = manifest_display.clone();
+        ctx.manifest_source = manifest_source.clone();
         if !manifest.plugins.is_empty() {
             let mode = crate::plugin::resolve_mode(options.plugin_mode.as_deref(), &manifest)?;
             // v0.6.12: a plugin that references a dependency with
@@ -559,10 +565,6 @@ fn load_plugin_defs(options: &Options) -> Result<LoadedPlugins, String> {
                 failed = true;
             }
             ctx.mode = Some(mode);
-            ctx.manifest_dir = Some(manifest_dir.clone());
-            ctx.manifest = Some(manifest.clone());
-            ctx.manifest_file = manifest_display.clone();
-            ctx.manifest_source = manifest_source.clone();
             let mut extra_specs: Vec<crate::plugin::PluginSpec> = Vec::new();
             let mut seen_dep_aliases: std::collections::HashSet<String> = setup
                 .specs
@@ -735,6 +737,96 @@ fn host_manifest(options: &Options) -> Result<Option<(PathBuf, String, PathBuf)>
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     Ok(Some((path, source, dir)))
+}
+
+/// v0.6.23: `[build] copy` entries of a parsed manifest.
+fn manifest_copy_entries(manifest: &abi::Manifest) -> &[abi::CopyEntry] {
+    manifest
+        .build
+        .as_ref()
+        .map(|build| build.copy.as_slice())
+        .unwrap_or(&[])
+}
+
+/// v0.6.23: check every `[build] copy` source before any artifact is written,
+/// so a bad manifest never leaves a half-built output behind.
+fn validate_copy_entries(manifest_dir: &Path, manifest: &abi::Manifest) -> Result<(), String> {
+    for entry in manifest_copy_entries(manifest) {
+        let source = manifest_dir.join(&entry.from);
+        if !source.is_file() {
+            return Err(format!(
+                "E9007: `[build] copy` source `{}` not found or not a regular file",
+                entry.from
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// v0.6.23: copy the `[build] copy` files into `output_dir` after a
+/// successful build. `to` is a complete relative file path under the output
+/// directory; parent directories are created on demand.
+fn apply_copy_entries(
+    manifest_dir: &Path,
+    manifest: &abi::Manifest,
+    output_dir: &Path,
+) -> Result<(), String> {
+    for entry in manifest_copy_entries(manifest) {
+        let source = manifest_dir.join(&entry.from);
+        if !source.is_file() {
+            return Err(format!(
+                "E9007: `[build] copy` source `{}` not found or not a regular file",
+                entry.from
+            ));
+        }
+        let destination = output_dir.join(&entry.to);
+        if same_source_path(&source, &destination) {
+            // Already in place (e.g. `run` with `to` equal to `from`).
+            continue;
+        }
+        if let Some(parent) = destination.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    format!(
+                        "E9007: cannot create {} for `[build] copy`: {err}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        fs::copy(&source, &destination).map_err(|err| {
+            format!(
+                "E9007: cannot copy `{}` to `{}`: {err}",
+                entry.from, entry.to
+            )
+        })?;
+        println!("copied {} -> {}", entry.from, entry.to);
+    }
+    Ok(())
+}
+
+/// v0.6.23: validate `[build] copy` for a host build/run when a manifest was
+/// loaded (`None` means no manifest, nothing to do).
+fn validate_checked_copy(checked: &CheckedProgram) -> Result<(), String> {
+    match (
+        checked.plugins.manifest_dir.as_deref(),
+        checked.plugins.manifest.as_ref(),
+    ) {
+        (Some(dir), Some(manifest)) => validate_copy_entries(dir, manifest),
+        _ => Ok(()),
+    }
+}
+
+/// v0.6.23: apply `[build] copy` for a host build/run; returns `Ok(())` when
+/// no manifest was loaded.
+fn apply_checked_copy(checked: &CheckedProgram, output_dir: &Path) -> Result<(), String> {
+    match (
+        checked.plugins.manifest_dir.as_deref(),
+        checked.plugins.manifest.as_ref(),
+    ) {
+        (Some(dir), Some(manifest)) => apply_copy_entries(dir, manifest, output_dir),
+        _ => Ok(()),
+    }
 }
 
 fn run_check(paths: &[String], options: &Options) -> Result<u8, String> {
@@ -1678,6 +1770,8 @@ fn build_plugin_library_from_source(
     manifest_source: &str,
     mode: crate::plugin::PluginMode,
 ) -> Result<u8, String> {
+    // v0.6.23: reject missing `[build] copy` sources before compiling.
+    validate_copy_entries(manifest_dir, manifest)?;
     // v0.6.22: a static standalone build cannot bundle a dependency declared
     // `export = "dynamic"` (mirrors the self-hosted `plugin_setup` check).
     if mode == crate::plugin::PluginMode::Static {
@@ -1858,6 +1952,12 @@ fn build_plugin_library_from_source(
     fs::write(&out_path, &tlb_bytes)
         .map_err(|err| format!("cannot write {}: {err}", out_path.display()))?;
     println!("built {}", out_path.display());
+    let copy_dir = out_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    apply_copy_entries(manifest_dir, manifest, &copy_dir)?;
     Ok(0)
 }
 
@@ -1917,6 +2017,7 @@ fn build_plugin_library_from_lib(
         return Ok(1);
     }
     let (project, diagnostics) = load_lib_project_with_plugins(options, Some(&mut bundle))?;
+    validate_copy_entries(&project.manifest_dir, &project.manifest)?;
     // v0.6.11 mirror: importing a manifest entry that omitted `export` reports
     // E9008 (missing dependency export mode) instead of E9005.
     let unexported: Vec<String> = manifest
@@ -2025,6 +2126,12 @@ fn build_plugin_library_from_lib(
     fs::write(&out_path, &tlb_bytes)
         .map_err(|err| format!("cannot write {}: {err}", out_path.display()))?;
     println!("built {}", out_path.display());
+    let copy_dir = out_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    apply_copy_entries(&project.manifest_dir, &project.manifest, &copy_dir)?;
     Ok(0)
 }
 
@@ -2052,6 +2159,9 @@ fn prepare_plugins(
         .clone()
         .unwrap_or_else(|| PathBuf::from("."));
     let target = crate::plugin::target_triple();
+    if let Some(manifest_snapshot) = checked.plugins.manifest.as_ref() {
+        validate_copy_entries(&manifest_dir, manifest_snapshot)?;
+    }
     for index in 0..checked.plugins.specs.len() {
         if checked.plugins.specs[index].lib_path.is_some() {
             continue;
@@ -2393,6 +2503,9 @@ fn prepare_plugins(
             ));
         }
         println!("built {}", lib_path.display());
+        if let Some(manifest_snapshot) = checked.plugins.manifest.as_ref() {
+            apply_copy_entries(&manifest_dir, manifest_snapshot, &lib_dir)?;
+        }
         let absolute = fs::canonicalize(&lib_path).unwrap_or(lib_path);
         checked.plugins.specs[index].lib_path = Some(absolute);
     }
@@ -2443,6 +2556,7 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
     let Some(mut checked) = load_and_check(&source_path, options, &roots)? else {
         return Ok(1);
     };
+    validate_checked_copy(&checked)?;
     if options.plugin_mode.is_some()
         && !program_has_main(&checked.loaded.graph.lowered)
     {
@@ -2600,6 +2714,12 @@ fn run_build(paths: &[String], options: &Options) -> Result<u8, String> {
     ) {
         Ok(output) => {
             println!("built {}", output.display());
+            let copy_dir = output
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            apply_checked_copy(&checked, &copy_dir)?;
             if checked.plugins.mode == Some(crate::plugin::PluginMode::Static) {
                 let mut specs: Vec<&crate::plugin::PluginSpec> =
                     checked.plugins.specs.iter().collect();
@@ -3430,6 +3550,7 @@ fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
     let Some(mut checked) = load_and_check(&source_path, options, &roots)? else {
         return Ok(1);
     };
+    validate_checked_copy(&checked)?;
     let plugin_status = prepare_plugins(&mut checked, options, &roots, None)?;
     if plugin_status != 0 {
         return Ok(plugin_status);
@@ -3477,6 +3598,22 @@ fn run_run(paths: &[String], options: &Options) -> Result<u8, String> {
             BuildError::Message(message) => Err(message),
         };
     }
+
+    // v0.6.23: `run` has no artifact directory of its own; copy into `-o`'s
+    // directory when given, otherwise into the manifest directory.
+    let run_copy_dir = match (
+        options.output.as_deref(),
+        checked.plugins.manifest_dir.as_deref(),
+    ) {
+        (Some(output), _) => output
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
+        (None, Some(dir)) => dir.to_path_buf(),
+        (None, None) => PathBuf::from("."),
+    };
+    apply_checked_copy(&checked, &run_copy_dir)?;
 
     let status = Command::new(&executable)
         .args(&options.program_args)
@@ -4214,6 +4351,7 @@ fn run_build_lib(options: &Options) -> Result<u8, String> {
     if errors > 0 {
         return Ok(1);
     }
+    validate_copy_entries(&project.manifest_dir, &project.manifest)?;
 
     let artifacts = abi::generate_artifacts(
         &project.manifest,
@@ -4272,6 +4410,7 @@ fn run_build_lib(options: &Options) -> Result<u8, String> {
             println!("built {}", output.display());
             println!("emitted {}", header_path.display());
             println!("emitted {}", manifest_json_path.display());
+            apply_copy_entries(&project.manifest_dir, &project.manifest, &lib_dir)?;
             Ok(0)
         }
         Err(BuildError::Diagnostics(diagnostics)) => {
